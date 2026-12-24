@@ -219,20 +219,51 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   tokens or URLs). Ordinary apps must use real stdio MCP servers.
 - There is no other hidden protocol. Do not invent settings writes, arbitrary
   filesystem APIs, wildcard CORS, token forwarding to pages, or host-control
-  endpoints. Host Browser/Library/Tasks routes live under
-  `/apps/release/{id}/browser/...`, `/apps/release/{id}/library/...` and
-  `/apps/release/{id}/tasks/{board,events}` (plus the shared
-  `/apps/release/{id}/focus` long-poll) and are protected by per-run access
-  tokens delivered in the iframe URL fragment (`#browserAccess=...` /
-  `#libraryAccess=...` / `#tasksAccess=...`) and sent in dedicated headers
-  (`x-browser-access` / `x-library-access` / `x-tasks-access`); they never
-  fall through to static files or service proxies. Tasks snapshot scope is
-  read-only across sessions: all tasks plus only referenced classes/sub-agents
-  and each child session's latest non-empty `todo_write` checklist (unknown
-  todo statuses never count as completed); no task CRUD, no writes, no
-  standalone detail page. The Tasks iframe consumes `xgrass.tasksActive` and
-  sends `xgrass.openTaskPreview {taskId, focusSeq?}` to its parent; only the
-  selected trusted iframe from the matching origin may do so.
+  endpoints. Tasks snapshot scope is read-only across sessions: all tasks plus
+  only referenced classes/sub-agents and each child session's latest non-empty
+  `todo_write` checklist (unknown todo statuses never count as completed); no
+  task CRUD, no writes, no standalone detail page. The Tasks iframe consumes
+  `xgrass.tasksActive` and sends `xgrass.openTaskPreview {taskId, focusSeq?}`
+  to its parent; only the selected trusted iframe from the matching origin
+  may do so.
+
+### Adding a new built-in host capability
+
+Ordinary directory install, ZIP import, replace, and dev apps cannot gain
+host capabilities. This section is only for a new bundled builtin under
+`built-in-apps/` that needs a host-owned HTTP API (like Browser, Library, or
+Tasks). Do not add a per-app relay header allow-list: the relay forwards
+`x-{id}-access` from the path convention below.
+
+Use the same string for the builtin app id and the capability name. Then do
+all of the following:
+
+1. **Id equals capability.** Manifest `id`, `host.<id>=true`, and the
+   `command: "host"` MCP server `name` are the same token (for example
+   `notes` → key `release:notes`). Reserved path segments `ui`, `pty`,
+   `host`, `messages`, and `focus` cannot be a capability id. PTY is the
+   exception: it keeps the `ptyAccess` query parameter and does not use
+   `x-*-access`.
+2. **Gateway routes.** Register `/apps/release/{id}/{id}/{*path}` before
+   `/ui/{*path}` so the API cannot fall through to static files or service
+   proxies. Reuse the shared `GET /apps/release/{id}/focus` long-poll. Do
+   not register host-capability routes under `/apps/dev/...`.
+3. **Issue the per-run token.** Add `HostKind` / `AccessKind` variants for
+   `{id}`. On a successful run the host issues `#{id}Access=<token>` (never
+   put the token in the query string, logs, errors, worker results, or
+   persistence). The matching request header is `x-{id}-access`.
+4. **App UI.** Read the fragment with `parseAccessHash(hash, "{id}Access")`.
+   Call `hostCapabilityBase(pathname, "{id}")` for API URLs and
+   `hostFocusPath(pathname)` for focus. Send header `x-{id}-access` on those
+   requests (`Cache-Control: no-store`). Do not send the header to `ui`,
+   `pty`, `host`, or `messages` paths.
+
+Existing follow-throughs of this convention: Browser
+(`/apps/release/browser/browser/...`, `#browserAccess`, `x-browser-access`),
+Library (`/apps/release/library/library/...`, `#libraryAccess`,
+`x-library-access`), Tasks (`/apps/release/tasks/tasks/{board,events}`,
+`#tasksAccess`, `x-tasks-access`). Tokens never fall through to static files
+or service proxies. Host still validates the token for that app run.
 
 ## 5. How the app talks to the host
 

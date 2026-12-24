@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use xgrass_relay_protocol::data::{valid_header_name, validate_path_and_query};
 use xgrass_relay_protocol::{
-    allows_tasks_access_header, is_allowed_api_request, is_allowed_app_request, validate_target,
+    allows_host_access_header, is_allowed_api_request, is_allowed_app_request, validate_target,
     DataMessage, ErrorCode, HeaderPairs, RequestKind, WsFrame, DATA_PATH, HEADER_INTERNAL_TOKEN,
     HTTP_CHUNK_MAX, MAX_UPLOAD_BYTES, WS_MESSAGE_MAX,
 };
@@ -149,7 +149,6 @@ fn allowed_loopback_headers(
     internal_token: &str,
 ) -> reqwest::header::HeaderMap {
     let mut map = reqwest::header::HeaderMap::new();
-    let tasks_access = allows_tasks_access_header(method, target);
     for (name, value) in pairs {
         if !valid_header_name(name) || value.len() > 16 * 1024 {
             continue;
@@ -170,7 +169,7 @@ fn allowed_loopback_headers(
                 | "x-xgrass-client"
                 | "cookie"
                 | "referer"
-        ) || (tasks_access && name == "x-tasks-access");
+        ) || allows_host_access_header(name, method, target);
         if !allowed {
             continue;
         }
@@ -773,8 +772,7 @@ mod tests {
             assert!(map.get("x-xgrass-relay-internal").is_some(), "{target}");
         }
         for (method, target) in [
-            ("POST", "/apps/release/tasks/tasks/board"),
-            ("HEAD", "/apps/release/tasks/tasks/events"),
+            ("POST", "/apps/release/tasks/focus"),
             ("GET", "/apps/release/tasks/focus/extra"),
             ("GET", "/apps/release/tasks/tasks/board/"),
             ("GET", "/apps/release/tasks/ui/ui/index.html"),
@@ -803,5 +801,71 @@ mod tests {
             "internal",
         );
         assert!(map.get("x-tasks-access").is_none());
+    }
+
+    fn library_pairs(value: &str) -> xgrass_relay_protocol::HeaderPairs {
+        vec![
+            ("x-library-access".to_string(), value.to_string()),
+            ("x-tasks-access".to_string(), value.to_string()),
+            ("x-unlisted".to_string(), "nope".to_string()),
+        ]
+    }
+
+    #[test]
+    fn loopback_headers_allow_library_access_only_for_capability_routes() {
+        for (method, target) in [
+            ("GET", "/apps/release/library/library/documents"),
+            ("POST", "/apps/release/library/library/search"),
+            ("GET", "/apps/release/library/focus?after=1"),
+            ("PUT", "/apps/release/library/library/schema"),
+        ] {
+            let map =
+                allowed_loopback_headers(&library_pairs("capability"), method, target, "internal");
+            assert_eq!(
+                map.get("x-library-access")
+                    .and_then(|value| value.to_str().ok()),
+                Some("capability"),
+                "{method} {target}"
+            );
+            assert!(map.get("x-tasks-access").is_none(), "{method} {target}");
+            assert!(map.get("x-unlisted").is_none(), "{method} {target}");
+        }
+        for (method, target) in [
+            ("GET", "/apps/release/library/ui/ui/index.html"),
+            ("GET", "/apps/release/tasks/tasks/board"),
+            ("POST", "/apps/release/library/focus"),
+            ("GET", "/apps/dev/7/library/library/documents"),
+        ] {
+            let map =
+                allowed_loopback_headers(&library_pairs("capability"), method, target, "internal");
+            assert!(map.get("x-library-access").is_none(), "{method} {target}");
+        }
+    }
+
+    #[test]
+    fn loopback_headers_forward_future_capability_by_path_convention() {
+        let pairs = vec![
+            ("x-notes-access".to_string(), "token".to_string()),
+            ("x-pty-access".to_string(), "pty".to_string()),
+        ];
+        let map = allowed_loopback_headers(
+            &pairs,
+            "POST",
+            "/apps/release/notes/notes/items",
+            "internal",
+        );
+        assert_eq!(
+            map.get("x-notes-access")
+                .and_then(|value| value.to_str().ok()),
+            Some("token")
+        );
+        assert!(map.get("x-pty-access").is_none());
+        let blocked = allowed_loopback_headers(
+            &pairs,
+            "GET",
+            "/apps/release/notes/ui/index.html",
+            "internal",
+        );
+        assert!(blocked.get("x-notes-access").is_none());
     }
 }

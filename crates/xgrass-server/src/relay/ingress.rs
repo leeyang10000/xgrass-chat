@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use xgrass_relay_protocol::WsFrame;
 use xgrass_relay_protocol::{
-    allows_tasks_access_header, classify_target, is_allowed_api_request, is_allowed_app_request,
+    allows_host_access_header, classify_target, is_allowed_api_request, is_allowed_app_request,
     launch_asset_for_path, validate_target, DataMessage, ErrorCode, HeaderPairs, LaunchAsset,
     RequestKind, RouteClass, TargetError, HEADER_PROOF_HOST, HEADER_PROOF_LABEL, HEADER_PROOF_SNI,
     LAUNCH_CACHE_CONTROL, LAUNCH_CONTENT_TYPE_OPTIONS, LAUNCH_EXCHANGE_PATH, RELAY_ACCESS_HEADER,
@@ -512,9 +512,10 @@ fn collect_allowed_headers(headers: &HeaderMap, allow: &[&str]) -> HeaderPairs {
     pairs
 }
 
-/// Headers forwarded for an authenticated app request. The Tasks capability
-/// header is added only after app session validation and only on the exact
-/// capability routes; everything else keeps the existing app header policy.
+/// Headers forwarded for an authenticated app request. Host capability
+/// headers (`x-{id}-access`) are added only after app session validation and
+/// only on the matching capability tree; everything else keeps the existing
+/// app header policy. New builtins do not need an ingress allow-list entry.
 fn collect_app_request_headers(headers: &HeaderMap, method: &str, raw_target: &str) -> HeaderPairs {
     let mut pairs = collect_allowed_headers(
         headers,
@@ -530,8 +531,13 @@ fn collect_app_request_headers(headers: &HeaderMap, method: &str, raw_target: &s
             "x-xgrass-client",
         ],
     );
-    if allows_tasks_access_header(method, raw_target) {
-        pairs.extend(collect_allowed_headers(headers, &["x-tasks-access"]));
+    for (name, value) in headers.iter() {
+        let lower = name.as_str();
+        if allows_host_access_header(lower, method, raw_target) {
+            if let Some(pair) = header_pair(lower, value) {
+                pairs.push(pair);
+            }
+        }
     }
     pairs
 }
@@ -2540,10 +2546,8 @@ mod tests {
             );
         }
         for (method, target) in [
-            ("POST", "/apps/release/tasks/tasks/board"),
-            ("HEAD", "/apps/release/tasks/tasks/events"),
+            ("POST", "/apps/release/tasks/focus"),
             ("GET", "/apps/release/tasks/ui/ui/index.html"),
-            ("GET", "/apps/release/tasks/tasks/board2"),
             ("GET", "/apps/release/other/tasks/board"),
             ("GET", "/apps/dev/7/tasks/tasks/board"),
             ("GET", "/apps/__launch"),
@@ -2560,5 +2564,73 @@ mod tests {
         let forwarded =
             collect_app_request_headers(&oversized, "GET", "/apps/release/tasks/tasks/board");
         assert!(!forwarded.iter().any(|(name, _)| name == "x-tasks-access"));
+    }
+
+    fn headers_with_library_access(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-library-access", HeaderValue::from_str(value).unwrap());
+        headers.insert(
+            "x-tasks-access",
+            HeaderValue::from_static("tasks-capability"),
+        );
+        headers
+    }
+
+    #[test]
+    fn app_request_headers_forward_library_access_only_on_capability_routes() {
+        let headers = headers_with_library_access("library-capability");
+        for (method, target) in [
+            ("GET", "/apps/release/library/library/documents"),
+            ("POST", "/apps/release/library/library/search"),
+            ("GET", "/apps/release/library/focus?after=4&wait=20000"),
+            ("PUT", "/apps/release/library/library/schema"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(
+                forwarded.iter().any(
+                    |(name, value)| name == "x-library-access" && value == "library-capability"
+                ),
+                "{method} {target}"
+            );
+            assert!(
+                !forwarded.iter().any(|(name, _)| name == "x-tasks-access"),
+                "{method} {target}"
+            );
+        }
+        for (method, target) in [
+            ("GET", "/apps/release/library/ui/ui/index.html"),
+            ("GET", "/apps/release/tasks/tasks/board"),
+            ("POST", "/apps/release/library/focus"),
+            ("GET", "/apps/dev/7/library/library/documents"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(
+                !forwarded.iter().any(|(name, _)| name == "x-library-access"),
+                "{method} {target}"
+            );
+        }
+        let oversized = headers_with_library_access(&"a".repeat(16 * 1024 + 1));
+        let forwarded = collect_app_request_headers(
+            &oversized,
+            "GET",
+            "/apps/release/library/library/documents",
+        );
+        assert!(!forwarded.iter().any(|(name, _)| name == "x-library-access"));
+    }
+
+    #[test]
+    fn app_request_headers_forward_future_capability_by_path_convention() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-notes-access", HeaderValue::from_static("notes-token"));
+        headers.insert("x-pty-access", HeaderValue::from_static("pty-token"));
+        let forwarded =
+            collect_app_request_headers(&headers, "POST", "/apps/release/notes/notes/items");
+        assert!(forwarded
+            .iter()
+            .any(|(name, value)| name == "x-notes-access" && value == "notes-token"));
+        assert!(!forwarded.iter().any(|(name, _)| name == "x-pty-access"));
+        let blocked =
+            collect_app_request_headers(&headers, "GET", "/apps/release/notes/ui/index.html");
+        assert!(!blocked.iter().any(|(name, _)| name == "x-notes-access"));
     }
 }

@@ -262,23 +262,86 @@ pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
     }
 }
 
-/// Exact allow-list for the Tasks capability request header on relayed app
-/// traffic. Callers pass a validated target with any node path prefix already
-/// removed (for example `/apps/release/tasks/tasks/board?x=1`). Only the query
-/// string is ignored; method and path must match exactly.
-pub fn allows_tasks_access_header(method: &str, raw_target: &str) -> bool {
-    if method != "GET" {
-        return false;
+fn classified_apps_path(raw_target: &str) -> Option<&str> {
+    match classify_target(raw_target) {
+        Ok((RouteClass::Apps, path)) => Some(path),
+        _ => None,
     }
-    let Ok((RouteClass::Apps, path)) = classify_target(raw_target) else {
+}
+
+/// Gateway prefixes under `/apps/release/{id}/` that are never a host-capability
+/// API. Tokens must not be forwarded onto static UI, PTY, host settings, or
+/// the inbox. PTY keeps the `ptyAccess` query parameter instead.
+const RESERVED_RELEASE_SEGMENTS: &[&str] = &["ui", "pty", "host", "messages", "focus"];
+
+fn is_capability_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        && !RESERVED_RELEASE_SEGMENTS.contains(&raw)
+}
+
+/// Parse `x-{capability}-access`. Capability ids match builtin app ids:
+/// lowercase `[a-z0-9][a-z0-9_-]{0,63}`, excluding reserved gateway segments.
+pub fn host_access_capability(header: &str) -> Option<&str> {
+    let header = header.trim();
+    if header.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let rest = header.strip_prefix("x-")?.strip_suffix("-access")?;
+    is_capability_id(rest).then_some(rest)
+}
+
+/// Relayed `x-{id}-access` may only accompany the matching host-capability
+/// tree. Callers pass a validated target with any node path prefix already
+/// removed.
+///
+/// Convention (builtin app id == capability name):
+/// - `GET /apps/release/{id}/focus`
+/// - `{METHOD} /apps/release/{id}/{id}/{+rest}`
+///
+/// New host-capability apps follow this layout. The relay does not keep a
+/// per-app route or method list. Dev apps, UI, PTY, host settings and inbox
+/// never receive the header. Host still validates the token for that run.
+pub fn allows_host_access_header(header: &str, method: &str, raw_target: &str) -> bool {
+    let Some(cap) = host_access_capability(header) else {
         return false;
     };
-    matches!(
-        path,
-        "/apps/release/tasks/tasks/board"
-            | "/apps/release/tasks/tasks/events"
-            | "/apps/release/tasks/focus"
-    )
+    let Some(path) = classified_apps_path(raw_target) else {
+        return false;
+    };
+    let Some(rest) = path.strip_prefix("/apps/release/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(app_id) = parts.next() else {
+        return false;
+    };
+    if app_id != cap {
+        return false;
+    }
+    match parts.next() {
+        Some("focus") => method == "GET" && parts.next().is_none(),
+        Some(segment) if segment == cap => parts.next().is_some(),
+        _ => false,
+    }
+}
+
+pub fn allows_tasks_access_header(method: &str, raw_target: &str) -> bool {
+    allows_host_access_header("x-tasks-access", method, raw_target)
+}
+
+pub fn allows_library_access_header(method: &str, raw_target: &str) -> bool {
+    allows_host_access_header("x-library-access", method, raw_target)
+}
+
+pub fn allows_browser_access_header(method: &str, raw_target: &str) -> bool {
+    allows_host_access_header("x-browser-access", method, raw_target)
 }
 
 pub fn path_allows_head(raw_target: &str) -> bool {
@@ -434,49 +497,109 @@ mod tests {
     }
 
     #[test]
-    fn tasks_access_header_is_limited_to_exact_get_capability_routes() {
-        for target in [
-            "/apps/release/tasks/tasks/board",
-            "/apps/release/tasks/tasks/board?limit=20",
-            "/apps/release/tasks/tasks/events",
-            "/apps/release/tasks/tasks/events?since=1",
-            "/apps/release/tasks/focus",
-            "/apps/release/tasks/focus?after=12&wait=20000",
-        ] {
-            assert!(allows_tasks_access_header("GET", target), "{target}");
-        }
-        for (method, target) in [
-            ("POST", "/apps/release/tasks/tasks/board"),
-            ("HEAD", "/apps/release/tasks/tasks/board"),
-            ("OPTIONS", "/apps/release/tasks/tasks/events"),
-            ("GET", "/apps/release/tasks/focusx"),
-            ("GET", "/apps/release/tasks/tasks/board/"),
-            ("GET", "/apps/release/tasks/tasks/board2"),
-            ("GET", "/apps/release/tasks/tasks/boards"),
-            ("GET", "/apps/release/tasks/tasks/events/extra"),
-            ("GET", "/apps/release/tasks/focus/extra"),
-            ("GET", "/apps/release/tasks/ui/ui/index.html"),
-            ("GET", "/apps/release/tasks/tasks/board/app.js"),
-            ("GET", "/apps/release/other/tasks/board"),
-            ("GET", "/apps/release/other/tasks/events"),
-            ("GET", "/apps/release/other/focus"),
-            ("GET", "/apps/release/x/tasks/board"),
-            ("GET", "/apps/release/tasksx/tasks/board"),
-            ("GET", "/apps/dev/7/tasks/tasks/board"),
-            ("GET", "/apps/dev/7/tasks/tasks/events"),
-            ("GET", "/apps/dev/7/tasks/focus"),
-            ("GET", "/apps/__launch"),
-            ("POST", "/apps/__launch/exchange"),
-            ("GET", "/apps/__launch.js"),
-            ("GET", "/api/tasks/12/preview"),
-            ("GET", "/n/xgrass-test/apps/release/tasks/tasks/board"),
-            ("GET", "/apps/release/tasks/tasks/board/../focus"),
-            ("GET", "/apps/release/tasks/tasks/board?x=%25"),
+    fn host_access_header_follows_release_capability_tree() {
+        assert_eq!(host_access_capability("x-notes-access"), Some("notes"));
+        assert_eq!(host_access_capability("x-my_app-access"), Some("my_app"));
+        assert!(host_access_capability("x-pty-access").is_none());
+        assert!(host_access_capability("x-ui-access").is_none());
+        assert!(host_access_capability("x-host-access").is_none());
+        assert!(host_access_capability("x-Library-access").is_none());
+        assert!(host_access_capability("x-access").is_none());
+
+        for (header, method, target) in [
+            (
+                "x-tasks-access",
+                "GET",
+                "/apps/release/tasks/tasks/board?limit=20",
+            ),
+            ("x-tasks-access", "HEAD", "/apps/release/tasks/tasks/events"),
+            ("x-tasks-access", "GET", "/apps/release/tasks/focus?after=1"),
+            (
+                "x-library-access",
+                "POST",
+                "/apps/release/library/library/search",
+            ),
+            (
+                "x-library-access",
+                "PATCH",
+                "/apps/release/library/library/documents/doc-1/metadata",
+            ),
+            (
+                "x-browser-access",
+                "DELETE",
+                "/apps/release/browser/browser/tabs/tab-1",
+            ),
+            (
+                "x-browser-access",
+                "GET",
+                "/apps/release/browser/browser/stream",
+            ),
+            ("x-notes-access", "PUT", "/apps/release/notes/notes/items/a"),
         ] {
             assert!(
-                !allows_tasks_access_header(method, target),
-                "{method} {target}"
+                allows_host_access_header(header, method, target),
+                "{header} {method} {target}"
             );
         }
+        for (header, method, target) in [
+            ("x-tasks-access", "POST", "/apps/release/tasks/focus"),
+            (
+                "x-tasks-access",
+                "GET",
+                "/apps/release/tasks/ui/ui/index.html",
+            ),
+            ("x-tasks-access", "GET", "/apps/release/other/tasks/board"),
+            ("x-tasks-access", "GET", "/apps/release/tasks/tasks"),
+            ("x-library-access", "GET", "/apps/release/library/library"),
+            (
+                "x-library-access",
+                "GET",
+                "/apps/release/library/ui/ui/index.html",
+            ),
+            ("x-library-access", "GET", "/apps/release/tasks/tasks/board"),
+            ("x-pty-access", "GET", "/apps/release/terminal/pty/sessions"),
+            ("x-notes-access", "GET", "/apps/release/notes/host/settings"),
+            ("x-notes-access", "GET", "/apps/dev/7/notes/notes/items"),
+            (
+                "x-notes-access",
+                "GET",
+                "/n/xgrass-test/apps/release/notes/notes/items",
+            ),
+            ("x-browser-access", "GET", "/apps/__launch"),
+            ("x-tasks-access", "GET", "/api/tasks/12/preview"),
+        ] {
+            assert!(
+                !allows_host_access_header(header, method, target),
+                "{header} {method} {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn tasks_library_browser_headers_keep_existing_capability_paths() {
+        assert!(allows_tasks_access_header(
+            "GET",
+            "/apps/release/tasks/tasks/board"
+        ));
+        assert!(allows_library_access_header(
+            "GET",
+            "/apps/release/library/focus"
+        ));
+        assert!(allows_browser_access_header(
+            "POST",
+            "/apps/release/browser/browser/tabs"
+        ));
+        assert!(!allows_tasks_access_header(
+            "GET",
+            "/apps/release/tasks/focus/extra"
+        ));
+        assert!(!allows_library_access_header(
+            "GET",
+            "/apps/dev/7/library/library/documents"
+        ));
+        assert!(!allows_browser_access_header(
+            "GET",
+            "/apps/release/browser/ui/ui/index.html"
+        ));
     }
 }

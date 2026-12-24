@@ -54,8 +54,10 @@ impl HostKind {
 }
 
 /// Kinds of per-run host access capability. PTY keeps its existing
-/// `ptyAccess` parameter; Browser, Library and Tasks prefer URL fragments and
-/// dedicated headers.
+/// `ptyAccess` query parameter. Fragment/header capabilities use the
+/// capability id as the builtin app id:
+/// `# {id}Access` and `x-{id}-access` on `/apps/release/{id}/{id}/…`
+/// plus `GET /apps/release/{id}/focus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessKind {
     Browser,
@@ -85,6 +87,19 @@ impl AccessKind {
             Self::Browser => "x-browser-access",
             Self::Library => "x-library-access",
             Self::Tasks => "x-tasks-access",
+        }
+    }
+}
+
+#[cfg(test)]
+mod access_kind_tests {
+    use super::AccessKind;
+
+    #[test]
+    fn access_tokens_follow_capability_id_convention() {
+        for kind in [AccessKind::Browser, AccessKind::Library, AccessKind::Tasks] {
+            assert_eq!(kind.header_name(), format!("x-{}-access", kind.as_str()));
+            assert_eq!(kind.fragment_key(), format!("{}Access", kind.as_str()));
         }
     }
 }

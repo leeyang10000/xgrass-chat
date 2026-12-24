@@ -121,9 +121,11 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/release/{id}/messages",
             post(message_release).options(preflight),
         )
-        // Host capability routes for built-in Browser / Library apps. These
-        // are registered before the `/ui/{*path}` wildcard so they can never
-        // fall through to static files or service proxies.
+        // Host capability routes. Builtin app id equals the capability name.
+        // Relay forwards `x-{id}-access` for `GET …/focus` and `{METHOD}
+        // …/{id}/{id}/{+rest}` by that convention; register new builtins the
+        // same way. These routes sit before `/ui/{*path}` so they never fall
+        // through to static files or service proxies.
         .route("/apps/release/{id}/focus", get(focus_release))
         .route(
             "/apps/release/{id}/browser/stream",
@@ -2125,10 +2127,18 @@ mod tests {
         ));
         assert!(!is_droppable_browser_overflow(&json!({ "type": "key" })));
         assert!(!is_droppable_browser_overflow(&json!({ "type": "text" })));
-        assert!(!is_droppable_browser_overflow(&json!({ "type": "navigate" })));
-        assert!(!is_droppable_browser_overflow(&json!({ "type": "takeControl" })));
-        assert!(is_allowed_browser_message(&json!({ "type": "takeControl" })));
-        assert!(is_allowed_browser_message(&json!({ "type": "releaseControl" })));
+        assert!(!is_droppable_browser_overflow(
+            &json!({ "type": "navigate" })
+        ));
+        assert!(!is_droppable_browser_overflow(
+            &json!({ "type": "takeControl" })
+        ));
+        assert!(is_allowed_browser_message(
+            &json!({ "type": "takeControl" })
+        ));
+        assert!(is_allowed_browser_message(
+            &json!({ "type": "releaseControl" })
+        ));
     }
 
     fn temp_root(label: &str) -> PathBuf {
