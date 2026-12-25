@@ -70,7 +70,7 @@ jobs:
           fi
 
   mysql:
-    runs-on: [self-hosted, windows]
+    runs-on: [self-hosted]
     timeout-minutes: 45
     env:
       MYSQL_CONTAINER: xgrass-mysql-${{ github.run_id }}-${{ github.run_attempt }}
@@ -80,11 +80,18 @@ jobs:
         shell: bash
     steps:
       - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
         shell: pwsh
         run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -148,8 +155,12 @@ jobs:
         run: docker rm -fv "$MYSQL_CONTAINER" || true
 
   ui:
-    runs-on: [self-hosted, windows]
+    runs-on: [self-hosted]
     steps:
+      - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -170,14 +181,13 @@ jobs:
       - run: pnpm --dir admin test
       - run: pnpm --dir admin build
       - run: node --test scripts/prepare-sidecar.test.mjs scripts/tauri-windows-dev.test.mjs
-      - name: Check shell scripts with Git Bash
-        shell: pwsh
+      - name: Check shell scripts
+        shell: bash
         run: |
-          $bash = Join-Path (git --exec-path) '../../../bin/bash.exe' -Resolve
-          foreach ($script in 'test-relay-edge.sh', 'docker-smoke.sh', 'relay-integration.sh') {
-            & $bash -n "scripts/$script"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          set -euo pipefail
+          for script in test-relay-edge.sh docker-smoke.sh relay-integration.sh; do
+            bash -n "scripts/$script"
+          done
       - run: node --test built-in-apps/library/app/ui/lib.test.mjs built-in-apps/browser/app/ui/lib.test.mjs built-in-apps/tasks/app/ui/lib.test.mjs
 
   android:
@@ -222,13 +232,14 @@ jobs:
           if-no-files-found: error
 
   docker:
-    runs-on: [self-hosted, windows]
+    runs-on: [self-hosted]
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
     steps:
       - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
         shell: pwsh
         run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
       - uses: actions/checkout@v4

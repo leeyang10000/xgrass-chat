@@ -1,5 +1,5 @@
 name: Deploy over SSH
-description: Run a Bash deployment on a fingerprint-pinned host from Git for Windows
+description: Run a Bash deployment on a fingerprint-pinned host from a self-hosted runner
 inputs:
   host:
     description: SSH host
