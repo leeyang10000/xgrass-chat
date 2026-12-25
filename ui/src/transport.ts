@@ -23,6 +23,7 @@ import type {
   SettingsInput,
   SettingsView,
   TaskPreviewPayload,
+  TaskPreviewTurnPayload,
   WorkerModelRef,
   WorkspaceEntry,
   WorkspaceMention,
@@ -1032,8 +1033,33 @@ export const transport = {
   },
 
   /** Metadata plus the child transcript for one dispatched task overlay. */
-  async taskPreview(taskId: number): Promise<TaskPreviewPayload> {
-    return requestJson<TaskPreviewPayload>(`/api/tasks/${taskId}/preview`);
+  async taskPreview(
+    taskId: number,
+    options: TransportRequestOptions & { view?: "meta" | "full" | "outline" } = {},
+  ): Promise<TaskPreviewPayload> {
+    const query =
+      options.view === "meta"
+        ? "?view=meta"
+        : options.view === "outline"
+          ? "?view=outline"
+          : options.view === "full"
+            ? "?view=full"
+            : "";
+    return requestJson<TaskPreviewPayload>(`/api/tasks/${taskId}/preview${query}`, {
+      signal: options.signal,
+    });
+  },
+
+  /** Tool bodies for one collapsed process row, keyed by outline `seq`. */
+  async taskPreviewTurn(
+    taskId: number,
+    seq: number,
+    options: TransportRequestOptions = {},
+  ): Promise<TaskPreviewTurnPayload> {
+    return requestJson<TaskPreviewTurnPayload>(
+      `/api/tasks/${taskId}/preview?view=turn&seq=${seq}`,
+      { signal: options.signal },
+    );
   },
 
   /** One knowledge-base page for the citation reader. */

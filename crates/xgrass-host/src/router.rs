@@ -1355,8 +1355,30 @@ struct KbPageQuery {
     page: u32,
 }
 
-async fn task_preview(State(state): State<HostState>, Path(id): Path<i64>) -> impl IntoResponse {
-    match state.service.task_preview(id) {
+#[derive(Debug, Deserialize)]
+struct TaskPreviewQuery {
+    view: Option<String>,
+    seq: Option<u64>,
+}
+
+async fn task_preview(
+    State(state): State<HostState>,
+    Path(id): Path<i64>,
+    Query(query): Query<TaskPreviewQuery>,
+) -> impl IntoResponse {
+    let service = Arc::clone(&state.service);
+    let result = tokio::task::spawn_blocking(move || match query.view.as_deref() {
+        Some("turn") => {
+            let seq = query.seq.ok_or_else(|| "seq is required".to_string())?;
+            service.task_preview_turn(id, seq)
+        }
+        Some("meta") => service.task_preview_view(id, true),
+        Some("outline") => service.task_preview_view(id, false),
+        _ => service.task_preview(id),
+    })
+    .await
+    .unwrap_or_else(|_| Err("task preview task failed".into()));
+    match result {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

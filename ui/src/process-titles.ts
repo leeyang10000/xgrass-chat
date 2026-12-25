@@ -6,7 +6,7 @@
  */
 import { toolPresentation } from "./format.ts";
 import type { Translator } from "./locale/translate.ts";
-import type { Step, ToolStep } from "./types";
+import type { ProcessCountBuckets, Step, ToolStep } from "./types";
 
 export type ProcessKind =
   | "thinking"
@@ -281,20 +281,29 @@ const COUNT_ORDER: CountBucket[] = [
   "tools",
 ];
 
+/** Format stored overlay buckets the same way live steps are counted. */
+export function formatCountBuckets(
+  buckets: ProcessCountBuckets | undefined,
+  t: Translator,
+): string {
+  if (!buckets) return "";
+  const parts = COUNT_ORDER.filter((bucket) => (buckets[bucket] ?? 0) > 0).map(
+    (bucket) => t(`counts.${bucket}`, { count: buckets[bucket] ?? 0 }),
+  );
+  if (parts.length === 0) return "";
+  return `${t("counts.prefix")} ${parts.join(t("counts.separator"))}`;
+}
+
 /** Per-bucket step counts in display order, skipping empty buckets. */
 export function processCounts(
   steps: Step[],
   t: Translator,
 ): string {
-  const counts = new Map<CountBucket, number>();
+  const counts: ProcessCountBuckets = {};
   for (const step of steps) {
     const bucket = COUNT_BUCKET[processKind(step)];
     if (bucket === null) continue;
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+    counts[bucket] = (counts[bucket] ?? 0) + 1;
   }
-  const parts = COUNT_ORDER.filter((bucket) => (counts.get(bucket) ?? 0) > 0).map(
-    (bucket) => t(`counts.${bucket}`, { count: counts.get(bucket) ?? 0 }),
-  );
-  if (parts.length === 0) return "";
-  return `${t("counts.prefix")} ${parts.join(t("counts.separator"))}`;
+  return formatCountBuckets(counts, t);
 }

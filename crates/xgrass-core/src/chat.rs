@@ -460,6 +460,8 @@ struct Inner {
     /// App messages drained for the in-flight lead turn; attached to that
     /// turn's assistant row and emitted as `AppMessage` events.
     pending_app_messages: Mutex<Vec<AppMessageRecord>>,
+    /// Child-session transcript cache for task overlay opens.
+    preview_cache: crate::task_preview::TaskPreviewCache,
 }
 
 impl Inner {
@@ -475,6 +477,12 @@ impl Clone for ChatService {
             inner: Arc::clone(&self.inner),
         }
     }
+}
+
+enum PreviewTranscript {
+    Meta,
+    Outline,
+    Full,
 }
 
 impl ChatService {
@@ -612,6 +620,7 @@ impl ChatService {
                 cua,
                 apps,
                 pending_app_messages: Mutex::new(Vec::new()),
+                preview_cache: crate::task_preview::TaskPreviewCache::new(),
             }),
         };
         service.publish_host_settings();
@@ -1783,8 +1792,31 @@ impl ChatService {
     }
 
     /// Metadata plus the child transcript for one dispatched task. The main
-    /// history never embeds child JSONL; the overlay asks for this on open.
+    /// history never embeds child JSONL; Android still uses this default
+    /// (full tool bodies). The desktop overlay asks for outline then turns.
     pub fn task_preview(&self, task_id: i64) -> Result<Value, String> {
+        self.task_preview_body(task_id, PreviewTranscript::Full)
+    }
+
+    /// `meta_only` skips the child session log so the overlay can paint
+    /// task/class fields before the transcript is ready. Otherwise this is the
+    /// outline: replies, process-count buckets and summary, no tool bodies.
+    pub fn task_preview_view(&self, task_id: i64, meta_only: bool) -> Result<Value, String> {
+        self.task_preview_body(
+            task_id,
+            if meta_only {
+                PreviewTranscript::Meta
+            } else {
+                PreviewTranscript::Outline
+            },
+        )
+    }
+
+    fn task_preview_body(
+        &self,
+        task_id: i64,
+        transcript: PreviewTranscript,
+    ) -> Result<Value, String> {
         let task: TaskRecord = self.inner.classes.get_task(task_id)?;
         // Instances and classes may have been deleted while task history stays
         // readable; use a tombstone view instead of failing the overlay.
@@ -1817,35 +1849,23 @@ impl ChatService {
             });
         let mut messages = Value::Array(Vec::new());
         let mut summary = Value::Null;
-        if let Some(session_id) = task.session_id.as_deref() {
-            let runtime = self.inner.runtime.read().expect("runtime lock");
-            let store = SessionStoreConfig::new(runtime.config.data_dir.join("sessions"));
-            let cwd = runtime.config.workdir.to_string_lossy().into_owned();
-            if let Ok((_header, events)) = read_session_events(&store, Some(&cwd), session_id) {
-                let payload = crate::history::build_latest(&events, &[]);
-                messages = payload
-                    .get("messages")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Array(Vec::new()));
-                if let Some(event) = events
-                    .iter()
-                    .rev()
-                    .find(|event| event.kind == "subagent/summary")
-                {
-                    summary = event.data.clone();
-                }
-                if let Some(object) = summary.as_object_mut() {
-                    let has_citations = object
-                        .get("citations")
-                        .and_then(Value::as_array)
-                        .is_some_and(|citations| !citations.is_empty());
-                    if !has_citations {
-                        let citations = crate::history::harvest_citations(&events);
-                        if !citations.is_empty() {
-                            object.insert("citations".into(), json!(citations));
-                        }
+        if !matches!(transcript, PreviewTranscript::Meta) {
+            if let Some(session_id) = task.session_id.as_deref() {
+                let (store, cwd) = {
+                    let runtime = self.inner.runtime.read().expect("runtime lock");
+                    (
+                        SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+                        runtime.config.workdir.to_string_lossy().into_owned(),
+                    )
+                };
+                let loaded = match transcript {
+                    PreviewTranscript::Full => {
+                        self.inner.preview_cache.load_full(&store, &cwd, session_id)
                     }
-                }
+                    _ => self.inner.preview_cache.load(&store, &cwd, session_id),
+                };
+                messages = loaded.messages;
+                summary = loaded.summary;
             }
         }
         let pending = self.inner.subagent_questions.snapshot().filter(|pending| {
@@ -1865,6 +1885,30 @@ impl ChatService {
             });
         }
         Ok(payload)
+    }
+
+    /// One collapsed process row's tool bodies, keyed by the outline `seq`.
+    pub fn task_preview_turn(&self, task_id: i64, seq: u64) -> Result<Value, String> {
+        let task: TaskRecord = self.inner.classes.get_task(task_id)?;
+        let Some(session_id) = task.session_id.as_deref() else {
+            return Err("task has no child session".into());
+        };
+        let (store, cwd) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+                runtime.config.workdir.to_string_lossy().into_owned(),
+            )
+        };
+        self.inner
+            .preview_cache
+            .load_turn(&store, &cwd, session_id, seq)
+            .ok_or_else(|| format!("process row {seq} was not found"))
+    }
+
+    #[cfg(test)]
+    fn task_preview_parse_count(&self) -> usize {
+        self.inner.preview_cache.parse_count()
     }
 
     pub fn attachment_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -3493,7 +3537,13 @@ pub(crate) fn assemble_worker_pipeline(
     // Attachment inspection is always on: the lead prompt and worker prompt
     // both tell the model to `read` / `read_image` uploaded files, even when
     // the routed model is classified as text-only.
-    for mandatory in ["ask_user_question", "summary", "promote", "read", "read_image"] {
+    for mandatory in [
+        "ask_user_question",
+        "summary",
+        "promote",
+        "read",
+        "read_image",
+    ] {
         allowed.insert(mandatory.to_string());
     }
     pipeline.retain_static(&allowed);
@@ -6540,15 +6590,8 @@ mod tests {
                 data: jpg.clone(),
             },
         ];
-        let message = build_user_message(
-            &config,
-            "看看这个",
-            &attachments,
-            &[],
-            false,
-            "direct",
-        )
-        .unwrap();
+        let message =
+            build_user_message(&config, "看看这个", &attachments, &[], false, "direct").unwrap();
 
         let images: Vec<&AttachmentRef> = message
             .content()
@@ -6580,15 +6623,8 @@ mod tests {
 
         // Direct inlines even when the catalog would have marked the model
         // text-only: the user setting is the source of truth.
-        let still_direct = build_user_message(
-            &config,
-            "看看这个",
-            &attachments,
-            &[],
-            false,
-            "direct",
-        )
-        .unwrap();
+        let still_direct =
+            build_user_message(&config, "看看这个", &attachments, &[], false, "direct").unwrap();
         assert!(still_direct
             .content()
             .iter()
@@ -9083,22 +9119,8 @@ mod tests {
         // A patch without the field keeps the stored choice.
         let saved = service
             .save_appearance(
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
@@ -10899,6 +10921,7 @@ mod tests {
             .classes
             .set_task_session(task.id, session_id)
             .unwrap();
+        let parsed = service.task_preview_parse_count();
         let preview = service.task_preview(task.id).unwrap();
         assert_eq!(preview["messages"].as_array().unwrap().len(), 2);
         assert_eq!(preview["messages"][0]["role"], "user");
@@ -10910,6 +10933,236 @@ mod tests {
         );
         assert_eq!(preview["summary"]["summary"], "All done [1]");
         assert_eq!(preview["summary"]["citations"][0]["url"], "https://a.test");
+        assert_eq!(service.task_preview_parse_count(), parsed + 1);
+
+        let meta = service.task_preview_view(task.id, true).unwrap();
+        assert_eq!(meta["task"]["id"], task.id);
+        assert_eq!(meta["subAgent"]["name"], "agent-1");
+        assert!(meta["messages"].as_array().unwrap().is_empty());
+        assert!(meta["summary"].is_null());
+        assert_eq!(service.task_preview_parse_count(), parsed + 1);
+
+        let cached = service.task_preview(task.id).unwrap();
+        assert_eq!(cached["summary"]["citations"][0]["url"], "https://a.test");
+        assert_eq!(service.task_preview_parse_count(), parsed + 1);
+
+        {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            let mut session = service
+                .open_session(&runtime.config, session_id)
+                .expect("child session");
+            session
+                .append(
+                    "subagent/summary",
+                    json!({ "title": "Updated", "summary": "Still done [1]", "files": [] }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+        }
+        let refreshed = service.task_preview(task.id).unwrap();
+        assert_eq!(refreshed["summary"]["summary"], "Still done [1]");
+        assert_eq!(service.task_preview_parse_count(), parsed + 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_preview_times_a_long_child_log_and_skips_reread_on_cache_hit() {
+        let (service, root) = test_service("task-preview-timing").await;
+        let class = service
+            .inner
+            .classes
+            .create_class(
+                "worker",
+                "general",
+                "prompt",
+                Vec::new(),
+                vec!["read".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "inspect the tree", None)
+            .unwrap();
+        let session_id = "child-task-preview-timing";
+        {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            let mut session = service
+                .open_session(&runtime.config, session_id)
+                .expect("child session");
+            for index in 0..80 {
+                session
+                    .append_surface(
+                        "user/message",
+                        serde_json::to_value(Message::user(format!("round {index}"))).unwrap(),
+                        SurfaceOp::Append,
+                    )
+                    .unwrap();
+                session
+                    .append_surface(
+                        "assistant/message",
+                        json!({
+                            "stopReason": "stop",
+                            "message": Message::assistant(
+                                vec![ContentBlock::text(format!("reply {index}"))],
+                                "worker",
+                                "model",
+                            ),
+                        }),
+                        SurfaceOp::Append,
+                    )
+                    .unwrap();
+            }
+            session
+                .append(
+                    "subagent/summary",
+                    json!({ "title": "Report", "summary": "80 rounds", "files": [] }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+        }
+        service
+            .inner
+            .classes
+            .set_task_session(task.id, session_id)
+            .unwrap();
+
+        let meta_started = Instant::now();
+        let meta = service.task_preview_view(task.id, true).unwrap();
+        let meta_ms = meta_started.elapsed().as_secs_f64() * 1000.0;
+        assert!(meta["messages"].as_array().unwrap().is_empty());
+        assert_eq!(service.task_preview_parse_count(), 0);
+
+        let first_started = Instant::now();
+        let first = service.task_preview_view(task.id, false).unwrap();
+        let first_ms = first_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first["messages"].as_array().unwrap().len(), 20);
+        assert_eq!(first["summary"]["summary"], "80 rounds");
+        assert_eq!(service.task_preview_parse_count(), 1);
+
+        let second_started = Instant::now();
+        let second = service.task_preview_view(task.id, false).unwrap();
+        let second_ms = second_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(second["summary"]["summary"], "80 rounds");
+        assert_eq!(service.task_preview_parse_count(), 1);
+        eprintln!(
+            "task_preview timing meta={meta_ms:.2}ms first={first_ms:.2}ms cached={second_ms:.2}ms"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_preview_outline_omits_tool_bodies_until_turn_reload() {
+        let (service, root) = test_service("task-preview-outline").await;
+        let class = service
+            .inner
+            .classes
+            .create_class(
+                "worker",
+                "general",
+                "prompt",
+                Vec::new(),
+                vec!["bash".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "run a command", None)
+            .unwrap();
+        let session_id = "child-task-preview-outline";
+        {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            let mut session = service
+                .open_session(&runtime.config, session_id)
+                .expect("child session");
+            session
+                .append_surface(
+                    "user/message",
+                    serde_json::to_value(Message::user("go")).unwrap(),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+            session
+                .append_surface(
+                    "assistant/message",
+                    json!({
+                        "stopReason": "stop",
+                        "message": Message::assistant(
+                            vec![
+                                ContentBlock::reasoning("plan"),
+                                ContentBlock::ToolCall {
+                                    id: "t1".into(),
+                                    name: "bash".into(),
+                                    arguments: "{\"cmd\":\"secret\"}".into(),
+                                },
+                                ContentBlock::text("done"),
+                            ],
+                            "worker",
+                            "model",
+                        ),
+                    }),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+            session
+                .append(
+                    "tool/result",
+                    json!({
+                        "message": Message::tool_result(
+                            "t1",
+                            vec![ContentBlock::text("SECRET OUTPUT")],
+                            false,
+                        ),
+                    }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+            session
+                .append(
+                    "subagent/summary",
+                    json!({ "title": "Report", "summary": "All done", "files": [] }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+        }
+        service
+            .inner
+            .classes
+            .set_task_session(task.id, session_id)
+            .unwrap();
+
+        let outline = service.task_preview_view(task.id, false).unwrap();
+        assert_eq!(outline["messages"][1]["text"], "done");
+        assert_eq!(outline["messages"][1]["tools"], json!([]));
+        assert_eq!(outline["messages"][1]["process"]["commands"], 1);
+        assert_eq!(outline["messages"][1]["process"]["thoughts"], 1);
+        assert_eq!(outline["messages"][1]["process"]["pending"], true);
+        assert_eq!(outline["summary"]["summary"], "All done");
+        let encoded = serde_json::to_string(&outline["messages"]).unwrap();
+        assert!(!encoded.contains("SECRET OUTPUT"));
+        assert!(!encoded.contains("secret"));
+
+        let seq = outline["messages"][1]["seq"].as_u64().unwrap();
+        let turn = service.task_preview_turn(task.id, seq).unwrap();
+        assert_eq!(turn["seq"], seq);
+        assert_eq!(turn["tools"][0]["content"], "SECRET OUTPUT");
+        assert_eq!(turn["thinking"], "plan");
+
+        let full = service.task_preview(task.id).unwrap();
+        assert_eq!(full["messages"][1]["tools"][0]["content"], "SECRET OUTPUT");
         let _ = std::fs::remove_dir_all(root);
     }
 

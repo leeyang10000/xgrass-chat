@@ -424,8 +424,8 @@ pub struct LiveSnapshot {
 impl LiveSnapshot {
     /// Wire frame for the first SSE message: `{ "type": "live-snapshot", ... }`.
     pub fn to_json(&self) -> String {
-        let mut value = serde_json::to_value(self)
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let mut value =
+            serde_json::to_value(self).unwrap_or_else(|_| Value::Object(Default::default()));
         if let Some(object) = value.as_object_mut() {
             object.insert("type".into(), Value::String("live-snapshot".into()));
         }
@@ -500,7 +500,10 @@ impl LiveMirrorState {
                 tool_name,
                 args,
             } => {
-                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| &t.tool_call_id == tool_call_id)
                 {
                     tool.tool_name = tool_name.clone();
                     tool.args = args.clone();
@@ -523,7 +526,10 @@ impl LiveMirrorState {
                 args,
                 text,
             } => {
-                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| &t.tool_call_id == tool_call_id)
                 {
                     tool.tool_name = tool_name.clone();
                     if !args.is_null() {
@@ -541,7 +547,10 @@ impl LiveMirrorState {
             } => {
                 // Argument streaming is not rendered as its own row; keep an
                 // existing mirrored entry's name fresh if one was opened.
-                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| &t.tool_call_id == tool_call_id)
                 {
                     if tool.tool_name.is_empty() {
                         tool.tool_name = tool_name.clone();
@@ -558,7 +567,10 @@ impl LiveMirrorState {
                 is_error,
                 details,
             } => {
-                if let Some(tool) = self.tools.iter_mut().find(|t| &t.tool_call_id == tool_call_id)
+                if let Some(tool) = self
+                    .tools
+                    .iter_mut()
+                    .find(|t| &t.tool_call_id == tool_call_id)
                 {
                     tool.tool_name = tool_name.clone();
                     tool.content = content.clone();
@@ -702,10 +714,7 @@ impl ChatEventBus {
             .snapshot()
     }
 
-    pub fn send(
-        &self,
-        event: ChatEvent,
-    ) -> Result<usize, broadcast::error::SendError<ChatEvent>> {
+    pub fn send(&self, event: ChatEvent) -> Result<usize, broadcast::error::SendError<ChatEvent>> {
         let mut live = self.live.lock().expect("chat event live mirror lock");
         live.apply(&event);
         let result = self.sender.send(event);
@@ -953,8 +962,10 @@ mod tests {
             delta: "think ".into(),
         })
         .unwrap();
-        bus.send(ChatEvent::TextDelta { delta: "hel".into() })
-            .unwrap();
+        bus.send(ChatEvent::TextDelta {
+            delta: "hel".into(),
+        })
+        .unwrap();
         bus.send(ChatEvent::TextDelta { delta: "lo".into() })
             .unwrap();
         let (mut late, snapshot) = bus.subscribe_with_snapshot();

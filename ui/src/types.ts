@@ -620,10 +620,14 @@ export type HistoryItem =
     }
   | {
       role: "assistant";
+      /** Child-session event seq; used to load one process row. */
+      seq?: number;
       text: string;
       thinking: string;
       timestamp: number;
       tools: HistoryTool[];
+      /** Collapsed process-row buckets when tool bodies were omitted. */
+      process?: ProcessCountBuckets & { pending?: boolean };
       stopReason: string;
       error?: string | null;
       usage?: HistoryUsage | null;
@@ -1114,6 +1118,13 @@ export interface TaskPreviewPayload {
   pendingQuestion?: TaskPreviewQuestion;
 }
 
+/** One expanded process row from `GET /api/tasks/{id}/preview?view=turn`. */
+export interface TaskPreviewTurnPayload {
+  seq: number;
+  thinking: string;
+  tools: HistoryTool[];
+}
+
 /** One file declared by `present`; the turn tail shows it as a card. */
 export interface PresentedFile {
   /** Absolute path of the existing file. */
@@ -1228,6 +1239,14 @@ export interface TextBlock {
 /** Interleaved process and reply blocks of one assistant turn. */
 export type TurnBlock = ProcessBlock | TextBlock;
 
+export interface ProcessCountBuckets {
+  commands?: number;
+  edits?: number;
+  thoughts?: number;
+  reads?: number;
+  tools?: number;
+}
+
 export interface AssistantEntry {
   kind: "assistant";
   id: string;
@@ -1257,6 +1276,12 @@ export interface AssistantEntry {
   finalized: boolean;
   turnCount?: number;
   metrics?: AssistantMetrics;
+  /** Outline buckets shown on the collapsed process row before tools load. */
+  processCounts?: ProcessCountBuckets;
+  /** Tool bodies for these seqs have not been fetched yet. */
+  processPending?: boolean;
+  /** Child-session seqs that fill this row when the process header expands. */
+  processSeqs?: number[];
 }
 
 export type Entry = UserEntry | ReminderEntry | CompactEntry | AssistantEntry;

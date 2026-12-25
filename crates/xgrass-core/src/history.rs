@@ -15,6 +15,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Replay the usage stamped on a worker-report parent row. The record keeps
 /// the child's aggregated snake_case buckets plus the wall duration.
 fn task_usage_view(value: &Value) -> Option<UsageView> {
@@ -186,6 +190,9 @@ enum TranscriptItem {
         summary: String,
     },
     Assistant {
+        /// Session event seq; the overlay uses it to load one process row.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        seq: u64,
         text: String,
         thinking: String,
         timestamp: i64,
@@ -212,7 +219,79 @@ enum TranscriptItem {
         /// `AppMessageCard`; absent in older histories.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         app_messages: Vec<AppMessageRecord>,
+        /// Collapsed process-row buckets. Present on task-preview outlines so
+        /// the overlay can paint “已完成 + N 条命令” before tools load.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process: Option<ProcessCounts>,
     },
+}
+
+/// Tool-name buckets that match `processCounts` in the desktop UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessCounts {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub commands: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edits: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub thoughts: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub reads: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tools: u64,
+    /// True when tool bodies were omitted and can be fetched by `seq`.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pending: bool,
+}
+
+impl ProcessCounts {
+    fn is_empty(&self) -> bool {
+        self.commands == 0
+            && self.edits == 0
+            && self.thoughts == 0
+            && self.reads == 0
+            && self.tools == 0
+    }
+
+    fn add_tool(&mut self, name: &str) {
+        match process_bucket(name) {
+            ProcessBucket::Commands => self.commands += 1,
+            ProcessBucket::Edits => self.edits += 1,
+            ProcessBucket::Reads => self.reads += 1,
+            ProcessBucket::Tools => self.tools += 1,
+        }
+    }
+
+    fn add_thought(&mut self) {
+        self.thoughts += 1;
+    }
+}
+
+enum ProcessBucket {
+    Commands,
+    Edits,
+    Reads,
+    Tools,
+}
+
+fn process_bucket(name: &str) -> ProcessBucket {
+    if name == "read" || name == "read_image" {
+        return ProcessBucket::Reads;
+    }
+    if name == "write" || name == "edit" || name == "apply_patch" {
+        return ProcessBucket::Edits;
+    }
+    if name == "bash"
+        || name == "powershell"
+        || name == "pwsh"
+        || name == "exec_command"
+        || name == "write_stdin"
+        || name.starts_with("terminal_")
+    {
+        return ProcessBucket::Commands;
+    }
+    ProcessBucket::Tools
 }
 
 /// Rounds of chat per lazy-history page. A round is one human prompt plus the
@@ -358,6 +437,284 @@ pub fn build_latest(
         "hasMore": page.has_more,
         "beforeSeq": page.before_seq,
     })
+}
+
+/// Child-session overlay outline: last [`HISTORY_PAGE`] rounds plus the newest
+/// worker summary. Assistant rows keep final replies and process-count buckets,
+/// not tool bodies. The overlay paints this first, then loads one process row.
+pub fn build_task_preview(events: &[xgrass_harness::session::SessionEvent]) -> (Value, Value) {
+    let page = latest_page(events);
+    let messages = json!(transcript_outline(events, &page.surface));
+    (messages, preview_summary(events))
+}
+
+/// Default `/preview` payload for clients that still need tool bodies (Android).
+pub fn build_task_preview_full(events: &[xgrass_harness::session::SessionEvent]) -> (Value, Value) {
+    let page = latest_page(events);
+    let messages = json!(transcript_items(events, &page.surface));
+    (messages, preview_summary(events))
+}
+
+/// One expanded process row: thinking plus tool calls/results for `seq`.
+pub fn build_task_preview_turn(
+    events: &[xgrass_harness::session::SessionEvent],
+    seq: u64,
+) -> Option<Value> {
+    let surface = turn_surface(events, seq)?;
+    let items = transcript_items(events, &surface);
+    let item = items.into_iter().find(|item| match item {
+        TranscriptItem::Assistant { seq: item_seq, .. } => *item_seq == seq,
+        _ => false,
+    })?;
+    match item {
+        TranscriptItem::Assistant {
+            seq,
+            thinking,
+            tools,
+            ..
+        } => Some(json!({
+            "seq": seq,
+            "thinking": thinking,
+            "tools": tools,
+        })),
+        _ => None,
+    }
+}
+
+fn preview_summary(events: &[xgrass_harness::session::SessionEvent]) -> Value {
+    let mut summary = Value::Null;
+    if let Some(event) = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "subagent/summary")
+    {
+        summary = event.data.clone();
+    }
+    if let Some(object) = summary.as_object_mut() {
+        let has_citations = object
+            .get("citations")
+            .and_then(Value::as_array)
+            .is_some_and(|citations| !citations.is_empty());
+        if !has_citations {
+            let citations = harvest_citations(events);
+            if !citations.is_empty() {
+                object.insert("citations".into(), json!(citations));
+            }
+        }
+    }
+    summary
+}
+
+fn turn_surface(events: &[xgrass_harness::session::SessionEvent], seq: u64) -> Option<Vec<u64>> {
+    let start = events.iter().position(|event| event.seq == seq)?;
+    if events[start].kind != "assistant/message" {
+        return None;
+    }
+    let mut surface = vec![seq];
+    for event in events.iter().skip(start + 1) {
+        if event.kind == "assistant/message" || is_human_user(event) {
+            break;
+        }
+        if event.kind == "tool/result" {
+            surface.push(event.seq);
+        }
+    }
+    Some(surface)
+}
+
+fn transcript_outline(
+    events: &[xgrass_harness::session::SessionEvent],
+    surface: &[u64],
+) -> Vec<TranscriptItem> {
+    let mut items: Vec<TranscriptItem> = Vec::new();
+    let mut last_round_assistant: Option<usize> = None;
+    let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
+    let first_surface = surface.iter().min().copied();
+    let page_end = surface
+        .iter()
+        .max()
+        .copied()
+        .map(|max_seq| {
+            events
+                .iter()
+                .filter(|event| event.seq > max_seq && is_human_user(event))
+                .map(|event| event.seq)
+                .min()
+                .unwrap_or(u64::MAX)
+        })
+        .unwrap_or(u64::MAX);
+    let summary_in_page = |seq: u64| match first_surface {
+        Some(start) => seq >= start && seq < page_end,
+        None => true,
+    };
+
+    for event in events {
+        if is_human_user(event) {
+            last_round_assistant = None;
+        }
+        if event.kind == "subagent/summary" {
+            if !summary_in_page(event.seq) {
+                continue;
+            }
+            let Some(summary) = worker_summary_view(&event.data) else {
+                continue;
+            };
+            if let Some(index) = last_round_assistant {
+                if let Some(TranscriptItem::Assistant { worker_summary, .. }) = items.get_mut(index)
+                {
+                    *worker_summary = Some(summary);
+                    continue;
+                }
+            }
+            items.push(TranscriptItem::Assistant {
+                seq: event.seq,
+                text: String::new(),
+                thinking: String::new(),
+                timestamp: event.time,
+                tools: Vec::new(),
+                stop_reason: "stop".into(),
+                error: None,
+                usage: None,
+                task_report: None,
+                workspace_changes: None,
+                worker_summary: Some(summary),
+                app_messages: Vec::new(),
+                process: None,
+            });
+            last_round_assistant = Some(items.len() - 1);
+            continue;
+        }
+        if !surface_set.contains(&event.seq) {
+            continue;
+        }
+        match event.kind.as_str() {
+            "user/message" => {
+                let Ok(message) = serde_json::from_value::<Message>(event.data.clone()) else {
+                    continue;
+                };
+                let Message::User {
+                    content, source, ..
+                } = message
+                else {
+                    continue;
+                };
+                if source.kind != "user" {
+                    continue;
+                }
+                let (text, attachments) = split_attachments(&content);
+                let reminder = parse_reminder(&text);
+                items.push(TranscriptItem::User {
+                    text,
+                    timestamp: event.time,
+                    attachments,
+                    reminder,
+                    plan: source
+                        .extra
+                        .get("plan")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+            "assistant/message" => {
+                let Some((text, mut process)) = outline_from_assistant(&event.data) else {
+                    continue;
+                };
+                if !process.is_empty() {
+                    process.pending = true;
+                }
+                let stop_reason = event
+                    .data
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stop")
+                    .to_string();
+                let usage = event
+                    .data
+                    .get("usage")
+                    .and_then(|usage| {
+                        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
+                            .ok()
+                    })
+                    .map(|usage| {
+                        let total = usage
+                            .total_tokens
+                            .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
+                        UsageView {
+                            input_tokens: usage.input_tokens,
+                            cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
+                            cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
+                            total_tokens: total,
+                            output_tokens: usage.output_tokens,
+                            provider: None,
+                            model: None,
+                            first_token_ms: None,
+                            decode_ms: None,
+                            duration_ms: None,
+                        }
+                    });
+                items.push(TranscriptItem::Assistant {
+                    seq: event.seq,
+                    text,
+                    thinking: String::new(),
+                    timestamp: event.time,
+                    tools: Vec::new(),
+                    stop_reason,
+                    error: None,
+                    usage,
+                    task_report: event.data.get("taskReport").cloned(),
+                    workspace_changes: event
+                        .data
+                        .get("workspaceChanges")
+                        .filter(|value| !value.is_null())
+                        .cloned(),
+                    worker_summary: None,
+                    app_messages: Vec::new(),
+                    process: if process.is_empty() {
+                        None
+                    } else {
+                        Some(process)
+                    },
+                });
+                last_round_assistant = Some(items.len() - 1);
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+fn outline_from_assistant(data: &Value) -> Option<(String, ProcessCounts)> {
+    let content = data
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)?;
+    let mut text = String::new();
+    let mut process = ProcessCounts::default();
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(value) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(value);
+                }
+            }
+            Some("reasoning") => {
+                if block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+                {
+                    process.add_thought();
+                }
+            }
+            Some("tool-call") => {
+                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                    process.add_tool(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((text, process))
 }
 
 /// One older page rebuilt from the raw log, never from the current surface
@@ -510,6 +867,7 @@ fn transcript_items(
             // child log with only a prompt); synthesize a summary-only row so
             // the report is never lost.
             items.push(TranscriptItem::Assistant {
+                seq: event.seq,
                 text: String::new(),
                 thinking: String::new(),
                 timestamp: event.time,
@@ -521,6 +879,7 @@ fn transcript_items(
                 workspace_changes: None,
                 worker_summary: Some(summary),
                 app_messages: Vec::new(),
+                process: None,
             });
             let index = items.len() - 1;
             last_round_assistant = Some(index);
@@ -674,6 +1033,7 @@ fn transcript_items(
                     .unwrap_or("stop")
                     .to_string();
                 items.push(TranscriptItem::Assistant {
+                    seq: event.seq,
                     text,
                     thinking,
                     timestamp: event.time,
@@ -689,6 +1049,7 @@ fn transcript_items(
                         .cloned(),
                     worker_summary: None,
                     app_messages: Vec::new(),
+                    process: None,
                 });
                 let index = items.len() - 1;
                 if turn > 0 {
@@ -778,6 +1139,7 @@ fn transcript_items(
         };
         if target.is_none() && summary_in_page(event.seq) {
             items.push(TranscriptItem::Assistant {
+                seq: event.seq,
                 text: String::new(),
                 thinking: String::new(),
                 timestamp: event.time,
@@ -789,6 +1151,7 @@ fn transcript_items(
                 workspace_changes: None,
                 worker_summary: None,
                 app_messages: Vec::new(),
+                process: None,
             });
             let index = items.len() - 1;
             if let Some(turn) = turn {
@@ -1012,9 +1375,7 @@ fn subagent_tool(value: &Value) -> Option<Value> {
     }
 }
 
-pub(crate) fn split_attachments(
-    content: &[ContentBlock],
-) -> (String, Vec<AttachmentRef>) {
+pub(crate) fn split_attachments(content: &[ContentBlock]) -> (String, Vec<AttachmentRef>) {
     let mut text = String::new();
     let mut attachments = Vec::new();
     for block in content {
@@ -1894,6 +2255,81 @@ mod tests {
         assert_eq!(built["hasMore"], false);
         assert_eq!(built["beforeSeq"], 1);
         assert_eq!(roles(&built), vec!["user", "assistant"]);
+        let (messages, summary) = build_task_preview(&events);
+        assert_eq!(
+            roles(&json!({ "messages": messages })),
+            vec!["user", "assistant"]
+        );
+        assert_eq!(messages[1]["text"], "r1");
+        assert!(summary.is_null());
+        assert!(built.get("stats").is_some());
+    }
+
+    #[test]
+    fn task_preview_outline_records_process_counts_and_turn_reload_returns_tools() {
+        let events = vec![
+            event(
+                1,
+                "user/message",
+                serde_json::to_value(Message::user("go")).unwrap(),
+            ),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![
+                            ContentBlock::reasoning("plan"),
+                            ContentBlock::ToolCall {
+                                id: "t1".into(),
+                                name: "bash".into(),
+                                arguments: "{\"cmd\":\"secret\"}".into(),
+                            },
+                            ContentBlock::text("done"),
+                        ],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+            event(
+                3,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result(
+                        "t1",
+                        vec![ContentBlock::text("SECRET OUTPUT")],
+                        false,
+                    ),
+                }),
+            ),
+            event(
+                4,
+                "subagent/summary",
+                json!({ "title": "Report", "summary": "All done", "files": [] }),
+            ),
+        ];
+        let (messages, summary) = build_task_preview(&events);
+        assert_eq!(messages[1]["text"], "done");
+        assert_eq!(messages[1]["thinking"], "");
+        assert_eq!(messages[1]["tools"], json!([]));
+        assert_eq!(messages[1]["seq"], 2);
+        assert_eq!(messages[1]["process"]["commands"], 1);
+        assert_eq!(messages[1]["process"]["thoughts"], 1);
+        assert_eq!(messages[1]["process"]["pending"], true);
+        assert_eq!(summary["summary"], "All done");
+        let payload = serde_json::to_string(&messages).unwrap();
+        assert!(!payload.contains("SECRET OUTPUT"));
+        assert!(!payload.contains("secret"));
+        let turn = build_task_preview_turn(&events, 2).unwrap();
+        assert_eq!(turn["seq"], 2);
+        assert_eq!(turn["tools"][0]["name"], "bash");
+        assert_eq!(turn["tools"][0]["content"], "SECRET OUTPUT");
+        assert_eq!(turn["thinking"], "plan");
+        let (full, _) = build_task_preview_full(&events);
+        assert_eq!(full[1]["tools"][0]["content"], "SECRET OUTPUT");
+        assert_eq!(full[1]["thinking"], "plan");
     }
 
     #[test]

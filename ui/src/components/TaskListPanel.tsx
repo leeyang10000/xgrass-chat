@@ -13,7 +13,7 @@ import { TodoMark } from "./TodoListPanel";
 export function TaskListPanel({ tasks }: { tasks: TaskCard[] }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(true);
-  const [previewId, setPreviewId] = useState<number | null>(null);
+  const [preview, setPreview] = useState<TaskCard | null>(null);
 
   return (
     <>
@@ -49,7 +49,7 @@ export function TaskListPanel({ tasks }: { tasks: TaskCard[] }) {
                   type="button"
                   className="task-list-item task-list-item-button"
                   title={task.task}
-                  onClick={() => setPreviewId(task.taskId)}
+                  onClick={() => setPreview(task)}
                 >
                   <TodoMark status="in_progress" />
                   <span className="task-list-text">
@@ -62,8 +62,21 @@ export function TaskListPanel({ tasks }: { tasks: TaskCard[] }) {
           </ul>
         ) : null}
       </section>
-      {previewId !== null ? (
-        <TaskPreview taskId={previewId} onClose={() => setPreviewId(null)} />
+      {preview !== null ? (
+        <TaskPreview
+          key={preview.taskId}
+          taskId={preview.taskId}
+          hint={{
+            task: preview.task,
+            status: preview.status,
+            subAgentId: preview.subAgentId,
+            subAgentName: preview.subAgentName,
+            classId: preview.classId,
+            className: preview.className,
+            sessionId: preview.sessionId,
+          }}
+          onClose={() => setPreview(null)}
+        />
       ) : null}
     </>
   );

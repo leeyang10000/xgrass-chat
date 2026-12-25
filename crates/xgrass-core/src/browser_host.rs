@@ -2386,8 +2386,16 @@ async fn setup_subscription(
                 .await;
         }
     }
-    if let Err(error) =
-        start_screencast(&instance, &session_id, &target_id, width, height, dpr, quality).await
+    if let Err(error) = start_screencast(
+        &instance,
+        &session_id,
+        &target_id,
+        width,
+        height,
+        dpr,
+        quality,
+    )
+    .await
     {
         send_event(
             outbound,
@@ -2912,8 +2920,8 @@ pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     for msg in messages {
         let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-        let is_move = kind == "pointer"
-            && msg.get("event").and_then(Value::as_str) == Some("mouseMoved");
+        let is_move =
+            kind == "pointer" && msg.get("event").and_then(Value::as_str) == Some("mouseMoved");
         if is_move
             && out.last().is_some_and(|last| {
                 last.get("type").and_then(Value::as_str) == Some("pointer")

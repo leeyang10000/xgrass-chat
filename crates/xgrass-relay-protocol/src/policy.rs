@@ -411,6 +411,22 @@ mod tests {
             "/api/workspace-entries?q=C%3A%5CUsers%5Cfoo&limit=20"
         ));
         assert!(is_allowed_api_request("GET", "/api/tasks/42/preview"));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/tasks/42/preview?view=meta"
+        ));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/tasks/42/preview?view=outline"
+        ));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/tasks/42/preview?view=full"
+        ));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/tasks/42/preview?view=turn&seq=2"
+        ));
         assert!(!is_allowed_api_request("GET", "/api/tasks/abc/preview"));
         assert!(is_allowed_api_request(
             "POST",

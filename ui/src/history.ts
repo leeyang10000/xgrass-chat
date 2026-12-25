@@ -10,6 +10,7 @@ import type {
   PlanCard,
   PresentedFile,
   ProcessBlock,
+  ProcessCountBuckets,
   ScheduleRecord,
   SessionStats,
   Step,
@@ -414,6 +415,147 @@ function messageBlocks(
   };
 }
 
+function hasCountBuckets(buckets: ProcessCountBuckets): boolean {
+  return (
+    (buckets.commands ?? 0) > 0 ||
+    (buckets.edits ?? 0) > 0 ||
+    (buckets.thoughts ?? 0) > 0 ||
+    (buckets.reads ?? 0) > 0 ||
+    (buckets.tools ?? 0) > 0
+  );
+}
+
+function addCountBuckets(
+  first?: ProcessCountBuckets,
+  second?: ProcessCountBuckets,
+): ProcessCountBuckets | undefined {
+  if (!first) {
+    return second && hasCountBuckets(second) ? { ...second } : undefined;
+  }
+  if (!second) return hasCountBuckets(first) ? { ...first } : undefined;
+  const merged: ProcessCountBuckets = {};
+  const commands = (first.commands ?? 0) + (second.commands ?? 0);
+  const edits = (first.edits ?? 0) + (second.edits ?? 0);
+  const thoughts = (first.thoughts ?? 0) + (second.thoughts ?? 0);
+  const reads = (first.reads ?? 0) + (second.reads ?? 0);
+  const tools = (first.tools ?? 0) + (second.tools ?? 0);
+  if (commands > 0) merged.commands = commands;
+  if (edits > 0) merged.edits = edits;
+  if (thoughts > 0) merged.thoughts = thoughts;
+  if (reads > 0) merged.reads = reads;
+  if (tools > 0) merged.tools = tools;
+  return hasCountBuckets(merged) ? merged : undefined;
+}
+
+function outlineProcess(item: AssistantItem): {
+  counts?: ProcessCountBuckets;
+  pending: boolean;
+  seqs: number[];
+} {
+  const process = item.process;
+  if (!process) return { pending: false, seqs: [] };
+  const { pending, ...counts } = process;
+  const seqs =
+    pending && typeof item.seq === "number" && Number.isFinite(item.seq)
+      ? [item.seq]
+      : [];
+  return {
+    counts: hasCountBuckets(counts) ? counts : undefined,
+    pending: Boolean(pending),
+    seqs,
+  };
+}
+
+export type ProcessTurnPayload = {
+  seq: number;
+  thinking?: string;
+  tools?: HistoryTool[];
+};
+
+/** Fill one overlay row's process groups from `view=turn` payloads. */
+export function applyProcessTurns(
+  entry: AssistantEntry,
+  turns: ProcessTurnPayload[],
+): AssistantEntry {
+  if (turns.length === 0) {
+    return {
+      ...entry,
+      processPending: false,
+      processSeqs: undefined,
+    };
+  }
+  const textBlocks = entry.blocks.filter(
+    (block): block is TextBlock => block.kind === "text",
+  );
+  const filled = turns.map((turn, index) =>
+    messageBlocks(
+      {
+        role: "assistant",
+        seq: turn.seq,
+        text: "",
+        thinking: turn.thinking ?? "",
+        tools: turn.tools ?? [],
+        timestamp: 0,
+        stopReason: "stop",
+      },
+      index,
+      `turn-${turn.seq}-`,
+    ),
+  );
+  const processBlocks = filled.flatMap((part) =>
+    part.blocks.filter((block): block is ProcessBlock => block.kind === "process"),
+  );
+  const blocks: TurnBlock[] = [];
+  const count = Math.max(processBlocks.length, textBlocks.length);
+  for (let index = 0; index < count; index += 1) {
+    const process = processBlocks[index];
+    const text = textBlocks[index];
+    if (process) blocks.push(process);
+    if (text) blocks.push(text);
+  }
+  let cards = [...entry.cards];
+  let planCards = [...entry.planCards];
+  let taskCards = [...entry.taskCards];
+  let taskReports = [...entry.taskReports];
+  let presented = [...entry.presented];
+  let workspaceChanges = [...(entry.workspaceChanges ?? [])];
+  let citations = [...entry.citations];
+  for (const part of filled) {
+    for (const card of part.cards) {
+      if (!cards.some((value) => value.id === card.id)) cards.push(card);
+    }
+    if (part.planCards.length > 0) planCards = part.planCards;
+    for (const taskCard of part.taskCards) {
+      if (!taskCards.some((value) => value.taskId === taskCard.taskId)) {
+        taskCards.push(taskCard);
+      }
+    }
+    for (const report of part.taskReports) {
+      if (!taskReports.some((value) => value.taskId === report.taskId)) {
+        taskReports.push(report);
+      }
+    }
+    presented = mergePresentedFiles(presented, part.presented);
+    workspaceChanges = [...workspaceChanges, ...part.workspaceChanges];
+    citations = mergeCitations(citations, part.citations);
+  }
+  const loaded = new Set(turns.map((turn) => turn.seq));
+  const remaining = (entry.processSeqs ?? []).filter((seq) => !loaded.has(seq));
+  return {
+    ...entry,
+    blocks,
+    cards,
+    planCards,
+    taskCards,
+    taskReports,
+    presented,
+    workspaceChanges,
+    citations,
+    processPending: remaining.length > 0,
+    processSeqs: remaining.length > 0 ? remaining : undefined,
+  };
+}
+
 function toolStep(tool: HistoryTool): Step {
   const details = (tool.details as Record<string, unknown> | null | undefined) || null;
   return {
@@ -582,6 +724,7 @@ export function historyToEntries(
         ? usage.durationMs
         : null;
     const workerSummary = workerSummaryFromRecord(item.workerSummary);
+    const process = outlineProcess(item);
 
     const previous = entries[entries.length - 1];
     // A worker report is its own row: never fold it into the preceding reply
@@ -632,6 +775,12 @@ export function historyToEntries(
         error: item.error || previous.error,
         durationMs: groupWall > 0 ? groupWall : durationMs || previous.durationMs,
         metrics: addMetrics(previous.metrics, metrics),
+        processCounts: addCountBuckets(previous.processCounts, process.counts),
+        processPending: Boolean(previous.processPending || process.pending),
+        processSeqs:
+          (previous.processSeqs?.length ?? 0) > 0 || process.seqs.length > 0
+            ? [...(previous.processSeqs ?? []), ...process.seqs]
+            : undefined,
       };
       continue;
     }
@@ -661,6 +810,9 @@ export function historyToEntries(
       error: item.error || undefined,
       finalized: true,
       metrics,
+      ...(process.counts ? { processCounts: process.counts } : {}),
+      ...(process.pending ? { processPending: true } : {}),
+      ...(process.seqs.length > 0 ? { processSeqs: process.seqs } : {}),
     };
     entries.push(assistant);
   }

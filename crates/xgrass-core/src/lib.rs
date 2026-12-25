@@ -31,6 +31,7 @@ pub mod schedule;
 pub mod settings;
 pub mod skills;
 pub mod subagent_backend;
+pub mod task_preview;
 pub mod tasks_host;
 pub mod web;
 pub mod web_backend;

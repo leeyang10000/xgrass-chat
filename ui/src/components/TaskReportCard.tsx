@@ -67,7 +67,19 @@ export function TaskReportCard({ card }: { card: TaskReportCardModel }) {
         ) : null}
       </article>
       {open ? (
-        <TaskPreview taskId={card.taskId} onClose={() => setOpen(false)} />
+        <TaskPreview
+          taskId={card.taskId}
+          hint={{
+            task: card.task,
+            status: card.status,
+            subAgentId: card.subAgentId,
+            subAgentName: card.subAgentName,
+            classId: card.classId,
+            className: card.className,
+            sessionId: card.sessionId,
+          }}
+          onClose={() => setOpen(false)}
+        />
       ) : null}
     </>
   );

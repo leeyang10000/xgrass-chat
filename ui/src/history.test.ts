@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { historyToEntries } from "./history.ts";
+import { applyProcessTurns, historyToEntries } from "./history.ts";
 import { questionFromTool } from "./question.ts";
 import type {
   AssistantEntry,
@@ -181,6 +181,70 @@ test("a message with only a reply stays a single text block", () => {
   assert.equal(entry.kind, "assistant");
   if (entry.kind !== "assistant") return;
   assert.deepEqual(entry.blocks.map((block) => block.kind), ["text"]);
+});
+
+test("outline process buckets keep counts until tools load", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "done",
+        process: { commands: 1, thoughts: 1, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(entry.processCounts, { commands: 1, thoughts: 1 });
+  assert.equal(entry.processPending, true);
+  assert.deepEqual(entry.processSeqs, [2]);
+  assert.deepEqual(entry.blocks.map((block) => block.kind), ["text"]);
+
+  const filled = applyProcessTurns(entry, [
+    {
+      seq: 2,
+      thinking: "plan",
+      tools: [{ id: "t1", name: "bash", args: {}, content: "SECRET OUTPUT" }],
+    },
+  ]);
+  assert.equal(filled.processPending, false);
+  assert.equal(filled.processSeqs, undefined);
+  assert.deepEqual(
+    filled.blocks.map((block) => block.kind),
+    ["process", "text"],
+  );
+  const steps = filled.blocks[0];
+  assert.equal(steps.kind, "process");
+  if (steps.kind !== "process") return;
+  assert.equal(steps.steps[0]?.kind, "thinking");
+  assert.equal(steps.steps[1]?.kind, "tool");
+  if (steps.steps[1]?.kind !== "tool") return;
+  assert.equal(steps.steps[1].name, "bash");
+  assert.equal(steps.steps[1].content, "SECRET OUTPUT");
+});
+
+test("merged outline rows sum process buckets and seqs", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "one",
+        process: { commands: 2, pending: true },
+      }),
+      assistant({
+        seq: 5,
+        text: "two",
+        process: { reads: 3, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(entry.processCounts, { commands: 2, reads: 3 });
+  assert.deepEqual(entry.processSeqs, [2, 5]);
+  assert.equal(entry.processPending, true);
 });
 
 test("a reloaded image attachment keeps its path for preview", () => {

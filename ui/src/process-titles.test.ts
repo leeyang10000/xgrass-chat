@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatCountBuckets,
   groupActivity,
   groupTitle,
   liveGroupTitle,
@@ -183,4 +184,16 @@ test("English dictionaries compose titles and counts", () => {
     processCounts([tool("bash"), thinking(), thinking()], en),
     "+ 1 command, 2 thoughts",
   );
+});
+
+test("formatCountBuckets uses the same overlay vocabulary", () => {
+  assert.equal(
+    formatCountBuckets(
+      { commands: 1084, edits: 46, thoughts: 2, reads: 246, tools: 1 },
+      t,
+    ),
+    "+ 1084 条命令，46 次修改，2 次思考，246 次读取，1 个工具",
+  );
+  assert.equal(formatCountBuckets(undefined, t), "");
+  assert.equal(formatCountBuckets({}, t), "");
 });

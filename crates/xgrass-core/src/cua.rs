@@ -197,10 +197,7 @@ struct Lease {
 }
 
 impl CuaShared {
-    fn new(
-        approvals: ApprovalRegistry,
-        events: impl Into<crate::events::ChatEventBus>,
-    ) -> Self {
+    fn new(approvals: ApprovalRegistry, events: impl Into<crate::events::ChatEventBus>) -> Self {
         Self {
             approvals,
             events: events.into(),

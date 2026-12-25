@@ -16,7 +16,7 @@ import type {
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
-import { processCounts } from "../process-titles";
+import { formatCountBuckets, processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
 import { mergeCitations, stripCitationLinks } from "../citations";
@@ -213,6 +213,7 @@ export const AssistantView = memo(function AssistantView({
   history,
   sessionCitations,
   onOpenApp,
+  onRevealProcess,
 }: {
   entry: AssistantEntry;
   now: number;
@@ -222,6 +223,8 @@ export const AssistantView = memo(function AssistantView({
   sessionCitations?: readonly Citation[];
   /** App-level open flow used by app message cards. */
   onOpenApp?: (key: string) => Promise<void>;
+  /** Overlay: load tool bodies for this row when the process header expands. */
+  onRevealProcess?: (entry: AssistantEntry) => Promise<void>;
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -234,6 +237,7 @@ export const AssistantView = memo(function AssistantView({
       : true;
   });
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
+  const [processLoading, setProcessLoading] = useState(false);
   const live = entry.live && !entry.finalized;
   const wasLive = useRef(live);
   const aborted = entry.stopReason === "aborted";
@@ -260,7 +264,12 @@ export const AssistantView = memo(function AssistantView({
   const summary = formatRunSummary(entry.durationMs, entry.stopReason, t);
   const steps = assistantSteps(entry);
   const stepCount = steps.length;
-  const counts = stepCount > 0 ? processCounts(steps, t) : "";
+  const counts =
+    stepCount > 0
+      ? processCounts(steps, t)
+      : formatCountBuckets(entry.processCounts, t);
+  const showProcessBar =
+    !live && (stepCount > 0 || Boolean(counts) || Boolean(entry.processPending));
   // Empty process groups (a thinking row that was dropped) and blank text
   // blocks should not consume a block position in the interleaved layout.
   const blocks = entry.blocks.filter((block) =>
@@ -356,6 +365,21 @@ export const AssistantView = memo(function AssistantView({
     wasLive.current = live;
   }, [latest, live, policy.foldCompletedTurns, policy.collapseTiming]);
 
+  useEffect(() => {
+    if (!processOpen || !onRevealProcess || !entry.processPending) {
+      setProcessLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setProcessLoading(true);
+    void onRevealProcess(entry).finally(() => {
+      if (!cancelled) setProcessLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [processOpen, entry, entry.processPending, onRevealProcess]);
+
   const renderProcess = (block: ProcessBlock, index: number) => {
     // During streaming every group keeps its head: earlier ones read as
     // settled, the current one stays live. Once folded, the group right under
@@ -429,7 +453,7 @@ export const AssistantView = memo(function AssistantView({
 
   return (
     <section className={`turn ${live ? "live" : "settled"}`} data-history={history || undefined}>
-      {!live && stepCount > 0 ? (
+      {showProcessBar ? (
         policy.foldCompletedTurns ? (
           <button
             type="button"
@@ -452,6 +476,12 @@ export const AssistantView = memo(function AssistantView({
             {settledBar}
           </div>
         )
+      ) : null}
+
+      {processOpen &&
+      (processLoading || entry.processPending) &&
+      lastProcessIndex === -1 ? (
+        <div className="attachment-preview-note">{t("task.loading")}</div>
       ) : null}
 
       {blocks.map((block, index) =>

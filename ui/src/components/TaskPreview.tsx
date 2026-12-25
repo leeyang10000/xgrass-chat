@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type {
+  AssistantEntry,
   ChatEvent,
   Citation,
   Entry,
@@ -11,7 +12,7 @@ import type {
   TodoItem,
   WorkerSummary,
 } from "../types";
-import { historyToEntries, workspaceChangesFromRecord } from "../history";
+import { applyProcessTurns, historyToEntries, workspaceChangesFromRecord } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
@@ -21,6 +22,11 @@ import {
   usePresentationPolicy,
 } from "../lib/presentation-context";
 import { taskStatusKey } from "../lib/taskStatus";
+import {
+  createPreviewLoader,
+  hintToPayload,
+  type TaskPreviewHint,
+} from "../lib/taskPreview";
 import type { ContextUsage } from "../metrics";
 import { transport } from "../transport";
 import {
@@ -41,6 +47,10 @@ import {
 import { AssistantView } from "./AssistantView";
 import { TodoListPanel } from "./TodoListPanel";
 import { UserRow } from "./UserRow";
+
+const loadTaskPreview = createPreviewLoader((taskId, view) =>
+  transport.taskPreview(taskId, { view }),
+);
 
 function summaryFiles(value: unknown): PresentedFile[] {
   if (!Array.isArray(value)) return [];
@@ -112,16 +122,24 @@ function resumeIfRunning(entries: Entry[], status: string): Entry[] {
  */
 export function TaskPreview({
   taskId,
+  hint,
   onClose,
 }: {
   taskId: number;
+  hint?: TaskPreviewHint;
   onClose: () => void;
 }) {
   const { t } = useLocale();
   useDialogChrome(true);
   const presentationPolicy = usePresentationPolicy();
   const codeBlockCollapsed = useCodeBlockCollapsedDefault();
-  const [payload, setPayload] = useState<TaskPreviewPayload | null>(null);
+  const hintRef = useRef(hint);
+  hintRef.current = hint;
+  const [payload, setPayload] = useState<TaskPreviewPayload | null>(() =>
+    hintToPayload(taskId, hint),
+  );
+  const [full, setFull] = useState(false);
+  const fullRef = useRef(false);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [catalog, setCatalog] = useState<Citation[]>([]);
   const [now, setNow] = useState(() => Date.now());
@@ -165,6 +183,14 @@ export function TaskPreview({
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | null = null;
+    fullRef.current = false;
+    setFull(false);
+    setPayload(hintToPayload(taskId, hintRef.current));
+    setEntries([]);
+    setError("");
+    setRetry(null);
+    catalogRef.current = [];
+    setCatalog([]);
     const rememberCatalog = (incoming: Citation[]) => {
       if (incoming.length === 0) return;
       const merged = mergeCitations(catalogRef.current, incoming);
@@ -442,11 +468,34 @@ export function TaskPreview({
       });
     };
 
+    const accept = (data: TaskPreviewPayload, incomingFull: boolean) => {
+      if (cancelled) return false;
+      if (!incomingFull && fullRef.current) return false;
+      if (incomingFull) {
+        fullRef.current = true;
+        setFull(true);
+      }
+      setPayload(data);
+      return incomingFull;
+    };
+
     void (async () => {
       try {
-        const data = await transport.taskPreview(taskId);
-        if (cancelled) return;
-        setPayload(data);
+        const wantsMeta = hintRef.current == null;
+        const fullPromise = loadTaskPreview(taskId, "outline");
+        if (wantsMeta) {
+          void loadTaskPreview(taskId, "meta").then(
+            (data) => {
+              accept(data, false);
+            },
+            () => {
+              // Full fetch reports the failure; a missing meta view must not
+              // blank the overlay while the transcript is still loading.
+            },
+          );
+        }
+        const data = await fullPromise;
+        if (!accept(data, true)) return;
         const entries = [
           ...resumeIfRunning(
             historyToEntries({ messages: data.messages, schedules: [] }).entries,
@@ -515,6 +564,35 @@ export function TaskPreview({
   );
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
+  const turnLoads = useRef(new Map<string, Promise<void>>());
+  const revealProcess = useCallback(
+    async (entry: AssistantEntry) => {
+      const seqs = entry.processSeqs ?? [];
+      if (seqs.length === 0) return;
+      const key = `${entry.id}:${seqs.join(",")}`;
+      const existing = turnLoads.current.get(key);
+      if (existing) return existing;
+      const promise = (async () => {
+        const turns = await Promise.all(
+          seqs.map((seq) => transport.taskPreviewTurn(taskId, seq)),
+        );
+        setEntries((previous) =>
+          previous.map((item) =>
+            item.kind === "assistant" && item.id === entry.id
+              ? applyProcessTurns(item, turns)
+              : item,
+          ),
+        );
+      })().finally(() => {
+        if (turnLoads.current.get(key) === promise) {
+          turnLoads.current.delete(key);
+        }
+      });
+      turnLoads.current.set(key, promise);
+      return promise;
+    },
+    [taskId],
+  );
 
   useEffect(() => {
     if (!live) return;
@@ -543,12 +621,15 @@ export function TaskPreview({
             history
             latest={entry === entries[entries.length - 1]}
             sessionCitations={catalog}
+            onRevealProcess={
+              entry.processPending ? revealProcess : undefined
+            }
           />
         );
       }
       return null;
     });
-  }, [entries, catalog, now, taskText]);
+  }, [entries, catalog, now, taskText, revealProcess]);
 
   const summaryCount = entries.reduce(
     (count, entry) =>
@@ -591,16 +672,14 @@ export function TaskPreview({
         </header>
         <div className="attachment-preview-body task-preview-body" ref={scrollRef}>
           {error ? <div className="attachment-preview-note">{error}</div> : null}
-          {!payload && !error ? (
-            <div className="attachment-preview-note">{t("task.loading")}</div>
-          ) : null}
           {payload && task && subAgent && klass ? (
             <>
               <section className="task-preview-meta">
                 <div>
                   <span className="task-preview-label">{t("task.subAgent")}</span>
                   <span>
-                    #{subAgent.id} · {subAgent.name} · {subAgent.status}
+                    #{subAgent.id} · {subAgent.name}
+                    {subAgent.status ? ` · ${subAgent.status}` : ""}
                   </span>
                 </div>
                 <div>
@@ -614,12 +693,14 @@ export function TaskPreview({
                   <span className="task-preview-label">{t("task.status")}</span>
                   <span>{status ? t(taskStatusKey(status)) : status}</span>
                 </div>
-                <div>
-                  <span className="task-preview-label">{t("task.times")}</span>
-                  <span>
-                    {task.createdAt} → {task.updatedAt}
-                  </span>
-                </div>
+                {task.createdAt ? (
+                  <div>
+                    <span className="task-preview-label">{t("task.times")}</span>
+                    <span>
+                      {task.createdAt} → {task.updatedAt}
+                    </span>
+                  </div>
+                ) : null}
               </section>
               <section className="task-preview-task">
                 <h4>{t("task.task")}</h4>
@@ -628,50 +709,54 @@ export function TaskPreview({
                 </div>
               </section>
               {todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
-              <section className="task-preview-chat">
-                <h4>{t("task.execution")}</h4>
-                <TranscriptPreferencesProvider
-                  value={{
-                    transcriptView: presentationPolicy.mode,
-                    collapseTiming: presentationPolicy.collapseTiming,
-                    foldedReplies: "final",
-                    codeBlockCollapsed,
-                  }}
-                >
-                  <div className="task-preview-transcript">
-                    {transcript ?? (
-                      <div className="attachment-preview-note">
-                        {t("task.noTranscript")}
-                      </div>
-                    )}
-                    {retry ? (
-                      <div className="attachment-preview-note task-preview-retry">
-                        {t("task.retryingDetail", {
-                          attempt: retry.attempt,
-                          max: retry.maxAttempts,
-                        })}
-                      </div>
-                    ) : null}
-                    {pendingQuestion ? (
-                      <div className="task-preview-question">
-                        <span className="task-preview-question-head">
-                          {t("task.waitingUser")}
-                        </span>
-                        {pendingQuestion.questions.map((question) => (
-                          <div key={question.id}>
-                            {question.header ? (
-                              <strong>{question.header}: </strong>
-                            ) : null}
-                            {question.question}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-                  </div>
-                </TranscriptPreferencesProvider>
-              </section>
             </>
           ) : null}
+          <section className="task-preview-chat">
+            <h4>{t("task.execution")}</h4>
+            <TranscriptPreferencesProvider
+              value={{
+                transcriptView: presentationPolicy.mode,
+                collapseTiming: presentationPolicy.collapseTiming,
+                foldedReplies: "final",
+                codeBlockCollapsed,
+              }}
+            >
+              <div className="task-preview-transcript">
+                {!full && !error ? (
+                  <div className="attachment-preview-note">{t("task.loading")}</div>
+                ) : full ? (
+                  transcript ?? (
+                    <div className="attachment-preview-note">
+                      {t("task.noTranscript")}
+                    </div>
+                  )
+                ) : null}
+                {retry ? (
+                  <div className="attachment-preview-note task-preview-retry">
+                    {t("task.retryingDetail", {
+                      attempt: retry.attempt,
+                      max: retry.maxAttempts,
+                    })}
+                  </div>
+                ) : null}
+                {pendingQuestion ? (
+                  <div className="task-preview-question">
+                    <span className="task-preview-question-head">
+                      {t("task.waitingUser")}
+                    </span>
+                    {pendingQuestion.questions.map((question) => (
+                      <div key={question.id}>
+                        {question.header ? (
+                          <strong>{question.header}: </strong>
+                        ) : null}
+                        {question.question}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </TranscriptPreferencesProvider>
+          </section>
         </div>
       </div>
     </div>,
