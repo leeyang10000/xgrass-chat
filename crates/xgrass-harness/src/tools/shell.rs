@@ -84,14 +84,32 @@ fn shell_schema(name: &str, description: &str, with_jobs: bool) -> ToolSchema {
     let mut parameters = json!({
         "type": "object",
         "properties": {
-            "description": { "type": "string", "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI)." },
+            "description": { "type": "string", "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Required for a single `command`; each `commands[]` item has its own description." },
             "command": { "type": "string", "description": if name == "bash" { "The bash command to execute." } else { "The PowerShell command to execute." } },
+            "commands": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Several independent commands to start together as background jobs in parallel. Use this instead of `command` (do not mix both); every entry needs its own description and command, and the call returns all job ids immediately instead of waiting. Read each with `job_output` when its completion notice arrives.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "description": { "type": "string", "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI)." },
+                        "command": { "type": "string", "description": if name == "bash" { "The bash command to execute." } else { "The PowerShell command to execute." } },
+                        "workdir": { "type": "string", "description": "Optional working directory for this command; defaults to the tool workdir or session workspace. A relative path resolves against the workspace." }
+                    },
+                    "required": ["description", "command"]
+                }
+            },
             "timeoutMs": { "type": "number", "description": "Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed." },
             "workdir": { "type": "string", "description": "Working directory for this command. Defaults to the session workspace; a relative path is resolved against it." },
             "sandbox_permissions": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "description": "Request a stronger sandbox mode for this call. A request at or below the current mode is a no-op; a stronger mode requires user approval and a non-empty justification." },
             "justification": { "type": "string", "description": "One-sentence reason shown to the user when requesting stronger sandbox permissions." }
         },
-        "required": ["description", "command"]
+        "required": [],
+        "anyOf": [
+            { "required": ["description", "command"] },
+            { "required": ["commands"] }
+        ]
     });
     if with_jobs {
         parameters["properties"]["run_in_background"] = json!({
@@ -102,9 +120,133 @@ fn shell_schema(name: &str, description: &str, with_jobs: bool) -> ToolSchema {
     ToolSchema::new(name, description, parameters)
 }
 
+#[derive(Clone, Copy)]
 enum ShellKind {
     Bash,
     Pwsh,
+}
+
+fn shell_name(kind: ShellKind) -> &'static str {
+    match kind {
+        ShellKind::Bash => "bash",
+        ShellKind::Pwsh => "pwsh",
+    }
+}
+
+fn shell_override(kind: ShellKind) -> Result<ShellOverride, String> {
+    match kind {
+        ShellKind::Bash => resolve_bash()
+            .map(|program| ShellOverride {
+                program: program.to_string_lossy().into_owned(),
+                args: vec!["-c".into()],
+            })
+            .ok_or_else(|| "bash was not found on this host".to_string()),
+        ShellKind::Pwsh => {
+            let program = resolve_pwsh();
+            Ok(ShellOverride {
+                program: program.to_string_lossy().into_owned(),
+                args: vec![
+                    "-NoLogo".into(),
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                ],
+            })
+        }
+    }
+}
+
+/// Parse `commands[]` items before starting any job, so a malformed entry
+/// cannot leave a partial batch running.
+fn parse_commands(args: &Value) -> Result<Vec<(String, String, Option<String>)>, String> {
+    let items = args
+        .get("commands")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "commands must be an array".to_string())?;
+    if items.is_empty() {
+        return Err("commands must not be empty".to_string());
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("commands[{index}] is missing description"))?;
+            let command = item
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("commands[{index}] is missing command"))?;
+            let workdir = item
+                .get("workdir")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok((description.to_string(), command.to_string(), workdir))
+        })
+        .collect()
+}
+
+fn spawn_shell_job(
+    registry: &std::sync::Arc<crate::jobs::JobRegistry>,
+    ctx: &ToolContext,
+    name: &str,
+    description: &str,
+    command: String,
+    cwd: PathBuf,
+    shell: ShellOverride,
+) -> std::sync::Arc<crate::jobs::Job> {
+    let label = format!("{description}: {command}");
+    let shell_handle = ctx.shell.clone();
+    let cancel = ctx.cancel.clone();
+    registry.start_with_cancel(name, &label, cancel, move |job| {
+        let out_job = job.clone();
+        let err_job = job.clone();
+        let shell_handle = shell_handle.clone();
+        let shell_override = shell.clone();
+        let command = command.clone();
+        let cwd = cwd.clone();
+        let cancel = job.cancel_token();
+        async move {
+            let result = shell_handle
+                .exec(
+                    &command,
+                    ShellExecOptions {
+                        shell: Some(shell_override),
+                        cwd: Some(cwd),
+                        env: Vec::new(),
+                        inherit_env: true,
+                        timeout: None,
+                        cancel: Some(cancel),
+                        on_stdout: Some(std::sync::Arc::new(move |text: &str| {
+                            out_job.append_output(text)
+                        })),
+                        on_stderr: Some(std::sync::Arc::new(move |text: &str| {
+                            err_job.append_output(text)
+                        })),
+                    },
+                )
+                .await;
+            match result {
+                Ok(output) => crate::jobs::JobCompletion {
+                    status: if output.exit_code == 0 {
+                        crate::jobs::JobStatus::Completed
+                    } else {
+                        crate::jobs::JobStatus::Failed
+                    },
+                    cause: crate::jobs::JobCause::Producer,
+                    exit_code: Some(output.exit_code),
+                    output_tail: String::new(),
+                },
+                Err(error) => crate::jobs::JobCompletion {
+                    status: crate::jobs::JobStatus::Failed,
+                    cause: crate::jobs::JobCause::Producer,
+                    exit_code: None,
+                    output_tail: format!("\n[error: {}]", error.message),
+                },
+            }
+        }
+    })
 }
 
 async fn run_shell(
@@ -113,10 +255,68 @@ async fn run_shell(
     kind: ShellKind,
     jobs: Option<std::sync::Arc<crate::jobs::JobRegistry>>,
 ) -> ToolOutcome {
-    let name = match kind {
-        ShellKind::Bash => "bash",
-        ShellKind::Pwsh => "pwsh",
-    };
+    let name = shell_name(kind);
+    if args.get("commands").is_some() {
+        if args.get("command").is_some() {
+            return ToolOutcome::failure(
+                name,
+                "INVALID_ARGUMENTS",
+                "use either command or commands, not both",
+            );
+        }
+        let items = match parse_commands(args) {
+            Ok(items) => items,
+            Err(message) => return ToolOutcome::failure(name, "INVALID_ARGUMENTS", message),
+        };
+        let Some(registry) = jobs else {
+            return ToolOutcome::failure(
+                name,
+                "JOBS_UNAVAILABLE",
+                "background jobs are not available in this build",
+            );
+        };
+        let shell = match shell_override(kind) {
+            Ok(shell) => shell,
+            Err(message) => return ToolOutcome::failure(name, "SHELL_UNAVAILABLE", message),
+        };
+        let default_cwd = args
+            .get("workdir")
+            .and_then(Value::as_str)
+            .map(|workdir| ctx.host.absolute_path(workdir))
+            .unwrap_or_else(|| ctx.cwd.clone());
+        let mut started = Vec::with_capacity(items.len());
+        let mut job_ids = Vec::with_capacity(items.len());
+        for (description, command, workdir) in items {
+            let cwd = workdir
+                .map(|workdir| ctx.host.absolute_path(&workdir))
+                .unwrap_or_else(|| default_cwd.clone());
+            let job = spawn_shell_job(
+                &registry,
+                ctx,
+                name,
+                &description,
+                command,
+                cwd.clone(),
+                shell.clone(),
+            );
+            job_ids.push(job.id().to_string());
+            started.push(json!({
+                "jobId": job.id(),
+                "description": description,
+                "workdir": cwd.to_string_lossy().replace('\\', "/"),
+            }));
+        }
+        return ToolOutcome::success(
+            serde_json::to_string_pretty(&json!({
+                "kind": "background",
+                "cwd": default_cwd.to_string_lossy().replace('\\', "/"),
+                "jobs": started,
+                "jobIds": job_ids,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+
     let description = args.get("description").and_then(Value::as_str);
     if description.is_none() {
         return ToolOutcome::failure(name, "INVALID_ARGUMENTS", "missing description");
@@ -145,89 +345,21 @@ async fn run_shell(
         .and_then(Value::as_str)
         .map(|workdir| ctx.host.absolute_path(workdir))
         .unwrap_or_else(|| ctx.cwd.clone());
-
-    let shell = match kind {
-        ShellKind::Bash => match resolve_bash() {
-            Some(program) => ShellOverride {
-                program: program.to_string_lossy().into_owned(),
-                args: vec!["-c".into()],
-            },
-            None => {
-                return ToolOutcome::failure(
-                    name,
-                    "SHELL_UNAVAILABLE",
-                    "bash was not found on this host",
-                )
-            }
-        },
-        ShellKind::Pwsh => {
-            let program = resolve_pwsh();
-            ShellOverride {
-                program: program.to_string_lossy().into_owned(),
-                args: vec![
-                    "-NoLogo".into(),
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                ],
-            }
-        }
+    let shell = match shell_override(kind) {
+        Ok(shell) => shell,
+        Err(message) => return ToolOutcome::failure(name, "SHELL_UNAVAILABLE", message),
     };
 
     if let Some(registry) = jobs {
-        let label = format!("{}: {command}", description.unwrap_or("shell command"));
-        let shell_handle = ctx.shell.clone();
-        let shell_override = shell.clone();
-        let command = command.to_string();
-        let job_cwd = cwd.clone();
-        let job = registry.start_with_cancel(name, &label, ctx.cancel.clone(), move |job| {
-            let out_job = job.clone();
-            let err_job = job.clone();
-            let shell_handle = shell_handle.clone();
-            let shell_override = shell_override.clone();
-            let command = command.clone();
-            let cwd = job_cwd.clone();
-            let cancel = job.cancel_token();
-            async move {
-                let result = shell_handle
-                    .exec(
-                        &command,
-                        ShellExecOptions {
-                            shell: Some(shell_override),
-                            cwd: Some(cwd),
-                            env: Vec::new(),
-                            inherit_env: true,
-                            timeout: None,
-                            cancel: Some(cancel),
-                            on_stdout: Some(std::sync::Arc::new(move |text: &str| {
-                                out_job.append_output(text)
-                            })),
-                            on_stderr: Some(std::sync::Arc::new(move |text: &str| {
-                                err_job.append_output(text)
-                            })),
-                        },
-                    )
-                    .await;
-                match result {
-                    Ok(output) => crate::jobs::JobCompletion {
-                        status: if output.exit_code == 0 {
-                            crate::jobs::JobStatus::Completed
-                        } else {
-                            crate::jobs::JobStatus::Failed
-                        },
-                        cause: crate::jobs::JobCause::Producer,
-                        exit_code: Some(output.exit_code),
-                        output_tail: String::new(),
-                    },
-                    Err(error) => crate::jobs::JobCompletion {
-                        status: crate::jobs::JobStatus::Failed,
-                        cause: crate::jobs::JobCause::Producer,
-                        exit_code: None,
-                        output_tail: format!("\n[error: {}]", error.message),
-                    },
-                }
-            }
-        });
+        let job = spawn_shell_job(
+            &registry,
+            ctx,
+            name,
+            description.unwrap_or("shell command"),
+            command.to_string(),
+            cwd.clone(),
+            shell,
+        );
 
         if run_in_background {
             // Returning the job id is not a consuming read: the owner must still
@@ -505,6 +637,91 @@ mod tests {
             .schema()
             .description
             .contains("Do not use it to read or edit files"));
+        let schema = BashTool::default().schema();
+        assert!(schema.parameters["properties"]["commands"].is_object());
+        assert_eq!(
+            schema.parameters["properties"]["commands"]["items"]["required"],
+            json!(["description", "command"])
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_starts_every_entry_as_a_running_background_job() {
+        if resolve_bash().is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("xgrass-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = crate::jobs::JobRegistry::new(None);
+        let ctx = ToolContext {
+            call_id: "c".into(),
+            cwd: root.clone(),
+            host: Arc::new(StdHostFs::new(&root)),
+            shell: Arc::new(StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        };
+        let started = std::time::Instant::now();
+        let outcome = BashTool::new(Some(registry.clone()))
+            .execute(
+                &ctx,
+                json!({
+                    "commands": [
+                        { "description": "wait one", "command": "sleep 2" },
+                        { "description": "wait two", "command": "sleep 2", "workdir": "." }
+                    ]
+                }),
+            )
+            .await;
+        assert!(!outcome.is_error, "{:?}", outcome.error);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let text = outcome.content[0].as_text().unwrap();
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(value["kind"], "background");
+        assert_eq!(value["jobs"].as_array().unwrap().len(), 2);
+        let job_ids = value["jobIds"].as_array().unwrap();
+        assert_eq!(job_ids.len(), 2);
+        assert_ne!(job_ids[0], job_ids[1]);
+        let jobs = registry.list();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs
+            .iter()
+            .all(|job| job.status() == crate::jobs::JobStatus::Running));
+        for id in job_ids {
+            let _ = registry.kill(id.as_str().unwrap(), false);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn commands_cannot_be_empty_or_mixed_with_a_single_command() {
+        let root = std::env::temp_dir().join(format!("xgrass-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = crate::jobs::JobRegistry::new(None);
+        let ctx = ToolContext {
+            call_id: "c".into(),
+            cwd: root.clone(),
+            host: Arc::new(StdHostFs::new(&root)),
+            shell: Arc::new(StdHostShell::default()),
+            cancel: None,
+            plan_mode: false,
+        };
+        for payload in [
+            json!({ "commands": [] }),
+            json!({
+                "description": "mixed",
+                "command": "echo a",
+                "commands": [{ "description": "echo b", "command": "echo b" }]
+            }),
+        ] {
+            let outcome = BashTool::new(Some(registry.clone()))
+                .execute(&ctx, payload)
+                .await;
+            assert!(outcome.is_error);
+            assert_eq!(outcome.error.unwrap().code, "INVALID_ARGUMENTS");
+        }
+        assert!(registry.list().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

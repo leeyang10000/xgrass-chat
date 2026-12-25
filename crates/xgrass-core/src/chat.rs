@@ -5022,12 +5022,13 @@ fn main_system_prompt(config: &Config) -> String {
          Dispatching work:\n\
          - Before dispatching, call `agent_class` (list), `sub_agent` (list) and \
          `read_work_models` in the same message; all three are read-only. Reuse an instance whose \
-         class fits the work. If there is none, create one with `sub_agent` (create) and wait for \
-         its id before calling `dispatch_task`.\n\
+         class fits the work; if there is none, create one with `sub_agent` (create) first.\n\
          - Use `dispatch_task` for new work and `send_subagent` for follow-ups.\n\
          - Give the workers the user's whole request: every part of a multi-part request goes \
-         into the task text, never only the first part. Use the `tasks` array only for \
-         independent parts, each given to exactly one task.\n\
+         into the task text, never only the first part. Send independent parts in ONE \
+         `dispatch_task` call using `tasks[]`, one task per part; do not create an instance \
+         per task first. In parallel mode tasks sharing an instance are split across cloned \
+         instances of its class and start together; serial mode queues them one at a time.\n\
          - Write each task precisely and briefly, in the user's language, as: the goal (what the \
          user wants, not curl or python steps, and not a markdown file used as a note between \
          tasks); the conditions the worker cannot see (facts from this chat and `memory`, and \
@@ -5324,6 +5325,9 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
         "- Act once the evidence is enough. When you already know what to read, put independent read-only calls (`read`, `grep`, `glob`, \
      `web_search`, `web_fetch`, `search_documents`) in ONE assistant message; go one at a time \
      only when the next call needs the previous result. Never batch writes to the same file.\n\
+     - For independent long commands (builds, tests, downloads), start them together in parallel as \
+     background jobs in ONE `bash` or `pwsh` call with `commands[]` instead of running them one \
+     after another; read each with `job_output` when its completion notice arrives.\n\
      - Verify once, sized to the task: a casual question needs 1-2 reliable sources, no second \
      search pass. After a successful `write`, `edit` or `apply_patch`, do not read the file back; \
      after an exit-0 command, do not rerun it.\n\
@@ -5345,8 +5349,8 @@ pub(crate) fn worker_delivery_rules(tools: &[String]) -> String {
 - Work in small steps. Before each tool call, decide only the next action; the result of \
 that call decides the one after. Do not work out the whole solution before the first call. \
 Start with the first useful action (a read, a search, a command) instead of planning the \
-entire task in your reasoning. If the task has several parts, name them in one line and \
-handle them one at a time.\n\
+entire task in your reasoning. If the task has several parts, name them in one line; \
+dependent parts run in order, but start independent parts together instead of one at a time.\n\
 - Keep reasoning to what the next call needs: do not re-check a conclusion that is already \
 confirmed, list every alternative, or draft the final answer in your reasoning. Write the \
 answer directly into `summary`.\n\
@@ -6726,6 +6730,9 @@ mod tests {
         assert!(prompt.contains("call `promote` right after `summary`"));
         assert!(prompt.contains("do not call `promote`"));
         assert!(prompt.contains("Send `summary` and any `promote` in the same assistant message"));
+        assert!(prompt.contains("tool:jobs"));
+        assert!(prompt.contains("start them together in parallel as background jobs"));
+        assert!(prompt.contains("ONE bash or pwsh call with `commands[]`"));
     }
 
     #[test]
@@ -6774,6 +6781,14 @@ mod tests {
             prompt.contains("After `dispatch_task` or `send_subagent` the worker runs on its own")
         );
         assert!(prompt.contains("Do not wait, poll, or keep thinking"));
+        assert!(
+            prompt.contains("Send independent parts in ONE `dispatch_task` call using `tasks[]`")
+        );
+        assert!(prompt.contains("do not create an instance"));
+        assert!(prompt.contains("split across cloned instances of its class"));
+        assert!(prompt.contains("serial mode queues them one at a time"));
+        assert!(!prompt.contains("create one with `sub_agent` (create) and wait"));
+        assert!(prompt.contains("never give two tasks the same file to"));
         assert!(prompt.contains("To continue an interrupted or waiting task"));
         assert!(prompt.contains("call `send_subagent` with that instance and `task_id`"));
         assert!(prompt.contains("Do not call `dispatch_task` for it"));
@@ -6901,7 +6916,12 @@ mod tests {
         assert!(rules.contains("decide only the next action"));
         assert!(rules.contains("Do not work out the whole solution before the first call"));
         assert!(rules.contains("instead of planning the entire task in your reasoning"));
-        assert!(rules.contains("handle them one at a time"));
+        assert!(rules.contains("start independent parts together instead of one at a time"));
+        assert!(!rules.contains("handle them one at a time"));
+        assert!(rules.contains(
+            "start them together in parallel as background jobs in ONE `bash` or `pwsh` call with `commands[]`"
+        ));
+        assert!(rules.contains("read each with `job_output` when its completion notice arrives"));
         assert!(rules.contains("Keep reasoning to what the next call needs"));
         assert!(rules.contains("Never draft code or file content in your reasoning"));
         assert!(rules.contains("Reasoning budget: think for at most a few short paragraphs"));
@@ -9944,6 +9964,17 @@ mod tests {
         String,
         SessionStoreConfig,
     ) {
+        test_worker_runtime_with_settings(service, Settings::default())
+    }
+
+    fn test_worker_runtime_with_settings(
+        service: &ChatService,
+        settings: Settings,
+    ) -> (
+        Arc<crate::subagent_backend::SubAgentRuntime>,
+        String,
+        SessionStoreConfig,
+    ) {
         let (env, route, profile, cwd, sessions) = {
             let runtime = service.inner.runtime.read().unwrap();
             let mut env = pipeline_env(&runtime, &service.inner);
@@ -9971,7 +10002,7 @@ mod tests {
             route,
             profile,
             service.inner.classes.clone(),
-            Arc::new(RwLock::new(Settings::default())),
+            Arc::new(RwLock::new(settings)),
             service.inner.session_id.clone(),
             service.inner.main_pool.clone(),
             service.inner.main_pool_tx.clone(),
@@ -9984,6 +10015,214 @@ mod tests {
         ));
         runtime.attach();
         (runtime, cwd, sessions)
+    }
+
+    fn dispatch_request(
+        sub_agent_id: i64,
+        task: &str,
+    ) -> xgrass_harness::tools::orchestrator::DispatchTaskRequest {
+        xgrass_harness::tools::orchestrator::DispatchTaskRequest {
+            sub_agent_id,
+            task: task.to_string(),
+            provider: None,
+            model: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_dispatch_clones_a_shared_instance_for_each_extra_task() {
+        let (service, root) = test_service("parallel-clone").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        // An existing suffixed name must be skipped rather than reused.
+        service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1-2")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+
+        let result = runtime
+            .dispatch_batch(
+                vec![
+                    dispatch_request(sub.id, "one"),
+                    dispatch_request(sub.id, "two"),
+                    dispatch_request(sub.id, "three"),
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        let cards = result["taskCards"].as_array().unwrap();
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0]["subAgentId"], sub.id);
+        assert_eq!(cards[1]["subAgentName"], "agent-1-3");
+        assert_eq!(cards[2]["subAgentName"], "agent-1-4");
+        let mut sub_ids = vec![sub.id];
+        for card in &cards[1..] {
+            let id = card["subAgentId"].as_i64().unwrap();
+            assert_ne!(id, sub.id);
+            assert!(!sub_ids.contains(&id));
+            sub_ids.push(id);
+            let clone = service.inner.classes.get_sub_agent(id).unwrap();
+            assert_eq!(clone.class_id, class.id);
+            assert_eq!(
+                service
+                    .inner
+                    .classes
+                    .get_task(card["taskId"].as_i64().unwrap())
+                    .unwrap()
+                    .status,
+                "running"
+            );
+        }
+        for id in &sub_ids {
+            assert!(
+                runtime.test_live_state(*id).is_some(),
+                "instance {id} not live"
+            );
+        }
+
+        for (index, id) in sub_ids.iter().enumerate() {
+            runtime.stop_subagent(*id);
+            wait_for_no_live(
+                runtime.as_ref(),
+                &service.inner.classes,
+                *id,
+                cards[index]["taskId"].as_i64().unwrap(),
+            )
+            .await;
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn serial_dispatch_keeps_a_shared_instance_fifo_without_cloning() {
+        let (service, root) = test_service("serial-fifo").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let settings = Settings {
+            multi_task: Some("serial".into()),
+            ..Settings::default()
+        };
+        let (runtime, _, _) = test_worker_runtime_with_settings(&service, settings);
+
+        let result = runtime
+            .dispatch_batch(
+                vec![
+                    dispatch_request(sub.id, "one"),
+                    dispatch_request(sub.id, "two"),
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        let cards = result["taskCards"].as_array().unwrap();
+        assert_eq!(cards[0]["subAgentId"], sub.id);
+        assert_eq!(cards[1]["subAgentId"], sub.id);
+        let tasks = service
+            .inner
+            .classes
+            .list_tasks(TaskFilter {
+                sub_agent_id: Some(sub.id),
+                ..TaskFilter::default()
+            })
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].status, "running");
+        assert_eq!(tasks[1].status, "pending");
+        assert_eq!(service.inner.classes.list_sub_agents().unwrap().len(), 1);
+        assert!(runtime.test_live_state(sub.id).is_some());
+
+        // Keep the queued task from starting when the live one settles.
+        service
+            .inner
+            .classes
+            .set_task_status(tasks[1].id, "interrupted")
+            .unwrap();
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            sub.id,
+            tasks[0].id,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dispatch_for_different_instances_does_not_clone() {
+        let (service, root) = test_service("different-instances").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let first = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let second = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-2")
+            .unwrap();
+        let (runtime, _, _) = test_worker_runtime(&service);
+
+        let result = runtime
+            .dispatch_batch(
+                vec![
+                    dispatch_request(first.id, "one"),
+                    dispatch_request(second.id, "two"),
+                ],
+                false,
+            )
+            .await
+            .unwrap();
+        let cards = result["taskCards"].as_array().unwrap();
+        assert_eq!(cards[0]["subAgentId"], first.id);
+        assert_eq!(cards[1]["subAgentId"], second.id);
+        assert_eq!(cards[0]["subAgentName"], "agent-1");
+        assert_eq!(cards[1]["subAgentName"], "agent-2");
+        assert_eq!(service.inner.classes.list_sub_agents().unwrap().len(), 2);
+        assert!(runtime.test_live_state(first.id).is_some());
+        assert!(runtime.test_live_state(second.id).is_some());
+
+        runtime.stop_subagent(first.id);
+        runtime.stop_subagent(second.id);
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            first.id,
+            cards[0]["taskId"].as_i64().unwrap(),
+        )
+        .await;
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            second.id,
+            cards[1]["taskId"].as_i64().unwrap(),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn wait_for_no_live(

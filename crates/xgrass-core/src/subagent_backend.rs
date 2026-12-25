@@ -89,6 +89,19 @@ fn apply_task_report(
     }
 }
 
+/// Next free clone name for a duplicated instance in a parallel batch:
+/// `{base}-2`, `{base}-3`, ... skipping names already taken.
+fn next_clone_name(classes: &ClassStore, base: &str) -> Result<String, String> {
+    let mut suffix = 2u64;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if classes.get_sub_agent_by_name(&candidate)?.is_none() {
+            return Ok(candidate);
+        }
+        suffix += 1;
+    }
+}
+
 /// Preferred directory for one task: `<workdir>/tasks/{taskId}/`.
 fn task_workspace_dir(workdir: &Path, task_id: i64) -> PathBuf {
     workdir.join("tasks").join(task_id.to_string())
@@ -1322,7 +1335,10 @@ impl SubAgentRuntime {
 
     /// Create every task in one batch, then pump once so different instances
     /// start together. When `wait` is set the call returns only after each task
-    /// in this batch settles, including its report.
+    /// in this batch settles, including its report. Under the default
+    /// `parallel` mode, repeated requests for one instance clone instances of
+    /// the same class (`-2`, `-3`, ...) so they run side by side; `serial` keeps
+    /// them FIFO on the original instance.
     pub(crate) async fn dispatch_batch(
         self: &Arc<Self>,
         requests: Vec<DispatchTaskRequest>,
@@ -1337,9 +1353,20 @@ impl SubAgentRuntime {
             .iter()
             .map(|request| self.task_model(request))
             .collect::<Result<Vec<_>, _>>()?;
+        let parallel = self
+            .settings
+            .read()
+            .expect("settings lock")
+            .multi_task_name()
+            != "serial";
+        let mut seen_instances = HashSet::new();
         let mut ids = Vec::with_capacity(requests.len());
         for (request, model) in requests.iter().zip(models) {
-            let sub = self.classes.get_sub_agent(request.sub_agent_id)?;
+            let mut sub = self.classes.get_sub_agent(request.sub_agent_id)?;
+            if parallel && !seen_instances.insert(sub.id) {
+                let name = next_clone_name(&self.classes, &sub.name)?;
+                sub = self.classes.create_sub_agent(sub.class_id, &name)?;
+            }
             let class = self.classes.get_class(sub.class_id)?;
             let created = self.classes.create_task(
                 class.id,
@@ -2453,6 +2480,18 @@ mod tests {
             std::env::temp_dir().join(format!("xgrass-worker-runtime-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         (ClassStore::new(db), dir)
+    }
+
+    #[test]
+    fn clone_names_start_at_two_and_skip_existing_names() {
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        assert_eq!(next_clone_name(&classes, "agent-1").unwrap(), "agent-1-2");
+        classes.create_sub_agent(class.id, "agent-1-2").unwrap();
+        assert_eq!(next_clone_name(&classes, "agent-1").unwrap(), "agent-1-3");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

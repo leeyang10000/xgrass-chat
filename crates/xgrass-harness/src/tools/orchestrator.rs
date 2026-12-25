@@ -323,7 +323,7 @@ impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "dispatch_task",
-            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array; every task starts in parallel on different instances (the same instance stays FIFO). Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
+            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
             json!({
                 "type": "object",
                 "properties": {
@@ -333,7 +333,7 @@ impl Tool for DispatchTaskTool {
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
                         "type": "array",
-                        "description": "Several parallel tasks. Use this instead of sub_agent_id/task when handing work to multiple instances or giving one instance more than one goal.",
+                        "description": "Several independent tasks in one call. In parallel mode tasks sharing a sub_agent_id are split across cloned instances of its class and start together; in serial mode they stay FIFO on the same instance. Use this instead of one dispatch per task or creating an instance per task.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -622,6 +622,13 @@ mod tests {
         assert!(description.contains("provider"));
         assert!(description.contains("model"));
         assert!(schema.description.contains("read_work_models"));
+        assert!(schema.description.contains("cloned instances"));
+        assert!(schema.description.contains("serial mode tasks stay FIFO"));
+        let tasks_description = schema.parameters["properties"]["tasks"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(tasks_description.contains("cloned instances"));
+        assert!(tasks_description.contains("serial mode"));
         let single_task = schema.parameters["properties"]["task"]["description"]
             .as_str()
             .unwrap_or_default();

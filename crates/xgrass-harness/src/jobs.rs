@@ -649,7 +649,7 @@ pub fn register_job_tools(pipeline: &mut crate::tool::ToolPipeline, registry: Ar
 
 /// The system-prompt section explaining background jobs.
 pub fn jobs_system_prompt_section() -> &'static str {
-    "tool:jobs\nTrack every job id you start. A job keeps running across steps and turns. You are notified when a job finishes; do not busy-poll or sleep waiting for one. Use job_output to read output and job_kill to stop a job."
+    "tool:jobs\nTrack every job id you start. A job keeps running across steps and turns. You are notified when a job finishes; do not busy-poll or sleep waiting for one. Use job_output to read output and job_kill to stop a job. For independent long commands, start them together in parallel as background jobs in ONE bash or pwsh call with `commands[]` (one description + command per entry) instead of running them one at a time; read each with job_output after its completion notice."
 }
 
 #[cfg(test)]
