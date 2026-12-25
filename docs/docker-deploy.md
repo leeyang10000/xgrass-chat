@@ -87,9 +87,9 @@ PowerShell：`.\scripts\docker-build.ps1 server web admin`。可选 `XGRASS_WSL_
 ## 6.1 无头浏览器与远程应用兼容
 
 - 节点镜像默认设置 `XGRASS_TRUSTED_SYSTEM_CHROMIUM=1`，只信任 Debian 固定的系统 Chromium 路径 `/usr/bin/chromium`（规范路径位于 `/usr/lib/chromium/`）。显式设置的应用浏览器路径仍优先，无效路径会直接报错；运行时下载目录、Playwright 缓存、任意路径的同名 `chromium` 仍被拒绝。镜像不内置 Chrome/Edge 下载逻辑，也不默认传入 `--no-sandbox`。
-- 容器内没有 `DISPLAY`/`WAYLAND_DISPLAY` 时浏览器自动使用无头模式；`compose.node.yaml` 已配置 `init: true` 与 `shm_size: "1gb"` 以回收子进程并满足 Chromium 共享内存需求，仍保持非 root（`10001:10001`）、`/data` 数据卷且不新增公网端口。调试端口只绑定容器回环 `127.0.0.1`。
+- 容器内没有 `DISPLAY`/`WAYLAND_DISPLAY` 时浏览器自动使用无头模式；`compose.node.yaml` 已配置 `init: true`、`shm_size: "1gb"`，以及 `security_opt: seccomp=unconfined` 与 `apparmor=unconfined`，让 Chromium 的 namespace 沙箱能 `clone`/`unshare`。这不是特权容器，也不传入 `--no-sandbox`。仍保持非 root（`10001:10001`）、`/data` 数据卷且不新增公网端口。调试端口只绑定容器回环 `127.0.0.1`。
 - 内置 Browser 应用由用户手动打开时不会自动开启助手自动化权限；`browser_enabled` 仍默认关闭，需要按既有设置显式授权助手运行浏览器工具。
-- 沙箱初始化失败会以 `BROWSER_SANDBOX_FAILED` 和明确的部署提示返回，进程异常退出与引擎缺失也有各自的错误码/原因。若宿主限制 Chromium 沙箱，请为容器提供可用的 user namespace 或保留 Debian `chrome-sandbox` 的 setuid helper（注意 `no-new-privileges`/`nosuid` 会阻止它）；不要改用 `--no-sandbox`、特权容器或放开调试端口作为兜底。
+- 沙箱初始化失败会以 `BROWSER_SANDBOX_FAILED` 和明确的部署提示返回，进程异常退出与引擎缺失也有各自的错误码/原因。若宿主限制 Chromium 沙箱，请确认 compose 包含上述 `security_opt`、内核 `kernel.unprivileged_userns_clone=1`，并保留 Debian `chrome-sandbox` 的 setuid helper（`no-new-privileges`/`nosuid` 会阻止它）；不要改用 `--no-sandbox`、特权容器或放开调试端口作为兜底。默认 Docker seccomp/AppArmor 会表现为 `Failed to move to new namespace ... Operation not permitted` 或 zygote `SIGABRT`。
 - 应用清单 `ui.type=url` 的服务型界面可声明 `services[].port` 与 `ui.entry` 的 `http://127.0.0.1:<port>` 对应端口；经 Harness 应用代理访问时会跳到受控的 `/apps/.../service/...` 子树，未声明端口、服务退出或缺少解释器会返回具体原因。远程桌面右侧面板由原生桌面代理为每个实例建立独立的 `127.0.0.1` 临时端口与不可猜测会话路径，保存会话 Cookie，并转发 HTTP/SSE/WebSocket；静态应用继续使用现有 `/apps/.../ui/...`，服务型应用的根路径请求只映射到该实例授权的服务子树，不会落到 Harness 管理 API。
 - 应用服务只使用镜像自带的标准 Node/Python 运行时，不会自动安装第三方项目依赖或执行未声明命令。自定义应用需声明 Linux 平台支持及运行依赖。
 - 单实例关闭协议新增可选的非凭证 `session_id`：新节点在 `/apps/__launch/exchange` 返回它，`POST /api/apps/close` 接受 `{key, session_id}` 只撤销对应会话及其流；旧客户端只传 `{key}` 仍保留原有整应用撤销语义。桌面端在旧节点不返回 ID 时先释放本地代理实例，并只在同应用最后一个实例关闭且无待开请求时发送旧式关闭。

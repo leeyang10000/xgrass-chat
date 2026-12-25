@@ -9,6 +9,12 @@ services:
     init: true
     shm_size: "1gb"
     stop_grace_period: 30s
+    # Chromium's namespace sandbox needs clone/unshare. Docker's default
+    # seccomp and AppArmor profiles deny that. This is not privileged and
+    # does not pass --no-sandbox.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     environment:
       XGRASS_HOME: /data
       XGRASS_DEFAULT_API_KEY: ${XGRASS_DEFAULT_API_KEY:-}

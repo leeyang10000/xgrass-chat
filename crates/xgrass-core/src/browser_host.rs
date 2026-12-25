@@ -1099,13 +1099,16 @@ async fn launch_instance(
         cleanup_failed(config.temp_profile, &config.profile_dir, &lock_path);
         if let Some(status) = exited_status {
             let lower = stderr_tail.to_ascii_lowercase();
-            let sandbox_failure = lower.contains("sandbox")
+            let sandbox_failure = (lower.contains("sandbox")
                 && (lower.contains("fail")
                     || lower.contains("permission")
                     || lower.contains("not permitted")
                     || lower.contains("no usable")
                     || lower.contains("namespace")
-                    || lower.contains("cannot"));
+                    || lower.contains("cannot")))
+                || lower.contains("failed to move to new namespace")
+                || lower.contains("zygote process exited prematurely")
+                || lower.contains("zygote_host_impl_linux");
             if sandbox_failure {
                 return Err(AppError::new(
                     BROWSER_SANDBOX_FAILED,

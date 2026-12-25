@@ -89,6 +89,14 @@ if (harness.init !== true) throw new Error('compose.node.yaml must enable init: 
 if (!harness.shm_size) throw new Error('compose.node.yaml must configure shared memory (shm_size)');
 if (harness.ports && harness.ports.length > 0) throw new Error('compose.node.yaml must not publish ports');
 if (harness.privileged) throw new Error('compose.node.yaml must not request a privileged container');
+const opts = (harness.security_opt || []).map((item) => String(item).toLowerCase());
+const joined = opts.join(' ');
+if (!joined.includes('seccomp=unconfined') && !joined.includes('seccomp:unconfined')) {
+  throw new Error('compose.node.yaml must relax seccomp for Chromium user namespaces');
+}
+if (!joined.includes('apparmor=unconfined') && !joined.includes('apparmor:unconfined')) {
+  throw new Error('compose.node.yaml must relax AppArmor for Chromium user namespaces');
+}
 NODE
 
 say "starting real Harness image smoke container (Chromium sandbox + fonts + Node/Python)"
@@ -96,7 +104,9 @@ harness_image="${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}"
 docker image inspect "$harness_image" >/dev/null 2>&1 \
   || die "missing local image $harness_image (build it with scripts/docker-build.sh harness)"
 harness_smoke_container="xgrass-harness-smoke-$$"
-docker run -d --name "$harness_smoke_container" --init --shm-size=1g "$harness_image" \
+docker run -d --name "$harness_smoke_container" --init --shm-size=1g \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+  "$harness_image" \
   serve --bind 127.0.0.1 --port 3443 >/dev/null || die "failed to start Harness smoke container"
 
 harness_ready=0
