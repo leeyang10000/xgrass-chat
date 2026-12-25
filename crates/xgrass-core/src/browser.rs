@@ -41,8 +41,19 @@ pub fn is_trusted_system_chromium_path(raw: &Path, canonical: &Path) -> bool {
         return false;
     }
     let canonical_text = canonical.to_string_lossy();
-    canonical_text == "/usr/lib/chromium/chromium"
+    if canonical_text == "/usr/lib/chromium/chromium"
         || canonical_text.starts_with(SYSTEM_CHROMIUM_CANONICAL_PREFIX)
+    {
+        return true;
+    }
+    // Debian ships `/usr/bin/chromium` as a small launcher script, not a
+    // symlink, so canonicalize stays on the wrapper. Accept that only when
+    // the real engine is present at the pinned layout path.
+    canonical_text == SYSTEM_CHROMIUM_PATH && debian_system_chromium_binary_present()
+}
+
+fn debian_system_chromium_binary_present() -> bool {
+    Path::new("/usr/lib/chromium/chromium").is_file()
 }
 
 pub const MAX_LIVE_BROWSERS: usize = 2;
@@ -714,6 +725,11 @@ mod tests {
             Path::new("/usr/bin/google-chrome"),
             Path::new("/usr/lib/chromium/chromium")
         ));
+        let wrapper = Path::new("/usr/bin/chromium");
+        assert_eq!(
+            is_trusted_system_chromium_path(wrapper, wrapper),
+            Path::new("/usr/lib/chromium/chromium").is_file()
+        );
     }
 
     #[cfg(unix)]
