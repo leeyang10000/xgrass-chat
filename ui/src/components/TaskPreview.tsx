@@ -12,7 +12,12 @@ import type {
   TodoItem,
   WorkerSummary,
 } from "../types";
-import { applyProcessTurns, historyToEntries, workspaceChangesFromRecord } from "../history";
+import {
+  applyProcessTurns,
+  historyToEntries,
+  normalizePreviewTurn,
+  workspaceChangesFromRecord,
+} from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
@@ -568,14 +573,7 @@ export function TaskPreview({
   const revealProcess = useCallback(
     async (entry: AssistantEntry) => {
       const seqs = entry.processSeqs ?? [];
-      if (seqs.length === 0) return;
-      const key = `${entry.id}:${seqs.join(",")}`;
-      const existing = turnLoads.current.get(key);
-      if (existing) return existing;
-      const promise = (async () => {
-        const turns = await Promise.all(
-          seqs.map((seq) => transport.taskPreviewTurn(taskId, seq)),
-        );
+      const apply = (turns: Parameters<typeof applyProcessTurns>[1]) => {
         setEntries((previous) =>
           previous.map((item) =>
             item.kind === "assistant" && item.id === entry.id
@@ -583,6 +581,25 @@ export function TaskPreview({
               : item,
           ),
         );
+      };
+      if (seqs.length === 0) {
+        apply([]);
+        return;
+      }
+      const key = `${entry.id}:${seqs.join(",")}`;
+      const existing = turnLoads.current.get(key);
+      if (existing) return existing;
+      const promise = (async () => {
+        try {
+          const turns = await Promise.all(
+            seqs.map(async (seq) =>
+              normalizePreviewTurn(await transport.taskPreviewTurn(taskId, seq), seq),
+            ),
+          );
+          apply(turns);
+        } catch {
+          apply([]);
+        }
       })().finally(() => {
         if (turnLoads.current.get(key) === promise) {
           turnLoads.current.delete(key);

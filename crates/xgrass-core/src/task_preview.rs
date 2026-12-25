@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde_json::Value;
-use xgrass_harness::session::{log_path, read_session_events, SessionStoreConfig};
+use xgrass_harness::session::{log_path, read_session_events, SessionEvent, SessionStoreConfig};
 
 const PREVIEW_CACHE_LIMIT: usize = 32;
 
@@ -29,6 +29,8 @@ struct CacheEntry {
     summary: Value,
     /// Full transcript with tool bodies, filled when Android/`view=full` asks.
     full: Option<Value>,
+    /// Parsed log kept so expanding a process row does not reread JSONL.
+    events: Option<Arc<Vec<SessionEvent>>>,
     turns: HashMap<u64, Value>,
 }
 
@@ -132,20 +134,29 @@ impl TaskPreviewCache {
             }
         }
         // Never hold the cache lock across session file I/O.
-        let loaded = match read_session_events(store, Some(cwd), session_id) {
+        let (loaded, events) = match read_session_events(store, Some(cwd), session_id) {
             Ok((_header, events)) => {
                 self.parse_count.fetch_add(1, Ordering::SeqCst);
                 let (messages, summary) = crate::history::build_task_preview(&events);
-                LoadedPreview { messages, summary }
+                (LoadedPreview { messages, summary }, Some(Arc::new(events)))
             }
-            Err(_) => LoadedPreview {
-                messages: Value::Array(Vec::new()),
-                summary: Value::Null,
-            },
+            Err(_) => (
+                LoadedPreview {
+                    messages: Value::Array(Vec::new()),
+                    summary: Value::Null,
+                },
+                None,
+            ),
         };
         let stamp_after = file_stamp(&path);
         if stamp.is_some() && stamp_after == stamp {
             let mut guard = self.inner.lock().expect("preview cache lock");
+            let turns = guard
+                .entries
+                .get(session_id)
+                .filter(|entry| entry.path == path && entry.stamp == stamp_after)
+                .map(|entry| entry.turns.clone())
+                .unwrap_or_default();
             guard.insert(
                 session_id.to_string(),
                 CacheEntry {
@@ -154,7 +165,8 @@ impl TaskPreviewCache {
                     messages: loaded.messages.clone(),
                     summary: loaded.summary.clone(),
                     full: None,
-                    turns: HashMap::new(),
+                    events,
+                    turns,
                 },
             );
         }
@@ -228,6 +240,7 @@ impl TaskPreviewCache {
                     messages: outline,
                     summary: summary.clone(),
                     full: Some(full_messages.clone()),
+                    events: Some(Arc::new(events)),
                     turns,
                 },
             );
@@ -258,26 +271,32 @@ impl TaskPreviewCache {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let stamp = file_stamp(&path);
-        {
+        let cached_events = {
             let mut guard = self.inner.lock().expect("preview cache lock");
-            let hit = guard.entries.get(session_id).and_then(|entry| {
+            if let Some(entry) = guard.entries.get(session_id) {
                 if entry.path == path && entry.stamp == stamp {
-                    entry.turns.get(&seq).cloned()
+                    if let Some(turn) = entry.turns.get(&seq).cloned() {
+                        guard.touch(session_id);
+                        return Some(turn);
+                    }
+                    entry.events.clone()
                 } else {
                     None
                 }
-            });
-            if let Some(turn) = hit {
-                guard.touch(session_id);
-                return Some(turn);
+            } else {
+                None
             }
-        }
-        let events = match read_session_events(store, Some(cwd), session_id) {
-            Ok((_header, events)) => {
-                self.parse_count.fetch_add(1, Ordering::SeqCst);
-                events
+        };
+        let events = if let Some(events) = cached_events {
+            events
+        } else {
+            match read_session_events(store, Some(cwd), session_id) {
+                Ok((_header, events)) => {
+                    self.parse_count.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(events)
+                }
+                Err(_) => return None,
             }
-            Err(_) => return None,
         };
         let turn = crate::history::build_task_preview_turn(&events, seq)?;
         let stamp_after = file_stamp(&path);
@@ -285,6 +304,7 @@ impl TaskPreviewCache {
             let mut guard = self.inner.lock().expect("preview cache lock");
             let cached = if let Some(entry) = guard.entries.get_mut(session_id) {
                 if entry.path == path && entry.stamp == stamp_after {
+                    entry.events = Some(Arc::clone(&events));
                     entry.turns.insert(seq, turn.clone());
                     true
                 } else {
@@ -330,6 +350,7 @@ mod tests {
                     messages: Value::Array(Vec::new()),
                     summary: Value::Null,
                     full: None,
+                    events: None,
                     turns: HashMap::new(),
                 },
             );

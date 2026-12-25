@@ -191,7 +191,7 @@ enum TranscriptItem {
     },
     Assistant {
         /// Session event seq; the overlay uses it to load one process row.
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(default)]
         seq: u64,
         text: String,
         thinking: String,

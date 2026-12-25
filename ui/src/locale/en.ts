@@ -499,6 +499,7 @@ export const en: Record<LocaleKey, string> = {
   "task.confirmInterrupt": "Confirm interrupt",
   "task.previewTitle": "Task #{id}",
   "task.loading": "Loading task…",
+  "task.loadingProcess": "Loading process…",
   "task.subAgent": "Sub-agent",
   "task.class": "Class",
   "task.status": "Status",

@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyProcessTurns, historyToEntries } from "./history.ts";
+import {
+  applyProcessTurns,
+  historyToEntries,
+  normalizePreviewTurn,
+} from "./history.ts";
 import { questionFromTool } from "./question.ts";
 import type {
   AssistantEntry,
@@ -222,6 +226,51 @@ test("outline process buckets keep counts until tools load", () => {
   if (steps.steps[1]?.kind !== "tool") return;
   assert.equal(steps.steps[1].name, "bash");
   assert.equal(steps.steps[1].content, "SECRET OUTPUT");
+});
+
+test("an empty turn reload still clears the pending process row", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "done",
+        process: { commands: 1, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  const filled = applyProcessTurns(entry, []);
+  assert.equal(filled.processPending, false);
+  assert.equal(filled.processSeqs, undefined);
+});
+
+test("normalizePreviewTurn reads turn bodies or extracts a full preview row", () => {
+  assert.deepEqual(
+    normalizePreviewTurn(
+      { seq: 2, thinking: "plan", tools: [{ id: "t1", name: "bash", args: {} }] },
+      2,
+    ),
+    { seq: 2, thinking: "plan", tools: [{ id: "t1", name: "bash", args: {} }] },
+  );
+  const extracted = normalizePreviewTurn(
+    {
+      messages: [
+        { role: "user", text: "go", timestamp: 1 },
+        {
+          role: "assistant",
+          seq: 2,
+          text: "done",
+          thinking: "plan",
+          tools: [{ id: "t1", name: "bash", args: {}, content: "out" }],
+        },
+      ],
+    },
+    2,
+  );
+  assert.equal(extracted.thinking, "plan");
+  assert.equal(extracted.tools?.[0]?.content, "out");
 });
 
 test("merged outline rows sum process buckets and seqs", () => {

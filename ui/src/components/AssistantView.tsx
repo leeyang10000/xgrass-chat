@@ -365,6 +365,7 @@ export const AssistantView = memo(function AssistantView({
     wasLive.current = live;
   }, [latest, live, policy.foldCompletedTurns, policy.collapseTiming]);
 
+  const processSeqKey = (entry.processSeqs ?? []).join(",");
   useEffect(() => {
     if (!processOpen || !onRevealProcess || !entry.processPending) {
       setProcessLoading(false);
@@ -378,7 +379,7 @@ export const AssistantView = memo(function AssistantView({
     return () => {
       cancelled = true;
     };
-  }, [processOpen, entry, entry.processPending, onRevealProcess]);
+  }, [processOpen, entry, entry.processPending, processSeqKey, onRevealProcess]);
 
   const renderProcess = (block: ProcessBlock, index: number) => {
     // During streaming every group keeps its head: earlier ones read as
@@ -481,7 +482,7 @@ export const AssistantView = memo(function AssistantView({
       {processOpen &&
       (processLoading || entry.processPending) &&
       lastProcessIndex === -1 ? (
-        <div className="attachment-preview-note">{t("task.loading")}</div>
+        <div className="attachment-preview-note">{t("task.loadingProcess")}</div>
       ) : null}
 
       {blocks.map((block, index) =>

@@ -495,6 +495,7 @@ export const zh = {
   "task.confirmInterrupt": "确认中断",
   "task.previewTitle": "任务 #{id}",
   "task.loading": "正在加载任务…",
+  "task.loadingProcess": "正在加载过程…",
   "task.subAgent": "子智能体",
   "task.class": "类型",
   "task.status": "状态",

@@ -11156,7 +11156,9 @@ mod tests {
         assert!(!encoded.contains("secret"));
 
         let seq = outline["messages"][1]["seq"].as_u64().unwrap();
+        let parsed = service.task_preview_parse_count();
         let turn = service.task_preview_turn(task.id, seq).unwrap();
+        assert_eq!(service.task_preview_parse_count(), parsed);
         assert_eq!(turn["seq"], seq);
         assert_eq!(turn["tools"][0]["content"], "SECRET OUTPUT");
         assert_eq!(turn["thinking"], "plan");

@@ -472,6 +472,33 @@ export type ProcessTurnPayload = {
   tools?: HistoryTool[];
 };
 
+/** Accept a turn payload, or extract one assistant row if the server ignored `view=turn`. */
+export function normalizePreviewTurn(data: unknown, seq: number): ProcessTurnPayload {
+  if (!data || typeof data !== "object") {
+    return { seq, thinking: "", tools: [] };
+  }
+  const record = data as Record<string, unknown>;
+  if (Array.isArray(record.messages)) {
+    const item = record.messages.find(
+      (message): message is AssistantItem =>
+        Boolean(message) &&
+        typeof message === "object" &&
+        (message as AssistantItem).role === "assistant" &&
+        (message as AssistantItem).seq === seq,
+    );
+    return {
+      seq,
+      thinking: item?.thinking ?? "",
+      tools: item?.tools ?? [],
+    };
+  }
+  return {
+    seq: typeof record.seq === "number" ? record.seq : seq,
+    thinking: typeof record.thinking === "string" ? record.thinking : "",
+    tools: Array.isArray(record.tools) ? (record.tools as HistoryTool[]) : [],
+  };
+}
+
 /** Fill one overlay row's process groups from `view=turn` payloads. */
 export function applyProcessTurns(
   entry: AssistantEntry,
