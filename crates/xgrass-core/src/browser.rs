@@ -14,8 +14,36 @@ pub const BROWSER_NOT_INSTALLED: &str = "BROWSER_NOT_INSTALLED";
 pub const BROWSER_START_TIMEOUT: &str = "BROWSER_START_TIMEOUT";
 pub const BROWSER_BUSY: &str = "BROWSER_BUSY";
 pub const BROWSER_EXITED: &str = "BROWSER_EXITED";
+pub const BROWSER_SANDBOX_FAILED: &str = "BROWSER_SANDBOX_FAILED";
 pub const BROWSER_PROFILE_INCOMPATIBLE: &str = "BROWSER_PROFILE_INCOMPATIBLE";
 pub const BROWSER_RESTART_REQUIRED: &str = "BROWSER_RESTART_REQUIRED";
+
+/// Fixed Debian system Chromium location accepted only when the container image
+/// explicitly opts in through the environment. Runtime-downloaded browsers and
+/// arbitrary executables named `chromium` stay rejected.
+pub const SYSTEM_CHROMIUM_PATH: &str = "/usr/bin/chromium";
+pub const SYSTEM_CHROMIUM_CANONICAL_PREFIX: &str = "/usr/lib/chromium/";
+pub const TRUSTED_SYSTEM_CHROMIUM_ENV: &str = "XGRASS_TRUSTED_SYSTEM_CHROMIUM";
+
+pub fn trusted_system_chromium_enabled() -> bool {
+    std::env::var(TRUSTED_SYSTEM_CHROMIUM_ENV)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+pub fn is_trusted_system_chromium_path(raw: &Path, canonical: &Path) -> bool {
+    if raw.to_string_lossy().trim() != SYSTEM_CHROMIUM_PATH {
+        return false;
+    }
+    let canonical_text = canonical.to_string_lossy();
+    canonical_text == "/usr/lib/chromium/chromium"
+        || canonical_text.starts_with(SYSTEM_CHROMIUM_CANONICAL_PREFIX)
+}
 
 pub const MAX_LIVE_BROWSERS: usize = 2;
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -298,6 +326,12 @@ pub fn default_candidates() -> Vec<(&'static str, PathBuf)> {
                 }
             }
         }
+        if trusted_system_chromium_enabled() {
+            let system = PathBuf::from(SYSTEM_CHROMIUM_PATH);
+            if !out.iter().any(|(_, existing)| existing == &system) {
+                out.push(("system", system));
+            }
+        }
     }
     out
 }
@@ -460,6 +494,8 @@ pub fn validate_candidate(
             | "microsoft-edge-beta"
             | "microsoft-edge-dev"
     );
+    let trusted_system_chromium = trusted_system_chromium_enabled()
+        && is_trusted_system_chromium_path(path, &canonical);
     let is_chrome_file = matches!(
         file.as_str(),
         "chrome.exe"
@@ -473,7 +509,7 @@ pub fn validate_candidate(
             | "google-chrome-beta"
             | "google-chrome-unstable"
             | "google-chrome-dev"
-    );
+    ) || (trusted_system_chromium && file == "chromium");
     if !is_edge_file && !is_chrome_file {
         return reject(format!(
             "unsupported browser executable {file:?}; only Microsoft Edge or Google Chrome are supported"
@@ -501,18 +537,19 @@ pub fn validate_candidate(
                 return reject("path is not a Microsoft Edge installation executable".into());
             }
         } else {
-            let valid_location = if cfg!(target_os = "windows") {
-                normalized.contains("/google/chrome") && normalized.contains("/application/")
-            } else if cfg!(target_os = "macos") {
-                normalized.contains("/google chrome")
-            } else {
-                (file.starts_with("google-chrome")
-                    && (normalized.starts_with("/usr/")
-                        || normalized.starts_with("/opt/")
-                        || normalized.starts_with("/snap/")))
-                    || normalized.contains("/google/chrome")
-                    || normalized.contains("/opt/google/chrome")
-            };
+            let valid_location = trusted_system_chromium
+                || if cfg!(target_os = "windows") {
+                    normalized.contains("/google/chrome") && normalized.contains("/application/")
+                } else if cfg!(target_os = "macos") {
+                    normalized.contains("/google chrome")
+                } else {
+                    (file.starts_with("google-chrome")
+                        && (normalized.starts_with("/usr/")
+                            || normalized.starts_with("/opt/")
+                            || normalized.starts_with("/snap/")))
+                        || normalized.contains("/google/chrome")
+                        || normalized.contains("/opt/google/chrome")
+                };
             if !valid_location {
                 return reject("path is not a Google Chrome installation executable".into());
             }
@@ -632,6 +669,51 @@ mod tests {
         assert_eq!(exe.source, "explicit");
         assert_eq!(exe.brand, "edge");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_headless_honors_request_and_missing_display() {
+        assert!(effective_headless(true).0);
+        assert!(effective_headless(true).1.is_none());
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!effective_headless(false).0);
+            assert!(effective_headless(false).1.is_none());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (forced, note) = effective_headless(false);
+            if has_display() {
+                assert!(!forced);
+                assert!(note.is_none());
+            } else {
+                assert!(forced);
+                assert_eq!(
+                    note,
+                    Some("no display server; browser forced headless")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_system_chromium_requires_exact_debian_paths() {
+        assert!(is_trusted_system_chromium_path(
+            Path::new("/usr/bin/chromium"),
+            Path::new("/usr/lib/chromium/chromium")
+        ));
+        assert!(!is_trusted_system_chromium_path(
+            Path::new("/usr/local/bin/chromium"),
+            Path::new("/usr/lib/chromium/chromium")
+        ));
+        assert!(!is_trusted_system_chromium_path(
+            Path::new("/usr/bin/chromium"),
+            Path::new("/tmp/chromium")
+        ));
+        assert!(!is_trusted_system_chromium_path(
+            Path::new("/usr/bin/google-chrome"),
+            Path::new("/usr/lib/chromium/chromium")
+        ));
     }
 
     #[cfg(unix)]

@@ -127,7 +127,7 @@ pub async fn lan_discover() -> Result<Vec<LanCandidate>, String> {
         .map_err(|error| error.to_string())?
 }
 
-fn certificate_error(message: &str) -> bool {
+pub(crate) fn certificate_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("certificate")
         || lower.contains("unknownissuer")
@@ -140,7 +140,7 @@ fn certificate_error(message: &str) -> bool {
         || lower.contains("cert")
 }
 
-fn error_chain(error: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
     let mut parts = vec![error.to_string()];
     let mut current = error.source();
     while let Some(source) = current {
@@ -258,7 +258,7 @@ fn apply_timeouts(
     builder
 }
 
-fn build_client(
+pub(crate) fn build_client(
     ca_pem: Option<&str>,
     timeout: Option<Duration>,
     connect_timeout: Duration,
@@ -302,6 +302,51 @@ fn build_pinned_client(
     )
     .build()
     .map_err(|error| error.to_string())
+}
+
+/// Build a rustls connector that shares the same pinned-certificate and
+/// trusted-CA rules as the HTTP client. `None` uses the default webpki roots
+/// connector from tokio-tungstenite.
+pub(crate) fn build_tls_connector(
+    ca_pem: Option<&str>,
+) -> Result<Option<tokio_tungstenite::Connector>, String> {
+    let pinned = ca_pem
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let trusted_ca_env = std::env::var("XGRASS_TRUSTED_CA")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .and_then(|path| std::fs::read(path).ok());
+    if pinned.is_none() && trusted_ca_env.is_none() {
+        return Ok(None);
+    }
+    ensure_crypto_provider();
+    let config = if let Some(pem) = pinned {
+        let pins = pem_to_ders(pem);
+        if pins.is_empty() {
+            return Err("pinned certificate is empty".into());
+        }
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier { pins }))
+            .with_no_client_auth()
+    } else {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(bytes) = trusted_ca_env.as_deref() {
+            let text = String::from_utf8_lossy(bytes);
+            for der in pem_to_ders(&text) {
+                let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+            }
+        }
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(
+        config,
+    ))))
 }
 
 fn der_to_pem(der: &[u8]) -> String {

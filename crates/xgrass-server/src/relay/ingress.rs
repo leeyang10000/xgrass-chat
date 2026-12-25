@@ -589,7 +589,7 @@ fn preflight_response(origin: &str, api: bool) -> Response {
     headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, HEAD, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -1079,13 +1079,35 @@ fn filter_headers_in_place(
         if keep.contains(&lower.as_str()) {
             if lower == "location" {
                 if let Ok(raw) = value.to_str() {
-                    if raw.starts_with('/') && !raw.starts_with("//") && !raw.contains('\\') {
-                        let prefixed = if raw.starts_with("/apps/") || raw.starts_with("/api/") {
-                            format!("/n/{node_label}{raw}")
+                    let raw = raw.trim();
+                    let node_prefix = format!("/n/{node_label}");
+                    let rewritten = if raw.is_empty()
+                        || raw.contains('\\')
+                        || raw.chars().any(|c| c.is_control())
+                        || raw.contains("..")
+                    {
+                        None
+                    } else if raw.starts_with('/') {
+                        if raw.starts_with("//") {
+                            None
+                        } else if raw.starts_with("/apps/") || raw.starts_with("/api/") {
+                            Some(format!("{node_prefix}{raw}"))
+                        } else if raw == node_prefix || raw.starts_with(&format!("{node_prefix}/")) {
+                            // Already prefixed once: never concatenate /n/<label> again.
+                            Some(raw.to_string())
                         } else {
-                            raw.to_string()
-                        };
-                        if let Ok(rewritten) = HeaderValue::from_str(&prefixed) {
+                            Some(raw.to_string())
+                        }
+                    } else if raw.contains("://") || raw.starts_with("//") {
+                        // Never forward an absolute redirect from a Host app.
+                        None
+                    } else {
+                        // Safe relative redirect (for example a service UI
+                        // subtree redirect) stays relative to the iframe path.
+                        Some(raw.to_string())
+                    };
+                    if let Some(rewritten) = rewritten {
+                        if let Ok(rewritten) = HeaderValue::from_str(&rewritten) {
                             filtered.append(name.clone(), rewritten);
                         }
                     }
@@ -2122,6 +2144,11 @@ mod tests {
         headers.append(header::LOCATION, HeaderValue::from_static("/api/meta"));
         headers.append(
             header::LOCATION,
+            HeaderValue::from_static("/n/xgrass-abc/apps/release/demo/service/"),
+        );
+        headers.append(header::LOCATION, HeaderValue::from_static("service/"));
+        headers.append(
+            header::LOCATION,
             HeaderValue::from_static("https://example.com/absolute"),
         );
         headers.append(
@@ -2145,6 +2172,8 @@ mod tests {
             vec![
                 "/n/xgrass-abc/apps/release/demo/ui/index.html".to_string(),
                 "/n/xgrass-abc/api/meta".to_string(),
+                "/n/xgrass-abc/apps/release/demo/service/".to_string(),
+                "service/".to_string(),
             ]
         );
         assert_eq!(

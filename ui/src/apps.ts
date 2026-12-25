@@ -287,6 +287,25 @@ export interface AppPlatformState {
   splitRatio: number;
 }
 
+export type AppProxyPhase =
+  | "establishing"
+  | "loading"
+  | "loaded"
+  | "failed";
+
+/** Per-instance native loopback proxy binding for remote desktop connections. */
+export interface AppProxyBinding {
+  handle: string;
+  launchUrl: string;
+  origin: string;
+  nodeId: string;
+  generation: number;
+  launchSeq: number;
+  sessionId?: string | null;
+  phase: AppProxyPhase;
+  errorCode?: string | null;
+}
+
 /** One open host tab: backend open record plus a frontend instance id. */
 export interface AppTabRecord extends AppOpenRecord {
   instanceId: string;
@@ -294,6 +313,83 @@ export interface AppTabRecord extends AppOpenRecord {
   opening?: boolean;
   /** Localized, already-sanitized failure attached to this tab. */
   openError?: string | null;
+  /** Present only for remote desktop connections using the native proxy. */
+  proxy?: AppProxyBinding;
+}
+
+/** Only remote desktop connections use the per-instance native app proxy. */
+export function shouldUseDesktopAppProxy(
+  isTauri: boolean,
+  connection:
+    | { local?: boolean; source?: string; tokenKind?: string }
+    | null
+    | undefined,
+): boolean {
+  if (!isTauri || !connection) return false;
+  if (connection.local || connection.source === "sidecar") return false;
+  if (connection.tokenKind === "bootstrap") return false;
+  return true;
+}
+
+/** Localized copy key for native proxy failure codes (never server text). */
+export function appProxyErrorReasonKey(code: unknown): string {
+  switch (code) {
+    case "certificate_untrusted":
+      return "apps.proxyError.certificate";
+    case "origin_mismatch":
+      return "apps.proxyError.originMismatch";
+    case "session_invalid":
+    case "session_expired":
+      return "apps.proxyError.sessionExpired";
+    case "app_not_started":
+      return "apps.proxyError.appNotStarted";
+    case "service_unavailable":
+      return "apps.proxyError.serviceUnavailable";
+    case "timeout":
+      return "apps.proxyError.timeout";
+    case "network_error":
+      return "apps.proxyError.network";
+    default:
+      return "apps.proxyError.unknown";
+  }
+}
+
+/** Status banner for remote desktop launches; hide terminal loaded/failed states. */
+export function visibleAppProxyPhase(
+  record: Pick<AppTabRecord, "opening" | "proxy">,
+  options: { requireProxy: boolean; hasFrame: boolean; hasError: boolean },
+): "requesting" | "establishing" | "loading" | null {
+  const phase = record.proxy?.phase;
+  if (phase === "establishing" || phase === "loading") return phase;
+  if (phase === "loaded" || phase === "failed") return null;
+  if (!options.requireProxy) return null;
+  if (record.opening) return "requesting";
+  if (!record.proxy && !options.hasFrame && !options.hasError) return "establishing";
+  return null;
+}
+
+/** Validated local launch-page URL for a native proxy binding. */
+export function resolveProxyLaunchPageUrl(
+  proxy: Pick<AppProxyBinding, "launchUrl" | "origin"> | null | undefined,
+): string | null {
+  if (!proxy || typeof proxy.launchUrl !== "string" || typeof proxy.origin !== "string") {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(proxy.launchUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || !parsed.port) {
+    return null;
+  }
+  if (parsed.origin !== proxy.origin) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (!/^\/n\/[A-Za-z0-9_-]+\/apps\/__launch$/.test(parsed.pathname)) {
+    return null;
+  }
+  return parsed.toString();
 }
 
 /** Default true: apps open a fresh host tab on every Launchpad click. */
@@ -336,8 +432,23 @@ export type AppPlatformAction =
       replaceTicket?: boolean;
       /** Matched SSE arrived while the matching RPC ticket is still pending. */
       awaitingTicket?: boolean;
+      /** Native proxy binding created for this ticket. */
+      proxy?: AppProxyBinding;
     }
   | { type: "opening"; instanceId: string }
+  | { type: "proxy"; instanceId: string; proxy: AppProxyBinding }
+  | {
+      type: "proxy-status";
+      instanceId: string;
+      handle: string;
+      nodeId: string;
+      generation: number;
+      launchSeq: number;
+      phase: AppProxyPhase;
+      sessionId?: string | null;
+      errorCode?: string | null;
+      httpStatus?: number | null;
+    }
   | { type: "open-failed"; instanceId: string; message: string | null }
   | { type: "closed"; key: string }
   | { type: "select"; key: string }
@@ -405,7 +516,10 @@ export interface AppLaunchAutoRefreshContext {
  */
 export function shouldAutoRefreshAppLaunch(
   record:
-    | Pick<AppTabRecord, "opening" | "launch_ticket" | "ticket_expires_at">
+    | Pick<
+        AppTabRecord,
+        "opening" | "launch_ticket" | "ticket_expires_at" | "proxy"
+      >
     | null
     | undefined,
   context: AppLaunchAutoRefreshContext,
@@ -414,7 +528,28 @@ export function shouldAutoRefreshAppLaunch(
   if (!context.selected || !context.visible) return false;
   if (context.attempted || context.refreshing) return false;
   if (record.opening) return false;
+  // An already established proxy session keeps using its in-memory cookie even
+  // after the one-time launch ticket expires; never auto-refresh it.
+  if (record.proxy) return false;
   return !hasUsableLaunchTicket(record, context.now);
+}
+
+/** Retry a failed native proxy at most once automatically. */
+export function shouldAutoRecoverAppProxy(
+  record: Pick<AppTabRecord, "proxy"> | null | undefined,
+  context: {
+    selected: boolean;
+    visible: boolean;
+    attempted: boolean;
+    refreshing?: boolean;
+  },
+): boolean {
+  if (!record?.proxy || record.proxy.phase !== "failed") return false;
+  if (!context.selected || !context.visible) return false;
+  if (context.attempted || context.refreshing) return false;
+  return !["certificate_untrusted", "origin_mismatch"].includes(
+    record.proxy.errorCode ?? "",
+  );
 }
 
 export interface MergeOpenRecordOptions {
@@ -814,11 +949,16 @@ export function appPlatformReducer(
       const record = { ...action.record };
       const apps = upsertApps(state.apps, record.app);
       const awaitingTicket = action.awaitingTicket === true;
-      const initialTab = (instanceId: string): AppTabRecord => ({
-        ...record,
-        instanceId,
-        ...(awaitingTicket ? { opening: true, openError: null } : {}),
-      });
+      const withProxy = (tab: AppTabRecord): AppTabRecord =>
+        action.proxy
+          ? { ...tab, proxy: action.proxy, opening: false, openError: null }
+          : tab;
+      const initialTab = (instanceId: string): AppTabRecord =>
+        withProxy({
+          ...record,
+          instanceId,
+          ...(awaitingTicket ? { opening: true, openError: null } : {}),
+        });
       if (action.source === "worker") {
         const matches = state.open.filter(
           (existing) => existing.app.key === record.app.key,
@@ -835,7 +975,7 @@ export function appPlatformReducer(
           // manifest URL change so the new run capability reaches the frame).
           const open = state.open.map((existing) =>
             existing.app.key === record.app.key
-              ? mergeOpenRecord(existing, record)
+              ? withProxy(mergeOpenRecord(existing, record))
               : existing,
           );
           return {
@@ -845,7 +985,7 @@ export function appPlatformReducer(
             selectedKey: target.instanceId,
           };
         }
-        const instanceId = createAppInstanceId();
+        const instanceId = action.instanceId ?? createAppInstanceId();
         return {
           ...state,
           apps,
@@ -863,7 +1003,7 @@ export function appPlatformReducer(
         if (existingForKey) {
           const open = state.open.map((existing) =>
             existing.app.key === record.app.key
-              ? mergeOpenRecord(existing, record, { awaitingTicket })
+              ? withProxy(mergeOpenRecord(existing, record, { awaitingTicket }))
               : existing,
           );
           const singleton =
@@ -890,10 +1030,12 @@ export function appPlatformReducer(
       if (!isMultiInstanceApp(record.app) && existingForKey) {
         const open = state.open.map((existing) =>
           existing.instanceId === existingForKey.instanceId
-            ? mergeOpenRecord(existing, record, {
-                replaceTicket: action.replaceTicket === true,
-                awaitingTicket,
-              })
+            ? withProxy(
+                mergeOpenRecord(existing, record, {
+                  replaceTicket: action.replaceTicket === true,
+                  awaitingTicket,
+                }),
+              )
             : existing,
         );
         return {
@@ -909,10 +1051,12 @@ export function appPlatformReducer(
       if (existingInstance) {
         const open = state.open.map((existing) =>
           existing.instanceId === action.instanceId
-            ? mergeOpenRecord(existing, record, {
-                replaceTicket: action.replaceTicket === true,
-                awaitingTicket,
-              })
+            ? withProxy(
+                mergeOpenRecord(existing, record, {
+                  replaceTicket: action.replaceTicket === true,
+                  awaitingTicket,
+                }),
+              )
             : existing,
         );
         return { ...state, apps, open, selectedKey: action.instanceId! };
@@ -934,6 +1078,53 @@ export function appPlatformReducer(
           record.instanceId === action.instanceId
             ? { ...record, opening: true, openError: null }
             : record,
+        ),
+      };
+    }
+    case "proxy": {
+      if (!state.open.some((record) => record.instanceId === action.instanceId)) {
+        return state;
+      }
+      return {
+        ...state,
+        open: state.open.map((record) =>
+          record.instanceId === action.instanceId
+            ? {
+                ...record,
+                proxy: action.proxy,
+                opening: false,
+                openError: null,
+              }
+            : record,
+        ),
+      };
+    }
+    case "proxy-status": {
+      const target = state.open.find(
+        (record) => record.instanceId === action.instanceId,
+      );
+      if (
+        !target?.proxy ||
+        target.proxy.handle !== action.handle ||
+        target.proxy.nodeId !== action.nodeId ||
+        target.proxy.generation !== action.generation ||
+        target.proxy.launchSeq !== action.launchSeq
+      ) {
+        return state;
+      }
+      const proxy: AppProxyBinding = {
+        ...target.proxy,
+        phase: action.phase,
+        sessionId: action.sessionId ?? target.proxy.sessionId,
+        errorCode:
+          action.phase === "failed"
+            ? action.errorCode ?? "launch_failed"
+            : null,
+      };
+      return {
+        ...state,
+        open: state.open.map((record) =>
+          record.instanceId === action.instanceId ? { ...record, proxy } : record,
         ),
       };
     }
@@ -1197,19 +1388,55 @@ export interface AppPaneLaunchState {
 }
 
 export function resolveAppPaneLaunch(
-  record: Pick<AppTabRecord, "launch_url" | "launch_ticket" | "opening" | "openError">,
+  record: Pick<
+    AppTabRecord,
+    "launch_url" | "launch_ticket" | "opening" | "openError" | "proxy"
+  >,
   origin: string | null | undefined,
   localError?: string | null,
+  options?: { requireProxy?: boolean },
 ): AppPaneLaunchState {
   const hasTicket = nonEmptyString(record.launch_ticket) !== undefined;
   const hasLaunchUrl = nonEmptyString(record.launch_url) !== undefined;
-  const frameSrc =
-    hasTicket && hasLaunchUrl
-      ? resolveLaunchPageUrl(record.launch_url, origin)
-      : null;
+  const proxySrc = resolveProxyLaunchPageUrl(record.proxy);
+  const frameSrc = proxySrc
+    ? proxySrc
+    : options?.requireProxy
+      ? null
+      : hasTicket && hasLaunchUrl
+        ? resolveLaunchPageUrl(record.launch_url, origin)
+        : null;
+  if (options?.requireProxy && record.proxy?.phase === "failed") {
+    return {
+      frameSrc: null,
+      loading: false,
+      reasonKey: appProxyErrorReasonKey(record.proxy.errorCode),
+      error: null,
+      retryable: true,
+    };
+  }
   const error = localError ?? record.openError ?? null;
   if (error) {
     return { frameSrc, loading: false, reasonKey: null, error, retryable: true };
+  }
+  if (options?.requireProxy && !record.proxy) {
+    if (record.opening || (hasTicket && hasLaunchUrl)) {
+      return {
+        frameSrc: null,
+        loading: true,
+        reasonKey: null,
+        error: null,
+        retryable: false,
+      };
+    }
+    return {
+      frameSrc: null,
+      loading: false,
+      reasonKey:
+        hasTicket && hasLaunchUrl ? "apps.launchInvalid" : "apps.launchMissing",
+      error: null,
+      retryable: true,
+    };
   }
   if (!frameSrc) {
     if (record.opening) {
@@ -1243,7 +1470,17 @@ export function resolveAppPaneLaunch(
 export function launchErrorReasonKey(code: unknown): string {
   if (code === "invalid_launch_ticket") return "apps.launchExpired";
   if (code === "network_error") return "apps.launchNetworkFailed";
-  return "apps.launchFailed";
+  switch (code) {
+    case "certificate_untrusted":
+    case "origin_mismatch":
+    case "session_invalid":
+    case "app_not_started":
+    case "service_unavailable":
+    case "timeout":
+      return appProxyErrorReasonKey(code);
+    default:
+      return "apps.launchFailed";
+  }
 }
 
 /** Validate the iframe payload `{type:"xgrass.openTaskPreview", taskId, focusSeq?}`. */
@@ -1267,6 +1504,8 @@ export interface TasksPreviewMessageContext {
   record: Pick<AppOpenRecord, "url" | "app"> | null | undefined;
   /** `iframe.contentWindow` of the currently mounted frame for that instance. */
   expectedSource: unknown;
+  /** Actual iframe origin (proxy origin when present); defaults to record url. */
+  expectedOrigin?: string | null;
 }
 
 export interface TasksPreviewMessageEvent {
@@ -1294,7 +1533,10 @@ export function parseTasksPreviewMessage(
   if (!context.expectedSource || event.source !== context.expectedSource) {
     return null;
   }
-  const origin = gatewayOriginFromUrl(record.url);
+  const origin =
+    context.expectedOrigin !== undefined
+      ? context.expectedOrigin
+      : gatewayOriginFromUrl(record.url);
   if (!origin || typeof event.origin !== "string" || event.origin !== origin) {
     return null;
   }

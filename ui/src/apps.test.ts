@@ -25,12 +25,14 @@ import {
   devTaskIds,
   resolveAppPaneLaunch,
   resolveLaunchPageUrl,
+  resolveProxyLaunchPageUrl,
   resolveNodeAppUrl,
   emptyTasksFocusSeqState,
   filterApps,
   gatewayOriginFromUrl,
   hasUsableLaunchTicket,
   appOpenRecordForEvent,
+  appProxyErrorReasonKey,
   isAppSourcedMcp,
   isAppSourcedSkill,
   isBuiltinApp,
@@ -51,8 +53,11 @@ import {
   prunePendingAppOpens,
   redactAppErrorText,
   settlePendingAppOpenRpc,
+  shouldAutoRecoverAppProxy,
   shouldAutoRefreshAppLaunch,
   shouldDeliverLaunchTicket,
+  shouldUseDesktopAppProxy,
+  visibleAppProxyPhase,
   splitRatioForKey,
   tasksActiveMessage,
   validateTasksPreviewMessage,
@@ -2067,5 +2072,257 @@ test("closing a tab or switching node discards late RPC and SSE responses", () =
   assert.deepEqual(
     pruned.map((entry) => entry.instanceId),
     ["term-4"],
+  );
+});
+
+
+test("desktop app proxy is enabled only for remote desktop connections", () => {
+  assert.equal(shouldUseDesktopAppProxy(false, { local: false, source: "lan" }), false);
+  assert.equal(shouldUseDesktopAppProxy(true, null), false);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: true, source: "manual" }), false);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "sidecar" }), false);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "relay", tokenKind: "api" }), true);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "lan", tokenKind: "api" }), true);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "lan", tokenKind: "bootstrap" }), false);
+});
+
+test("proxy binding reducer stores session id, ignores stale status and clears on close", () => {
+  const app = summary("release:demo", { status: "running", uiType: "url" });
+  const origin = "http://127.0.0.1:45123";
+  const launchUrl = `${origin}/n/abc123/apps/__launch`;
+  const proxy = {
+    handle: "apx_1",
+    launchUrl,
+    origin,
+    nodeId: "node-1",
+    generation: 3,
+    launchSeq: 5,
+    phase: "establishing" as const,
+    sessionId: null,
+    errorCode: null,
+  };
+  let state = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {
+    type: "list",
+    payload: { apps: [app], diagnostics: [] },
+  });
+  state = appPlatformReducer(state, {
+    type: "opened",
+    record: { ...openRecord(app), launch_url: "/apps/__launch", launch_ticket: "lt_1" },
+    instanceId: "inst-1",
+    proxy,
+  });
+  assert.equal(state.open[0].proxy?.handle, "apx_1");
+  assert.equal(resolveProxyLaunchPageUrl(proxy), launchUrl);
+  assert.equal(resolveProxyLaunchPageUrl({ ...proxy, launchUrl: "https://evil.example/n/a/apps/__launch" }), null);
+  assert.equal(resolveProxyLaunchPageUrl({ ...proxy, origin: "http://127.0.0.1:9" }), null);
+
+  state = appPlatformReducer(state, {
+    type: "proxy-status",
+    instanceId: "inst-1",
+    handle: "apx_1",
+    nodeId: "node-1",
+    generation: 3,
+    launchSeq: 5,
+    phase: "loading",
+    sessionId: "asid_1",
+  });
+  assert.equal(state.open[0].proxy?.phase, "loading");
+  assert.equal(state.open[0].proxy?.sessionId, "asid_1");
+
+  // Stale callbacks from an older handle/sequence never mutate the new state.
+  const before = state;
+  state = appPlatformReducer(state, {
+    type: "proxy-status",
+    instanceId: "inst-1",
+    handle: "apx_old",
+    nodeId: "node-1",
+    generation: 3,
+    launchSeq: 4,
+    phase: "failed",
+    errorCode: "timeout",
+  });
+  assert.equal(state, before);
+
+  state = appPlatformReducer(state, {
+    type: "proxy-status",
+    instanceId: "inst-1",
+    handle: "apx_1",
+    nodeId: "node-1",
+    generation: 3,
+    launchSeq: 5,
+    phase: "loaded",
+  });
+  assert.equal(state.open[0].proxy?.phase, "loaded");
+  assert.equal(state.open[0].proxy?.errorCode, null);
+
+  state = appPlatformReducer(state, { type: "closed", key: "inst-1" });
+  assert.deepEqual(state.open, []);
+});
+
+test("remote desktop launch must use the native loopback proxy, not the node origin", () => {
+  const app = summary("release:tasks", { status: "running" });
+  const lanOrigin = "https://192.168.1.50:3443";
+  const relayOrigin = "https://chat-nodes.example.com/n/debian";
+  const record = {
+    ...openRecord(app),
+    launch_url: "/apps/__launch",
+    launch_ticket: "lt_1",
+  };
+  const lanDirect = resolveAppPaneLaunch(record, lanOrigin, null, { requireProxy: true });
+  assert.equal(lanDirect.frameSrc, null);
+  assert.equal(lanDirect.loading, true);
+  const relayDirect = resolveAppPaneLaunch(record, relayOrigin, null, { requireProxy: true });
+  assert.equal(relayDirect.frameSrc, null);
+  const proxyOrigin = "http://127.0.0.1:45501";
+  const proxied = resolveAppPaneLaunch(
+    {
+      ...record,
+      proxy: {
+        handle: "apx_1",
+        launchUrl: `${proxyOrigin}/n/tok/apps/__launch`,
+        origin: proxyOrigin,
+        nodeId: "node-1",
+        generation: 1,
+        launchSeq: 1,
+        phase: "establishing",
+      },
+    },
+    lanOrigin,
+    null,
+    { requireProxy: true },
+  );
+  assert.equal(proxied.frameSrc, `${proxyOrigin}/n/tok/apps/__launch`);
+  assert.equal(visibleAppProxyPhase(record, { requireProxy: true, hasFrame: false, hasError: false }), "establishing");
+  assert.equal(
+    visibleAppProxyPhase(
+      { ...record, proxy: { handle: "h", launchUrl: proxied.frameSrc!, origin: proxyOrigin, nodeId: "n", generation: 1, launchSeq: 1, phase: "loaded" } },
+      { requireProxy: true, hasFrame: true, hasError: false },
+    ),
+    null,
+  );
+});
+
+test("AppPane launch resolution prefers the native proxy and maps proxy failures", () => {
+  const app = summary("release:demo", { status: "running" });
+  const base = {
+    ...openRecord(app),
+    launch_url: "https://chat-nodes.example.com/n/label/apps/__launch",
+    launch_ticket: "lt_1",
+  };
+  const origin = "http://127.0.0.1:45555";
+  const proxy = {
+    handle: "apx_1",
+    launchUrl: `${origin}/n/tok/apps/__launch`,
+    origin,
+    nodeId: "node-1",
+    generation: 1,
+    launchSeq: 1,
+    phase: "establishing" as const,
+  };
+  const withoutProxy = resolveAppPaneLaunch(base, "https://chat-nodes.example.com/n/label", null, {
+    requireProxy: true,
+  });
+  assert.equal(withoutProxy.frameSrc, null);
+  assert.equal(withoutProxy.loading, true);
+
+  const withProxy = resolveAppPaneLaunch({ ...base, proxy }, "https://chat-nodes.example.com/n/label", null, {
+    requireProxy: true,
+  });
+  assert.equal(withProxy.frameSrc, proxy.launchUrl);
+  assert.equal(withProxy.loading, false);
+
+  const failed = resolveAppPaneLaunch(
+    { ...base, proxy: { ...proxy, phase: "failed", errorCode: "session_invalid" } },
+    "https://chat-nodes.example.com/n/label",
+    null,
+    { requireProxy: true },
+  );
+  assert.equal(failed.frameSrc, null);
+  assert.equal(failed.reasonKey, "apps.proxyError.sessionExpired");
+  assert.equal(failed.retryable, true);
+  assert.equal(appProxyErrorReasonKey("certificate_untrusted"), "apps.proxyError.certificate");
+  assert.equal(appProxyErrorReasonKey("origin_mismatch"), "apps.proxyError.originMismatch");
+  assert.equal(appProxyErrorReasonKey("app_not_started"), "apps.proxyError.appNotStarted");
+  assert.equal(appProxyErrorReasonKey("service_unavailable"), "apps.proxyError.serviceUnavailable");
+  assert.equal(appProxyErrorReasonKey("timeout"), "apps.proxyError.timeout");
+});
+
+test("loaded proxy sessions never auto-refresh after ticket expiry; failed proxies recover once", () => {
+  const expired = "2000-01-01T00:00:00Z";
+  const proxy = {
+    handle: "apx_1",
+    launchUrl: "http://127.0.0.1:45555/n/tok/apps/__launch",
+    origin: "http://127.0.0.1:45555",
+    nodeId: "node-1",
+    generation: 1,
+    launchSeq: 1,
+    phase: "loaded" as const,
+  };
+  const record = {
+    opening: false,
+    launch_ticket: "lt_old",
+    ticket_expires_at: expired,
+    proxy,
+  };
+  assert.equal(
+    shouldAutoRefreshAppLaunch(record, {
+      selected: true,
+      visible: true,
+      attempted: false,
+      refreshing: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoRecoverAppProxy(
+      { proxy: { ...proxy, phase: "failed", errorCode: "timeout" } },
+      { selected: true, visible: true, attempted: false },
+    ),
+    true,
+  );
+  assert.equal(
+    shouldAutoRecoverAppProxy(
+      { proxy: { ...proxy, phase: "failed", errorCode: "timeout" } },
+      { selected: true, visible: true, attempted: true },
+    ),
+    false,
+  );
+  assert.equal(
+    shouldAutoRecoverAppProxy(
+      { proxy: { ...proxy, phase: "failed", errorCode: "certificate_untrusted" } },
+      { selected: true, visible: true, attempted: false },
+    ),
+    false,
+  );
+});
+
+test("Tasks preview validation accepts the proxy iframe origin and rejects stale node origin", () => {
+  const tasks = summary("release:tasks", { status: "running", builtin: true });
+  const record = openRecord(tasks);
+  const frame = {};
+  const event = {
+    source: frame,
+    origin: "http://127.0.0.1:4567",
+    data: { type: "xgrass.openTaskPreview", taskId: 12 },
+  };
+  const baseContext = {
+    selected: true,
+    record,
+    expectedSource: frame,
+  };
+  assert.deepEqual(parseTasksPreviewMessage(event, baseContext), { taskId: 12 });
+  assert.deepEqual(
+    parseTasksPreviewMessage(
+      { ...event, origin: "http://127.0.0.1:45555" },
+      { ...baseContext, expectedOrigin: "http://127.0.0.1:45555" },
+    ),
+    { taskId: 12 },
+  );
+  assert.equal(
+    parseTasksPreviewMessage(
+      event,
+      { ...baseContext, expectedOrigin: "http://127.0.0.1:45555" },
+    ),
+    null,
   );
 });

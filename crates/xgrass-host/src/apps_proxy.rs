@@ -114,15 +114,24 @@ pub fn extract_origin_header(headers: &HeaderMap) -> OriginHeader {
     let Ok(parsed) = url::Url::parse(trimmed) else {
         return OriginHeader::Invalid;
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let scheme = parsed.scheme();
+    let tauri_desktop = scheme == "tauri"
+        && parsed.host_str() == Some("localhost")
+        && parsed.port().is_none();
+    if !matches!(scheme, "http" | "https") && !tauri_desktop {
         return OriginHeader::Invalid;
     }
+    let valid_path = if tauri_desktop {
+        matches!(parsed.path(), "" | "/")
+    } else {
+        parsed.path() == "/"
+    };
     if parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
         || parsed.fragment().is_some()
-        || parsed.path() != "/"
+        || !valid_path
     {
         return OriginHeader::Invalid;
     }
@@ -287,7 +296,7 @@ pub fn ticket_exchange_origin_ok(
     exchange: &ExchangeRequestContext,
 ) -> bool {
     if let Some(bound) = bound_parent {
-        constant_time_eq(bound, parent_origin)
+        configured_origin_allowed && constant_time_eq(bound, parent_origin)
     } else if let Some(candidate) = candidate_origin {
         !exchange.relay
             && exchange
@@ -302,6 +311,7 @@ pub fn ticket_exchange_origin_ok(
 
 #[derive(Debug, Clone)]
 struct AppSession {
+    id: String,
     key_id: String,
     app_key: String,
     path_prefix: String,
@@ -505,7 +515,7 @@ impl AppSessions {
         state: &HostState,
         ticket: &str,
         parent_origin: &str,
-    ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
+    ) -> Result<(String, String, String, String), (StatusCode, &'static str, String)> {
         self.exchange_ticket_secure(
             state,
             ticket,
@@ -522,7 +532,7 @@ impl AppSessions {
         parent_origin: &str,
         secure_transport: bool,
         exchange: &ExchangeRequestContext,
-    ) -> Result<(String, String, String), (StatusCode, &'static str, String)> {
+    ) -> Result<(String, String, String, String), (StatusCode, &'static str, String)> {
         if ticket.is_empty() || ticket.len() > 256 || parent_origin.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -585,7 +595,9 @@ impl AppSessions {
         }
         let cookie_name = format!("xg_app_{}", &random_secret("")[..12]);
         let value = random_secret("as_");
+        let session_id = random_secret("asid_");
         let session = AppSession {
+            id: session_id.clone(),
             key_id: entry.key_id.clone(),
             app_key: entry.app_key.clone(),
             path_prefix: entry.path_prefix.clone(),
@@ -610,7 +622,7 @@ impl AppSessions {
             entry.path_prefix,
             SESSION_TTL.as_secs()
         );
-        Ok((cookie, entry.redirect_url, cookie_name))
+        Ok((cookie, entry.redirect_url, cookie_name, session_id))
     }
 
     /// Authorize one proxied request using any of its `xg_app_*` cookies.
@@ -708,6 +720,31 @@ impl AppSessions {
             }
         }
         drop.len()
+    }
+
+    /// Revoke only the session with this non-credential id, provided it
+    /// still belongs to the same key and app. Unknown/expired ids are a
+    /// no-op so old clients can never widen a single close into a full revoke.
+    pub fn revoke_session_for(&self, key_id: &str, app_key: &str, session_id: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let target = guard
+            .sessions
+            .iter()
+            .find(|(_, session)| {
+                session.id == session_id
+                    && session.key_id == key_id
+                    && session.app_key == app_key
+            })
+            .map(|(digest, _)| digest.clone());
+        if let Some(digest) = target {
+            if let Some(session) = guard.sessions.remove(&digest) {
+                session.cancel.cancel();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn revoke_app(&self, app_key: &str) -> usize {
@@ -842,7 +879,7 @@ async fn launch_exchange(
         secure,
         &exchange,
     ) {
-        Ok((cookie, redirect_url, _)) => {
+        Ok((cookie, redirect_url, _, session_id)) => {
             let Ok(cookie_header) = HeaderValue::from_str(&cookie) else {
                 let mut response = crate::auth::json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -859,7 +896,7 @@ async fn launch_exchange(
             };
             let mut response = (
                 StatusCode::OK,
-                Json(json!({ "redirect_url": redirect_url })),
+                Json(json!({ "redirect_url": redirect_url, "session_id": session_id })),
             )
                 .into_response();
             let headers = response.headers_mut();
@@ -907,7 +944,27 @@ fn gateway_port(state: &HostState) -> Option<u16> {
     text.trim().parse().ok()
 }
 
-async fn app_proxy(State(state): State<HostState>, request: Request) -> Response {
+fn is_loopback_host_header(raw: &str) -> bool {
+    let host = raw.trim();
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if let Some((name, port)) = host.rsplit_once(':') {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    } else {
+        host
+    };
+    matches!(host.trim_end_matches('.').to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+async fn app_proxy(
+    State(state): State<HostState>,
+    relay_ctx: Option<axum::Extension<crate::state::RelayRequestContext>>,
+    request: Request,
+) -> Response {
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let cookies = cookie_values(request.headers());
@@ -949,7 +1006,6 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
         }
         let headers = parts.headers.clone();
         let cancel = session.cancel.clone();
-        let session_key = session.session_key.clone();
         let (upstream_stream, selected) =
             match connect_upstream_websocket(&upstream, &headers, port).await {
                 Ok(value) => value,
@@ -966,7 +1022,7 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
             None => ws,
         };
         return ws.on_upgrade(move |socket| {
-            bridge_websocket(socket, upstream_stream, cancel, session_key)
+            bridge_websocket(socket, upstream_stream, cancel)
         });
     }
 
@@ -986,7 +1042,13 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
         upstream.push_str(&query);
     }
     let method = request.method().clone();
-    let upstream_headers = forward_http_headers(request.headers(), port);
+    let host_header = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let remote_client = relay_ctx.is_some() || !is_loopback_host_header(host_header);
+    let upstream_headers = forward_http_headers(request.headers(), port, remote_client);
     let body = request.into_body();
     let body_stream = body
         .into_data_stream()
@@ -1011,9 +1073,11 @@ async fn app_proxy(State(state): State<HostState>, request: Request) -> Response
     let headers = upstream_response.headers().clone();
     let cancel = session.cancel.clone();
     let source = upstream_response.bytes_stream();
+    let cancelled = Box::pin(cancel.clone().cancelled_owned());
     let guarded = CancellableStream {
         inner: Box::pin(source),
         cancel,
+        cancelled,
     };
     let body =
         Body::from_stream(guarded.map(|item| {
@@ -1049,7 +1113,11 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-fn forward_http_headers(headers: &axum::http::HeaderMap, port: u16) -> reqwest::header::HeaderMap {
+fn forward_http_headers(
+    headers: &axum::http::HeaderMap,
+    port: u16,
+    remote_client: bool,
+) -> reqwest::header::HeaderMap {
     let mut out = reqwest::header::HeaderMap::new();
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -1059,6 +1127,7 @@ fn forward_http_headers(headers: &axum::http::HeaderMap, port: u16) -> reqwest::
             || lower == "content-length"
             || lower == "origin"
             || lower == "referer"
+            || lower == "x-xgrass-app-proxy"
         {
             continue;
         }
@@ -1075,6 +1144,12 @@ fn forward_http_headers(headers: &axum::http::HeaderMap, port: u16) -> reqwest::
     if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("http://127.0.0.1:{port}")) {
         out.insert(reqwest::header::ORIGIN, value);
     }
+    if remote_client {
+        out.insert(
+            reqwest::header::HeaderName::from_static("x-xgrass-app-proxy"),
+            reqwest::header::HeaderValue::from_static("1"),
+        );
+    }
     out
 }
 
@@ -1089,6 +1164,7 @@ fn local_http_client() -> Result<reqwest::Client, String> {
 struct CancellableStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     cancel: CancellationToken,
+    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 impl Stream for CancellableStream {
@@ -1099,12 +1175,8 @@ impl Stream for CancellableStream {
         if this.cancel.is_cancelled() {
             return Poll::Ready(None);
         }
-        let cancel = this.cancel.clone();
-        {
-            let mut cancelled = Box::pin(cancel.cancelled());
-            if cancelled.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(None);
-            }
+        if this.cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
         }
         this.inner.as_mut().poll_next(cx)
     }
@@ -1191,7 +1263,6 @@ async fn bridge_websocket(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     cancel: CancellationToken,
-    session_key: String,
 ) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
@@ -1450,6 +1521,30 @@ mod tests {
             TicketOrigin::Invalid
         );
 
+        let mut tauri_origin = headers.clone();
+        tauri_origin.insert(header::ORIGIN, HeaderValue::from_static("tauri://localhost"));
+        assert_eq!(
+            extract_origin_header(&tauri_origin),
+            OriginHeader::Valid("tauri://localhost".into())
+        );
+        for desktop in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://127.0.0.1:1420",
+            "http://localhost:1420",
+        ] {
+            let mut header = headers.clone();
+            header.insert(header::ORIGIN, HeaderValue::from_str(desktop).unwrap());
+            assert_eq!(
+                extract_origin_header(&header),
+                OriginHeader::Valid(desktop.into()),
+                "{desktop}"
+            );
+        }
+        let mut custom_origin = headers.clone();
+        custom_origin.insert(header::ORIGIN, HeaderValue::from_static("myapp://localhost"));
+        assert_eq!(extract_origin_header(&custom_origin), OriginHeader::Invalid);
+
         let mut null_origin = headers.clone();
         null_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
         assert_eq!(extract_origin_header(&null_origin), OriginHeader::Invalid);
@@ -1534,6 +1629,13 @@ mod tests {
             Some(bound),
             None,
             bound,
+            true,
+            &relay_exchange
+        ));
+        assert!(!ticket_exchange_origin_ok(
+            Some(bound),
+            None,
+            bound,
             false,
             &relay_exchange
         ));
@@ -1564,7 +1666,15 @@ mod tests {
         headers.insert("x-tasks-access", HeaderValue::from_static("tasks-token"));
         headers.insert("cookie", HeaderValue::from_static("xg_app_s=secret"));
         headers.insert("origin", HeaderValue::from_static("https://evil.example"));
-        let forwarded = forward_http_headers(&headers, 4100);
+        let forwarded = forward_http_headers(&headers, 4100, false);
+        assert!(forwarded.get("x-xgrass-app-proxy").is_none());
+        let remote = forward_http_headers(&headers, 4100, true);
+        assert_eq!(
+            remote
+                .get("x-xgrass-app-proxy")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
         assert_eq!(
             forwarded
                 .get("x-tasks-access")

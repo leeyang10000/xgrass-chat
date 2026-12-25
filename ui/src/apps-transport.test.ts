@@ -118,21 +118,24 @@ test("http transport maps every app method to its management route", async () =>
   await transport.appsClose("dev:7:demo");
   assert.deepEqual(calls[5].body, { key: "dev:7:demo" });
   assert.equal(calls[5].url, "/api/apps/close");
+  await transport.appsClose("dev:7:demo", "asid_session");
+  assert.deepEqual(calls[6].body, { key: "dev:7:demo", session_id: "asid_session" });
+  assert.equal(calls[6].url, "/api/apps/close");
 
   const installed = await transport.appsInstallZip("UEs=", 7);
   assert.equal(installed.key, "dev:7:demo");
-  assert.deepEqual(calls[6].body, { data: "UEs=", taskId: 7 });
-  assert.equal(calls[6].url, "/api/apps/install-zip");
+  assert.deepEqual(calls[7].body, { data: "UEs=", taskId: 7 });
+  assert.equal(calls[7].url, "/api/apps/install-zip");
 
   const exported = await transport.appsExportZip("dev:7:demo");
   assert.equal(exported.fileName, "demo-0.1.0.zip");
-  assert.deepEqual(calls[7].body, { key: "dev:7:demo" });
-  assert.equal(calls[7].url, "/api/apps/export-zip");
+  assert.deepEqual(calls[8].body, { key: "dev:7:demo" });
+  assert.equal(calls[8].url, "/api/apps/export-zip");
 
   const uninstalled = await transport.appsUninstall("dev:7:demo", true);
   assert.equal(uninstalled.key, "dev:7:demo");
-  assert.deepEqual(calls[8].body, { key: "dev:7:demo", purgeData: true });
-  assert.equal(calls[8].url, "/api/apps/uninstall");
+  assert.deepEqual(calls[9].body, { key: "dev:7:demo", purgeData: true });
+  assert.equal(calls[9].url, "/api/apps/uninstall");
 
   const sent = await transport.appsSendMessage(
     "dev:7:demo",
@@ -141,17 +144,17 @@ test("http transport maps every app method to its management route", async () =>
     { job: 1 },
   );
   assert.equal(sent.id, "m1");
-  assert.deepEqual(calls[9].body, {
+  assert.deepEqual(calls[10].body, {
     key: "dev:7:demo",
     text: "hello",
     markdown: "**hello**",
     metadata: { job: 1 },
   });
-  assert.equal(calls[9].url, "/api/apps/send-message");
+  assert.equal(calls[10].url, "/api/apps/send-message");
 
   await transport.saveAppearance({ appSplitRatio: 0.6 });
-  assert.equal(calls[10].url, "/api/appearance");
-  assert.deepEqual(calls[10].body, { appSplitRatio: 0.6 });
+  assert.equal(calls[11].url, "/api/appearance");
+  assert.deepEqual(calls[11].body, { appSplitRatio: 0.6 });
 });
 
 test("http transport surfaces structured backend error strings", async () => {

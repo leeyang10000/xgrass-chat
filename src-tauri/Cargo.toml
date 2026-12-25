@@ -31,7 +31,11 @@ mdns-sd.workspace = true
 url.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+webpki-roots.workspace = true
+xgrass-relay-protocol.workspace = true
 if-addrs = "0.13"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 

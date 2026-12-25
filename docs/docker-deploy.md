@@ -9,7 +9,7 @@
 | Server 构建 | `deploy/docker/Dockerfile.server` | Rust 1.89+ `--locked --release` 构建 `xgrass-server`；**不再构建或复制浏览器 SPA**；运行镜像非 root（`10001:10001`），无 MySQL 客户端运行库、无 frpc/frps |
 | Server 镜像 | 本地 `xgrass-local/xgrass-server:test`；ACR `${IMAGE_PREFIX}/xgrass-chat-server:${IMAGE_TAG}` | 只提供控制面 `/v1/*`、`/health`、私网 `/internal/caddy/ask` 与可选私有中继业务入口 `3101`；不包含 `/app/ui`、`/app/admin`，默认不托管 SPA |
 | 静态 Web/Admin 镜像 | `deploy/docker/Dockerfile.web` / `Dockerfile.admin`（本地 `xgrass-local/xgrass-chat-web:test` / `xgrass-local/xgrass-chat-admin:test`；ACR `${IMAGE_PREFIX}/xgrass-chat-web:${IMAGE_TAG}` / `xgrass-chat-admin:${IMAGE_TAG}`） | Node 22 + 固定 pnpm 构建对应 `dist`，运行层为非 root Caddy alpine `:80`，使用 `deploy/docker/Caddyfile.static`（仅 `root * /srv`、`try_files {path} /index.html`、`file_server`，`index.html` `Cache-Control: no-store`）；容器内不反代 `/v1` |
-| 节点 Harness | `deploy/docker/Dockerfile.harness`（镜像 `xgrass-harness`） | 容器内仅运行 `xgrass-harness`；不含桌面 CUA、浏览器引擎、Python/Node 应用运行时，不含 frpc/frps，不发布宿主端口、不挂 Docker socket |
+| 节点 Harness | `deploy/docker/Dockerfile.harness`（镜像 `xgrass-harness`） | 容器内仅运行 `xgrass-harness`；不包含桌面、CUA、VNC 或 frpc/frps，不发布宿主端口、不挂 Docker socket；运行时层预装 Debian 系统 Chromium（`/usr/bin/chromium`，含沙箱组件）、中文字体以及标准 Node.js/Python 3 运行时，供内置浏览器和已安装应用服务使用 |
 | 控制面 Compose | `deploy/docker/compose.control.yaml` | 项目名 `xgrass-control`；MySQL 8.4 + Server + 静态 `web`/`admin`；数据目录 bind mount `data/server`→`/data`、`data/mysql`→`/var/lib/mysql`；`web`/`admin` 不 `depends_on` Server，可单独 `up`，只映射宿主回环 `127.0.0.1:8081` / `8082`；无共享 `proxy` 网络/内置 Caddy |
 | 生产 ACR 覆盖 | `deploy/docker/compose.acr.yaml` | 必须与 `compose.control.yaml` 同时加载；固定 `xgrass-chat-server`（不可被 `SERVER_IMAGE_NAME` 覆盖）与 `${IMAGE_PREFIX}/mysql:8.4`（不跟随 Server tag）；**不得加载 `compose.ci.yaml`** |
 | CI/冒烟覆盖 | `deploy/docker/compose.ci.yaml` | 仅 CI/本地测试：`ports: !override` 取消生产 3100/3101 宿主映射，改为仅 `127.0.0.1:${CI_RELAY_INGRESS_PORT:-13101}:3101`；web/admin 改映射 `18091`/`18092`；追加固定 digest 的 `caddy` 服务与仅 `127.0.0.1:${CI_CONTROL_HTTP_PORT:-18090}:80` 映射；Caddy 指向 `CHAT_UPSTREAM=server:3100`、`CHAT_WEB_UPSTREAM=web:80`、`CHAT_ADMIN_UPSTREAM=admin:80`、`CHAT_RELAY_UPSTREAM=server:3101` |
@@ -84,9 +84,21 @@ PowerShell：`.\scripts\docker-build.ps1 server web admin`。可选 `XGRASS_WSL_
 6. 节点更新到无 FRP 的 Harness 镜像后，核查本机/LAN 正常；远程访问保持关闭直到完成预发布/审批。
 7. 回滚：先撤销/关闭 Server 中继并确认列表无地址、已知 URL 与数据流不可用；保留 MySQL 兼容表、账号、登记、key、数据卷与 LAN 设置；还原上一已验证镜像/模板（共享 Caddy 片段使用 `relay-edge.yml` rollback 或运维备份）后复验三个站点与其他共享站点。没有旧无 FRP 包时保持本版关闭远程，禁止恢复 FRP 下载/执行。
 
+## 6.1 无头浏览器与远程应用兼容
+
+- 节点镜像默认设置 `XGRASS_TRUSTED_SYSTEM_CHROMIUM=1`，只信任 Debian 固定的系统 Chromium 路径 `/usr/bin/chromium`（规范路径位于 `/usr/lib/chromium/`）。显式设置的应用浏览器路径仍优先，无效路径会直接报错；运行时下载目录、Playwright 缓存、任意路径的同名 `chromium` 仍被拒绝。镜像不内置 Chrome/Edge 下载逻辑，也不默认传入 `--no-sandbox`。
+- 容器内没有 `DISPLAY`/`WAYLAND_DISPLAY` 时浏览器自动使用无头模式；`compose.node.yaml` 已配置 `init: true` 与 `shm_size: "1gb"` 以回收子进程并满足 Chromium 共享内存需求，仍保持非 root（`10001:10001`）、`/data` 数据卷且不新增公网端口。调试端口只绑定容器回环 `127.0.0.1`。
+- 内置 Browser 应用由用户手动打开时不会自动开启助手自动化权限；`browser_enabled` 仍默认关闭，需要按既有设置显式授权助手运行浏览器工具。
+- 沙箱初始化失败会以 `BROWSER_SANDBOX_FAILED` 和明确的部署提示返回，进程异常退出与引擎缺失也有各自的错误码/原因。若宿主限制 Chromium 沙箱，请为容器提供可用的 user namespace 或保留 Debian `chrome-sandbox` 的 setuid helper（注意 `no-new-privileges`/`nosuid` 会阻止它）；不要改用 `--no-sandbox`、特权容器或放开调试端口作为兜底。
+- 应用清单 `ui.type=url` 的服务型界面可声明 `services[].port` 与 `ui.entry` 的 `http://127.0.0.1:<port>` 对应端口；经 Harness 应用代理访问时会跳到受控的 `/apps/.../service/...` 子树，未声明端口、服务退出或缺少解释器会返回具体原因。远程桌面右侧面板由原生桌面代理为每个实例建立独立的 `127.0.0.1` 临时端口与不可猜测会话路径，保存会话 Cookie，并转发 HTTP/SSE/WebSocket；静态应用继续使用现有 `/apps/.../ui/...`，服务型应用的根路径请求只映射到该实例授权的服务子树，不会落到 Harness 管理 API。
+- 应用服务只使用镜像自带的标准 Node/Python 运行时，不会自动安装第三方项目依赖或执行未声明命令。自定义应用需声明 Linux 平台支持及运行依赖。
+- 单实例关闭协议新增可选的非凭证 `session_id`：新节点在 `/apps/__launch/exchange` 返回它，`POST /api/apps/close` 接受 `{key, session_id}` 只撤销对应会话及其流；旧客户端只传 `{key}` 仍保留原有整应用撤销语义。桌面端在旧节点不返回 ID 时先释放本地代理实例，并只在同应用最后一个实例关闭且无待开请求时发送旧式关闭。
+
 ## 7. 排查
 
 - Compose 插值校验：`docker compose --env-file .env.control --env-file .env.release -f compose.control.yaml -f compose.acr.yaml config -q`（错误输出可能含变量值，对外粘贴前先脱敏，不直接贴完整 `compose config`）。
 - Caddy 校验：`caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`（在共享边缘容器内执行，先确认 `chat.caddy` 与 `nodes.caddy` 站点片段已加载；节点站点使用精确主机普通证书，不依赖全局 `on_demand_tls`）。
 - 若 shell 环境变量（如 `IMAGE_PREFIX`、`IMAGE_TAG`、`MYSQL_*`、`COMPOSE_PROFILES`）抢占 env 文件，在子 shell 中先 `unset` 这些变量再操作。
 - 中继返回 404/503/429/502/504、撤销与审计、资源上限、日志脱敏说明见 `docs/deploy-relay.md`。
+- 远程打开应用白屏时先看右侧状态：`请求启动 / 建立会话 / 加载页面 / 已加载 / 失败`，并据失败原因区分证书不受信、来源不匹配、会话失效、应用未启动、服务不可用和超时。节点侧 `POST /api/apps/open`、启动页与脚本、`/apps/__launch/exchange`、入口 HTML、首个 JS/CSS、数据请求和 SSE/WS 长连接应逐段检查；不要记录完整 URL、票据、Cookie、节点密钥或能力值。
+- 浏览器应用报 `BROWSER_NOT_INSTALLED` 时确认镜像为包含 Chromium 的新版本；报 `BROWSER_SANDBOX_FAILED` 时按上节检查沙箱/部署限制，不要添加 `--no-sandbox`。

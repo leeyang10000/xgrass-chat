@@ -4,6 +4,11 @@ services:
   harness:
     image: ${IMAGE_PREFIX:?set IMAGE_PREFIX (no trailing slash)}/xgrass-harness:${IMAGE_TAG:?set IMAGE_TAG (fixed version)}
     restart: unless-stopped
+    # Reap Chromium/app child processes and give Chromium enough /dev/shm for
+    # sandboxed renderer processes without relaxing sandbox flags.
+    init: true
+    shm_size: "1gb"
+    stop_grace_period: 30s
     environment:
       XGRASS_HOME: /data
       XGRASS_DEFAULT_API_KEY: ${XGRASS_DEFAULT_API_KEY:-}
@@ -21,6 +26,9 @@ services:
       XGRASS_RELAY_WEB_ORIGIN: ${XGRASS_RELAY_WEB_ORIGIN:-https://chat.example.com}
       XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-chat-nodes.example.com}
       XGRASS_RELAY_CA_FILE: ${XGRASS_RELAY_CA_FILE:-}
+      # Opt-in for the image's Debian Chromium path. The binary still validates
+      # the exact /usr/bin/chromium -> /usr/lib/chromium/ layout.
+      XGRASS_TRUSTED_SYSTEM_CHROMIUM: ${XGRASS_TRUSTED_SYSTEM_CHROMIUM:-1}
     volumes:
       - harness_data:/data
       - ./certs:/etc/xgrass/certs:ro

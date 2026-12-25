@@ -1271,10 +1271,11 @@ export const transport = {
   },
 
   /** Closing the right pane never stops the app runtime. */
-  async appsClose(key: string): Promise<void> {
+  async appsClose(key: string, sessionId?: string | null): Promise<void> {
+    const trimmed = sessionId?.trim();
     await requestJson("/api/apps/close", {
       method: "POST",
-      body: { key },
+      body: trimmed ? { key, session_id: trimmed } : { key },
     });
   },
 

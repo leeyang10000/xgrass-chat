@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { transport } from "./transport";
+import * as desktop from "./desktopBridge";
 import { connectionsOpenAfterReadyChange } from "./connectionLayer";
 import {
   EMPTY_RESOURCE_LOAD_STATE,
@@ -106,6 +107,7 @@ import {
   appErrorMessage,
   appOpenRecordForEvent,
   appPlatformReducer,
+  appProxyErrorReasonKey,
   applyAppActivity,
   beginPendingAppOpen,
   cancelPendingAppOpens,
@@ -114,13 +116,16 @@ import {
   createAppInstanceId,
   devTaskIds,
   emptyTasksFocusSeqState,
+  hasUsableLaunchTicket,
   normalizeAppMessageRecord,
   pendingAppOpenForRpc,
   planAppOpen,
   prunePendingAppOpens,
   resolveNodeAppUrl,
   settlePendingAppOpenRpc,
+  shouldUseDesktopAppProxy,
   type AppActivityCache,
+  type AppProxyBinding,
   type PendingAppOpen,
   type TasksOpenTaskPreview,
 } from "./apps";
@@ -404,6 +409,8 @@ export default function App() {
   // instanceId; cancelled tombstones swallow late responses after a tab close
   // or node switch.
   const pendingAppOpensRef = useRef<PendingAppOpen[]>([]);
+  const appLaunchSeqRef = useRef(0);
+  const closedAppTabsRef = useRef<Set<string>>(new Set());
   const appPlatformRef = useRef(appPlatform);
   appPlatformRef.current = appPlatform;
   const [appActivity, setAppActivity] = useState<
@@ -556,6 +563,37 @@ export default function App() {
     () => addGenerationListener((change) => setGeneration(change.generation)),
     [],
   );
+
+  useEffect(() => {
+    if (!desktop.isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void desktop
+      .onAppProxyStatus((status) => {
+        if (disposed) return;
+        dispatchApps({
+          type: "proxy-status",
+          instanceId: status.instanceId,
+          handle: status.handle,
+          nodeId: status.nodeId,
+          generation: status.generation,
+          launchSeq: status.launchSeq,
+          phase: status.phase,
+          sessionId: status.sessionId ?? undefined,
+          errorCode: status.errorCode ?? null,
+          httpStatus: status.httpStatus ?? null,
+        });
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     const stopSidecar = initSidecarBridge();
@@ -736,6 +774,148 @@ export default function App() {
     return Array.from(ids).sort((left, right) => right - left);
   }, [entries, appPlatform.apps]);
 
+  const releaseAppProxy = useCallback(
+    (
+      binding: AppProxyBinding | null | undefined,
+      instanceId: string,
+    ): void => {
+      if (!binding || !transport.isTauri) return;
+      void desktop
+        .appProxyRelease({
+          handle: binding.handle,
+          nodeId: binding.nodeId,
+          generation: binding.generation,
+          instanceId,
+          launchSeq: binding.launchSeq,
+        })
+        .catch(() => {});
+    },
+    [],
+  );
+
+  const createAppProxyForRecord = useCallback(
+    async (
+      record: AppOpenRecord,
+      instanceId: string,
+      generation: number,
+    ): Promise<AppProxyBinding | null> => {
+      const connection = transport.getConnection();
+      if (
+        !shouldUseDesktopAppProxy(transport.isTauri, connection) ||
+        !connection ||
+        !record.launch_ticket ||
+        !record.launch_url
+      ) {
+        return null;
+      }
+      const launchSeq = ++appLaunchSeqRef.current;
+      const info = await desktop.appProxyCreate({
+        nodeId: connection.id,
+        generation,
+        instanceId,
+        launchSeq,
+        appKey: record.app.key,
+        nodeBase: connection.origin,
+        uiType: record.app.uiType,
+      });
+      if (
+        transport.getConnectionGeneration() !== generation ||
+        transport.getConnection()?.id !== connection.id ||
+        closedAppTabsRef.current.has(instanceId)
+      ) {
+        void desktop
+          .appProxyRelease({
+            handle: info.handle,
+            nodeId: connection.id,
+            generation,
+            instanceId,
+            launchSeq,
+          })
+          .catch(() => {});
+        return null;
+      }
+      let origin = "";
+      try {
+        const parsed = new URL(info.launchUrl);
+        if (
+          parsed.protocol !== "http:" ||
+          parsed.hostname !== "127.0.0.1" ||
+          !parsed.port
+        ) {
+          throw new Error("invalid proxy origin");
+        }
+        origin = parsed.origin;
+      } catch {
+        void desktop
+          .appProxyRelease({
+            handle: info.handle,
+            nodeId: connection.id,
+            generation,
+            instanceId,
+            launchSeq,
+          })
+          .catch(() => {});
+        return null;
+      }
+      return {
+        handle: info.handle,
+        launchUrl: info.launchUrl,
+        origin,
+        nodeId: connection.id,
+        generation,
+        launchSeq,
+        sessionId: null,
+        phase: "establishing",
+        errorCode: null,
+      };
+    },
+    [],
+  );
+
+  const attachAppProxy = useCallback(
+    async (
+      record: AppOpenRecord,
+      instanceId: string,
+      generation: number,
+    ): Promise<void> => {
+      try {
+        const proxy = await createAppProxyForRecord(
+          record,
+          instanceId,
+          generation,
+        );
+        if (!proxy) return;
+        if (
+          closedAppTabsRef.current.has(instanceId) ||
+          !appPlatformRef.current.open.some(
+            (tab) => tab.instanceId === instanceId,
+          )
+        ) {
+          releaseAppProxy(proxy, instanceId);
+          return;
+        }
+        dispatchApps({ type: "proxy", instanceId, proxy });
+      } catch (failure) {
+        if (
+          closedAppTabsRef.current.has(instanceId) ||
+          !appPlatformRef.current.open.some(
+            (tab) => tab.instanceId === instanceId,
+          )
+        ) {
+          return;
+        }
+        dispatchApps({
+          type: "open-failed",
+          instanceId,
+          message: t("apps.openFailed", {
+            message: `${t(appProxyErrorReasonKey("launch_failed"))} ${appErrorMessage(failure)}`.trim(),
+          }),
+        });
+      }
+    },
+    [createAppProxyForRecord, releaseAppProxy, t],
+  );
+
   const requestAppTicket = useCallback(
     (options: {
       appKey: string;
@@ -784,6 +964,14 @@ export default function App() {
             instanceId: options.instanceId,
             replaceTicket: true,
           });
+          if (
+            shouldUseDesktopAppProxy(
+              transport.isTauri,
+              transport.getConnection(),
+            )
+          ) {
+            await attachAppProxy(record, options.instanceId, generation);
+          }
         } catch (failure) {
           const outcome = settlePendingAppOpenRpc(
             pendingAppOpensRef.current,
@@ -812,7 +1000,7 @@ export default function App() {
       if (entry) entry.promise = run;
       return run;
     },
-    [t],
+    [attachAppProxy, t],
   );
 
   const openApp = useCallback(
@@ -871,20 +1059,44 @@ export default function App() {
     [openApp, t],
   );
 
-  const closeAppTab = useCallback((instanceId: string) => {
-    const record = appPlatformRef.current.open.find(
-      (entry) => entry.instanceId === instanceId,
-    );
-    pendingAppOpensRef.current = cancelPendingAppOpens(
-      pendingAppOpensRef.current,
-      instanceId,
-    );
-    dispatchApps({ type: "closed", key: instanceId });
-    // Closing one instance tab only forgets UI state; keep the RPC symmetric.
-    if (record) {
-      void transport.appsClose(record.app.key).catch(() => {});
-    }
-  }, []);
+  const closeAppTab = useCallback(
+    (instanceId: string) => {
+      const record = appPlatformRef.current.open.find(
+        (entry) => entry.instanceId === instanceId,
+      );
+      closedAppTabsRef.current.add(instanceId);
+      pendingAppOpensRef.current = cancelPendingAppOpens(
+        pendingAppOpensRef.current,
+        instanceId,
+      );
+      releaseAppProxy(record?.proxy, instanceId);
+      dispatchApps({ type: "closed", key: instanceId });
+      if (!record) return;
+      const key = record.app.key;
+      const sessionId = record.proxy?.sessionId?.trim();
+      if (sessionId) {
+        void transport.appsClose(key, sessionId).catch(() => {});
+        return;
+      }
+      const remoteProxy = shouldUseDesktopAppProxy(
+        transport.isTauri,
+        transport.getConnection(),
+      );
+      const remaining = appPlatformRef.current.open.filter(
+        (entry) => entry.instanceId !== instanceId && entry.app.key === key,
+      ).length;
+      const pendingSameApp = pendingAppOpensRef.current.some(
+        (entry) => entry.appKey === key && !entry.cancelled,
+      );
+      // Old nodes do not return a session_id. Release the local instance
+      // immediately above; only send the legacy app-wide close for the last
+      // same-app instance with no pending open request.
+      if (!remoteProxy || (remaining === 0 && !pendingSameApp)) {
+        void transport.appsClose(key).catch(() => {});
+      }
+    },
+    [releaseAppProxy],
+  );
 
   const refreshApp = useCallback(
     async (instanceId: string) => {
@@ -1761,11 +1973,57 @@ export default function App() {
           if (event.source === "worker") {
             // Worker opens keep their own ticket and never consume a user
             // request queue entry or touch another instance's iframe.
-            dispatchApps({
-              type: "opened",
-              record: openRecord,
-              source: "worker",
-            });
+            if (openRecord) {
+              const generation = transport.getConnectionGeneration();
+              const current = appPlatformRef.current;
+              const matches = current.open.filter(
+                (existing) => existing.app.key === openRecord.app.key,
+              );
+              let targetInstanceId: string | undefined;
+              let needsProxy = false;
+              if (matches.length > 0) {
+                const selectedIsSame =
+                  current.selectedKey !== null &&
+                  matches.some(
+                    (existing) => existing.instanceId === current.selectedKey,
+                  );
+                const target = selectedIsSame
+                  ? matches.find(
+                      (existing) =>
+                        existing.instanceId === current.selectedKey,
+                    )!
+                  : matches[matches.length - 1];
+                targetInstanceId = target.instanceId;
+                needsProxy =
+                  Boolean(openRecord.launch_ticket) &&
+                  !hasUsableLaunchTicket(target);
+              } else {
+                targetInstanceId = createAppInstanceId();
+                needsProxy = Boolean(openRecord.launch_ticket);
+              }
+              dispatchApps({
+                type: "opened",
+                record: openRecord,
+                source: "worker",
+                ...(matches.length === 0 && targetInstanceId
+                  ? { instanceId: targetInstanceId }
+                  : {}),
+              });
+              if (
+                needsProxy &&
+                targetInstanceId &&
+                shouldUseDesktopAppProxy(
+                  transport.isTauri,
+                  transport.getConnection(),
+                )
+              ) {
+                void attachAppProxy(
+                  openRecord,
+                  targetInstanceId,
+                  generation,
+                );
+              }
+            }
           } else {
             const matched = key
               ? consumePendingAppOpenEvent(pendingAppOpensRef.current, key)
@@ -1823,7 +2081,14 @@ export default function App() {
         }
       }
     },
-    [controller, flushDeltas, scheduleFlush, launch, flushQueued],
+    [
+      controller,
+      flushDeltas,
+      scheduleFlush,
+      launch,
+      flushQueued,
+      attachAppProxy,
+    ],
   );
   handleEventRef.current = handleEvent;
 
@@ -1877,6 +2142,10 @@ export default function App() {
     setAppActivity({});
     dispatchApps({ type: "reset" });
     pendingAppOpensRef.current = [];
+    closedAppTabsRef.current.clear();
+    if (transport.isTauri) {
+      void desktop.appProxyClear(null, null).catch(() => {});
+    }
     tasksFocusSeqRef.current = emptyTasksFocusSeqState();
     setSseStatus("idle");
     setConnectionError(null);

@@ -6,12 +6,15 @@ import {
   appEmojiIcon,
   appErrorMessage,
   gatewayOriginFromUrl,
+  shouldAutoRecoverAppProxy,
+  shouldUseDesktopAppProxy,
   isDevApp,
   launchErrorReasonKey,
   launchIframeKey,
   localizedAppText,
   parseTasksPreviewMessage,
   resolveAppPaneLaunch,
+  visibleAppProxyPhase,
   shouldAutoRefreshAppLaunch,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
@@ -47,20 +50,29 @@ export interface AppPaneProps {
 }
 
 function frameOrigin(
-  record: Pick<AppTabRecord, "launch_url" | "url">,
+  record: Pick<AppTabRecord, "launch_url" | "url" | "proxy">,
 ): string | null {
   return (
+    gatewayOriginFromUrl(record.proxy?.launchUrl ?? "") ??
+    record.proxy?.origin ??
     gatewayOriginFromUrl(record.launch_url) ??
     gatewayOriginFromUrl(record.url)
   );
 }
 
-function ticketTargetOrigin(
+function actualFrameOrigin(
   frame: HTMLIFrameElement | undefined,
-  record: Pick<AppTabRecord, "launch_url" | "url">,
+  record: Pick<AppTabRecord, "launch_url" | "url" | "proxy">,
 ): string | null {
   const fromSrc = frame?.src ? gatewayOriginFromUrl(frame.src) : null;
   return fromSrc ?? frameOrigin(record);
+}
+
+function ticketTargetOrigin(
+  frame: HTMLIFrameElement | undefined,
+  record: Pick<AppTabRecord, "launch_url" | "url" | "proxy">,
+): string | null {
+  return actualFrameOrigin(frame, record);
 }
 
 /**
@@ -209,9 +221,9 @@ export function AppPane({
 
   const sendTasksActive = (record: AppTabRecord, active: boolean) => {
     if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return;
-    const origin = gatewayOriginFromUrl(record.url);
-    if (!origin) return;
     const frame = frameRefs.current.get(record.instanceId);
+    const origin = actualFrameOrigin(frame, record);
+    if (!origin) return;
     if (!frame || !frame.contentWindow) return;
     try {
       frame.contentWindow.postMessage(tasksActiveMessage(active), origin);
@@ -224,9 +236,9 @@ export function AppPane({
   useEffect(() => {
     for (const record of records) {
       if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) continue;
-      const origin = gatewayOriginFromUrl(record.url);
-      if (!origin) continue;
       const frame = frameRefs.current.get(record.instanceId);
+      const origin = actualFrameOrigin(frame, record);
+      if (!origin) continue;
       if (!frame || !frame.contentWindow) continue;
       try {
         frame.contentWindow.postMessage(
@@ -287,6 +299,7 @@ export function AppPane({
           selected: true,
           record: selected,
           expectedSource: frame?.contentWindow ?? null,
+          expectedOrigin: actualFrameOrigin(frame, selected),
         },
       );
       if (!parsed) return;
@@ -344,10 +357,36 @@ export function AppPane({
     void refresh(selected.instanceId);
   }, [records, selectedKey, visible, refreshingKey, onRefresh, t]);
 
+  // A failed native proxy gets at most one automatic recovery attempt; manual
+  // retry stays available and always requests a fresh ticket.
+  const autoRecoverAttemptedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!visible || refreshingKey !== null || !onRefresh) return;
+    const selected =
+      records.find((record) => record.instanceId === selectedKey) ?? records[0];
+    if (!selected) return;
+    if (
+      !shouldAutoRecoverAppProxy(selected, {
+        selected: true,
+        visible,
+        attempted: autoRecoverAttemptedRef.current.has(selected.instanceId),
+        refreshing: refreshingKey !== null,
+      })
+    ) {
+      return;
+    }
+    autoRecoverAttemptedRef.current.add(selected.instanceId);
+    void refresh(selected.instanceId);
+  }, [records, selectedKey, visible, refreshingKey, onRefresh]);
+
   const current =
     records.find((record) => record.instanceId === selectedKey) ?? records[0];
   if (!current) return null;
   const currentKey = current.instanceId;
+  const requireProxy = shouldUseDesktopAppProxy(
+    transport.isTauri,
+    transport.getConnection(),
+  );
   const currentEvent = activityEvent(activity?.[current.app.key]);
   const currentDetail = currentEvent
     ? activityDetailText(currentEvent, (key, params) => t(key, params))
@@ -543,9 +582,15 @@ export function AppPane({
             record,
             transport.getConnection()?.origin,
             errors[instanceId],
+            { requireProxy },
           );
           const frameSrc = launch.frameSrc;
           const reason = launch.error ?? (launch.reasonKey ? t(launch.reasonKey) : null);
+          const proxyPhase = visibleAppProxyPhase(record, {
+            requireProxy,
+            hasFrame: Boolean(frameSrc),
+            hasError: Boolean(reason),
+          });
           return (
             <div
               key={instanceId}
@@ -554,9 +599,18 @@ export function AppPane({
               aria-hidden={!selected}
               style={{ display: selected ? "flex" : "none" }}
             >
+              {proxyPhase ? (
+                <div
+                  className="app-pane-proxy-status"
+                  data-phase={proxyPhase}
+                  role="status"
+                >
+                  {t(`apps.phase.${proxyPhase}`)}
+                </div>
+              ) : null}
               {launch.loading ? (
                 <div className="app-pane-state" role="status">
-                  {t("apps.launchPending")}
+                  {t("apps.phase.requesting")}
                 </div>
               ) : null}
               {reason ? (

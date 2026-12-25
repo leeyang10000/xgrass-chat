@@ -51,7 +51,19 @@ fn validate_path(path: &str) -> Result<(), TargetError> {
     if !path.starts_with('/') || path.contains("//") {
         return Err(TargetError::BadRequest);
     }
-    for segment in path.split('/').skip(1) {
+    // Controlled app roots such as `/apps/release/{id}/service/` and
+    // `/apps/dev/{task}/{id}/ui/` legitimately end with one trailing slash.
+    // Keep rejecting trailing slashes elsewhere (API and arbitrary paths).
+    let trailing_app_slash = path.starts_with("/apps/") && path.ends_with('/');
+    let path_core = if trailing_app_slash {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    if path_core.is_empty() || path_core.ends_with('/') {
+        return Err(TargetError::BadRequest);
+    }
+    for segment in path_core.split('/').skip(1) {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(TargetError::BadRequest);
         }
@@ -59,13 +71,12 @@ fn validate_path(path: &str) -> Result<(), TargetError> {
     // Decode percent escapes in the path and reject separators, traversal and
     // nested `%` (which would indicate repeated decoding), plus malformed
     // escapes. Non-path query parameters are checked separately.
-    let decoded = decode_once_strict(path)?;
+    let decoded = decode_once_strict(path_core)?;
     if decoded.contains("//")
         || decoded
             .split('/')
             .skip(1)
             .any(|segment| segment == "." || segment == ".." || segment.is_empty())
-        || decoded.ends_with('/')
         || decoded.contains('\\')
         || decoded.contains('%')
         || decoded.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -253,11 +264,63 @@ pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
     match (method, path) {
         ("GET" | "HEAD", "/apps/__launch" | "/apps/__launch.js") => true,
         ("POST", "/apps/__launch/exchange") => true,
-        ("GET" | "HEAD" | "POST" | "OPTIONS", _)
-            if path.starts_with("/apps/release/") || path.starts_with("/apps/dev/") =>
-        {
-            true
+        ("GET" | "HEAD" | "POST" | "OPTIONS", _) if is_app_subtree(path) => true,
+        ("PUT" | "PATCH" | "DELETE", _) if is_controlled_app_write(method, path) => true,
+        _ => false,
+    }
+}
+
+fn is_app_subtree(path: &str) -> bool {
+    path.starts_with("/apps/release/") || path.starts_with("/apps/dev/")
+}
+
+/// Split `/apps/{channel}/...` into `(channel-tail, app-id, remainder)` where
+/// remainder has no leading slash. Release ids use one segment; dev apps use
+/// `{taskId}/{id}`. Empty/traversal segments were already rejected by
+/// `validate_target`.
+fn app_route_parts(path: &str) -> Option<(&'static str, &str, &str)> {
+    if let Some(rest) = path.strip_prefix("/apps/release/") {
+        let (id, remainder) = rest.split_once('/').unwrap_or((rest, ""));
+        if id.is_empty() || remainder.is_empty() {
+            return None;
         }
+        return Some(("release", id, remainder));
+    }
+    if let Some(rest) = path.strip_prefix("/apps/dev/") {
+        let (task, rest) = rest.split_once('/')?;
+        let (id, remainder) = rest.split_once('/')?;
+        if task.is_empty() || id.is_empty() || remainder.is_empty() {
+            return None;
+        }
+        return Some(("dev", id, remainder));
+    }
+    None
+}
+
+fn is_controlled_app_write(method: &str, path: &str) -> bool {
+    let Some((channel, id, rest)) = app_route_parts(path) else {
+        return false;
+    };
+    // Service-type applications may only write under their controlled
+    // `/service/...` subtree; root paths are never part of the relay policy.
+    if rest == "service" || rest.starts_with("service/") {
+        return true;
+    }
+    if channel != "release" {
+        return false;
+    }
+    // Host-capability release tree convention: `{METHOD} /apps/release/{id}/{id}/...`.
+    if rest == id || rest.starts_with(&format!("{id}/")) {
+        return true;
+    }
+    // Built-in gateway routes that sit outside the capability tree.
+    if rest == "library" || rest.starts_with("library/") {
+        return true;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        ["browser", "tabs", tab] if !tab.is_empty() => method == "DELETE",
+        ["pty", "sessions", session] if !session.is_empty() => method == "DELETE",
         _ => false,
     }
 }
@@ -495,6 +558,10 @@ mod tests {
         assert!(validate_target("/api/workspace-entries?q=src%5Cmain.rs&limit=8").is_ok());
         assert!(validate_target("/api/meta?x=a%5cb").is_ok());
         assert!(validate_target("/apps/release/demo/index.html?access=abc%20def").is_ok());
+        assert!(validate_target("/apps/release/demo/service/").is_ok());
+        assert!(validate_target("/apps/dev/7/demo/service/api/x").is_ok());
+        assert!(is_allowed_app_request("PUT", "/apps/release/demo/service/"));
+        assert!(validate_target("/api/meta/").is_err());
         assert!(classify_target("/apps/release/").is_err());
         assert!(classify_target("/apps/other/x").is_err());
         assert!(is_allowed_app_request("POST", "/apps/__launch/exchange"));
@@ -510,6 +577,50 @@ mod tests {
         ));
         assert!(!is_allowed_app_request("GET", "/apps/__launch/"));
         assert!(!is_allowed_app_request("GET", "/apps/__launch/exchange"));
+
+        // Controlled app writes: library schema/metadata/delete, PTY/browser
+        // close, host capability trees and service subtrees only.
+        assert!(is_allowed_app_request(
+            "PUT",
+            "/apps/release/library/library/schema"
+        ));
+        assert!(is_allowed_app_request(
+            "PATCH",
+            "/apps/release/library/library/documents/doc-1/metadata"
+        ));
+        assert!(is_allowed_app_request(
+            "DELETE",
+            "/apps/release/library/library/documents/doc-1"
+        ));
+        assert!(is_allowed_app_request(
+            "DELETE",
+            "/apps/release/terminal/pty/sessions/session-1"
+        ));
+        assert!(is_allowed_app_request(
+            "DELETE",
+            "/apps/release/browser/browser/tabs/tab-1"
+        ));
+        assert!(is_allowed_app_request(
+            "PUT",
+            "/apps/release/demo/service/api/items/1"
+        ));
+        assert!(is_allowed_app_request(
+            "PATCH",
+            "/apps/dev/7/demo/service/api/items/1"
+        ));
+        assert!(is_allowed_app_request("DELETE", "/apps/dev/7/demo/service/x"));
+        for (method, target) in [
+            ("PUT", "/apps/release/library/schema"),
+            ("PATCH", "/apps/release/library/documents/doc-1/metadata"),
+            ("DELETE", "/apps/release/library/documents/doc-1"),
+            ("PUT", "/apps/dev/7/demo/ui/index.html"),
+            ("DELETE", "/apps/release/terminal/pty/sessions"),
+            ("PUT", "/apps/release/terminal/pty/sessions/session-1"),
+            ("DELETE", "/apps/release/browser/tabs/tab-1"),
+            ("POST", "/apps/release__launch/exchange"),
+        ] {
+            assert!(!is_allowed_app_request(method, target), "{method} {target}");
+        }
     }
 
     #[test]

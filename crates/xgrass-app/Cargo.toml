@@ -21,10 +21,12 @@ rusqlite.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }
 process-wrap = { version = "9.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 semver = "1"
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
-tokio-tungstenite = "0.29"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

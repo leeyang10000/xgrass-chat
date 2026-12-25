@@ -662,3 +662,209 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
 
     running.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_with_session_id_revokes_only_that_instance_and_keeps_streams_isolated() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("harness");
+    let manage_token = "manage_apps_token_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    async fn open_and_exchange(
+        http: &reqwest::Client,
+        base: &str,
+        token: &str,
+    ) -> (String, String, String) {
+        let response = http
+            .post(format!("{base}/api/apps/open"))
+            .bearer_auth(token)
+            .header("Origin", "http://localhost:5173")
+            .json(&json!({"key": "release:terminal"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let opened: Value = response.json().await.unwrap();
+        let url = opened["url"].as_str().unwrap().to_string();
+        let app_path = url.split('#').next().unwrap().to_string();
+        let ticket = opened["launch_ticket"].as_str().unwrap().to_string();
+        let response = http
+            .post(format!("{base}/apps/__launch/exchange"))
+            .json(&json!({"ticket": ticket, "parent_origin": "http://localhost:5173"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let body: Value = response.json().await.unwrap();
+        let session_id = body["session_id"]
+            .as_str()
+            .expect("exchange returns non-credential session_id")
+            .to_string();
+        assert!(!session_id.is_empty());
+        assert!(!cookie.contains(&session_id));
+        (app_path, cookie, session_id)
+    }
+
+    let (app_path, cookie_one, session_one) =
+        open_and_exchange(&http, &base, &ready.token).await;
+    let (_, cookie_two, session_two) = open_and_exchange(&http, &base, &ready.token).await;
+
+    // Both sessions can serve the app and hold an SSE stream.
+    let first_stream = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_one)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_stream.status(), 200);
+    let _ = first_stream.bytes().await.unwrap();
+    let second_stream = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_two)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_stream.status(), 200);
+    let _ = second_stream.bytes().await.unwrap();
+
+    let sse_response = http
+        .get(format!("{base}/apps/release/terminal/host/settings/events"))
+        .header("Cookie", &cookie_one)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_response.status(), 200);
+    let mut sse_stream = sse_response.bytes_stream();
+    let first = tokio::time::timeout(Duration::from_secs(5), sse_stream.next())
+        .await
+        .expect("first SSE chunk");
+    assert!(first.is_some());
+
+    // Wrong key/app never revokes another key's or app's session.
+    let created: Value = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Other app key"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_token = created["token"].as_str().unwrap();
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(other_token)
+        .json(&json!({"key": "release:terminal", "session_id": session_two}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["revoked"], false);
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:library", "session_id": session_two}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Closing one instance revokes only that session and its stream.
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:terminal", "session_id": session_one}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["revoked"], true);
+
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_one)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_two)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let closed = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match sse_stream.next().await {
+                None => break true,
+                Some(Err(_)) => break true,
+                Some(Ok(chunk)) if chunk.is_empty() => break true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert_eq!(closed.ok(), Some(true), "closing session must end its stream");
+
+    // Unknown or already-used ids are idempotent and never fall back to revoking all.
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:terminal", "session_id": session_one}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["revoked"], false);
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:terminal", "session_id": "asid_unknown"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_two)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    // Legacy close without session_id keeps its app-wide revoke semantics.
+    let response = http
+        .post(format!("{base}/api/apps/close"))
+        .bearer_auth(&ready.token)
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_two)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+
+    running.stop().await;
+}

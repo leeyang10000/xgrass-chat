@@ -16,6 +16,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
+mod app_proxy;
 mod desktop_prefs;
 mod diagnostics;
 mod lan;
@@ -1546,6 +1547,7 @@ fn main() {
             let sidecar = Arc::new(SidecarManager::new(app.handle().clone()));
             let _ = tauri::async_runtime::block_on(sidecar.start_initial());
             app.manage(sidecar.clone());
+            app.manage(app_proxy::AppProxyManager::default());
             app.manage(AppState {
                 prefs_dir,
                 sidecar: sidecar.clone(),
@@ -1591,6 +1593,9 @@ fn main() {
                 if let tauri::WindowEvent::Focused(true) = event {
                     clear_unread(window.app_handle());
                 }
+                if let tauri::WindowEvent::Destroyed = event {
+                    app_proxy::clear_all_from_app(window.app_handle());
+                }
             }
             if window.label() == screenshot::WINDOW_LABEL {
                 match event {
@@ -1621,6 +1626,9 @@ fn main() {
             lan::lan_verify,
             lan::lan_probe,
             lan::lan_relay_origin,
+            app_proxy::app_proxy_create,
+            app_proxy::app_proxy_release,
+            app_proxy::app_proxy_clear,
             chat_autostart_enabled,
             chat_set_autostart,
             window_chrome,
@@ -1644,6 +1652,7 @@ fn main() {
                 }
             }
             tauri::RunEvent::Exit => {
+                app_proxy::clear_all_from_app(app);
                 // Gracefully stop only the sidecar child this process started;
                 // never touch a manually started instance.
                 let sidecar = app.state::<AppState>().sidecar.clone();

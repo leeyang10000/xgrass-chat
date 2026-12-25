@@ -258,6 +258,82 @@ export async function lanProbe(
   });
 }
 
+
+export interface AppProxyCreateInput {
+  nodeId: string;
+  generation: number;
+  instanceId: string;
+  launchSeq: number;
+  appKey: string;
+  nodeBase: string;
+  uiType?: string | null;
+}
+
+export interface AppProxyInfo {
+  handle: string;
+  launchUrl: string;
+}
+
+export interface AppProxyReleaseInput {
+  handle?: string | null;
+  nodeId?: string | null;
+  generation?: number | null;
+  instanceId?: string | null;
+  launchSeq?: number | null;
+}
+
+export interface AppProxyStatusEvent {
+  handle: string;
+  nodeId: string;
+  generation: number;
+  instanceId: string;
+  launchSeq: number;
+  phase: "establishing" | "loading" | "loaded" | "failed";
+  sessionId?: string | null;
+  errorCode?: string | null;
+  httpStatus?: number | null;
+}
+
+/** Create a per-instance loopback app proxy for a remote desktop connection. */
+export async function appProxyCreate(
+  input: AppProxyCreateInput,
+): Promise<AppProxyInfo> {
+  requireTauri();
+  return invoke<AppProxyInfo>("app_proxy_create", { request: input });
+}
+
+export async function appProxyRelease(
+  input: AppProxyReleaseInput,
+): Promise<boolean> {
+  if (!isTauri) return false;
+  return invoke<boolean>("app_proxy_release", { request: input });
+}
+
+export async function appProxyClear(
+  generation?: number | null,
+  nodeId?: string | null,
+): Promise<number> {
+  if (!isTauri) return 0;
+  return invoke<number>("app_proxy_clear", {
+    generation: generation ?? null,
+    nodeId: nodeId ?? null,
+  });
+}
+
+export async function onAppProxyStatus(
+  listener: (status: AppProxyStatusEvent) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<AppProxyStatusEvent>("app-proxy-status", (event) => {
+      if (event.payload) listener(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
 export async function onSidecarStatus(
   listener: (info: SidecarInfo) => void,
 ): Promise<() => void> {

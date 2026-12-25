@@ -8908,6 +8908,19 @@ html.tauri .attachment-preview-overlay {
   text-align: center;
 }
 
+.app-pane-proxy-status {
+  flex: none;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.18));
+  color: var(--secondary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.app-pane-proxy-status[data-phase="failed"] {
+  color: var(--red, #c44);
+}
+
 .app-pane-error {
   flex: none;
   display: flex;

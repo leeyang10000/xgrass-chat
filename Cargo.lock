@@ -7837,6 +7837,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
  "windows",
  "yaml_serde",
@@ -7876,10 +7877,14 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
  "url",
  "uuid",
+ "webpki-roots 1.0.12",
  "windows",
  "xcap",
+ "xgrass-relay-protocol",
 ]
 
 [[package]]

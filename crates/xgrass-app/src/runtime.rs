@@ -80,6 +80,7 @@ pub(crate) async fn start_locked(
             .cloned()
             .ok_or_else(|| AppError::not_found(key))?
     };
+    manifest::validate_host_compatibility(&app.manifest)?;
     if app.manifest.host.any() {
         ensure_trusted_host_app(inner, &app)?;
     }

@@ -29,7 +29,7 @@ use xgrass_harness::tool::{ToolContext, ToolOutcome};
 use crate::browser::{
     effective_headless, has_display, resolve_browser_executable, BrowserExecutable, BROWSER_BUSY,
     BROWSER_EXITED, BROWSER_NOT_INSTALLED, BROWSER_PROFILE_INCOMPATIBLE, BROWSER_RESTART_REQUIRED,
-    BROWSER_START_TIMEOUT, MAX_LIVE_BROWSERS, START_TIMEOUT, STOP_TIMEOUT,
+    BROWSER_SANDBOX_FAILED, BROWSER_START_TIMEOUT, MAX_LIVE_BROWSERS, START_TIMEOUT, STOP_TIMEOUT,
 };
 use crate::chat::{ApprovalDecision, ApprovalRegistry};
 use crate::db::Db;
@@ -1018,12 +1018,21 @@ async fn launch_instance(
         args.push("--hide-scrollbars".to_string());
     }
     let executable = spawn_executable_path(&config.executable.path);
+    let launch_log = runtime.join(format!("browser-{}-launch.log", kind.as_str()));
+    let _ = std::fs::remove_file(&launch_log);
+    let launch_stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&launch_log)
+        .ok()
+        .and_then(|file| file.try_clone().ok());
     let mut wrap = process_wrap::tokio::CommandWrap::with_new(&executable, |command| {
         command
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(launch_stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
     });
     #[cfg(unix)]
     {
@@ -1040,6 +1049,7 @@ async fn launch_instance(
     let child = match wrap.spawn() {
         Ok(child) => child,
         Err(error) => {
+            let _ = std::fs::remove_file(&launch_log);
             cleanup_failed(config.temp_profile, &config.profile_dir, &lock_path);
             return Err(AppError::new(
                 BROWSER_START_TIMEOUT,
@@ -1078,18 +1088,53 @@ async fn launch_instance(
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         drop(child);
+        let stderr_tail = std::fs::read(&launch_log)
+            .ok()
+            .map(|bytes| {
+                let start = bytes.len().saturating_sub(4096);
+                String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+            })
+            .unwrap_or_default();
+        let _ = std::fs::remove_file(&launch_log);
         cleanup_failed(config.temp_profile, &config.profile_dir, &lock_path);
         if let Some(status) = exited_status {
+            let lower = stderr_tail.to_ascii_lowercase();
+            let sandbox_failure = lower.contains("sandbox")
+                && (lower.contains("fail")
+                    || lower.contains("permission")
+                    || lower.contains("not permitted")
+                    || lower.contains("no usable")
+                    || lower.contains("namespace")
+                    || lower.contains("cannot"));
+            if sandbox_failure {
+                return Err(AppError::new(
+                    BROWSER_SANDBOX_FAILED,
+                    format!(
+                        "browser sandbox initialization failed ({status}); grant the container a working Chromium sandbox (userns or setuid helper) instead of disabling it: {stderr_tail}"
+                    ),
+                ));
+            }
+            let detail = if stderr_tail.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr_tail}")
+            };
             return Err(AppError::new(
                 BROWSER_EXITED,
-                format!("browser exited before it was ready ({status}); check the executable path and profile"),
+                format!("browser exited before it was ready ({status}){detail}; check the executable path and profile"),
             ));
         }
+        let detail = if stderr_tail.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr_tail}")
+        };
         return Err(AppError::new(
             BROWSER_START_TIMEOUT,
-            "browser did not expose a loopback DevTools endpoint in time; check the engine path or retry",
+            format!("browser did not expose a loopback DevTools endpoint in time{detail}; check the engine path or retry"),
         ));
     };
+    let _ = std::fs::remove_file(&launch_log);
     let cdp = match Cdp::connect(kind, &url, inner.cdp_events.clone()).await {
         Ok(cdp) => cdp,
         Err(error) => {

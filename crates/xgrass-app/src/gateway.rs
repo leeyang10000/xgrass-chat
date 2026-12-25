@@ -8,16 +8,18 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
-use futures_util::{Stream, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{submit_message_inner, AppManager, InstalledApp, ManagerInner};
@@ -173,6 +175,12 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/dev/{task_id}/{id}/messages",
             post(message_dev).options(preflight),
         )
+        .route("/apps/release/{id}/service", any(service_release_root))
+        .route("/apps/release/{id}/service/", any(service_release_root))
+        .route("/apps/release/{id}/service/{*path}", any(service_release_path))
+        .route("/apps/dev/{task_id}/{id}/service", any(service_dev_root))
+        .route("/apps/dev/{task_id}/{id}/service/", any(service_dev_root))
+        .route("/apps/dev/{task_id}/{id}/service/{*path}", any(service_dev_path))
         .fallback(not_found)
         .with_state(state)
 }
@@ -267,29 +275,36 @@ fn app_for_route(
     Ok(app)
 }
 
-async fn ui_release_root(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
-    serve_ui_root(state, key_for("release", None, &id))
+async fn ui_release_root(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_ui_root(state, key_for("release", None, &id), &headers)
 }
 
 async fn ui_release_path(
     State(state): State<GatewayState>,
     Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    serve_ui_path(state, key_for("release", None, &id), path)
+    serve_ui_path(state, key_for("release", None, &id), path, &headers)
 }
 
 async fn ui_dev_root(
     State(state): State<GatewayState>,
     Path((task_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    serve_ui_root(state, dev_key(&task_id, &id))
+    serve_ui_root(state, dev_key(&task_id, &id), &headers)
 }
 
 async fn ui_dev_path(
     State(state): State<GatewayState>,
     Path((task_id, id, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Response {
-    serve_ui_path(state, dev_key(&task_id, &id), path)
+    serve_ui_path(state, dev_key(&task_id, &id), path, &headers)
 }
 
 fn dev_key(raw_task_id: &str, id: &str) -> Result<AppKey, AppError> {
@@ -302,9 +317,9 @@ fn dev_key(raw_task_id: &str, id: &str) -> Result<AppKey, AppError> {
     key_for("dev", Some(task_id), id)
 }
 
-fn serve_ui_root(state: GatewayState, key: Result<AppKey, AppError>) -> Response {
+fn serve_ui_root(state: GatewayState, key: Result<AppKey, AppError>, headers: &HeaderMap) -> Response {
     match key {
-        Ok(key) => match serve_ui(&state.inner, &key, None) {
+        Ok(key) => match serve_ui(&state.inner, &key, None, headers) {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
@@ -312,13 +327,25 @@ fn serve_ui_root(state: GatewayState, key: Result<AppKey, AppError>) -> Response
     }
 }
 
-fn serve_ui_path(state: GatewayState, key: Result<AppKey, AppError>, path: String) -> Response {
+fn serve_ui_path(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    path: String,
+    headers: &HeaderMap,
+) -> Response {
     match key {
-        Ok(key) => match serve_ui(&state.inner, &key, Some(path)) {
+        Ok(key) => match serve_ui(&state.inner, &key, Some(path), headers) {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
         Err(error) => error_response(error),
+    }
+}
+
+fn service_public_base(key: &AppKey) -> String {
+    match key {
+        AppKey::Release { id } => format!("/apps/release/{id}/service"),
+        AppKey::Dev { task_id, id } => format!("/apps/dev/{task_id}/{id}/service"),
     }
 }
 
@@ -326,13 +353,27 @@ fn serve_ui(
     inner: &Arc<ManagerInner>,
     key: &AppKey,
     requested: Option<String>,
+    headers: &HeaderMap,
 ) -> Result<Response, AppError> {
     let app = app_for_route(inner, key, true)?;
     match app.manifest.ui.kind {
         UiKind::Url => {
             let target = app.manifest.ui.entry.trim();
             manifest::validate_loopback_url(target, "ui.entry")?;
-            let location = HeaderValue::from_str(target).map_err(|_| {
+            // Requests coming through the Harness app proxy (local desktop
+            // sidecar or remote LAN/relay) redirect to the controlled service
+            // subtree so a remote browser never follows a loopback URL. Direct
+            // loopback gateway access keeps its historical absolute redirect.
+            let proxied = headers
+                .get("x-xgrass-app-proxy")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.trim() == "1");
+            let location_value = if proxied {
+                format!("{}/", service_public_base(key))
+            } else {
+                target.to_string()
+            };
+            let location = HeaderValue::from_str(&location_value).map_err(|_| {
                 AppError::invalid_manifest("ui.entry cannot be sent as a Location header")
             })?;
             let mut response = Response::new(Body::empty());
@@ -1155,7 +1196,7 @@ fn host_error_response(error: AppError) -> Response {
         | c::BROWSER_BUSY
         | c::BROWSER_PROFILE_INCOMPATIBLE
         | c::BROWSER_RESTART_REQUIRED => StatusCode::CONFLICT,
-        c::BROWSER_NOT_INSTALLED => StatusCode::FAILED_DEPENDENCY,
+        c::BROWSER_NOT_INSTALLED | "BROWSER_SANDBOX_FAILED" => StatusCode::FAILED_DEPENDENCY,
         c::BROWSER_START_TIMEOUT | c::BROWSER_EXITED => StatusCode::GATEWAY_TIMEOUT,
         c::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
         c::VALIDATION | c::EXTRACT_FAILED | c::UNSUPPORTED => StatusCode::UNPROCESSABLE_ENTITY,
@@ -2080,6 +2121,638 @@ async fn tasks_events_release(
     response
 }
 
+// ---------------------------------------------------------------------------
+// Controlled service UI proxy (UiKind::Url)
+
+struct ServiceTarget {
+    port: u16,
+    base_path: String,
+    base_query: Option<String>,
+    base_origin: String,
+}
+
+fn resolve_service_target(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+) -> Result<ServiceTarget, Response> {
+    let app = app_for_route(inner, key, true).map_err(error_response)?;
+    if app.manifest.ui.kind != UiKind::Url {
+        return Err(service_failure(
+            StatusCode::NOT_FOUND,
+            codes::NOT_FOUND,
+            format!("app {key} does not use a service URL UI"),
+        ));
+    }
+    let entry = app.manifest.ui.entry.trim();
+    if let Err(error) = manifest::validate_loopback_url(entry, "ui.entry") {
+        return Err(error_response(error));
+    }
+    let parsed = url::Url::parse(entry)
+        .map_err(|_| error_response(AppError::invalid_manifest("ui.entry is not a valid URL")))?;
+    if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1") {
+        return Err(error_response(AppError::invalid_manifest(
+            "ui.entry must be an explicit http://127.0.0.1 address",
+        )));
+    }
+    let port = parsed.port().unwrap_or(80);
+    let Some(service) = app
+        .manifest
+        .services
+        .iter()
+        .find(|service| service.port == Some(port))
+    else {
+        return Err(error_response(AppError::new(
+            codes::INVALID_MANIFEST,
+            format!(
+                "service ui.entry port {port} is not declared by any service in app {key}; declare the owning service port before using the remote UI route"
+            ),
+        )));
+    };
+    {
+        let mut running = inner.running.lock().expect("running lock");
+        let Some(entry) = running.get_mut(key) else {
+            return Err(service_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                format!("app {key} is not running"),
+            ));
+        };
+        let Some(process) = entry.processes.iter_mut().find(|process| process.id == service.id)
+        else {
+            return Err(service_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                format!("service {:?} is not running for app {key}", service.id),
+            ));
+        };
+        match process.child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(service_failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    format!("service {:?} exited with {status}", service.id),
+                ));
+            }
+            Err(error) => {
+                return Err(service_failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    format!("service {:?} status is unavailable: {error}", service.id),
+                ));
+            }
+            Ok(None) => {}
+        }
+    }
+    let raw_path = parsed.path().trim_end_matches('/');
+    let base_path = if raw_path.is_empty() || raw_path == "/" {
+        String::new()
+    } else {
+        raw_path.to_string()
+    };
+    Ok(ServiceTarget {
+        port,
+        base_path,
+        base_query: parsed.query().map(str::to_string),
+        base_origin: format!("http://127.0.0.1:{port}"),
+    })
+}
+
+fn service_failure(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let mut response = (
+        status,
+        Json(json!({ "error": { "code": code, "message": message.into() } })),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn validate_service_request_path(raw: &str) -> Result<String, Response> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let decoded = {
+        let mut out = Vec::with_capacity(trimmed.len());
+        let bytes = trimmed.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                if index + 2 >= bytes.len() {
+                    return Err(service_failure(
+                        StatusCode::BAD_REQUEST,
+                        codes::INVALID_ARGUMENTS,
+                        "invalid service path escape",
+                    ));
+                }
+                let hex = |b: u8| match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                };
+                let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) else {
+                    return Err(service_failure(
+                        StatusCode::BAD_REQUEST,
+                        codes::INVALID_ARGUMENTS,
+                        "invalid service path escape",
+                    ));
+                };
+                let value = (hi << 4) | lo;
+                if value == 0
+                    || value <= 0x20
+                    || value == 0x7f
+                    || matches!(value, b'/' | b'\\' | b'%' | b'?' | b'#')
+                {
+                    return Err(service_failure(
+                        StatusCode::BAD_REQUEST,
+                        codes::INVALID_ARGUMENTS,
+                        "invalid service path escape",
+                    ));
+                }
+                out.push(value);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        out
+    };
+    if trimmed.contains('\\')
+        || trimmed.contains("//")
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(service_failure(
+            StatusCode::BAD_REQUEST,
+            codes::INVALID_ARGUMENTS,
+            "invalid service path",
+        ));
+    }
+    if decoded.contains(&b'\\')
+        || decoded.windows(2).any(|pair| pair == b"..")
+        || trimmed.split('/').any(|segment| segment == "." || segment == ".." || segment.is_empty())
+    {
+        return Err(service_failure(
+            StatusCode::BAD_REQUEST,
+            codes::INVALID_ARGUMENTS,
+            "invalid service path",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn service_upstream_path(
+    target: &ServiceTarget,
+    requested: &str,
+    query: Option<&str>,
+) -> String {
+    let mut path = String::new();
+    if target.base_path.is_empty() {
+        if requested.is_empty() {
+            path.push('/');
+        } else {
+            path.push('/');
+            path.push_str(requested);
+        }
+    } else {
+        path.push_str(&target.base_path);
+        if !requested.is_empty() {
+            path.push('/');
+            path.push_str(requested);
+        }
+    }
+    let mut query_parts: Vec<&str> = Vec::new();
+    if let Some(base) = target.base_query.as_deref() {
+        if !base.is_empty() {
+            query_parts.push(base);
+        }
+    }
+    if let Some(query) = query {
+        if !query.is_empty() {
+            query_parts.push(query);
+        }
+    }
+    if !query_parts.is_empty() {
+        path.push('?');
+        path.push_str(&query_parts.join("&"));
+    }
+    path
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+}
+
+fn service_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+}
+
+fn is_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn service_forward_headers(
+    headers: &HeaderMap,
+    target: &ServiceTarget,
+) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower)
+            || matches!(
+                lower.as_str(),
+                "host" | "cookie" | "content-length" | "origin" | "referer" | "accept-encoding"
+            )
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out.append(name, value);
+        }
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("127.0.0.1:{}", target.port)) {
+        out.insert(reqwest::header::HOST, value);
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&target.base_origin) {
+        out.insert(reqwest::header::ORIGIN, value);
+    }
+    out
+}
+
+fn rewrite_service_location(
+    raw: &str,
+    target: &ServiceTarget,
+    public_base: &str,
+) -> Result<String, ()> {
+    let value = raw.trim();
+    if value.is_empty() || value.contains('\r') || value.contains('\n') || value.contains('\\') {
+        return Err(());
+    }
+    if let Some(rest) = value.strip_prefix(&target.base_origin) {
+        if !rest.starts_with('/') {
+            return Err(());
+        }
+        if rest.contains("..") {
+            return Err(());
+        }
+        return Ok(format!("{public_base}{rest}"));
+    }
+    if value.starts_with('/') {
+        if value.starts_with("//") || value.contains("..") {
+            return Err(());
+        }
+        return Ok(format!("{public_base}{value}"));
+    }
+    if value.starts_with("//") || value.contains("://") || value.starts_with("http:") || value.starts_with("https:") {
+        return Err(());
+    }
+    if value.contains("..") {
+        return Err(());
+    }
+    Ok(value.to_string())
+}
+
+async fn service_proxy_request(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    requested: String,
+    request: Request,
+) -> Response {
+    let key = match key {
+        Ok(key) => key,
+        Err(error) => return error_response(error),
+    };
+    let target = match resolve_service_target(&state.inner, &key) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let requested = match validate_service_request_path(&requested) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    let public_base = service_public_base(&key);
+    if is_websocket_upgrade(request.headers()) {
+        let (mut parts, _body) = request.into_parts();
+        let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(ws) => ws,
+            Err(_) => {
+                return service_failure(
+                    StatusCode::BAD_REQUEST,
+                    codes::INVALID_ARGUMENTS,
+                    "invalid WebSocket upgrade request",
+                )
+            }
+        };
+        let upstream_path = service_upstream_path(
+            &target,
+            &requested,
+            parts.uri.query(),
+        );
+        let upstream = format!("ws://127.0.0.1:{}{}", target.port, upstream_path);
+        let (upstream_stream, selected) =
+            match connect_service_websocket(&upstream, &parts.headers, &target).await {
+                Ok(value) => value,
+                Err(message) => {
+                    return service_failure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "service_unavailable",
+                        format!("app service WebSocket is unreachable: {message}"),
+                    )
+                }
+            };
+        let ws = match selected {
+            Some(protocol) => ws.protocols([protocol]),
+            None => ws,
+        };
+        return ws.on_upgrade(move |socket| bridge_service_websocket(socket, upstream_stream));
+    }
+    let client = match service_http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            return service_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                codes::GATEWAY,
+                format!("service proxy client failed: {error}"),
+            )
+        }
+    };
+    let method = request.method().clone();
+    let query = request.uri().query().map(str::to_string);
+    let upstream_path = service_upstream_path(&target, &requested, query.as_deref());
+    let upstream_url = format!("{}{}", target.base_origin, upstream_path);
+    let upstream_headers = service_forward_headers(request.headers(), &target);
+    let body = request.into_body();
+    let body_stream = body
+        .into_data_stream()
+        .map(|item| item.map_err(std::io::Error::other));
+    let mut builder = client
+        .request(method.clone(), &upstream_url)
+        .headers(upstream_headers);
+    if method != Method::GET && method != Method::HEAD {
+        builder = builder.body(reqwest::Body::wrap_stream(body_stream));
+    }
+    let upstream_response = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return service_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                format!("app service is unreachable: {error}"),
+            )
+        }
+    };
+    let status = upstream_response.status();
+    let headers = upstream_response.headers().clone();
+    let mut out_headers = HeaderMap::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || lower == "content-length" {
+            continue;
+        }
+        if lower == "location" {
+            let Ok(raw) = value.to_str() else { continue };
+            match rewrite_service_location(raw, &target, &public_base) {
+                Ok(rewritten) => {
+                    if let Ok(value) = HeaderValue::from_str(&rewritten) {
+                        out_headers.append(HeaderName::from_static("location"), value);
+                    }
+                }
+                Err(()) => {
+                    return service_failure(
+                        StatusCode::BAD_GATEWAY,
+                        "external_redirect_blocked",
+                        "app service attempted an external redirect",
+                    )
+                }
+            }
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out_headers.append(header_name, header_value);
+        }
+    }
+    let stream = upstream_response
+        .bytes_stream()
+        .map(|item| item.map_err(std::io::Error::other));
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    *response.headers_mut() = out_headers;
+    response
+}
+
+async fn service_release_root(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    service_proxy_request(state, key_for("release", None, &id), String::new(), request).await
+}
+
+async fn service_release_path(
+    State(state): State<GatewayState>,
+    Path((id, path)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    service_proxy_request(state, key_for("release", None, &id), path, request).await
+}
+
+async fn service_dev_root(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    service_proxy_request(state, dev_key(&task_id, &id), String::new(), request).await
+}
+
+async fn service_dev_path(
+    State(state): State<GatewayState>,
+    Path((task_id, id, path)): Path<(String, String, String)>,
+    request: Request,
+) -> Response {
+    service_proxy_request(state, dev_key(&task_id, &id), path, request).await
+}
+
+async fn connect_service_websocket(
+    upstream_url: &str,
+    headers: &HeaderMap,
+    target: &ServiceTarget,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Option<String>,
+    ),
+    String,
+> {
+    let mut request = upstream_url
+        .into_client_request()
+        .map_err(|_| "invalid upstream websocket URL".to_string())?;
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower)
+            || matches!(
+                lower.as_str(),
+                "host" | "cookie" | "origin" | "referer" | "content-length"
+            )
+            || lower.starts_with("sec-websocket-")
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            request.headers_mut().insert(name, value);
+        }
+    }
+    let offered = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(offered) = offered.as_deref() {
+        if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered) {
+            request
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
+        }
+    }
+    if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(
+        &format!("127.0.0.1:{}", target.port),
+    ) {
+        request.headers_mut().insert(header::HOST, value);
+    }
+    if let Ok(value) =
+        tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&target.base_origin)
+    {
+        request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::ORIGIN, value);
+    }
+    let (upstream, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let selected = response
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .filter(|selected| {
+            offered.as_deref().is_some_and(|offered| {
+                offered
+                    .split(',')
+                    .any(|item| item.trim() == selected.as_str())
+            })
+        });
+    Ok((upstream, selected))
+}
+
+async fn bridge_service_websocket(
+    socket: WebSocket,
+    upstream: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream.split();
+    let client_to_upstream = async {
+        loop {
+            let Some(message) = client_rx.next().await else {
+                break;
+            };
+            let Ok(message) = message else { break };
+            let mapped = match message {
+                Message::Text(text) => Some(UpstreamMessage::Text(text.as_str().into())),
+                Message::Binary(bytes) => Some(UpstreamMessage::Binary(bytes.to_vec().into())),
+                Message::Ping(bytes) => Some(UpstreamMessage::Ping(bytes.to_vec().into())),
+                Message::Pong(bytes) => Some(UpstreamMessage::Pong(bytes.to_vec().into())),
+                Message::Close(_) => {
+                    let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                    break;
+                }
+            };
+            if let Some(mapped) = mapped {
+                if upstream_tx.send(mapped).await.is_err() {
+                    break;
+                }
+            }
+        }
+    };
+    let upstream_to_client = async {
+        loop {
+            let Some(message) = upstream_rx.next().await else {
+                break;
+            };
+            let Ok(message) = message else { break };
+            let mapped = match message {
+                UpstreamMessage::Text(text) => {
+                    Some(Message::Text(text.as_str().to_string().into()))
+                }
+                UpstreamMessage::Binary(bytes) => {
+                    Some(Message::Binary(Bytes::from(bytes.to_vec())))
+                }
+                UpstreamMessage::Ping(bytes) => Some(Message::Ping(Bytes::from(bytes.to_vec()))),
+                UpstreamMessage::Pong(bytes) => Some(Message::Pong(Bytes::from(bytes.to_vec()))),
+                UpstreamMessage::Close(_) => {
+                    let _ = client_tx.close().await;
+                    break;
+                }
+                _ => None,
+            };
+            if let Some(mapped) = mapped {
+                if client_tx.send(mapped).await.is_err() {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = client_to_upstream => {}
+        _ = upstream_to_client => {}
+    }
+    let _ = client_tx.close().await;
+    let _ = upstream_tx.close().await;
+}
+
 async fn not_found() -> Response {
     error_response(AppError::new(codes::NOT_FOUND, "route not found"))
 }
@@ -2477,6 +3150,117 @@ mod tests {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "rate_limited");
         assert_eq!(manager.drain_inbox().len(), 20);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn url_ui_proxied_redirect_uses_controlled_service_subtree_and_rejects_undeclared_port() {
+        let (manager, root, key, _token) = setup(
+            "serviceui",
+            "svcpanel",
+            json!({ "type": "url", "entry": "http://127.0.0.1:59998/sub?x=1" }),
+            None,
+        )
+        .await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let url = format!("http://127.0.0.1:{port}/apps/dev/7/svcpanel/ui");
+
+        // Direct local gateway access keeps the historical absolute loopback
+        // redirect.
+        let response = http.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get("location").unwrap().to_str().unwrap(),
+            "http://127.0.0.1:59998/sub?x=1"
+        );
+
+        // Requests through the Harness app proxy get a relative controlled
+        // service subtree instead of handing out the node loopback port.
+        let response = http
+            .get(&url)
+            .header("x-xgrass-app-proxy", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get("location").unwrap().to_str().unwrap(),
+            "/apps/dev/7/svcpanel/service/"
+        );
+
+        // No service declares port 59998, so the remote service route reports
+        // the concrete undeclared-port reason instead of proxying arbitrary
+        // loopback ports.
+        let response = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/svcpanel/service/"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_manifest");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("59998")
+        );
+
+        // Static/unknown service routes are rejected with concrete errors too.
+        let response = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/svcpanel/service/api/meta"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // Path escape attempts never reach the service resolver.
+        let response = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/svcpanel/service/%2e%2e/api"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+        ));
+
+        let target = ServiceTarget {
+            port: 12345,
+            base_path: "/sub".into(),
+            base_query: Some("a=1".into()),
+            base_origin: "http://127.0.0.1:12345".into(),
+        };
+        assert_eq!(
+            service_upstream_path(&target, "api/items", Some("x=2")),
+            "/sub/api/items?a=1&x=2"
+        );
+        assert_eq!(service_upstream_path(&target, "", None), "/sub?a=1");
+        assert!(rewrite_service_location(
+            "https://evil.example/x",
+            &target,
+            "/apps/dev/7/svcpanel/service"
+        )
+        .is_err());
+        assert_eq!(
+            rewrite_service_location(
+                "/login?next=1",
+                &target,
+                "/apps/dev/7/svcpanel/service"
+            )
+            .unwrap(),
+            "/apps/dev/7/svcpanel/service/login?next=1"
+        );
+
+        let _ = key;
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

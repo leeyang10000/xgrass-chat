@@ -1004,6 +1004,8 @@ async fn apps_list(State(state): State<HostState>) -> Response {
 #[derive(Debug, Deserialize)]
 struct AppKeyRequest {
     key: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn apps_get(State(state): State<HostState>, Json(request): Json<AppKeyRequest>) -> Response {
@@ -1103,15 +1105,34 @@ async fn apps_close(
     Extension(credential): Extension<Credential>,
     Json(request): Json<AppKeyRequest>,
 ) -> Response {
-    match state.service.apps_close(&request.key) {
-        Ok(()) => {
+    if let Err(error) = state.service.apps_close(&request.key) {
+        return app_error(error);
+    }
+    let revoked = match request.session_id.as_deref() {
+        Some(session_id) => {
+            let Some(key_id) = credential.key_id() else {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "session app close requires a node API key",
+                );
+            };
+            if session_id.trim().is_empty() {
+                false
+            } else {
+                state
+                    .apps
+                    .revoke_session_for(key_id, &request.key, session_id.trim())
+            }
+        }
+        None => {
             if let Some(key_id) = credential.key_id() {
                 state.apps.revoke_key_app(key_id, &request.key);
             }
-            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+            true
         }
-        Err(error) => app_error(error),
-    }
+    };
+    (StatusCode::OK, Json(json!({ "ok": true, "revoked": revoked }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]

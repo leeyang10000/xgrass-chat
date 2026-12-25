@@ -19,7 +19,11 @@ docker info >/dev/null 2>&1 || die "Docker daemon unavailable"
 
 tmp="$(mktemp -d)"
 project="xgrass-relay-it-$$"
+harness_smoke_container=""
 cleanup() {
+  if [ -n "$harness_smoke_container" ]; then
+    docker rm -f "$harness_smoke_container" >/dev/null 2>&1 || true
+  fi
   docker compose -p "$project" --env-file "$tmp/env" down -v --remove-orphans --timeout 15 >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
@@ -74,6 +78,50 @@ server_cid="$(docker compose -p "$project" --env-file "$tmp/env" -f deploy/docke
 
 health="$(docker exec "$server_cid" curl -fsS http://127.0.0.1:3100/health)"
 [[ "$health" == *'"ok":true'* ]] || die "server health check failed"
+
+say "checking node compose renders init/shm_size and no published ports"
+node_compose="$(docker compose -p "$project" --env-file "$tmp/env" -f deploy/docker/compose.node.yaml config --format json)"
+node - "$node_compose" <<'NODE'
+const cfg = JSON.parse(process.argv[2]);
+const harness = cfg.services?.harness;
+if (!harness) throw new Error('harness service missing from compose.node.yaml');
+if (harness.init !== true) throw new Error('compose.node.yaml must enable init: true for child reaping');
+if (!harness.shm_size) throw new Error('compose.node.yaml must configure shared memory (shm_size)');
+if (harness.ports && harness.ports.length > 0) throw new Error('compose.node.yaml must not publish ports');
+if (harness.privileged) throw new Error('compose.node.yaml must not request a privileged container');
+NODE
+
+say "starting real Harness image smoke container (Chromium sandbox + fonts + Node/Python)"
+harness_image="${IMAGE_PREFIX}/xgrass-harness:${IMAGE_TAG}"
+docker image inspect "$harness_image" >/dev/null 2>&1 \
+  || die "missing local image $harness_image (build it with scripts/docker-build.sh harness)"
+harness_smoke_container="xgrass-harness-smoke-$$"
+docker run -d --name "$harness_smoke_container" --init --shm-size=1g "$harness_image" \
+  serve --bind 127.0.0.1 --port 3443 >/dev/null || die "failed to start Harness smoke container"
+
+harness_ready=0
+for _ in $(seq 1 45); do
+  status="$(docker exec "$harness_smoke_container" curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3443/api/meta 2>/dev/null || true)"
+  if [ "$status" = "401" ]; then
+    harness_ready=1
+    break
+  fi
+  sleep 1
+done
+[ "$harness_ready" = "1" ] || die "Harness smoke container did not become ready"
+
+uid="$(docker exec "$harness_smoke_container" id -u)"
+[ "$uid" != "0" ] || die "Harness image must run as a non-root user"
+[ "$uid" = "10001" ] || die "Harness image user changed unexpectedly (uid=$uid)"
+docker exec "$harness_smoke_container" sh -c 'test -x /usr/bin/chromium && test -x /usr/bin/node && test -x /usr/bin/python3' \
+  || die "Harness image is missing Chromium/Node/Python runtime"
+docker exec "$harness_smoke_container" sh -c 'find /usr/share/fonts -iname "*CJK*" -print -quit | grep -q .' \
+  || die "Harness image is missing Chinese fonts"
+docker cp scripts/harness-browser-smoke.mjs "$harness_smoke_container:/tmp/harness-browser-smoke.mjs" >/dev/null
+docker exec "$harness_smoke_container" node /tmp/harness-browser-smoke.mjs \
+  || die "real in-image Chromium rendering/input smoke failed (missing engine must fail, not skip)"
+
+say "real Harness image smoke passed (non-root, sandboxed Chromium first frame, Chinese render, text input and click)"
 
 say "checking disabled-by-default authorization (keys endpoint never fabricates endpoints)"
 # The full authenticated two-Harness flow requires an isolated test
