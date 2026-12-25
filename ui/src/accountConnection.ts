@@ -3,8 +3,12 @@
  * manual device switching and Android-aligned flows.
  */
 import * as desktop from "./desktopBridge.ts";
-import type { LanVerifyResult, SidecarInfo } from "./desktopBridge.ts";
-import { transport } from "./transport.ts";
+import type {
+  LanCandidate,
+  LanVerifyResult,
+  SidecarInfo,
+} from "./desktopBridge.ts";
+import { transport, type ConfigureNodeInput } from "./transport.ts";
 import { HarnessError } from "./harnessClient.ts";
 import type { ClaimedKey } from "./serverClient.ts";
 import {
@@ -12,8 +16,26 @@ import {
   planCandidates,
   type ConnectionCandidate,
   type NodeConnection,
+  type SavedLanNode,
 } from "./connection.ts";
-import { forgetStoredLanNode, loadLanTrusted, rememberLanNode } from "./lanNodes.ts";
+import {
+  loadLanNodes,
+  loadLanTrusted,
+  forgetStoredLanNode,
+  rememberLanNode,
+} from "./lanNodes.ts";
+import { isLanRelayFallbackError } from "./connectionErrors.ts";
+
+export interface AccountConnectionDeps {
+  discoverLan?: () => Promise<LanCandidate[]>;
+  verifyLan?: (
+    origin: string,
+    caPem: string | null,
+  ) => Promise<LanVerifyResult>;
+  loadLanNodes?: () => Promise<SavedLanNode[]>;
+  loadLanTrusted?: () => Promise<Record<string, string>>;
+  configureNode?: (input: ConfigureNodeInput) => Promise<NodeConnection>;
+}
 
 export interface ConnectAccountDeviceOptions {
   key: ClaimedKey;
@@ -26,6 +48,23 @@ export interface ConnectAccountDeviceOptions {
   isCurrent?: () => boolean;
   /** Maximum LAN discovery wait for remote targets. */
   lanWaitMs?: number;
+  /** Test/embedding seam; production uses the Tauri bridge and transport. */
+  deps?: AccountConnectionDeps;
+}
+
+function resolveDeps(options: ConnectAccountDeviceOptions): Required<AccountConnectionDeps> {
+  const custom = options.deps;
+  return {
+    discoverLan: custom?.discoverLan ?? (() => desktop.lanDiscover()),
+    verifyLan:
+      custom?.verifyLan ??
+      ((origin, caPem) => desktop.lanVerify(origin, caPem)),
+    loadLanNodes: custom?.loadLanNodes ?? loadLanNodes,
+    loadLanTrusted: custom?.loadLanTrusted ?? loadLanTrusted,
+    configureNode:
+      custom?.configureNode ??
+      ((input) => transport.configureNode(input)),
+  };
 }
 
 function staleError(): HarnessError {
@@ -52,6 +91,10 @@ async function verifyLanOrigin(
   origin: string,
   trusted: Record<string, string>,
   verifyCache: Map<string, LanVerifyResult>,
+  verifyLan: (
+    origin: string,
+    caPem: string | null,
+  ) => Promise<LanVerifyResult>,
 ): Promise<LanVerifyResult> {
   let normalized = origin;
   try {
@@ -65,7 +108,7 @@ async function verifyLanOrigin(
   const cached = verifyCache.get(cacheKey);
   if (cached?.ok) return cached;
   try {
-    const verdict = await desktop.lanVerify(normalized, caPem);
+    const verdict = await verifyLan(normalized, caPem);
     if (verdict.ok) verifyCache.set(cacheKey, verdict);
     return verdict;
   } catch (error) {
@@ -74,6 +117,21 @@ async function verifyLanOrigin(
       kind: "unreachable",
       message: error instanceof Error ? error.message : String(error),
     };
+  }
+}
+
+/**
+ * Prefer explicit IPv4 saved/discovered origins over `.local` hostnames so a
+ * desktop does not resolve `.local` to link-local IPv6 first.
+ */
+function lanOriginRank(origin: string): number {
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return 0;
+    if (host.endsWith(".local")) return 3;
+    return 1;
+  } catch {
+    return 4;
   }
 }
 
@@ -105,6 +163,7 @@ export async function connectAccountDevice(
   options: ConnectAccountDeviceOptions,
 ): Promise<NodeConnection> {
   const { key, isTauri, serverUrl } = options;
+  const deps = resolveDeps(options);
   const label = options.displayName || deviceDisplayName(key, [key]);
   const check = () => assertCurrent(options.isCurrent);
   check();
@@ -119,7 +178,7 @@ export async function connectAccountDevice(
   if (matchingSidecar) {
     try {
       check();
-      const connection = await transport.configureNode({
+      const connection = await deps.configureNode({
         origin: matchingSidecar.origin,
         token: key.token,
         tokenKind: "api",
@@ -144,30 +203,67 @@ export async function connectAccountDevice(
   check();
 
   const lanCandidates: ConnectionCandidate[] = [];
+  let lanVerificationError: unknown = null;
+  let trusted: Record<string, string> = {};
   if (isTauri) {
-    const trusted = await loadLanTrusted().catch(() => ({}));
+    const [loadedTrusted, savedNodes, discovered] = await Promise.all([
+      deps.loadLanTrusted().catch((): Record<string, string> => ({})),
+      deps.loadLanNodes().catch((): SavedLanNode[] => []),
+      withTimeout(
+        deps.discoverLan().catch((): LanCandidate[] => []),
+        options.lanWaitMs ?? 3000,
+        [],
+      ),
+    ]);
     check();
-    const discovered = await withTimeout(
-      desktop.lanDiscover().catch(() => []),
-      options.lanWaitMs ?? 3000,
-      [],
-    );
-    check();
+    trusted = loadedTrusted;
     const verifyCache = new Map<string, LanVerifyResult>();
-    const matching = discovered
+    // Saved LAN endpoints are local transport memories: keep the Server
+    // claimed Bearer, but reuse the remembered origin and pinned CA.
+    const savedOrigin = savedNodes.find(
+      (node) => node.harnessId === key.harness_id && node.origin.trim(),
+    )?.origin;
+    const discoveredOrigins = discovered
       .filter((candidate) => candidate.id === key.harness_id && candidate.origin)
-      .slice(0, 3);
-    for (const candidate of matching) {
+      .slice(0, 3)
+      .map((candidate) => candidate.origin);
+    const orderedOrigins: Array<{ origin: string; saved: boolean }> = [];
+    if (savedOrigin) orderedOrigins.push({ origin: savedOrigin, saved: true });
+    for (const origin of discoveredOrigins) {
+      orderedOrigins.push({ origin, saved: false });
+    }
+    orderedOrigins.sort((left, right) => {
+      const rank = lanOriginRank(left.origin) - lanOriginRank(right.origin);
+      if (rank !== 0) return rank;
+      if (left.saved !== right.saved) return left.saved ? -1 : 1;
+      return 0;
+    });
+    const seenOrigins = new Set<string>();
+    for (const item of orderedOrigins) {
       check();
-      const verdict = await verifyLanOrigin(candidate.origin, trusted, verifyCache);
+      const normalized = normalizeOriginOrError(item.origin);
+      if (seenOrigins.has(normalized)) continue;
+      seenOrigins.add(normalized);
+      const verdict = await verifyLanOrigin(
+        item.origin,
+        trusted,
+        verifyCache,
+        deps.verifyLan,
+      );
       check();
       if (verdict.kind === "certificate") {
-        throw new Error(`局域网节点证书校验失败，已停止连接：${verdict.message}`);
+        if (!lanVerificationError) {
+          lanVerificationError = new Error(
+            `局域网节点证书校验失败：${verdict.message}`,
+          );
+        }
+        // A LAN certificate problem must not block the same device's relay.
+        continue;
       }
       if (verdict.ok) {
         lanCandidates.push({
           kind: "lan",
-          origin: normalizeOriginOrError(candidate.origin),
+          origin: normalized,
           verified: true,
         });
       }
@@ -189,17 +285,14 @@ export async function connectAccountDevice(
   });
   if (candidates.length === 0) {
     if (lastError) throw lastError;
+    if (lanVerificationError) throw lanVerificationError;
     throw new Error("暂无可用地址");
   }
 
-  const trusted: Record<string, string> = isTauri
-    ? await loadLanTrusted().catch(() => ({}))
-    : {};
-  check();
   for (const candidate of candidates) {
     check();
     try {
-      const connection = await transport.configureNode({
+      const connection = await deps.configureNode({
         origin: candidate.origin,
         token: key.token,
         tokenKind: "api",
@@ -221,17 +314,17 @@ export async function connectAccountDevice(
     } catch (error) {
       if (error instanceof HarnessError && error.code === "stale_connection") throw error;
       lastError = error;
-      if (isNetworkFailure(error) && candidate.kind === "lan") {
-        throw new Error(
-          "局域网节点的 TLS 证书不被当前 WebView 信任或连接中断，未回退到其他节点。",
-        );
-      }
+      // Same key/device: LAN transport failures (unpinned proxy, forbidden
+      // origin, TLS/certificate or network) may continue to the relay.
+      if (candidate.kind === "lan" && isLanRelayFallbackError(error)) continue;
       if (isNetworkFailure(error)) continue;
-      // Auth, identity, protocol, certificate or relay failures are terminal.
+      // 401 and credential-type 403, identity/protocol and relay failures stay
+      // terminal: never swap the key or silently connect another device.
       throw error;
     }
   }
   if (lastError) throw lastError;
+  if (lanVerificationError) throw lanVerificationError;
   check();
   throw new Error("暂无可用地址");
 }

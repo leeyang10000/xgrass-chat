@@ -35,7 +35,10 @@ import {
   type SavedLanNode,
 } from "./connection.ts";
 import { startLanListScanner } from "./lanScanScheduler.ts";
-import { describeConnectError } from "./connectionErrors.ts";
+import {
+  describeConnectError,
+  isLanRelayFallbackError,
+} from "./connectionErrors.ts";
 import { HarnessError } from "./harnessClient.ts";
 
 test("node origins normalize to http(s) origins and reject paths/credentials", () => {
@@ -913,6 +916,99 @@ test("LAN list scanner scans immediately, every 30s, manually without overlap, a
   // A stale interval callback cannot start another scan after stop.
   scanner.refresh();
   assert.equal(runs.length, 3);
+});
+
+test("403 copy distinguishes origin, LAN certificate pin, missing client install and generic permission", () => {
+  const forbiddenOrigin = new HarnessError("request origin is not allowed by this node", {
+    status: 403,
+    code: "forbidden_origin",
+  });
+  assert.match(describeConnectError(forbiddenOrigin), /Origin/);
+  assert.match(describeConnectError(forbiddenOrigin), /不被节点或中继允许/);
+  assert.doesNotMatch(describeConnectError(forbiddenOrigin), /权限不足/);
+
+  const pinMiss = new HarnessError("LAN origin is not pinned", {
+    status: 403,
+    code: "http_403",
+  });
+  assert.match(describeConnectError(pinMiss), /证书未信任/);
+  assert.doesNotMatch(describeConnectError(pinMiss), /权限不足/);
+
+  const remoteDenied = new HarnessError(
+    "trusted client installation is required before issuing relay access",
+    { status: 403, code: "remote_denied" },
+  );
+  assert.match(describeConnectError(remoteDenied), /重新登录/);
+  assert.match(describeConnectError(remoteDenied), /客户端安装/);
+  assert.doesNotMatch(describeConnectError(remoteDenied), /权限不足/);
+
+  const missingClientId = new HarnessError("session has no client_id", {
+    status: 403,
+    code: "forbidden",
+  });
+  assert.match(describeConnectError(missingClientId), /重新登录/);
+  assert.match(describeConnectError(missingClientId), /客户端安装/);
+
+  const generic = new HarnessError("this credential cannot be used for chat or node data", {
+    status: 403,
+    code: "forbidden",
+  });
+  assert.match(describeConnectError(generic), /权限不足/);
+});
+
+test("LAN relay fallback allows pin/origin/TLS/network 403s but not 401 or credential-type 403", () => {
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("LAN origin is not pinned", { status: 403, code: "http_403" }),
+    ),
+    true,
+  );
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("request origin is not allowed", {
+        status: 403,
+        code: "forbidden_origin",
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isLanRelayFallbackError(new HarnessError("tls", { code: "tls_certificate" })),
+    true,
+  );
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("offline", { code: "network_error", network: true }),
+    ),
+    true,
+  );
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("missing or invalid node API key", {
+        status: 401,
+        code: "unauthorized",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("this credential cannot be used for chat or node data", {
+        status: 403,
+        code: "forbidden",
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    isLanRelayFallbackError(
+      new HarnessError("remote access is not allowed", {
+        status: 403,
+        code: "remote_denied",
+      }),
+    ),
+    false,
+  );
 });
 
 test("relay Failed to fetch is described as a public-host reachability problem", () => {

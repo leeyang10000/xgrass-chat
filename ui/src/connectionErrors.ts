@@ -8,10 +8,66 @@ export function errText(error: unknown): string {
   return String(error ?? "");
 }
 
+/** True for the loopback LAN relay's 403 when the origin has no pinned cert. */
+export function isLanProxyPinMiss(error: HarnessError): boolean {
+  if (error.status !== 403) return false;
+  const message = error.message || "";
+  return (
+    /LAN origin is not pinned/i.test(message) ||
+    (/lan[- ]proxy/i.test(message) && /pin/i.test(message)) ||
+    /证书未信任|证书未固定|未\s*pin/i.test(message)
+  );
+}
+
+function needsClientInstallation(error: HarnessError): boolean {
+  if (error.code === "remote_denied") return true;
+  const message = error.message || "";
+  return /client_id/i.test(message) || /trusted client installation/i.test(message);
+}
+
+/** Human-readable reason for a 403, keeping distinct node/relay failure codes. */
+export function describeForbiddenError(error: HarnessError): string {
+  if (error.code === "forbidden_origin") {
+    return "Origin 不被节点或中继允许（403）";
+  }
+  if (isLanProxyPinMiss(error)) {
+    return "局域网证书未信任（403）：请重新固定该节点证书";
+  }
+  if (needsClientInstallation(error)) {
+    return "请重新登录以登记客户端安装（403）";
+  }
+  return "该凭据权限不足（403），没有访问此接口的权限";
+}
+
+/**
+ * LAN transport failures that may fall back to the same device's relay:
+ * unpinned lan-proxy, forbidden origin, TLS/certificate or network failures.
+ * Credential 401 and node credential-type 403 (code `forbidden`) stay terminal.
+ */
+export function isLanRelayFallbackError(error: unknown): boolean {
+  if (!(error instanceof HarnessError)) return false;
+  if (error.status === 401) return false;
+  if (error.network) return true;
+  if (
+    error.code === "network_error" ||
+    error.code === "timeout" ||
+    error.code === "tls_certificate" ||
+    error.code === "response_read_failed"
+  ) {
+    return true;
+  }
+  if (error.status === 403) {
+    if (error.code === "forbidden_origin") return true;
+    if (isLanProxyPinMiss(error)) return true;
+    return false;
+  }
+  return error.status === 495;
+}
+
 export function describeConnectError(error: unknown): string {
   if (error instanceof HarnessError) {
     if (error.status === 401) return "Key 无效或已撤销（401）";
-    if (error.status === 403) return "该凭据没有访问此接口的权限（403）";
+    if (error.status === 403) return describeForbiddenError(error);
     if (error.code === "identity_mismatch") {
       return "节点身份不匹配：已拒绝连接，不会静默切换节点";
     }

@@ -30,6 +30,7 @@ import {
 import { connectAccountDevice } from "./accountConnection.ts";
 import {
   describeConnectError,
+  describeForbiddenError,
   describeServerError,
   errText,
   sidetrackError,
@@ -1310,7 +1311,7 @@ export class DesktopSessionController {
       if (error.status === 403) {
         return {
           kind: "target",
-          message: "该凭据权限不足（403），可切换设备或前往鉴权。",
+          message: describeForbiddenError(error),
         };
       }
       return { kind: "target", message: describeConnectError(error) };
