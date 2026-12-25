@@ -478,6 +478,29 @@ export function deviceConnectErrorCopy(
       };
 }
 
+/** Short label for how the current node session is actually connected. */
+export function connectionSourceCopy(
+  connection: Pick<NodeConnection, "source" | "local"> | null | undefined,
+): { zh: string; en: string } | null {
+  if (!connection) return null;
+  switch (connection.source) {
+    case "sidecar":
+      return { zh: "本机", en: "Local" };
+    case "lan":
+      return { zh: "局域网", en: "LAN" };
+    case "relay":
+      return { zh: "中继", en: "Relay" };
+    case "manual":
+      return { zh: "直连", en: "Direct" };
+    case "server":
+      return { zh: "账号", en: "Account" };
+    default:
+      return connection.local
+        ? { zh: "本机", en: "Local" }
+        : { zh: "远程", en: "Remote" };
+  }
+}
+
 /** Display copy for a remote account device's relay-derived state. */
 export function claimedKeyStatusCopy(state: ClaimedKeyConnectionState): {
   zh: string;

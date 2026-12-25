@@ -38,6 +38,7 @@ import {
   claimedKeyConnectionState,
   claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
+  connectionSourceCopy,
   dedupeAccountKeys,
   deviceConnectErrorCopy,
   deviceDisplayName,
@@ -2203,6 +2204,8 @@ export function ConnectionPanel({
                 const busy = accountBusy === key.harness_id || sessionState.connectingHarnessId === key.harness_id;
                 const statusCopy = claimedKeyStatusCopy(claimedKeyConnectionState(key));
                 const statusLabel = L(statusCopy.zh, statusCopy.en);
+                const sourceCopy = active ? connectionSourceCopy(connection) : null;
+                const sourceLabel = sourceCopy ? L(sourceCopy.zh, sourceCopy.en) : null;
                 return (
                   <li key={`${key.harness_id}:${key.id}`}>
                     <div className="connection-device-row" data-current={active || undefined}>
@@ -2214,11 +2217,16 @@ export function ConnectionPanel({
                           sessionState.connectingHarnessId !== null ||
                           connectingRow !== null
                         }
-                        title={`${displayName} · ${key.harness_id} · ${statusLabel}`}
+                        title={[displayName, sourceLabel, key.harness_id, statusLabel]
+                          .filter(Boolean)
+                          .join(" · ")}
                         onClick={() => void switchAccountDevice(key, displayName)}
                       >
                         <span className="connection-device-main">
                           <span className="connection-device-name">{displayName}</span>
+                          {sourceLabel ? (
+                            <span className="connection-device-badge">{sourceLabel}</span>
+                          ) : null}
                         </span>
                         <span className="connection-device-status" data-active={active || undefined}>
                           {busy ? (

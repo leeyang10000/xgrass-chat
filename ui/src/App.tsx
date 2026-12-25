@@ -31,6 +31,7 @@ import {
   addGenerationListener,
   connectionAllowsChat,
   connectionIdentityEqual,
+  connectionSourceCopy,
   type NodeConnection,
 } from "./connection";
 import { ConnectionPanel, type LanReauthRequest } from "./components/ConnectionPanel";
@@ -331,7 +332,7 @@ function resolveAppRecord(record: AppOpenRecord): AppOpenRecord {
 }
 
 export default function App() {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const [connection, setConnection] = useState<NodeConnection | null>(
     transport.getConnection(),
   );
@@ -2517,6 +2518,22 @@ export default function App() {
     );
   }
 
+  const sourceCopy = connectionSourceCopy(connection);
+  const sourceText = sourceCopy
+    ? locale === "en"
+      ? sourceCopy.en
+      : sourceCopy.zh
+    : null;
+  const disconnectedLabel = locale === "en" ? "Disconnected" : "未连接";
+  const triggerLabel = connection
+    ? sourceText
+      ? `${connection.label} · ${sourceText}`
+      : connection.label
+    : disconnectedLabel;
+  const triggerTitle = connection
+    ? [connection.label, sourceText, connection.origin].filter(Boolean).join(" · ")
+    : disconnectedLabel;
+
   return (
     <TranscriptPreferencesProvider
       value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
@@ -2533,16 +2550,15 @@ export default function App() {
           <button
             type="button"
             className="connection-trigger"
-            title={`${connection?.label ?? "未连接"} · ${connection?.origin ?? ""}${connection?.local ? "（本机）" : "（远程）"}`}
-            aria-label="连接节点与账号"
+            title={triggerTitle}
+            aria-label={locale === "en" ? "Node and account" : "连接节点与账号"}
             aria-haspopup="dialog"
             aria-expanded={connectionsOpen}
             onClick={() => setConnectionsOpen(true)}
           >
             <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
             <span className="connection-trigger-label">
-              {connection?.label ?? "未连接"}
-              {connection?.local ? " · 本机" : ""}
+              {triggerLabel}
             </span>
           </button>
           {capabilities.apps && capabilities.remoteApps !== false ? (

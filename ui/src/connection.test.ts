@@ -6,6 +6,7 @@ import {
   claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
   connectionAllowsChat,
+  connectionSourceCopy,
   connectionIdentityEqual,
   dedupeAccountKeys,
   deriveCapabilities,
@@ -144,6 +145,31 @@ test("claimed key relay states stay honest without server status", () => {
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /允许远程访问/);
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /服务器未授权/);
   assert.doesNotMatch(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /本机标记/);
+  assert.equal(connectionSourceCopy(null), null);
+  assert.deepEqual(connectionSourceCopy({ source: "sidecar", local: true }), {
+    zh: "本机",
+    en: "Local",
+  });
+  assert.deepEqual(connectionSourceCopy({ source: "lan", local: false }), {
+    zh: "局域网",
+    en: "LAN",
+  });
+  assert.deepEqual(connectionSourceCopy({ source: "relay", local: false }), {
+    zh: "中继",
+    en: "Relay",
+  });
+  assert.deepEqual(connectionSourceCopy({ source: "manual", local: false }), {
+    zh: "直连",
+    en: "Direct",
+  });
+  assert.deepEqual(connectionSourceCopy({ source: undefined, local: true }), {
+    zh: "本机",
+    en: "Local",
+  });
+  assert.deepEqual(connectionSourceCopy({ source: undefined, local: false }), {
+    zh: "远程",
+    en: "Remote",
+  });
 });
 
 test("claimedKeyIsRelayReady is true only for a trusted ready relay endpoint", () => {
