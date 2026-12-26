@@ -113,3 +113,53 @@
 | 发布与桌面 | 新增 `publish-web.yml` 推送 `xgrass-chat-web` / `xgrass-chat-admin` 并可只 `up` web/admin、不重建 Server、不改共享 Caddy；`publish-server.yml` 移除镜像 SPA 校验；Tauri `frontendDist` 仍为 `../ui/dist`，桌面仍嵌入同一套 `ui/`，不加载 `chat.example.com` | 仅仓库模板；生产首次切流必须将无 SPA Server、静态容器和共享 Caddy 片段同批审批，本地 smoke 不代替线上切流；预发布/生产未执行 |
 
 本增量本地结果（2026-12-23）：`pnpm --dir ui test` 378 passed / 0 failed，`pnpm --dir ui build` 通过；`pnpm --dir admin build`、`lint`（既有 warning、0 error）、`test`（6 passed）通过；`cargo test -p xgrass-core code_block_collapsed` 2 passed，`cargo test -p xgrass-server` 50 单测 + 2 集成 passed（MySQL ignored 未跑），`cargo check -p xgrass-host --all-targets` 通过；Android `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全量 BUILD SUCCESSFUL（含新增插件展开/设置默认值测试）。`cargo test -p xgrass-core` 全量运行仍有既有无关失败 `skills::tests::bundled_app_development_skill_is_english`（本增量未改该技能文件）。Docker 构建 `Dockerfile.server` / `Dockerfile.web` / `Dockerfile.admin` 成功；Compose 渲染与 `scripts/docker-smoke.sh` 通过（验证 Server 镜像无 `/app/ui`、`/app/admin` 与 frpc/frps，静态镜像非 root 且含 `/srv/index.html`，Caddy 实际加载片段后 HTML→静态上游、`/v1/*`→Server、`index.html` `no-store`、静态容器不反代 `/v1`）。无头 Chrome 对折叠组件的独立渲染验证通过：默认折叠、按钮顺序换行/预览/复制/折叠、折叠时内容 `display:none` 且 `pre` 仍在 DOM、复制读取完整正文、banner 底部圆角/去底边，展开后恢复 `display:contents` 与边框；完整应用的通用开关持久化与单块按钮不写回设置由代码路径与构建校验，未做真实节点连接下的人工全流程走查。生产首次切流仍未执行。
+
+## 8. 增量：原生 iOS 内测（2026-12-27）
+
+范围：按计划新增独立 SwiftUI iPhone 客户端 `ios/`（iOS 17+，`com.xgrass.chat.ios`），以 Android 原生主线与 `contracts/v1/` 为基线；同时修正 Server iOS 推送格式、支持 FCM OAuth 令牌文件轮换、增加按账号/设备通知偏好与投递过滤，并新增 iOS CI / TestFlight 手动发布工作流。本节严格区分**代码完成 / 模拟器通过 / 真机通过 / TestFlight 通过**；未执行项与账号阻塞不记为通过。
+
+### 8.1 状态总览
+
+| 状态 | 内容 |
+|---|---|
+| 代码完成 | 独立 Xcode 工程/共享 Scheme/Debug+Release/单元与 UI 测试 Target；Keychain 会话与按来源隔离凭据、无重定向 HTTP/TLS 探测与逐地址证书 PIN、SSE 解析、历史归并/流式 reducer/用量、手填直连、账号登录注册与设备/认领节点、Bonjour 发现（5s 宽限、冲突、切网、8s 提示）、中继票据单飞续期、聊天输入/计划/审批/提问/计划审核/上下文压缩/语音回填/文件附件、任务详情、12 个设置页、图片/PDF/音视频会计/文本/Markdown/源码切换/HTML/SVG 无脚本预览、受限 DOCX/XLSX/PPTX 解析、应用中心与单非持久 WKWebView + Tasks/Library/Knowledge 桥、Firebase Messaging 接入与 `none` 降级、三类通知开关与点击路由；Server iOS `aps.alert` 本地化字段、FCM token 文件每次发送重读、`GET/PUT /v1/devices/{id}/notifications` 存储隔离与投递过滤；CI 新增 macOS iOS job，手动 `publish-ios.yml` |
+| 模拟器通过 | `xcodebuild build` Debug 与 Release（`generic/platform=iOS Simulator`、`CODE_SIGNING_ALLOWED=NO`，Swift Package Firebase 13.3.0 解析并锁定）；`xcodebuild test`：35 个单元测试通过、0 失败；1 个 UI 启动冒烟通过 |
+| 本地离线服务端验证 | `cargo test --locked -p xgrass-server --lib`：66 passed / 0 failed / 7 ignored；`cargo test --locked -p xgrass-server --test api contract_fixtures_match_server_wire_shapes`：1 passed；`cargo test --locked -p xgrass-server --test api`：2 passed / 8 ignored |
+| 真机通过 | **未执行（阻塞）**：无 Apple Developer 账号/设备签名、无真机 Xcode 连接、无 APNs/Firebase 真机凭据、无隔离局域网 CA 双节点环境 |
+| TestFlight 通过 | **未执行（阻塞）**：工作流仅代码完成，未在受保护 Environment 运行、未上传构建、未邀请内部测试者、未验证生产 APNs |
+| GitHub CI 实际运行 | **未执行**：本机未运行 GitHub Actions；`ci.yml` 的 `ios` job 为新工作流代码，仅本地等价命令已执行 |
+
+### 8.2 本地已执行结果
+
+| 命令/检查 | 结果与证据 |
+|---|---|
+| `xcodebuild -resolvePackageDependencies -project ios/XgrassChat.xcodeproj -scheme XgrassChat` | 解析 Firebase iOS SDK 13.3.0 及传递依赖；`Package.resolved` 已入库锁定 |
+| `xcodebuild build ... -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO` | `** BUILD SUCCEEDED **` |
+| `xcodebuild build ... -configuration Release -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO` | `** BUILD SUCCEEDED **` |
+| `xcodebuild test ... -only-testing:XgrassChatTests`（iPhone 17 Pro 模拟器 iOS 26.5） | 35 tests / 0 failures：SSE `contracts/v1/sse.json` 分块/UTF-8 跨块/CRLF/多行、历史归并/翻页稳定 ID/重放、流式 delta/工具/审批/完成、live-snapshot 校准、乐观用户事件去重、压缩与提醒、用量累计/回退/格式化、每轮单一复制栏、12 组配色令牌、布局纯函数、Relay origin 严格校验、Server/Node 基础 URL 规则、`meta.json` 校验、LAN 绑定 Key 复用规则、内存存储账号隔离、通知偏好契约、应用键/URL 穿越/Cookie/启动票据/原生桥校验、预览分类与限额、HTML/SVG 清理与 CSP、受限 ZIP/DOCX/XLSX/PPTX 解析、不安全 XML/ZIP 拒绝 |
+| `xcodebuild test ... -only-testing:XgrassChatUITests` | 1 test / 0 failures：冷启动连接页可见且不崩溃 |
+| `cargo test --locked -p xgrass-server --lib` | 66 passed / 0 failed / 7 ignored（含新增 iOS `aps.alert` 断言、FCM token 文件轮换发送测试、通知偏好默认/过滤严格体测试） |
+| `cargo test --locked -p xgrass-server --test api` | 2 passed / 8 ignored（contract fixture 测试覆盖 `devices_notifications_request.json` / `devices_notifications_response.json`） |
+| MySQL ignored 用例（含扩展的 `mysql_devices_upsert_rotation_isolation_notify_and_cleanup` 偏好隔离断言） | **未执行（环境阻塞）**：本机无 MySQL 8.4 / Docker daemon；不得视为通过 |
+| `publish-ios.yml` 实际归档上传 | **未执行（阻塞）**：无证书/描述文件/App Store Connect API Key/Firebase 配置；仅在本地做了静态检查 |
+
+### 8.3 里程碑与验收边界
+
+- **里程碑 A（代码完成，真机未验）**：手填直连与聊天主链路、审批/提问/计划审核、任务/报告/用量卡在模拟器通过单元与启动测试；**未连接真实节点**完成发送、工具审批、停止、断网恢复的真实端到端测试，列为阻塞。
+- **里程碑 B（代码完成，真机未验）**：三种连接方式、12 个设置页、任务详情、预览、应用中心与内置桥均已实现并通过单元/构建；**未**在真实双节点、隔离局域网 CA、真实中继、真实设备上逐屏对照 Android/验证切网、Cookie 隔离、Terminal 键盘/Browser 触控、媒体拖动与低内存，列为阻塞。
+- **里程碑 C（流程代码完成，TestFlight 未验）**：`ci.yml` 的 iOS job 与 `publish-ios.yml` 已按“锁定依赖、无签名模拟器构建、单元与关键 UI 测试、受保护环境手动归档上传、校验生产 entitlement/隐私清单/Firebase、保留 dSYM、清理临时签名材料”编写；**未**在 GitHub 执行、未上传 App Store Connect、未通过 TestFlight 内部测试者安装，列为阻塞。
+
+### 8.4 iOS 阻塞项（需账号持有人/真机/外部环境）
+
+- Apple Developer Program、显式 App ID `com.xgrass.chat.ios`、开发/分发证书、描述文件、APNs 认证密钥与 App Store Connect 内部测试组未提供；因此真机签名、APNs 与 TestFlight 全流程未验证。
+- 真实 Firebase iOS 应用与 `GoogleService-Info.plist` 未提供（仅接入 SDK、代码与 CI 注入路径）；当前本地/模拟器无 Firebase 配置时按设计注册 `push_provider=none`，三类真实通知（回复完成、提醒到期、等待审批）的真机推送、锁屏/冷启动/令牌轮换/换账号/撤销认领均**未验证**。
+- 真实局域网 Bonjour + 私有 CA 证书 + 双节点 Land/中继环境未搭建；Bonjour 本地网络授权拒绝/切网、真机证书确认弹窗、WS 票据过期/撤销、断网重连恢复与 WSS Cookie 流程仅由单元/策略测试覆盖，**未做真机端到端**。
+- 真机上的语音识别/麦克风权限拒绝、动态字体极端字号、横屏输入、应用内 WKWebView Terminal 键盘与 Browser 触控、Office 文件低内存表现**未做人工验证**。
+- 未收集或打印任何真实账号密码、节点 Key、会话票据、Cookie 或能力 URL；测试数据全部为虚构值。
+
+### 8.5 隔离环境与发布顺序（待执行）
+
+1. 先在隔离环境运行 `cargo test --locked -p xgrass-server mysql_ -- --ignored --test-threads=2`（含通知偏好与设备隔离），确认 Server 推送兼容变更；部署支持新 iOS 推送格式与令牌文件轮换的 Server。
+2. 在 GitHub 手动运行 CI，确认 macOS runner 的 Xcode 版本、模拟器设备名与 Firebase SPM 解析通过。
+3. 账号持有人配置受保护 Environment `ios-release` 的 Secrets，手动运行 `Publish iOS to TestFlight`，等待 Apple 处理并加入内部测试组。
+4. 用非开发安装的 TestFlight 包完成登录、LAN/中继聊天、审批、任务、附件、Apps 与三类生产推送闭环（按 8.4 逐项记录）；失败则停止分发该构建，保留可用旧构建并递增构建号重发。

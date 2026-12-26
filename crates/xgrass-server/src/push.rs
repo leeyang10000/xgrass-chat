@@ -7,6 +7,7 @@
 //! are still accepted and recorded; only remote push delivery is skipped.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,12 +98,41 @@ impl PushSender for DisabledPushSender {
     }
 }
 
+/// Resolve the OAuth access token before each FCM request so short-lived
+/// credentials rotated on disk or in the process environment keep working
+/// without restarting the Server.
+#[derive(Debug, Clone)]
+pub enum FcmTokenSource {
+    Static(String),
+    File(PathBuf),
+    EnvVar(String),
+}
+
+impl FcmTokenSource {
+    pub fn resolve(&self) -> Result<String, String> {
+        let value = match self {
+            Self::Static(token) => token.clone(),
+            Self::File(path) => std::fs::read_to_string(path)
+                .map_err(|error| format!("read FCM access token file failed: {error}"))?,
+            Self::EnvVar(name) => {
+                std::env::var(name).map_err(|_| format!("FCM access token env {name} is missing"))?
+            }
+        };
+        let token = value.trim().to_string();
+        if token.is_empty() {
+            return Err("FCM access token is empty".into());
+        }
+        Ok(token)
+    }
+}
+
 /// FCM HTTP v1 sender. The OAuth access token is supplied through the runtime
-/// environment (or a mounted secret file); it is never persisted in MySQL.
+/// environment (or a mounted secret file); it is never persisted in MySQL and
+/// is re-read for every send when backed by a rotatable source.
 pub struct FcmPushSender {
     client: reqwest::Client,
     endpoint: String,
-    access_token: String,
+    token_source: FcmTokenSource,
 }
 
 impl FcmPushSender {
@@ -133,6 +163,18 @@ impl FcmPushSender {
         if access_token.is_empty() {
             return Err("FCM access token is required".into());
         }
+        Self::with_client_and_source(
+            client,
+            endpoint,
+            FcmTokenSource::Static(access_token.to_string()),
+        )
+    }
+
+    pub(crate) fn with_client_and_source(
+        client: reqwest::Client,
+        endpoint: String,
+        token_source: FcmTokenSource,
+    ) -> Result<Self, String> {
         let endpoint = endpoint.trim();
         if endpoint.is_empty() {
             return Err("FCM endpoint is required".into());
@@ -140,8 +182,49 @@ impl FcmPushSender {
         Ok(Self {
             client,
             endpoint: endpoint.to_string(),
-            access_token: access_token.to_string(),
+            token_source,
         })
+    }
+
+    pub fn with_endpoint_and_source(
+        endpoint: String,
+        project_id: Option<&str>,
+        token_source: FcmTokenSource,
+    ) -> Result<Self, String> {
+        let endpoint = match endpoint.trim() {
+            "" => match project_id.map(str::trim).filter(|value| !value.is_empty()) {
+                Some(project_id) => {
+                    format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send")
+                }
+                None => return Err("FCM project id or endpoint is required".into()),
+            },
+            endpoint => endpoint.to_string(),
+        };
+        let client = reqwest::Client::builder()
+            .timeout(PUSH_SEND_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("build FCM HTTP client failed: {error}"))?;
+        Self::with_client_and_source(client, endpoint, token_source)
+    }
+
+    /// Choose the rotatable token source from runtime configuration. An
+    /// explicit token file takes precedence because it is the credential that
+    /// orchestration rotates; an inline token remains the static fallback.
+    pub fn token_source_from_parts(
+        access_token: Option<&str>,
+        access_token_file: Option<&str>,
+    ) -> Option<FcmTokenSource> {
+        if let Some(path) = access_token_file
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(FcmTokenSource::File(PathBuf::from(path)));
+        }
+        access_token
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|token| FcmTokenSource::Static(token.to_string()))
     }
 
     pub fn from_env() -> Option<Self> {
@@ -149,33 +232,21 @@ impl FcmPushSender {
         let access_token = std::env::var("XGRASS_FCM_ACCESS_TOKEN").ok();
         let access_token_file = std::env::var("XGRASS_FCM_ACCESS_TOKEN_FILE").ok();
         let endpoint = std::env::var("XGRASS_FCM_ENDPOINT").ok();
-        let token_from_file = access_token_file.as_deref().and_then(|path| {
-            let path = path.trim();
-            if path.is_empty() {
-                return None;
-            }
-            std::fs::read_to_string(path).ok()
-        });
-        let token = access_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| token_from_file.map(|value| value.trim().to_string()))
-            .filter(|value| !value.is_empty());
+        let source = Self::token_source_from_parts(
+            access_token.as_deref(),
+            access_token_file.as_deref(),
+        )?;
+        let endpoint = endpoint.as_deref().map(str::trim).filter(|v| !v.is_empty());
         let project = project_id
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty());
-        let endpoint = endpoint.as_deref().map(str::trim).filter(|v| !v.is_empty());
-        let Some(token) = token else {
-            return None;
-        };
-        match (endpoint, project) {
-            (Some(endpoint), _) => Self::with_endpoint(endpoint.to_string(), &token).ok(),
-            (None, Some(project)) => Self::new(project, &token).ok(),
-            (None, None) => None,
-        }
+        Self::with_endpoint_and_source(
+            endpoint.unwrap_or_default().to_string(),
+            project,
+            source,
+        )
+        .ok()
     }
 }
 
@@ -194,10 +265,16 @@ impl PushSender for FcmPushSender {
             // FCM HTTP v1 requires every `data` value to be a string. Only the
             // fixed event envelope is sent; the phone renders local copy.
             // Android receives a data-only message (single responsibility:
-            // local notification). iOS receives an APNs alert with generic
-            // localized keys plus the same closed data envelope so the system
-            // can display it even when the app is suspended; the app treats
-            // that ID as already displayed and never posts a duplicate.
+            // local notification). iOS receives APNs localized alert keys in
+            // `apns.payload.aps.alert` (not the cross-platform generic
+            // `message.notification`) plus the same closed data envelope so
+            // the system can display it even when the app is suspended; the
+            // app treats that ID as already displayed and never posts a
+            // duplicate local notification.
+            let resolved_token = match self.token_source.resolve() {
+                Ok(token) => token,
+                Err(error) => return PushResult::Failed(error),
+            };
             let envelope = json!({
                 "kind": message.kind.as_str(),
                 "harness_id": message.harness_id,
@@ -212,10 +289,6 @@ impl PushSender for FcmPushSender {
                 json!({
                     "message": {
                         "token": token,
-                        "notification": {
-                            "title_loc_key": "XGRASS_CHAT_TITLE",
-                            "body_loc_key": body_loc_key,
-                        },
                         "data": envelope,
                         "apns": {
                             "headers": {
@@ -223,7 +296,13 @@ impl PushSender for FcmPushSender {
                                 "apns-priority": "10",
                             },
                             "payload": {
-                                "aps": { "sound": "default" }
+                                "aps": {
+                                    "alert": {
+                                        "title-loc-key": "XGRASS_CHAT_TITLE",
+                                        "loc-key": body_loc_key,
+                                    },
+                                    "sound": "default"
+                                }
                             }
                         }
                     }
@@ -239,7 +318,7 @@ impl PushSender for FcmPushSender {
             let response = match self
                 .client
                 .post(&self.endpoint)
-                .bearer_auth(&self.access_token)
+                .bearer_auth(&resolved_token)
                 .json(&payload)
                 .send()
                 .await
@@ -679,8 +758,9 @@ mod tests {
         assert_eq!(data.len(), 3, "notify payload carries no chat content");
         task.abort();
 
-        // iOS via FCM/APNs uses a generic localized alert with the same closed
-        // data envelope, never Android's data-only shape and never chat content.
+        // iOS via FCM/APNs uses localized alert keys inside the APNs payload
+        // (not the generic cross-platform notification block) with the same
+        // closed data envelope, never chat content.
         let (base, state, task) = spawn_fcm_mock(StatusCode::OK, "{}", Duration::ZERO).await;
         let sender = FcmPushSender::with_client(
             test_client(),
@@ -709,13 +789,21 @@ mod tests {
                 "event_id": "evt_ios_1",
             })
         );
+        assert!(
+            payload["message"].get("notification").is_none(),
+            "iOS must use apns.payload.aps.alert, not generic notification"
+        );
         assert_eq!(
-            payload["message"]["notification"]["title_loc_key"],
+            payload["message"]["apns"]["payload"]["aps"]["alert"]["title-loc-key"],
             "XGRASS_CHAT_TITLE"
         );
         assert_eq!(
-            payload["message"]["notification"]["body_loc_key"],
+            payload["message"]["apns"]["payload"]["aps"]["alert"]["loc-key"],
             "XGRASS_REMINDER_DUE"
+        );
+        assert_eq!(
+            payload["message"]["apns"]["payload"]["aps"]["sound"],
+            "default"
         );
         assert_eq!(
             payload["message"]["apns"]["headers"]["apns-push-type"],
@@ -793,5 +881,65 @@ mod tests {
             other => panic!("expected failure, got {other:?}"),
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn fcm_sender_rereads_rotated_access_token_file_per_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("fcm-token");
+        std::fs::write(&token_path, "token-generation-1\n").unwrap();
+        let (base, state, task) = spawn_fcm_mock(StatusCode::OK, "{}", Duration::ZERO).await;
+        let source = FcmTokenSource::File(token_path.clone());
+        let sender = FcmPushSender::with_client_and_source(
+            test_client(),
+            format!("{base}/send"),
+            source.clone(),
+        )
+        .unwrap();
+        let message = || PushMessage {
+            kind: NotifyKind::ChatDone,
+            harness_id: "h",
+            event_id: "e",
+        };
+        assert_eq!(
+            sender.send("android", "device", message()).await,
+            PushResult::Delivered
+        );
+        assert_eq!(
+            state.captured.lock().unwrap().clone().unwrap().1.as_deref(),
+            Some("Bearer token-generation-1")
+        );
+
+        // The rotated secret is picked up without rebuilding the sender.
+        std::fs::write(&token_path, "token-generation-2\n").unwrap();
+        assert_eq!(
+            sender.send("ios", "device", message()).await,
+            PushResult::Delivered
+        );
+        assert_eq!(
+            state.captured.lock().unwrap().clone().unwrap().1.as_deref(),
+            Some("Bearer token-generation-2")
+        );
+
+        // An empty/missing rotated file fails the send instead of reusing a
+        // stale token.
+        std::fs::write(&token_path, "  \n").unwrap();
+        match sender.send("android", "device", message()).await {
+            PushResult::Failed(error) => assert!(error.contains("empty")),
+            other => panic!("expected failure, got {other:?}"),
+        }
+        std::fs::remove_file(&token_path).unwrap();
+        match sender.send("android", "device", message()).await {
+            PushResult::Failed(error) => assert!(error.contains("read FCM access token file")),
+            other => panic!("expected failure, got {other:?}"),
+        }
+        task.abort();
+
+        // File source takes precedence over a static inline token when both
+        // are configured, so rotated files are never shadowed by startup env.
+        let source = FcmPushSender::token_source_from_parts(Some("inline"), Some("/tmp/x")).unwrap();
+        assert!(matches!(source, FcmTokenSource::File(_)));
+        let source = FcmPushSender::token_source_from_parts(Some("inline"), None).unwrap();
+        assert!(matches!(source, FcmTokenSource::Static(ref t) if t == "inline"));
     }
 }

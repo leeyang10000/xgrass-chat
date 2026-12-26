@@ -19,3 +19,10 @@
 /deploy/docker/certs/
 /deploy/docker/data/
 /target-agent/
+ios/DerivedData
+ios/.build
+ios/build
+ios/Config/GoogleService-Info.plist
+ios/XgrassChat/Resources/GoogleService-Info.plist
+*.xcuserstate
+xcuserdata/

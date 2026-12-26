@@ -1,0 +1,529 @@
+import SwiftUI
+import WebKit
+
+// MARK: - Trusted built-in bridge policy (pure, unit-testable)
+
+enum AppBridgePolicy {
+    static let listenerName = "xgrassTasksNative"
+    static let typeReady = "xgrass.tasksReady"
+    static let typeActive = "xgrass.tasksActive"
+    static let typeOpenPreview = "xgrass.openTaskPreview"
+    static let typeOpenLibrary = "xgrass.openLibraryTask"
+    static let typeOpenKnowledge = "xgrass.openKnowledgeImport"
+    static let tasksPrefix = "/apps/release/tasks"
+    static let libraryPrefix = "/apps/release/library"
+    static let knowledgePrefix = "/apps/release/knowledge"
+    static let maxSafeInteger: Int64 = 9_007_199_254_740_991
+
+    static func pathPrefix(for appKey: String) -> String {
+        switch appKey {
+        case "release:library": return libraryPrefix
+        case "release:knowledge": return knowledgePrefix
+        default: return tasksPrefix
+        }
+    }
+
+    static func isAllowedDocumentURL(_ rawURL: String?, expectedOrigin: String, pathPrefix: String) -> Bool {
+        guard let rawURL, !rawURL.isEmpty else { return false }
+        guard AppUrlPolicy.isAllowedAbsoluteURL(rawURL, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) else { return false }
+        guard let components = URLComponents(string: rawURL) else { return false }
+        let basePath = (URLComponents(string: expectedOrigin)?.percentEncodedPath ?? "").trimmingTrailingSlash()
+        return components.percentEncodedPath.hasPrefix(basePath + pathPrefix + "/ui/")
+    }
+
+    static func sameOrigin(_ rawOrigin: String, expectedOrigin: String) -> Bool {
+        guard let a = URLComponents(string: rawOrigin), let b = URLComponents(string: expectedOrigin),
+              let ah = a.host, let bh = b.host else { return false }
+        return a.scheme?.lowercased() == b.scheme?.lowercased()
+            && ah.lowercased() == bh.lowercased()
+            && (a.port ?? 443) == (b.port ?? 443)
+    }
+
+    static func securityOriginString(scheme: String, host: String, port: Int?) -> String {
+        let defaultPort = scheme.lowercased() == "https" ? 443 : 80
+        if let port, port != defaultPort { return "\(scheme)://\(host):\(port)" }
+        return "\(scheme)://\(host)"
+    }
+
+    /// Strict JSON positive integer: rejects strings, floats, zero, negatives,
+    /// overflow and booleans (mirrors Android `positiveInteger`).
+    static func positiveInteger(_ value: JSONValue?, max: Int64 = Int64(Int32.max)) -> Int64? {
+        guard let value else { return nil }
+        guard case .number(let number) = value else { return nil }
+        guard number.isFinite, number >= 1, number <= Double(max), number.rounded() == number else { return nil }
+        return Int64(number)
+    }
+
+    static func validArtifactId(_ raw: String) -> Bool {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, id.count <= 160 else { return false }
+        return id.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == ":" || ch == "-")
+        }
+    }
+}
+
+// MARK: - Apps launchpad
+
+struct AppsLaunchpadScreen: View {
+    @ObservedObject var apps: AppsController
+    @ObservedObject var appearance: AppearanceController
+    var onClose: () -> Void
+    @State private var query = ""
+    @State private var category: String? = nil
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    private var categories: [String] {
+        Array(Set(apps.listState.apps.compactMap { $0.category?.isEmpty == false ? $0.category : nil })).sorted()
+    }
+
+    private var filtered: [AppSummary] {
+        apps.listState.apps.filter { app in
+            if let category, app.category != category { return false }
+            let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+            if q.isEmpty { return true }
+            return app.name.lowercased().contains(q) || app.key.lowercased().contains(q)
+                || app.localizedName(locale).lowercased().contains(q) || app.description.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            XScreenHeader(title: "应用中心", subtitle: "\(apps.listState.apps.count) 个应用", onBack: onClose,
+                          trailing: AnyView(XIconButton(systemName: "arrow.clockwise", label: "刷新列表", action: { apps.refreshList() })))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let notice = apps.listState.notice { XBanner(text: notice, kind: .success) }
+                    if let error = apps.listState.error { XBanner(text: error, kind: .error) }
+                    if let error = apps.listState.actionError { XBanner(text: error, kind: .error) }
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(c.tertiary)
+                        TextField("搜索应用", text: $query).font(.system(size: 14 * scale)).foregroundStyle(c.text)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(c.tertiary) }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(c.border, lineWidth: 0.5))
+                    if !categories.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                categoryChip("全部", selected: category == nil) { category = nil }
+                                ForEach(categories, id: \.self) { item in
+                                    categoryChip(item, selected: category == item) { category = item }
+                                }
+                            }
+                        }
+                    }
+                    if apps.listState.loading && !apps.listState.loaded && apps.listState.apps.isEmpty {
+                        LoadingPane(text: "加载应用列表…")
+                    } else if filtered.isEmpty {
+                        ContentUnavailableViewSimple(icon: "square.grid.2x2", title: apps.listState.loaded ? "没有匹配的应用" : "尚未加载",
+                                                     subtitle: apps.listState.loaded ? "可刷新列表或更换搜索词。" : "点击刷新读取节点应用。")
+                    } else {
+                        VStack(spacing: 10) {
+                            ForEach(filtered) { app in appRow(app) }
+                        }
+                    }
+                    if !apps.listState.diagnostics.isEmpty {
+                        XGroupTitle(text: "诊断")
+                        ForEach(Array(apps.listState.diagnostics.enumerated()), id: \.offset) { _, item in
+                            XBanner(text: "\(item.path.isEmpty ? (item.key ?? "") : item.path): \(item.message)", kind: .warn)
+                        }
+                    }
+                    Text("关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。")
+                        .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                }
+                .padding(16).padding(.bottom, 30)
+            }
+        }
+        .background(c.bg.ignoresSafeArea())
+        .onAppear { apps.refreshList() }
+    }
+
+    private func categoryChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? c.blue : c.secondary)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(selected ? c.blueSoft : c.bgSoft).clipShape(Capsule())
+                .overlay(Capsule().stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
+        }.buttonStyle(.plain)
+    }
+
+    private func appRow(_ app: AppSummary) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: iconFor(app.key))
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(c.blue)
+                    .frame(width: 42, height: 42)
+                    .background(c.blueSoft).clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(app.localizedName(locale).isEmpty ? app.name : app.localizedName(locale))
+                            .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                        if app.channel == "dev" {
+                            Text("DEV").font(.system(size: 9 * scale, weight: .bold)).foregroundStyle(c.amber)
+                                .padding(.horizontal, 5).padding(.vertical, 2).background(c.amber.opacity(0.12)).clipShape(Capsule())
+                        }
+                        if app.builtin {
+                            Text("内置").font(.system(size: 9 * scale, weight: .bold)).foregroundStyle(c.tertiary)
+                                .padding(.horizontal, 5).padding(.vertical, 2).background(c.bgSoft).clipShape(Capsule())
+                        }
+                    }
+                    let description = app.localizedDescription(locale)
+                    if !description.isEmpty {
+                        Text(description).font(.system(size: 12 * scale)).foregroundStyle(c.secondary).lineLimit(3)
+                    }
+                    HStack(spacing: 6) {
+                        Circle().fill(app.isRunning ? c.green : c.caption).frame(width: 6, height: 6)
+                        Text(app.isRunning ? "运行中" : "已停止").font(.system(size: 11 * scale)).foregroundStyle(app.isRunning ? c.green : c.tertiary)
+                        if let category = app.category, !category.isEmpty {
+                            Text("· \(category)").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                        }
+                        if !app.version.isEmpty { Text("· v\(app.version)").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary) }
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            if let error = app.error, !error.isEmpty {
+                Text("错误：\(error)").font(.system(size: 11 * scale)).foregroundStyle(c.red)
+            }
+            if !app.diagnostics.isEmpty {
+                Text(app.diagnostics.joined(separator: " · ")).font(.system(size: 11 * scale)).foregroundStyle(c.amber).lineLimit(3)
+            }
+            HStack(spacing: 8) {
+                XButton(text: "打开", kind: .primary) { apps.openApp(app.key) }
+                XButton(text: app.isRunning ? "停止" : "启动", kind: app.isRunning ? .danger : .secondary,
+                        enabled: apps.listState.busyKey == nil) {
+                    apps.toggleApp(app.key)
+                }
+                if apps.listState.busyKey == app.key { ProgressView().tint(c.blue) }
+                Spacer()
+            }
+        }
+        .padding(14)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(c.border, lineWidth: 0.5))
+    }
+
+    private func iconFor(_ key: String) -> String {
+        switch key {
+        case "release:tasks": return "checklist"
+        case "release:library": return "books.vertical"
+        case "release:terminal": return "terminal"
+        case "release:browser": return "globe"
+        case "release:knowledge": return "brain"
+        default: return "square.grid.2x2"
+        }
+    }
+}
+
+// MARK: - App viewer
+
+struct AppViewerScreen: View {
+    @ObservedObject var apps: AppsController
+    @ObservedObject var chat: ChatController
+    let host: AppWebHost
+    let tasksActive: Bool
+    var onOpenTask: (Int) -> Void
+    var onOpenLibrary: (Int) -> Void
+    var onOpenKnowledge: (String) -> Void
+
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switch apps.viewerState {
+            case .closed:
+                EmptyView()
+            case .opening(let key, let name, _):
+                header(title: name ?? key, onClose: { apps.closeView() }, trailing: nil)
+                LoadingPane(text: "正在打开应用…")
+                Spacer()
+            case .closing(let key, let name, _):
+                header(title: name ?? key, onClose: {}, trailing: nil)
+                LoadingPane(text: "正在关闭应用…")
+                Spacer()
+            case .failed(let key, let name, let message, _, _):
+                header(title: name ?? key ?? "应用", onClose: { apps.closeView() }, trailing: nil)
+                ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: "应用打开失败", subtitle: message)
+                HStack(spacing: 10) {
+                    XButton(text: "关闭", kind: .secondary) { apps.closeView() }
+                    XButton(text: "重试", kind: .primary) { apps.retryFailed() }
+                }
+                Spacer()
+            case .showing(let key, let name, let openId, let generation, let origin, let entry, let builtin):
+                header(title: name, onClose: { apps.closeView() }, trailing: AnyView(
+                    HStack(spacing: 2) {
+                        XIconButton(systemName: "arrow.clockwise", label: "刷新应用", action: { apps.refreshActiveApp() })
+                    }))
+                AppWKWebView(
+                    openId: openId,
+                    generation: generation,
+                    appKey: key,
+                    origin: origin,
+                    entry: entry,
+                    builtin: builtin,
+                    dataStore: host.dataStore,
+                    host: host,
+                    isStillValid: {
+                        if case .showing(let k, _, let id, let gen, _, _, _) = apps.viewerState {
+                            return k == key && id == openId && gen == generation
+                        }
+                        return false
+                    },
+                    isActive: { tasksActive },
+                    onOpenTask: onOpenTask,
+                    onOpenLibrary: onOpenLibrary,
+                    onOpenKnowledge: onOpenKnowledge,
+                    pendingLibraryTask: { key == "release:library" ? apps.consumePendingLibraryTask() : nil },
+                    pendingKnowledgeArtifact: { key == "release:knowledge" ? apps.consumePendingKnowledgeArtifact() : nil },
+                    onLoadFailed: { message in apps.failView(openId: openId, message: message) }
+                )
+                .id(openId)
+            }
+        }
+        .background(c.bg.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func header(title: String, onClose: @escaping () -> Void, trailing: AnyView?) -> some View {
+        HStack(spacing: 6) {
+            XIconButton(systemName: "chevron.left", label: "关闭应用", action: onClose)
+            Text(title).font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text).lineLimit(1)
+            Spacer()
+            if let trailing { trailing }
+        }
+        .padding(.horizontal, 4).frame(minHeight: 52).background(c.bg)
+    }
+}
+
+struct AppWKWebView: UIViewRepresentable {
+    let openId: Int64
+    let generation: Int64
+    let appKey: String
+    let origin: String
+    let entry: AppEntry
+    let builtin: Bool
+    let dataStore: WKWebsiteDataStore
+    let host: AppWebHost
+    let isStillValid: () -> Bool
+    let isActive: () -> Bool
+    let onOpenTask: (Int) -> Void
+    let onOpenLibrary: (Int) -> Void
+    let onOpenKnowledge: (String) -> Void
+    let pendingLibraryTask: () -> Int?
+    let pendingKnowledgeArtifact: () -> String?
+    let onLoadFailed: (String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = dataStore
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.allowsInlineMediaPlayback = true
+        config.limitsNavigationsToAppBoundDomains = false
+        let controller = WKUserContentController()
+        if builtin && [AppBridgePolicy.tasksPrefix, AppBridgePolicy.libraryPrefix, AppBridgePolicy.knowledgePrefix].contains(entry.pathPrefix) {
+            let shim = """
+            (function(){
+              if (window.xgrassTasksNative) return;
+              var bridge = {
+                onmessage: null,
+                postMessage: function(message) {
+                  window.webkit.messageHandlers[`\(AppBridgePolicy.listenerName)`].postMessage(String(message));
+                }
+              };
+              Object.defineProperty(window, 'xgrassTasksNative', { value: bridge, configurable: false, writable: false });
+            })();
+            """
+            controller.addUserScript(WKUserScript(source: shim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            controller.add(context.coordinator, name: AppBridgePolicy.listenerName)
+        }
+        config.userContentController = controller
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.allowsBackForwardNavigationGestures = false
+        view.allowsLinkPreview = false
+        view.isOpaque = true
+        context.coordinator.webView = view
+        host.attach(view)
+        let full = origin.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlash() + entry.relativeURL
+        if let url = URL(string: full) {
+            view.load(URLRequest(url: url))
+        } else {
+            onLoadFailed("应用地址无效")
+        }
+        return view
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.syncActive()
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController.removeAllScriptMessageHandlers()
+        coordinator.webView = nil
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        var parent: AppWKWebView
+        weak var webView: WKWebView?
+        private var ready = false
+        private var lastFocusSeq: Int64 = 0
+
+        init(_ parent: AppWKWebView) {
+            self.parent = parent
+        }
+
+        private var pathPrefix: String { AppBridgePolicy.pathPrefix(for: parent.appKey) }
+        private var expectedOrigin: String { parent.origin.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlash() }
+
+        func syncActive() {
+            guard ready, parent.builtin, parent.isStillValid(), let webView else { return }
+            let message = JSONValue.obj([("type", .string(AppBridgePolicy.typeActive)), ("active", .bool(parent.isActive()))])
+            evaluate("window.xgrassTasksNative && window.xgrassTasksNative.onmessage && window.xgrassTasksNative.onmessage({data: JSON.stringify(\(message.text()) )});", webView: webView)
+        }
+
+        private func post(_ message: JSONValue) {
+            guard ready, parent.isStillValid(), let webView else { return }
+            evaluate("window.xgrassTasksNative && window.xgrassTasksNative.onmessage && window.xgrassTasksNative.onmessage({data: JSON.stringify(\(message.text()))});", webView: webView)
+        }
+
+        private func evaluate(_ script: String, webView: WKWebView) {
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(script, completionHandler: nil)
+            }
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == AppBridgePolicy.listenerName else { return }
+            guard let webView, message.frameInfo.isMainFrame else { return }
+            guard parent.builtin, parent.isStillValid() else { return }
+            guard AppBridgePolicy.isAllowedDocumentURL(webView.url?.absoluteString, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) else { return }
+            let origin = message.frameInfo.securityOrigin
+            let originText = AppBridgePolicy.securityOriginString(scheme: origin.protocol, host: origin.host, port: origin.port == 0 ? nil : origin.port)
+            guard AppBridgePolicy.sameOrigin(originText, expectedOrigin: expectedOrigin) else { return }
+            guard let text = message.body as? String, let payload = JSONValue.parse(text) else { return }
+            let type = payload.str("type")
+            switch type {
+            case AppBridgePolicy.typeReady:
+                ready = true
+                syncActive()
+                if parent.appKey == "release:library", let taskId = parent.pendingLibraryTask(), taskId > 0 {
+                    post(JSONValue.obj([("type", .string(AppBridgePolicy.typeOpenLibrary)), ("taskId", .number(Double(taskId)))]))
+                }
+                if parent.appKey == "release:knowledge", let artifact = parent.pendingKnowledgeArtifact(), AppBridgePolicy.validArtifactId(artifact) {
+                    post(JSONValue.obj([("type", .string("xgrass.knowledgePendingArtifact")), ("artifactId", .string(artifact.trimmingCharacters(in: .whitespacesAndNewlines)))]))
+                }
+            case AppBridgePolicy.typeOpenPreview:
+                guard ready, parent.isActive() else { return }
+                guard let taskId = AppBridgePolicy.positiveInteger(payload["taskId"]) else { return }
+                if payload.has("focusSeq") {
+                    guard let focus = AppBridgePolicy.positiveInteger(payload["focusSeq"], max: AppBridgePolicy.maxSafeInteger) else { return }
+                    if focus <= lastFocusSeq { return }
+                    lastFocusSeq = focus
+                }
+                parent.onOpenTask(Int(taskId))
+            case AppBridgePolicy.typeOpenLibrary:
+                guard ready, parent.isActive(), pathPrefix == AppBridgePolicy.tasksPrefix else { return }
+                guard let taskId = AppBridgePolicy.positiveInteger(payload["taskId"]) else { return }
+                parent.onOpenLibrary(Int(taskId))
+            case AppBridgePolicy.typeOpenKnowledge:
+                guard ready, parent.isActive(), pathPrefix == AppBridgePolicy.libraryPrefix else { return }
+                let artifact = payload.str("artifactId").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard AppBridgePolicy.validArtifactId(artifact) else { return }
+                parent.onOpenKnowledge(artifact)
+            default: break
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let url = navigationAction.request.url {
+                let raw = url.absoluteString
+                if raw == "about:blank" { decisionHandler(.allow); return }
+                if navigationAction.targetFrame?.isMainFrame == false {
+                    decisionHandler(AppBridgePolicy.isAllowedDocumentURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) ? .allow : .cancel)
+                    return
+                }
+                if AppUrlPolicy.isAllowedAbsoluteURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix)
+                    || AppBridgePolicy.isAllowedDocumentURL(raw, expectedOrigin: expectedOrigin, pathPrefix: pathPrefix) {
+                    decisionHandler(.allow)
+                } else {
+                    decisionHandler(.cancel)
+                }
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+            presentFailure(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            presentFailure(error)
+        }
+
+        func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            // Never bypass TLS failures in the WebView: a certificate trusted
+            // only inside the native session does not relax WebView checks.
+            completionHandler(.performDefaultHandling, nil)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            parent.onLoadFailed("应用渲染进程已终止，请重新打开。")
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            nil
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            completionHandler()
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            completionHandler(false)
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+            completionHandler(nil)
+        }
+
+        private func presentFailure(_ error: Error) {
+            let ns = error as NSError
+            let certificateCodes: Set<Int> = [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
+                NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid]
+            if ns.domain == NSURLErrorDomain && certificateCodes.contains(ns.code) {
+                parent.onLoadFailed("节点证书不受系统信任；WebView 不会放宽校验。请为节点配置系统受信证书，原生聊天不受影响。")
+            } else {
+                parent.onLoadFailed("加载应用页面失败：\(error.localizedDescription)")
+            }
+        }
+    }
+}

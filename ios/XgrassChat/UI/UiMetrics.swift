@@ -1,0 +1,100 @@
+import SwiftUI
+
+enum UiSpace {
+    static let xxs: CGFloat = 2
+    static let xs: CGFloat = 4
+    static let sm: CGFloat = 6
+    static let md: CGFloat = 8
+    static let lg: CGFloat = 12
+    static let xl: CGFloat = 16
+    static let xxl: CGFloat = 20
+    static let xxxl: CGFloat = 24
+    static let huge: CGFloat = 32
+    static let gutter: CGFloat = 16
+    static let floatInset: CGFloat = 12
+    static let betweenTurns: CGFloat = 24
+    static let inTurn: CGFloat = 8
+    static let cardPadding: CGFloat = 14
+}
+
+enum UiRadius {
+    static let xs: CGFloat = 6
+    static let sm: CGFloat = 10
+    static let md: CGFloat = 14
+    static let lg: CGFloat = 20
+    static let xl: CGFloat = 28
+}
+
+enum UiMetrics {
+    static let headerHeight: CGFloat = 56
+    static let touchTarget: CGFloat = 44
+    static let touchHeight: CGFloat = 48
+    static let readingMaxWidth: CGFloat = 720
+    static let readingGutter: CGFloat = 16
+    static let drawerWidth: CGFloat = 320
+    static let drawerMinResidual: CGFloat = 56
+    static let userBubbleMaxFraction: CGFloat = 0.82
+    static let processLead: CGFloat = 24
+    static let processGap: CGFloat = 8
+    static let processIndent: CGFloat = 32
+    static let processMinHeight: CGFloat = 32
+    static let composerMaxWidth: CGFloat = 696
+    static let composerInset: CGFloat = 12
+    static let composerRadius: CGFloat = 24
+    static let composerTextSize: CGFloat = 15
+    static let composerMaxLinesMin = 2
+    static let composerMaxLinesMax = 6
+    static let settingsInset: CGFloat = 16
+    static let settingsGroupGap: CGFloat = 24
+    static let settingsRowMinHeight: CGFloat = 52
+    static let settingsRowTwoLine: CGFloat = 64
+    static let settingsIcon: CGFloat = 32
+
+    static func readingContentWidth(viewportWidth: CGFloat) -> CGFloat {
+        guard viewportWidth > 0 else { return 0 }
+        return min(readingMaxWidth, max(0, viewportWidth - readingGutter * 2))
+    }
+
+    static func drawerWidth(windowWidth: CGFloat, leftInset: CGFloat = 0) -> CGFloat {
+        guard windowWidth > 0 else { return 0 }
+        return min(drawerWidth + max(0, leftInset), max(0, windowWidth - drawerMinResidual))
+    }
+
+    static func composerMaxLines(availableHeight: CGFloat, lineHeight: CGFloat) -> Int {
+        guard lineHeight > 0, availableHeight > 0 else { return composerMaxLinesMin }
+        let lines = Int((availableHeight * 0.4) / lineHeight)
+        return min(composerMaxLinesMax, max(composerMaxLinesMin, lines))
+    }
+}
+
+enum ComposerAction { case stop, voice, send }
+
+func composerAction(busy: Bool, canSend: Bool, speechAvailable: Bool) -> ComposerAction {
+    if busy && !canSend { return .stop }
+    if !canSend && speechAvailable { return .voice }
+    return .send
+}
+
+func composerSendEnabled(canSend: Bool, submitting: Bool) -> Bool { canSend && !submitting }
+
+enum TimelineRowKind {
+    case historyEdge, user, assistantBody, assistantProcess, assistantCard, turnActions, reminder, compact, taskOrReport
+}
+
+func timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind) -> CGFloat {
+    guard let previous, previous != .historyEdge else { return 8 }
+    switch current {
+    case .historyEdge: return 8
+    case .turnActions: return 4
+    case .user: return 24
+    case .reminder, .compact: return 16
+    case .taskOrReport: return previous == .taskOrReport ? 8 : 12
+    case .assistantProcess: return previous == .assistantProcess ? 0 : 8
+    case .assistantBody: return 8
+    case .assistantCard: return previous == .assistantCard ? 8 : 12
+    }
+}
+
+extension Color {
+    init(hex: String) { self = XTheme.color(hex) }
+}

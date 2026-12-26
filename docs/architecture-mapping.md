@@ -142,12 +142,13 @@ auto-replayed after a disconnect.
 ## 6. Android native client (`android/`, mainline)
 
 > `android/` (`com.xgrass.chat`, Kotlin + Jetpack Compose) is the active Android
-> mainline again; CI and `publish-android.yml` run Gradle from `android/` and
-> publish `android-v<versionName>`. The React Native Android/iOS client in
-> `mobile/` (`top.xgrass.chat`) is paused and kept for source, tests and
-> `mobile-v*` history only; the Server iOS compatibility fields (`client: "ios"`
-> / `platform: "ios"`) and contract fixtures remain intact. Both packages can
-> coexist and do not read or migrate each other's data.
+> mainline; CI and `publish-android.yml` run Gradle from `android/` and
+> publish `android-v<versionName>`. The native iOS client in `ios/`
+> (`com.xgrass.chat.ios`, SwiftUI, iPhone, iOS 17+) is a fourth remote shell
+> over the same contracts. The React Native client in `mobile/`
+> (`top.xgrass.chat`) is paused and kept for source, tests and `mobile-v*`
+> history only. The three mobile packages can coexist and do not read or
+> migrate each other's data.
 
 The Android module is a third remote shell over the same two contracts:
 
@@ -185,3 +186,32 @@ The Android module is a third remote shell over the same two contracts:
   `/v1/devices` + `/v1/harness/notify` fan out only `{kind, harness_id,
   event_id}` to authorized account devices; FCM sender is optional and disabled
   without runtime credentials (no Google keys in MySQL).
+
+## 7. iOS native client (`ios/`)
+
+`ios/` (`com.xgrass.chat.ios`, Swift + SwiftUI, iPhone, iOS 17+) is a fourth
+remote shell over the same two contracts. It does not run `xgrass-harness`,
+Apps, Skills, MCP, PTY, Browser/CUA, or a workspace on the phone.
+
+- `ServerAPI` logs in with `client: "ios"` / `X-Xgrass-Client: ios` to get a
+  revocable Bearer session, persists `client_credential` in Keychain, and
+  reuses `X-Xgrass-Client-Install` on later logins. Device registration uses
+  `platform: "ios"` and an FCM registration token when Firebase is configured,
+  otherwise `push_provider: "none"`.
+- `HarnessAPI` mirrors the Android data-plane client: relative `/api/*` only,
+  redirects rejected, leaf-certificate pinning after explicit per-origin
+  trust, `/api/events` SSE with `contracts/v1/sse.json` semantics, and
+  generation-scoped cancellation via `NodeSessionManager`.
+- Connection classes match Android: remembered LAN devices (Bonjour
+  `_xgrass-harness._tcp`, Keychain-encrypted, bound to
+  `harness_id + host + port + trust`), manual HTTPS nodes, and Server claimed
+  nodes (LAN first, then the strictly validated native relay endpoint).
+- Chat, settings, task preview, file preview, and Apps launch-ticket /
+  WKWebView behaviour align with the Android native mainline. The Tasks
+  native bridge validates main-frame `securityOrigin`, document path,
+  activity, and `(generation, openId)` on every message.
+- Notifications: APNs through FCM with localized `aps.alert` keys; local SSE
+  banners are suppressed for claimed nodes that already have remote push.
+  Device switches live on `GET`/`PUT /v1/devices/{id}/notifications`.
+  CI builds unsigned simulator binaries; TestFlight publish is the separate
+  protected `publish-ios.yml` workflow.

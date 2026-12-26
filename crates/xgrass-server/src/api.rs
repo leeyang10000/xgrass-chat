@@ -190,6 +190,10 @@ pub fn build_router(state: ServerState) -> Router {
         .route("/v1/relay/sessions/{id}/renew", post(renew_relay_session))
         .route("/v1/relay/sessions/{id}", delete(end_relay_session))
         .route("/v1/devices", get(list_devices).post(register_device))
+        .route(
+            "/v1/devices/{id}/notifications",
+            get(get_device_notifications).put(put_device_notifications),
+        )
         .route("/v1/devices/{id}", delete(delete_device))
         .route("/v1/keys/claim", post(claim_key))
         .route("/v1/keys", get(list_keys))
@@ -1574,6 +1578,80 @@ pub struct DeviceDeleteResponse {
     pub deleted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceNotificationsResponse {
+    pub preferences: crate::store::NotificationPrefs,
+}
+
+fn validate_device_row_id(id: &str) -> Result<(), Response> {
+    if id.is_empty() || id.len() > 128 || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "invalid device id",
+        ));
+    }
+    Ok(())
+}
+
+async fn get_device_notifications(
+    State(state): State<ServerState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "device notifications require a user session",
+        );
+    }
+    if let Err(response) = validate_device_row_id(&id) {
+        return response;
+    }
+    match state
+        .store
+        .device_notification_prefs(&user.session.user_id, &id)
+        .await
+    {
+        Ok(Some(preferences)) => json_no_store(json!(DeviceNotificationsResponse { preferences })),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found", "device not found"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
+async fn put_device_notifications(
+    State(state): State<ServerState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !user.is_web_session() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "device notifications require a user session",
+        );
+    }
+    if let Err(response) = validate_device_row_id(&id) {
+        return response;
+    }
+    let preferences: crate::store::NotificationPrefs =
+        match parse_strict_body(&body, MAX_DEVICE_BODY_BYTES) {
+            Ok(preferences) => preferences,
+            Err(response) => return response,
+        };
+    match state
+        .store
+        .set_device_notification_prefs(&user.session.user_id, &id, &preferences)
+        .await
+    {
+        Ok(true) => json_no_store(json!(DeviceNotificationsResponse { preferences })),
+        Ok(false) => error_response(StatusCode::NOT_FOUND, "not_found", "device not found"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "store_error", &error),
+    }
+}
+
 /// Parse a JSON request body strictly with a small explicit size cap. Unknown
 /// fields are rejected by `#[serde(deny_unknown_fields)]` on the request type.
 fn parse_strict_body<T: DeserializeOwned>(body: &[u8], max_bytes: usize) -> Result<T, Response> {
@@ -1785,6 +1863,12 @@ async fn deliver_harness_notify(
             failed: 0,
         });
     }
+    // Device-scoped switches are applied before any provider call; disabled
+    // kinds neither count as recipients nor touch the network.
+    let recipients: Vec<_> = recipients
+        .into_iter()
+        .filter(|recipient| recipient.prefs.allows(kind))
+        .collect();
     let fanout_input: Vec<FanoutRecipient> = recipients
         .iter()
         .map(|recipient| FanoutRecipient {
@@ -2400,6 +2484,61 @@ mod tests {
         );
         let too_large = vec![b' '; MAX_NOTIFY_BODY_BYTES + 1];
         assert!(parse_strict_body::<NotifyRequest>(&too_large, MAX_NOTIFY_BODY_BYTES).is_err());
+    }
+
+    #[test]
+    fn device_notification_preferences_default_enable_all_and_delivery_filters_by_kind() {
+        use crate::store::NotificationPrefs;
+        use crate::push::NotifyKind;
+        let legacy = NotificationPrefs::parse_stored(None);
+        assert_eq!(legacy, NotificationPrefs::default());
+        assert!(legacy.chat_done && legacy.schedule_reminder && legacy.approval_ask);
+        for kind in [
+            NotifyKind::ChatDone,
+            NotifyKind::ScheduleReminder,
+            NotifyKind::ApprovalAsk,
+        ] {
+            assert!(legacy.allows(kind));
+        }
+        // Garbage or partial stored JSON keeps legacy all-enabled behaviour.
+        assert_eq!(
+            NotificationPrefs::parse_stored(Some("not-json")),
+            NotificationPrefs::default()
+        );
+        assert_eq!(
+            NotificationPrefs::parse_stored(Some(r#"{"chat_done":false}"#)),
+            NotificationPrefs::default()
+        );
+
+        let request = r#"{"chat_done":false,"schedule_reminder":true,"approval_ask":false}"#;
+        let prefs: NotificationPrefs =
+            parse_strict_body(request.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(!prefs.allows(NotifyKind::ChatDone));
+        assert!(prefs.allows(NotifyKind::ScheduleReminder));
+        assert!(!prefs.allows(NotifyKind::ApprovalAsk));
+        let stored = prefs.encode_stored();
+        assert_eq!(NotificationPrefs::parse_stored(Some(&stored)), prefs);
+        let response = serde_json::to_value(DeviceNotificationsResponse {
+            preferences: prefs,
+        })
+        .unwrap();
+        assert_eq!(
+            response,
+            json!({"preferences":{"chat_done":false,"schedule_reminder":true,"approval_ask":false}})
+        );
+
+        // Strict body: missing or unknown fields are rejected.
+        for bad in [
+            r#"{"chat_done":true,"schedule_reminder":true}"#,
+            r#"{"chat_done":true,"schedule_reminder":true,"approval_ask":true,"extra":1}"#,
+            r#"{"chat_done":"yes","schedule_reminder":true,"approval_ask":true}"#,
+        ] {
+            assert!(
+                parse_strict_body::<NotificationPrefs>(bad.as_bytes(), MAX_DEVICE_BODY_BYTES)
+                    .is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 
     #[test]

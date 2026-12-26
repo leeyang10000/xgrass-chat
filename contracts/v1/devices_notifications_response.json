@@ -1,0 +1,7 @@
+{
+  "preferences": {
+    "chat_done": true,
+    "schedule_reminder": false,
+    "approval_ask": true
+  }
+}

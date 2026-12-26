@@ -163,6 +163,46 @@ pub enum DeviceError {
     Store(String),
 }
 
+/// Per-account/device notification switches. All kinds are enabled by default
+/// so existing registrations keep their previous delivery behaviour; clients
+/// opt out explicitly through the device notification preferences endpoint.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationPrefs {
+    pub chat_done: bool,
+    pub schedule_reminder: bool,
+    pub approval_ask: bool,
+}
+
+impl Default for NotificationPrefs {
+    fn default() -> Self {
+        Self {
+            chat_done: true,
+            schedule_reminder: true,
+            approval_ask: true,
+        }
+    }
+}
+
+impl NotificationPrefs {
+    pub fn allows(&self, kind: crate::push::NotifyKind) -> bool {
+        match kind {
+            crate::push::NotifyKind::ChatDone => self.chat_done,
+            crate::push::NotifyKind::ScheduleReminder => self.schedule_reminder,
+            crate::push::NotifyKind::ApprovalAsk => self.approval_ask,
+        }
+    }
+
+    pub fn parse_stored(raw: Option<&str>) -> Self {
+        raw.and_then(|text| serde_json::from_str::<Self>(text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn encode_stored(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
+    }
+}
+
 /// Internal recipient row for harness notification fan-out. Never serialized
 /// to API responses.
 #[derive(Debug, Clone)]
@@ -172,6 +212,7 @@ pub struct NotifyRecipient {
     pub provider: String,
     pub token: Option<String>,
     pub token_ciphertext: Option<String>,
+    pub prefs: NotificationPrefs,
 }
 
 pub const MAX_DEVICE_ID_LEN: usize = 128;
@@ -1765,21 +1806,61 @@ impl ServerStore {
         Ok(changed > 0)
     }
 
+    /// Read the notification switches for one device owned by `account_id`.
+    /// Missing rows return `Ok(None)`; rows without stored prefs (legacy
+    /// devices) behave as all notifications enabled.
+    pub async fn device_notification_prefs(
+        &self,
+        account_id: &str,
+        id: &str,
+    ) -> Result<Option<NotificationPrefs>, String> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT notify_prefs FROM devices WHERE id = ? AND account_id = ?",
+        )
+        .bind(id)
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| "read device notification preferences failed".to_string())?;
+        Ok(row.map(|(raw,)| NotificationPrefs::parse_stored(raw.as_deref())))
+    }
+
+    /// Replace the notification switches for one device owned by
+    /// `account_id`. Returns `false` when the device is not owned/exists.
+    pub async fn set_device_notification_prefs(
+        &self,
+        account_id: &str,
+        id: &str,
+        prefs: &NotificationPrefs,
+    ) -> Result<bool, String> {
+        let changed = sqlx::query(
+            "UPDATE devices SET notify_prefs = ? WHERE id = ? AND account_id = ?",
+        )
+        .bind(prefs.encode_stored())
+        .bind(id)
+        .bind(account_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| "update device notification preferences failed".to_string())?
+        .rows_affected();
+        Ok(changed > 0)
+    }
+
     /// Devices belonging to accounts that currently own an active (unrevoked)
     /// claimed API key for this harness. The list is ordered for determinism.
     pub async fn harness_notify_recipients(
         &self,
         harness_id: &str,
     ) -> Result<Vec<NotifyRecipient>, String> {
-        let rows: Vec<(String, String, String, Option<String>, String, String)> = sqlx::query_as(
-            "SELECT CONVERT(d.id USING utf8mb4), d.platform, d.provider, d.token_ciphertext, CONVERT(d.account_id USING utf8mb4), CONVERT(d.device_id USING utf8mb4) FROM devices d JOIN users u ON u.id = d.account_id AND u.disabled_at IS NULL WHERE d.platform IN ('android', 'ios') AND EXISTS (SELECT 1 FROM api_keys k WHERE k.harness_id = ? AND k.account_id = d.account_id AND k.revoked_at IS NULL) ORDER BY d.id LIMIT 200",
+        let rows: Vec<(String, String, String, Option<String>, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT CONVERT(d.id USING utf8mb4), d.platform, d.provider, d.token_ciphertext, CONVERT(d.account_id USING utf8mb4), CONVERT(d.device_id USING utf8mb4), d.notify_prefs FROM devices d JOIN users u ON u.id = d.account_id AND u.disabled_at IS NULL WHERE d.platform IN ('android', 'ios') AND EXISTS (SELECT 1 FROM api_keys k WHERE k.harness_id = ? AND k.account_id = d.account_id AND k.revoked_at IS NULL) ORDER BY d.id LIMIT 200",
         )
         .bind(harness_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|_| "list notify recipients failed".to_string())?;
         let mut recipients = Vec::with_capacity(rows.len());
-        for (id, platform, provider, token_ciphertext, account_id, device_id) in rows {
+        for (id, platform, provider, token_ciphertext, account_id, device_id, notify_prefs) in rows {
             let token = if provider == "fcm" {
                 match token_ciphertext.as_deref() {
                     Some(ciphertext) => match decrypt_server_secret(
@@ -1807,6 +1888,7 @@ impl ServerStore {
                 provider,
                 token,
                 token_ciphertext,
+                prefs: NotificationPrefs::parse_stored(notify_prefs.as_deref()),
             });
         }
         Ok(recipients)
@@ -3231,6 +3313,7 @@ const CREATE_TABLES: &[&str] = &[
         device_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL,
         provider VARCHAR(16) NOT NULL,
         token_ciphertext MEDIUMTEXT NULL,
+        notify_prefs VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL,
         last_seen VARCHAR(32) NOT NULL,
         PRIMARY KEY (id),
         UNIQUE KEY uq_devices_device_id (device_id),
@@ -3529,6 +3612,13 @@ async fn migrate(pool: &MySqlPool) -> Result<(), String> {
     .map_err(|_| {
         format!("initialize MySQL schema failed for {DATABASE_URL_VAR} (policy starter)")
     })?;
+    ensure_column(
+        pool,
+        "devices",
+        "notify_prefs",
+        "ALTER TABLE devices ADD COLUMN notify_prefs VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    )
+    .await?;
     ensure_column(
         pool,
         "sessions",
@@ -4695,7 +4785,61 @@ mod tests {
             assert_eq!(recipients.len(), 1);
             assert_eq!(recipients[0].id, first.id);
             assert_eq!(recipients[0].token.as_deref(), Some("fcm-token-2"));
+            assert_eq!(recipients[0].prefs, NotificationPrefs::default());
             let ciphertext = recipients[0].token_ciphertext.clone().unwrap();
+
+            // Device notification switches default to all-enabled for legacy
+            // rows and are isolated per account + device row.
+            assert_eq!(
+                store
+                    .device_notification_prefs(&owner.id, &first.id)
+                    .await
+                    .unwrap(),
+                Some(NotificationPrefs::default())
+            );
+            assert_eq!(
+                store
+                    .device_notification_prefs(&other.id, &first.id)
+                    .await
+                    .unwrap(),
+                None
+            );
+            let off = NotificationPrefs {
+                chat_done: false,
+                schedule_reminder: true,
+                approval_ask: false,
+            };
+            assert!(!store
+                .set_device_notification_prefs(&other.id, &first.id, &off)
+                .await
+                .unwrap());
+            assert!(store
+                .set_device_notification_prefs(&owner.id, &first.id, &off)
+                .await
+                .unwrap());
+            assert_eq!(
+                store
+                    .device_notification_prefs(&owner.id, &first.id)
+                    .await
+                    .unwrap(),
+                Some(off)
+            );
+            assert_eq!(
+                store
+                    .device_notification_prefs(&other.id, &other_device.id)
+                    .await
+                    .unwrap(),
+                Some(NotificationPrefs::default())
+            );
+            let filtered = store
+                .harness_notify_recipients("h_notify_node")
+                .await
+                .unwrap();
+            assert_eq!(filtered[0].prefs, off);
+            assert!(!filtered[0].prefs.allows(crate::push::NotifyKind::ChatDone));
+            assert!(filtered[0]
+                .prefs
+                .allows(crate::push::NotifyKind::ScheduleReminder));
 
             // Duplicate (harness, kind, event) is detected; a different kind is distinct.
             assert!(store

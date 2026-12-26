@@ -1,0 +1,277 @@
+import XCTest
+@testable import XgrassChat
+
+final class ChatDomainTests: XCTestCase {
+    private func event(_ type: String, _ extra: JSONValue = .object([:])) -> ChatEvent {
+        var obj: JSONValue = .object(["type": .string(type)])
+        for (k, v) in extra.objectValue ?? [:] { obj.set(k, v) }
+        return ChatEvent.parse(obj)!
+    }
+
+    func testHistoryMergesConsecutiveAssistantRowsAndKeepsStableIds() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 1, "text": "hi", "timestamp": .number(1000)]),
+                .object(["role": "assistant", "seq": 2, "timestamp": .number(2000), "text": "part1",
+                         "usage": .object(["inputTokens": .number(10), "outputTokens": .number(5)])]),
+                .object(["role": "assistant", "seq": 3, "timestamp": .number(2600), "text": "part2",
+                         "usage": .object(["inputTokens": .number(3), "cacheReadTokens": .number(7), "outputTokens": .number(2)])]),
+            ]),
+            "schedules": .array([]),
+            "hasMore": true,
+            "beforeSeq": 1,
+            "stats": .object(["contextWindow": .number(128000), "pressureTokens": .number(1000)]),
+        ]
+        let payload = HistoryPayload.from(raw)
+        let state = ChatReducer.fromHistory(payload, generation: 3)
+        XCTAssertEqual(state.entries.count, 2)
+        XCTAssertEqual(state.streamGeneration, 3)
+        XCTAssertEqual(state.beforeSeq, 1)
+        XCTAssertTrue(state.hasMore)
+        guard case .assistant(let a) = state.entries[1] else { return XCTFail("missing assistant") }
+        XCTAssertEqual(a.text, "part1\npart2")
+        XCTAssertEqual(TurnMetrics.totalTokens(a.metrics ?? AssistantMetrics()), 27)
+        XCTAssertFalse(a.live)
+        XCTAssertTrue(a.finalized)
+    }
+
+    func testHistoryStableIdsAcrossPagesDoNotDuplicate() {
+        let page1: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": .number(11), "text": "a", "timestamp": .number(1)]),
+                .object(["role": "assistant", "seq": .number(12), "text": "b", "timestamp": .number(2)]),
+            ]),
+            "hasMore": true, "beforeSeq": 5,
+        ]
+        let page2: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": .number(8), "text": "older", "timestamp": .number(-2)]),
+                .object(["role": "assistant", "seq": .number(9), "text": "older reply", "timestamp": .number(-1)]),
+            ]),
+            "hasMore": false, "beforeSeq": 2,
+        ]
+        var state = ChatReducer.fromHistory(HistoryPayload.from(page1), generation: 1)
+        let initial = state.entries.map(\.id)
+        state = ChatReducer.prependHistory(state, payload: HistoryPayload.from(page2), pageBoundary: 5)
+        XCTAssertEqual(state.entries.count, 4)
+        XCTAssertEqual(Array(state.entries.suffix(2)).map(\.id), initial)
+        XCTAssertFalse(state.hasMore)
+        // Repeating the same page must add nothing and stall the cursor.
+        let before = state.entries.count
+        state = ChatReducer.prependHistory(state, payload: HistoryPayload.from(page2), pageBoundary: 5)
+        XCTAssertEqual(state.entries.count, before)
+        XCTAssertFalse(state.hasMore)
+    }
+
+    func testStreamingDeltasToolsApprovalAndDone() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start"))
+        XCTAssertTrue(state.busy)
+        state = ChatReducer.reduce(state, event("thinking-delta", ["delta": .string("plan")]))
+        state = ChatReducer.reduce(state, event("text-delta", ["delta": .string("Hel")]))
+        state = ChatReducer.reduce(state, event("text-delta", ["delta": .string("lo")]))
+        state = ChatReducer.reduce(state, event("tool-start", ["tool_call_id": .string("t1"), "tool_name": .string("present")]))
+        let toolDetails: JSONValue = [
+            "files": .array([.object(["path": .string("out/a.md"), "description": .string("delivery")])]),
+            "taskCard": .object(["taskId": .number(7), "task": .string("do work"), "status": .string("running")]),
+            "plan": .string("# Plan"),
+        ]
+        state = ChatReducer.reduce(state, event("tool-end", [
+            "tool_call_id": .string("t1"), "tool_name": .string("present"),
+            "content": .string("ok"), "details": toolDetails,
+        ]))
+        state = ChatReducer.reduce(state, event("approval-ask", [
+            "request_id": .string("r1"), "tool_name": .string("shell"), "permissions": .string("exec"),
+            "justification": .string("run"), "rememberable": .bool(true),
+        ]))
+        XCTAssertEqual(state.approvals.first?.requestId, "r1")
+        state = ChatReducer.reduce(state, event("done", ["duration_ms": .number(1234)]))
+        XCTAssertFalse(state.busy)
+        XCTAssertTrue(state.approvals.isEmpty)
+        guard case .assistant(let a) = state.entries.last else { return XCTFail() }
+        XCTAssertEqual(a.text, "Hello")
+        XCTAssertEqual(a.thinking, "plan")
+        XCTAssertEqual(a.tools.first?.id, "t1")
+        XCTAssertEqual(a.tools.first?.content, "ok")
+        XCTAssertEqual(a.presented.first?.path, "out/a.md")
+        XCTAssertEqual(a.planCards.first?.plan, "# Plan")
+        XCTAssertEqual(a.taskCards.first?.taskId, 7)
+        XCTAssertEqual(a.stopReason, "stop")
+        XCTAssertEqual(a.durationMs, 1234)
+        XCTAssertFalse(a.live)
+        XCTAssertTrue(a.finalized)
+    }
+
+    func testLiveSnapshotHydratesAndTurnStartSettlesPreviousLive() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start"))
+        let snapshot: JSONValue = [
+            "type": "live-snapshot", "busy": .bool(true),
+            "thinking": "x", "text": "live text",
+            "tools": .array([.object(["tool_call_id": .string("t1"), "tool_name": .string("read"),
+                                      "running": .bool(false), "content": .string("file")])]),
+            "approvals": .array([.object(["request_id": .string("a"), "tool_name": "shell"])]),
+            "questions": .array([]),
+            "plan_reviews": .array([]),
+        ]
+        state = ChatReducer.reduce(state, ChatEvent.parse(snapshot)!)
+        XCTAssertEqual(state.approvals.count, 1)
+        guard case .assistant(let live) = state.entries.last else { return XCTFail() }
+        XCTAssertEqual(live.text, "live text")
+        XCTAssertEqual(live.tools.first?.id, "t1")
+        XCTAssertTrue(live.live)
+        // A user event followed by turn-start settles the previous live row.
+        state = ChatReducer.reduce(state, event("user", ["id": .string("u2"), "text": .string("next")]))
+        state = ChatReducer.reduce(state, event("turn-start"))
+        let settled = state.entries.compactMap { entry -> AssistantEntry? in
+            if case .assistant(let a) = entry, !a.live, a.text == "live text" { return a }
+            return nil
+        }
+        XCTAssertEqual(settled.count, 1)
+        let liveRows = state.entries.compactMap { entry -> AssistantEntry? in
+            if case .assistant(let a) = entry, a.live { return a }
+            return nil
+        }
+        XCTAssertEqual(liveRows.count, 1)
+        let snapshotIdle: JSONValue = ["type": "live-snapshot", "busy": .bool(false)]
+        state = ChatReducer.reduce(state, ChatEvent.parse(snapshotIdle)!)
+        XCTAssertFalse(state.busy)
+        XCTAssertTrue(state.approvals.isEmpty)
+    }
+
+    func testUserEventStampsOptimisticRowWithoutDuplicate() {
+        var state = ChatState(entries: [.user(UserEntry(id: "local-1", text: "hello", timestamp: 1))])
+        state = ChatReducer.reduce(state, event("user", ["id": .string("srv-1"), "text": .string("hello")]))
+        XCTAssertEqual(state.entries.count, 1)
+        guard case .user(let u) = state.entries[0] else { return XCTFail() }
+        XCTAssertEqual(u.serverId, "srv-1")
+        state = ChatReducer.reduce(state, event("user", ["id": .string("srv-1"), "text": .string("hello")]))
+        XCTAssertEqual(state.entries.count, 1)
+    }
+
+    func testCompactionAndScheduleTriggerRows() {
+        var state = ChatReducer.reduce(ChatState(), event("compaction-start"))
+        state = ChatReducer.reduce(state, event("compaction-end", ["shadowed": .number(12), "summary": .string("sum")]))
+        guard case .compact(let c) = state.entries.last else { return XCTFail() }
+        XCTAssertEqual(c.count, 12)
+        XCTAssertFalse(c.live)
+        var trigger: JSONValue = ["type": "schedule-trigger"]
+        trigger.set("schedule", .object(["id": .string("s1"), "title": .string("daily"), "prompt": .string("ping")]))
+        trigger.set("occurrence_at", .number(5000))
+        state = ChatReducer.reduce(state, ChatEvent.parse(trigger)!)
+        guard case .reminder(let reminder) = state.entries.last else { return XCTFail() }
+        XCTAssertEqual(reminder.schedule.id, "s1")
+        XCTAssertEqual(reminder.prompt, "ping")
+    }
+
+    func testStateOrderingInvariantsInReducer() {
+        // Guards against regression where new fields break memberwise ordering.
+        let state = ChatState()
+        XCTAssertEqual(state.streamStatus, "idle")
+        XCTAssertEqual(state.contextPercent, 0)
+        var busy = state
+        busy.pressureTokens = 50
+        busy.contextWindow = 200
+        XCTAssertEqual(busy.contextPercent, 25)
+    }
+}
+
+final class TurnActionsTests: XCTestCase {
+    private func assistant(id: String, text: String, live: Bool = false, reports: Int = 0, tools: [ToolUI] = []) -> ChatEntry {
+        .assistant(AssistantEntry(id: id, timestamp: 1, text: text, tools: tools,
+                                  taskReports: reports > 0 ? [TaskReportCard(taskId: 1, title: "r")] : [],
+                                  live: live, finalized: !live))
+    }
+
+    func testOneFooterPerTurnHidesWhileStreamingAndIgnoresReports() {
+        let entries: [ChatEntry] = [
+            .user(UserEntry(id: "u1", text: "hi", timestamp: 1)),
+            assistant(id: "a1", text: "hello"),
+            assistant(id: "a2", text: "world"),
+            .user(UserEntry(id: "u2", text: "next", timestamp: 2)),
+            assistant(id: "a3", text: "report", reports: 1),
+            assistant(id: "a4", text: "", tools: [ToolUI(id: "t", name: "bash")]),
+        ]
+        let footers = TurnActions.deriveTurnFooters(entries)
+        XCTAssertEqual(Array(footers.keys).sorted(), ["a2"])
+        XCTAssertEqual(footers["a2"]?.text, "world")
+
+        let streaming: [ChatEntry] = [
+            .user(UserEntry(id: "u", text: "q", timestamp: 1)),
+            assistant(id: "live", text: "partial", live: true),
+        ]
+        XCTAssertTrue(TurnActions.deriveTurnFooters(streaming).isEmpty)
+    }
+
+    func testDurationFormatting() {
+        XCTAssertEqual(TurnActions.formatDuration(0), "")
+        XCTAssertEqual(TurnActions.formatDuration(20), "20 毫秒")
+        XCTAssertEqual(TurnActions.formatDuration(1500, locale: "en"), "1.5s")
+        XCTAssertEqual(TurnActions.formatDuration(12_000, locale: "en"), "12s")
+    }
+}
+
+final class TurnMetricsTests: XCTestCase {
+    func testAccumulatesContextAndDoneFallback() {
+        let first = TurnMetrics.applyContext(nil, live: true, raw: [
+            "input_tokens": .number(100), "cache_read_tokens": .number(20),
+            "output_tokens": .number(10), "first_token_ms": .number(250), "decode_ms": .number(500),
+        ])
+        XCTAssertEqual(TurnMetrics.totalTokens(first!), 130)
+        let second = TurnMetrics.applyContext(first, live: true, raw: [
+            "input_tokens": .number(5), "output_tokens": .number(7), "decode_ms": .number(250),
+        ])
+        XCTAssertEqual(TurnMetrics.totalTokens(second!), 142)
+        XCTAssertEqual(second?.decodeMs, 750)
+        // Settled row with token total skips late context notes.
+        let late = TurnMetrics.applyContext(second, live: false, raw: ["input_tokens": .number(999)])
+        XCTAssertEqual(late, second)
+        // Done fallback skipped when tokens already exist.
+        XCTAssertEqual(TurnMetrics.applyDone(second, raw: ["output_tokens": .number(999)]), second)
+        let fallback = TurnMetrics.applyDone(nil, raw: ["input_tokens": .number(4), "output_tokens": .number(6)])
+        XCTAssertEqual(TurnMetrics.totalTokens(fallback!), 10)
+    }
+
+    func testFormattingAndCacheHit() {
+        XCTAssertEqual(TurnMetrics.compactTokens(999), "999")
+        XCTAssertEqual(TurnMetrics.compactTokens(1500), "1.5K")
+        XCTAssertEqual(TurnMetrics.compactTokens(2_000_000), "2M")
+        XCTAssertEqual(TurnMetrics.exactTokens(1234567), "1,234,567")
+        XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: 100, prompt: 100), "100")
+        XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: 50, prompt: 100), "50")
+        XCTAssertNil(TurnMetrics.cacheHitPercent(cacheRead: 0, prompt: 0))
+        XCTAssertEqual(TurnMetrics.duration(999), "999 ms")
+        XCTAssertEqual(TurnMetrics.duration(1234), "1.23 s")
+    }
+}
+
+final class UiMetricsAndThemeTests: XCTestCase {
+    func testLayoutPureFunctions() {
+        XCTAssertEqual(UiMetrics.readingContentWidth(viewportWidth: 390), 358)
+        XCTAssertEqual(UiMetrics.readingContentWidth(viewportWidth: 1000), 720)
+        XCTAssertEqual(UiMetrics.drawerWidth(windowWidth: 320), 264)
+        XCTAssertEqual(UiMetrics.drawerWidth(windowWidth: 800), 320)
+        XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 400, lineHeight: 22), 6)
+        XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 100, lineHeight: 22), 2)
+        XCTAssertEqual(composerAction(busy: true, canSend: false, speechAvailable: true), .stop)
+        XCTAssertEqual(composerAction(busy: false, canSend: false, speechAvailable: true), .voice)
+        XCTAssertEqual(composerAction(busy: false, canSend: true, speechAvailable: false), .send)
+        XCTAssertFalse(composerSendEnabled(canSend: true, submitting: true))
+        XCTAssertEqual(timelineGapBefore(previous: nil, current: .user), 8)
+        XCTAssertEqual(timelineGapBefore(previous: .user, current: .user), 24)
+        XCTAssertEqual(timelineGapBefore(previous: .assistantProcess, current: .assistantProcess), 0)
+        XCTAssertEqual(timelineGapBefore(previous: .assistantBody, current: .turnActions), 4)
+    }
+
+    func testAllTwelvePaletteCombinationsResolveNonEmptyTokens() {
+        var seenBg = Set<String>()
+        for palette in PaletteId.allCases {
+            for dark in [false, true] {
+                let tokens = XTheme.tokens(dark: dark, palette: palette)
+                XCTAssertTrue(tokens.bg.hasPrefix("#"))
+                XCTAssertTrue(tokens.text.hasPrefix("#"))
+                seenBg.insert(tokens.bg + tokens.surface)
+            }
+        }
+        XCTAssertEqual(seenBg.count, 12, "six palettes × light/dark must resolve distinct token sets")
+        XCTAssertEqual(XTheme.colors(dark: false, palette: .neutral).brand, XTheme.color("#07C160"))
+    }
+}

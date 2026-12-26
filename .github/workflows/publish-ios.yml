@@ -1,0 +1,327 @@
+# Manual, protected iOS TestFlight publish.
+# Requires a protected GitHub Environment (default name: ios-release) with
+# required reviewers. No push/PR automation. Missing signing, Firebase or
+# App Store Connect configuration fails fast; unsigned packages are never
+# substituted. Signing material is installed only into a temporary keychain
+# and removed in an always() cleanup step. dSYMs are retained as artifacts.
+
+name: Publish iOS to TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Marketing version (must match ios project MARKETING_VERSION)
+        required: true
+        type: string
+      build_number:
+        description: New positive build number (must be greater than CURRENT_PROJECT_VERSION)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-ios
+  cancel-in-progress: false
+
+jobs:
+  archive-upload:
+    runs-on: macos-15
+    environment: ios-release
+    timeout-minutes: 90
+    env:
+      IOS_BUNDLE_ID: com.xgrass.chat.ios
+      KEYCHAIN_PATH: ${{ runner.temp }}/xgrass-signing.keychain-db
+      KEYCHAIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-xgrass
+      PROFILE_PATH: ${{ runner.temp }}/xgrass-distribution.mobileprovision
+      API_KEY_PATH: ${{ runner.temp }}/private_keys/AuthKey_${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}.p8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require release configuration
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERT_B64: ${{ secrets.IOS_DISTRIBUTION_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_APP_STORE_PROVISIONING_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          FIREBASE_B64: ${{ secrets.IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+        run: |
+          set -euo pipefail
+          missing=0
+          require() {
+            if [ -z "${!1:-}" ]; then echo "missing required release secret: $2" >&2; missing=1; fi
+          }
+          require TEAM_ID APPLE_TEAM_ID
+          require CERT_B64 IOS_DISTRIBUTION_CERT_P12_BASE64
+          require CERT_PASSWORD IOS_DISTRIBUTION_CERT_PASSWORD
+          require PROFILE_B64 IOS_APP_STORE_PROVISIONING_PROFILE_BASE64
+          require ASC_KEY_ID APP_STORE_CONNECT_API_KEY_ID
+          require ASC_ISSUER APP_STORE_CONNECT_API_ISSUER_ID
+          require ASC_KEY APP_STORE_CONNECT_API_KEY_P8
+          require FIREBASE_B64 IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64
+          [ "$missing" -eq 0 ] || exit 1
+          # This workflow must run from a protected environment; secrets are
+          # only exposed to that environment in repository settings.
+          echo "required release secrets are present"
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Validate and bump project release metadata
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          version = os.environ['INPUT_VERSION'].strip()
+          build_number = os.environ['INPUT_BUILD'].strip()
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+              sys.exit(f'invalid marketing version: {version}')
+          if not build_number.isdigit() or int(build_number) <= 0:
+              sys.exit(f'invalid build number: {build_number}')
+          pbx_path = pathlib.Path('ios/XgrassChat.xcodeproj/project.pbxproj')
+          text = pbx_path.read_text()
+          app_section = text[text.index('L10000000000000000000003'):text.index('L10000000000000000000005')]
+          marketing = re.findall(r'MARKETING_VERSION = ([^;]+);', app_section)
+          build_numbers = re.findall(r'CURRENT_PROJECT_VERSION = ([0-9]+);', app_section)
+          if not marketing or any(v.strip() != version for v in marketing):
+              sys.exit(f'input version {version} does not match project MARKETING_VERSION {marketing}')
+          current_build = max(int(v) for v in build_numbers)
+          if int(build_number) <= current_build:
+              sys.exit(f'build_number {build_number} must be greater than project CURRENT_PROJECT_VERSION {current_build}')
+          if 'XGRASS_SERVER_URL = "https://chat-server.example.com";' not in app_section:
+              sys.exit('Release server URL must be fixed to https://chat-server.example.com')
+          text = re.sub(r'CURRENT_PROJECT_VERSION = [0-9]+;', f'CURRENT_PROJECT_VERSION = {int(build_number)};', text)
+          pbx_path.write_text(text)
+          print(f'release {version} ({build_number}) validated; project bumped from {current_build}')
+          PY
+
+      - name: Validate source guardrails and stage Firebase config
+        env:
+          FIREBASE_B64: ${{ secrets.IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, plistlib
+          info = plistlib.loads(pathlib.Path('ios/Config/Info.plist').read_bytes())
+          assert 'NSAppTransportSecurity' not in info, 'Release must not declare ATS exceptions'
+          assert info['XgrassServerURL'] == 'https://chat-server.example.com'
+          assert '_xgrass-harness._tcp' in info['NSBonjourServices']
+          assert info['NSLocalNetworkUsageDescription'].strip()
+          assert info['NSMicrophoneUsageDescription'].strip()
+          assert info['NSSpeechRecognitionUsageDescription'].strip()
+          assert info['ITSAppUsesNonExemptEncryption'] is False
+          assert 'remote-notification' in info['UIBackgroundModes']
+          debug_info = plistlib.loads(pathlib.Path('ios/Config/Info-Debug.plist').read_bytes())
+          assert 'NSAppTransportSecurity' in debug_info, 'Debug loopback exception expected only in Debug plist'
+          ents = plistlib.loads(pathlib.Path('ios/Config/XgrassChat.entitlements').read_bytes())
+          assert ents.get('aps-environment') == 'production', 'Release entitlements must use aps-environment=production'
+          privacy = plistlib.loads(pathlib.Path('ios/XgrassChat/Resources/PrivacyInfo.xcprivacy').read_bytes())
+          assert privacy.get('NSPrivacyTracking') is False
+          reasons = {x['NSPrivacyAccessedAPIType'] for x in privacy['NSPrivacyAccessedAPITypes']}
+          assert {'NSPrivacyAccessedAPICategoryUserDefaults', 'NSPrivacyAccessedAPICategoryFileTimestamp'} <= reasons
+          pbx = pathlib.Path('ios/XgrassChat.xcodeproj/project.pbxproj').read_text()
+          assert 'PRODUCT_BUNDLE_IDENTIFIER = com.xgrass.chat.ios;' in pbx
+          assert 'TARGETED_DEVICE_FAMILY = 1;' in pbx
+          tracked = __import__('subprocess').check_output(['git', 'ls-files'], text=True).splitlines()
+          assert not any(p.startswith('ios/') and 'GoogleService-Info.plist' in p for p in tracked), 'Firebase plist must not be committed'
+          PY
+          mkdir -p ios/XgrassChat/Resources
+          echo "$FIREBASE_B64" | base64 --decode > ios/XgrassChat/Resources/GoogleService-Info.plist
+          chmod 600 ios/XgrassChat/Resources/GoogleService-Info.plist
+          plutil -lint ios/XgrassChat/Resources/GoogleService-Info.plist
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :BUNDLE_ID' ios/XgrassChat/Resources/GoogleService-Info.plist)"
+          SENDER_ID="$(/usr/libexec/PlistBuddy -c 'Print :GCM_SENDER_ID' ios/XgrassChat/Resources/GoogleService-Info.plist)"
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :GOOGLE_APP_ID' ios/XgrassChat/Resources/GoogleService-Info.plist)"
+          [ "$BUNDLE_ID" = "$IOS_BUNDLE_ID" ] || { echo "Firebase BUNDLE_ID mismatch: $BUNDLE_ID" >&2; exit 1; }
+          [ -n "$SENDER_ID" ] && [ -n "$APP_ID" ] || { echo "Firebase plist missing GCM_SENDER_ID/GOOGLE_APP_ID" >&2; exit 1; }
+
+      - name: Resolve locked packages and verify lockfile
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project ios/XgrassChat.xcodeproj -scheme XgrassChat
+          git diff --exit-code -- ios/XgrassChat.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+      - name: Install temporary distribution signing material
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CERT_B64: ${{ secrets.IOS_DISTRIBUTION_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_APP_STORE_PROVISIONING_PROFILE_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          CERTS="$RUNNER_TEMP/xgrass-distribution.p12"
+          echo "$CERT_B64" | base64 --decode > "$CERTS"
+          security import "$CERTS" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE_PATH"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_UUID="$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin)"
+          PROFILE_NAME="$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin)"
+          PROFILE_TEAM="$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' /dev/stdin)"
+          PROFILE_APP="$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' /dev/stdin)"
+          echo "profile team=$PROFILE_TEAM app=$PROFILE_APP name=$PROFILE_NAME uuid=$PROFILE_UUID"
+          [ "$PROFILE_TEAM" = "$TEAM_ID" ] || { echo "provisioning profile team mismatch" >&2; exit 1; }
+          [ "$PROFILE_APP" = "$TEAM_ID.$IOS_BUNDLE_ID" ] || { echo "provisioning profile bundle mismatch" >&2; exit 1; }
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          echo "PROFILE_UUID=$PROFILE_UUID" >> "$GITHUB_ENV"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/private_keys"
+          echo "$ASC_KEY" > "$API_KEY_PATH"
+          chmod 600 "$API_KEY_PATH"
+          echo "ASC_KEY_PATH=$API_KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive Release with distribution signing
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          rm -rf build/XgrassChat.xcarchive build/export
+          xcodebuild archive \
+            -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/XgrassChat.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH" \
+            -quiet
+
+      - name: Verify archive signature, entitlements, manifest and Firebase config
+        run: |
+          set -euo pipefail
+          APP="build/XgrassChat.xcarchive/Products/Applications/XgrassChat.app"
+          [ -d "$APP" ] || { echo "archive missing app" >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -qx "$IOS_BUNDLE_ID"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" | grep -qx "${{ inputs.version }}"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -qx "${{ inputs.build_number }}"
+          /usr/libexec/PlistBuddy -c 'Print :XgrassServerURL' "$APP/Info.plist" | grep -qx "https://chat-server.example.com"
+          [ -f "$APP/PrivacyInfo.xcprivacy" ] || { echo "missing PrivacyInfo.xcprivacy in app bundle" >&2; exit 1; }
+          [ -f "$APP/GoogleService-Info.plist" ] || { echo "missing Firebase GoogleService-Info.plist in app bundle" >&2; exit 1; }
+          [ -f "$APP/embedded.mobileprovision" ] || { echo "missing embedded provisioning profile" >&2; exit 1; }
+          security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/embedded-profile.plist"
+          /usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/embedded-profile.plist" | grep -qx "$PROFILE_NAME"
+          ENTITLEMENTS="$RUNNER_TEMP/archived-entitlements.plist"
+          codesign -d --entitlements :- "$APP" > "$ENTITLEMENTS" 2>/dev/null
+          plutil -lint "$ENTITLEMENTS"
+          /usr/libexec/PlistBuddy -c 'Print :aps-environment' "$ENTITLEMENTS" | grep -qx "production"
+          if /usr/libexec/PlistBuddy -c 'Print :get-task-allow' "$ENTITLEMENTS" 2>/dev/null | grep -qix 'true'; then
+            echo "release build must not contain get-task-allow" >&2; exit 1
+          fi
+          if /usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity' "$APP/Info.plist" >/dev/null 2>&1; then
+            echo "release Info.plist must not declare ATS exceptions" >&2; exit 1
+          fi
+          lipo -archs "$APP/XgrassChat" | grep -q arm64
+          echo "archive verified: bundle=$IOS_BUNDLE_ID version=${{ inputs.version }} build=${{ inputs.build_number }} aps-environment=production"
+
+      - name: Export App Store IPA
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/export
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict><key>${IOS_BUNDLE_ID}</key><string>${PROFILE_NAME}</string></dict>
+            <key>uploadSymbols</key><true/>
+            <key>stripSwiftSymbols</key><false/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint build/ExportOptions.plist
+          xcodebuild -exportArchive \
+            -archivePath build/XgrassChat.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH" \
+            -quiet
+          IPA="$(find build/export -maxdepth 1 -name '*.ipa' -print -quit)"
+          [ -n "$IPA" ] && [ -f "$IPA" ] || { echo "export did not produce an IPA" >&2; exit 1; }
+          unzip -l "$IPA" | grep -q 'Payload/XgrassChat.app/Info.plist'
+          unzip -l "$IPA" | grep -q 'Payload/XgrassChat.app/PrivacyInfo.xcprivacy'
+          unzip -l "$IPA" | grep -q 'Payload/XgrassChat.app/GoogleService-Info.plist'
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+
+      - name: Keep dSYMs
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d build/XgrassChat.xcarchive/dSYMs ]; then
+            ditto -c -k --keepParent build/XgrassChat.xcarchive/dSYMs "build/XgrassChat-dSYMs-${{ inputs.version }}-${{ inputs.build_number }}.zip"
+          else
+            echo "warning: no dSYMs directory in archive" >&2
+          fi
+
+      - name: Upload dSYMs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-dsyms-${{ inputs.version }}-${{ inputs.build_number }}
+          path: build/XgrassChat-dSYMs-*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload IPA to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          [ -n "${IPA:-}" ] && [ -f "$IPA" ] || { echo "IPA missing; refusing upload" >&2; exit 1; }
+          xcrun altool --upload-app --type ios --file "$IPA" \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --verbose
+
+      - name: Clean temporary signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f ios/XgrassChat/Resources/GoogleService-Info.plist "$RUNNER_TEMP/xgrass-distribution.p12" "$RUNNER_TEMP/embedded-profile.plist" "$RUNNER_TEMP/archived-entitlements.plist"
+          rm -rf "$RUNNER_TEMP/private_keys" build/export build/ExportOptions.plist
+          if [ -n "${PROFILE_UUID:-}" ]; then rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"; fi
+          rm -f "$PROFILE_PATH"
+          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          # The archive is removed after dSYMs were uploaded; dSYMs artifact is retained.
+          rm -rf build/XgrassChat.xcarchive

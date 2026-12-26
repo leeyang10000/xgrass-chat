@@ -1786,6 +1786,24 @@ fn contract_fixtures_match_server_wire_shapes() {
     let delete: DeviceDeleteResponse =
         serde_json::from_value(load("devices_delete_response.json")).unwrap();
     assert!(delete.ok && delete.deleted);
+    use xgrass_server::api::DeviceNotificationsResponse;
+    use xgrass_server::store::NotificationPrefs;
+    let prefs_request: NotificationPrefs =
+        serde_json::from_value(load("devices_notifications_request.json")).unwrap();
+    assert!(prefs_request.chat_done && !prefs_request.schedule_reminder && prefs_request.approval_ask);
+    let prefs_response_value = load("devices_notifications_response.json");
+    let prefs_response: DeviceNotificationsResponse =
+        serde_json::from_value(prefs_response_value.clone()).unwrap();
+    assert_eq!(prefs_response.preferences, prefs_request);
+    assert_eq!(
+        serde_json::to_value(&prefs_response).unwrap(),
+        prefs_response_value
+    );
+    assert_eq!(NotificationPrefs::default(), NotificationPrefs {
+        chat_done: true,
+        schedule_reminder: true,
+        approval_ask: true,
+    });
 
     let notify_value = load("harness_notify_request.json");
     let notify: NotifyRequest = serde_json::from_value(notify_value.clone()).unwrap();

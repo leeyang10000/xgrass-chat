@@ -1,0 +1,1422 @@
+import SwiftUI
+import UIKit
+import UserNotifications
+
+// MARK: - 3 Models
+
+struct ModelsSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var settingsValue: JSONValue = .object([:])
+    @State private var providers: ProvidersPayload? = nil
+    @State private var loading = true
+    @State private var error: String? = nil
+    @State private var busy = false
+    @State private var notice: String? = nil
+    @State private var editorTarget: JSONValue? = nil
+    @State private var showEditor = false
+    @State private var showModelPicker = false
+    @State private var workdirDraft: String? = nil
+    @State private var deleteTarget: ProviderView? = nil
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading && providers == nil {
+                LoadingPane(text: "加载模型设置…")
+            } else if let providers {
+                let activeProvider = providers.providers.first { $0.id == providers.activeProvider }
+                XCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        SettingsInfoLine(label: "当前提供商", value: activeProvider?.displayName ?? providers.activeProvider ?? "未设置")
+                        SettingsInfoLine(label: "当前模型", value: providers.activeModel ?? "—")
+                        if !providers.thinking.isEmpty { SettingsInfoLine(label: "推理等级", value: providers.thinking) }
+                        SettingsInfoLine(label: "子任务路由", value: providers.workerModels.isEmpty ? "仅当前模型" : "\(providers.workerModels.count) 条路由")
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { showModelPicker = true }
+                }
+                HStack {
+                    Text("提供商管理").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    Spacer()
+                    Button("添加提供商") {
+                        editorTarget = nil
+                        showEditor = true
+                    }.font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.blue)
+                }
+                if providers.providers.isEmpty {
+                    XCard { Text("还没有配置提供商。添加一个提供商并配置模型后即可开始对话。").font(.system(size: 13 * scale)).foregroundStyle(c.secondary) }
+                } else {
+                    SettingsGroup {
+                        ForEach(Array(providers.providers.enumerated()), id: \.element.id) { index, provider in
+                            if index > 0 { XDivider() }
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(provider.displayName).font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text)
+                                    Text(providerSummary(provider)).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(2)
+                                    if !provider.ready {
+                                        Text("当前不可直接请求（可能缺少密钥或环境变量）").font(.system(size: 11 * scale)).foregroundStyle(c.amber)
+                                    }
+                                }
+                                Spacer()
+                                Button("编辑") {
+                                    editorTarget = providerJSON(provider)
+                                    showEditor = true
+                                }.font(.system(size: 12 * scale)).foregroundStyle(c.blue)
+                                Button("删除") { deleteTarget = provider }
+                                    .font(.system(size: 12 * scale)).foregroundStyle(c.red)
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                    }
+                }
+                if let workdir = settingsValue.strOrNull("workdir") {
+                    XCard {
+                        Button {
+                            workdirDraft = workdir
+                        } label: {
+                            SettingsInfoLine(label: "工作目录", value: workdir.isEmpty ? "未设置" : workdir, chevron: true)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。修改只提交改动字段。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            } else {
+                ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: "加载失败", subtitle: error)
+                XButton(text: "重试", kind: .secondary) { Task { await load() } }
+            }
+        }
+        .task { await load() }
+        .sheet(isPresented: $showEditor) {
+            ProviderEditorView(settings: settings, editing: editorTarget) {
+                showEditor = false
+                Task { await load() }
+            }
+        }
+        .sheet(isPresented: $showModelPicker) {
+            ModelPickerView(settings: settings, payload: providers) { message in
+                notice = message
+                showModelPicker = false
+                Task { await load() }
+            }
+        }
+        .alert("工作目录", isPresented: Binding(get: { workdirDraft != nil }, set: { if !$0 { workdirDraft = nil } })) {
+            TextField("绝对目录路径", text: Binding(get: { workdirDraft ?? "" }, set: { workdirDraft = $0 }))
+            Button("取消", role: .cancel) { workdirDraft = nil }
+            Button("保存") {
+                let value = workdirDraft ?? ""
+                workdirDraft = nil
+                Task {
+                    do {
+                        settingsValue = try await settings.applySettings(["workdir": .string(value)])
+                        notice = "已保存工作目录"
+                    } catch { self.error = friendlyError(error) }
+                    await load()
+                }
+            }
+        }
+        .confirmationDialog("删除提供商「\(deleteTarget?.displayName ?? "")」？", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let provider = deleteTarget { Task { await deleteProvider(provider) } }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        } message: {
+            Text("将从节点删除该提供商的配置与 API Key；若为当前提供商，节点会回退到其他可用配置。")
+        }
+    }
+
+    private func providerSummary(_ provider: ProviderView) -> String {
+        let source = provider.source == "builtin" ? "内置" : (provider.source == "catalog" ? "目录" : "自定义")
+        return [source, provider.baseUrl.isEmpty ? "默认接口地址" : provider.baseUrl,
+                "\(provider.models.count) 个模型", provider.hasApiKey ? "密钥已配置" : "未配置密钥"].joined(separator: " · ")
+    }
+
+    private func providerJSON(_ provider: ProviderView) -> JSONValue {
+        var obj: JSONValue = ["id": .string(provider.id), "displayName": .string(provider.displayName),
+                              "baseUrl": .string(provider.baseUrl), "source": .string(provider.source),
+                              "models": .array(provider.models.map { $0.toJSON() })]
+        if !provider.env.isEmpty { obj.set("env", .array(provider.env.map { .string($0) })) }
+        if !provider.baseUrlEnv.isEmpty { obj.set("baseUrlEnv", .array(provider.baseUrlEnv.map { .string($0) })) }
+        if let retry = provider.retryMode { obj.set("retryMode", .string(retry)) }
+        obj.set("hasApiKey", .bool(provider.hasApiKey))
+        return obj
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            async let s = settings.getSettings()
+            async let p = settings.getProviders()
+            let (sv, pv) = try await (s, p)
+            settingsValue = sv
+            providers = pv
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func deleteProvider(_ provider: ProviderView) async {
+        busy = true
+        defer { busy = false }
+        do {
+            providers = try await settings.deleteProvider(id: provider.id)
+            notice = "已删除提供商"
+        } catch { self.error = friendlyError(error) }
+    }
+}
+
+struct SettingsInfoLine: View {
+    let label: String
+    let value: String
+    var chevron: Bool = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(label).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+            Spacer(minLength: 8)
+            Text(value).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
+                .multilineTextAlignment(.trailing).lineLimit(4)
+            if chevron { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(c.caption) }
+        }
+    }
+}
+
+struct ModelPickerView: View {
+    @ObservedObject var settings: SettingsRepository
+    let payload: ProvidersPayload?
+    let onDone: (String) -> Void
+    @State private var busy = false
+    @State private var error: String? = nil
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            XScreenHeader(title: "选择模型", onBack: { dismiss() })
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let error { XBanner(text: error, kind: .error) }
+                    if let payload {
+                        if payload.providers.isEmpty {
+                            XBanner(text: "暂无提供商，请先添加提供商。", kind: .warn)
+                        }
+                        ForEach(payload.providers) { provider in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(provider.displayName).font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.text)
+                                ForEach(provider.models) { model in
+                                    let active = payload.activeProvider == provider.id && payload.activeModel == model.id
+                                    Button {
+                                        busy = true
+                                        Task {
+                                            do {
+                                                _ = try await settings.selectModel(provider: provider.id, model: model.id)
+                                                onDone("已切换当前模型")
+                                            } catch { self.error = friendlyError(error) }
+                                            busy = false
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(active ? "✓" : " ").foregroundStyle(c.blue).frame(width: 18)
+                                            Text(model.name.isEmpty ? model.id : model.name).font(.system(size: 13 * scale)).foregroundStyle(c.text)
+                                            Spacer()
+                                        }
+                                        .padding(10).background(active ? c.blueSoft : c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 10))
+                                    }.buttonStyle(.plain).disabled(busy)
+                                }
+                            }
+                            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                    }
+                }.padding(16)
+            }
+        }.background(c.bg.ignoresSafeArea())
+    }
+}
+
+struct ProviderEditorView: View {
+    @ObservedObject var settings: SettingsRepository
+    let editing: JSONValue?
+    let onDone: () -> Void
+    @State private var name = ""
+    @State private var baseUrl = ""
+    @State private var apiKey = ""
+    @State private var modelsText = ""
+    @State private var busy = false
+    @State private var fetching = false
+    @State private var error: String? = nil
+    @State private var initialized = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.dismiss) private var dismiss
+
+    private var editingId: String? { editing?.strOrNull("id") }
+    private var editingProvider: ProviderView? { editing.map { ProviderView.from($0) } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            XScreenHeader(title: editingId == nil ? "添加提供商" : "编辑提供商", onBack: { if !busy { dismiss() } })
+            SettingsPageScroll {
+                if let error { XBanner(text: error, kind: .error) }
+                XFieldLabel(text: "名称")
+                XTextField(placeholder: "例如：OpenAI", text: $name)
+                XFieldLabel(text: "接口地址", hint: "以 http:// 或 https:// 开头；内置/目录提供商可留空")
+                XTextField(placeholder: "https://api.example.com/v1", text: $baseUrl)
+                XFieldLabel(text: "API Key", hint: editingProvider?.hasApiKey == true ? "已配置密钥；留空保持不变" : "可选")
+                XTextField(placeholder: editingProvider?.hasApiKey == true ? "已配置，留空不变" : "输入 API Key", text: $apiKey, secure: true)
+                HStack {
+                    XFieldLabel(text: "模型列表（每行 id 或 id|显示名）")
+                    Spacer()
+                    XButton(text: fetching ? "获取中…" : "获取模型", kind: .secondary, enabled: !fetching && !baseUrl.isEmpty) {
+                        fetchRemote()
+                    }
+                }
+                XTextField(placeholder: "model-id\nmodel-2|显示名", text: $modelsText, axis: .vertical, lineLimit: 4...12)
+                XButton(text: busy ? "保存中…" : "保存提供商", kind: .primary, enabled: !busy, fullWidth: true) {
+                    save()
+                }
+            }
+        }
+        .background(c.bg.ignoresSafeArea())
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            guard let provider = editingProvider else { return }
+            name = provider.displayName
+            baseUrl = provider.baseUrl
+            modelsText = provider.models.map { model in
+                model.name.isEmpty || model.name == model.id ? model.id : "\(model.id)|\(model.name)"
+            }.joined(separator: "\n")
+        }
+    }
+
+    private func parsedModels() -> [ProviderModel] {
+        modelsText.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let id = parts.first, !id.isEmpty else { return nil }
+            let display = parts.count > 1 && !parts[1].isEmpty ? parts[1] : id
+            return ProviderModel(id: id, name: display)
+        }
+    }
+
+    private func fetchRemote() {
+        fetching = true
+        error = nil
+        Task {
+            defer { fetching = false }
+            do {
+                let remote = try await settings.listRemoteModels(baseUrl: baseUrl.trimmingCharacters(in: .whitespaces),
+                                                                 apiKey: apiKey.isEmpty ? nil : apiKey, providerId: editingId)
+                if remote.isEmpty { error = "未获取到模型列表" }
+                else {
+                    modelsText = remote.map { $0.name.isEmpty || $0.name == $0.id ? $0.id : "\($0.id)|\($0.name)" }.joined(separator: "\n")
+                }
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { error = "请填写名称"; return }
+        if editingId == nil && base.isEmpty { error = "请填写接口地址"; return }
+        if !base.isEmpty && !base.lowercased().hasPrefix("http://") && !base.lowercased().hasPrefix("https://") {
+            error = "接口地址需以 http:// 或 https:// 开头"; return
+        }
+        let models = parsedModels()
+        guard !models.isEmpty else { error = "至少添加一个模型"; return }
+        var body: JSONValue = [
+            "displayName": .string(trimmedName), "baseUrl": .string(base),
+            "source": .string(editing?.str("source", "custom") ?? "custom"),
+            "models": .array(models.map { $0.toJSON() }),
+        ]
+        if let id = editingId { body.set("id", .string(id)) }
+        else {
+            let baseId = trimmedName.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            body.set("id", .string(baseId.isEmpty ? "provider" : baseId))
+        }
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body.set("apiKey", .string(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await settings.saveProvider(body)
+                onDone()
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+}
+
+// MARK: - 4 Search
+
+struct SearchSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var busy = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var provider = "off"
+    @State private var mode = "balanced"
+    @State private var hasKey = false
+    @State private var apiKey = ""
+    @State private var confirmClear = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载搜索设置…")
+            } else {
+                Text("模型用这里的服务搜索公开网页。密钥只存在节点，不会发给模型。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                XSelectRow(label: "搜索服务", options: [("off", "关闭"), ("bocha", "博查"), ("brave", "Brave"), ("deepseek", "DeepSeek"), ("duckduckgo", "DuckDuckGo")],
+                           value: provider, enabled: !busy) { next in
+                    let previous = provider
+                    provider = next
+                    persist(["webSearchProvider": .string(next), "webSearchMode": .string(mode)], revert: { provider = previous })
+                }
+                if provider != "off" {
+                    XSelectRow(label: "搜索模式", options: [("speed", "速度"), ("balanced", "均衡"), ("quality", "质量")],
+                               value: mode, enabled: !busy) { next in
+                        let previous = mode
+                        mode = next
+                        persist(["webSearchProvider": .string(provider), "webSearchMode": .string(next)], revert: { mode = previous })
+                    }
+                    if provider == "duckduckgo" {
+                        XBanner(text: "DuckDuckGo 不需要 API Key。", kind: .info)
+                    } else {
+                        XGroupTitle(text: "API Key")
+                        XTextField(placeholder: hasKey ? "已配置，留空不变" : "输入 API Key", text: $apiKey, secure: true)
+                        XBanner(text: hasKey ? "已配置密钥；留空保持不变" : "尚未配置密钥", kind: .info)
+                        HStack {
+                            XButton(text: "保存", kind: .primary, enabled: !busy) {
+                                var patch: JSONValue = ["webSearchProvider": .string(provider), "webSearchMode": .string(mode)]
+                                if !apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
+                                    patch.set("webSearchApiKey", .string(apiKey.trimmingCharacters(in: .whitespaces)))
+                                }
+                                persist(patch, revert: {}, success: { self.apiKey = ""; self.hasKey = true })
+                            }
+                            if hasKey {
+                                XButton(text: "清除密钥", kind: .danger, enabled: !busy) { confirmClear = true }
+                            }
+                        }
+                    }
+                }
+                XButton(text: "刷新", kind: .secondary) { Task { await load() } }
+            }
+        }
+        .task { await load() }
+        .confirmationDialog("清除搜索密钥？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清除", role: .destructive) {
+                persist(["webSearchClearKey": .bool(true)], revert: {}, success: { self.hasKey = false })
+            }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将明确清除节点保存的联网搜索 API Key。") }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let raw = try await settings.getSettings()
+            provider = raw.str("webSearchProvider", "off").isEmpty ? "off" : raw.str("webSearchProvider", "off")
+            mode = raw.str("webSearchMode", "balanced").isEmpty ? "balanced" : raw.str("webSearchMode", "balanced")
+            hasKey = raw.bool("webSearchHasKey")
+            apiKey = ""
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func persist(_ patch: JSONValue, revert: @escaping () -> Void, success: (() -> Void)? = nil) {
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await settings.applySettings(patch)
+                notice = "已保存"
+                success?()
+            } catch {
+                revert()
+                self.error = friendlyError(error)
+            }
+        }
+    }
+}
+
+// MARK: - 5 General
+
+struct GeneralSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @ObservedObject var appearance: AppearanceController
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var values: [String: String] = [:]
+    @State private var codeCollapsed = true
+    @State private var permission = "workspace-write"
+    @State private var contextDraft = "128"
+    @State private var confirmDanger = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    private let appearanceFields: [(String, String, String, [(String, String)])] = [
+        ("busySend", "忙时发送", "queue", [("queue", "排队（等待当前回复结束）"), ("now", "立即插话")]),
+        ("afterDispatch", "分发任务后", "wait", [("wait", "等待任务报告"), ("continue", "继续")]),
+        ("multiTask", "多任务执行", "parallel", [("parallel", "并行"), ("serial", "串行")]),
+        ("onCrashTasks", "异常恢复", "stop", [("stop", "中断未完成任务"), ("continue", "继续")]),
+        ("onInterrupt", "中断策略", "stop", [("stop", "直接停止"), ("message", "通知工作子智能体收尾")]),
+        ("imageRead", "图片处理", "tool", [("tool", "工具读取（read_image）"), ("direct", "内联发送")]),
+        ("transcriptView", "工作步骤展示", "standard", [("compact", "简洁"), ("standard", "标准"), ("detailed", "详细"), ("verbose", "完全展开")]),
+        ("collapseTiming", "工作步骤收起时机", "completion", [("completion", "回答结束后"), ("next-input", "下次有新消息时")]),
+        ("foldedReplies", "收起后显示的回复", "all", [("all", "全部回复"), ("final", "仅最终回答")]),
+    ]
+
+    private var permissionOptions: [(String, String)] {
+        [("read-only", "只读"), ("workspace-write", "工作区可写"), ("danger-full-access", "完全访问")]
+    }
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载通用设置…")
+            } else {
+                ForEach(appearanceFields, id: \.0) { field, title, fallback, options in
+                    XSelectRow(label: title, options: options, value: current(field, fallback), enabled: !saving) { next in
+                        saveAppearance(field, next, fallback: fallback)
+                    }
+                }
+                XToggleRow(title: "代码块默认折叠", subtitle: "新代码块先收起，可逐块展开", isOn: Binding(get: { codeCollapsed }, set: { next in
+                    codeCollapsed = next
+                    saveAppearance("codeBlockCollapsed", next ? "1" : "0", fallback: codeCollapsed ? "0" : "1", bool: next)
+                }))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("节点权限").font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                    XSelectRow(label: "放宽权限会影响该节点上的命令执行范围", options: permissionOptions, value: permission, enabled: !saving) { next in
+                        if next == "danger-full-access" && permission != "danger-full-access" { confirmDanger = true }
+                        else { saveSettings("permission", next) }
+                    }
+                    let draft = contextDraft
+                    XFieldLabel(text: "上下文上限（K tokens）", hint: "8–1024，实际窗口取此值与模型上限的较小值")
+                    HStack(spacing: 8) {
+                        XTextField(placeholder: "128", text: $contextDraft, keyboard: .numberPad)
+                        XButton(text: "保存", kind: .secondary) {
+                            guard let value = Int(contextDraft), (8...1024).contains(value) else {
+                                error = "上下文上限需为 8–1024 之间的整数"; return
+                            }
+                            saveSettings("contextSizeK", "\(value)")
+                        }
+                    }
+                    if draft != contextDraft { EmptyView() }
+                }
+                .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+                Text("桌面自启与截图快捷键不适用于 iOS，已隐藏。").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            }
+        }
+        .task { await load() }
+        .confirmationDialog("放宽节点权限？", isPresented: $confirmDanger, titleVisibility: .visible) {
+            Button("确认放开", role: .destructive) { saveSettings("permission", "danger-full-access") }
+            Button("取消", role: .cancel) {}
+        } message: { Text("「完全访问」允许节点上的智能体读写工作区之外的文件并执行更高权限操作。请确认你信任当前任务与节点。") }
+    }
+
+    private func current(_ field: String, _ fallback: String) -> String {
+        if field == "busySend" { return appearance.stringPref("busy_send", AppearanceDefaults.busySend) }
+        return values[field] ?? fallback
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let raw = try await settings.getSettings()
+            codeCollapsed = raw.bool("codeBlockCollapsed", true)
+            permission = raw.str("permission", "workspace-write").isEmpty ? "workspace-write" : raw.str("permission", "workspace-write")
+            let context = raw.intOrNull("contextSizeK") ?? 128
+            contextDraft = "\(context)"
+            for (field, _, fallback, _) in appearanceFields {
+                if field != "busySend" { values[field] = raw.str(field, fallback) }
+            }
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func saveAppearance(_ field: String, _ value: String, fallback: String, bool: Bool? = nil) {
+        let previous = values[field] ?? fallback
+        values[field] = value
+        if field == "busySend" { appearance.setStringPref("busy_send", value) }
+        if field == "codeBlockCollapsed" { codeCollapsed = bool ?? (value == "1") }
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                let jsonValue: JSONValue
+                if let bool { jsonValue = .bool(bool) }
+                else if field == "contextSizeK" { jsonValue = .number(Double(value) ?? 0) }
+                else { jsonValue = .string(value) }
+                _ = try await settings.applyAppearance([field: jsonValue])
+                notice = "已保存"
+            } catch {
+                self.error = friendlyError(error)
+                if field != "busySend" && field != "codeBlockCollapsed" { values[field] = previous }
+                if field == "codeBlockCollapsed" { codeCollapsed = !(bool ?? false) }
+                notice = nil
+            }
+        }
+    }
+
+    private func saveSettings(_ field: String, _ value: String) {
+        let previous = field == "permission" ? permission : contextDraft
+        if field == "permission" { permission = value } else { contextDraft = value }
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                let json: JSONValue = field == "contextSizeK" ? ["contextSizeK": .number(Double(value) ?? 0)] : ["permission": .string(value)]
+                _ = try await settings.applySettings(json)
+                notice = "已保存"
+            } catch {
+                self.error = friendlyError(error)
+                if field == "permission" { permission = previous } else { contextDraft = previous }
+                notice = nil
+            }
+        }
+    }
+}
+
+// MARK: - 6 Browser
+
+struct BrowserSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var settingsValue: JSONValue = .object([:])
+    @State private var pathDraft = ""
+    @State private var savedPath = ""
+    @State private var confirmClear = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载浏览器设置…")
+            } else {
+                XGroupTitle(text: "节点浏览器状态")
+                XCard {
+                    let status = settingsValue.obj("browserStatus") ?? .object([:])
+                    let ready = status.bool("ready")
+                    let state = status.str("state", "unknown")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(ready ? "可用" : "不可用") · \(state)\(status.strOrNull("brand").map { " · \($0)" } ?? "")")
+                            .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(ready ? c.green : c.secondary)
+                        if let reason = status.strOrNull("reason"), !reason.isEmpty {
+                            Text("受限原因：\(reason)").font(.system(size: 11 * scale)).foregroundStyle(c.amber)
+                        }
+                        if let path = status.strOrNull("executablePath"), !path.isEmpty {
+                            Text("引擎：\(path)").font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
+                        }
+                        if status.bool("busy") { Text("浏览器资料当前正被任务占用。").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary) }
+                        if settingsValue.bool("browserRestartRequired") {
+                            Text("已保存的路径或无头模式与正在运行的引擎不同，需要重启任务/节点后生效。")
+                                .font(.system(size: 11 * scale)).foregroundStyle(c.amber)
+                        }
+                    }
+                }
+                SettingsGroup {
+                    XToggleRow(title: "启用工作子智能体浏览器", subtitle: "浏览器运行在节点机器上，不在手机上运行",
+                               isOn: Binding(get: { settingsValue.bool("browserEnabled") }, set: { save("browserEnabled", .bool($0)) }), enabled: !saving)
+                    if settingsValue.bool("browserEnabled") {
+                        XDivider()
+                        XSelectRow(label: "操作审批策略", options: [("always", "总是允许"), ("ask", "每次询问")],
+                                   value: settingsValue.str("browserAutoApprove", "always").isEmpty ? "always" : settingsValue.str("browserAutoApprove", "always"),
+                                   enabled: !saving) { save("browserAutoApprove", .string($0)) }
+                        let origins = settingsValue.strList("browserAlwaysAllowOrigins")
+                        if !origins.isEmpty {
+                            Text("已记住来源：\(origins.joined(separator: ", "))").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                                .padding(.horizontal, 14).padding(.bottom, 8)
+                        }
+                        XDivider()
+                        XToggleRow(title: "无头模式", subtitle: "在节点上无窗口运行浏览器",
+                                   isOn: Binding(get: { settingsValue.bool("browserHeadless", true) }, set: { save("browserHeadless", .bool($0)) }), enabled: !saving)
+                        XDivider()
+                        XToggleRow(title: "保留登录状态", subtitle: "在节点浏览器资料中保存登录 Cookie",
+                                   isOn: Binding(get: { settingsValue.bool("browserPersistLogin", true) }, set: { save("browserPersistLogin", .bool($0)) }), enabled: !saving)
+                    }
+                }
+                XGroupTitle(text: "引擎与资料")
+                XFieldLabel(text: "浏览器引擎路径", hint: "节点上的可执行文件路径；留空自动检测")
+                XTextField(placeholder: "自动检测", text: $pathDraft)
+                XButton(text: "保存引擎路径", kind: .secondary, enabled: !saving && pathDraft != savedPath) {
+                    save("browserExecutablePath", .string(pathDraft.trimmingCharacters(in: .whitespaces)))
+                }
+                XButton(text: "清理浏览器资料", kind: .danger, enabled: !saving) { confirmClear = true }
+                Text("浏览器能力不可用或未启用时，节点上的工作子智能体不会使用浏览器；不会代替你降低权限。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            }
+        }
+        .task { await load() }
+        .confirmationDialog("清理节点浏览器资料？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清理", role: .destructive) { clearProfile() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将清除节点浏览器保存的 Cookie、登录状态与缓存。") }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            settingsValue = try await settings.getSettings()
+            savedPath = settingsValue.str("browserExecutablePath")
+            pathDraft = savedPath
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func save(_ field: String, _ value: JSONValue) {
+        let previous = settingsValue
+        settingsValue.set(field, value)
+        if field == "browserExecutablePath" { savedPath = value.stringValue ?? "" }
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                let raw = try await settings.applySettings([field: value])
+                if field == "browserExecutablePath" { settingsValue = try await settings.getSettings() }
+                _ = raw
+                notice = "已保存"
+            } catch {
+                settingsValue = previous
+                self.error = friendlyError(error)
+                notice = nil
+            }
+        }
+    }
+
+    private func clearProfile() {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await settings.clearBrowserProfile()
+                notice = "已清理浏览器资料"
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+}
+
+// MARK: - 7 Desktop
+
+struct DesktopSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var settingsValue: JSONValue = .object([:])
+    @State private var cuaStatus: JSONValue? = nil
+    @State private var confirmSystemInput = false
+    @State private var confirmRevoke = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载桌面设置…")
+            } else {
+                Text("桌面控制（CUA）在节点机器上操作应用与系统输入，手机上不运行本地 CUA。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                XGroupTitle(text: "节点桌面控制状态")
+                XCard {
+                    if let status = cuaStatus {
+                        let ready = status.bool("ready")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(ready ? "可用" : "不可用") · \(status.str("state", "unknown"))\(status.strOrNull("version").map { " · v\($0)" } ?? "")\(status.strOrNull("platform").map { " · \($0)" } ?? "")")
+                                .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(ready ? c.green : c.secondary)
+                            if let reason = status.strOrNull("reason"), !reason.isEmpty {
+                                Text("受限原因：\(reason)").font(.system(size: 11 * scale)).foregroundStyle(c.amber)
+                            }
+                            ForEach(Array(status.strList("notes").enumerated()), id: \.offset) { _, note in
+                                Text(note).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                            }
+                        }
+                    } else {
+                        Text("尚未检测。点击下方「检查授权」。").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                    }
+                    let allowed = settingsValue.strList("cuaAlwaysAllowApps")
+                    if !allowed.isEmpty {
+                        Text("已允许应用：\(allowed.joined(separator: ", "))").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).padding(.top, 4)
+                    }
+                }
+                SettingsGroup {
+                    XToggleRow(title: "启用桌面控制", subtitle: "允许任务在节点桌面操作应用",
+                               isOn: Binding(get: { settingsValue.bool("cuaEnabled") }, set: { save("cuaEnabled", .bool($0)) }), enabled: !saving)
+                    if settingsValue.bool("cuaEnabled") {
+                        XDivider()
+                        XSelectRow(label: "操作审批策略", options: [("always", "总是允许"), ("ask", "每次询问")],
+                                   value: settingsValue.str("cuaAutoApprove", "ask").isEmpty ? "ask" : settingsValue.str("cuaAutoApprove", "ask"),
+                                   enabled: !saving) { save("cuaAutoApprove", .string($0)) }
+                        XDivider()
+                        XToggleRow(title: "允许系统级输入", subtitle: "允许节点控制键盘、鼠标等系统输入（更高权限）",
+                                   isOn: Binding(get: { settingsValue.bool("cuaAllowSystemInput") }, set: { next in
+                            if next { confirmSystemInput = true } else { save("cuaAllowSystemInput", .bool(false)) }
+                        }), enabled: !saving)
+                    }
+                }
+                HStack {
+                    XButton(text: "检查授权", kind: .secondary, enabled: !saving) { checkCua() }
+                    XButton(text: "撤销授权", kind: .danger, enabled: !saving) { confirmRevoke = true }
+                }
+                Text("撤销授权会清除节点上已记住的桌面应用许可，但不更改当前启用开关。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            }
+        }
+        .task { await load() }
+        .confirmationDialog("允许节点系统级输入？", isPresented: $confirmSystemInput, titleVisibility: .visible) {
+            Button("允许", role: .destructive) { save("cuaAllowSystemInput", .bool(true)) }
+            Button("取消", role: .cancel) {}
+        } message: { Text("系统级输入允许节点桌面控制键盘与鼠标，能操作本机任意应用。请确认你信任该节点与正在运行的任务。") }
+        .confirmationDialog("撤销节点桌面授权？", isPresented: $confirmRevoke, titleVisibility: .visible) {
+            Button("撤销", role: .destructive) { revokeCua() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将清除节点记住的桌面应用与系统输入许可。") }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            settingsValue = try await settings.getSettings()
+            cuaStatus = settingsValue.obj("cuaStatus")
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func save(_ field: String, _ value: JSONValue) {
+        let previous = settingsValue
+        settingsValue.set(field, value)
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await settings.applySettings([field: value])
+                notice = "已保存"
+            } catch {
+                settingsValue = previous
+                self.error = friendlyError(error)
+                notice = nil
+            }
+        }
+    }
+
+    private func checkCua() {
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                cuaStatus = try await settings.checkCua()
+                notice = "已检查节点桌面授权状态"
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+
+    private func revokeCua() {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                _ = try await settings.revokeCua()
+                notice = "已撤销授权"
+                settingsValue = try await settings.getSettings()
+                cuaStatus = settingsValue.obj("cuaStatus")
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+}
+
+// MARK: - 8 Proxy
+
+struct ProxySettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var busy = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var saved = ""
+    @State private var draft = ""
+    @State private var confirmClear = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    private var dirty: Bool { draft.trimmingCharacters(in: .whitespaces) != saved }
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载代理设置…")
+            } else {
+                Text("配置的是节点访问外网时使用的 HTTP 代理，不会修改手机的网络设置。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                XBanner(text: saved.isEmpty ? "当前：直连（未使用代理）" : "当前已保存代理：\(saved)", kind: .info)
+                XFieldLabel(text: "代理地址", hint: "例如 http://127.0.0.1:7890；留空表示直连")
+                XTextField(placeholder: "http://host:port", text: $draft, keyboard: .URL)
+                if dirty {
+                    Text("有未保存的更改，保存前不会影响节点。").font(.system(size: 11 * scale)).foregroundStyle(c.amber)
+                }
+                HStack {
+                    XButton(text: busy ? "保存中…" : "保存代理", kind: .primary, enabled: !busy && dirty) { persist(draft) }
+                    XButton(text: "清空并使用直连", kind: .danger, enabled: !busy) {
+                        if saved.isEmpty && draft.trimmingCharacters(in: .whitespaces).isEmpty { persist("") }
+                        else { confirmClear = true }
+                    }
+                }
+                XButton(text: "重置为已保存值", kind: .secondary, enabled: dirty && !busy) { draft = saved }
+            }
+        }
+        .task { await load() }
+        .confirmationDialog(saved.isEmpty ? "放弃未保存的更改？" : "清空代理并恢复直连？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button(saved.isEmpty ? "放弃" : "清空并直连", role: .destructive) {
+                if saved.isEmpty { draft = saved } else { persist("") }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(saved.isEmpty ? "返回将丢弃当前输入的代理地址。" : "将清除节点保存的代理设置，节点之后直接访问网络。")
+        }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let raw = try await settings.getSettings()
+            saved = raw.str("httpProxy").trimmingCharacters(in: .whitespaces)
+            draft = saved
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func persist(_ value: String) {
+        let previous = saved
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                let raw = try await settings.applySettings(["httpProxy": .string(trimmed)])
+                saved = raw.str("httpProxy", trimmed).trimmingCharacters(in: .whitespaces)
+                draft = saved
+                notice = saved.isEmpty ? "已恢复直连" : "已保存节点代理"
+            } catch {
+                saved = previous
+                self.error = friendlyError(error)
+                notice = nil
+            }
+        }
+    }
+}
+
+// MARK: - 9 Skills
+
+struct SkillsSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var busy = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var skills: [JSONValue] = []
+    @State private var diagnostics: [JSONValue] = []
+    @State private var newName = ""
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if loading {
+                LoadingPane(text: "加载技能列表…")
+            } else {
+                Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                HStack(spacing: 8) {
+                    XTextField(placeholder: "新工作区技能名称", text: $newName)
+                    XButton(text: "创建", kind: .primary, enabled: !busy && !newName.trimmingCharacters(in: .whitespaces).isEmpty) {
+                        let name = newName.trimmingCharacters(in: .whitespaces)
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                _ = try await settings.createSkill(name: name)
+                                newName = ""
+                                notice = "已创建技能 \(name)"
+                                await load()
+                            } catch { self.error = friendlyError(error) }
+                        }
+                    }
+                }
+                if skills.isEmpty {
+                    XCard { Text("暂无技能").font(.system(size: 13 * scale)).foregroundStyle(c.tertiary) }
+                } else {
+                    SettingsGroup {
+                        ForEach(Array(skills.enumerated()), id: \.offset) { index, skill in
+                            if index > 0 { XDivider() }
+                            let name = skill.str("name")
+                            let source = skill.str("source", "workspace").isEmpty ? "workspace" : skill.str("source", "workspace")
+                            let readOnly = source == "builtin" || source == "app"
+                            let disabled = skill.bool("disableModelInvocation")
+                            XSettingRow(title: name, subtitle: skill.str("description")) {
+                                HStack(spacing: 8) {
+                                    Text(readOnly ? (source == "builtin" ? "内置只读" : "应用只读") : "工作区")
+                                        .font(.system(size: 10 * scale, weight: .semibold))
+                                        .foregroundStyle(c.tertiary)
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(c.bgSoft).clipShape(Capsule())
+                                    if !readOnly {
+                                        Toggle("", isOn: Binding(get: { !disabled }, set: { enabled in
+                                            busy = true
+                                            Task {
+                                                defer { busy = false }
+                                                do {
+                                                    _ = try await settings.toggleSkill(name: name, disabled: !enabled)
+                                                    notice = enabled ? "已启用技能 \(name)" : "已停用技能 \(name)"
+                                                    await load()
+                                                } catch { self.error = friendlyError(error) }
+                                            }
+                                        })).labelsHidden().tint(c.blue).disabled(busy)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !diagnostics.isEmpty {
+                    XGroupTitle(text: "技能诊断")
+                    ForEach(Array(diagnostics.enumerated()), id: \.offset) { _, diag in
+                        XBanner(text: "\(diag.str("path")): \(diag.str("message"))", kind: .warn)
+                    }
+                }
+            }
+        }
+        .task { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let meta = try await settings.getMeta()
+            skills = meta.objects("skills")
+            diagnostics = meta.objects("skillDiagnostics")
+        } catch { self.error = friendlyError(error) }
+    }
+}
+
+// MARK: - 10 MCP
+
+struct McpSettingsPage: View {
+    @ObservedObject var settings: SettingsRepository
+    @State private var loading = true
+    @State private var busy = false
+    @State private var error: String? = nil
+    @State private var notice: String? = nil
+    @State private var servers: [JSONValue] = []
+    @State private var tools: [String] = []
+    @State private var configPath: String? = nil
+    @State private var configError: String? = nil
+    @State private var showEditor = false
+    @State private var editingServer: JSONValue? = nil
+    @State private var deleteTarget: String? = nil
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        SettingsPageScroll {
+            if let notice { XBanner(text: notice, kind: .success) }
+            if let error { XBanner(text: error, kind: .error) }
+            if let configError { XBanner(text: "MCP 配置错误：\(configError)", kind: .warn) }
+            if loading {
+                LoadingPane(text: "加载 MCP…")
+            } else {
+                Text("MCP 配置在节点上；应用提供的服务器为只读，不会打开节点远端目录。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                if let configPath, !configPath.isEmpty {
+                    Text("配置文件（仅显示）：\(configPath)").font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
+                }
+                HStack {
+                    Text("MCP 服务器").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    Spacer()
+                    Button("添加服务器") {
+                        editingServer = nil
+                        showEditor = true
+                    }.font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.blue)
+                }
+                if servers.isEmpty {
+                    XCard { Text("暂无 MCP 服务器").font(.system(size: 13 * scale)).foregroundStyle(c.tertiary) }
+                } else {
+                    SettingsGroup {
+                        ForEach(Array(servers.enumerated()), id: \.offset) { index, server in
+                            if index > 0 { XDivider() }
+                            let name = server.str("name")
+                            let source = server.str("source", "config").isEmpty ? "config" : server.str("source", "config")
+                            let enabled = server.bool("enabled", true)
+                            let readOnly = source == "app"
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(name).font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text)
+                                    Text(readOnly ? "应用只读" : "配置").font(.system(size: 10 * scale, weight: .semibold))
+                                        .foregroundStyle(c.tertiary).padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(c.bgSoft).clipShape(Capsule())
+                                    Spacer()
+                                    if readOnly {
+                                        Text("只读").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                                    } else {
+                                        Toggle("", isOn: Binding(get: { enabled }, set: { next in
+                                            toggle(server, enabled: next)
+                                        })).labelsHidden().tint(c.blue).disabled(busy)
+                                    }
+                                }
+                                let transport = server.str("transport", "stdio").isEmpty ? "stdio" : server.str("transport", "stdio")
+                                Text(transport == "stdio" ? "\(server.str("command")) \(server.strList("args").joined(separator: " "))" : server.str("url"))
+                                    .font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).lineLimit(2)
+                                if let err = server.strOrNull("error"), !err.isEmpty {
+                                    Text("错误：\(err)").font(.system(size: 11 * scale)).foregroundStyle(c.red)
+                                }
+                                if !readOnly {
+                                    HStack(spacing: 12) {
+                                        Button("编辑") {
+                                            editingServer = server
+                                            showEditor = true
+                                        }.font(.system(size: 12 * scale)).foregroundStyle(c.blue)
+                                        Button("删除") { deleteTarget = name }.font(.system(size: 12 * scale)).foregroundStyle(c.red)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                        }
+                    }
+                }
+                if !tools.isEmpty {
+                    XGroupTitle(text: "已暴露工具（\(tools.count)）")
+                    Text(tools.joined(separator: " · ")).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
+                }
+            }
+        }
+        .task { await load() }
+        .sheet(isPresented: $showEditor) {
+            McpEditorView(settings: settings, editing: editingServer) {
+                showEditor = false
+                Task { await load() }
+            }
+        }
+        .confirmationDialog("删除 MCP 服务器「\(deleteTarget ?? "")」？", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let name = deleteTarget { deleteServer(name) }
+                deleteTarget = nil
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        }
+    }
+
+    private func load() async {
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            let meta = try await settings.getMeta()
+            let mcp = meta.obj("mcp") ?? .object([:])
+            servers = mcp.objects("servers")
+            tools = mcp.strList("tools")
+            configPath = mcp.strOrNull("configPath")
+            configError = mcp.strOrNull("error").flatMap { $0.isEmpty ? nil : $0 }
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func toggle(_ server: JSONValue, enabled: Bool) {
+        let name = server.str("name")
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await settings.toggleMcp(name: name, enabled: enabled)
+                notice = enabled ? "已启用 \(name)" : "已停用 \(name)"
+                await load()
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+
+    private func deleteServer(_ name: String) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await settings.deleteMcp(name: name)
+                notice = "已删除 \(name)"
+                await load()
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+}
+
+struct McpEditorView: View {
+    @ObservedObject var settings: SettingsRepository
+    let editing: JSONValue?
+    let onDone: () -> Void
+    @State private var name = ""
+    @State private var transport = "stdio"
+    @State private var enabled = true
+    @State private var command = ""
+    @State private var argsText = ""
+    @State private var cwd = ""
+    @State private var url = ""
+    @State private var busy = false
+    @State private var error: String? = nil
+    @State private var initialized = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            XScreenHeader(title: editing == nil ? "添加 MCP 服务器" : "编辑 MCP 服务器", onBack: { if !busy { dismiss() } })
+            SettingsPageScroll {
+                if let error { XBanner(text: error, kind: .error) }
+                XFieldLabel(text: "名称")
+                XTextField(placeholder: "例如：filesystem", text: $name)
+                XSelectRow(label: "传输方式", options: [("stdio", "stdio（本地命令）"), ("http", "HTTP")], value: transport) { transport = $0 }
+                XToggleRow(title: "启用", isOn: $enabled)
+                if transport == "stdio" {
+                    XFieldLabel(text: "启动命令")
+                    XTextField(placeholder: "npx", text: $command)
+                    XFieldLabel(text: "参数（每行一个）")
+                    XTextField(placeholder: "-y\n@modelcontextprotocol/server-filesystem", text: $argsText, axis: .vertical, lineLimit: 3...8)
+                    XFieldLabel(text: "工作目录（可选）")
+                    XTextField(placeholder: "/path/to/dir", text: $cwd)
+                } else {
+                    XFieldLabel(text: "服务地址")
+                    XTextField(placeholder: "https://example.com/mcp", text: $url)
+                }
+                XButton(text: busy ? "保存中…" : "保存", kind: .primary, enabled: !busy, fullWidth: true) { save() }
+            }
+        }
+        .background(c.bg.ignoresSafeArea())
+        .onAppear {
+            guard !initialized else { return }
+            initialized = true
+            guard let editing else { return }
+            name = editing.str("name")
+            transport = editing.str("transport", "stdio").isEmpty ? "stdio" : editing.str("transport", "stdio")
+            enabled = editing.bool("enabled", true)
+            command = editing.str("command")
+            argsText = editing.strList("args").joined(separator: "\n")
+            cwd = editing.str("cwd")
+            url = editing.str("url")
+        }
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { error = "请填写名称"; return }
+        var body: JSONValue = ["name": .string(trimmedName), "transport": .string(transport), "enabled": .bool(enabled)]
+        if transport == "stdio" {
+            let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cmd.isEmpty else { error = "请填写启动命令"; return }
+            body.set("command", .string(cmd))
+            let args = argsText.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if !args.isEmpty { body.set("args", .array(args.map { .string($0) })) }
+            if !cwd.trimmingCharacters(in: .whitespaces).isEmpty { body.set("cwd", .string(cwd.trimmingCharacters(in: .whitespaces))) }
+        } else {
+            let value = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { error = "请填写服务地址"; return }
+            body.set("url", .string(value))
+        }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do {
+                _ = try await settings.saveMcp(body)
+                onDone()
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+}
+
+// MARK: - 11 Notifications
+
+struct NotificationsSettingsPage: View {
+    @ObservedObject var pushManager: PushManager
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    private func authText(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .authorized: return "已授权"
+        case .denied: return "已拒绝"
+        case .provisional: return "临时授权"
+        case .ephemeral: return "临时授权"
+        case .notDetermined: return "尚未请求"
+        @unknown default: return "未知"
+        }
+    }
+
+    var body: some View {
+        SettingsPageScroll {
+            if let error = pushManager.lastError { XBanner(text: error, kind: .warn) }
+            XBanner(text: "通知设置只保存在本机与 Server 设备偏好；聊天已聚焦时不会弹出系统横幅；同一节点同一事件只提示一次。已启用远推的认领节点由远推负责系统横幅，不再用 SSE 补发。",
+                    kind: .info)
+            if pushManager.authorizationStatus != .authorized && pushManager.authorizationStatus != .provisional {
+                XBanner(text: "尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。", kind: .warn)
+                XButton(text: "请求通知权限", kind: .primary) {
+                    Task { await pushManager.requestPermissionAndRegister() }
+                }
+            }
+            XGroupTitle(text: "三类通知")
+            SettingsGroup {
+                XToggleRow(title: "回复完成", subtitle: "节点回复完成时提示", isOn: Binding(
+                    get: { pushManager.prefs.chatDone },
+                    set: { next in Task { await pushManager.setPref("chat_done", enabled: next) } }))
+                XDivider()
+                XToggleRow(title: "提醒到期", subtitle: "计划提醒触发时提示", isOn: Binding(
+                    get: { pushManager.prefs.scheduleReminder },
+                    set: { next in Task { await pushManager.setPref("schedule_reminder", enabled: next) } }))
+                XDivider()
+                XToggleRow(title: "等待审批", subtitle: "节点等待用户许可或回答时提示", isOn: Binding(
+                    get: { pushManager.prefs.approvalAsk },
+                    set: { next in Task { await pushManager.setPref("approval_ask", enabled: next) } }))
+            }
+            XGroupTitle(text: "系统与推送通道")
+            XCard {
+                VStack(alignment: .leading, spacing: 6) {
+                    SettingsInfoLine(label: "系统通知权限", value: authText(pushManager.authorizationStatus))
+                    SettingsInfoLine(label: "推送提供方", value: pushManager.registeredProvider)
+                    SettingsInfoLine(label: "Firebase", value: pushManager.firebaseConfigured ? "已配置" : "未配置（降级为 none）")
+                    SettingsInfoLine(label: "远程注册令牌", value: "仅上传 FCM 注册令牌，不展示令牌内容")
+                    if let row = pushManager.deviceRowId {
+                        SettingsInfoLine(label: "设备记录", value: String(row.prefix(14)))
+                    }
+                    Text("未授权或开发环境未配置 Firebase 时注册 push_provider=none；通知数据仅含 kind、harness_id、event_id，不含聊天内容或密钥。跨节点通知只打开连接面板，绝不自动批准。")
+                        .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                }
+            }
+            XButton(text: "重新登记推送令牌", kind: .secondary) {
+                Task { await pushManager.refreshRegistration() }
+            }
+            if pushManager.firebaseConfigured {
+                EmptyView()
+            } else {
+                Text("当前未包含 GoogleService-Info.plist 或 Firebase Messaging 未链接，真机远程推送不可用；本地通知需应用在前台/活跃期间由 SSE 触发。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            }
+            XButton(text: "清除已送达通知", kind: .secondary) { pushManager.cancelPendingDeliveredNotifications() }
+        }
+        .task {
+            pushManager.refreshAuthorizationStatus()
+            await pushManager.syncPrefsFromServer()
+        }
+    }
+}
+
+// MARK: - 12 About
+
+struct AboutSettingsPage: View {
+    @ObservedObject var connections: ConnectionController
+    let session: SessionInfo?
+    @ObservedObject var pushManager: PushManager
+    @ObservedObject var appearance: AppearanceController
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    private var version: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "v\(short) (\(build))"
+    }
+
+    var body: some View {
+        SettingsPageScroll {
+            XCard {
+                HStack(spacing: 12) {
+                    BrandMark(size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("芽 Xgrass Chat").font(.system(size: 18 * scale, weight: .semibold)).foregroundStyle(c.text)
+                        Text("原生 iOS 客户端 · iPhone / iOS 17+").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                    }
+                }
+            }
+            XGroupTitle(text: "应用")
+            XCard {
+                VStack(alignment: .leading, spacing: 7) {
+                    SettingsInfoLine(label: "应用版本", value: version)
+                    SettingsInfoLine(label: "应用包名", value: Bundle.main.bundleIdentifier ?? "com.xgrass.chat.ios")
+                    SettingsInfoLine(label: "构建类型", value: AppConfig.isDebug ? "Debug" : "Release")
+                    SettingsInfoLine(label: "Server 地址", value: connections.effectiveServerURL)
+                    SettingsInfoLine(label: "外观", value: "\(appearance.state.palette.labelZh) · \(appearance.state.theme.label) · \(appearance.state.fontSize)")
+                    SettingsInfoLine(label: "推送提供方", value: pushManager.registeredProvider)
+                }
+            }
+            XGroupTitle(text: "节点")
+            XCard {
+                VStack(alignment: .leading, spacing: 7) {
+                    SettingsInfoLine(label: "当前节点", value: session?.label ?? "未连接")
+                    SettingsInfoLine(label: "节点 ID", value: session?.harnessId ?? "—")
+                    SettingsInfoLine(label: "节点协议版本", value: session.map { "v\($0.generation >= 0 ? 1 : 1)" } ?? "—")
+                    SettingsInfoLine(label: "节点模型", value: session.map { "\($0.provider)/\($0.model)" } ?? "—")
+                    SettingsInfoLine(label: "节点权限", value: session?.permission.isEmpty == false ? session!.permission : "—")
+                    SettingsInfoLine(label: "节点工作目录", value: session?.workdir.isEmpty == false ? session!.workdir : "—")
+                    SettingsInfoLine(label: "节点应用", value: "仅手机视图，运行在节点")
+                }
+            }
+            XGroupTitle(text: "说明")
+            VStack(alignment: .leading, spacing: 10) {
+                aboutNote("iOS 客户端是远程壳：工具、浏览器、任务与文件都在远端节点执行，不在手机上运行 Harness、CUA、PTY 或 Apps 服务。")
+                aboutNote("应用中心：手机连接节点后可搜索、分类、启停、打开、刷新、关闭节点应用，只保留一个非持久 WKWebView。关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。")
+                aboutNote("连接与中继：已认领账号节点优先局域网，不可达时回退原生中继。中继请求仅在可信中继节点附带短期票据；证书、身份、协议或鉴权失败不会静默换路重试。")
+                aboutNote("证书限制：应用内信任的私有证书不会放宽 WKWebView 的 TLS 校验；系统不受信的节点证书会明确提示并保留原生聊天，不会跳过校验或降级到 HTTP。")
+                aboutNote("通知：APNs 由系统显示，应用前台聚焦时抑制横幅；通知数据只含 {kind, harness_id, event_id}，不含聊天内容或密钥。跨节点通知只打开连接面板，绝不自动批准。")
+                aboutNote("构建：原生 SwiftUI iPhone 客户端，支持 iOS 17+、横竖屏、动态字体与中英文。")
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(c.bgSoft)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func aboutNote(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Circle().fill(c.tertiary).frame(width: 4, height: 4).padding(.top, 6)
+            Text(text).font(.system(size: 12 * scale)).foregroundStyle(c.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

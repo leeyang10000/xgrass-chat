@@ -2,6 +2,7 @@ name: CI
 
 # Manual verification only: no push/PR triggers, no registry login, no push.
 # Run from Actions -> CI -> Run workflow on the commit SHA to verify.
+# Includes an unsigned iOS simulator job (scheme XgrassChat, com.xgrass.chat.ios).
 on:
   workflow_dispatch:
 
@@ -311,3 +312,80 @@ jobs:
           IMAGE_PREFIX: xgrass-local
           IMAGE_TAG: test
         run: bash scripts/docker-smoke.sh
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show Xcode and simulators
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+
+      - name: Resolve locked Swift packages
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies -project ios/XgrassChat.xcodeproj -scheme XgrassChat
+          git diff --exit-code -- ios/XgrassChat.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+
+      - name: Unsigned simulator build (Debug)
+        run: |
+          set -euo pipefail
+          xcodebuild build -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO
+
+      - name: Unsigned simulator build (Release)
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO
+
+      - name: Unit tests and key UI test on simulator
+        run: |
+          set -euo pipefail
+          udid="$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; c=[x for xs in d.values() for x in xs if x.get("isAvailable") and "iPhone" in x.get("name","")]; print(sorted(c, key=lambda x: x.get("name",""))[0]["udid"])')"
+          echo "Using simulator $udid"
+          xcodebuild test \
+            -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Debug \
+            -destination "platform=iOS Simulator,id=$udid" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -only-testing:XgrassChatTests -only-testing:XgrassChatUITests \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify Release configuration guardrails
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import plistlib, re, pathlib
+          info = plistlib.loads(pathlib.Path('ios/Config/Info.plist').read_bytes())
+          assert 'NSAppTransportSecurity' not in info, 'Release Info.plist must not allow global ATS exceptions'
+          assert '_xgrass-harness._tcp' in info['NSBonjourServices']
+          assert info['NSLocalNetworkUsageDescription'].strip()
+          assert info['ITSAppUsesNonExemptEncryption'] is False
+          assert info['XgrassServerURL'] == 'https://chat-server.example.com'
+          ents = plistlib.loads(pathlib.Path('ios/Config/XgrassChat.entitlements').read_bytes())
+          assert ents['aps-environment'] == 'production'
+          privacy = plistlib.loads(pathlib.Path('ios/XgrassChat/Resources/PrivacyInfo.xcprivacy').read_bytes())
+          assert privacy['NSPrivacyTracking'] is False
+          reasons = {x['NSPrivacyAccessedAPIType'] for x in privacy['NSPrivacyAccessedAPITypes']}
+          assert {'NSPrivacyAccessedAPICategoryUserDefaults', 'NSPrivacyAccessedAPICategoryFileTimestamp'} <= reasons
+          project = pathlib.Path('ios/XgrassChat.xcodeproj/project.pbxproj').read_text()
+          assert 'PRODUCT_BUNDLE_IDENTIFIER = com.xgrass.chat.ios;' in project
+          assert 'XGRASS_SERVER_URL = "https://chat-server.example.com";' in project
+          assert 'GoogleService-Info.plist' not in ''.join(
+              submodule for submodule in __import__('subprocess').check_output(['git', 'ls-files']).decode().splitlines()
+              if submodule.startswith('ios/'))
+          PY

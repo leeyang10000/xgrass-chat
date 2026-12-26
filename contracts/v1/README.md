@@ -2,11 +2,10 @@
 
 These JSON fixtures are the shared, versioned cross-endpoint contract for the
 Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
-(`xgrass-server`), the shared UI (`ui/`), and the Android native client
-(`android/`, Kotlin + Jetpack Compose, `com.xgrass.chat`, the active Android
-mainline). The React Native client (`mobile/`, Android/iOS) is paused and kept
-for source/history only; the server iOS compatibility fields and contract
-fixtures remain intact.
+(`xgrass-server`), the shared UI (`ui/`), the Android native client
+(`android/`, Kotlin + Jetpack Compose, `com.xgrass.chat`), and the iOS native
+client (`ios/`, SwiftUI, `com.xgrass.chat.ios`). The React Native client
+(`mobile/`, Android/iOS) is paused and kept for source/history only.
 
 - `protocol_version` is the integer major version `1`.
 - New protocol fields are `snake_case`; legacy business fields keep their
@@ -47,6 +46,7 @@ fixtures remain intact.
 | `devices_register_request.json` / `devices_register_response.json` | `POST /v1/devices` | Android device registration/upsert; response is metadata only (never the push token) |
 | `devices_register_ios_request.json` / `devices_register_ios_response.json` | `POST /v1/devices` | iOS device registration/upsert (`platform:"ios"`); same response metadata rules |
 | `devices_list_response.json` | `GET /v1/devices` | Account-isolated device metadata list; never returns push tokens |
+| `devices_notifications_request.json` / `devices_notifications_response.json` | `GET`/`PUT /v1/devices/{id}/notifications` | Per-account/device `{chat_done, schedule_reminder, approval_ask}` switches; legacy devices default to all enabled |
 | `devices_delete_response.json` | `DELETE /v1/devices/{id}` | Account-isolated removal result |
 | `error_device_conflict.json` | `POST /v1/devices` 409 | Device id already registered to another account |
 | `error_invalid_input.json` | Any API 400 | Malformed, oversized or unknown-field request body |
@@ -118,7 +118,13 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
   account-isolated and never include push tokens. `DELETE /v1/devices/{id}` is
   scoped to the current account. `push_provider:"fcm"` is used for both
   platforms: Android registers an FCM registration token, while iOS registers
-  the FCM/APNs registration token forwarded through FCM.
+  the FCM/APNs registration token forwarded through FCM. `GET` and `PUT`
+  `/v1/devices/{id}/notifications` read/replace the device-scoped switches
+  `{chat_done, schedule_reminder, approval_ask}` (all required booleans, unknown
+  fields rejected, response `{preferences:{...}}`); the registration request
+  shape is unchanged and legacy devices with no stored switches default to all
+  enabled. Switches are applied before fan-out: a disabled kind never counts as
+  a recipient and never calls FCM.
 - **Harness notify**: `POST /v1/harness/notify` is authenticated only by the
   node device credential (`xgd_`, same as sync). Body is exactly
   `{kind, harness_id, event_id}`; `kind` is closed to `chat_done`,
@@ -134,11 +140,16 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
   environment (`XGRASS_FCM_PROJECT_ID` + `XGRASS_FCM_ACCESS_TOKEN` or
   `XGRASS_FCM_ACCESS_TOKEN_FILE`, optional `XGRASS_FCM_ENDPOINT`); with no
   credentials it is disabled by default and the request still succeeds with
-  `pushed:0`. Android sends a data-only `{kind,harness_id,event_id}` envelope so
-  the client renders the local notification; iOS sends an APNs alert through
-  FCM with generic localized keys (`XGRASS_CHAT_TITLE` plus
-  `XGRASS_CHAT_DONE` / `XGRASS_REMINDER_DUE` / `XGRASS_APPROVAL_WAITING`) and
-  the same closed data envelope, never chat content, commands or secrets. The
+  `pushed:0`. When `XGRASS_FCM_ACCESS_TOKEN_FILE` is configured it takes
+  precedence and is re-read on every send so rotated short-lived OAuth tokens
+  apply without restarting the Server; a missing/empty file fails only that
+  send. Android sends a data-only `{kind,harness_id,event_id}` envelope so the
+  client renders the local notification; iOS sends an APNs alert through FCM
+  using `apns.payload.aps.alert` (`title-loc-key: XGRASS_CHAT_TITLE` plus
+  `loc-key: XGRASS_CHAT_DONE` / `XGRASS_REMINDER_DUE` /
+  `XGRASS_APPROVAL_WAITING`, `sound: default`) instead of the generic
+  `message.notification` block, with the same closed data envelope, never chat
+  content, commands or secrets. The
   iOS client treats a push-delivered event ID as already system-displayed and
   never posts a duplicate local notification. Push failures/timeouts are counted
   in `failed` and never fail the response; permanent invalid tokens

@@ -8,6 +8,7 @@
 | 兼容入口 `xgrass-web` | `cargo run -p xgrass-web`（`pnpm dev:web`） | 同一 `xgrass-host` 实现的薄入口，不再是无鉴权第二套服务 |
 | Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
 | Android 原生客户端 `android/`（Kotlin + Jetpack Compose，主线） | `cd android && ./gradlew :app:assembleDebug` | 原生 Android 客户端（`com.xgrass.chat`），聊天卡片/代码块/任务加载对齐 Tauri/Web；`mobile/`（RN，`top.xgrass.chat`）暂停维护仅保留源码与历史标签 |
+| iOS 原生客户端 `ios/`（Swift + SwiftUI，iPhone iOS 17+） | `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO` | 原生 iOS 客户端（`com.xgrass.chat.ios`），对齐 Android 主线：手填/局域网/中继、聊天与审批、设置、任务、预览、应用中心与 APNs；`mobile/` RN 不参与 |
 | Server 控制面 `xgrass-server` | 需 MySQL 8.4 `XGRASS_SERVER_DATABASE_URL`，`cargo run -p xgrass-server -- serve` → <http://127.0.0.1:3100> | 邀请制账号、设备登记、认领、版本化同步、原生应用层中继与远程访问会话、黑名单/权限模板/四类配额、流量统计、管理 API `/v1/admin/*`；只提供 `/v1`、`/health`、内部与中继，不内置浏览器 SPA |
 | 浏览器 Web / Admin 静态镜像 | `deploy/docker/Dockerfile.web` / `Dockerfile.admin`（`xgrass-chat-web` / `xgrass-chat-admin`） | 仅用 Caddy `:80` 提供构建后的 `ui/dist` / `admin/dist`，不反代 `/v1`；边缘在 `chat.example.com` / `chat-admin.example.com` 同域把 `/v1/*` 反代到 Server、GET/HEAD 反代到静态镜像 |
 | 管理后台 `admin/` | `pnpm --dir admin dev`（代理 `/v1` → `127.0.0.1:3100`） | 管理员 Web 控制台（登录、总览、邀请码、用户、设备管理、远程会话、黑名单、权限模板、流量统计、审计日志），生产由独立静态镜像同源托管 |
@@ -106,6 +107,18 @@ cd android
 
 Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`，Release APK 位于 `android/app/build/outputs/apk/release/app-release.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。手动发布：Actions → **Publish Android APK** → Run workflow，发布 tag `android-v<versionName>`、`xgrass-chat-android-<versionName>.apk` 与 `.sha256`；正式发版前核对历史版本号、签名和标签，避免覆盖旧版。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
 
+## iOS 原生客户端
+
+独立 SwiftUI iPhone 客户端（`ios/`，`com.xgrass.chat.ios`，iOS 17+），与 Android 原生主线共用同一套 Harness / Server 协议。手机只持有视图，不在本机运行 Harness、工具、PTY 或 Apps 运行时。Debug 默认 `http://127.0.0.1:3100`（仅回环明文），Release 固定 `https://chat-server.example.com`。不迁移 `mobile/` RN 凭据。
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+xcodebuild -project ios/XgrassChat.xcodeproj -scheme XgrassChat -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+```
+
+完整说明见 [`ios/README.md`](ios/README.md)，开通步骤见 [`ios/PROVISIONING.md`](ios/PROVISIONING.md)，测试与未验证项见 [`ios/ACCEPTANCE.md`](ios/ACCEPTANCE.md)。手动发布：Actions → **Publish iOS to TestFlight**（受保护 Environment `ios-release`），缺少签名或 Firebase 配置会失败，不以无签名包替代。
+
 ## 暂停维护的移动客户端（React Native · Android / iOS）
 
 `mobile/` 原为双端客户端（React Native + TypeScript，`top.xgrass.chat`），现暂停维护，源码、测试、历史产物与 `mobile-v*` 标签保留不删；`package.json` 已移除根级 `mobile:*` 入口，保留 `android:reverse`。历史构建方式见 [`mobile/README.md`](mobile/README.md)，历史验收见 [`mobile/ACCEPTANCE.md`](mobile/ACCEPTANCE.md)。
@@ -177,13 +190,15 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 
 ## GitHub Actions 手动 CI 与发布
 
-- `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵（不编译/测试 `xgrass-harness` crate）、UI 与 admin lint/构建及 UI/admin 测试、内置应用测试、`scripts/prepare-sidecar.test.mjs` 无 FRP 打包断言、`scripts/test-relay-edge.sh` 隔离验证中继边缘启用/停用/回滚、Buildx 仅本地 `linux/amd64` load Server 镜像 + `scripts/docker-smoke.sh`；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
+- `.github/workflows/ci.yml`：仅 `workflow_dispatch`，`contents: read`；Rust 三平台矩阵（不编译/测试 `xgrass-harness` crate）、UI 与 admin lint/构建及 UI/admin 测试、内置应用测试、`scripts/prepare-sidecar.test.mjs` 无 FRP 打包断言、`scripts/test-relay-edge.sh` 隔离验证中继边缘启用/停用/回滚、Buildx 仅本地 `linux/amd64` load Server 镜像 + `scripts/docker-smoke.sh`、macOS 无签名 iOS 模拟器构建与测试；不登录、不推送、不 SSH、无 GHCR/packages 写权限。
 - `.github/workflows/publish-server.yml`：仅 `workflow_dispatch`，`tag` 默认 `latest`、`deploy` 默认 `true`（仅发布/首次迁移可显式取消）；登录前校验 tag，只向 ACR 推送 `xgrass-chat-server` 的输入 tag 与提交 SHA7（去重），校验 digest；`deploy=true` 时在受保护的 `production` environment 审批后 SSH 上传无秘密模板并仅更新 Server 容器（不重启 MySQL、不覆盖共享 Caddy、不更新 Web/Admin 静态容器、不启动/启用中继；本 workflow 不构建/推送 `xgrass-harness`）。需要 Secrets `ACR_USERNAME`、`ACR_PASSWORD`、`DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PASSWORD`、`DEPLOY_FINGERPRINT`；手动 CI 需先对同一 SHA 通过，发布不复用 CI 镜像。完整说明见 [`docs/docker-deploy.md`](docs/docker-deploy.md)。
 - `.github/workflows/publish-web.yml`：仅 `workflow_dispatch`，推送 `xgrass-chat-web` / `xgrass-chat-admin` 的输入 tag 与提交 SHA7 并校验 digest；`deploy=true` 时在 `production` environment 审批后只 `up -d web admin` 并校验镜像 digest 与静态首页，不重建 Server、不修改 MySQL/共享 Caddy。浏览器首次切流要求「无 SPA 的 Server + 静态容器 + 共享 Caddy 片段」同批审批执行。
 - `.github/workflows/relay-edge.yml`：仅 `workflow_dispatch`（需 `production-relay` environment 与必填原因）。从当前提交传输并校验 `Caddyfile.site` / `Caddyfile.nodes`；`enable` 安装两个片段，`disable` 只撤下节点站点，`rollback` 按已验证批次整批恢复。校验或重载失败时恢复同一批次快照。普通 Server/Harness 发布不改变中继授权范围。
 - `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example` 等与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
 - `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
 - `.github/workflows/publish-android.yml`：仅 `workflow_dispatch`，从 `android/` 运行 Gradle（`:app:testDebugUnitTest :app:lintDebug :app:assembleRelease`），把原生 release APK 发到 GitHub Release `android-v<versionName>`（版本取自 `android/app/build.gradle.kts`），产物为 `xgrass-chat-android-<versionName>.apk` 与 `.sha256`；已存在同 tag 时工作流拒绝覆盖。可选 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`；未配置时用 Android debug keystore 签名并明确标注为测试产物，**不 SSH、不部署、不推送 ACR/Play**。`mobile/` RN 发布暂停，历史 `mobile-v*` 保留。
+- `.github/workflows/ci.yml` 的 `ios` job：macOS 上解析锁定的 Swift 包、无签名模拟器 Debug/Release 构建，以及 `XgrassChatTests` / `XgrassChatUITests`。
+- `.github/workflows/publish-ios.yml`：仅 `workflow_dispatch`，绑定受保护 Environment `ios-release`。校验 Bundle ID `com.xgrass.chat.ios`、版本/递增构建号、Firebase 配置、分发签名、`aps-environment=production`、隐私清单后归档并上传 App Store Connect；缺少配置直接失败，不以无签名包替代。所需 Secrets 与步骤见 [`ios/README.md`](ios/README.md) 与 [`ios/PROVISIONING.md`](ios/PROVISIONING.md)。
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
