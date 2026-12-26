@@ -183,4 +183,86 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertEqual(AppBridgePolicy.pathPrefix(for: "release:library"), "/apps/release/library")
         XCTAssertEqual(AppBridgePolicy.pathPrefix(for: "release:knowledge"), "/apps/release/knowledge")
     }
+
+    func testUsableLanIpv4MatchesAndroid() {
+        XCTAssertEqual(LanAddress.parseUsableIpv4("192.168.1.8"), "192.168.1.8")
+        XCTAssertEqual(LanAddress.parseUsableIpv4(" 10.0.2.15 "), "10.0.2.15")
+        XCTAssertNil(LanAddress.parseUsableIpv4("127.0.0.1"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("0.0.0.0"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("255.255.255.255"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("192.168.1.255"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("169.254.10.2"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("224.0.0.251"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("xgrass.local"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("MacBook-Pro.local"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("192.168.1"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("192.168.01.8"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("192.168.1.256"))
+        XCTAssertNil(LanAddress.parseUsableIpv4("::1"))
+    }
+
+    func testCancelledTlsChallengeMapsToCertificateError() {
+        let cancelled = URLError(.cancelled)
+        let mapped = HttpClient.mapError(cancelled)
+        XCTAssertEqual(mapped.code, "aborted")
+        XCTAssertTrue(mapped.aborted)
+        let untrusted = HttpClient.untrustedCertificateError(pem: "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n")
+        XCTAssertEqual(untrusted.code, "tls_certificate")
+        XCTAssertTrue(untrusted.certificate)
+        XCTAssertEqual(untrusted.phase, .tls)
+        XCTAssertNotNil(untrusted.certificatePEM)
+        XCTAssertEqual(untrusted.message, "节点 TLS 证书不受信任")
+    }
+
+    func testTlsMaterialParsesPemAndFingerprint() {
+        // Minimal self-signed-looking PEM is not required; empty / junk must not crash.
+        XCTAssertTrue(TLSMaterial.certificates(fromPEM: "").isEmpty)
+        XCTAssertTrue(TLSMaterial.certificates(fromPEM: "not-a-cert").isEmpty)
+        XCTAssertNil(TLSMaterial.info(fromPEM: "not-a-cert", host: "192.168.1.8"))
+    }
+
+    func testAuthClientBodyUsesDesktopLikeAndroid() {
+        let body = ServerAPI.authClientBody(email: "  a@example.com ", password: "secret")
+        XCTAssertEqual(body.str("email"), "a@example.com")
+        XCTAssertEqual(body.str("password"), "secret")
+        XCTAssertEqual(body.str("client"), "desktop")
+    }
+
+    func testParseAuthAcceptsBearerAndRejectsWebSession() throws {
+        let bearer = JSONValue.object([
+            "user": .object(["id": .string("usr_1"), "email": .string("a@example.com"),
+                             "created_at": .string("2026-01-01T00:00:00Z"), "role": .string("user")]),
+            "token": .string("xs_test_bearer"),
+            "session_id": .string("ses_1"),
+            "expires_at": .string("2026-02-01T00:00:00Z"),
+        ])
+        let api = try ServerAPI(baseURL: "https://chat-server.example.com")
+        let auth = try api.parseAuth(bearer)
+        XCTAssertEqual(auth.token, "xs_test_bearer")
+        XCTAssertEqual(auth.user.id, "usr_1")
+
+        let web = JSONValue.object([
+            "user": .object(["id": .string("usr_1"), "email": .string("a@example.com")]),
+            "session_id": .string("ses_1"),
+            "csrf_token": .string("csrf_123"),
+        ])
+        XCTAssertThrowsError(try api.parseAuth(web)) { error in
+            let server = error as? ServerError
+            XCTAssertEqual(server?.code, "web_session_not_supported")
+            XCTAssertTrue(server?.message.contains("网页会话") == true)
+        }
+    }
+
+    func testBrandMarkPathsParse() {
+        let squircle = BrandPathParser.path(from: BrandPaths.squircle)
+        XCTAssertFalse(squircle.isEmpty)
+        XCTAssertEqual(BrandPaths.green, "#07C160")
+        XCTAssertEqual(BrandPaths.sprouts.count, 3)
+        for d in BrandPaths.sprouts {
+            XCTAssertFalse(BrandPathParser.path(from: d).isEmpty)
+        }
+        let leaf = BrandPathParser.path(from: BrandPaths.sprouts[1])
+        XCTAssertEqual(leaf.boundingRect.minX, 16, accuracy: 0.1)
+        XCTAssertGreaterThan(leaf.boundingRect.maxX, 24)
+    }
 }

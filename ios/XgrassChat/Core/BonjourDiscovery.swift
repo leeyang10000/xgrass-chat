@@ -164,25 +164,18 @@ final class BonjourDiscovery: NSObject, ObservableObject {
     }
 
     private func addressHost(_ service: NetService) -> String? {
-        var ipv4: String? = nil
-        var ipv6: String? = nil
+        var ipv4s: [String] = []
         for data in service.addresses ?? [] {
             data.withUnsafeBytes { raw in
                 guard let addr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return }
+                guard addr.pointee.sa_family == sa_family_t(AF_INET) else { return }
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 let result = getnameinfo(addr, socklen_t(data.count), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
                 guard result == 0 else { return }
-                let text = String(cString: host)
-                if addr.pointee.sa_family == UInt8(AF_INET) {
-                    if ipv4 == nil { ipv4 = text }
-                } else if addr.pointee.sa_family == UInt8(AF_INET6) {
-                    if ipv6 == nil { ipv6 = text }
-                }
+                ipv4s.append(String(cString: host))
             }
         }
-        if let ipv4 { return ipv4 }
-        if let hostName = service.hostName, !hostName.isEmpty { return hostName.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-        return ipv6
+        return ipv4s.compactMap(LanAddress.parseUsableIpv4).first
     }
 }
 

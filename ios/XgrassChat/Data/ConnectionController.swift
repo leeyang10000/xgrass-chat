@@ -90,11 +90,19 @@ final class ConnectionController: ObservableObject {
     }
 
     var effectiveServerURL: String {
-        if AppConfig.isDebug, !debugServerOverride.trimmingCharacters(in: .whitespaces).isEmpty {
-            return debugServerOverride.trimmingCharacters(in: .whitespaces)
+        if AppConfig.isDebug {
+            let override = debugServerOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !override.isEmpty { return override }
+            // Debug plist defaults to loopback, which is the phone itself on device.
+            if !AppConfig.isSimulator, Loopback.isLoopbackHost(URL(string: AppConfig.serverURL)?.host ?? "") {
+                return AppConfig.productionServerURL
+            }
         }
         return AppConfig.serverURL
     }
+
+    func clearAccountError() { lastError = nil }
+    func clearNotice() { notice = nil; lastError = nil }
 
     func serverAllowHTTP(_ url: String) -> Bool {
         guard AppConfig.isDebug, let components = URLComponents(string: url), components.scheme == "http" else { return false }
@@ -360,14 +368,8 @@ final class ConnectionController: ObservableObject {
         connectingText = "正在校验节点 TLS 证书…"
         let result = await TlsProbe.probeResult(origin: origin)
         guard let info = result.info else {
-            let ns = result.error as NSError?
-            let certificateCodes: Set<Int> = [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
-                NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid]
-            if ns?.domain == NSURLErrorDomain && certificateCodes.contains(ns?.code ?? 0) {
-                throw XgrassError.node("节点 TLS 证书不受信任", code: "tls_certificate", certificate: true)
-            }
-            let detail = result.error?.localizedDescription ?? "无法获取节点 TLS 证书"
-            throw XgrassError.node("无法连接节点校验 TLS：\(detail)", code: "tls_probe_failed", network: true)
+            throw XgrassError.node("无法获取节点 TLS 证书，请确认与节点在同一 Wi-Fi",
+                                   code: "tls_probe_failed", network: true, phase: .tls)
         }
         if info.systemTrusted {
             return nil
@@ -383,7 +385,9 @@ final class ConnectionController: ObservableObject {
     }
 
     private func requestCertTrust(origin: String, info: TlsProbeInfo) async -> Bool {
-        await withCheckedContinuation { continuation in
+        lastError = nil
+        connectingText = nil
+        return await withCheckedContinuation { continuation in
             certContinuation = continuation
             certPrompt = CertTrustPrompt(origin: origin, info: info)
         }
@@ -520,7 +524,7 @@ final class ConnectionController: ObservableObject {
         }
     }
 
-    func selectLanCandidate(_ candidate: LanCandidate) async {
+    func selectLanCandidate(_ candidate: LanCandidate, didPromptTrust: Bool = false) async {
         guard !lanConflicts.contains(candidate.harnessId) else {
             lastError = "身份异常：同一 harness_id 出现在多个不同主机，已禁止连接"
             return
@@ -530,7 +534,8 @@ final class ConnectionController: ObservableObject {
         defer { connectingText = nil }
         do {
             guard let info = await TlsProbe.probe(origin: candidate.origin) else {
-                throw XgrassError.node("无法获取节点 TLS 证书", code: "tls_certificate", certificate: true)
+                throw XgrassError.node("无法获取节点 TLS 证书，请确认与节点在同一 Wi-Fi",
+                                       code: "tls_probe_failed", network: true, phase: .tls)
             }
             let binding = store.lanBinding(candidate.harnessId)
             var pin: String? = info.systemTrusted ? nil : info.pem
@@ -588,6 +593,16 @@ final class ConnectionController: ObservableObject {
                                      error: binding?.needsReentry == true ? "需要重新输入 API Key" : nil)
         } catch let error as XgrassError {
             if error.code == "certificate_cancelled" { return }
+            if !didPromptTrust, error.certificate,
+               let pem = error.certificatePEM, let info = TLSMaterial.info(fromPEM: pem, host: candidate.host) {
+                let trusted = await requestCertTrust(origin: candidate.origin, info: info)
+                if trusted {
+                    store.setTrustedCert(origin: candidate.origin, pem: pem)
+                    await selectLanCandidate(candidate, didPromptTrust: true)
+                    return
+                }
+                return
+            }
             lastError = error.message
         } catch {
             lastError = error.localizedDescription

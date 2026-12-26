@@ -1,19 +1,5 @@
 import SwiftUI
-
-struct BrandMark: View {
-    var size: CGFloat = 32
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .fill(XTheme.color("#07C160"))
-            Image(systemName: "leaf.fill")
-                .font(.system(size: size * 0.52, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .frame(width: size, height: size)
-        .accessibilityLabel("Xgrass")
-    }
-}
+import UIKit
 
 struct XButton: View {
     enum Kind { case primary, secondary, danger }
@@ -165,6 +151,9 @@ struct XTextField: View {
     var axis: Axis = .horizontal
     var lineLimit: ClosedRange<Int> = 1...1
     var enabled: Bool = true
+    var submitLabel: SubmitLabel = .done
+    var onSubmit: (() -> Void)? = nil
+    var textContentType: UITextContentType? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @State private var reveal = false
@@ -185,6 +174,9 @@ struct XTextField: View {
             .keyboardType(keyboard)
             .textInputAutocapitalization(autocapitalization)
             .autocorrectionDisabled()
+            .textContentType(textContentType)
+            .submitLabel(submitLabel)
+            .onSubmit { onSubmit?() }
             .disabled(!enabled)
             if secure {
                 Button { reveal.toggle() } label: {

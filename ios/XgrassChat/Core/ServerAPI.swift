@@ -22,10 +22,8 @@ final class ServerAPI {
     func setBearer(_ token: String?) { bearer = token }
 
     func register(email: String, password: String, inviteCode: String) async throws -> ServerAuth {
-        var body: JSONValue = ["email": .string(email.trimmingCharacters(in: .whitespacesAndNewlines)),
-                              "password": .string(password),
-                              "invite_code": .string(inviteCode.trimmingCharacters(in: .whitespacesAndNewlines)),
-                              "client": "ios"]
+        var body = Self.authClientBody(email: email, password: password)
+        body.set("invite_code", .string(inviteCode.trimmingCharacters(in: .whitespacesAndNewlines)))
         if let credential = clientInstallCredential, !credential.isEmpty {
             body.set("client_install", .string(credential))
         }
@@ -34,13 +32,22 @@ final class ServerAPI {
     }
 
     func login(email: String, password: String) async throws -> ServerAuth {
-        var body: JSONValue = ["email": .string(email.trimmingCharacters(in: .whitespacesAndNewlines)),
-                              "password": .string(password), "client": "ios"]
+        var body = Self.authClientBody(email: email, password: password)
         if let credential = clientInstallCredential, !credential.isEmpty {
             body.set("client_install", .string(credential))
         }
         let payload = try await request("POST", "/v1/auth/login", body: body, auth: false) ?? .object([:])
         return try parseAuth(payload)
+    }
+
+    /// Body `client` must be a name the deployed Server already treats as Bearer
+    /// (`desktop`). Header `X-Xgrass-Client: ios` still lets current servers
+    /// record the installation as iOS. Sending `client: ios` against an older
+    /// production build issues a cookie/CSRF web session with no token.
+    static func authClientBody(email: String, password: String) -> JSONValue {
+        ["email": .string(email.trimmingCharacters(in: .whitespacesAndNewlines)),
+         "password": .string(password),
+         "client": .string("desktop")]
     }
 
     func health() async -> HealthResult {
@@ -202,7 +209,7 @@ final class ServerAPI {
         return payload
     }
 
-    private func parseAuth(_ payload: JSONValue) throws -> ServerAuth {
+    func parseAuth(_ payload: JSONValue) throws -> ServerAuth {
         let token = [payload.strOrNull("token"), payload.strOrNull("access_token"), payload.obj("session")?.strOrNull("token")]
             .compactMap { $0 }.first { !$0.isEmpty }
         guard let token else {

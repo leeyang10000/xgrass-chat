@@ -627,8 +627,16 @@ struct AppearanceState: Equatable {
 }
 
 enum AppConfig {
+    static let productionServerURL = "https://chat-server.example.com"
+    static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        false
+        #endif
+    }
     static var serverURL: String {
-        (Bundle.main.object(forInfoDictionaryKey: "XgrassServerURL") as? String) ?? "https://chat-server.example.com"
+        (Bundle.main.object(forInfoDictionaryKey: "XgrassServerURL") as? String) ?? productionServerURL
     }
     static var relayWebOrigin: String {
         (Bundle.main.object(forInfoDictionaryKey: "XgrassRelayWebOrigin") as? String) ?? "https://chat.example.com"
@@ -650,5 +658,31 @@ enum Loopback {
     static func isLoopbackHost(_ host: String) -> Bool {
         let value = host.lowercased()
         return value == "localhost" || value == "127.0.0.1" || value == "::1" || value == "[::1]"
+    }
+}
+
+/// Accepts only literal IPv4 LAN-usable unicast addresses; never hostnames, loopback or wildcard.
+/// Mirrors Android `parseUsableLanIpv4` so Bonjour never connects via `.local` / IPv6 that
+/// the node certificate does not cover.
+enum LanAddress {
+    static func parseUsableIpv4(_ raw: String?) -> String? {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var octets = [Int]()
+        octets.reserveCapacity(4)
+        for part in parts {
+            if part.isEmpty || part.count > 3 || part.contains(where: { !$0.isNumber }) { return nil }
+            if part.count > 1 && part.hasPrefix("0") { return nil }
+            guard let value = Int(part), value >= 0, value <= 255 else { return nil }
+            octets.append(value)
+        }
+        let first = octets[0]
+        let second = octets[1]
+        if first == 0 || first == 127 || first >= 224 { return nil }
+        if first == 169 && second == 254 { return nil }
+        if first == 100 && second >= 64 && second <= 127 { return nil }
+        if octets[3] == 0 || octets[3] == 255 { return nil }
+        return octets.map(String.init).joined(separator: ".")
     }
 }

@@ -345,6 +345,20 @@ def main():
     render(256, margin=0.03).save(icons / "128x128@2x.png")
     render(32).save(icons / "tray.png")
     save_ico(icons / "tray.ico", [16, 20, 24, 32, 48])
+
+    # iOS App Store icon: 1024 RGB, no alpha. Apple applies the mask, so the
+    # canvas is a full brand-green square with the white sprout composited on top.
+    ios_icon = (
+        ROOT / "ios" / "XgrassChat" / "Resources" / "Assets.xcassets"
+        / "AppIcon.appiconset" / "AppIcon.png"
+    )
+    ios_icon.parent.mkdir(parents=True, exist_ok=True)
+    from PIL import Image
+    rgba = render(1024, margin=0.0)
+    rgb = Image.new("RGB", (1024, 1024), GREEN_RGB)
+    rgb.paste(rgba.convert("RGB"), mask=rgba.split()[-1])
+    rgb.save(ios_icon)
+
     print("brand assets written")
 
 
