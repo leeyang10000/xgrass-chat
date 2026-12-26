@@ -32,6 +32,7 @@ body { height: 100dvh; overflow: hidden; }
 .browser-tab { display: flex; align-items: center; gap: 4px; max-width: 280px; min-width: 80px; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; padding: 4px 6px; background: transparent; color: var(--fg); cursor: pointer; font: inherit; touch-action: manipulation; }
 .browser-tab[aria-selected="true"] { background: var(--bg); border-color: var(--border); }
 .browser-tab-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-tab[data-pending="true"] .browser-tab-title { color: var(--muted); font-style: italic; }
 .browser-tab-badge { font-size: 10px; border: 1px solid var(--border); border-radius: 999px; padding: 0 4px; color: var(--muted); flex: none; }
 .browser-tab-badge[data-owner="worker"] { color: var(--accent); border-color: var(--accent); }
 .browser-tab-close { border: none; background: transparent; color: var(--muted); cursor: pointer; padding: 0 2px; font: inherit; flex: none; touch-action: manipulation; }

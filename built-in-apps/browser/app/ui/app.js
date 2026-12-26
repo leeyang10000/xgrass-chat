@@ -43,6 +43,7 @@
       busy: "输入过快，浏览器尚未处理完上一批操作，请稍候再试。",
       unsupportedUrl: "只允许打开 http(s) 地址。",
       canvasAria: "网页画面",
+      creating: "正在新建标签…",
     },
     en: {
       title: "Browser",
@@ -83,6 +84,7 @@
       busy: "Input is arriving too fast for the browser to process; please wait a moment.",
       unsupportedUrl: "Only http(s) addresses can be opened.",
       canvasAria: "Page canvas",
+      creating: "Creating tab…",
     },
   };
   function t(key, params) {
@@ -172,12 +174,62 @@
     pressed: {},
     drawing: false,
     quality: loadQuality(),
-    tabBusy: false,
     touchGesture: null,
     wheelCoalescer: null,
     resizeDeferred: false,
     toastTimer: null,
+    tabsRevision: -1,
+    pendingCreates: [],
+    createRequests: {},
+    createCounter: 0,
+    closingTabs: {},
+    closedTabIds: {},
+    staleRequestIds: {},
+    selectionEpoch: 0,
+    activePendingId: null,
+    lastAcceptedRequestId: "",
+    lastSubscribeSentAt: 0,
+    lastFramePerfSeq: 0,
+    lastInputReadySeq: 0,
+    perf: {},
   };
+  var MAX_PENDING_CREATES = 8;
+  var MAX_TRACKED_IDS = 128;
+
+  function perfNow() {
+    try {
+      if (typeof performance !== "undefined" && typeof performance.now === "function") {
+        return performance.now();
+      }
+    } catch (error) { /* ignore */ }
+    return Date.now();
+  }
+
+  function recordPerf(name, duration, detail) {
+    var value = Math.max(0, Number(duration) || 0);
+    var entry = state.perf[name];
+    if (!entry) {
+      entry = state.perf[name] = { count: 0, total: 0, max: 0, last: 0, samples: [] };
+    }
+    entry.count += 1;
+    entry.total += value;
+    entry.last = value;
+    if (value > entry.max) entry.max = value;
+    if (entry.samples.length < 200) entry.samples.push(Math.round(value * 100) / 100);
+    if (detail) entry.detail = detail;
+  }
+
+  function isPendingId(id) {
+    return typeof id === "string" && id.indexOf("pending:") === 0;
+  }
+
+  function pruneTrackedIds(map) {
+    var keys = Object.keys(map);
+    if (keys.length <= MAX_TRACKED_IDS) return;
+    keys.slice(0, keys.length - MAX_TRACKED_IDS).forEach(function (key) {
+      delete map[key];
+    });
+  }
 
   function byId(id) {
     return document.getElementById(id);
@@ -323,6 +375,17 @@
       var node = byId(id);
       if (node) node.disabled = locked || !ready;
     });
+    if (
+      state.activeTabId &&
+      state.subSeq > 0 &&
+      state.confirmed &&
+      state.confirmed.startedAt &&
+      state.lastInputReadySeq !== state.subSeq &&
+      canSendInput(false, true)
+    ) {
+      state.lastInputReadySeq = state.subSeq;
+      recordPerf("inputReadyMs", perfNow() - state.confirmed.startedAt);
+    }
   }
 
   function connectionLabelKey() {
@@ -395,6 +458,29 @@
     return state.tabs.find(function (tab) { return tab.id === state.activeTabId; }) || null;
   }
 
+  function activePendingCreate() {
+    if (!state.activePendingId) return null;
+    return state.pendingCreates.find(function (record) {
+      return record.clientId === state.activePendingId && !record.cancelled && !record.boundTabId;
+    }) || null;
+  }
+
+  function visiblePendingRecords() {
+    return state.pendingCreates.filter(function (record) {
+      return !record.cancelled && !record.boundTabId;
+    });
+  }
+
+  function displayTabs() {
+    var list = state.tabs.map(function (tab) {
+      return { id: tab.id, pending: false, tab: tab };
+    });
+    visiblePendingRecords().forEach(function (record) {
+      list.push({ id: record.clientId, pending: true, record: record });
+    });
+    return list;
+  }
+
   function tabHeldByAgent(tab) {
     return Boolean(tab) && tab.owner === "worker" && tab.controller !== "user";
   }
@@ -414,12 +500,13 @@
     return copy;
   }
 
-  function applyTabs(list) {
-    var previous = {};
-    state.tabs.forEach(function (tab) { previous[tab.id] = tab; });
-    state.tabs = (Array.isArray(list) ? list : []).map(function (tab) {
-      return normalizeTab(tab, previous[tab.id]);
+  function removePendingFromList(clientId) {
+    state.pendingCreates = state.pendingCreates.filter(function (record) {
+      return record.clientId !== clientId;
     });
+  }
+
+  function rememberOpenerParents() {
     state.tabs.forEach(function (tab) {
       if (Object.prototype.hasOwnProperty.call(tab, "openerTabId")) {
         if (tab.openerTabId) state.tabParents[tab.id] = String(tab.openerTabId);
@@ -445,7 +532,47 @@
   function renderTabs() {
     var list = byId("tab-list");
     list.textContent = "";
-    state.tabs.forEach(function (tab) {
+    displayTabs().forEach(function (entry) {
+      if (entry.pending) {
+        var pending = entry.record;
+        var pendingSelected = pending.clientId === state.activePendingId;
+        var pendingTitle = pending.url || t("creating");
+        var pendingClose = el("button", {
+          type: "button",
+          className: "browser-tab-close",
+          "aria-label": t("closeTab") + ": " + pendingTitle,
+          title: t("closeTab"),
+          text: "×",
+          onClick: function (event) {
+            event.stopPropagation();
+            cancelPendingCreate(pending.clientId);
+          },
+        });
+        list.appendChild(el("div", {
+          className: "browser-tab browser-tab-pending",
+          role: "tab",
+          "data-pending": "true",
+          "aria-selected": pendingSelected ? "true" : "false",
+          tabindex: "0",
+          onClick: function () { selectPendingTab(pending.clientId); },
+          onKeydown: function (event) {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              selectPendingTab(pending.clientId);
+            }
+          },
+        }, [
+          el("span", {
+            className: "browser-tab-badge",
+            "data-owner": "user",
+            text: t("user"),
+          }),
+          el("span", { className: "browser-tab-title", text: pendingTitle, title: pendingTitle }),
+          pendingClose,
+        ]));
+        return;
+      }
+      var tab = entry.tab;
       var selected = tab.id === state.activeTabId;
       var isAgent = tab.owner === "worker";
       var titleText = tab.title || (tab.url && tab.url !== "about:blank" ? tab.url : (isAgent ? t("agent") + " " + String(tab.taskId || "") : t("newTab")));
@@ -455,7 +582,6 @@
         "aria-label": t("closeTab") + ": " + titleText,
         title: t("closeTab"),
         text: "×",
-        disabled: state.tabBusy,
         onClick: function (event) {
           event.stopPropagation();
           void closeTab(tab.id);
@@ -498,8 +624,9 @@
       }, children);
       list.appendChild(tabButton);
     });
-    byId("new-tab").disabled = state.tabBusy;
-    byId("empty-new").disabled = state.tabBusy;
+    var atCreateCap = visiblePendingRecords().length >= MAX_PENDING_CREATES;
+    byId("new-tab").disabled = atCreateCap;
+    byId("empty-new").disabled = atCreateCap;
     var current = activeTab();
     var hint = byId("tab-hint");
     if (current) {
@@ -515,18 +642,40 @@
 
   function updateAddress() {
     var current = activeTab();
+    var pending = activePendingCreate();
     var input = byId("address");
     if (document.activeElement !== input) {
-      input.value = current && current.url && current.url !== "about:blank" ? current.url : "";
+      if (current) {
+        input.value = current.url && current.url !== "about:blank" ? current.url : "";
+      } else if (pending) {
+        input.value = pending.url || "";
+      } else {
+        input.value = "";
+      }
     }
   }
 
   function showStage() {
     var current = activeTab();
-    byId("empty").hidden = Boolean(current);
-    byId("canvas-wrap").hidden = !current;
+    var pending = activePendingCreate();
+    var empty = byId("empty");
+    var emptyText = byId("empty-text");
+    var emptyNew = byId("empty-new");
+    var canvasWrap = byId("canvas-wrap");
     if (current) {
+      empty.hidden = true;
+      canvasWrap.hidden = false;
       layoutCanvas();
+    } else if (pending) {
+      empty.hidden = false;
+      canvasWrap.hidden = true;
+      emptyText.textContent = t("creating");
+      emptyNew.hidden = true;
+    } else {
+      empty.hidden = false;
+      canvasWrap.hidden = true;
+      emptyText.textContent = t("empty");
+      emptyNew.hidden = false;
     }
   }
 
@@ -537,38 +686,63 @@
     }
   }
 
-  function cancelPendingForTab(tabId) {
+  function cancelPendingSubscriptionForSwitch() {
     var pending = state.subPending;
-    if (pending && pending.tabId === tabId) {
-      cancelPendingTimer(pending);
-      state.subPending = null;
-      state.waitingResize = false;
+    if (!pending) return;
+    cancelPendingTimer(pending);
+    if (pending.id) state.staleRequestIds[pending.id] = true;
+    pruneTrackedIds(state.staleRequestIds);
+    state.subPending = null;
+    state.waitingResize = false;
+  }
+
+  function resetStreamSubscriptionState() {
+    state.subSeq = 0;
+    state.confirmed = null;
+    state.subTarget = null;
+    state.waitingResize = false;
+    state.lastSubscribeKey = "";
+    state.lastAcceptedRequestId = "";
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
+    state.recoveryUsed = false;
+    state.manualReconnect = false;
+  }
+
+  function fallbackAfterRemoval(closedId, previousOrder) {
+    var remaining = displayTabs().map(function (entry) { return entry.id; });
+    if (!remaining.length) return null;
+    var parent = state.tabParents[closedId];
+    if (parent && remaining.indexOf(parent) !== -1) return parent;
+    var order = Array.isArray(previousOrder) && previousOrder.length
+      ? previousOrder.slice()
+      : remaining.slice();
+    var index = order.indexOf(closedId);
+    if (index !== -1) {
+      for (var distance = 1; distance < order.length; distance += 1) {
+        var after = order[index + distance];
+        if (after && after !== closedId && remaining.indexOf(after) !== -1) return after;
+        var before = order[index - distance];
+        if (before && before !== closedId && remaining.indexOf(before) !== -1) return before;
+      }
     }
+    return remaining[0];
   }
 
   function nextTabAfterClose(closedId) {
-    var parent = state.tabParents[closedId];
-    if (parent && state.tabs.some(function (tab) { return tab.id === parent; })) {
-      return parent;
-    }
-    return state.tabs.length ? state.tabs[0].id : null;
+    return fallbackAfterRemoval(closedId, displayTabs().map(function (entry) { return entry.id; }));
   }
 
   function clearActiveTabState() {
     cleanupInteraction(true);
     stopRtc("no-tabs", true);
     state.rtcRetry = 0;
-    var oldActive = state.activeTabId;
-    if (oldActive) cancelPendingForTab(oldActive);
+    cancelPendingSubscriptionForSwitch();
     state.activeTabId = null;
-    state.subSeq = 0;
-    state.confirmed = null;
-    state.subTarget = null;
-    state.waitingResize = false;
-    state.lastSubscribeKey = "";
-    state.displayMeta = null;
-    state.displayTabId = "";
-    state.displaySeq = 0;
+    state.activePendingId = null;
+    state.selectionEpoch += 1;
+    resetStreamSubscriptionState();
     clearCanvas();
     renderTabs();
     updateAddress();
@@ -576,97 +750,464 @@
     updateReadinessUI();
   }
 
+  function applyTabsSnapshot(list, revision) {
+    if (typeof revision === "number" && isFinite(revision)) {
+      if (revision < state.tabsRevision) return false;
+      state.tabsRevision = revision;
+    }
+    var previousOrder = displayTabs().map(function (entry) { return entry.id; });
+    var previous = {};
+    state.tabs.forEach(function (tab) { previous[tab.id] = tab; });
+    var activePendingClientId = state.activePendingId;
+    var pendingSelectId = null;
+    var nextTabs = [];
+    (Array.isArray(list) ? list : []).forEach(function (raw) {
+      if (!raw || typeof raw !== "object" || !raw.id) return;
+      var tab = normalizeTab(raw, previous[raw.id]);
+      if (state.closedTabIds[tab.id] || state.closingTabs[tab.id]) return;
+      var clientId = typeof tab.clientRequestId === "string" ? tab.clientRequestId : "";
+      var record = clientId ? state.createRequests[clientId] : null;
+      if (record) {
+        if (record.cancelled) {
+          // The user cancelled the placeholder; hide the late tab and close
+          // the real id exactly once.
+          void closeHiddenTab(tab.id);
+          return;
+        }
+        if (!record.boundTabId) {
+          record.boundTabId = tab.id;
+          removePendingFromList(record.clientId);
+          if (activePendingClientId === record.clientId) pendingSelectId = tab.id;
+        }
+      }
+      nextTabs.push(tab);
+    });
+    state.tabs = nextTabs;
+    rememberOpenerParents();
+    if (pendingSelectId) {
+      state.activePendingId = null;
+      selectTab(pendingSelectId);
+      return true;
+    }
+    if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
+      var closed = state.activeTabId;
+      state.closedTabIds[closed] = true;
+      var fallback = fallbackAfterRemoval(closed, previousOrder);
+      cleanupInteraction(true);
+      stopRtc("tab-change", true);
+      state.rtcRetry = 0;
+      cancelPendingSubscriptionForSwitch();
+      state.activeTabId = null;
+      resetStreamSubscriptionState();
+      clearCanvas();
+      if (fallback && isPendingId(fallback)) {
+        selectPendingTab(fallback);
+      } else if (fallback) {
+        selectTab(fallback);
+      } else {
+        clearActiveTabState();
+      }
+      return true;
+    }
+    if (!state.activeTabId && !state.activePendingId && state.tabs.length > 0) {
+      selectTab(state.tabs[0].id);
+      return true;
+    }
+    renderTabs();
+    updateAddress();
+    showStage();
+    if (state.activeTabId) updateSubscriptionTarget();
+    updateReadinessUI();
+    return true;
+  }
+
   function refreshTabs() {
     return api("GET", "/tabs")
       .then(function (data) {
-        applyTabs(data && data.tabs);
-        if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
-          var closed = state.activeTabId;
-          var next = nextTabAfterClose(closed);
-          cancelPendingForTab(closed);
-          if (next) {
-            selectTab(next);
-          } else {
-            clearActiveTabState();
-          }
-          return;
-        }
-        if (!state.activeTabId && state.tabs.length > 0) {
-          selectTab(state.tabs[0].id);
-          return;
-        }
-        renderTabs();
-        updateAddress();
-        showStage();
-        if (state.activeTabId) updateSubscriptionTarget();
-        updateReadinessUI();
+        applyTabsSnapshot(data && data.tabs, data && data.revision);
       })
       .catch(function (error) {
         showError(Lib.errorMessage(error));
       });
+  }
+
+  function finishCreateFailure(record, error) {
+    record.settled = true;
+    delete state.createRequests[record.clientId];
+    removePendingFromList(record.clientId);
+    if (!record.cancelled) showError(Lib.errorMessage(error));
+    if (state.activePendingId === record.clientId) {
+      state.activePendingId = null;
+      var fallback = record.previousSelectedId;
+      var exists = Boolean(fallback) && (isPendingId(fallback)
+        ? visiblePendingRecords().some(function (item) { return item.clientId === fallback; })
+        : state.tabs.some(function (tab) { return tab.id === fallback; }));
+      if (exists) {
+        if (isPendingId(fallback)) selectPendingTab(fallback);
+        else selectTab(fallback);
+      } else {
+        var remaining = displayTabs();
+        if (remaining.length) {
+          if (remaining[0].pending) selectPendingTab(remaining[0].id);
+          else selectTab(remaining[0].id);
+        } else {
+          clearActiveTabState();
+        }
+      }
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+    if (!record.cancelled) void refreshTabs();
+  }
+
+  function finishCreateSuccess(record, tab) {
+    if (!tab || !tab.id) {
+      finishCreateFailure(record, { message: "browser returned no tab id" });
+      return Promise.resolve(null);
+    }
+    record.settled = true;
+    if (record.cancelled) {
+      delete state.createRequests[record.clientId];
+      removePendingFromList(record.clientId);
+      void closeHiddenTab(tab.id);
+      return Promise.resolve(null);
+    }
+    if (record.boundTabId === tab.id) {
+      delete state.createRequests[record.clientId];
+      removePendingFromList(record.clientId);
+      var existing = state.tabs.find(function (item) { return item.id === tab.id; });
+      if (existing) {
+        var merged = normalizeTab(tab, existing);
+        state.tabs = state.tabs.map(function (item) { return item.id === tab.id ? merged : item; });
+      }
+      if (state.activeTabId === tab.id) updateAddress();
+      renderTabs();
+      showStage();
+      updateReadinessUI();
+      return Promise.resolve(merged || existing || tab);
+    }
+    if (state.closedTabIds[tab.id] || state.closingTabs[tab.id]) {
+      delete state.createRequests[record.clientId];
+      removePendingFromList(record.clientId);
+      if (state.activePendingId === record.clientId) {
+        state.activePendingId = null;
+        if (state.tabs.length) selectTab(state.tabs[0].id);
+        else clearActiveTabState();
+      } else {
+        renderTabs();
+        showStage();
+      }
+      return Promise.resolve(null);
+    }
+    record.boundTabId = tab.id;
+    delete state.createRequests[record.clientId];
+    removePendingFromList(record.clientId);
+    state.tabs = state.tabs.filter(function (item) { return item.id !== tab.id; }).concat([tab]);
+    rememberOpenerParents();
+    if (state.activePendingId === record.clientId) {
+      state.activePendingId = null;
+      selectTab(tab.id);
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+    return Promise.resolve(tab);
   }
 
   function createTab(url) {
-    if (state.tabBusy) return Promise.resolve();
-    state.tabBusy = true;
-    renderTabs();
+    if (state.closedByApp) return Promise.resolve(null);
+    if (visiblePendingRecords().length >= MAX_PENDING_CREATES) return Promise.resolve(null);
     showError("");
-    return api("POST", "/tabs", url ? { url: url } : {})
-      .then(function (tab) {
-        var normalized = normalizeTab(tab, null);
-        state.tabs = state.tabs.filter(function (item) { return item.id !== normalized.id; }).concat([normalized]);
-        renderTabs();
-        selectTab(normalized.id);
-        return normalized;
-      })
-      .catch(function (error) {
-        showError(Lib.errorMessage(error));
-      })
-      .finally(function () {
-        state.tabBusy = false;
-        renderTabs();
-      });
+    var clickStart = perfNow();
+    var clientId = "pending:" + String(++state.createCounter);
+    var record = {
+      clientId: clientId,
+      url: url || "",
+      cancelled: false,
+      boundTabId: null,
+      settled: false,
+      previousSelectedId: state.activePendingId || state.activeTabId || null,
+      startedAt: clickStart,
+    };
+    state.createRequests[clientId] = record;
+    state.pendingCreates.push(record);
+    selectPendingTab(clientId);
+    recordPerf("createClickToRenderMs", perfNow() - clickStart);
+    var body = { clientRequestId: clientId };
+    if (url) body.url = url;
+    var httpStart = perfNow();
+    return api("POST", "/tabs", body).then(function (tab) {
+      recordPerf("createHttpMs", perfNow() - httpStart);
+      return finishCreateSuccess(record, normalizeTab(tab, null));
+    }, function (error) {
+      recordPerf("createHttpMs", perfNow() - httpStart);
+      finishCreateFailure(record, error);
+      return null;
+    });
   }
 
-  function closeTab(tabId) {
-    if (state.tabBusy) return Promise.resolve();
-    if (state.activeTabId === tabId) cleanupInteraction(true);
-    state.tabBusy = true;
+  function cancelPendingCreate(clientId) {
+    var record = state.createRequests[clientId];
+    if (!record) return;
+    if (record.boundTabId) {
+      record.cancelled = true;
+      delete state.createRequests[clientId];
+      void closeTab(record.boundTabId);
+      return;
+    }
+    if (record.cancelled) return;
+    var clickStart = perfNow();
+    record.cancelled = true;
+    removePendingFromList(clientId);
+    if (state.activePendingId === clientId) {
+      state.activePendingId = null;
+      var fallback = record.previousSelectedId;
+      var exists = Boolean(fallback) && (isPendingId(fallback)
+        ? visiblePendingRecords().some(function (item) { return item.clientId === fallback; })
+        : state.tabs.some(function (tab) { return tab.id === fallback; }));
+      if (exists) {
+        if (isPendingId(fallback)) selectPendingTab(fallback);
+        else selectTab(fallback);
+      } else {
+        var remaining = displayTabs();
+        if (remaining.length) {
+          if (remaining[0].pending) selectPendingTab(remaining[0].id);
+          else selectTab(remaining[0].id);
+        } else {
+          clearActiveTabState();
+        }
+      }
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+    recordPerf("cancelCreateClickToRenderMs", perfNow() - clickStart);
+  }
+
+  function confirmTabClosed(tabId) {
+    var record = state.closingTabs[tabId];
+    if (record) record.confirmed = true;
+    state.closedTabIds[tabId] = true;
+    pruneTrackedIds(state.closedTabIds);
+    delete state.closingTabs[tabId];
+    delete state.autoSelectedPopups[tabId];
     renderTabs();
-    return api("DELETE", "/tabs/" + encodeURIComponent(tabId))
-      .then(function () {
-        var wasActive = state.activeTabId === tabId;
-        var parent = state.tabParents[tabId];
-        state.tabs = state.tabs.filter(function (tab) { return tab.id !== tabId; });
-        delete state.autoSelectedPopups[tabId];
-        if (wasActive) {
-          cancelPendingForTab(tabId);
-          var next = parent && state.tabs.some(function (tab) { return tab.id === parent; })
-            ? parent
-            : (state.tabs.length ? state.tabs[0].id : null);
-          if (next) {
-            selectTab(next);
-          } else {
-            clearActiveTabState();
-          }
+    updateAddress();
+    showStage();
+    updateReadinessUI();
+  }
+
+  function handleCloseFailure(record, error) {
+    if (!record || record.confirmed) return;
+    if (state.closedTabIds[record.tabId] && !state.closingTabs[record.tabId]) return;
+    if (error && (error.code === "TAB_NOT_FOUND" || error.status === 404)) {
+      confirmTabClosed(record.tabId);
+      void refreshTabs();
+      return;
+    }
+    delete state.closingTabs[record.tabId];
+    if (record.hidden) {
+      delete state.closedTabIds[record.tabId];
+      showError(Lib.errorMessage(error));
+      void refreshTabs();
+      return;
+    }
+    if (!state.tabs.some(function (tab) { return tab.id === record.tabId; }) && record.tab) {
+      var insertIndex = Math.min(
+        record.index >= 0 ? record.index : state.tabs.length,
+        state.tabs.length
+      );
+      state.tabs.splice(insertIndex, 0, normalizeTab(record.tab, record.tab));
+      if (record.wasActive) {
+        var currentSelected = state.activePendingId || state.activeTabId;
+        var selectionUnchanged = state.selectionEpoch === record.selectionEpochAfter &&
+          currentSelected === (record.fallbackId || null);
+        if (selectionUnchanged) {
+          selectTab(record.tabId);
         } else {
           renderTabs();
           updateAddress();
           showStage();
           updateReadinessUI();
         }
-      })
-      .catch(function (error) {
-        showError(Lib.errorMessage(error));
-      })
-      .finally(function () {
-        state.tabBusy = false;
+      } else {
         renderTabs();
-      });
+        updateAddress();
+        showStage();
+        updateReadinessUI();
+      }
+    }
+    showError(Lib.errorMessage(error));
+    void refreshTabs();
+  }
+
+  function closeHiddenTab(tabId) {
+    if (!tabId) return Promise.resolve();
+    if (state.closingTabs[tabId]) return state.closingTabs[tabId].promise || Promise.resolve();
+    if (state.closedTabIds[tabId] && !state.tabs.some(function (tab) { return tab.id === tabId; })) {
+      return Promise.resolve();
+    }
+    state.closedTabIds[tabId] = true;
+    state.tabs = state.tabs.filter(function (tab) { return tab.id !== tabId; });
+    var record = {
+      tabId: tabId,
+      tab: null,
+      wasActive: false,
+      hidden: true,
+      confirmed: false,
+      promise: null,
+    };
+    state.closingTabs[tabId] = record;
+    record.promise = api("DELETE", "/tabs/" + encodeURIComponent(tabId)).then(function () {
+      confirmTabClosed(tabId);
+      return { closed: true, id: tabId };
+    }, function (error) {
+      handleCloseFailure(record, error);
+      return { closed: false, id: tabId, error: error };
+    });
+    return record.promise;
+  }
+
+  function closeTab(tabId) {
+    if (isPendingId(tabId)) {
+      cancelPendingCreate(tabId);
+      return Promise.resolve();
+    }
+    if (state.closingTabs[tabId]) {
+      return state.closingTabs[tabId].promise || Promise.resolve();
+    }
+    var tab = state.tabs.find(function (item) { return item.id === tabId; });
+    if (!tab) return Promise.resolve();
+    var clickStart = perfNow();
+    var previousOrder = displayTabs().map(function (entry) { return entry.id; });
+    var wasActive = state.activeTabId === tabId;
+    var index = state.tabs.findIndex(function (item) { return item.id === tabId; });
+    state.tabs = state.tabs.filter(function (item) { return item.id !== tabId; });
+    delete state.autoSelectedPopups[tabId];
+    var record = {
+      tabId: tabId,
+      tab: tab,
+      wasActive: wasActive,
+      index: index,
+      previousOrder: previousOrder,
+      hidden: false,
+      confirmed: false,
+      fallbackId: null,
+      selectionEpochAfter: 0,
+      promise: null,
+    };
+    state.closingTabs[tabId] = record;
+    if (wasActive) {
+      state.selectionEpoch += 1;
+      cleanupInteraction(true);
+      stopRtc("tab-change", true);
+      state.rtcRetry = 0;
+      var fallback = fallbackAfterRemoval(tabId, previousOrder);
+      if (fallback && isPendingId(fallback)) {
+        selectPendingTab(fallback);
+      } else if (fallback) {
+        selectTab(fallback);
+      } else {
+        clearActiveTabState();
+      }
+      record.fallbackId = fallback;
+      record.selectionEpochAfter = state.selectionEpoch;
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+    recordPerf("closeClickToRenderMs", perfNow() - clickStart);
+    var httpStart = perfNow();
+    record.promise = api("DELETE", "/tabs/" + encodeURIComponent(tabId)).then(function () {
+      recordPerf("closeHttpMs", perfNow() - httpStart);
+      confirmTabClosed(tabId);
+      return { closed: true, id: tabId };
+    }, function (error) {
+      recordPerf("closeHttpMs", perfNow() - httpStart);
+      handleCloseFailure(record, error);
+      return { closed: false, id: tabId, error: error };
+    });
+    return record.promise;
+  }
+
+  function handleRemoteClosed(tabId) {
+    if (!tabId) return;
+    if (state.closingTabs[tabId]) {
+      confirmTabClosed(tabId);
+      return;
+    }
+    state.closedTabIds[tabId] = true;
+    var previousOrder = displayTabs().map(function (entry) { return entry.id; });
+    var wasActive = state.activeTabId === tabId;
+    state.tabs = state.tabs.filter(function (tab) { return tab.id !== tabId; });
+    delete state.autoSelectedPopups[tabId];
+    var record = state.createRequests[tabId];
+    if (record) {
+      record.boundTabId = null;
+      removePendingFromList(record.clientId);
+    }
+    if (wasActive) {
+      state.selectionEpoch += 1;
+      cleanupInteraction(true);
+      stopRtc("tab-change", true);
+      state.rtcRetry = 0;
+      cancelPendingSubscriptionForSwitch();
+      state.activeTabId = null;
+      resetStreamSubscriptionState();
+      clearCanvas();
+      var fallback = fallbackAfterRemoval(tabId, previousOrder);
+      if (fallback && isPendingId(fallback)) {
+        selectPendingTab(fallback);
+      } else if (fallback) {
+        selectTab(fallback);
+      } else {
+        clearActiveTabState();
+      }
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+  }
+
+  function selectPendingTab(clientId) {
+    if (!clientId) return;
+    var record = state.pendingCreates.find(function (item) {
+      return item.clientId === clientId && !item.cancelled && !item.boundTabId;
+    });
+    if (!record) return;
+    if (state.activePendingId === clientId && !state.activeTabId) return;
+    state.selectionEpoch += 1;
+    cleanupInteraction(true);
+    stopRtc("tab-change", true);
+    state.rtcRetry = 0;
+    cancelPendingSubscriptionForSwitch();
+    state.activeTabId = null;
+    state.activePendingId = clientId;
+    resetStreamSubscriptionState();
+    clearCanvas();
+    renderTabs();
+    updateAddress();
+    showStage();
+    updateReadinessUI();
   }
 
   function selectTab(tabId) {
     if (!tabId) return;
+    if (isPendingId(tabId)) {
+      selectPendingTab(tabId);
+      return;
+    }
     if (tabId === state.activeTabId) {
       var wasManual = state.manualReconnect;
       state.recoveryUsed = false;
@@ -681,15 +1222,18 @@
       if (!state.ws && access && !state.closedByApp) connectWs();
       return;
     }
+    state.selectionEpoch += 1;
     cleanupInteraction(true);
     stopRtc("tab-change", true);
     state.rtcRetry = 0;
+    cancelPendingSubscriptionForSwitch();
+    state.activePendingId = null;
     state.activeTabId = tabId;
     state.subSeq = 0;
     state.confirmed = null;
     state.subTarget = null;
     state.lastSubscribeKey = "";
-    state.waitingResize = Boolean(state.subPending);
+    state.waitingResize = false;
     state.displayMeta = null;
     state.displayTabId = "";
     state.displaySeq = 0;
@@ -744,6 +1288,10 @@
       state.subPending = null;
       state.waitingResize = false;
     }
+    state.staleRequestIds = {};
+    state.lastAcceptedRequestId = "";
+    state.lastFramePerfSeq = 0;
+    state.lastInputReadySeq = 0;
     stopRtc("reconnect", true);
     state.confirmed = null;
     state.subSeq = 0;
@@ -860,7 +1408,7 @@
       msg.userGesture === true &&
       msg.openerTabId &&
       msg.openerTabId === state.activeTabId &&
-      !state.tabBusy &&
+      !state.activePendingId &&
       !state.closedByApp &&
       !state.autoSelectedPopups[tabId] &&
       state.wsReady &&
@@ -894,26 +1442,7 @@
         updateSubscriptionTarget();
         break;
       case "tabs":
-        applyTabs(msg.tabs);
-        if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
-          var closedActive = state.activeTabId;
-          var nextAfterClosed = nextTabAfterClose(closedActive);
-          cancelPendingForTab(closedActive);
-          if (nextAfterClosed) {
-            selectTab(nextAfterClosed);
-          } else {
-            clearActiveTabState();
-          }
-          return;
-        }
-        if (!state.activeTabId && state.tabs.length && !state.tabBusy) {
-          selectTab(state.tabs[0].id);
-          return;
-        }
-        renderTabs();
-        updateAddress();
-        showStage();
-        updateReadinessUI();
+        applyTabsSnapshot(msg.tabs, msg.revision);
         break;
       case "subscribed":
         handleSubscribed(msg);
@@ -959,41 +1488,40 @@
             cancelPendingTimer(state.subPending);
             state.subPending = null;
           }
+          state.pendingCreates = [];
+          state.createRequests = {};
+          state.activePendingId = null;
           resetStreamFrames();
           cleanupInteraction(false);
           showError(t("appStopped"));
           setStatus("disconnected", "disconnected");
+          renderTabs();
+          updateAddress();
+          showStage();
           if (state.ws) {
             try { state.ws.close(); } catch (error) { /* ignore */ }
           }
           updateReadinessUI();
           break;
         }
-        if (msg.tabId) {
-          var closedTabId = msg.tabId;
-          var wasActive = state.activeTabId === closedTabId;
-          var parent = state.tabParents[closedTabId];
-          state.tabs = state.tabs.filter(function (tab) { return tab.id !== closedTabId; });
-          delete state.autoSelectedPopups[closedTabId];
-          if (wasActive) {
-            cancelPendingForTab(closedTabId);
-            var nextAfterPush = parent && state.tabs.some(function (tab) { return tab.id === parent; })
-              ? parent
-              : (state.tabs.length ? state.tabs[0].id : null);
-            if (nextAfterPush) {
-              selectTab(nextAfterPush);
-            } else {
-              clearActiveTabState();
-            }
-            return;
-          }
-          renderTabs();
-          updateAddress();
-          showStage();
-          updateReadinessUI();
-        }
+        if (msg.tabId) handleRemoteClosed(msg.tabId);
         break;
       case "error":
+        if (msg.requestId && state.staleRequestIds[msg.requestId]) {
+          state.staleCounts.oldError = (state.staleCounts.oldError || 0) + 1;
+          break;
+        }
+        if (
+          msg.requestId &&
+          msg.code !== "STALE_SUBSCRIPTION" &&
+          msg.code !== "RTC_UNSUPPORTED" &&
+          msg.code !== "RTC_BUSY" &&
+          msg.code !== "RTC_FAILED" &&
+          (!state.subPending || state.subPending.id !== msg.requestId)
+        ) {
+          state.staleCounts.oldError = (state.staleCounts.oldError || 0) + 1;
+          break;
+        }
         if (msg.code === "BUSY") {
           showError(t("busy"));
           if (state.subPending) failPendingRequest(state.subPending, "busy");
@@ -1008,11 +1536,13 @@
           break;
         }
         if (msg.code === "INPUT_TIMEOUT") {
+          if (msg.tabId && msg.tabId !== state.activeTabId) break;
           showToast(msg.message || t("inputTimeout"));
           if (state.subPending) failPendingRequest(state.subPending, "input-timeout");
           break;
         }
         if (msg.code === "BROWSER_STREAM_FAILED" || msg.code === "BROWSER_EXITED") {
+          if (msg.tabId && msg.tabId !== state.activeTabId) break;
           showError(Lib.errorMessage(msg));
           if (state.subPending) failPendingRequest(state.subPending, msg.code);
           break;
@@ -1104,7 +1634,9 @@
       dpr: target.dpr,
       quality: target.quality,
       timer: null,
+      sentAt: perfNow(),
     };
+    state.lastSubscribeSentAt = req.sentAt;
     req.timer = window.setTimeout(function () {
       if (state.subPending === req) failPendingRequest(req, "timeout");
     }, 5000);
@@ -1134,6 +1666,8 @@
   function failPendingRequest(req, reason) {
     if (!req || state.subPending !== req) return;
     cancelPendingTimer(req);
+    if (req.id) state.staleRequestIds[req.id] = true;
+    pruneTrackedIds(state.staleRequestIds);
     state.subPending = null;
     state.waitingResize = false;
     updateReadinessUI();
@@ -1172,10 +1706,15 @@
 
   function handleSubscribed(msg) {
     var tabId = msg.tabId;
+    if (msg.requestId && state.staleRequestIds[msg.requestId]) {
+      state.staleCounts.oldSubscribe = (state.staleCounts.oldSubscribe || 0) + 1;
+      return;
+    }
     if (tabId !== state.activeTabId) {
       var stalePending = state.subPending;
       if (stalePending && (msg.requestId ? msg.requestId === stalePending.id : stalePending.tabId === tabId)) {
         cancelPendingTimer(stalePending);
+        if (stalePending.id) state.staleRequestIds[stalePending.id] = true;
         state.subPending = null;
         state.waitingResize = false;
         updateReadinessUI();
@@ -1188,21 +1727,43 @@
       state.staleCounts.oldSubscribe = (state.staleCounts.oldSubscribe || 0) + 1;
       return;
     }
-    if (pending) {
-      cancelPendingTimer(pending);
-      state.subPending = null;
-      state.waitingResize = false;
+    if (
+      msg.requestId &&
+      (!pending || msg.requestId !== pending.id) &&
+      msg.requestId !== state.lastAcceptedRequestId
+    ) {
+      state.staleCounts.oldSubscribe = (state.staleCounts.oldSubscribe || 0) + 1;
+      return;
     }
     var vp = Lib.clampViewport(msg.width, msg.height, msg.dpr);
     var quality = Lib.normalizeQuality(msg.quality || state.quality);
     var key = Lib.subscriptionKey(tabId, vp, quality);
     var seq = Number(msg.seq) || 0;
+    var previous = state.confirmed;
+    if (
+      seq &&
+      previous &&
+      previous.connId === state.connId &&
+      previous.tabId === tabId &&
+      seq < previous.seq
+    ) {
+      state.staleCounts.oldSubscribe = (state.staleCounts.oldSubscribe || 0) + 1;
+      return;
+    }
+    if (pending) {
+      cancelPendingTimer(pending);
+      state.subPending = null;
+      state.waitingResize = false;
+      if (pending.sentAt) {
+        recordPerf("subscribeConfirmMs", perfNow() - pending.sentAt);
+      }
+    }
+    if (msg.requestId) state.lastAcceptedRequestId = msg.requestId;
     if (!seq) {
       updateReadinessUI();
       maybeSendSubscription();
       return;
     }
-    var previous = state.confirmed;
     var duplicate = Boolean(
       previous &&
       previous.tabId === tabId &&
@@ -1221,6 +1782,10 @@
       quality: quality,
       seq: seq,
       connId: state.connId,
+      startedAt: (pending && pending.sentAt) ||
+        (state.lastSubscribeSentAt || 0) ||
+        (previous && previous.startedAt) ||
+        perfNow(),
     };
     state.lastSubscribeKey = key;
     state.metadata = {
@@ -1913,6 +2478,11 @@
       state.drawing = true;
       state.shownFrameId = frame.frameId;
       layoutCanvas();
+      if (state.lastFramePerfSeq !== frame.seq) {
+        state.lastFramePerfSeq = frame.seq;
+        var startedAt = state.confirmed && state.confirmed.startedAt;
+        if (startedAt) recordPerf("firstFrameMs", perfNow() - startedAt);
+      }
       sendFrameAck(frame);
     } finally {
       if (decoded && typeof decoded.close === "function") {
@@ -2381,6 +2951,7 @@
 
   function init() {
     applyLabels();
+    try { window.__xgrassBrowserPerf = state.perf; } catch (error) { /* ignore */ }
     state.frameScheduler = Lib.createFrameScheduler({
       decode: decodeFrame,
       deliver: presentFrame,

@@ -60,7 +60,8 @@ fn start_fixture_server() -> (u16, std::thread::JoinHandle<()>) {
 </body></html>"#
             } else if path.starts_with("/page2") {
                 r#"<!doctype html><html><head><meta charset="utf-8"><title>page2</title></head>
-<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">PAGE2-CONTENT</h1></body></html>"#
+<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">PAGE2-CONTENT</h1>
+<input id="q2" oninput="document.title='p2:'+this.value" style="position:fixed;left:10px;top:70px;width:300px;height:40px;font-size:18px" /></body></html>"#
             } else if path.starts_with("/popup") {
                 let kind = path
                     .split("kind=")
@@ -71,7 +72,8 @@ fn start_fixture_server() -> (u16, std::thread::JoinHandle<()>) {
                     .unwrap_or("unknown");
                 let body = format!(
                     r#"<!doctype html><html><head><meta charset="utf-8"><title>popup-{kind}</title></head>
-<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">POPUP-{kind}</h1></body></html>"#
+<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">POPUP-{kind}</h1>
+<button id="closeself" style="position:fixed;left:10px;top:70px;width:180px;height:40px" onclick="window.close()">close</button></body></html>"#
                 );
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -101,6 +103,30 @@ fn start_fixture_server() -> (u16, std::thread::JoinHandle<()>) {
         }
     });
     (port, handle)
+}
+
+async fn pointer_with_seq(
+    tx: tokio::sync::mpsc::Sender<Value>,
+    seq: u64,
+    x: f64,
+    y: f64,
+) {
+    for (event, button) in [
+        ("mouseMoved", "none"),
+        ("mousePressed", "left"),
+        ("mouseReleased", "left"),
+    ] {
+        tx.send(json!({
+            "type": "pointer",
+            "event": event,
+            "x": x,
+            "y": y,
+            "button": button,
+            "seq": seq,
+        }))
+        .await
+        .unwrap();
+    }
 }
 
 async fn next_event(
@@ -398,6 +424,37 @@ async fn real_local_engine_adopts_popups_and_keeps_same_tab_subscription() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
+    // A real native target teardown (window.close()) shares the close
+    // completion path with DELETE and releases the child without host.delete.
+    click(&input_tx, seq, &tab_id, 100.0, 180.0).await;
+    let opened = next_event(
+        &mut out_rx,
+        |v| v["type"] == "tabOpened" && v["openerTabId"] == tab_id.as_str(),
+        Duration::from_secs(15),
+    )
+    .await;
+    let native_child = opened["tabId"].as_str().unwrap().to_string();
+    let native_child_seq = subscribe_tab(&input_tx, &mut out_rx, &native_child).await;
+    click(&input_tx, native_child_seq, &native_child, 100.0, 90.0).await;
+    let closed_native = next_event(
+        &mut out_rx,
+        |v| v["type"] == "closed" && v["tabId"] == native_child.as_str(),
+        Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(closed_native["tabId"], native_child);
+    let listed = host.list_tabs("release:browser").await.unwrap();
+    assert!(
+        listed["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tab| tab["id"] != native_child.as_str()),
+        "native-closed popup must disappear from the list: {listed}"
+    );
+    let parent_seq = subscribe_tab(&input_tx, &mut out_rx, &tab_id).await;
+    assert!(parent_seq > 0);
+
     drop(input_tx);
     host.shutdown_async().await;
     let _ = std::fs::remove_dir_all(root);
@@ -617,12 +674,27 @@ async fn run_engine_flow(headless: bool) {
     );
     println!("button click updated title");
 
-    // Dual-tab: switching streams the second tab, then the first still frames.
+    // Dual-tab on the existing instance: the CDP port must stay the same,
+    // proving the second create reused the running process.
+    let port_before = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
+        .expect("devtools port file")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
     println!("creating second tab");
+    let page2_url = format!("http://127.0.0.1:{port}/page2");
     let tab_b = host
-        .create_tab("release:browser", json!({}))
+        .create_tab("release:browser", json!({ "url": page2_url }))
         .await
         .expect("create second tab");
+    let port_after = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
+        .expect("devtools port file")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(port_before, port_after, "new tab reuses the existing browser instance");
     let tab_b_id = tab_b["id"].as_str().unwrap().to_string();
     assert_ne!(tab_id, tab_b_id);
     input_tx
@@ -637,6 +709,7 @@ async fn run_engine_flow(headless: bool) {
     )
     .await;
     assert_eq!(sub_b["tabId"], tab_b_id);
+    let seq_b = sub_b["seq"].as_u64().unwrap();
     println!("waiting for second-tab frame");
     let frame_b = next_event(
         &mut out_rx,
@@ -650,6 +723,47 @@ async fn run_engine_flow(headless: bool) {
             .is_some_and(|data| !data.is_empty()),
         "second tab should stream frames after switch"
     );
+    for _ in 0..50 {
+        let listed = host.list_tabs("release:browser").await.expect("list tabs");
+        if listed["tabs"].as_array().is_some_and(|tabs| {
+            tabs.iter()
+                .any(|tab| tab["id"] == tab_b_id.as_str() && tab["title"] == "page2")
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Input must stay bound to the active tab: typing on B never changes A.
+    pointer_with_seq(input_tx.clone(), seq_b, 100.0, 90.0).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    input_tx
+        .send(json!({ "type": "text", "text": "B页", "seq": seq_b, "tabId": tab_b_id }))
+        .await
+        .unwrap();
+    let mut b_typed = false;
+    for _ in 0..50 {
+        let listed = host.list_tabs("release:browser").await.expect("list tabs");
+        let tabs = listed["tabs"].as_array().cloned().unwrap_or_default();
+        let b_title = tabs
+            .iter()
+            .find(|tab| tab["id"] == tab_b_id.as_str())
+            .and_then(|tab| tab["title"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let a_title = tabs
+            .iter()
+            .find(|tab| tab["id"] == tab_id.as_str())
+            .and_then(|tab| tab["title"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        if b_title == "p2:B页" {
+            assert_eq!(a_title, "done:你好Xgrass", "input on B must not leak to A");
+            b_typed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(b_typed, "typing on B should update only B's title");
     println!("second tab framed; switching back");
     input_tx
         .send(
@@ -664,6 +778,10 @@ async fn run_engine_flow(headless: bool) {
     )
     .await;
     let seq_before_resize = sub_a["seq"].as_u64().unwrap();
+    assert!(
+        seq_before_resize > seq_b,
+        "subscription sequence must advance across tab switches"
+    );
     let frame_a = next_event(
         &mut out_rx,
         |v| v["type"] == "frame" && v["tabId"] == tab_id.as_str(),
@@ -676,7 +794,38 @@ async fn run_engine_flow(headless: bool) {
             .is_some_and(|data| !data.is_empty()),
         "first tab should keep streaming after switching back"
     );
-    println!("first tab framed after switch; closing second tab");
+    // And input to the restored foreground page stays on A.
+    pointer_with_seq(input_tx.clone(), seq_before_resize, 100.0, 90.0).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    input_tx
+        .send(json!({ "type": "text", "text": "A页", "seq": seq_before_resize, "tabId": tab_id }))
+        .await
+        .unwrap();
+    let mut a_typed = false;
+    for _ in 0..50 {
+        let listed = host.list_tabs("release:browser").await.expect("list tabs");
+        let tabs = listed["tabs"].as_array().cloned().unwrap_or_default();
+        let a_title = tabs
+            .iter()
+            .find(|tab| tab["id"] == tab_id.as_str())
+            .and_then(|tab| tab["title"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let b_title = tabs
+            .iter()
+            .find(|tab| tab["id"] == tab_b_id.as_str())
+            .and_then(|tab| tab["title"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        if a_title.starts_with("typed:") && a_title.contains("A页") {
+            assert_eq!(b_title, "p2:B页", "input on A must not leak to B");
+            a_typed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(a_typed, "typing on A should update only A's title");
+    println!("first tab framed after switch; closing background second tab");
     host.delete_tab("release:browser", &tab_b_id)
         .await
         .expect("close second tab");
@@ -781,12 +930,15 @@ async fn run_engine_flow(headless: bool) {
         "new input after stale rejection must apply"
     );
 
-    // Close the tab and observe the closed notification; the user instance
-    // stops when its last tab closes.
+    // Close the last tab and immediately reopen. DELETE must not wait for the
+    // stopped process; a headless user instance can reuse its short idle grace.
     println!("closing first tab");
+    let delete_started = std::time::Instant::now();
     host.delete_tab("release:browser", &tab_id)
         .await
         .expect("close tab");
+    let delete_ms = delete_started.elapsed().as_millis();
+    println!("last-page DELETE returned in {delete_ms}ms");
     let closed = next_event(
         &mut out_rx,
         |v| v["type"] == "closed" && v["tabId"] == tab_id.as_str(),
@@ -795,6 +947,7 @@ async fn run_engine_flow(headless: bool) {
     .await;
     assert_eq!(closed["tabId"], tab_id);
     // A new tab on the same connection must not reuse a cleared-slot sequence.
+    let reopen_started = std::time::Instant::now();
     let tab_c = host
         .create_tab(
             "release:browser",
@@ -802,6 +955,20 @@ async fn run_engine_flow(headless: bool) {
         )
         .await
         .expect("create replacement tab");
+    let reopen_ms = reopen_started.elapsed().as_millis();
+    println!("immediate reopen create in {reopen_ms}ms");
+    if headless {
+        let reopen_port = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
+            .expect("devtools port file after reopen")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            reopen_port, port_before,
+            "headless immediate reopen should reuse the idle-grace instance"
+        );
+    }
     let tab_c_id = tab_c["id"].as_str().unwrap().to_string();
     input_tx
         .send(json!({ "type": "subscribe", "tabId": tab_c_id, "width": 800, "height": 600, "dpr": 1 }))

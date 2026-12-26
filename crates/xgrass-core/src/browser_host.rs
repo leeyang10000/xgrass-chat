@@ -44,6 +44,11 @@ const MAX_WS_PAYLOAD: usize = 32 * 1024;
 const MAX_TEXT_INPUT: usize = 8192;
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(12);
+const TARGET_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short cancellable grace before a headless user instance is reclaimed. A
+/// quick reopen reuses the process instead of paying a cold start, while
+/// shutdown/revocation still waits for full cleanup.
+const USER_IDLE_GRACE: Duration = Duration::from_millis(1500);
 
 pub(crate) const BROWSER_MCP_TOOLS: [&str; 8] = [
     "create",
@@ -287,6 +292,9 @@ struct Instance {
     profile_dir: PathBuf,
     temp_profile: bool,
     stopping: AtomicBool,
+    /// Serializes concurrent stop calls so shutdown waits for an in-flight
+    /// background reclaim instead of returning before the process exits.
+    stop_lock: AsyncMutex<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +349,7 @@ struct TabRecord {
     last_ref_seq: u64,
     opener_id: Option<String>,
     main_frame_id: Option<String>,
+    client_request_id: Option<String>,
 }
 
 impl TabRecord {
@@ -353,6 +362,7 @@ impl TabRecord {
             "title": self.title,
             "url": self.url,
             "openerTabId": self.opener_id,
+            "clientRequestId": self.client_request_id,
             "active": false,
         })
     }
@@ -389,15 +399,55 @@ struct HostState {
     instances: HashMap<InstanceKind, Arc<Instance>>,
     tabs: HashMap<String, TabRecord>,
     worker_tasks: HashMap<i64, WorkerTaskState>,
+    /// Monotonic list revision included in HTTP lists and stream pushes so the
+    /// UI can drop stale `tabs` snapshots.
+    tabs_revision: u64,
     /// Targets currently being attached/registered (`(instance, targetId)`).
     registering_targets: HashSet<(InstanceKind, String)>,
     /// Targets destroyed while registration was in progress, so a late
     /// attach cannot write a ghost tab.
     destroyed_targets: HashSet<(InstanceKind, String)>,
+    /// Targets with an in-flight close (`(instance, targetId) -> tabId`).
+    closing_targets: HashMap<(InstanceKind, String), String>,
+    /// Tabs currently inside `create_tab_inner` per instance, so idle reclaim
+    /// never stops an instance an in-progress creation is about to use.
+    pending_creates: HashMap<InstanceKind, usize>,
+    /// Cancellation token for background idle reclaim tasks per instance.
+    idle_reclaim_tokens: HashMap<InstanceKind, u64>,
+    /// Instances already removed from `instances` whose process is still being
+    /// stopped in the background; shutdown waits for these too.
+    stopping_instances: Vec<Arc<Instance>>,
     /// Popup adoption tasks already in flight for a target.
     pending_adoptions: HashSet<(InstanceKind, String)>,
     /// Recent `Page.windowOpen` calls used to attribute `noopener` popups.
     window_open_hints: VecDeque<WindowOpenHint>,
+}
+
+fn note_tabs_changed(state: &mut HostState) {
+    state.tabs_revision = state.tabs_revision.wrapping_add(1).max(1);
+}
+
+fn bump_idle_token(state: &mut HostState, kind: InstanceKind) -> u64 {
+    let token = state.idle_reclaim_tokens.entry(kind).or_insert(0);
+    *token = token.wrapping_add(1).max(1);
+    *token
+}
+
+fn register_stopping_instance(state: &mut HostState, instance: &Arc<Instance>) {
+    if !state
+        .stopping_instances
+        .iter()
+        .any(|existing| Arc::ptr_eq(existing, instance))
+    {
+        state.stopping_instances.push(instance.clone());
+    }
+}
+
+fn unregister_stopping_instance(inner: &Arc<HostInner>, instance: &Arc<Instance>) {
+    let mut state = inner.state.lock().expect("host state");
+    state
+        .stopping_instances
+        .retain(|existing| !Arc::ptr_eq(existing, instance));
 }
 
 pub(crate) struct HostInner {
@@ -451,8 +501,13 @@ impl BrowserHost {
                 instances: HashMap::new(),
                 tabs: HashMap::new(),
                 worker_tasks: HashMap::new(),
+                tabs_revision: 0,
                 registering_targets: HashSet::new(),
                 destroyed_targets: HashSet::new(),
+                closing_targets: HashMap::new(),
+                pending_creates: HashMap::new(),
+                idle_reclaim_tokens: HashMap::new(),
+                stopping_instances: Vec::new(),
                 pending_adoptions: HashSet::new(),
                 window_open_hints: VecDeque::new(),
             }),
@@ -572,15 +627,18 @@ impl BrowserHost {
         }
         let lock = launch_lock(&self.inner, InstanceKind::Worker);
         let _guard = lock.lock().await;
-        let instance = self
-            .inner
-            .state
-            .lock()
-            .expect("host state")
-            .instances
-            .remove(&InstanceKind::Worker);
+        let instance = {
+            let mut state = self.inner.state.lock().expect("host state");
+            let instance = state.instances.remove(&InstanceKind::Worker);
+            bump_idle_token(&mut state, InstanceKind::Worker);
+            if let Some(instance) = &instance {
+                register_stopping_instance(&mut state, instance);
+            }
+            instance
+        };
         if let Some(instance) = instance {
-            stop_instance(instance).await;
+            stop_instance(instance.clone()).await;
+            unregister_stopping_instance(&self.inner, &instance);
         }
         let _ = target;
         Ok(())
@@ -618,15 +676,18 @@ impl BrowserHost {
         }
         let lock = launch_lock(&self.inner, InstanceKind::Worker);
         let _guard = lock.lock().await;
-        let instance = self
-            .inner
-            .state
-            .lock()
-            .expect("host state")
-            .instances
-            .remove(&InstanceKind::Worker);
+        let instance = {
+            let mut state = self.inner.state.lock().expect("host state");
+            let instance = state.instances.remove(&InstanceKind::Worker);
+            bump_idle_token(&mut state, InstanceKind::Worker);
+            if let Some(instance) = &instance {
+                register_stopping_instance(&mut state, instance);
+            }
+            instance
+        };
         if let Some(instance) = instance {
-            stop_instance(instance).await;
+            stop_instance(instance.clone()).await;
+            unregister_stopping_instance(&self.inner, &instance);
         }
         let runtime = self.inner.data_dir.join("runtime");
         if let Ok(entries) = std::fs::read_dir(&runtime) {
@@ -703,6 +764,7 @@ impl AppBrowserHost for BrowserHost {
                         last_ref_seq: 0,
                         opener_id: tab.opener_id.clone(),
                         main_frame_id: tab.main_frame_id.clone(),
+                        client_request_id: tab.client_request_id.clone(),
                     })
                     .collect();
                 tabs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -712,7 +774,8 @@ impl AppBrowserHost for BrowserHost {
             for tab in tabs {
                 list.push(tab.json());
             }
-            Ok(json!({ "tabs": list }))
+            let revision = inner.state.lock().expect("host state").tabs_revision;
+            Ok(json!({ "tabs": list, "revision": revision }))
         })
     }
 
@@ -731,7 +794,23 @@ impl AppBrowserHost for BrowserHost {
             if let Some(url) = &url {
                 validate_navigation_url(url, None)?;
             }
-            create_tab_inner(&self.inner, TabOwner::User, url).await
+            let client_request_id = body
+                .get("clientRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 128
+                        && !value.chars().any(char::is_control)
+                })
+                .map(str::to_string);
+            create_tab_inner_with_request(
+                &self.inner,
+                TabOwner::User,
+                url,
+                client_request_id,
+            )
+            .await
         })
     }
 
@@ -997,10 +1076,13 @@ async fn ensure_instance(
     inner: &Arc<HostInner>,
     kind: InstanceKind,
 ) -> Result<Arc<Instance>, AppError> {
+    let started = Instant::now();
     let settings = inner.settings.read().expect("settings lock").clone();
     let desired = desired_config(&inner.data_dir, &settings, kind)?;
     let lock = launch_lock(inner, kind);
+    let lock_wait = Instant::now();
     let _guard = lock.lock().await;
+    let launch_lock_ms = lock_wait.elapsed().as_millis() as u64;
     let existing = inner
         .state
         .lock()
@@ -1022,9 +1104,21 @@ async fn ensure_instance(
                 "browser path, headless mode or persistence changed while tabs are open; restart Xgrass or close Browser to apply",
             ));
         }
+        info!(
+            instance = kind.as_str(),
+            launch_lock_ms,
+            ensure_ms = started.elapsed().as_millis() as u64,
+            "browser instance reused"
+        );
         return Ok(instance);
     }
     let instance = launch_instance(inner, kind, desired).await?;
+    info!(
+        instance = kind.as_str(),
+        launch_lock_ms,
+        ensure_ms = started.elapsed().as_millis() as u64,
+        "browser instance ensured"
+    );
     Ok(instance)
 }
 
@@ -1222,13 +1316,14 @@ async fn launch_instance(
         profile_dir: config.profile_dir.clone(),
         temp_profile: config.temp_profile,
         stopping: AtomicBool::new(false),
+        stop_lock: AsyncMutex::new(()),
     });
-    inner
-        .state
-        .lock()
-        .expect("host state")
-        .instances
-        .insert(kind, instance.clone());
+    {
+        let mut state = inner.state.lock().expect("host state");
+        state.instances.insert(kind, instance.clone());
+        let token = bump_idle_token(&mut state, kind);
+        let _ = token;
+    }
     info!(
         instance = kind.as_str(),
         pid,
@@ -1240,6 +1335,14 @@ async fn launch_instance(
 }
 
 async fn stop_instance(instance: Arc<Instance>) {
+    stop_instance_with_files(instance, true).await;
+}
+
+async fn stop_instance_with_files(instance: Arc<Instance>, cleanup_files: bool) {
+    let started = Instant::now();
+    // Wait for any concurrent stop/reclaim of this same instance to finish so
+    // shutdown and worker cleanup observe the child process actually gone.
+    let _serialize = instance.stop_lock.lock().await;
     if instance.stopping.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -1267,14 +1370,18 @@ async fn stop_instance(instance: Arc<Instance>) {
         }
     }
     drop(child_slot);
-    let _ = std::fs::remove_file(&instance.lock_path);
-    let _ = std::fs::remove_file(instance.profile_dir.join("DevToolsActivePort"));
-    if instance.temp_profile && instance.profile_dir.exists() {
-        let _ = std::fs::remove_dir_all(&instance.profile_dir);
+    if cleanup_files {
+        let _ = std::fs::remove_file(&instance.lock_path);
+        let _ = std::fs::remove_file(instance.profile_dir.join("DevToolsActivePort"));
+        if instance.temp_profile && instance.profile_dir.exists() {
+            let _ = std::fs::remove_dir_all(&instance.profile_dir);
+        }
     }
     info!(
         instance = instance.kind.as_str(),
         pid = instance.pid,
+        stop_ms = started.elapsed().as_millis() as u64,
+        cleanup_files,
         "browser instance stopped"
     );
 }
@@ -1285,16 +1392,25 @@ fn remove_instance_and_tabs(inner: &Arc<HostInner>, kind: InstanceKind) {
     {
         let mut state = inner.state.lock().expect("host state");
         removed_instance = state.instances.remove(&kind);
-        let ids: Vec<String> = state
+        let mut ids: Vec<String> = state
             .tabs
             .iter()
             .filter(|(_, tab)| tab.instance == kind)
             .map(|(id, _)| id.clone())
             .collect();
+        for (key, tab_id) in state.closing_targets.iter() {
+            if key.0 == kind && !ids.contains(tab_id) {
+                ids.push(tab_id.clone());
+            }
+        }
         closed_tabs = ids.clone();
         for id in &ids {
             state.tabs.remove(id);
         }
+        if !closed_tabs.is_empty() {
+            note_tabs_changed(&mut state);
+        }
+        bump_idle_token(&mut state, kind);
         if kind == InstanceKind::Worker {
             for task in state.worker_tasks.values_mut() {
                 task.context_id = None;
@@ -1302,18 +1418,42 @@ fn remove_instance_and_tabs(inner: &Arc<HostInner>, kind: InstanceKind) {
         }
         state.registering_targets.retain(|(k, _)| *k != kind);
         state.destroyed_targets.retain(|(k, _)| *k != kind);
+        state.closing_targets.retain(|(k, _), _| *k != kind);
         state.pending_adoptions.retain(|(k, _)| *k != kind);
         state.window_open_hints.retain(|hint| hint.instance != kind);
     }
     if let Some(instance) = removed_instance {
+        {
+            let mut state = inner.state.lock().expect("host state");
+            register_stopping_instance(&mut state, &instance);
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { stop_instance(instance).await });
+            let task_inner = inner.clone();
+            handle.spawn(async move {
+                stop_stale_instance(task_inner, kind, instance).await;
+            });
         }
     }
     for id in closed_tabs {
         let _ = inner.host_events.send(HostEvent::TabClosed(id));
     }
     let _ = inner.host_events.send(HostEvent::TabsChanged);
+}
+
+/// Stop an instance that has already been removed from `state.instances`.
+/// Runs under the launch lock and only removes shared lock/profile paths when
+/// no newer instance owns the slot, so a racing relaunch is never clobbered.
+async fn stop_stale_instance(inner: Arc<HostInner>, kind: InstanceKind, instance: Arc<Instance>) {
+    let lock = launch_lock(&inner, kind);
+    let _guard = lock.lock().await;
+    let has_newer = inner
+        .state
+        .lock()
+        .expect("host state")
+        .instances
+        .contains_key(&kind);
+    stop_instance_with_files(instance.clone(), !has_newer).await;
+    unregister_stopping_instance(&inner, &instance);
 }
 
 fn check_instances_health(inner: &Arc<HostInner>) -> Result<(), AppError> {
@@ -1456,6 +1596,9 @@ fn try_claim_target(
 ) -> TargetClaim {
     let key = (instance, target_id.to_string());
     let mut state = inner.state.lock().expect("host state");
+    if state.closing_targets.contains_key(&key) {
+        return TargetClaim::Busy;
+    }
     if let Some(tab) = state
         .tabs
         .values()
@@ -1487,6 +1630,7 @@ struct RegistrationSpec {
     notify_opened: bool,
     user_gesture: bool,
     expected_generation: u64,
+    client_request_id: Option<String>,
 }
 
 /// Shared target registration: attach (flattened), enable Page, refresh the
@@ -1500,6 +1644,7 @@ async fn finish_target_registration(
     spec: RegistrationSpec,
 ) -> Result<TabRecord, AppError> {
     let key = (instance_kind, target_id.to_string());
+    let started = Instant::now();
     let attached = match instance
         .cdp
         .call(
@@ -1529,20 +1674,25 @@ async fn finish_target_registration(
             "browser returned no session id",
         ));
     };
-    let _ = instance
+    // Page.enable and Target.getTargetInfo are independent; run them in
+    // parallel so a new tab does not pay two sequential CDP round trips.
+    let parallel_started = Instant::now();
+    let page_enable = instance
         .cdp
-        .call(Some(&session_id), "Page.enable", json!({}))
-        .await;
-    let info = instance
-        .cdp
-        .call(
-            None,
-            "Target.getTargetInfo",
-            json!({ "targetId": target_id }),
-        )
-        .await
-        .ok();
+        .call(Some(&session_id), "Page.enable", json!({}));
+    let target_info_call = instance.cdp.call(
+        None,
+        "Target.getTargetInfo",
+        json!({ "targetId": target_id }),
+    );
+    let (page_enable_result, target_info_result) = tokio::join!(page_enable, target_info_call);
+    let _ = page_enable_result;
+    let info = target_info_result.ok();
     let target_info = info.as_ref().and_then(|value| value.get("targetInfo"));
+    let confirmed_target = target_info
+        .and_then(|info| info.get("targetId"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| id == target_id);
     let refreshed_url = target_info
         .and_then(|info| info.get("url"))
         .and_then(Value::as_str)
@@ -1551,18 +1701,25 @@ async fn finish_target_registration(
         .and_then(|info| info.get("title"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let still_exists = instance
-        .cdp
-        .call(None, "Target.getTargets", json!({}))
-        .await
-        .ok()
-        .and_then(|value| value.get("targetInfos").cloned())
-        .and_then(|value| value.as_array().cloned())
-        .is_some_and(|infos| {
-            infos
-                .iter()
-                .any(|info| info.get("targetId").and_then(Value::as_str) == Some(target_id))
-        });
+    let parallel_ms = parallel_started.elapsed().as_millis() as u64;
+    // A targeted query that returned this target is authoritative; only fall
+    // back to the full target list when it failed or returned something else.
+    let still_exists = if confirmed_target {
+        true
+    } else {
+        instance
+            .cdp
+            .call(None, "Target.getTargets", json!({}))
+            .await
+            .ok()
+            .and_then(|value| value.get("targetInfos").cloned())
+            .and_then(|value| value.as_array().cloned())
+            .is_some_and(|infos| {
+                infos
+                    .iter()
+                    .any(|info| info.get("targetId").and_then(Value::as_str) == Some(target_id))
+            })
+    };
     if !still_exists {
         release_target_claim(inner, instance_kind, target_id);
         return Err(AppError::new(
@@ -1600,6 +1757,7 @@ async fn finish_target_registration(
         last_ref_seq: 0,
         opener_id: spec.opener_id.clone(),
         main_frame_id: None,
+        client_request_id: spec.client_request_id.clone(),
     };
     let inserted = {
         let mut state = inner.state.lock().expect("host state");
@@ -1618,6 +1776,7 @@ async fn finish_target_registration(
         let cancelled = state.app_generation != spec.expected_generation
             || !owner_valid
             || state.destroyed_targets.contains(&key)
+            || state.closing_targets.contains_key(&key)
             || state.tabs.values().any(|existing| {
                 existing.instance == instance_kind && existing.target_id == target_id
             });
@@ -1627,6 +1786,7 @@ async fn finish_target_registration(
             false
         } else {
             state.tabs.insert(tab_id.clone(), tab.clone());
+            note_tabs_changed(&mut state);
             state.registering_targets.remove(&key);
             state.destroyed_targets.remove(&key);
             true
@@ -1638,6 +1798,13 @@ async fn finish_target_registration(
             "browser tab was closed or revoked while attaching",
         ));
     }
+    info!(
+        target = target_id,
+        register_ms = started.elapsed().as_millis() as u64,
+        parallel_ms,
+        fallback_get_targets = !confirmed_target,
+        "browser target registered"
+    );
     let _ = inner.host_events.send(HostEvent::TabsChanged);
     if spec.notify_opened {
         let _ = inner.host_events.send(HostEvent::TabOpened {
@@ -1874,6 +2041,7 @@ async fn resolve_popup_spec(
                 notify_opened: true,
                 user_gesture,
                 expected_generation,
+                client_request_id: None,
             })
         }
         InstanceKind::Worker => {
@@ -1899,6 +2067,7 @@ async fn resolve_popup_spec(
                     notify_opened: true,
                     user_gesture: hint.as_ref().is_some_and(|hint| hint.user_gesture),
                     expected_generation,
+                    client_request_id: None,
                 });
             }
             let Some(context_id) = context_info else {
@@ -1928,6 +2097,7 @@ async fn resolve_popup_spec(
                 notify_opened: true,
                 user_gesture: false,
                 expected_generation,
+                client_request_id: None,
             })
         }
     }
@@ -1952,6 +2122,8 @@ fn schedule_adopt_target(inner: &Arc<HostInner>, instance_kind: InstanceKind, in
             .values()
             .any(|tab| tab.instance == instance_kind && tab.target_id == target_id)
             || state.registering_targets.contains(&key)
+            || state.closing_targets.contains_key(&key)
+            || state.destroyed_targets.contains(&key)
             || !state.pending_adoptions.insert(key.clone())
         {
             return;
@@ -2000,11 +2172,48 @@ fn schedule_adopt_target(inner: &Arc<HostInner>, instance_kind: InstanceKind, in
     });
 }
 
+struct CreateActivityGuard {
+    inner: Arc<HostInner>,
+    kind: InstanceKind,
+}
+
+impl Drop for CreateActivityGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().expect("host state");
+        if let Some(count) = state.pending_creates.get_mut(&self.kind) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.pending_creates.remove(&self.kind);
+            }
+        }
+    }
+}
+
+fn begin_create_activity(inner: &Arc<HostInner>, kind: InstanceKind) -> CreateActivityGuard {
+    let mut state = inner.state.lock().expect("host state");
+    *state.pending_creates.entry(kind).or_insert(0) += 1;
+    drop(state);
+    CreateActivityGuard {
+        inner: inner.clone(),
+        kind,
+    }
+}
+
 pub(crate) async fn create_tab_inner(
     inner: &Arc<HostInner>,
     owner: TabOwner,
     initial_url: Option<String>,
 ) -> Result<Value, AppError> {
+    create_tab_inner_with_request(inner, owner, initial_url, None).await
+}
+
+pub(crate) async fn create_tab_inner_with_request(
+    inner: &Arc<HostInner>,
+    owner: TabOwner,
+    initial_url: Option<String>,
+    client_request_id: Option<String>,
+) -> Result<Value, AppError> {
+    let started = Instant::now();
     check_instances_health(inner)?;
     let url = initial_url.unwrap_or_else(|| "about:blank".to_string());
     if url != "about:blank" {
@@ -2041,6 +2250,7 @@ pub(crate) async fn create_tab_inner(
             reserved = true;
         }
     }
+    let _create_activity = begin_create_activity(inner, kind);
     let instance = match ensure_instance(inner, kind).await {
         Ok(instance) => instance,
         Err(error) => {
@@ -2082,11 +2292,13 @@ pub(crate) async fn create_tab_inner(
     if let Some(context) = &context_id {
         create_params["browserContextId"] = json!(context);
     }
-    let created = match instance
+    let create_target_started = Instant::now();
+    let created_result = instance
         .cdp
         .call(None, "Target.createTarget", create_params)
-        .await
-    {
+        .await;
+    let create_target_ms = create_target_started.elapsed().as_millis() as u64;
+    let created = match created_result {
         Ok(created) => created,
         Err(error) => {
             if reserved {
@@ -2124,18 +2336,28 @@ pub(crate) async fn create_tab_inner(
         notify_opened: false,
         user_gesture: false,
         expected_generation,
+        client_request_id,
     };
     match register_target_with_retry(inner, kind, &instance, &target_id, spec).await {
-        Ok(tab) => Ok(json!({
-            "id": tab.id,
-            "owner": tab.owner.as_str(),
-            "controller": tab.controller.as_str(),
-            "taskId": tab.owner.task_id(),
-            "title": tab.title,
-            "url": tab.url,
-            "openerTabId": tab.opener_id,
-            "active": false,
-        })),
+        Ok(tab) => {
+            info!(
+                instance = kind.as_str(),
+                create_target_ms,
+                total_ms = started.elapsed().as_millis() as u64,
+                "browser tab created"
+            );
+            Ok(json!({
+                "id": tab.id,
+                "owner": tab.owner.as_str(),
+                "controller": tab.controller.as_str(),
+                "taskId": tab.owner.task_id(),
+                "title": tab.title,
+                "url": tab.url,
+                "openerTabId": tab.opener_id,
+                "clientRequestId": tab.client_request_id,
+                "active": false,
+            }))
+        }
         Err(error) => {
             release_target_claim(inner, kind, &target_id);
             let _ = instance
@@ -2157,11 +2379,59 @@ pub(crate) async fn create_tab_inner(
     }
 }
 
+/// Complete a close that was initiated by DELETE or observed through
+/// `Target.targetDestroyed`. Only the first caller removes the closing marker
+/// and emits the client notifications.
+fn finish_closing_target(
+    inner: &Arc<HostInner>,
+    instance_kind: InstanceKind,
+    target_id: &str,
+) -> bool {
+    let key = (instance_kind, target_id.to_string());
+    let removed = {
+        let mut state = inner.state.lock().expect("host state");
+        let tab_id = state.closing_targets.remove(&key);
+        state.registering_targets.remove(&key);
+        state.pending_adoptions.remove(&key);
+        if tab_id.is_some() {
+            note_tabs_changed(&mut state);
+        }
+        tab_id
+    };
+    if let Some(tab_id) = removed {
+        let _ = inner.host_events.send(HostEvent::TabClosed(tab_id));
+        let _ = inner.host_events.send(HostEvent::TabsChanged);
+        true
+    } else {
+        false
+    }
+}
+
+async fn target_is_alive(instance: &Arc<Instance>, target_id: &str) -> bool {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        instance
+            .cdp
+            .call(None, "Target.getTargetInfo", json!({ "targetId": target_id })),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value
+            .get("targetInfo")
+            .and_then(|info| info.get("targetId"))
+            .and_then(Value::as_str)
+            == Some(target_id),
+        _ => false,
+    }
+}
+
 pub(crate) async fn delete_tab_inner(
     inner: &Arc<HostInner>,
     tab_id: &str,
     required_owner: Option<TabOwner>,
 ) -> Result<Value, AppError> {
+    let close_started = Instant::now();
+    let key;
     let (tab, instance) = {
         let mut state = inner.state.lock().expect("host state");
         let Some(tab) = state.tabs.get(tab_id) else {
@@ -2173,48 +2443,194 @@ pub(crate) async fn delete_tab_inner(
             }
         }
         let tab = state.tabs.remove(tab_id).expect("tab checked");
+        let target_key = (tab.instance, tab.target_id.clone());
+        state
+            .closing_targets
+            .insert(target_key.clone(), tab.id.clone());
+        if state.registering_targets.contains(&target_key) {
+            state.destroyed_targets.insert(target_key.clone());
+        }
+        state.pending_adoptions.remove(&target_key);
+        bump_idle_token(&mut state, tab.instance);
+        note_tabs_changed(&mut state);
         let instance = state.instances.get(&tab.instance).cloned();
+        key = target_key;
         (tab, instance)
     };
-    if let Some(instance) = instance {
-        let _ = instance
-            .cdp
-            .call(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": tab.target_id }),
-            )
-            .await;
+    let mut close_error: Option<String> = None;
+    if let Some(instance) = &instance {
+        match tokio::time::timeout(
+            TARGET_CLOSE_TIMEOUT,
+            instance
+                .cdp
+                .call(None, "Target.closeTarget", json!({ "targetId": tab.target_id })),
+        )
+        .await
+        {
+            Ok(Ok(value)) => {
+                if value
+                    .get("success")
+                    .and_then(Value::as_bool)
+                    .is_some_and(|success| !success)
+                {
+                    close_error = Some("target reported close failure".into());
+                }
+            }
+            Ok(Err(error)) => close_error = Some(error.message),
+            Err(_) => close_error = Some("Target.closeTarget timed out".into()),
+        }
     }
-    let _ = inner.host_events.send(HostEvent::TabClosed(tab.id.clone()));
-    let _ = inner.host_events.send(HostEvent::TabsChanged);
+    if let Some(message) = close_error {
+        // Failure or timeout: query the target before deciding whether to
+        // restore the page. A targetDestroyed event may have already completed
+        // the close while we were waiting.
+        let alive = match &instance {
+            Some(instance) => target_is_alive(instance, &tab.target_id).await,
+            None => false,
+        };
+        let still_closing = {
+            let state = inner.state.lock().expect("host state");
+            state.closing_targets.contains_key(&key)
+        };
+        if !still_closing {
+            cleanup_idle_instance(inner, tab.instance).await;
+            return Ok(json!({ "closed": true, "id": tab.id }));
+        }
+        if alive {
+            let restored = {
+                let mut state = inner.state.lock().expect("host state");
+                let needs_restore = state.closing_targets.contains_key(&key)
+                    && !state.tabs.contains_key(&tab.id)
+                    && !state.destroyed_targets.contains(&key)
+                    && state
+                        .instances
+                        .get(&tab.instance)
+                        .is_some_and(|current| {
+                            instance
+                                .as_ref()
+                                .is_some_and(|expected| Arc::ptr_eq(current, expected))
+                        });
+                if needs_restore {
+                    state.closing_targets.remove(&key);
+                    state.tabs.insert(tab.id.clone(), tab.clone());
+                    state.destroyed_targets.remove(&key);
+                    note_tabs_changed(&mut state);
+                    true
+                } else {
+                    false
+                }
+            };
+            if restored {
+                let _ = inner.host_events.send(HostEvent::TabsChanged);
+                return Err(AppError::new(
+                    codes::SERVICE_FAILED,
+                    format!("close browser tab: {message}"),
+                ));
+            }
+        }
+    }
+    let notified = finish_closing_target(inner, tab.instance, &tab.target_id);
+    let _ = notified;
     cleanup_idle_instance(inner, tab.instance).await;
+    info!(
+        instance = tab.instance.as_str(),
+        close_ms = close_started.elapsed().as_millis() as u64,
+        "browser tab closed"
+    );
     Ok(json!({ "closed": true, "id": tab.id }))
 }
 
+fn instance_is_idle(state: &HostState, kind: InstanceKind) -> bool {
+    let has_tabs = state.tabs.values().any(|tab| tab.instance == kind);
+    match kind {
+        InstanceKind::User => !has_tabs,
+        InstanceKind::Worker => state.worker_tasks.is_empty() && !has_tabs,
+    }
+}
+
 async fn cleanup_idle_instance(inner: &Arc<HostInner>, kind: InstanceKind) {
-    let to_stop = {
+    schedule_idle_reclaim(inner, kind);
+}
+
+fn schedule_idle_reclaim(inner: &Arc<HostInner>, kind: InstanceKind) {
+    let (token, instance, generation, grace) = {
         let mut state = inner.state.lock().expect("host state");
-        let has_tabs = state.tabs.values().any(|tab| tab.instance == kind);
-        let stop = match kind {
-            InstanceKind::User => !has_tabs,
-            InstanceKind::Worker => state.worker_tasks.is_empty() && !has_tabs,
+        if !instance_is_idle(&state, kind) {
+            return;
+        }
+        let Some(instance) = state.instances.get(&kind).cloned() else {
+            return;
         };
-        if stop {
-            let instance = state.instances.remove(&kind);
-            if kind == InstanceKind::Worker {
-                for task in state.worker_tasks.values_mut() {
-                    task.context_id = None;
-                }
-            }
-            instance
+        // Any previously scheduled reclaim is superseded by this one.
+        let token = bump_idle_token(&mut state, kind);
+        let generation = state.app_generation;
+        let grace = if kind == InstanceKind::User && instance.config.headless {
+            Some(USER_IDLE_GRACE)
         } else {
             None
-        }
+        };
+        (token, instance, generation, grace)
     };
-    if let Some(instance) = to_stop {
-        stop_instance(instance).await;
-    }
+    let task_inner = inner.clone();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        if let Some(delay) = grace {
+            tokio::time::sleep(delay).await;
+        }
+        loop {
+            let lock = launch_lock(&task_inner, kind);
+            let guard = lock.lock().await;
+            enum Decision {
+                Stop,
+                WaitForCreate,
+                Abort,
+            }
+            let decision = {
+                let mut state = task_inner.state.lock().expect("host state");
+                let token_ok = state.idle_reclaim_tokens.get(&kind).copied() == Some(token);
+                let generation_ok = state.app_generation == generation;
+                let same_instance = state
+                    .instances
+                    .get(&kind)
+                    .is_some_and(|current| Arc::ptr_eq(current, &instance));
+                let creating = state.pending_creates.get(&kind).copied().unwrap_or(0) > 0;
+                if !token_ok || !generation_ok || !same_instance || !instance_is_idle(&state, kind) {
+                    Decision::Abort
+                } else if creating {
+                    Decision::WaitForCreate
+                } else {
+                    state.instances.remove(&kind);
+                    register_stopping_instance(&mut state, &instance);
+                    if kind == InstanceKind::Worker {
+                        for task in state.worker_tasks.values_mut() {
+                            task.context_id = None;
+                        }
+                    }
+                    Decision::Stop
+                }
+            };
+            match decision {
+                Decision::Abort => return,
+                Decision::WaitForCreate => {
+                    drop(guard);
+                    // An in-progress create will either add a tab (making this
+                    // reclaim stale) or fail; recheck shortly without stopping
+                    // the instance it is about to reuse.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Decision::Stop => {
+                    // Keep holding the launch lock while stopping so a new
+                    // launch cannot race the old lock-file/profile cleanup.
+                    stop_instance(instance.clone()).await;
+                    unregister_stopping_instance(&task_inner, &instance);
+                    drop(guard);
+                    return;
+                }
+            }
+        }
+    });
 }
 
 pub(crate) async fn release_worker_task(inner: &Arc<HostInner>, task_id: i64) {
@@ -2240,6 +2656,9 @@ pub(crate) async fn release_worker_task(inner: &Arc<HostInner>, task_id: i64) {
             .iter()
             .filter_map(|id| state.tabs.remove(id))
             .collect::<Vec<_>>();
+        if !removed_tabs.is_empty() {
+            note_tabs_changed(&mut state);
+        }
         context = removed_tabs.iter().find_map(|tab| tab.context_id.clone());
         instance = state.instances.get(&InstanceKind::Worker).cloned();
     }
@@ -2304,15 +2723,29 @@ async fn revoke_all(inner: &Arc<HostInner>) {
     let (tabs, instances) = {
         let mut state = inner.state.lock().expect("host state");
         state.app_generation = state.app_generation.wrapping_add(1).max(1);
+        if !state.tabs.is_empty() {
+            note_tabs_changed(&mut state);
+        }
         state.tabs.clear();
         state.worker_tasks.clear();
         state.registering_targets.clear();
         state.destroyed_targets.clear();
+        state.closing_targets.clear();
         state.pending_adoptions.clear();
         state.window_open_hints.clear();
+        let kinds: Vec<InstanceKind> = state.instances.keys().copied().collect();
+        for kind in kinds {
+            bump_idle_token(&mut state, kind);
+        }
+        state.idle_reclaim_tokens.clear();
         inner.consent.lock().expect("consent lock").clear();
         let tabs: Vec<TabRecord> = Vec::new();
-        let instances: Vec<Arc<Instance>> = state.instances.drain().map(|(_, i)| i).collect();
+        let mut instances: Vec<Arc<Instance>> = state.instances.drain().map(|(_, i)| i).collect();
+        for stopping in state.stopping_instances.drain(..) {
+            if !instances.iter().any(|existing| Arc::ptr_eq(existing, &stopping)) {
+                instances.push(stopping);
+            }
+        }
         (tabs, instances)
     };
     let _ = tabs;
@@ -2594,43 +3027,41 @@ async fn handle_global_event(inner: &Arc<HostInner>, event: CdpEvent) {
                 .get("targetId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let key = (event.instance, target_id.to_string());
+            let closing = {
+                let state = inner.state.lock().expect("host state");
+                state.closing_targets.contains_key(&key)
+            };
+            if closing {
+                // DELETE already removed the tab and is waiting on CDP; share
+                // one completion/notification path and stop or restore safely.
+                finish_closing_target(inner, event.instance, target_id);
+                cleanup_idle_instance(inner, event.instance).await;
+                return;
+            }
             let removed = {
                 let mut state = inner.state.lock().expect("host state");
-                let key = (event.instance, target_id.to_string());
                 if state.registering_targets.contains(&key) {
-                    state.destroyed_targets.insert(key);
+                    state.destroyed_targets.insert(key.clone());
                 }
-                state
-                    .pending_adoptions
-                    .remove(&(event.instance, target_id.to_string()));
+                state.pending_adoptions.remove(&key);
                 let id = state
                     .tabs
                     .iter()
                     .find(|(_, tab)| tab.instance == event.instance && tab.target_id == target_id)
                     .map(|(id, _)| id.clone());
-                id.and_then(|id| state.tabs.remove(&id))
+                let removed = id.and_then(|id| state.tabs.remove(&id));
+                if removed.is_some() {
+                    note_tabs_changed(&mut state);
+                }
+                removed
             };
             if let Some(tab) = removed {
                 let _ = inner.host_events.send(HostEvent::TabClosed(tab.id));
                 let _ = inner.host_events.send(HostEvent::TabsChanged);
-                if tab.instance == InstanceKind::User {
-                    // User closed the tab from the real window (headed mode).
-                    let should_stop = {
-                        let mut state = inner.state.lock().expect("host state");
-                        if state
-                            .tabs
-                            .values()
-                            .any(|tab| tab.instance == InstanceKind::User)
-                        {
-                            None
-                        } else {
-                            state.instances.remove(&InstanceKind::User)
-                        }
-                    };
-                    if let Some(instance) = should_stop {
-                        tokio::spawn(async move { stop_instance(instance).await });
-                    }
-                }
+                // User closed the tab from the real window (headed mode) or a
+                // worker target vanished; share the identity-checked reclaim.
+                cleanup_idle_instance(inner, tab.instance).await;
             }
         }
         _ => {}
@@ -3569,13 +4000,20 @@ async fn send_event(outbound: &mpsc::Sender<Value>, value: Value) {
 }
 
 async fn send_tabs(inner: &Arc<HostInner>, outbound: &mpsc::Sender<Value>) {
-    let tabs: Vec<Value> = {
+    let (tabs, revision): (Vec<Value>, u64) = {
         let state = inner.state.lock().expect("host state");
         let mut tabs: Vec<&TabRecord> = state.tabs.values().collect();
         tabs.sort_by(|a, b| a.id.cmp(&b.id));
-        tabs.into_iter().map(TabRecord::json).collect()
+        (
+            tabs.into_iter().map(TabRecord::json).collect(),
+            state.tabs_revision,
+        )
     };
-    send_event(outbound, json!({ "type": "tabs", "tabs": tabs })).await;
+    send_event(
+        outbound,
+        json!({ "type": "tabs", "tabs": tabs, "revision": revision }),
+    )
+    .await;
 }
 
 async fn start_screencast(
@@ -3588,12 +4026,34 @@ async fn start_screencast(
     quality: QualityPreset,
     profile: CaptureProfile,
 ) -> Result<(), CdpError> {
-    // Restarting (resize / reselect / adaptive quality) must stop the previous
-    // screencast first; a second Page.startScreencast while active is rejected.
-    let _ = instance
-        .cdp
-        .call(Some(session), "Page.stopScreencast", json!({}))
-        .await;
+    start_screencast_with_stop(
+        instance, session, target_id, width, height, dpr, quality, profile, true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_screencast_with_stop(
+    instance: &Arc<Instance>,
+    session: &str,
+    target_id: &str,
+    width: f64,
+    height: f64,
+    dpr: f64,
+    quality: QualityPreset,
+    profile: CaptureProfile,
+    stop_first: bool,
+) -> Result<(), CdpError> {
+    let started = Instant::now();
+    // Restarting the same session (resize / quality / adaptive profile) must
+    // stop the previous screencast first. A caller that already stopped the
+    // previous session (tab switch) can skip this definite no-op.
+    if stop_first {
+        let _ = instance
+            .cdp
+            .call(Some(session), "Page.stopScreencast", json!({}))
+            .await;
+    }
     let _ = instance
         .cdp
         .call(
@@ -3636,6 +4096,13 @@ async fn start_screencast(
         )
         .await
         .map(|_| ())
+        .inspect(|_| {
+            info!(
+                screencast_ms = started.elapsed().as_millis() as u64,
+                stop_first,
+                "screencast started"
+            );
+        })
 }
 
 fn frame_metadata(raw: Option<&Value>, width: f64, height: f64, dpr: f64) -> Value {
@@ -3924,27 +4391,27 @@ async fn commit_desired_switch(
         (tab_valid, state.instances.get(&desired.instance).cloned())
     };
     if !tab_valid {
-        send_event(
-            outbound,
-            json!({
-                "type": "error",
-                "code": "TAB_NOT_FOUND",
-                "message": "browser tab not found",
-            }),
-        )
-        .await;
+        let mut error = json!({
+            "type": "error",
+            "code": "TAB_NOT_FOUND",
+            "message": "browser tab not found",
+        });
+        if let Some(request_id) = desired.request_id.as_deref() {
+            error["requestId"] = json!(request_id);
+        }
+        send_event(outbound, error).await;
         return;
     }
     let Some(instance) = instance else {
-        send_event(
-            outbound,
-            json!({
-                "type": "error",
-                "code": "BROWSER_EXITED",
-                "message": "browser is not running",
-            }),
-        )
-        .await;
+        let mut error = json!({
+            "type": "error",
+            "code": "BROWSER_EXITED",
+            "message": "browser is not running",
+        });
+        if let Some(request_id) = desired.request_id.as_deref() {
+            error["requestId"] = json!(request_id);
+        }
+        send_event(outbound, error).await;
         return;
     };
     let prev_active = active_slot.lock().expect("active sub").clone();
@@ -3967,18 +4434,30 @@ async fn commit_desired_switch(
             return;
         }
     }
+    let switch_started = Instant::now();
     let next_seq = next_subscription_seq(seq_counter);
+    let prev_same_session = prev_active.as_ref().is_some_and(|prev| {
+        prev.instance == desired.instance && prev.session_id == desired.session_id
+    });
     if let Some(prev) = prev_active.as_ref() {
-        if let Some(prev_instance) = active_instance(inner, prev).await {
-            let _ = prev_instance
-                .cdp
-                .call(Some(&prev.session_id), "Page.stopScreencast", json!({}))
-                .await;
+        // Same-session restart stops inside start_screencast; a true tab
+        // switch stops the previous session once here.
+        if !prev_same_session {
+            if let Some(prev_instance) = active_instance(inner, prev).await {
+                let _ = prev_instance
+                    .cdp
+                    .call(Some(&prev.session_id), "Page.stopScreencast", json!({}))
+                    .await;
+            }
         }
     }
     frames.reset_subscription();
     let profile = frames.adaptive.profile();
-    if let Err(error) = start_screencast(
+    // Same-session restart (resize/quality) still stops inside start_screencast.
+    // First start and a switch onto a new session skip the extra stop: the new
+    // session is not capturing yet, and the previous session was already stopped.
+    let stop_first = prev_same_session;
+    if let Err(error) = start_screencast_with_stop(
         &instance,
         &desired.session_id,
         &desired.target_id,
@@ -3987,13 +4466,14 @@ async fn commit_desired_switch(
         desired.dpr,
         desired.quality,
         profile,
+        stop_first,
     )
     .await
     {
         let mut restored = false;
         if let Some(prev) = prev_active.as_ref() {
             if let Some(prev_instance) = active_instance(inner, prev).await {
-                restored = start_screencast(
+                restored = start_screencast_with_stop(
                     &prev_instance,
                     &prev.session_id,
                     &prev.target_id,
@@ -4002,6 +4482,7 @@ async fn commit_desired_switch(
                     prev.dpr,
                     prev.quality,
                     profile,
+                    prev_same_session,
                 )
                 .await
                 .is_ok();
@@ -4016,14 +4497,23 @@ async fn commit_desired_switch(
             "type": "error",
             "code": "BROWSER_STREAM_FAILED",
             "message": error.message,
-            "tabId": desired.tab_id,
+            "tabId": desired.tab_id.clone(),
         });
+        if let Some(request_id) = desired.request_id.as_deref() {
+            error_event["requestId"] = json!(request_id);
+        }
         if restored {
             error_event["restored"] = json!(true);
         }
         send_event(outbound, error_event).await;
         return;
     }
+    info!(
+        tab = desired.tab_id.as_str(),
+        switch_ms = switch_started.elapsed().as_millis() as u64,
+        skipped_stop = prev_active.is_some() && !prev_same_session,
+        "browser screencast switched"
+    );
     let visible = prev_active
         .as_ref()
         .filter(|prev| prev.tab_id == desired.tab_id)
@@ -4864,7 +5354,12 @@ async fn subscription_loop(
                             };
                             let desired = match desired {
                                 Ok(desired) => desired,
-                                Err(error) => {
+                                Err(mut error) => {
+                                    if let Some(request_id) = parse_request_id(&msg) {
+                                        if error.get("requestId").is_none() {
+                                            error["requestId"] = json!(request_id);
+                                        }
+                                    }
                                     send_event(&control_tx, error).await;
                                     continue;
                                 }
@@ -6905,6 +7400,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             profile_dir: profile_dir.clone(),
             temp_profile: false,
             stopping: AtomicBool::new(false),
+            stop_lock: AsyncMutex::new(()),
         });
         {
             let mut state = inner.state.lock().expect("host state");
@@ -6926,6 +7422,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
                     last_ref_seq: 0,
                     opener_id: None,
                     main_frame_id: None,
+                    client_request_id: None,
                 },
             );
         }
@@ -7063,6 +7560,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             last_ref_seq: 0,
             opener_id: None,
             main_frame_id: None,
+            client_request_id: None,
         };
         {
             let mut state = inner.state.lock().expect("host state");
@@ -7450,5 +7948,345 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         let wait_result = relay_frames.pump(&relay_active, &relay_tx, t0);
         assert!(!wait_result.sent);
         assert!(relay_frames.retry_at.is_some());
+    }
+
+    async fn fake_cdp_server(
+        reply: impl Fn(&str, &Value) -> Result<Value, Value> + Send + Sync + 'static,
+    ) -> (Arc<Cdp>, Arc<Mutex<Vec<String>>>) {
+        use futures::{SinkExt, StreamExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            let (mut sink, mut stream) = ws.split();
+            while let Some(Ok(message)) = stream.next().await {
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let id = value.get("id").cloned().unwrap_or(Value::Null);
+                let method = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let params = value.get("params").cloned().unwrap_or(Value::Null);
+                seen.lock().expect("methods").push(method.clone());
+                let response = match reply(&method, &params) {
+                    Ok(result) => json!({ "id": id, "result": result }),
+                    Err(error) => json!({ "id": id, "error": error }),
+                };
+                if sink
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        response.to_string().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (cdp_events, _) = broadcast::channel(16);
+        let cdp = Cdp::connect(
+            InstanceKind::User,
+            &format!("ws://127.0.0.1:{port}/"),
+            cdp_events,
+        )
+        .await
+        .expect("fake cdp");
+        (cdp, methods)
+    }
+
+    fn test_instance(
+        root: &Path,
+        kind: InstanceKind,
+        cdp: Arc<Cdp>,
+        headless: bool,
+    ) -> Arc<Instance> {
+        let profile_dir = root.join(format!("profile-{}", kind.as_str()));
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        Arc::new(Instance {
+            kind,
+            config: InstanceConfig {
+                headless,
+                executable: BrowserExecutable {
+                    path: PathBuf::from("fake"),
+                    source: "explicit",
+                    brand: "chrome",
+                    channel: "stable".into(),
+                },
+                persist_login: true,
+                profile_dir,
+                temp_profile: false,
+            },
+            cdp,
+            child: AsyncMutex::new(None),
+            pid: 0,
+            lock_path: root.join(format!("browser-{}.lock", kind.as_str())),
+            profile_dir: root.join(format!("profile-{}", kind.as_str())),
+            temp_profile: false,
+            stopping: AtomicBool::new(false),
+            stop_lock: AsyncMutex::new(()),
+        })
+    }
+
+    fn test_tab(id: &str, target_id: &str) -> TabRecord {
+        TabRecord {
+            id: id.into(),
+            owner: TabOwner::User,
+            controller: TabController::User,
+            instance: InstanceKind::User,
+            context_id: None,
+            target_id: target_id.into(),
+            session_id: "session-a".into(),
+            url: "https://a.test/".into(),
+            title: "A".into(),
+            doc_version: 1,
+            refs: HashMap::new(),
+            last_ref_seq: 0,
+            opener_id: None,
+            main_frame_id: None,
+            client_request_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn target_close_failure_rechecks_liveness_and_restores_tab() {
+        let root = temp_dir("close-restore");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_reply = alive.clone();
+        let (cdp, _methods) = fake_cdp_server(move |method, _params| match method {
+            "Target.closeTarget" => {
+                if alive_reply.load(Ordering::SeqCst) {
+                    Err(json!({ "code": -32000, "message": "still alive" }))
+                } else {
+                    Ok(json!({ "success": true }))
+                }
+            }
+            "Target.getTargetInfo" => Ok(json!({
+                "targetInfo": {
+                    "targetId": "target-a",
+                    "url": "https://a.test/",
+                    "title": "A"
+                }
+            })),
+            "Page.stopScreencast" | "Browser.close" => Ok(json!({})),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let (events, _) = broadcast::channel::<ChatEvent>(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+        let mut host_rx = inner.host_events.subscribe();
+        {
+            let mut state = inner.state.lock().expect("host state");
+            state.instances.insert(
+                InstanceKind::User,
+                test_instance(&root, InstanceKind::User, cdp, true),
+            );
+            state.tabs.insert("tab-a".into(), test_tab("tab-a", "target-a"));
+        }
+        let error = delete_tab_inner(&inner, "tab-a", None).await.unwrap_err();
+        assert_eq!(error.code, codes::SERVICE_FAILED);
+        assert!(error.message.contains("still alive"));
+        {
+            let state = inner.state.lock().expect("host state");
+            assert!(state.tabs.contains_key("tab-a"), "still-alive tab restored");
+            assert!(state.closing_targets.is_empty());
+        }
+        let mut saw_tab_closed = false;
+        let mut saw_tabs_changed = false;
+        while let Ok(event) = host_rx.try_recv() {
+            match event {
+                HostEvent::TabClosed(_) => saw_tab_closed = true,
+                HostEvent::TabsChanged => saw_tabs_changed = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_tab_closed, "failed close must not emit closed");
+        assert!(saw_tabs_changed, "restored tab refreshes the list");
+
+        alive.store(false, Ordering::SeqCst);
+        delete_tab_inner(&inner, "tab-a", None).await.unwrap();
+        {
+            let state = inner.state.lock().expect("host state");
+            assert!(!state.tabs.contains_key("tab-a"));
+            assert!(state.closing_targets.is_empty());
+        }
+        host.shutdown_async().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn target_registration_parallel_enable_and_info_skips_get_targets() {
+        let root = temp_dir("parallel-register");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (cdp, methods) = fake_cdp_server(|method, params| match method {
+            "Target.attachToTarget" => Ok(json!({ "sessionId": "session-a" })),
+            "Page.enable" => Ok(json!({})),
+            "Target.getTargetInfo" => {
+                if params.get("targetId").and_then(Value::as_str) == Some("target-a") {
+                    Ok(json!({
+                        "targetInfo": {
+                            "targetId": "target-a",
+                            "url": "https://p.test/",
+                            "title": "P"
+                        }
+                    }))
+                } else {
+                    Err(json!({ "code": -32602, "message": "no such target" }))
+                }
+            }
+            "Target.getTargets" => Ok(json!({
+                "targetInfos": [{ "targetId": "target-b" }]
+            })),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let (events, _) = broadcast::channel::<ChatEvent>(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+        let instance = test_instance(&root, InstanceKind::User, cdp, true);
+        let generation = {
+            let mut state = inner.state.lock().expect("host state");
+            state
+                .instances
+                .insert(InstanceKind::User, instance.clone());
+            state.app_generation
+        };
+        assert!(matches!(
+            try_claim_target(&inner, InstanceKind::User, "target-a"),
+            TargetClaim::Claimed
+        ));
+        let spec = RegistrationSpec {
+            owner: TabOwner::User,
+            controller: TabController::User,
+            context_id: None,
+            initial_url: "https://p.test/".into(),
+            initial_title: "P".into(),
+            opener_id: None,
+            notify_opened: false,
+            user_gesture: false,
+            expected_generation: generation,
+            client_request_id: Some("pending:1".into()),
+        };
+        let tab = finish_target_registration(
+            &inner,
+            InstanceKind::User,
+            &instance,
+            "target-a",
+            spec,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tab.url, "https://p.test/");
+        assert_eq!(tab.title, "P");
+        assert_eq!(tab.client_request_id.as_deref(), Some("pending:1"));
+        let seen = methods.lock().expect("methods").clone();
+        assert!(seen.iter().any(|method| method == "Page.enable"));
+        assert!(seen.iter().any(|method| method == "Target.getTargetInfo"));
+        assert!(
+            !seen.iter().any(|method| method == "Target.getTargets"),
+            "targeted info confirms existence without full list: {seen:?}"
+        );
+        assert_eq!(tab.json()["clientRequestId"], "pending:1");
+
+        // Missing targeted info falls back to the full target list.
+        assert!(matches!(
+            try_claim_target(&inner, InstanceKind::User, "target-b"),
+            TargetClaim::Claimed
+        ));
+        let spec_b = RegistrationSpec {
+            owner: TabOwner::User,
+            controller: TabController::User,
+            context_id: None,
+            initial_url: "about:blank".into(),
+            initial_title: String::new(),
+            opener_id: None,
+            notify_opened: false,
+            user_gesture: false,
+            expected_generation: generation,
+            client_request_id: None,
+        };
+        let tab_b = finish_target_registration(
+            &inner,
+            InstanceKind::User,
+            &instance,
+            "target-b",
+            spec_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tab_b.url, "about:blank");
+        let seen = methods.lock().expect("methods").clone();
+        assert!(seen.iter().any(|method| method == "Target.getTargets"));
+        host.shutdown_async().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn closing_last_headless_tab_returns_before_stop() {
+        let root = temp_dir("grace-reopen");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let (cdp, _methods) = fake_cdp_server(|method, _params| match method {
+            "Target.closeTarget" => Ok(json!({ "success": true })),
+            "Browser.close" => Ok(json!({})),
+            _ => Ok(json!({})),
+        })
+        .await;
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let (events, _) = broadcast::channel::<ChatEvent>(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+        let instance = test_instance(&root, InstanceKind::User, cdp, true);
+        std::fs::write(&instance.lock_path, "lock").unwrap();
+        {
+            let mut state = inner.state.lock().expect("host state");
+            state
+                .instances
+                .insert(InstanceKind::User, instance.clone());
+            state.tabs.insert("tab-a".into(), test_tab("tab-a", "target-a"));
+        }
+        let started = Instant::now();
+        delete_tab_inner(&inner, "tab-a", None).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "delete returns without waiting for process stop"
+        );
+        {
+            let state = inner.state.lock().expect("host state");
+            assert!(
+                state.instances.contains_key(&InstanceKind::User),
+                "headless user instance stays alive during idle grace"
+            );
+        }
+        host.shutdown_async().await;
+        assert!(!host.is_running());
+        assert!(!instance.lock_path.exists(), "shutdown cleans the lock file");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

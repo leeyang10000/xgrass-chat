@@ -121,7 +121,9 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
   assert.ok(app.includes("clickCount"), "double-click sends clickCount");
   assert.ok(app.includes('msg.code === "BUSY"'), "BUSY overflow errors are ignored");
   assert.ok(app.includes("takeControl"), "agent tabs expose take-control");
-  assert.ok(app.includes("tabBusy"), "create/close are guarded against re-entry");
+  assert.ok(!app.includes("tabBusy"), "global tabBusy lock is replaced by pending/close records");
+  assert.ok(app.includes("pendingCreates"), "new-tab placeholders are tracked per request");
+  assert.ok(app.includes("closingTabs"), "closing tabs are deduplicated per tab");
   assert.ok(app.includes("xgrass.browser.quality"), "quality persists in localStorage");
   assert.ok(app.includes("createTouchGesture"), "canvas uses touch gesture classifier");
   assert.ok(app.includes("createWheelCoalescer"), "wheel deltas are coalesced");
@@ -615,43 +617,69 @@ function createBrowserUiHarness(initialTabs) {
     hash: "#browserAccess=ui-token",
   };
   let currentTabs = initialTabs.map((tab) => Object.assign({}, tab));
+  let currentRevision = 0;
+  let createdCounter = 0;
+  let fetchInterceptor = null;
+  const fetchCalls = [];
 
-  function jsonResponse(value) {
+  function jsonResponse(value, status, statusText) {
+    const code = status || 200;
     return Promise.resolve({
-      ok: true,
-      status: 200,
-      statusText: "OK",
+      ok: code >= 200 && code < 300,
+      status: code,
+      statusText: statusText || (code >= 200 && code < 300 ? "OK" : "Error"),
       text: () => Promise.resolve(JSON.stringify(value)),
     });
   }
-  function fetchFake(url, options) {
-    const method = (options && options.method) || "GET";
+  function defaultFetch(url, options, method) {
     const path = String(url);
     if (path.includes("/focus")) return new Promise(() => {});
     if (path.includes("/tabs")) {
-      if (method === "GET") return jsonResponse({ tabs: currentTabs });
+      if (method === "GET") return jsonResponse({ tabs: currentTabs, revision: currentRevision });
       if (method === "POST") {
         const body = options && options.body ? JSON.parse(options.body) : {};
+        createdCounter += 1;
         const created = {
-          id: "tab-new",
+          id: "tab-new-" + createdCounter,
           owner: "user",
           controller: "user",
           taskId: null,
           title: "",
           url: body.url || "about:blank",
           openerTabId: null,
+          clientRequestId: body.clientRequestId || null,
           active: false,
         };
         currentTabs.push(created);
+        currentRevision += 1;
         return jsonResponse(created);
       }
       if (method === "DELETE") {
         const id = decodeURIComponent(path.split("/tabs/")[1].split("?")[0]);
+        if (!currentTabs.some((tab) => tab.id === id)) {
+          return jsonResponse({ code: "TAB_NOT_FOUND", message: "browser tab not found" }, 404, "Not Found");
+        }
         currentTabs = currentTabs.filter((tab) => tab.id !== id);
+        currentRevision += 1;
         return jsonResponse({ closed: true, id });
       }
     }
     return jsonResponse({});
+  }
+  function fetchFake(url, options) {
+    const method = (options && options.method) || "GET";
+    const path = String(url);
+    fetchCalls.push({ url: path, method });
+    if (fetchInterceptor) {
+      const value = fetchInterceptor({
+        url: path,
+        method,
+        options,
+        defaultFetch: () => defaultFetch(url, options, method),
+      });
+      if (value !== undefined) return value;
+    }
+    return defaultFetch(url, options, method);
   }
 
   class FakeResizeObserver {
@@ -752,7 +780,15 @@ function createBrowserUiHarness(initialTabs) {
     },
     allSent,
     sentOfTypes,
-    fetchCalls: [],
+    fetchCalls,
+    setFetchInterceptor(fn) { fetchInterceptor = fn; },
+    setServerTabs(tabs, revision) {
+      currentTabs = (tabs || []).map((tab) => Object.assign({}, tab));
+      currentRevision = typeof revision === "number" ? revision : currentRevision + 1;
+    },
+    getServerTabs() { return currentTabs.map((tab) => Object.assign({}, tab)); },
+    getServerRevision() { return currentRevision; },
+    bumpServerRevision() { currentRevision += 1; return currentRevision; },
     peerConnections: FakeRTCPeerConnection.instances,
     documentListeners,
   };
@@ -811,13 +847,19 @@ test("UI coordinator sends one request at a time, blocks stale input, and ignore
   assert.equal(harness.sentOfTypes(["pointer", "key", "text", "wheel"]).length, 0, "no stale input while waiting");
   assert.equal(elements.toast.hidden, false, "rejected critical input gets one explicit notice");
 
-  // Switch to B while A's request is still pending, then deliver the old A
-  // confirmation: it must not become active or send input to A.
+  // Switch to B while A's request is still pending: cancel A's wait immediately
+  // and subscribe B without the 5s timer or A's confirmation.
   assert.equal(elements["tab-list"].children.length, 2);
   elements["tab-list"].children[1].dispatch("click");
   assert.equal(elements["tab-list"].children[1].getAttribute("aria-selected"), "true");
-  harness.advance(200);
-  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 1);
+  requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 2, "tab switch sends B without waiting for A's ack");
+  assert.equal(requests[1].type, "subscribe");
+  assert.equal(requests[1].tabId, "tab-b");
+  assert.equal(requests[1].width, 900);
+  assert.equal(requests[1].height, 650);
+  assert.equal(requests[1].quality, "sharp");
+  const bRequestId = requests[1].requestId;
   socket.onmessage({
     data: JSON.stringify({
       type: "subscribed",
@@ -831,22 +873,21 @@ test("UI coordinator sends one request at a time, blocks stale input, and ignore
       requestId: firstRequestId,
     }),
   });
-  requests = harness.sentOfTypes(["subscribe", "resize"]);
-  assert.equal(requests.length, 2);
-  assert.equal(requests[1].type, "subscribe", "A's old confirmation ends its wait, then sends B target");
-  assert.equal(requests[1].tabId, "tab-b");
-  assert.equal(requests[1].width, 900);
-  assert.equal(requests[1].height, 650);
-  assert.equal(requests[1].quality, "sharp");
-  const bRequestId = requests[1].requestId;
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2, "stale A confirmation is ignored");
+  assert.equal(harness.sentOfTypes(["pointer", "key", "text"]).length, 0);
 
-  // Rapid A/B/A only updates the final target while B's request is pending.
+  // Rapid A/B/A cancels each in-flight request and sends the latest target.
   elements["tab-list"].children[0].dispatch("click");
   elements["tab-list"].children[1].dispatch("click");
   elements["tab-list"].children[0].dispatch("click");
-  harness.advance(200);
-  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2, "rapid switching does not send extra requests");
-  assert.equal(harness.sentOfTypes(["pointer", "key", "text"]).length, 0);
+  requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 5, "each tab change sends the latest subscribe immediately");
+  assert.equal(requests[4].type, "subscribe");
+  assert.equal(requests[4].tabId, "tab-a");
+  assert.equal(requests[4].width, 900);
+  assert.equal(requests[4].height, 650);
+  assert.equal(requests[4].quality, "sharp");
+  assert.equal(elements["tab-list"].children[0].getAttribute("aria-selected"), "true");
   socket.onmessage({
     data: JSON.stringify({
       type: "subscribed",
@@ -860,18 +901,11 @@ test("UI coordinator sends one request at a time, blocks stale input, and ignore
       requestId: bRequestId,
     }),
   });
-  requests = harness.sentOfTypes(["subscribe", "resize"]);
-  assert.equal(requests.length, 3);
-  assert.equal(requests[2].type, "subscribe");
-  assert.equal(requests[2].tabId, "tab-a");
-  assert.equal(requests[2].width, 900);
-  assert.equal(requests[2].height, 650);
-  assert.equal(requests[2].quality, "sharp");
-  assert.equal(elements["tab-list"].children[0].getAttribute("aria-selected"), "true");
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 5, "stale B confirmation is ignored");
 
   // Confirm the final A subscription. Duplicate confirmation must not clear
   // or rebuild the canvas, and input now uses the confirmed seq/tabId once.
-  const aRequestId = requests[2].requestId;
+  const aRequestId = requests[4].requestId;
   socket.onmessage({
     data: JSON.stringify({
       type: "subscribed",
@@ -900,7 +934,7 @@ test("UI coordinator sends one request at a time, blocks stale input, and ignore
     }),
   });
   assert.equal(canvas.getContext("2d").clearCount || 0, clearBefore, "duplicate ack does not clear canvas");
-  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 3, "duplicate ack sends no new request");
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 5, "duplicate ack sends no new request");
   assert.equal(elements["canvas-wrap"].hidden, false);
 
   // Deliver one frame to establish current display metadata, then send input.
@@ -1185,13 +1219,16 @@ test("JPEG interaction stress keeps one request in flight and never shifts the e
     elements.quality.value = qualities[round % qualities.length];
     elements.quality.dispatch("change");
     const pendingBefore = harness.sentOfTypes(["subscribe", "resize"]).length;
-    elements["tab-list"].children[round % 2].dispatch("click");
+    const targetIndex = round % 2;
+    const wasSelected = elements["tab-list"].children[targetIndex].getAttribute("aria-selected") === "true";
+    elements["tab-list"].children[targetIndex].dispatch("click");
     harness.advance(50);
-    assert.equal(
-      harness.sentOfTypes(["subscribe", "resize"]).length,
-      pendingBefore,
-      `round ${round}: waiting request is not replaced`,
-    );
+    const pendingAfter = harness.sentOfTypes(["subscribe", "resize"]).length;
+    if (wasSelected) {
+      assert.equal(pendingAfter, pendingBefore, `round ${round}: same-tab click keeps the in-flight request`);
+    } else {
+      assert.equal(pendingAfter, pendingBefore + 1, `round ${round}: tab switch replaces the waiting request immediately`);
+    }
     const confirmed = await confirmUntilIdle();
     harness.document.hidden = true;
     harness.document.dispatch("visibilitychange");
@@ -1287,4 +1324,386 @@ test("WebRTC callbacks are isolated across tab switches and do not overlay the n
   });
   await flush();
   assert.equal(secondPc.remoteDescription && secondPc.remoteDescription.type, "answer");
+});
+
+async function flushAsync(rounds = 16) {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+async function openAuthedSocket(harness) {
+  await flushAsync();
+  const socket = harness.sockets[harness.sockets.length - 1];
+  assert.ok(socket, "stream socket exists");
+  socket.readyState = 1;
+  socket.onopen();
+  const auth = socket.sent.find((msg) => msg.type === "auth");
+  assert.ok(auth, "first client frame authenticates");
+  socket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }),
+  });
+  return socket;
+}
+
+function tabCloseButton(harness, index) {
+  const node = harness.elements["tab-list"].children[index];
+  assert.ok(node, `tab node ${index} exists`);
+  return node.children[node.children.length - 1];
+}
+
+function selectedTabIndex(harness) {
+  return harness.elements["tab-list"].children.findIndex(
+    (node) => node.getAttribute("aria-selected") === "true",
+  );
+}
+
+test("rapid creates show placeholders immediately and late results never steal focus or duplicate tabs", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const initialSubscribe = harness.sentOfTypes(["subscribe"])[0];
+  assert.equal(initialSubscribe.tabId, "tab-a");
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: initialSubscribe.requestId,
+    }),
+  });
+  const pendingPosts = [];
+  harness.setFetchInterceptor(({ method, options, defaultFetch }) => {
+    if (method !== "POST") return undefined;
+    const body = JSON.parse(options.body);
+    const response = defaultFetch();
+    return new Promise((resolve, reject) => {
+      pendingPosts.push({ body, resolve: () => resolve(response), reject });
+    });
+  });
+
+  // Three clicks in one tick are all accepted; the tab bar repaints
+  // synchronously with selectable, cancellable placeholders.
+  harness.elements["new-tab"].dispatch("click");
+  harness.elements["new-tab"].dispatch("click");
+  harness.elements["new-tab"].dispatch("click");
+  assert.equal(pendingPosts.length, 3, "three POST requests started concurrently");
+  assert.equal(new Set(pendingPosts.map((post) => post.body.clientRequestId)).size, 3);
+  let nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 4, "tab-a plus three placeholders");
+  assert.equal(nodes[3].getAttribute("aria-selected"), "true", "latest placeholder selected immediately");
+  assert.equal(harness.elements["new-tab"].disabled, false, "new-tab is not globally locked");
+  // A slow 2 second response does not block the UI or the placeholder.
+  harness.advance(2000);
+  assert.equal(harness.elements["tab-list"].children.length, 4);
+
+  // User moves back to tab-a while all creates are still pending.
+  nodes[0].dispatch("click");
+  assert.equal(selectedTabIndex(harness), 0);
+  // A tabs push arrives before any POST response and binds the created tabs.
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "tabs",
+      tabs: harness.getServerTabs(),
+      revision: harness.getServerRevision(),
+    }),
+  });
+  await flushAsync();
+  nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 4, "placeholders replaced in place, no duplicates");
+  assert.equal(selectedTabIndex(harness), 0, "background resolution does not steal focus");
+
+  for (const post of pendingPosts) post.resolve();
+  await flushAsync();
+  nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 4, "POST responses dedupe against the pushed tabs");
+  assert.equal(selectedTabIndex(harness), 0, "late POST responses keep the user's selection");
+  const subscribedTabs = harness.sentOfTypes(["subscribe", "resize"]).map((msg) => msg.tabId);
+  assert.ok(
+    subscribedTabs.every((tabId) => tabId === "tab-a"),
+    `background creates never subscribe or steal the stream: ${subscribedTabs}`,
+  );
+});
+
+test("cancelling a placeholder returns to the previous tab and closes a late real tab exactly once", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const firstReq = harness.sentOfTypes(["subscribe"])[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: firstReq.requestId,
+    }),
+  });
+  let resolvePost = null;
+  harness.setFetchInterceptor(({ method, options, defaultFetch }) => {
+    if (method !== "POST") return undefined;
+    const response = defaultFetch();
+    return new Promise((resolve) => {
+      resolvePost = { body: JSON.parse(options.body), resolve: () => resolve(response) };
+    });
+  });
+  harness.elements["new-tab"].dispatch("click");
+  let nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 2);
+  assert.equal(nodes[1].getAttribute("aria-selected"), "true");
+  // Cancel via the placeholder's own close button.
+  nodes[1].children[nodes[1].children.length - 1].dispatch("click");
+  nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 1, "placeholder disappears immediately");
+  assert.equal(selectedTabIndex(harness), 0, "previous tab regains focus");
+  const lateTabId = harness.getServerTabs().find((tab) => tab.id !== "tab-a").id;
+
+  resolvePost.resolve();
+  await flushAsync();
+  const deletes = harness.fetchCalls.filter((call) => call.method === "DELETE");
+  assert.equal(deletes.length, 1, "late success is closed exactly once");
+  assert.ok(deletes[0].url.includes(lateTabId));
+  // Duplicate closed push and a stale tabs snapshot must not resurrect it.
+  socket.onmessage({ data: JSON.stringify({ type: "closed", tabId: lateTabId }) });
+  await flushAsync();
+  assert.equal(harness.fetchCalls.filter((call) => call.method === "DELETE").length, 1);
+  const resurrected = harness.getServerTabs().concat([{
+    id: lateTabId, owner: "user", controller: "user", title: "", url: "about:blank",
+    openerTabId: null, active: false,
+  }]);
+  socket.onmessage({ data: JSON.stringify({ type: "tabs", tabs: resurrected, revision: 999 }) });
+  await flushAsync();
+  assert.equal(harness.elements["tab-list"].children.length, 1, "closed tab never reappears");
+});
+
+test("closing the active tab cancels an unconfirmed subscription and switches without the 5 second wait", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const pendingA = harness.sentOfTypes(["subscribe"])[0];
+  assert.equal(pendingA.tabId, "tab-a");
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 1);
+
+  tabCloseButton(harness, 0).dispatch("click");
+  let nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 1, "closing tab leaves the list immediately");
+  assert.equal(selectedTabIndex(harness), 0, "adjacent/source tab selected immediately");
+  let requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 2, "new tab subscribes without waiting for the old 5s timer");
+  assert.equal(requests[1].tabId, "tab-b");
+  assert.notEqual(requests[1].requestId, pendingA.requestId);
+  const pendingB = requests[1];
+
+  // Late confirmation / error / frame belonging to the closed tab are dropped.
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: pendingA.requestId,
+    }),
+  });
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "error", code: "TAB_NOT_FOUND", message: "old tab missing",
+      requestId: pendingA.requestId,
+    }),
+  });
+  socket.onmessage({ data: JSON.stringify(jpegFrame("tab-a", 1, 1, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2, "stale ack sends no extra request");
+  assert.equal(harness.elements["error-bar"].hidden, true, "stale request error is dropped");
+  assert.equal(harness.elements.canvas.getContext("2d").drawCount || 0, 0, "old-tab frame never paints");
+
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-b", seq: 2, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: pendingB.requestId,
+    }),
+  });
+  socket.onmessage({ data: JSON.stringify(jpegFrame("tab-b", 2, 2, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  assert.equal(harness.elements.canvas.getContext("2d").drawCount || 0, 1, "new tab frame paints");
+  // Sequence regression or wrong-tab frames cannot overwrite the new page.
+  socket.onmessage({ data: JSON.stringify(jpegFrame("tab-b", 1, 3, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  assert.equal(harness.elements.canvas.getContext("2d").drawCount || 0, 1);
+});
+
+test("closing a background tab leaves the canvas, subscription and input untouched", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const req = harness.sentOfTypes(["subscribe"])[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: req.requestId,
+    }),
+  });
+  socket.onmessage({ data: JSON.stringify(jpegFrame("tab-a", 1, 1, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  const ctx = harness.elements.canvas.getContext("2d");
+  const clearsBefore = ctx.clearCount || 0;
+  const drawsBefore = ctx.drawCount || 0;
+  const requestsBefore = harness.sentOfTypes(["subscribe", "resize"]).length;
+
+  tabCloseButton(harness, 1).dispatch("click");
+  await flushAsync();
+  assert.equal(harness.elements["tab-list"].children.length, 1);
+  assert.equal(selectedTabIndex(harness), 0);
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, requestsBefore, "background close never resubscribes");
+  assert.equal(ctx.clearCount || 0, clearsBefore, "background close does not clear the canvas");
+  assert.equal(ctx.drawCount || 0, drawsBefore, "background close does not repaint");
+  const wrap = harness.elements["canvas-wrap"];
+  wrap.dispatch("pointerdown", { pointerType: "mouse", button: 0, pointerId: 91, clientX: 100, clientY: 100 });
+  wrap.dispatch("pointerup", { pointerType: "mouse", pointerId: 91, clientX: 100, clientY: 100 });
+  const inputs = harness.sentOfTypes(["pointer"]);
+  assert.equal(inputs.length, 2, "active input continues uninterrupted");
+  assert.ok(inputs.every((msg) => msg.tabId === "tab-a" && msg.seq === 1));
+});
+
+test("delete failure restores the tab without overriding a later user selection", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+    { id: "tab-c", owner: "user", controller: "user", title: "C", url: "https://c.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const req = harness.sentOfTypes(["subscribe"])[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: req.requestId,
+    }),
+  });
+  let rejectDelete = null;
+  harness.setFetchInterceptor(({ method }) => {
+    if (method !== "DELETE") return undefined;
+    return new Promise((resolve, reject) => { rejectDelete = reject; });
+  });
+  tabCloseButton(harness, 0).dispatch("click");
+  let nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 2);
+  assert.equal(selectedTabIndex(harness), 0, "fallback tab active before delete settles");
+  // User deliberately picks another tab while DELETE is in flight.
+  nodes[1].dispatch("click");
+  assert.equal(selectedTabIndex(harness), 1);
+  rejectDelete({ status: 500, code: "SERVICE_FAILED", message: "close failed" });
+  await flushAsync();
+  nodes = harness.elements["tab-list"].children;
+  assert.equal(nodes.length, 3, "restored tab comes back");
+  assert.equal(selectedTabIndex(harness), 2, "later user selection is preserved");
+  assert.equal(harness.elements["error-bar"].hidden, false);
+  assert.ok(harness.elements["error-bar"].textContent.includes("close failed"));
+});
+
+test("delete failure restores focus when the user has not selected anything else", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const socket = await openAuthedSocket(harness);
+  const req = harness.sentOfTypes(["subscribe"])[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: req.requestId,
+    }),
+  });
+  let rejectDelete = null;
+  harness.setFetchInterceptor(({ method }) => {
+    if (method !== "DELETE") return undefined;
+    return new Promise((resolve, reject) => { rejectDelete = reject; });
+  });
+  tabCloseButton(harness, 0).dispatch("click");
+  assert.equal(selectedTabIndex(harness), 0, "fallback tab-b selected optimistically");
+  rejectDelete({ status: 503, code: "SERVICE_FAILED", message: "close failed" });
+  await flushAsync();
+  assert.equal(harness.elements["tab-list"].children.length, 2);
+  assert.equal(selectedTabIndex(harness), 0, "restored tab-a regains focus");
+  assert.equal(harness.elements["tab-list"].children[0].children[1].textContent, "A");
+});
+
+test("stale tabs snapshots are ignored by revision and reconnect re-subscribes the active tab", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const firstSocket = await openAuthedSocket(harness);
+  const firstReq = harness.sentOfTypes(["subscribe"])[0];
+  firstSocket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: firstReq.requestId,
+    }),
+  });
+  // Newer list without tab-b, then an older snapshot that tries to bring it back.
+  firstSocket.onmessage({
+    data: JSON.stringify({
+      type: "tabs",
+      tabs: harness.getServerTabs().filter((tab) => tab.id !== "tab-b"),
+      revision: 5,
+    }),
+  });
+  firstSocket.onmessage({
+    data: JSON.stringify({ type: "tabs", tabs: harness.getServerTabs(), revision: 4 }),
+  });
+  await flushAsync();
+  assert.equal(harness.elements["tab-list"].children.length, 1, "older revision snapshot dropped");
+  assert.equal(selectedTabIndex(harness), 0);
+
+  // Close the stream; reconnect refreshes tabs and subscribes the active tab on
+  // the new connection with a fresh connection-local request.
+  firstSocket.close();
+  await flushAsync();
+  harness.advance(500);
+  await flushAsync();
+  assert.equal(harness.sockets.length, 2, "new stream socket opened");
+  const secondSocket = harness.sockets[1];
+  secondSocket.readyState = 1;
+  secondSocket.onopen();
+  secondSocket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }),
+  });
+  const resubscribe = secondSocket.sent.filter((msg) => msg.type === "subscribe");
+  assert.equal(resubscribe.length, 1);
+  assert.equal(resubscribe[0].tabId, "tab-a");
+  secondSocket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1,
+      quality: "balanced", binary: true, requestId: resubscribe[0].requestId,
+    }),
+  });
+  secondSocket.onmessage({ data: JSON.stringify(jpegFrame("tab-a", 1, 1, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  assert.equal(harness.elements.canvas.getContext("2d").drawCount || 0, 1);
+  // Frames arriving on the closed socket are ignored.
+  firstSocket.onmessage({ data: JSON.stringify(jpegFrame("tab-a", 1, 9, 800, 600)) });
+  await flushAsync();
+  harness.advance(20);
+  assert.equal(harness.elements.canvas.getContext("2d").drawCount || 0, 1);
+});
+
+test("pending create cap keeps the UI responsive without queuing extra POST requests", async () => {
+  const harness = createBrowserUiHarness([]);
+  await openAuthedSocket(harness);
+  const pendingPosts = [];
+  harness.setFetchInterceptor(({ method, options, defaultFetch }) => {
+    if (method !== "POST") return undefined;
+    const response = defaultFetch();
+    return new Promise((resolve) => {
+      pendingPosts.push({ body: JSON.parse(options.body), resolve: () => resolve(response) });
+    });
+  });
+  for (let i = 0; i < 10; i += 1) harness.elements["new-tab"].dispatch("click");
+  assert.equal(pendingPosts.length, 8, "at most eight in-flight creates");
+  assert.equal(harness.elements["tab-list"].children.length, 8);
+  assert.equal(harness.elements["new-tab"].disabled, true);
+  pendingPosts.forEach((post) => post.resolve());
+  await flushAsync();
+  assert.equal(harness.elements["tab-list"].children.length, 8);
+  assert.equal(harness.elements["new-tab"].disabled, false);
 });
