@@ -2,6 +2,7 @@
   "use strict";
 
   var TerminalPaths = window.XgrassTerminalPaths;
+  var TerminalGeometry = window.XgrassTerminalGeometry || null;
   var appRoot =
     TerminalPaths && typeof TerminalPaths.appBasePath === "function"
       ? TerminalPaths.appBasePath(window.location.pathname)
@@ -47,6 +48,7 @@
       activityFailed: "操作失败：{tool}（{code}）",
       activityCancelled: "操作已取消：{tool}",
       activityFailedUnknownCode: "未知错误",
+      sizeTooSmall: "空间不足，无法显示终端。请扩大终端区域以恢复显示。",
     },
     en: {
       title: "Terminal",
@@ -81,6 +83,8 @@
       activityFailed: "Operation failed: {tool} ({code})",
       activityCancelled: "Operation cancelled: {tool}",
       activityFailedUnknownCode: "unknown error",
+      sizeTooSmall:
+        "Not enough space. Enlarge the terminal area to resume.",
     },
   };
 
@@ -416,20 +420,33 @@
     }
     var copy = messages();
     var parts = [];
+    var statusKey = session.statusKey;
+    var hasConnectionFailure =
+      statusKey === "disconnected" ||
+      statusKey === "connectionError" ||
+      statusKey === "connectionFailed";
+    // Connection failures and the reconnect action take priority over activity
+    // details; the detail remains reachable by scrolling the focused status.
+    if (hasConnectionFailure) {
+      parts.push(copy[statusKey] || statusKey);
+    }
     var text = activityText(session);
     if (!text && !session.activity) text = activityText(null);
     if (text) parts.push(text);
     parts.push(session.alive ? copy.sessionAlive : copy.sessionExited);
-    if (session.statusKey) {
-      parts.push(copy[session.statusKey] || session.statusKey);
+    if (statusKey && !hasConnectionFailure) {
+      parts.push(copy[statusKey] || statusKey);
     }
-    statusText.textContent = parts.join(" · ");
+    var fullText = parts.join(" · ");
+    statusText.textContent = fullText;
+    statusText.title = fullText;
+    statusText.scrollLeft = 0;
     var canReconnect =
-      !!session.statusKey &&
+      !!statusKey &&
       session.alive &&
-      (session.statusKey === "disconnected" ||
-        session.statusKey === "connectionError" ||
-        session.statusKey === "connectionFailed");
+      (statusKey === "disconnected" ||
+        statusKey === "connectionError" ||
+        statusKey === "connectionFailed");
     reconnectButton.hidden = !canReconnect;
     reconnectButton.textContent = copy.reconnect;
     status.hidden = false;
@@ -485,7 +502,10 @@
         main.setAttribute("role", "tab");
         main.setAttribute("aria-selected", selected ? "true" : "false");
         var title = sessionTitle(session, index);
-        main.textContent = title;
+        var label = document.createElement("span");
+        label.className = "terminal-tab-label";
+        label.textContent = title;
+        main.appendChild(label);
         main.title = title;
         if (session.owner === "worker") {
           main.dataset.shared = "true";
@@ -498,9 +518,9 @@
         var close = document.createElement("button");
         close.type = "button";
         close.className = "terminal-tab-close";
-        var label = formatMessage(copy.closeTab, { title: title });
-        close.setAttribute("aria-label", label);
-        close.title = label;
+        var closeLabel = formatMessage(copy.closeTab, { title: title });
+        close.setAttribute("aria-label", closeLabel);
+        close.title = closeLabel;
         close.textContent = "\u00d7";
         close.addEventListener("click", function (event) {
           event.stopPropagation();
@@ -523,7 +543,10 @@
       pendingMain.setAttribute("role", "tab");
       pendingMain.setAttribute("aria-selected", "true");
       var pendingTitle = pendingUserTabTitle();
-      pendingMain.textContent = pendingTitle;
+      var pendingLabel = document.createElement("span");
+      pendingLabel.className = "terminal-tab-label";
+      pendingLabel.textContent = pendingTitle;
+      pendingMain.appendChild(pendingLabel);
       pendingMain.title = pendingTitle;
       pendingMain.disabled = true;
       pendingWrap.appendChild(pendingMain);
@@ -533,6 +556,18 @@
     newTabButton.title = copy.newTab;
     newTabButton.setAttribute("aria-label", copy.newTab);
     newTabButton.disabled = creatingUser;
+    var selectedTab = tabList.querySelector('.terminal-tab[data-selected="true"]');
+    if (selectedTab) {
+      var listRect = tabList.getBoundingClientRect();
+      var tabRect = selectedTab.getBoundingClientRect();
+      if (listRect.width > 0 && tabRect.width > 0) {
+        if (tabRect.left < listRect.left) {
+          tabList.scrollLeft -= listRect.left - tabRect.left;
+        } else if (tabRect.right > listRect.right) {
+          tabList.scrollLeft += tabRect.right - listRect.right;
+        }
+      }
+    }
   }
 
   function sendJson(session, payload) {
@@ -544,31 +579,108 @@
   }
 
   function sendResize(session) {
-    if (!session.term) return;
+    if (!session.term) return false;
     session.lastSize = { cols: session.term.cols, rows: session.term.rows };
-    sendJson(session, {
+    return sendJson(session, {
       type: "resize",
       cols: session.lastSize.cols,
       rows: session.lastSize.rows,
     });
   }
 
+  function setSizeNotice(session, visible) {
+    var notice = session.sizeNoticeEl;
+    if (!notice) return;
+    notice.textContent = visible ? messages().sizeTooSmall : "";
+    notice.hidden = !visible;
+  }
+
+  function measureCellSize(session) {
+    if (!session.term || !session.term.element) return null;
+    var screen = session.term.element.querySelector(".xterm-screen");
+    if (!screen) return null;
+    var rect = screen.getBoundingClientRect();
+    if (TerminalGeometry && typeof TerminalGeometry.cellSizeFromScreen === "function") {
+      var size = TerminalGeometry.cellSizeFromScreen(
+        rect.width,
+        rect.height,
+        session.term.cols,
+        session.term.rows
+      );
+      return size;
+    }
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (!(session.term.cols > 0) || !(session.term.rows > 0)) return null;
+    return {
+      width: rect.width / session.term.cols,
+      height: rect.height / session.term.rows,
+    };
+  }
+
+  function isFollowingBottom(session) {
+    try {
+      var buffer =
+        session.term &&
+        session.term.buffer &&
+        session.term.buffer.active;
+      if (!buffer) return true;
+      if (TerminalGeometry && typeof TerminalGeometry.isViewportFollowingBottom === "function") {
+        return TerminalGeometry.isViewportFollowingBottom(buffer);
+      }
+      if (
+        typeof buffer.viewportY !== "number" ||
+        typeof buffer.baseY !== "number"
+      ) {
+        return true;
+      }
+      return buffer.viewportY >= buffer.baseY;
+    } catch (error) {
+      return true;
+    }
+  }
+
   function fitSession(session) {
-    if (!session || session.disposed) return;
-    if (session.key !== activeSessionId) return;
-    var hostEl = session.hostEl;
-    if (!hostEl || !session.paneEl || session.paneEl.style.display === "none") return;
-    if (document.visibilityState === "hidden") return;
-    if (hostEl.clientWidth <= 0 || hostEl.clientHeight <= 0) return;
+    if (!session || session.disposed) return false;
+    if (session.key !== activeSessionId) return false;
+    var fitEl = session.fitEl;
+    if (!fitEl || !session.paneEl || session.paneEl.style.display === "none") {
+      return false;
+    }
+    if (document.visibilityState === "hidden") return false;
+    // Hidden host containers (for example a keep-alive iframe in a closed
+    // AppPane tab) report a zero box; leave the session untouched until both
+    // axes are measurable so FitAddon cannot propose a one-sided grid.
+    if (fitEl.clientWidth <= 0 || fitEl.clientHeight <= 0) return false;
+    var cell = measureCellSize(session);
+    var fits =
+      !cell ||
+      !TerminalGeometry ||
+      typeof TerminalGeometry.canFitGrid !== "function"
+        ? true
+        : TerminalGeometry.canFitGrid(
+            fitEl.clientWidth,
+            fitEl.clientHeight,
+            cell.width,
+            cell.height,
+            2,
+            1
+          );
+    if (!fits) {
+      setSizeNotice(session, true);
+      return false;
+    }
+    setSizeNotice(session, false);
+    var followBottom = isFollowingBottom(session);
     var beforeCols = session.term ? session.term.cols : 0;
     var beforeRows = session.term ? session.term.rows : 0;
     try {
       session.fitAddon.fit();
     } catch (error) {
       // The iframe may be hidden; fit again once it becomes visible.
-      return;
+      return false;
     }
     if (
+      followBottom &&
       session.term &&
       (session.term.cols !== beforeCols || session.term.rows !== beforeRows) &&
       typeof session.term.scrollToBottom === "function"
@@ -579,13 +691,33 @@
         // ignore
       }
     }
+    if (session.needsSizeSync) {
+      // New connections and reconnects sync once even when the measured grid
+      // did not change; term.onResize already cleared this on a real resize.
+      if (sendResize(session)) session.needsSizeSync = false;
+    }
+    return true;
   }
 
-  function scheduleFit(session) {
-    if (!session || session.disposed || session.resizeFrame) return;
+  function scheduleFit(session, onFit) {
+    if (!session || session.disposed) return;
+    if (typeof onFit === "function") {
+      if (!session.fitCallbacks) session.fitCallbacks = [];
+      session.fitCallbacks.push(onFit);
+    }
+    if (session.resizeFrame) return;
     session.resizeFrame = window.requestAnimationFrame(function () {
       session.resizeFrame = null;
+      var callbacks = session.fitCallbacks || [];
+      session.fitCallbacks = [];
       fitSession(session);
+      for (var i = 0; i < callbacks.length; i += 1) {
+        try {
+          callbacks[i]();
+        } catch (error) {
+          // ignore
+        }
+      }
     });
   }
 
@@ -599,11 +731,8 @@
     }
     renderTabs();
     renderStatus();
-    scheduleFit(target);
-    window.requestAnimationFrame(function () {
+    scheduleFit(target, function () {
       if (activeSessionId !== key || target.disposed) return;
-      fitSession(target);
-      sendResize(target);
       if (target.term && target.alive) target.term.focus();
     });
   }
@@ -668,11 +797,19 @@
       session.everConnected = true;
       session.connectFailures = 0;
       setConnectionStatus(session, null);
-      fitSession(session);
-      sendResize(session);
-      if (activeSessionId === session.key && session.term && session.alive) {
-        session.term.focus();
-      }
+      // Reconnects always sync the current valid size once fit succeeds, even
+      // when cols/rows happen to match the previous connection.
+      session.needsSizeSync = true;
+      scheduleFit(session, function () {
+        if (
+          activeSessionId === session.key &&
+          session.term &&
+          session.alive &&
+          session.paneEl.style.display !== "none"
+        ) {
+          session.term.focus();
+        }
+      });
     };
 
     ws.onmessage = function (event) {
@@ -750,6 +887,14 @@
     }
     var hostEl = document.createElement("div");
     hostEl.className = "terminal-host";
+    var fitEl = document.createElement("div");
+    fitEl.className = "terminal-fit";
+    var sizeNoticeEl = document.createElement("div");
+    sizeNoticeEl.className = "terminal-size-notice";
+    sizeNoticeEl.setAttribute("role", "status");
+    sizeNoticeEl.hidden = true;
+    hostEl.appendChild(fitEl);
+    hostEl.appendChild(sizeNoticeEl);
     pane.appendChild(hostEl);
     panesEl.appendChild(pane);
 
@@ -776,7 +921,8 @@
       alive: info.alive !== false,
       totalLines: info.totalLines || 0,
       paneEl: pane,
-      hostEl: hostEl,
+      fitEl: fitEl,
+      sizeNoticeEl: sizeNoticeEl,
       term: term,
       fitAddon: fitAddon,
       socket: null,
@@ -784,6 +930,7 @@
       statusKey: null,
       activity: null,
       lastSize: { cols: term.cols, rows: term.rows },
+      needsSizeSync: false,
       firstSnapshot: true,
       everConnected: false,
       connectFailures: 0,
@@ -791,6 +938,7 @@
       closing: false,
       disposed: false,
       resizeFrame: null,
+      fitCallbacks: [],
       resizeObserver: null,
     };
     if (pendingWorkerActivity[info.id]) {
@@ -799,12 +947,12 @@
     }
     sessions.push(session);
 
-    term.open(hostEl);
+    term.open(fitEl);
     if (typeof ResizeObserver !== "undefined") {
       session.resizeObserver = new ResizeObserver(function () {
         scheduleFit(session);
       });
-      session.resizeObserver.observe(hostEl);
+      session.resizeObserver.observe(fitEl);
     }
 
     term.onData(function (data) {
@@ -819,8 +967,7 @@
       ) {
         return;
       }
-      session.lastSize = { cols: size.cols, rows: size.rows };
-      sendJson(session, { type: "resize", cols: size.cols, rows: size.rows });
+      if (sendResize(session)) session.needsSizeSync = false;
     });
 
     renderTabs();
@@ -876,6 +1023,7 @@
       window.cancelAnimationFrame(session.resizeFrame);
       session.resizeFrame = null;
     }
+    session.fitCallbacks = [];
     if (session.resizeObserver) {
       session.resizeObserver.disconnect();
       session.resizeObserver = null;
@@ -974,6 +1122,8 @@
     }
     if (requestFailed) {
       statusText.textContent = messages().connectionFailed;
+      statusText.title = messages().connectionFailed;
+      statusText.scrollLeft = 0;
       status.hidden = false;
       reconnectButton.hidden = true;
     }
@@ -1432,6 +1582,11 @@
       var paneHint = sessions[h].paneEl.querySelector(".terminal-shared-hint");
       if (paneHint) paneHint.textContent = messages().sharedHint;
     }
+    for (var n = 0; n < sessions.length; n += 1) {
+      if (sessions[n].sizeNoticeEl && !sessions[n].sizeNoticeEl.hidden) {
+        sessions[n].sizeNoticeEl.textContent = messages().sizeTooSmall;
+      }
+    }
     renderTabs();
     renderStatus();
 
@@ -1444,12 +1599,6 @@
       }
       scheduleFit(session);
     }
-    window.requestAnimationFrame(function () {
-      var active = activeSession();
-      if (!active) return;
-      fitSession(active);
-      sendResize(active);
-    });
   }
 
   function connectHostSettings() {
@@ -1578,6 +1727,7 @@
         window.cancelAnimationFrame(session.resizeFrame);
         session.resizeFrame = null;
       }
+      session.fitCallbacks = [];
       if (session.resizeObserver) {
         session.resizeObserver.disconnect();
         session.resizeObserver = null;
@@ -1623,6 +1773,7 @@
   } else {
     status.hidden = false;
     statusText.textContent = messages().connectionFailed;
+    statusText.title = messages().connectionFailed;
     reconnectButton.hidden = true;
   }
 })();

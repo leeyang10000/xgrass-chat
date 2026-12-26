@@ -102,7 +102,12 @@ test("terminal UI uses the production path helpers for every app-scoped endpoint
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   assert.ok(html.indexOf('src="paths.js"') !== -1);
   assert.ok(html.indexOf('src="paths.js"') < html.indexOf('src="app.js"'));
+  assert.ok(html.indexOf('src="geometry.js"') !== -1);
+  assert.ok(html.indexOf('src="geometry.js"') < html.indexOf('src="app.js"'));
+  const geometry = readFileSync(new URL("./geometry.js", import.meta.url), "utf8");
+  assert.ok(geometry.includes("XgrassTerminalGeometry"));
   assert.ok(app.includes("XgrassTerminalPaths"));
+  assert.ok(app.includes("XgrassTerminalGeometry"));
   assert.ok(app.includes("TerminalPaths.appBasePath"));
   assert.ok(app.includes("TerminalPaths.ptyAccessQuery"));
   assert.ok(app.includes("TerminalPaths.ptyUrl"));

@@ -307,6 +307,8 @@ mod tests {
         );
         assert!(skill.description.contains("app tool"));
         assert!(skill.content.contains("xgrassChatVersionRequirement"));
+        assert!(skill.content.contains("Flexible layout, visible bounds and visual acceptance"));
+        assert!(skill.content.contains("Lead initiates, workers execute and verify"));
     }
 
     #[test]

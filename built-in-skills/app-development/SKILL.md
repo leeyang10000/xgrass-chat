@@ -504,6 +504,17 @@ other absolute paths to the page.
   update that changes nothing returns the current entity. Commit the write
   before reporting success; on failure roll back any optimistic UI state and
   return the error. Never fabricate success from a failed write.
+- **Developer-provided capability.** An app that supports real business actions
+  must expose them as discoverable MCP tools: document each tool's parameters,
+  stable entity IDs, return shape, stable failure codes, and the exact read or
+  verification call that proves the committed state. UI clicks and MCP calls
+  must go through the same business validation and persistence module.
+  Retryable writes must be idempotent on a client-supplied ID or request key,
+  and failures must return structured codes instead of optimistic success.
+  Pure static display pages must not claim business operation support.
+  Activity SSE tells the UI to re-read authoritative state; it is a
+  notification stream and focus/detail surface, never a command queue or proof
+  that a write succeeded.
 - Example business actions for an ordinary task list app:
 
 | Action | MCP tool | Input | Success result | Stable errors |
@@ -522,6 +533,96 @@ other absolute paths to the page.
   changed, and the UI re-reads authoritative state from its business layer. Do
   not treat the SSE stream as a database or a command queue, and do not put
   business data in the inbox or settings.
+
+### Flexible layout, visible bounds and visual acceptance
+
+**Start from a three-row shell.** Toolbar, content and status should share one
+flow so a status change never floats over the content. Copy this CSS shell
+(use the equivalent flex form when the rest of the app already uses flex):
+
+```css
+.app-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+}
+.app-toolbar,
+.app-status {
+  min-width: 0;
+}
+.app-content {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto; /* the one local scroll owner */
+}
+```
+
+The flex equivalent is a column shell with `flex: 0 0 auto` on the toolbar and
+status, and `flex: 1 1 auto; min-width: 0; min-height: 0` on the content.
+Every shrinkable node on the chain needs `min-width: 0` and `min-height: 0` or
+its content will force overflow. Let only the content (or an inner list/canvas)
+own scrolling; keep a hidden status (`display: none` or `[hidden]`) out of
+layout so it takes no height when absent and deducts height naturally when
+shown. In an embedded app iframe the container is the size authority; a top-level
+WebView page uses a dynamic viewport height with a fallback (`height: 100%;
+height: 100dvh`), while safe-area `env(safe-area-inset-*)` padding is applied
+once at the outermost shell and never repeated on inner panes.
+
+**List/form vs terminal/canvas.** They need different measurement strategies:
+
+- **Lists and forms** use local scrolling. Keep the primary action reachable,
+  call `scrollIntoView({ block: "nearest", inline: "nearest" })` on a focused
+  control after layout or soft-keyboard changes, and preserve the scroll
+  position across re-renders. Never cover fields or actions with fixed headers,
+  floating banners or hover-only tooltips.
+- **Terminals and canvases** must measure the real drawing box. A visual gutter
+  is not part of the measured content area: in the built-in Terminal, padding on
+  the element measured by FitAddon was counted as grid space, so the last row
+  extended up to 14 CSS px past the content box at some heights; a floating
+  status card then covered the bottom-right cells. The fix is a zero-padding
+  inner fit element (the outer element owns visual whitespace) plus an in-flow
+  status bar, not a hard-coded 14 px subtraction, a permanently reserved empty
+  row, a smaller font, or hidden overflow. Re-measure and refit after first
+  paint, font loading or host `fontSize` changes, split-pane drags, hidden
+  terminal tab or AppPane restore, soft-keyboard/visualViewport resize, and
+  status-bar show/hide. Coalesce size work in animation frames, only fit a
+  visible non-zero active pane, sync the new cols/rows to the PTY, and cancel
+  frames/observers when a session is disposed. If even one row cannot fit, show
+  a recoverable "not enough space" message instead of sending an invalid size,
+  and refit automatically when space returns without destroying the session.
+  When at the bottom follow the last line; when the user scrolled up, keep
+  their reading position instead of forcing a jump to the bottom.
+
+**Visual acceptance checklist.** Check these item by item on a real page, not
+only by matching CSS text:
+
+- Hierarchy: body/terminal content is primary, secondary/status metadata stays
+  readable but quieter, and the main recovery action (for example Reconnect or
+  Retry) is obvious even with a long detail string. Prefer background plus
+  border for selection rather than color alone; avoid heavy card shadows.
+- Spacing and shape: reuse a small spacing/radius scale and thin separators;
+  controls align consistently and the final content line is not clipped.
+- Host appearance stays live: read `GET .../host/settings` on load, subscribe to
+  `/host/settings/events`, and update `locale`, `theme`, `colorScheme`,
+  `palette` and `fontSize` immediately without reload, including zh/en copy
+  and system light/dark changes.
+- Normal text contrast should be at least 4.5:1 against its actual rendered
+  background (including opacity and layered surfaces). Do not encode the
+  shared-Agent-tab boundary with color alone; keep localized text such as
+  "shared input and output" visible when it changes.
+- Keyboard and touch: `:focus-visible` rings are not clipped by scrolling
+  containers; every interactive control is keyboard reachable; coarse-pointer
+  and narrow layouts keep primary tap targets at least 44 CSS px. Long status
+  or detail text has a focusable, touch-scrollable local region and never relies
+  on hover alone.
+- States: loading, empty, failure and retry states must not cover existing
+  content or controls; long localized strings may wrap or scroll locally but
+  must not crush buttons. Keep the last item, last terminal row and rightmost
+  cursor visible after the final layout settles.
 
 ### UI guidance
 
@@ -605,6 +706,47 @@ window.addEventListener("beforeunload", () => source.close());
 - Destroy resources when a page/tab is torn down: close `EventSource` and WebSocket
   connections, clear timers, and dispose UI/terminal objects.
 
+### Lead initiates, workers execute and verify
+
+- **Developers expose operable capability.** A display-only static page cannot
+  claim to support business operations. An operable app must ship discoverable
+  MCP tools for its core actions, with parameters, stable ids, structured
+  success/error payloads and a way to re-read the result. UI clicks and worker
+  tools share the same validation and persistence path; writes become visible
+  only after they commit, and retries stay idempotent. Activity SSE is a hint
+  to re-read, not a command queue and not proof of success.
+- **The lead delegates proactively.** When the user's goal needs app work, the
+  lead identifies the app, action, input limits and completion condition and
+  dispatches a worker; the user does not need to direct every step. Reuse the
+  original task only while it is unfinished or when the user explicitly asks
+  to reopen it; revisions of a completed result create a related new task
+  under the existing task-handoff rules. The lead has no `app`, MCP, shell or
+  file tools and never claims to have clicked or typed in the app itself.
+- **Workers confirm the key and use only available tools.** Call `app`
+  `list`/`get` to confirm the exact key, then `app open` when display is
+  needed, then only tools actually available in this worker turn. Ordinary
+  stdio MCP servers require `mcp__{server}__load_tools` first; built-in
+  Terminal host tools (`mcp__app-terminal-pty__*`) are provided directly. If
+  a new app's tools appear only on the next worker turn, report the remaining
+  actions explicitly. The lead may continue that same unfinished `task_id` via
+  `send_subagent` at most once; the worker must not repeat completed writes.
+- **Contrasting authorization cases.** For an open-only request ("open
+  Terminal"), confirm the key and stop after `open`; do not run commands and do
+  not claim the iframe rendered. For a shared Agent-tab request, create or
+  select an `owner=worker` session under the Terminal skill's authorization,
+  write, read, and report the actual returned line range and truncation; when
+  the user specifies `submit: false`, do not append Enter. Never guess, read,
+  write, close or probe `owner=user` private sessions, and never try to create a
+  user tab for a missing worker session.
+- **Result boundaries.** Distinguish requested display, written input,
+  submitted input, actually read output, and still-unknown outcomes. `alive`
+  proves only that the shell process is alive; it does not prove a command
+  finished, and an unknown exit code must be reported as unknown. Missing
+  tools, permission denial or an insufficient read leave the task unfinished;
+  never replace verification with a UI activity hint or a tool-call attempt.
+  Development, modification, fixes and packaging still load this
+  `app-development` skill first and use the `app` tool.
+
 #### Mobile / WebView
 
 - Every static `index.html` viewport must include `viewport-fit=cover` on the
@@ -637,6 +779,23 @@ window.addEventListener("beforeunload", () => source.close());
   never put the node API key or one-time launch ticket into any page URL, and
   do not delete existing PTY/WebSocket request parameters while adapting for
   mobile or WebView.
+
+#### Delivery self-check
+
+Before reporting a UI as complete, verify the following on the built page in
+addition to the mobile and safety constraints above:
+
+- The last item in lists/forms and every primary button are reachable without
+  horizontal page scrolling; long localized copy cannot push recovery actions
+  off screen.
+- Terminal/canvas pages show the complete last line and rightmost cursor after
+  the final size change, and the status bar never covers the grid.
+- The page has no unexpected horizontal scrollbar, and no permanent empty row is
+  reserved just to avoid clipping.
+- Hiding and re-showing the App tab or iframe and switching internal tabs require
+  no manual refresh, keep the session alive, and refit to the current size.
+- Short viewports still expose reconnect/retry and the shared-tab explanation,
+  or show a recoverable space message without destroying the session.
 
 ## 7. Persistence and migrations
 
@@ -699,13 +858,29 @@ task's own `dev` apps.
 
 **Opening vs operating vs developing**
 
-- If the user only asks to open/show an app, call `open` (or rely on the app
-  already being displayed) and stop; do not run commands or mutate app state.
-- To operate an existing app, confirm its exact key first, call `app open`, and
-  then use only tools actually available in this worker turn. If the app was
-  stopped and its MCP tools only appear on the next worker turn, stop and report
-  the explicit unfinished operation; the lead may continue the same task once
-  on the next turn. Never retry in a loop or claim the operation was done.
+- The lead initiates delegated app work from the user's goal; the user should
+  not have to direct each tool call. Reuse the original task only when it is
+  still unfinished or the user explicitly asks to reopen it; revisions of an
+  already completed result create a related new task under the existing
+  handoff rules.
+- If the user only asks to open/show an app, confirm the key and call `open`
+  (or rely on the app already being displayed), then stop. Do not run commands
+  or mutate app state, and do not claim the iframe finished rendering.
+- To operate an existing app, confirm its exact key with `list`/`get`, call
+  `app open`, and then use only tools actually available in this worker turn.
+  Ordinary stdio MCP servers need `mcp__{server}__load_tools` first; built-in
+  Terminal host tools are provided directly. If the app was stopped and its
+  tools only appear on the next worker turn, report the explicit unfinished
+  action; the lead may continue the same `task_id` via `send_subagent` at most
+  once, and the worker must not repeat completed writes. Never retry in a loop
+  or claim the operation was done.
+- For shared Agent-tab work, only create/select `owner=worker` sessions under
+  the Terminal skill; obey `submit: false` by not pressing Enter, and report
+  the actual line range and truncation returned by `read`. Never guess, touch
+  or probe `owner=user` private sessions. Report display requested, written,
+  submitted, read and unknown outcomes separately; `alive` and a UI activity
+  hint are not proof that a command succeeded, and a missing tool, permission
+  refusal or insufficient read means the operation remains incomplete.
 - To develop, modify, fix, or package an app, load this `app-development` skill
   first and use the `app` tool; never write a release root with shell commands.
 
@@ -898,3 +1073,42 @@ tasks/{taskId}/apps/hello-app/
    `{"action":"export","key":"dev:{taskId}:hello-app","target":"exports/hello-app.zip"}`.
    Export packs only `app/`; `data/` is never included. Built-in apps cannot
    be exported, uninstalled, or replaced.
+
+### 10.4 Operation boundary contrast: open-only, shared Agent tabs and failures
+
+These examples reuse the delegation rules above; they do not need another
+service implementation.
+
+- **Open-only.** User: "Open Terminal." The worker confirms
+  `release:terminal` with `app` `list`/`get` and calls
+  `{"action":"open","key":"release:terminal"}`. It reports that the app is
+  running and display was requested, then stops. It does not call PTY tools and
+  does not say the UI finished rendering.
+- **Shared Agent-tab write/read.** User: "In a shared Agent tab named `build`,
+  type `npm run dev` without pressing Enter, then read lines 10-20 and tell me
+  whether the output was truncated." The lead dispatches one worker with the
+  tab name, `submit: false` and the exact line range. The worker confirms the
+  key, opens Terminal if needed, and only uses tools available in that turn. If
+  the app had to be started/opened and the tools appear next turn, it reports
+  the remaining actions; the lead resumes the same `task_id` with
+  `send_subagent` at most once. On the executing turn it calls
+  `mcp__app-terminal-pty__create {"name":"build"}`, then
+  `mcp__app-terminal-pty__write {"sessionId":"<id>","text":"npm run dev","submit":false}`
+  and reports that input was written but not submitted. It calls
+  `mcp__app-terminal-pty__read {"sessionId":"<id>","fromLine":10,"toLine":20}`
+  and reports the returned `lineBegin`/`lineEnd`/`totalLines`/`truncated`
+  values exactly, noting `alive` only means the shell process is alive and
+  `exitCode: null` means unknown. It never guesses IDs or reads, writes, closes
+  or probes an `owner=user` private tab.
+- **Failure and incomplete reads.** If the requested lines exceed the returned
+  range, or the result has `truncated: true`, report the actual returned range
+  and truncation rather than the requested window. If a required tool is
+  absent, permission is denied, or the read is insufficient, report exactly
+  what remains unfinished; do not report the operation as successful or cite a
+  UI activity hint as proof. A UI write that fails must roll back its optimistic
+  display and return the stable failure code from the same business layer.
+- **Completed-task revision.** If the user asks to add another action after the
+  original task already finished, create a related new task under the existing
+  handoff rules. Reuse the original task only while it is incomplete or when the
+  user explicitly asks to reopen it. The same rule applies to development,
+  modification, fixing and packaging requests.
