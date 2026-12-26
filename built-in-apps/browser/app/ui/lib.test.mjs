@@ -336,3 +336,955 @@ test("wheel coalescer merges high-frequency deltas within the interval and flush
   assert.equal(coalescer.hasPending(), false);
   assert.equal(sent.length, 3);
 });
+
+test("effective WebRTC content rect excludes add-borders and object-fit bars", () => {
+  // 4:3 viewport encoded into a fixed 16:9 frame then object-fit contained in
+  // a 4:3 element: only the central 4:3 content area receives input.
+  const rect = { left: 0, top: 0, width: 800, height: 600 };
+  const mapped = Lib.effectiveVideoRect(rect, 1280, 720, 800, 600);
+  assert.equal(Math.round(mapped.width), 600);
+  assert.equal(Math.round(mapped.height), 450);
+  assert.equal(Math.round(mapped.left), 100);
+  assert.equal(Math.round(mapped.top), 75);
+  // Matching 16:9 viewport fills the rendered video width.
+  const wide = Lib.effectiveVideoRect({ left: 10, top: 20, width: 800, height: 450 }, 1280, 720, 1600, 900);
+  assert.equal(Math.round(wide.width), 800);
+  assert.equal(Math.round(wide.height), 450);
+  assert.equal(Math.round(wide.left), 10);
+  assert.equal(Math.round(wide.top), 20);
+  // Canvas-style direct 4:3 rect is unchanged.
+  assert.equal(Lib.subscriptionKey("tab-a", { width: 800, height: 600, dpr: 1 }, "sharp"), "tab-a|800x600@1|sharp");
+});
+
+function createBrowserUiHarness(initialTabs) {
+  let now = 1000;
+  const baseNow = 5000;
+  let timerId = 0;
+  const timers = new Map();
+  function setTimeoutFake(fn, ms) {
+    const id = ++timerId;
+    timers.set(id, { at: now + Math.max(0, Number(ms) || 0), fn });
+    return id;
+  }
+  function clearTimeoutFake(id) {
+    timers.delete(id);
+  }
+  function advance(ms) {
+    const target = now + ms;
+    for (;;) {
+      let nextId = null;
+      let nextAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.at <= target && entry.at < nextAt) {
+          nextAt = entry.at;
+          nextId = id;
+        }
+      }
+      if (nextId === null) break;
+      const entry = timers.get(nextId);
+      timers.delete(nextId);
+      now = entry.at;
+      entry.fn();
+    }
+    now = target;
+  }
+
+  let elementSeq = 0;
+  class FakeElement {
+    constructor(tag, id) {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.id = id || "";
+      this.children = [];
+      this.listeners = {};
+      this.attrs = {};
+      this.style = {};
+      this._text = "";
+      this.value = "";
+      this.title = "";
+      this.placeholder = "";
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.clientWidth = 800;
+      this.clientHeight = 600;
+      this.width = 300;
+      this.height = 150;
+      this._rect = null;
+      this._nodeId = ++elementSeq;
+    }
+    set textContent(value) {
+      this._text = value == null ? "" : String(value);
+      if (this._text === "") this.children = [];
+    }
+    get textContent() {
+      return this._text;
+    }
+    setAttribute(name, value) {
+      this.attrs[name] = String(value);
+      if (name === "hidden") this.hidden = true;
+    }
+    getAttribute(name) {
+      return this.attrs[name];
+    }
+    addEventListener(type, fn) {
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners[type];
+      if (!list) return;
+      const index = list.indexOf(fn);
+      if (index !== -1) list.splice(index, 1);
+    }
+    appendChild(child) {
+      this.children.push(child);
+      child.parentNode = this;
+      return child;
+    }
+    querySelector(selector) {
+      if (selector === 'option[value="smooth"]') return this._options && this._options.smooth;
+      if (selector === 'option[value="balanced"]') return this._options && this._options.balanced;
+      if (selector === 'option[value="sharp"]') return this._options && this._options.sharp;
+      return null;
+    }
+    closest(selector) {
+      if (selector === "#control-overlay") return null;
+      return null;
+    }
+    focus() {
+      documentObj.activeElement = this;
+    }
+    blur() {
+      if (documentObj.activeElement === this) documentObj.activeElement = null;
+    }
+    getBoundingClientRect() {
+      return this._rect || { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight };
+    }
+    setPointerCapture() {}
+    releasePointerCapture() {}
+    hasPointerCapture() { return false; }
+    getContext() {
+      if (!this._ctx) {
+        this._ctx = {
+          clearRect() { this.clearCount = (this.clearCount || 0) + 1; },
+          drawImage() { this.drawCount = (this.drawCount || 0) + 1; },
+          imageSmoothingEnabled: true,
+        };
+      }
+      return this._ctx;
+    }
+    play() { return Promise.resolve(); }
+    dispatch(type, init) {
+      const event = Object.assign({
+        type,
+        target: this,
+        currentTarget: this,
+        preventDefault() {},
+        stopPropagation() {},
+      }, init || {});
+      (this.listeners[type] || []).slice().forEach((fn) => fn(event));
+      return event;
+    }
+  }
+
+  const directed = [
+    "error-bar", "connection-status", "tab-list", "new-tab", "back-btn", "forward-btn",
+    "reload-btn", "address-form", "address", "quality", "stage", "empty", "empty-text",
+    "empty-new", "canvas-wrap", "preview-video", "canvas", "ime", "control-overlay",
+    "control-overlay-text", "control-overlay-btn", "tab-hint", "sync-indicator", "toast",
+  ];
+  const elements = {};
+  for (const id of directed) {
+    const tag = id === "canvas" ? "canvas" : id === "preview-video" ? "video" : id === "ime" ? "textarea" : id === "address" ? "input" : id === "quality" ? "select" : "div";
+    elements[id] = new FakeElement(tag, id);
+  }
+  elements.quality._options = {
+    smooth: new FakeElement("option"),
+    balanced: new FakeElement("option"),
+    sharp: new FakeElement("option"),
+  };
+  elements["preview-video"].hidden = true;
+  elements["canvas-wrap"].hidden = true;
+  elements.empty.hidden = true;
+  elements.stage.clientWidth = 800;
+  elements.stage.clientHeight = 600;
+  elements["canvas-wrap"].clientWidth = 800;
+  elements["canvas-wrap"].clientHeight = 600;
+  elements.canvas.clientWidth = 800;
+  elements.canvas.clientHeight = 600;
+  elements["canvas-wrap"]._rect = { left: 0, top: 0, width: 800, height: 600 };
+  elements.canvas._rect = { left: 0, top: 0, width: 800, height: 600 };
+
+  const documentListeners = {};
+  const documentObj = {
+    readyState: "complete",
+    hidden: false,
+    title: "",
+    activeElement: null,
+    getElementById(id) {
+      if (!elements[id]) elements[id] = new FakeElement("div", id);
+      return elements[id];
+    },
+    createElement(tag) {
+      return new FakeElement(tag);
+    },
+    createTextNode(text) {
+      return { textContent: String(text) };
+    },
+    addEventListener(type, fn) {
+      (documentListeners[type] = documentListeners[type] || []).push(fn);
+    },
+    dispatch(type) {
+      (documentListeners[type] || []).slice().forEach((fn) => fn({ type }));
+    },
+  };
+
+  const windowListeners = {};
+  const storage = {};
+  const sockets = [];
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.binaryType = "blob";
+      this.sent = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(String(data)));
+    }
+    close() {
+      this.readyState = 3;
+      if (this.onclose) this.onclose({});
+    }
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  FakeWebSocket.CLOSING = 2;
+  FakeWebSocket.CLOSED = 3;
+
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.connectionState = "new";
+      this.onicecandidate = null;
+      this.ontrack = null;
+      this.onconnectionstatechange = null;
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.closed = false;
+      this.id = FakeRTCPeerConnection.instances.length + 1;
+      FakeRTCPeerConnection.instances.push(this);
+    }
+    addTransceiver() {}
+    createOffer() {
+      return Promise.resolve({
+        type: "offer",
+        sdp: "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n",
+      });
+    }
+    setLocalDescription(desc) {
+      this.localDescription = desc;
+      return Promise.resolve();
+    }
+    setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+      return Promise.resolve();
+    }
+    addIceCandidate() {
+      return Promise.resolve();
+    }
+    close() {
+      this.closed = true;
+      this.connectionState = "closed";
+    }
+  }
+  FakeRTCPeerConnection.instances = [];
+  class FakeMediaStream {
+    constructor() {
+      this.id = "stream";
+    }
+  }
+
+  const locationObj = {
+    href: "http://127.0.0.1:4000/apps/release/browser/ui/ui/index.html#browserAccess=ui-token",
+    origin: "http://127.0.0.1:4000",
+    pathname: "/apps/release/browser/ui/ui/index.html",
+    hash: "#browserAccess=ui-token",
+  };
+  let currentTabs = initialTabs.map((tab) => Object.assign({}, tab));
+
+  function jsonResponse(value) {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      text: () => Promise.resolve(JSON.stringify(value)),
+    });
+  }
+  function fetchFake(url, options) {
+    const method = (options && options.method) || "GET";
+    const path = String(url);
+    if (path.includes("/focus")) return new Promise(() => {});
+    if (path.includes("/tabs")) {
+      if (method === "GET") return jsonResponse({ tabs: currentTabs });
+      if (method === "POST") {
+        const body = options && options.body ? JSON.parse(options.body) : {};
+        const created = {
+          id: "tab-new",
+          owner: "user",
+          controller: "user",
+          taskId: null,
+          title: "",
+          url: body.url || "about:blank",
+          openerTabId: null,
+          active: false,
+        };
+        currentTabs.push(created);
+        return jsonResponse(created);
+      }
+      if (method === "DELETE") {
+        const id = decodeURIComponent(path.split("/tabs/")[1].split("?")[0]);
+        currentTabs = currentTabs.filter((tab) => tab.id !== id);
+        return jsonResponse({ closed: true, id });
+      }
+    }
+    return jsonResponse({});
+  }
+
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      FakeResizeObserver.instances.push(this);
+    }
+    observe() {}
+  }
+  FakeResizeObserver.instances = [];
+
+  const windowObj = {
+    location: locationObj,
+    parent: null,
+    devicePixelRatio: 1,
+    localStorage: {
+      getItem(key) { return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null; },
+      setItem(key, value) { storage[key] = String(value); },
+    },
+    setTimeout: setTimeoutFake,
+    clearTimeout: clearTimeoutFake,
+    requestAnimationFrame(fn) { return setTimeoutFake(fn, 16); },
+    addEventListener(type, fn) {
+      (windowListeners[type] = windowListeners[type] || []).push(fn);
+    },
+  };
+  windowObj.parent = windowObj;
+  windowObj.window = windowObj;
+
+  const sandbox = {
+    window: windowObj,
+    document: documentObj,
+    navigator: { language: "en-US" },
+    WebSocket: FakeWebSocket,
+    fetch: fetchFake,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Blob,
+    Promise,
+    console,
+    Date: { now: () => baseNow + now },
+    performance: { now: () => now },
+    setTimeout: setTimeoutFake,
+    clearTimeout: clearTimeoutFake,
+    requestAnimationFrame: windowObj.requestAnimationFrame,
+    createImageBitmap: () => Promise.resolve({
+      width: 800,
+      height: 600,
+      close() {},
+    }),
+    ResizeObserver: FakeResizeObserver,
+    RTCPeerConnection: FakeRTCPeerConnection,
+    MediaStream: FakeMediaStream,
+    atob: (value) => Buffer.from(String(value), "base64").toString("binary"),
+    btoa: (value) => Buffer.from(String(value), "binary").toString("base64"),
+    navigatorObj: null,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+
+  const libSource = readFileSync(new URL("./lib.js", import.meta.url), "utf8");
+  const appSource = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  const vm = require("node:vm");
+  const context = vm.createContext(sandbox);
+  vm.runInContext(libSource, context, { filename: "lib.js" });
+  windowObj.BrowserLib = sandbox.BrowserLib;
+  vm.runInContext(appSource, context, { filename: "app.js" });
+
+  function allSent() {
+    return sockets.flatMap((socket) => socket.sent);
+  }
+  function sentOfTypes(types) {
+    return allSent().filter((msg) => types.includes(msg.type));
+  }
+
+  return {
+    elements,
+    sockets,
+    window: windowObj,
+    document: documentObj,
+    advance,
+    relayout(width, height) {
+      elements.stage.clientWidth = width;
+      elements.stage.clientHeight = height;
+      elements["canvas-wrap"].clientWidth = width;
+      elements["canvas-wrap"].clientHeight = height;
+      elements.canvas.clientWidth = width;
+      elements.canvas.clientHeight = height;
+      elements["canvas-wrap"]._rect = { left: 0, top: 0, width, height };
+      elements.canvas._rect = { left: 0, top: 0, width, height };
+      (windowListeners.resize || []).slice().forEach((fn) => fn({ type: "resize" }));
+    },
+    dispatchWindow(type, event) {
+      (windowListeners[type] || []).slice().forEach((fn) => fn(event || { type }));
+    },
+    allSent,
+    sentOfTypes,
+    fetchCalls: [],
+    peerConnections: FakeRTCPeerConnection.instances,
+    documentListeners,
+  };
+}
+
+test("UI coordinator sends one request at a time, blocks stale input, and ignores old confirmations", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+  await flush();
+  const { elements, sockets } = harness;
+  assert.equal(sockets.length, 1, "one stream connection");
+  const socket = sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  const auth = socket.sent[0];
+  assert.equal(auth.type, "auth");
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "auth_ok",
+      capabilities: ["binary-jpeg-v1"],
+      relay: false,
+    }),
+  });
+  let requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].type, "subscribe");
+  assert.equal(requests[0].tabId, "tab-a");
+  assert.equal(requests[0].width, 800);
+  assert.equal(requests[0].height, 600);
+  assert.equal(requests[0].quality, "balanced");
+  const firstRequestId = requests[0].requestId;
+  assert.ok(firstRequestId);
+
+  // Resize, quality change, pointer/key/text attempts all happen while the
+  // first confirmation is still delayed: no old-seq input and no second
+  // subscription request may be sent.
+  elements.stage.clientWidth = 900;
+  elements.stage.clientHeight = 650;
+  harness.relayout(900, 650);
+  harness.advance(200);
+  elements.quality.value = "sharp";
+  elements.quality.dispatch("change");
+  const canvasWrap = elements["canvas-wrap"];
+  canvasWrap.dispatch("pointerdown", { pointerType: "mouse", button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+  canvasWrap.dispatch("pointermove", { pointerType: "mouse", pointerId: 1, clientX: 120, clientY: 120 });
+  canvasWrap.dispatch("pointerup", { pointerType: "mouse", pointerId: 1, clientX: 120, clientY: 120 });
+  elements.ime.value = "你好";
+  elements.ime.dispatch("input");
+  elements.ime.dispatch("keydown", { key: "Enter", code: "Enter", modifiers: 0, preventDefault() {} });
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 1, "only one in-flight request");
+  assert.equal(harness.sentOfTypes(["pointer", "key", "text", "wheel"]).length, 0, "no stale input while waiting");
+  assert.equal(elements.toast.hidden, false, "rejected critical input gets one explicit notice");
+
+  // Switch to B while A's request is still pending, then deliver the old A
+  // confirmation: it must not become active or send input to A.
+  assert.equal(elements["tab-list"].children.length, 2);
+  elements["tab-list"].children[1].dispatch("click");
+  assert.equal(elements["tab-list"].children[1].getAttribute("aria-selected"), "true");
+  harness.advance(200);
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 1);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed",
+      tabId: "tab-a",
+      seq: 1,
+      width: 800,
+      height: 600,
+      dpr: 1,
+      quality: "balanced",
+      binary: true,
+      requestId: firstRequestId,
+    }),
+  });
+  requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].type, "subscribe", "A's old confirmation ends its wait, then sends B target");
+  assert.equal(requests[1].tabId, "tab-b");
+  assert.equal(requests[1].width, 900);
+  assert.equal(requests[1].height, 650);
+  assert.equal(requests[1].quality, "sharp");
+  const bRequestId = requests[1].requestId;
+
+  // Rapid A/B/A only updates the final target while B's request is pending.
+  elements["tab-list"].children[0].dispatch("click");
+  elements["tab-list"].children[1].dispatch("click");
+  elements["tab-list"].children[0].dispatch("click");
+  harness.advance(200);
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2, "rapid switching does not send extra requests");
+  assert.equal(harness.sentOfTypes(["pointer", "key", "text"]).length, 0);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed",
+      tabId: "tab-b",
+      seq: 2,
+      width: 900,
+      height: 650,
+      dpr: 1,
+      quality: "sharp",
+      binary: true,
+      requestId: bRequestId,
+    }),
+  });
+  requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].type, "subscribe");
+  assert.equal(requests[2].tabId, "tab-a");
+  assert.equal(requests[2].width, 900);
+  assert.equal(requests[2].height, 650);
+  assert.equal(requests[2].quality, "sharp");
+  assert.equal(elements["tab-list"].children[0].getAttribute("aria-selected"), "true");
+
+  // Confirm the final A subscription. Duplicate confirmation must not clear
+  // or rebuild the canvas, and input now uses the confirmed seq/tabId once.
+  const aRequestId = requests[2].requestId;
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed",
+      tabId: "tab-a",
+      seq: 5,
+      width: 900,
+      height: 650,
+      dpr: 1,
+      quality: "sharp",
+      binary: true,
+      requestId: aRequestId,
+    }),
+  });
+  const canvas = elements.canvas;
+  const clearBefore = canvas.getContext("2d").clearCount || 0;
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed",
+      tabId: "tab-a",
+      seq: 5,
+      width: 900,
+      height: 650,
+      dpr: 1,
+      quality: "sharp",
+      binary: true,
+    }),
+  });
+  assert.equal(canvas.getContext("2d").clearCount || 0, clearBefore, "duplicate ack does not clear canvas");
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 3, "duplicate ack sends no new request");
+  assert.equal(elements["canvas-wrap"].hidden, false);
+
+  // Deliver one frame to establish current display metadata, then send input.
+  const jpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString("base64");
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "frame",
+      tabId: "tab-a",
+      seq: 5,
+      frameId: 1,
+      data: jpegBase64,
+      metadata: {
+        viewportWidth: 900,
+        viewportHeight: 650,
+        dpr: 1,
+        deviceWidth: 900,
+        deviceHeight: 650,
+        pageScaleFactor: 1,
+      },
+    }),
+  });
+  await flush();
+  harness.advance(20);
+  const canvasWrap2 = elements["canvas-wrap"];
+  canvasWrap2.dispatch("pointerdown", { pointerType: "mouse", button: 0, pointerId: 2, clientX: 100, clientY: 100 });
+  canvasWrap2.dispatch("pointerup", { pointerType: "mouse", pointerId: 2, clientX: 100, clientY: 100 });
+  elements.ime.value = "测试";
+  elements.ime.dispatch("input");
+  const inputs = harness.sentOfTypes(["pointer", "key", "text"]);
+  assert.equal(inputs.length, 3, "press, release and text each sent once");
+  for (const msg of inputs) {
+    assert.equal(msg.seq, 5);
+    assert.equal(msg.tabId, "tab-a");
+  }
+  assert.equal(inputs.filter((msg) => msg.type === "pointer" && msg.event === "mousePressed").length, 1);
+  assert.equal(inputs.filter((msg) => msg.type === "pointer" && msg.event === "mouseReleased").length, 1);
+  assert.equal(inputs.filter((msg) => msg.type === "text").length, 1);
+});
+
+test("popup notifications only auto-select user foreground children and closing returns to the opener", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+  await flush();
+  const { elements, sockets } = harness;
+  const socket = sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  socket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }),
+  });
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true,
+    }),
+  });
+  const selectedId = () => {
+    const nodes = elements["tab-list"].children;
+    const index = nodes.findIndex((node) => node.getAttribute("aria-selected") === "true");
+    return ["tab-a", "tab-b", "child-bg", "child-fg", "child-other"][index];
+  };
+  const requestCount = () => harness.sentOfTypes(["subscribe", "resize"]).length;
+
+  // Background popup and agent-style new page appear without stealing focus.
+  const tabsWithBg = [
+    ...(elements["tab-list"].children.length ? [
+      { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+      { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+    ] : []),
+    { id: "child-bg", owner: "worker", controller: "agent", taskId: 9, title: "BG", url: "https://bg.test/", openerTabId: "tab-a", active: false },
+  ];
+  socket.onmessage({ data: JSON.stringify({ type: "tabs", tabs: tabsWithBg }) });
+  socket.onmessage({
+    data: JSON.stringify({ type: "tabOpened", tabId: "child-bg", openerTabId: "tab-a", userGesture: false }),
+  });
+  assert.equal(selectedId(), "tab-a");
+  assert.equal(requestCount(), 1);
+
+  // A true user foreground popup from the current opener selects once.
+  const tabsWithFg = tabsWithBg.concat([
+    { id: "child-fg", owner: "user", controller: "user", title: "FG", url: "https://fg.test/", openerTabId: "tab-a", active: false },
+  ]);
+  socket.onmessage({ data: JSON.stringify({ type: "tabs", tabs: tabsWithFg }) });
+  socket.onmessage({
+    data: JSON.stringify({ type: "tabOpened", tabId: "child-fg", openerTabId: "tab-a", userGesture: true }),
+  });
+  assert.equal(selectedId(), "child-fg");
+  assert.equal(requestCount(), 2, "selecting the popup uses the unified subscribe path");
+  // Duplicate notification or push with the same child does not select again.
+  socket.onmessage({
+    data: JSON.stringify({ type: "tabOpened", tabId: "child-fg", openerTabId: "tab-a", userGesture: true }),
+  });
+  assert.equal(requestCount(), 2);
+
+  // Closing the active child returns to its still existing opener.
+  socket.onmessage({ data: JSON.stringify({ type: "closed", tabId: "child-fg" }) });
+  assert.equal(selectedId(), "tab-a", "close child returns to opener tab-a");
+  assert.equal(requestCount(), 3);
+
+  // A foreground notification whose opener is not the current page does not steal focus.
+  const tabsWithOther = tabsWithBg.concat([
+    { id: "child-other", owner: "user", controller: "user", title: "Other", url: "https://other.test/", openerTabId: "tab-b", active: false },
+  ]);
+  socket.onmessage({ data: JSON.stringify({ type: "tabs", tabs: tabsWithOther }) });
+  socket.onmessage({
+    data: JSON.stringify({ type: "tabOpened", tabId: "child-other", openerTabId: "tab-b", userGesture: true }),
+  });
+  assert.equal(selectedId(), "tab-a");
+  assert.equal(requestCount(), 3);
+});
+
+test("stale errors are routed before showError and merge into one current-tab resync", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+  ]);
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+  await flush();
+  const { elements, sockets } = harness;
+  const socket = sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  socket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }),
+  });
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true,
+    }),
+  });
+  assert.equal(harness.sentOfTypes(["subscribe"]).length, 1);
+  assert.equal(elements["error-bar"].hidden, true);
+
+  // Known old-generation move only counts plus requests one resync of the current tab.
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "error",
+      code: "STALE_SUBSCRIPTION",
+      message: "input belongs to an older subscription",
+      operation: "pointer",
+      event: "mouseMoved",
+      kind: "input",
+      receivedSeq: 1,
+      activeSeq: 2,
+      tabId: "tab-a",
+    }),
+  });
+  assert.equal(elements["error-bar"].hidden, true, "stale error does not use the layout-shifting red bar");
+  let requests = harness.sentOfTypes(["subscribe", "resize"]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].type, "subscribe");
+  assert.equal(requests[1].tabId, "tab-a");
+  assert.equal(requests[1].requestId && requests[1].requestId.length > 0, true);
+  const resyncId = requests[1].requestId;
+  // A second stale report while the resync is in flight is merged (no new request).
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "error",
+      code: "STALE_SUBSCRIPTION",
+      operation: "wheel",
+      kind: "input",
+      receivedSeq: 1,
+      activeSeq: 2,
+      tabId: "tab-a",
+    }),
+  });
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 2, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true, requestId: resyncId,
+    }),
+  });
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2);
+
+  // A genuine stale critical input is rejected with one clear notice and no replay.
+  const beforeInputs = harness.sentOfTypes(["text", "key", "pointer"]).length;
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "error",
+      code: "STALE_SUBSCRIPTION",
+      operation: "text",
+      kind: "input",
+      receivedSeq: 1,
+      activeSeq: 2,
+      tabId: "tab-a",
+    }),
+  });
+  assert.equal(elements.toast.hidden, false);
+  assert.equal(harness.sentOfTypes(["text", "key", "pointer"]).length, beforeInputs, "rejected input is never replayed");
+  assert.equal(elements["error-bar"].hidden, true);
+  assert.equal(harness.sentOfTypes(["subscribe", "resize"]).length, 2, "already in sync: no extra resync");
+
+  // Confirmation timeout exits waiting; one recovery is allowed, then manual reconnect is shown.
+  harness.relayout(900, 650);
+  harness.advance(120);
+  assert.equal(harness.sentOfTypes(["resize"]).length, 1);
+  harness.advance(5000);
+  assert.equal(harness.sentOfTypes(["resize"]).length, 2, "one automatic recovery retry");
+  harness.advance(5000);
+  assert.equal(harness.sentOfTypes(["resize"]).length, 2, "no automatic loop after recovery fails");
+  assert.equal(elements["sync-indicator"].hidden, false);
+  assert.equal(elements["sync-indicator"].getAttribute("data-state"), "error");
+  harness.advance(20000);
+  assert.equal(harness.sentOfTypes(["resize"]).length, 2);
+});
+
+function jpegFrame(tabId, seq, frameId, width, height) {
+  return {
+    type: "frame",
+    tabId,
+    seq,
+    frameId,
+    data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString("base64"),
+    metadata: {
+      viewportWidth: width,
+      viewportHeight: height,
+      dpr: 1,
+      deviceWidth: width,
+      deviceHeight: height,
+      pageScaleFactor: 1,
+    },
+  };
+}
+
+test("JPEG interaction stress keeps one request in flight and never shifts the error bar", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+  await flush();
+  const { elements, sockets } = harness;
+  const socket = sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  socket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }),
+  });
+  let seq = 0;
+  const confirmedIds = new Set();
+  const confirmUntilIdle = async () => {
+    for (let step = 0; step < 8; step += 1) {
+      await flush();
+      const requests = harness.sentOfTypes(["subscribe", "resize"]);
+      const last = requests[requests.length - 1];
+      if (!last || confirmedIds.has(last.requestId)) return last;
+      seq += 1;
+      confirmedIds.add(last.requestId);
+      socket.onmessage({
+        data: JSON.stringify({
+          type: "subscribed",
+          tabId: last.tabId,
+          seq,
+          width: last.width,
+          height: last.height,
+          dpr: last.dpr || 1,
+          quality: last.quality,
+          binary: true,
+          requestId: last.requestId,
+        }),
+      });
+      socket.onmessage({
+        data: JSON.stringify(jpegFrame(last.tabId, seq, seq, last.width, last.height)),
+      });
+    }
+    return harness.sentOfTypes(["subscribe", "resize"]).slice(-1)[0];
+  };
+  await confirmUntilIdle();
+  const qualities = ["smooth", "balanced", "sharp"];
+  for (let round = 0; round < 50; round += 1) {
+    const width = 700 + (round % 5) * 40;
+    const height = 500 + (round % 3) * 30;
+    harness.relayout(width, height);
+    harness.advance(200);
+    elements.quality.value = qualities[round % qualities.length];
+    elements.quality.dispatch("change");
+    const pendingBefore = harness.sentOfTypes(["subscribe", "resize"]).length;
+    elements["tab-list"].children[round % 2].dispatch("click");
+    harness.advance(50);
+    assert.equal(
+      harness.sentOfTypes(["subscribe", "resize"]).length,
+      pendingBefore,
+      `round ${round}: waiting request is not replaced`,
+    );
+    const confirmed = await confirmUntilIdle();
+    harness.document.hidden = true;
+    harness.document.dispatch("visibilitychange");
+    harness.advance(20);
+    harness.document.hidden = false;
+    harness.document.dispatch("visibilitychange");
+    harness.advance(20);
+    const afterVisible = await confirmUntilIdle();
+    const shown = afterVisible || confirmed;
+    socket.onmessage({
+      data: JSON.stringify(jpegFrame(shown.tabId, seq, 10000 + round, shown.width, shown.height)),
+    });
+    await flush();
+    harness.advance(20);
+    const wrap = elements["canvas-wrap"];
+    wrap.dispatch("pointerdown", { pointerType: "mouse", button: 0, pointerId: round + 10, clientX: 80, clientY: 80 });
+    wrap.dispatch("pointerup", { pointerType: "mouse", pointerId: round + 10, clientX: 80, clientY: 80 });
+    assert.equal(elements["error-bar"].hidden, true, `round ${round}: error bar stays collapsed`);
+  }
+  const inputs = harness.sentOfTypes(["pointer"]);
+  assert.equal(inputs.filter((msg) => msg.event === "mousePressed").length, 50);
+  assert.equal(inputs.filter((msg) => msg.event === "mouseReleased").length, 50);
+  for (const msg of inputs) {
+    assert.ok(msg.seq > 0);
+    assert.ok(msg.tabId === "tab-a" || msg.tabId === "tab-b");
+  }
+  assert.equal(elements["error-bar"].hidden, true);
+  assert.ok(harness.sentOfTypes(["subscribe", "resize"]).length <= 160);
+});
+
+test("WebRTC callbacks are isolated across tab switches and do not overlay the new page", async () => {
+  const harness = createBrowserUiHarness([
+    { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+    { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+  ]);
+  const flush = async () => {
+    for (let i = 0; i < 12; i += 1) await Promise.resolve();
+  };
+  await flush();
+  const { elements, sockets } = harness;
+  const socket = sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  socket.onmessage({
+    data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1", "webrtc-v1"], relay: false }),
+  });
+  const first = harness.sentOfTypes(["subscribe"])[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-a", seq: 1, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true, requestId: first.requestId,
+    }),
+  });
+  await flush();
+  assert.equal(harness.peerConnections.length, 1);
+  const firstPc = harness.peerConnections[0];
+  assert.equal(harness.sentOfTypes(["rtcOffer"]).length, 1);
+  elements["tab-list"].children[1].dispatch("click");
+  harness.advance(200);
+  const secondReq = harness.sentOfTypes(["subscribe"]).slice(-1)[0];
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId: "tab-b", seq: 2, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true, requestId: secondReq.requestId,
+    }),
+  });
+  await flush();
+  assert.equal(firstPc.closed, true, "old peer is closed on tab change");
+  assert.equal(harness.peerConnections.length, 2);
+  const secondPc = harness.peerConnections[1];
+  assert.equal(secondPc.closed, false);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "rtcAnswer",
+      tabId: "tab-a",
+      seq: 1,
+      rtcId: "rtc-old",
+      sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n",
+    }),
+  });
+  await flush();
+  assert.equal(secondPc.remoteDescription, null, "old answer does not attach to the new peer");
+  if (typeof firstPc.ontrack === "function") {
+    firstPc.ontrack({ streams: [{ id: "old" }], track: {} });
+  }
+  assert.equal(elements["preview-video"].srcObject == null || elements["preview-video"].srcObject.id !== "old", true);
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "rtcAnswer",
+      tabId: "tab-b",
+      seq: 2,
+      rtcId: "rtc-new",
+      sdp: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n",
+    }),
+  });
+  await flush();
+  assert.equal(secondPc.remoteDescription && secondPc.remoteDescription.type, "answer");
+});

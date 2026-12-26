@@ -1890,3 +1890,16 @@ fn load_app_skill(app: &InstalledApp, relative: &str) -> Result<AppSkillCapabili
         relative_path: relative.replace('\\', "/"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::version_is_newer;
+
+    #[test]
+    fn builtin_browser_patch_is_newer_than_previous_seed() {
+        assert!(version_is_newer("0.2.2", "0.2.1"));
+        assert!(!version_is_newer("0.2.1", "0.2.2"));
+        assert!(!version_is_newer("0.2.2", "0.2.2"));
+        assert!(version_is_newer("0.2.0", "0.1.9"));
+    }
+}

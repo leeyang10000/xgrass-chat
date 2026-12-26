@@ -41,14 +41,57 @@ fn start_fixture_server() -> (u16, std::thread::JoinHandle<()>) {
     let handle = std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let mut buffer = [0u8; 2048];
-            let _ = stream.read(&mut buffer);
-            let body = r#"<!doctype html><html><head><meta charset="utf-8"><title>fixture</title></head>
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let body = if path.starts_with("/links") {
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>links</title></head>
+<body style="margin:0;font:16px sans-serif">
+<a id="same" href="/page2" style="position:fixed;left:10px;top:10px;width:180px;height:40px;display:block">same page</a>
+<a id="blank" target="_blank" href="/popup?kind=blank" style="position:fixed;left:10px;top:60px;width:180px;height:40px;display:block">new tab</a>
+<a id="noref" target="_blank" rel="noopener" href="/popup?kind=noopener" style="position:fixed;left:10px;top:110px;width:180px;height:40px;display:block">noopener</a>
+<button id="openjs" style="position:fixed;left:10px;top:160px;width:180px;height:40px" onclick="window.open('/popup?kind=js','_blank')">js</button>
+<button id="delayed" style="position:fixed;left:10px;top:210px;width:180px;height:40px" onclick="var w=window.open('about:blank','_blank'); if(w) setTimeout(function(){ w.location='/popup?kind=delayed'; }, 300);">delayed</button>
+</body></html>"#
+            } else if path.starts_with("/page2") {
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>page2</title></head>
+<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">PAGE2-CONTENT</h1></body></html>"#
+            } else if path.starts_with("/popup") {
+                let kind = path
+                    .split("kind=")
+                    .nth(1)
+                    .unwrap_or("unknown")
+                    .split('&')
+                    .next()
+                    .unwrap_or("unknown");
+                let body = format!(
+                    r#"<!doctype html><html><head><meta charset="utf-8"><title>popup-{kind}</title></head>
+<body style="margin:0;font:16px sans-serif"><h1 id="h" style="position:fixed;left:10px;top:10px">POPUP-{kind}</h1></body></html>"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                continue;
+            } else if path.starts_with("/autoopen") {
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>autoopen</title></head>
+<body style="margin:0;font:16px sans-serif"><h1 id="h">autoopen</h1>
+<script>setTimeout(function(){ window.open('/popup?kind=auto','_blank'); }, 100);</script></body></html>"#
+            } else {
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>fixture</title></head>
 <body style="margin:0;font:16px sans-serif">
 <h1 id="h" style="position:fixed;left:10px;top:130px">Xgrass fixture</h1>
 <input id="q" autofocus oninput="document.title='typed:'+this.value" style="position:fixed;left:10px;top:70px;width:300px;height:40px;font-size:18px" />
 <button id="go" style="position:fixed;left:10px;top:10px;width:120px;height:50px;font-size:18px" onclick="document.title='done:'+document.getElementById('q').value">Go</button>
-</body></html>"#;
+</body></html>"#
+            };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -79,7 +122,18 @@ async fn next_event(
         if predicate(&value) {
             return value;
         }
-        seen.push(value.get("type").cloned().unwrap_or(Value::Null));
+        if value["type"] == "error" {
+            seen.push(json!({
+                "type": "error",
+                "code": value["code"],
+                "message": value["message"],
+                "operation": value["operation"],
+                "receivedSeq": value["receivedSeq"],
+                "activeSeq": value["activeSeq"],
+            }));
+        } else {
+            seen.push(value.get("type").cloned().unwrap_or(Value::Null));
+        }
         if seen.len() > 32 {
             seen.remove(0);
         }
@@ -103,6 +157,249 @@ fn missing_engine_reports_a_structured_not_installed_error() {
         reason.contains(BROWSER_NOT_INSTALLED) || !reason.trim().is_empty(),
         "{reason}"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a locally installed Microsoft Edge or Google Chrome"]
+async fn real_local_engine_adopts_popups_and_keeps_same_tab_subscription() {
+    let root = temp_dir("popups");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let resolution = resolve_browser_executable(Some(&data_dir), None);
+    let Some(_) = resolution.executable else {
+        eprintln!(
+            "No supported local Chrome/Edge found: {}",
+            resolution.reason.unwrap_or_default()
+        );
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    };
+    let (port, _server) = start_fixture_server();
+    let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+    let settings = Arc::new(RwLock::new(Settings {
+        browser_enabled: Some(true),
+        browser_headless: Some(true),
+        ..Settings::default()
+    }));
+    let (events, _) = broadcast::channel(64);
+    let approvals: ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+    let tab = host
+        .create_tab("release:browser", json!({}))
+        .await
+        .expect("create tab");
+    let tab_id = tab["id"].as_str().unwrap().to_string();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(64);
+    let (frame_tx, mut frame_rx) =
+        tokio::sync::mpsc::channel::<xgrass_app::BrowserStreamMessage>(1);
+    let forward_tx = out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(message) = frame_rx.recv().await {
+            if let xgrass_app::BrowserStreamMessage::Json(value) = message {
+                if forward_tx.send(value).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let input_tx = host
+        .subscribe(
+            "release:browser",
+            xgrass_app::BrowserStreamOutbound {
+                control: out_tx,
+                frames: frame_tx,
+            },
+            xgrass_app::BrowserStreamOptions::default(),
+        )
+        .expect("subscribe");
+
+    let links = format!("http://127.0.0.1:{port}/links");
+    let parent_url = links.clone();
+    async fn subscribe_tab(
+        input_tx: &tokio::sync::mpsc::Sender<Value>,
+        out_rx: &mut tokio::sync::mpsc::Receiver<Value>,
+        tab_id: &str,
+    ) -> u64 {
+        input_tx
+            .send(json!({ "type": "subscribe", "tabId": tab_id, "width": 800, "height": 600, "dpr": 1 }))
+            .await
+            .unwrap();
+        let subscribed = next_event(
+            out_rx,
+            |v| {
+                (v["type"] == "subscribed" && v["tabId"] == tab_id)
+                    || (v["type"] == "error" && v["code"] == "BROWSER_STREAM_FAILED")
+            },
+            Duration::from_secs(20),
+        )
+        .await;
+        assert_eq!(subscribed["type"], "subscribed", "{subscribed}");
+        let seq = subscribed["seq"].as_u64().unwrap();
+        let _frame = next_event(
+            out_rx,
+            |v| v["type"] == "frame" && v["tabId"] == tab_id && v["seq"].as_u64() == Some(seq),
+            Duration::from_secs(20),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        seq
+    }
+    async fn click(
+        input_tx: &tokio::sync::mpsc::Sender<Value>,
+        seq: u64,
+        tab_id: &str,
+        x: f64,
+        y: f64,
+    ) {
+        for (event, button) in [
+            ("mouseMoved", "none"),
+            ("mousePressed", "left"),
+            ("mouseReleased", "left"),
+        ] {
+            input_tx
+                .send(json!({
+                    "type": "pointer",
+                    "event": event,
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "seq": seq,
+                    "tabId": tab_id,
+                }))
+                .await
+                .unwrap();
+        }
+    }
+    async fn wait_tab(
+        host: &std::sync::Arc<BrowserHost>,
+        tab_id: &str,
+        url_part: &str,
+        title: &str,
+    ) -> Value {
+        for _ in 0..120 {
+            let listed = host.list_tabs("release:browser").await.expect("list tabs");
+            if let Some(tab) = listed["tabs"]
+                .as_array()
+                .and_then(|tabs| tabs.iter().find(|tab| tab["id"] == tab_id))
+                .cloned()
+            {
+                if tab["url"].as_str().unwrap_or_default().contains(url_part)
+                    && tab["title"].as_str().unwrap_or_default() == title
+                {
+                    return tab;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        panic!("tab {tab_id} never reached {url_part:?} / {title:?}");
+    }
+    async fn count_url(host: &std::sync::Arc<BrowserHost>, part: &str) -> usize {
+        host.list_tabs("release:browser").await.unwrap()["tabs"]
+            .as_array()
+            .map(|tabs| {
+                tabs.iter()
+                    .filter(|tab| tab["url"].as_str().unwrap_or_default().contains(part))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    let mut seq = subscribe_tab(&input_tx, &mut out_rx, &tab_id).await;
+    input_tx
+        .send(json!({ "type": "navigate", "url": parent_url, "seq": seq, "tabId": tab_id }))
+        .await
+        .unwrap();
+    wait_tab(&host, &tab_id, "/links", "links").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Same-page link keeps the tab id and the confirmed subscription seq.
+    click(&input_tx, seq, &tab_id, 100.0, 30.0).await;
+    wait_tab(&host, &tab_id, "/page2", "page2").await;
+    let _same_page_frame = next_event(
+        &mut out_rx,
+        |v| v["type"] == "frame" && v["tabId"] == tab_id.as_str() && v["seq"].as_u64() == Some(seq),
+        Duration::from_secs(15),
+    )
+    .await;
+    input_tx
+        .send(json!({ "type": "navigate", "url": links.clone(), "seq": seq, "tabId": tab_id }))
+        .await
+        .unwrap();
+    wait_tab(&host, &tab_id, "/links", "links").await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    for (kind, y) in [
+        ("blank", 80.0),
+        ("noopener", 130.0),
+        ("js", 180.0),
+        ("delayed", 230.0),
+    ] {
+        click(&input_tx, seq, &tab_id, 100.0, y).await;
+        let opened = next_event(
+            &mut out_rx,
+            |v| v["type"] == "tabOpened" && v["openerTabId"] == tab_id.as_str(),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(opened["userGesture"], true, "kind={kind}: {opened}");
+        let child_id = opened["tabId"].as_str().unwrap().to_string();
+        assert_ne!(child_id, tab_id);
+        let url_part = if kind == "delayed" {
+            "/popup?kind=delayed"
+        } else {
+            match kind {
+                "blank" => "/popup?kind=blank",
+                "noopener" => "/popup?kind=noopener",
+                "js" => "/popup?kind=js",
+                _ => unreachable!(),
+            }
+        };
+        let child = wait_tab(&host, &child_id, url_part, &format!("popup-{kind}")).await;
+        assert_eq!(child["owner"], "user", "kind={kind}");
+        assert_eq!(child["openerTabId"], tab_id.as_str(), "kind={kind}");
+        assert_eq!(
+            count_url(&host, url_part).await,
+            1,
+            "kind={kind}: popup registered once"
+        );
+        let parent = host.list_tabs("release:browser").await.unwrap()["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tab| tab["id"] == tab_id.as_str())
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            parent["url"], parent_url,
+            "kind={kind}: parent URL unchanged"
+        );
+
+        // Popup can stream frames and closing it leaves the parent usable.
+        let child_seq = subscribe_tab(&input_tx, &mut out_rx, &child_id).await;
+        assert!(child_seq > 0);
+        host.delete_tab("release:browser", &child_id)
+            .await
+            .expect("close child");
+        let _closed = next_event(
+            &mut out_rx,
+            |v| v["type"] == "closed" && v["tabId"] == child_id.as_str(),
+            Duration::from_secs(15),
+        )
+        .await;
+        let parent_seq = subscribe_tab(&input_tx, &mut out_rx, &tab_id).await;
+        assert!(parent_seq > 0);
+        seq = parent_seq;
+        input_tx
+            .send(json!({ "type": "navigate", "url": links.clone(), "seq": parent_seq, "tabId": tab_id }))
+            .await
+            .unwrap();
+        wait_tab(&host, &tab_id, "/links", "links").await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    drop(input_tx);
+    host.shutdown_async().await;
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -360,12 +657,13 @@ async fn run_engine_flow(headless: bool) {
         )
         .await
         .unwrap();
-    let _sub_a = next_event(
+    let sub_a = next_event(
         &mut out_rx,
         |v| v["type"] == "subscribed" && v["tabId"] == tab_id.as_str(),
         Duration::from_secs(15),
     )
     .await;
+    let seq_before_resize = sub_a["seq"].as_u64().unwrap();
     let frame_a = next_event(
         &mut out_rx,
         |v| v["type"] == "frame" && v["tabId"] == tab_id.as_str(),
@@ -408,9 +706,34 @@ async fn run_engine_flow(headless: bool) {
         Duration::from_secs(15),
     )
     .await;
-    // Late input with the old sequence is rejected and does not affect input.
+    // Repeating an identical resize acknowledges the same generation.
     input_tx
-        .send(json!({ "type": "text", "text": "stale", "seq": seq }))
+        .send(json!({ "type": "resize", "width": 640, "height": 480, "dpr": 1 }))
+        .await
+        .unwrap();
+    let duplicate_resize = next_event(
+        &mut out_rx,
+        |v| v["type"] == "subscribed" && v["seq"].as_u64() == Some(new_seq),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(duplicate_resize["width"].as_f64(), Some(640.0));
+    // Late input with the most recently confirmed pre-resize sequence is
+    // rejected (with contextual fields), does not reach the page, and new
+    // input with the current sequence still works.
+    for (event, button) in [
+        ("mouseMoved", "none"),
+        ("mousePressed", "left"),
+        ("mouseReleased", "left"),
+    ] {
+        input_tx
+            .send(json!({ "type": "pointer", "event": event, "x": 100.0, "y": 90.0, "button": button, "seq": new_seq, "tabId": tab_id }))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    input_tx
+        .send(json!({ "type": "text", "text": "stale", "seq": seq_before_resize, "tabId": tab_id }))
         .await
         .unwrap();
     println!("waiting for stale-subscription error");
@@ -421,6 +744,42 @@ async fn run_engine_flow(headless: bool) {
     )
     .await;
     assert_eq!(stale["code"], "STALE_SUBSCRIPTION");
+    assert_eq!(stale["operation"], "text");
+    assert_eq!(stale["receivedSeq"], seq_before_resize);
+    assert_eq!(stale["activeSeq"], new_seq);
+    assert_eq!(stale["tabId"], tab_id);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after_stale = host.list_tabs("release:browser").await.expect("list tabs");
+    assert!(
+        after_stale["tabs"].as_array().is_some_and(|tabs| tabs
+            .iter()
+            .all(|tab| { !tab["title"].as_str().unwrap_or_default().contains("stale") })),
+        "stale text must not reach the page: {after_stale}"
+    );
+    input_tx
+        .send(json!({ "type": "text", "text": "新", "seq": new_seq, "tabId": tab_id }))
+        .await
+        .unwrap();
+    let mut new_input_applied = false;
+    for _ in 0..50 {
+        let listed = host.list_tabs("release:browser").await.expect("list tabs");
+        if listed["tabs"].as_array().is_some_and(|tabs| {
+            tabs.iter().any(|tab| {
+                tab["id"] == tab_id.as_str()
+                    && tab["title"]
+                        .as_str()
+                        .is_some_and(|title| title.starts_with("typed:") && title.contains('新'))
+            })
+        }) {
+            new_input_applied = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        new_input_applied,
+        "new input after stale rejection must apply"
+    );
 
     // Close the tab and observe the closed notification; the user instance
     // stops when its last tab closes.
@@ -435,6 +794,33 @@ async fn run_engine_flow(headless: bool) {
     )
     .await;
     assert_eq!(closed["tabId"], tab_id);
+    // A new tab on the same connection must not reuse a cleared-slot sequence.
+    let tab_c = host
+        .create_tab(
+            "release:browser",
+            json!({ "url": format!("http://127.0.0.1:{port}/") }),
+        )
+        .await
+        .expect("create replacement tab");
+    let tab_c_id = tab_c["id"].as_str().unwrap().to_string();
+    input_tx
+        .send(json!({ "type": "subscribe", "tabId": tab_c_id, "width": 800, "height": 600, "dpr": 1 }))
+        .await
+        .unwrap();
+    let sub_c = next_event(
+        &mut out_rx,
+        |v| v["type"] == "subscribed" && v["tabId"] == tab_c_id.as_str(),
+        Duration::from_secs(15),
+    )
+    .await;
+    let seq_c = sub_c["seq"].as_u64().unwrap();
+    assert!(
+        seq_c > new_seq,
+        "sequence must not restart after closing the tab: {seq_c} <= {new_seq}"
+    );
+    host.delete_tab("release:browser", &tab_c_id)
+        .await
+        .expect("close replacement tab");
     drop(input_tx);
     drop(out_rx);
 

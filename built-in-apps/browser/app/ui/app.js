@@ -36,6 +36,10 @@
       qualityBalanced: "均衡",
       qualitySharp: "清晰",
       stale: "输入已过期，已丢弃。",
+      staleNotExecuted: "输入已过期，未执行。",
+      syncing: "正在同步…",
+      syncFailed: "预览同步失败，点击重新连接。",
+      inputTimeout: "浏览器输入未及时完成，已取消切换并丢弃未执行输入，请重试。",
       busy: "输入过快，浏览器尚未处理完上一批操作，请稍候再试。",
       unsupportedUrl: "只允许打开 http(s) 地址。",
       canvasAria: "网页画面",
@@ -72,6 +76,10 @@
       qualityBalanced: "Balanced",
       qualitySharp: "Sharp",
       stale: "Input was stale and discarded.",
+      staleNotExecuted: "Input was stale and was not executed.",
+      syncing: "Syncing…",
+      syncFailed: "Preview sync failed. Click to reconnect.",
+      inputTimeout: "Browser input did not finish in time; the pending switch was cancelled and pending input was discarded. Try again.",
       busy: "Input is arriving too fast for the browser to process; please wait a moment.",
       unsupportedUrl: "Only http(s) addresses can be opened.",
       canvasAria: "Page canvas",
@@ -109,16 +117,31 @@
   var state = {
     tabs: [],
     activeTabId: null,
+    tabParents: {},
+    autoSelectedPopups: {},
     ws: null,
     wsReady: false,
     wsAuthed: false,
+    connId: 0,
     reconnectTimer: null,
     reconnectDelay: 500,
     closedByApp: false,
     subSeq: 0,
     lastSubscribeKey: "",
     waitingResize: false,
+    subTarget: null,
+    subPending: null,
+    confirmed: null,
+    requestCounter: 0,
+    recoveryUsed: false,
+    manualReconnect: false,
+    staleCounts: {},
+    rejectedInputCount: 0,
+    lastRejectedNoticeAt: 0,
     metadata: null,
+    displayMeta: null,
+    displayTabId: "",
+    displaySeq: 0,
     viewport: { width: 800, height: 600, dpr: 1 },
     lastFrameId: 0,
     shownFrameId: 0,
@@ -128,11 +151,16 @@
     streamVisible: true,
     panelVisible: true,
     rtc: null,
+    rtcGen: 0,
+    rtcRetry: 0,
+    rtcRetryTimer: null,
     frameScheduler: null,
     readyPaint: null,
     paintScheduled: false,
     focusSeq: 0,
     dragging: false,
+    dragEntry: null,
+    capturedPointers: {},
     lastMoveSent: 0,
     lastMovePoint: null,
     lastPressAt: 0,
@@ -147,6 +175,8 @@
     tabBusy: false,
     touchGesture: null,
     wheelCoalescer: null,
+    resizeDeferred: false,
+    toastTimer: null,
   };
 
   function byId(id) {
@@ -175,6 +205,124 @@
     var bar = byId("error-bar");
     bar.textContent = message || "";
     bar.hidden = !message;
+  }
+
+  function showToast(message) {
+    var toast = byId("toast");
+    if (!toast) return;
+    toast.textContent = message || "";
+    toast.hidden = !message;
+    if (state.toastTimer) {
+      window.clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (message) {
+      state.toastTimer = window.setTimeout(function () {
+        state.toastTimer = null;
+        toast.hidden = true;
+        toast.textContent = "";
+      }, 2200);
+    }
+  }
+
+  function connectionReady() {
+    return Boolean(
+      access &&
+      !state.closedByApp &&
+      state.ws &&
+      state.ws.readyState === WebSocket.OPEN &&
+      state.wsReady &&
+      state.wsAuthed
+    );
+  }
+
+  function wsCanSendRaw() {
+    return Boolean(
+      state.wsReady &&
+      state.ws &&
+      state.ws.readyState === WebSocket.OPEN
+    );
+  }
+
+  function notifyNotExecuted() {
+    var now = Date.now();
+    if (now - state.lastRejectedNoticeAt < 1200) return;
+    state.lastRejectedNoticeAt = now;
+    state.rejectedInputCount += 1;
+    showToast(t("staleNotExecuted"));
+  }
+
+  function canSendInput(critical, requireDisplay) {
+    if (isControlLocked()) return false;
+    if (!connectionReady() || !effectiveVisible()) {
+      if (critical) notifyNotExecuted();
+      return false;
+    }
+    if (
+      !state.activeTabId ||
+      !state.confirmed ||
+      state.confirmed.tabId !== state.activeTabId ||
+      state.confirmed.connId !== state.connId ||
+      !(state.subSeq > 0) ||
+      !(state.confirmed.seq > 0) ||
+      state.subPending
+    ) {
+      if (critical) notifyNotExecuted();
+      return false;
+    }
+    if (requireDisplay && !hasCurrentDisplay()) {
+      if (critical) notifyNotExecuted();
+      return false;
+    }
+    return true;
+  }
+
+  function hasCurrentDisplay() {
+    if (
+      state.rtc &&
+      state.rtc.presented &&
+      state.rtc.tabId === state.activeTabId &&
+      state.rtc.seq === state.subSeq
+    ) {
+      return true;
+    }
+    return Boolean(
+      state.displayMeta &&
+      state.displayTabId === state.activeTabId &&
+      state.displaySeq === state.subSeq
+    );
+  }
+
+  function updateReadinessUI() {
+    var indicator = byId("sync-indicator");
+    if (indicator) {
+      if (state.manualReconnect && state.activeTabId) {
+        indicator.hidden = false;
+        indicator.setAttribute("data-state", "error");
+        indicator.textContent = t("syncFailed");
+      } else if (
+        state.activeTabId &&
+        (state.subPending ||
+          (connectionReady() &&
+            (!state.confirmed ||
+              state.confirmed.tabId !== state.activeTabId ||
+              state.confirmed.connId !== state.connId ||
+              state.confirmed.key !== (state.subTarget && state.subTarget.key))))
+      ) {
+        indicator.hidden = false;
+        indicator.setAttribute("data-state", "syncing");
+        indicator.textContent = t("syncing");
+      } else {
+        indicator.hidden = true;
+        indicator.textContent = "";
+      }
+    }
+    var locked = isControlLocked();
+    var ready = canSendInput(false, false);
+    ["address", "back-btn", "forward-btn", "reload-btn"].forEach(function (id) {
+      var node = byId(id);
+      if (node) node.disabled = locked || !ready;
+    });
   }
 
   function connectionLabelKey() {
@@ -272,6 +420,12 @@
     state.tabs = (Array.isArray(list) ? list : []).map(function (tab) {
       return normalizeTab(tab, previous[tab.id]);
     });
+    state.tabs.forEach(function (tab) {
+      if (Object.prototype.hasOwnProperty.call(tab, "openerTabId")) {
+        if (tab.openerTabId) state.tabParents[tab.id] = String(tab.openerTabId);
+        else delete state.tabParents[tab.id];
+      }
+    });
   }
 
   function sendControl(type, tabId) {
@@ -285,10 +439,7 @@
     overlay.hidden = !held;
     byId("control-overlay-text").textContent = t("agentControllingHint");
     byId("control-overlay-btn").textContent = t("takeControl");
-    byId("address").disabled = held;
-    byId("back-btn").disabled = held;
-    byId("forward-btn").disabled = held;
-    byId("reload-btn").disabled = held;
+    updateReadinessUI();
   }
 
   function renderTabs() {
@@ -379,24 +530,76 @@
     }
   }
 
+  function cancelPendingTimer(pending) {
+    if (pending && pending.timer) {
+      window.clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+  }
+
+  function cancelPendingForTab(tabId) {
+    var pending = state.subPending;
+    if (pending && pending.tabId === tabId) {
+      cancelPendingTimer(pending);
+      state.subPending = null;
+      state.waitingResize = false;
+    }
+  }
+
+  function nextTabAfterClose(closedId) {
+    var parent = state.tabParents[closedId];
+    if (parent && state.tabs.some(function (tab) { return tab.id === parent; })) {
+      return parent;
+    }
+    return state.tabs.length ? state.tabs[0].id : null;
+  }
+
+  function clearActiveTabState() {
+    cleanupInteraction(true);
+    stopRtc("no-tabs", true);
+    state.rtcRetry = 0;
+    var oldActive = state.activeTabId;
+    if (oldActive) cancelPendingForTab(oldActive);
+    state.activeTabId = null;
+    state.subSeq = 0;
+    state.confirmed = null;
+    state.subTarget = null;
+    state.waitingResize = false;
+    state.lastSubscribeKey = "";
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
+    clearCanvas();
+    renderTabs();
+    updateAddress();
+    showStage();
+    updateReadinessUI();
+  }
+
   function refreshTabs() {
     return api("GET", "/tabs")
       .then(function (data) {
         applyTabs(data && data.tabs);
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
-          state.activeTabId = null;
-          state.subSeq = 0;
-          state.lastSubscribeKey = "";
+          var closed = state.activeTabId;
+          var next = nextTabAfterClose(closed);
+          cancelPendingForTab(closed);
+          if (next) {
+            selectTab(next);
+          } else {
+            clearActiveTabState();
+          }
+          return;
         }
         if (!state.activeTabId && state.tabs.length > 0) {
           selectTab(state.tabs[0].id);
+          return;
         }
         renderTabs();
         updateAddress();
         showStage();
-        if (state.activeTabId && state.wsReady && state.subSeq === 0) {
-          sendSubscribe();
-        }
+        if (state.activeTabId) updateSubscriptionTarget();
+        updateReadinessUI();
       })
       .catch(function (error) {
         showError(Lib.errorMessage(error));
@@ -427,25 +630,31 @@
 
   function closeTab(tabId) {
     if (state.tabBusy) return Promise.resolve();
+    if (state.activeTabId === tabId) cleanupInteraction(true);
     state.tabBusy = true;
     renderTabs();
     return api("DELETE", "/tabs/" + encodeURIComponent(tabId))
       .then(function () {
+        var wasActive = state.activeTabId === tabId;
+        var parent = state.tabParents[tabId];
         state.tabs = state.tabs.filter(function (tab) { return tab.id !== tabId; });
-        if (state.activeTabId === tabId) {
-          state.activeTabId = state.tabs.length ? state.tabs[0].id : null;
-          state.subSeq = 0;
-          state.lastSubscribeKey = "";
-          clearCanvas();
-          if (state.activeTabId && state.wsReady) {
-            sendSubscribe();
-          } else if (state.activeTabId && !state.wsReady) {
-            connectWs();
+        delete state.autoSelectedPopups[tabId];
+        if (wasActive) {
+          cancelPendingForTab(tabId);
+          var next = parent && state.tabs.some(function (tab) { return tab.id === parent; })
+            ? parent
+            : (state.tabs.length ? state.tabs[0].id : null);
+          if (next) {
+            selectTab(next);
+          } else {
+            clearActiveTabState();
           }
+        } else {
+          renderTabs();
+          updateAddress();
+          showStage();
+          updateReadinessUI();
         }
-        renderTabs();
-        updateAddress();
-        showStage();
       })
       .catch(function (error) {
         showError(Lib.errorMessage(error));
@@ -458,19 +667,41 @@
 
   function selectTab(tabId) {
     if (!tabId) return;
-    if (tabId === state.activeTabId && state.subSeq && state.wsReady && !state.waitingResize) return;
+    if (tabId === state.activeTabId) {
+      var wasManual = state.manualReconnect;
+      state.recoveryUsed = false;
+      state.manualReconnect = false;
+      if (!state.subPending && (wasManual || !(state.confirmed && state.confirmed.tabId === tabId && state.confirmed.connId === state.connId && state.confirmed.seq > 0))) {
+        state.confirmed = null;
+        state.subSeq = 0;
+        state.subTarget = null;
+      }
+      updateSubscriptionTarget();
+      updateReadinessUI();
+      if (!state.ws && access && !state.closedByApp) connectWs();
+      return;
+    }
+    cleanupInteraction(true);
     stopRtc("tab-change", true);
+    state.rtcRetry = 0;
     state.activeTabId = tabId;
     state.subSeq = 0;
+    state.confirmed = null;
+    state.subTarget = null;
     state.lastSubscribeKey = "";
-    state.waitingResize = false;
+    state.waitingResize = Boolean(state.subPending);
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
+    state.recoveryUsed = false;
+    state.manualReconnect = false;
     clearCanvas();
     renderTabs();
     updateAddress();
     showStage();
-    if (state.wsReady) {
-      sendSubscribe();
-    } else {
+    updateSubscriptionTarget();
+    updateReadinessUI();
+    if (access && !state.closedByApp && (!state.ws || state.ws.readyState === WebSocket.CLOSED || state.ws.readyState === WebSocket.CLOSING)) {
       connectWs();
     }
   }
@@ -484,6 +715,9 @@
     state.paintScheduled = false;
     state.lastFrameId = 0;
     state.shownFrameId = 0;
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
   }
 
   function clearCanvas() {
@@ -505,6 +739,19 @@
       showError(t("noAccess"));
       return;
     }
+    if (state.subPending) {
+      cancelPendingTimer(state.subPending);
+      state.subPending = null;
+      state.waitingResize = false;
+    }
+    stopRtc("reconnect", true);
+    state.confirmed = null;
+    state.subSeq = 0;
+    state.lastSubscribeKey = "";
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
+    var connId = ++state.connId;
     setStatus("connecting", "connecting");
     var socket;
     try {
@@ -519,17 +766,23 @@
     state.wsAuthed = false;
     state.binaryFrames = false;
     state.capabilities = [];
+    state.relay = false;
     socket.binaryType = "arraybuffer";
     socket.onopen = function () {
+      if (state.ws !== socket) return;
       socket.send(JSON.stringify({ type: "auth", access: access, capabilities: ["binary-jpeg-v1", "webrtc-v1"] }));
     };
     socket.onmessage = function (event) {
+      if (state.ws !== socket || state.connId !== connId) return;
       if (event.data instanceof ArrayBuffer) {
-        handleBinaryFrame(event.data);
+        handleBinaryFrame(event.data, connId);
         return;
       }
       if (event.data && typeof event.data === "object" && typeof event.data.arrayBuffer === "function") {
-        event.data.arrayBuffer().then(handleBinaryFrame).catch(function () {});
+        var blob = event.data;
+        blob.arrayBuffer().then(function (buffer) {
+          if (state.ws === socket && state.connId === connId) handleBinaryFrame(buffer, connId);
+        }).catch(function () {});
         return;
       }
       if (typeof event.data !== "string") return;
@@ -539,26 +792,38 @@
       } catch (error) {
         return;
       }
+      if (state.ws !== socket || state.connId !== connId) return;
       handleWsMessage(msg);
     };
     socket.onerror = function () {
+      if (state.ws !== socket) return;
       setStatus("error", "error");
     };
     socket.onclose = function () {
-      if (state.ws === socket) {
-        stopRtc("ws-close", true);
-        state.ws = null;
-        state.wsReady = false;
-        state.wsAuthed = false;
-        state.subSeq = 0;
-        state.lastSubscribeKey = "";
-        state.binaryFrames = false;
-        state.capabilities = [];
-        state.relay = false;
-        state.waitingResize = false;
-        state.streamVisible = true;
-        clearCanvas();
+      if (state.ws !== socket) return;
+      stopRtc("ws-close", true);
+      state.ws = null;
+      state.wsReady = false;
+      state.wsAuthed = false;
+      state.subSeq = 0;
+      state.lastSubscribeKey = "";
+      state.binaryFrames = false;
+      state.capabilities = [];
+      state.relay = false;
+      state.streamVisible = true;
+      state.confirmed = null;
+      state.subTarget = null;
+      state.waitingResize = false;
+      if (state.subPending) {
+        cancelPendingTimer(state.subPending);
+        state.subPending = null;
       }
+      state.recoveryUsed = false;
+      state.manualReconnect = false;
+      state.rtcRetry = 0;
+      cleanupInteraction(false);
+      clearCanvas();
+      updateReadinessUI();
       if (!state.closedByApp) {
         setStatus("disconnected", "disconnected");
         scheduleReconnect();
@@ -587,6 +852,33 @@
     }
   }
 
+  function handleTabOpened(msg) {
+    if (!msg || !msg.tabId) return;
+    var tabId = msg.tabId;
+    if (msg.openerTabId) state.tabParents[tabId] = String(msg.openerTabId);
+    var shouldSelect = Boolean(
+      msg.userGesture === true &&
+      msg.openerTabId &&
+      msg.openerTabId === state.activeTabId &&
+      !state.tabBusy &&
+      !state.closedByApp &&
+      !state.autoSelectedPopups[tabId] &&
+      state.wsReady &&
+      state.wsAuthed
+    );
+    if (!shouldSelect) return;
+    state.autoSelectedPopups[tabId] = true;
+    if (state.tabs.some(function (tab) { return tab.id === tabId; })) {
+      selectTab(tabId);
+      return;
+    }
+    void refreshTabs().then(function () {
+      if (state.activeTabId === msg.openerTabId && state.tabs.some(function (tab) { return tab.id === tabId; })) {
+        selectTab(tabId);
+      }
+    });
+  }
+
   function handleWsMessage(msg) {
     if (!msg || typeof msg !== "object") return;
     switch (msg.type) {
@@ -599,51 +891,35 @@
         state.relay = Boolean(msg.relay);
         setStatus("connected");
         showError("");
-        if (state.activeTabId) sendSubscribe();
+        updateSubscriptionTarget();
         break;
       case "tabs":
         applyTabs(msg.tabs);
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
-          state.activeTabId = null;
-          state.subSeq = 0;
-          state.lastSubscribeKey = "";
-          clearCanvas();
-          if (state.tabs.length) {
-            selectTab(state.tabs[0].id);
-            return;
+          var closedActive = state.activeTabId;
+          var nextAfterClosed = nextTabAfterClose(closedActive);
+          cancelPendingForTab(closedActive);
+          if (nextAfterClosed) {
+            selectTab(nextAfterClosed);
+          } else {
+            clearActiveTabState();
           }
+          return;
         }
-        if (!state.activeTabId && state.tabs.length) {
+        if (!state.activeTabId && state.tabs.length && !state.tabBusy) {
           selectTab(state.tabs[0].id);
           return;
         }
         renderTabs();
         updateAddress();
         showStage();
+        updateReadinessUI();
         break;
       case "subscribed":
-        if (msg.tabId !== state.activeTabId) break;
-        state.waitingResize = false;
-        state.subSeq = Number(msg.seq) || 0;
-        resetStreamFrames();
-        state.viewport = Lib.clampViewport(msg.width, msg.height, msg.dpr);
-        state.lastSubscribeKey = subscriptionKey(state.activeTabId, state.viewport);
-        state.metadata = {
-          viewportWidth: state.viewport.width,
-          viewportHeight: state.viewport.height,
-          dpr: state.viewport.dpr,
-        };
-        state.streamVisible = true;
-        layoutCanvas();
-        if (!effectiveVisible()) {
-          state.streamVisible = false;
-          stopRtc("hidden", true);
-          if (state.binaryFrames && state.subSeq) {
-            wsSend({ type: "setVisible", visible: false });
-          }
-        } else {
-          startRtcIfCapable();
-        }
+        handleSubscribed(msg);
+        break;
+      case "tabOpened":
+        handleTabOpened(msg);
         break;
       case "rtcAnswer":
         handleRtcAnswer(msg);
@@ -652,12 +928,12 @@
         handleRtcIce(msg);
         break;
       case "rtcStop":
-        if (state.rtc && msg.rtcId === state.rtc.rtcId) {
+        if (state.rtc && !state.rtc.closed && msg.rtcId === state.rtc.rtcId) {
           fallbackFromRtc("host-stop");
         }
         break;
       case "frame":
-        acceptJsonFrame(msg);
+        acceptJsonFrame(msg, state.connId);
         break;
       case "control":
         if (msg.tabId) {
@@ -673,52 +949,90 @@
         if (msg.reason === "app_stopped") {
           state.closedByApp = true;
           state.wsReady = false;
+          state.wsAuthed = false;
           state.subSeq = 0;
           state.lastSubscribeKey = "";
+          state.confirmed = null;
+          state.subTarget = null;
+          state.waitingResize = false;
+          if (state.subPending) {
+            cancelPendingTimer(state.subPending);
+            state.subPending = null;
+          }
           resetStreamFrames();
+          cleanupInteraction(false);
           showError(t("appStopped"));
           setStatus("disconnected", "disconnected");
           if (state.ws) {
             try { state.ws.close(); } catch (error) { /* ignore */ }
           }
+          updateReadinessUI();
           break;
         }
         if (msg.tabId) {
-          state.tabs = state.tabs.filter(function (tab) { return tab.id !== msg.tabId; });
-          if (state.activeTabId === msg.tabId) {
-            state.activeTabId = null;
-            state.subSeq = 0;
-            state.lastSubscribeKey = "";
-            clearCanvas();
-            if (state.tabs.length) {
-              selectTab(state.tabs[0].id);
-              return;
+          var closedTabId = msg.tabId;
+          var wasActive = state.activeTabId === closedTabId;
+          var parent = state.tabParents[closedTabId];
+          state.tabs = state.tabs.filter(function (tab) { return tab.id !== closedTabId; });
+          delete state.autoSelectedPopups[closedTabId];
+          if (wasActive) {
+            cancelPendingForTab(closedTabId);
+            var nextAfterPush = parent && state.tabs.some(function (tab) { return tab.id === parent; })
+              ? parent
+              : (state.tabs.length ? state.tabs[0].id : null);
+            if (nextAfterPush) {
+              selectTab(nextAfterPush);
+            } else {
+              clearActiveTabState();
             }
+            return;
           }
           renderTabs();
           updateAddress();
           showStage();
+          updateReadinessUI();
         }
         break;
       case "error":
         if (msg.code === "BUSY") {
           showError(t("busy"));
+          if (state.subPending) failPendingRequest(state.subPending, "busy");
           break;
         }
         if (msg.code === "RTC_UNSUPPORTED" || msg.code === "RTC_BUSY" || msg.code === "RTC_FAILED") {
           fallbackFromRtc(msg.code);
           break;
         }
-        showError(Lib.errorMessage(msg));
-        if (state.waitingResize && (msg.code === "BROWSER_STREAM_FAILED" || msg.code === "INVALID_ARGUMENTS" || msg.code === "BROWSER_EXITED")) {
-          state.waitingResize = false;
+        if (msg.code === "STALE_SUBSCRIPTION") {
+          handleStaleError(msg);
+          break;
         }
+        if (msg.code === "INPUT_TIMEOUT") {
+          showToast(msg.message || t("inputTimeout"));
+          if (state.subPending) failPendingRequest(state.subPending, "input-timeout");
+          break;
+        }
+        if (msg.code === "BROWSER_STREAM_FAILED" || msg.code === "BROWSER_EXITED") {
+          showError(Lib.errorMessage(msg));
+          if (state.subPending) failPendingRequest(state.subPending, msg.code);
+          break;
+        }
+        showError(Lib.errorMessage(msg));
         if (msg.code === "TAB_NOT_FOUND") {
+          if (state.subPending) {
+            cancelPendingTimer(state.subPending);
+            state.subPending = null;
+            state.waitingResize = false;
+          }
+          state.confirmed = null;
           state.subSeq = 0;
           state.lastSubscribeKey = "";
+          updateReadinessUI();
           void refreshTabs();
-        } else if (msg.code === "STALE_SUBSCRIPTION") {
-          /* late input discarded by server */
+          break;
+        }
+        if (state.subPending && msg.code === "INVALID_ARGUMENTS") {
+          failPendingRequest(state.subPending, msg.code);
         }
         break;
       default:
@@ -726,32 +1040,304 @@
     }
   }
 
-  function computeViewport(type) {
+  function computeViewport() {
     var stage = byId("stage");
     var dpr = window.devicePixelRatio || 1;
     var width = stage.clientWidth || 800;
     var height = stage.clientHeight || 600;
-    var clamped = Lib.clampViewport(width, height, dpr);
-    if (type === "resize" && state.subSeq && state.metadata) {
-      // Keep the page viewport dimensions from the subscription; only dpr and
-      // available stage size changed subtly. New resize still uses stage size.
+    return Lib.clampViewport(width, height, dpr);
+  }
+
+  function makeSubscriptionTarget(tabId) {
+    var vp = computeViewport();
+    return {
+      tabId: tabId,
+      width: vp.width,
+      height: vp.height,
+      dpr: vp.dpr,
+      quality: state.quality,
+      key: Lib.subscriptionKey(tabId, vp, state.quality),
+    };
+  }
+
+  function updateSubscriptionTarget() {
+    if (!state.activeTabId) {
+      state.subTarget = null;
+      updateReadinessUI();
+      return;
     }
-    return clamped;
+    state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    maybeSendSubscription();
+    updateReadinessUI();
   }
 
-  function subscriptionKey(tabId, vp) {
-    return String(tabId) + "|" + vp.width + "x" + vp.height + "@" + vp.dpr + "|" + state.quality;
+  function maybeSendSubscription(forceSubscribe) {
+    var target = state.subTarget;
+    if (!target || !state.activeTabId || target.tabId !== state.activeTabId) {
+      updateReadinessUI();
+      return;
+    }
+    if (!connectionReady() || state.subPending || state.manualReconnect) {
+      updateReadinessUI();
+      return;
+    }
+    var confirmed = state.confirmed;
+    var isConfirmed = Boolean(
+      confirmed &&
+      confirmed.tabId === target.tabId &&
+      confirmed.connId === state.connId &&
+      confirmed.seq > 0
+    );
+    if (!forceSubscribe && isConfirmed && confirmed.key === target.key) {
+      updateReadinessUI();
+      return;
+    }
+    var kind = forceSubscribe ? "subscribe" : (isConfirmed ? "resize" : "subscribe");
+    var id = "req-" + (++state.requestCounter);
+    var req = {
+      id: id,
+      kind: kind,
+      tabId: target.tabId,
+      key: target.key,
+      width: target.width,
+      height: target.height,
+      dpr: target.dpr,
+      quality: target.quality,
+      timer: null,
+    };
+    req.timer = window.setTimeout(function () {
+      if (state.subPending === req) failPendingRequest(req, "timeout");
+    }, 5000);
+    state.subPending = req;
+    state.waitingResize = true;
+    var payload = {
+      type: kind,
+      requestId: id,
+      width: req.width,
+      height: req.height,
+      dpr: req.dpr,
+      quality: req.quality,
+    };
+    if (kind === "subscribe") payload.tabId = req.tabId;
+    else payload.tabId = req.tabId;
+    updateReadinessUI();
+    if (!wsSend(payload)) {
+      failPendingRequest(req, "send-failed");
+    }
   }
 
-  function sendSubscribe(force) {
-    if (!state.activeTabId) return;
-    var vp = computeViewport("subscribe");
-    var key = subscriptionKey(state.activeTabId, vp);
-    if (!force && state.subSeq && !state.waitingResize && key === state.lastSubscribeKey) return;
-    state.viewport = vp;
+  function enterManualReconnect() {
+    state.manualReconnect = true;
+    updateReadinessUI();
+  }
+
+  function failPendingRequest(req, reason) {
+    if (!req || state.subPending !== req) return;
+    cancelPendingTimer(req);
+    state.subPending = null;
     state.waitingResize = false;
+    updateReadinessUI();
+    if (!state.activeTabId) return;
+    if (req.tabId !== state.activeTabId) {
+      maybeSendSubscription();
+      return;
+    }
+    if (state.manualReconnect || !connectionReady()) return;
+    if (state.recoveryUsed) {
+      enterManualReconnect();
+      return;
+    }
+    state.recoveryUsed = true;
+    state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    var confirmedStillMatches = Boolean(
+      state.confirmed &&
+      state.confirmed.tabId === state.subTarget.tabId &&
+      state.confirmed.connId === state.connId &&
+      state.confirmed.key === state.subTarget.key &&
+      state.confirmed.seq > 0
+    );
+    maybeSendSubscription(confirmedStillMatches || req.kind === "subscribe");
+  }
+
+  function resyncCurrentTab() {
+    if (!state.activeTabId || state.subPending || !connectionReady() || state.manualReconnect) return;
+    if (state.recoveryUsed) {
+      enterManualReconnect();
+      return;
+    }
+    state.recoveryUsed = true;
+    state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    maybeSendSubscription(true);
+  }
+
+  function handleSubscribed(msg) {
+    var tabId = msg.tabId;
+    if (tabId !== state.activeTabId) {
+      var stalePending = state.subPending;
+      if (stalePending && (msg.requestId ? msg.requestId === stalePending.id : stalePending.tabId === tabId)) {
+        cancelPendingTimer(stalePending);
+        state.subPending = null;
+        state.waitingResize = false;
+        updateReadinessUI();
+        maybeSendSubscription();
+      }
+      return;
+    }
+    var pending = state.subPending;
+    if (pending && msg.requestId && msg.requestId !== pending.id) {
+      state.staleCounts.oldSubscribe = (state.staleCounts.oldSubscribe || 0) + 1;
+      return;
+    }
+    if (pending) {
+      cancelPendingTimer(pending);
+      state.subPending = null;
+      state.waitingResize = false;
+    }
+    var vp = Lib.clampViewport(msg.width, msg.height, msg.dpr);
+    var quality = Lib.normalizeQuality(msg.quality || state.quality);
+    var key = Lib.subscriptionKey(tabId, vp, quality);
+    var seq = Number(msg.seq) || 0;
+    if (!seq) {
+      updateReadinessUI();
+      maybeSendSubscription();
+      return;
+    }
+    var previous = state.confirmed;
+    var duplicate = Boolean(
+      previous &&
+      previous.tabId === tabId &&
+      previous.seq === seq &&
+      previous.key === key &&
+      previous.connId === state.connId
+    );
+    state.subSeq = seq;
+    state.viewport = vp;
+    state.confirmed = {
+      tabId: tabId,
+      key: key,
+      width: vp.width,
+      height: vp.height,
+      dpr: vp.dpr,
+      quality: quality,
+      seq: seq,
+      connId: state.connId,
+    };
     state.lastSubscribeKey = key;
-    wsSend({ type: "subscribe", tabId: state.activeTabId, width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality });
+    state.metadata = {
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+      dpr: vp.dpr,
+      pageScaleFactor: 1,
+    };
+    if (!duplicate) {
+      resetStreamFrames();
+      layoutCanvas();
+    }
+    state.recoveryUsed = false;
+    state.manualReconnect = false;
+    state.streamVisible = true;
+    if (!effectiveVisible()) {
+      state.streamVisible = false;
+      stopRtc("hidden", true);
+      if (state.binaryFrames && state.subSeq) {
+        wsSend({ type: "setVisible", visible: false });
+      }
+    } else if (state.rtc && state.rtc.tabId === tabId && !state.rtc.closed) {
+      if (duplicate || state.rtc.presented) {
+        state.rtc.seq = seq;
+        if (state.rtc.presented) {
+          state.displayTabId = tabId;
+          state.displaySeq = seq;
+          if (!duplicate || !state.displayMeta) {
+            state.displayMeta = {
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+              dpr: vp.dpr,
+              pageScaleFactor: 1,
+            };
+          }
+        }
+      } else {
+        stopRtc("resubscribe", true);
+        startRtcIfCapable();
+      }
+    } else {
+      if (state.rtc && state.rtc.tabId !== tabId) stopRtc("tab-change", true);
+      startRtcIfCapable();
+    }
+    updateReadinessUI();
+    maybeSendSubscription();
+  }
+
+  function handleStaleError(msg) {
+    var op = msg.operation || "";
+    var kind = msg.kind || ((op === "rtcOffer" || op === "rtcIce" || op === "rtcPresented" || op === "rtcStop") ? "rtc" : "input");
+    var hasFields = typeof msg.receivedSeq === "number" && typeof msg.activeSeq === "number";
+    var pointerEvent = msg.event || "";
+    var replaceable = op === "wheel" || (op === "pointer" && pointerEvent === "mouseMoved");
+    var oldGeneration = hasFields && msg.receivedSeq !== msg.activeSeq;
+    var currentInSync = Boolean(
+      hasFields &&
+      msg.activeSeq === state.subSeq &&
+      state.confirmed &&
+      state.confirmed.seq === state.subSeq &&
+      state.confirmed.tabId === state.activeTabId &&
+      state.confirmed.connId === state.connId
+    );
+    if (kind === "rtc" || op.indexOf("rtc") === 0) {
+      if (oldGeneration || !currentInSync) {
+        state.staleCounts.oldRtc = (state.staleCounts.oldRtc || 0) + 1;
+      } else {
+        state.staleCounts.staleRtc = (state.staleCounts.staleRtc || 0) + 1;
+      }
+      if (!currentInSync) maybeResyncAfterStale(msg);
+      return;
+    }
+    if (!hasFields) {
+      if (replaceable) {
+        state.staleCounts.legacyStaleMove = (state.staleCounts.legacyStaleMove || 0) + 1;
+      } else {
+        state.staleCounts.legacyStale = (state.staleCounts.legacyStale || 0) + 1;
+        notifyNotExecuted();
+      }
+      maybeResyncAfterStale(msg);
+      return;
+    }
+    if (oldGeneration && replaceable) {
+      state.staleCounts.oldMove = (state.staleCounts.oldMove || 0) + 1;
+      if (!currentInSync) maybeResyncAfterStale(msg);
+      return;
+    }
+    if (oldGeneration) {
+      state.staleCounts.oldInput = (state.staleCounts.oldInput || 0) + 1;
+      notifyNotExecuted();
+      if (!currentInSync) maybeResyncAfterStale(msg);
+      return;
+    }
+    if (replaceable) {
+      state.staleCounts.staleMove = (state.staleCounts.staleMove || 0) + 1;
+    } else {
+      state.staleCounts.staleInput = (state.staleCounts.staleInput || 0) + 1;
+      notifyNotExecuted();
+    }
+    if (!currentInSync) maybeResyncAfterStale(msg);
+  }
+
+  function maybeResyncAfterStale(msg) {
+    if (!connectionReady() || !state.activeTabId || state.subPending || state.manualReconnect) return;
+    var hasFields = typeof msg.receivedSeq === "number" && typeof msg.activeSeq === "number";
+    var synced = Boolean(
+      state.confirmed &&
+      state.confirmed.tabId === state.activeTabId &&
+      state.confirmed.connId === state.connId &&
+      state.confirmed.seq === state.subSeq &&
+      state.subSeq > 0
+    );
+    if (hasFields && msg.activeSeq === state.subSeq && synced) return;
+    if (!hasFields && synced && state.confirmed.key === (state.subTarget && state.subTarget.key)) {
+      // Legacy host without stale metadata: only re-confirm once when no request is in flight.
+    }
+    resyncCurrentTab();
   }
 
   function effectiveVisible() {
@@ -761,44 +1347,68 @@
   function applyVisibility(force) {
     var visible = effectiveVisible();
     if (!force && visible === state.streamVisible) return;
+    if (!visible) cleanupInteraction(true);
     state.streamVisible = visible;
-    if (!state.activeTabId || !state.subSeq) {
+    if (!state.activeTabId || !state.subSeq || !state.confirmed) {
       if (!visible) resetStreamFrames();
+      updateReadinessUI();
       return;
     }
     wsSend({ type: "setVisible", visible: visible });
     if (!visible) {
       stopRtc("hidden", true);
       resetStreamFrames();
+      updateReadinessUI();
       return;
     }
+    updateSubscriptionTarget();
     startRtcIfCapable();
+    updateReadinessUI();
   }
 
   var resizeTimer = null;
-  function onStageResize() {
+  function interactionActive() {
+    return Boolean(
+      state.dragging ||
+      state.dragEntry ||
+      state.composing ||
+      Object.keys(state.pressed).length > 0 ||
+      (state.touchGesture && state.touchGesture.state())
+    );
+  }
+  function scheduleStageResizeCheck() {
     if (resizeTimer) window.clearTimeout(resizeTimer);
-    resizeTimer = window.setTimeout(function () {
+    resizeTimer = window.setTimeout(onStageResize, 120);
+  }
+  function onStageResize() {
+    if (resizeTimer) {
+      window.clearTimeout(resizeTimer);
       resizeTimer = null;
-      if (!effectiveVisible()) {
-        layoutCanvas();
-        return;
-      }
-      if (!state.activeTabId || !state.wsReady || !state.subSeq) {
-        layoutCanvas();
-        return;
-      }
-      var vp = computeViewport("resize");
-      state.waitingResize = true;
-      state.lastSubscribeKey = subscriptionKey(state.activeTabId, vp);
-      if (!wsSend({ type: "resize", width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality })) {
-        state.waitingResize = false;
-      }
-    }, 120);
+    }
+    if (!effectiveVisible()) {
+      layoutCanvas();
+      return;
+    }
+    if (interactionActive()) {
+      state.resizeDeferred = true;
+      resizeTimer = window.setTimeout(onStageResize, 120);
+      return;
+    }
+    state.resizeDeferred = false;
+    if (!state.activeTabId) {
+      layoutCanvas();
+      return;
+    }
+    updateSubscriptionTarget();
+  }
+  function maybeFlushDeferredResize() {
+    if (!state.resizeDeferred || interactionActive()) return;
+    state.resizeDeferred = false;
+    scheduleStageResizeCheck();
   }
 
   function metaViewport(meta) {
-    var m = meta || state.metadata || state.viewport;
+    var m = meta || state.displayMeta || state.metadata || state.viewport;
     return {
       viewportWidth: Number(m.viewportWidth) || state.viewport.width,
       viewportHeight: Number(m.viewportHeight) || state.viewport.height,
@@ -827,7 +1437,7 @@
 
   function previewSurface() {
     var video = byId("preview-video");
-    if (video && state.rtc && state.rtc.presented && !video.hidden) return video;
+    if (video && state.rtc && !state.rtc.closed && state.rtc.presented && !video.hidden) return video;
     return byId("canvas");
   }
 
@@ -844,27 +1454,38 @@
   }
 
   function rtcCapable() {
-    return Lib.hasWebRtcCapability(state.capabilities)
-      && typeof RTCPeerConnection === "function"
-      && effectiveVisible()
-      && state.wsReady
-      && state.subSeq
-      && state.activeTabId;
+    return Lib.hasWebRtcCapability(state.capabilities) &&
+      typeof RTCPeerConnection === "function" &&
+      effectiveVisible() &&
+      connectionReady() &&
+      !state.subPending &&
+      state.subSeq > 0 &&
+      state.activeTabId &&
+      state.confirmed &&
+      state.confirmed.tabId === state.activeTabId &&
+      state.confirmed.seq === state.subSeq &&
+      state.confirmed.connId === state.connId;
   }
 
   function startRtcIfCapable() {
     if (!rtcCapable()) return;
-    if (state.rtc && state.rtc.pc && state.rtc.tabId === state.activeTabId && state.rtc.pc.connectionState !== "failed") {
-      state.rtc.seq = state.subSeq;
-      return;
+    if (state.rtc && !state.rtc.closed && state.rtc.pc && state.rtc.tabId === state.activeTabId && state.rtc.generation === state.rtcGen) {
+      if (state.rtc.presented || state.rtc.seq === state.subSeq) {
+        state.rtc.seq = state.subSeq;
+        return;
+      }
+      stopRtc("resubscribe", true);
+    } else if (state.rtc && !state.rtc.closed && state.rtc.tabId !== state.activeTabId) {
+      stopRtc("tab-change", true);
     }
     void startRtc();
   }
 
   function startRtc() {
     if (!rtcCapable()) return;
-    var generation = (state.rtc && state.rtc.generation ? state.rtc.generation : 0) + 1;
-    stopRtc("restart", true);
+    if (state.rtc && !state.rtc.closed) stopRtc("restart", true);
+    var generation = (state.rtcGen || 0) + 1;
+    state.rtcGen = generation;
     var pc;
     try {
       pc = new RTCPeerConnection({ iceServers: [] });
@@ -877,13 +1498,18 @@
       seq: state.subSeq,
       tabId: state.activeTabId,
       presented: false,
-      retry: state.rtc && state.rtc.retry ? state.rtc.retry : 0,
+      retry: state.rtcRetry || 0,
       timer: null,
       iceQueue: [],
       generation: generation,
       pendingRemoteIce: [],
+      closed: false,
+      videoListeners: [],
     };
     state.rtc = rtc;
+    function current() {
+      return state.rtc === rtc && !rtc.closed && rtc.generation === generation && rtc.generation === state.rtcGen;
+    }
     try {
       pc.addTransceiver("video", { direction: "recvonly" });
     } catch (error) {
@@ -891,26 +1517,26 @@
       return;
     }
     pc.onicecandidate = function (event) {
-      if (!state.rtc || state.rtc.generation !== generation) return;
+      if (!current()) return;
       if (!event.candidate) return;
       var payload = event.candidate.toJSON ? event.candidate.toJSON() : {
         candidate: event.candidate.candidate,
         sdpMid: event.candidate.sdpMid,
         sdpMLineIndex: event.candidate.sdpMLineIndex,
       };
-      if (state.rtc.rtcId) {
-        wsSend({ type: "rtcIce", seq: state.rtc.seq, rtcId: state.rtc.rtcId, candidate: payload });
-      } else if (state.rtc.iceQueue.length < 32) {
-        state.rtc.iceQueue.push(payload);
+      if (rtc.rtcId) {
+        wsSend({ type: "rtcIce", seq: rtc.seq, rtcId: rtc.rtcId, candidate: payload, tabId: rtc.tabId });
+      } else if (rtc.iceQueue.length < 32) {
+        rtc.iceQueue.push(payload);
       }
     };
     pc.onconnectionstatechange = function () {
-      if (!state.rtc || state.rtc.generation !== generation) return;
+      if (!current()) return;
       var conn = pc.connectionState;
       if (conn === "failed") fallbackFromRtc("failed");
       else if (conn === "disconnected") {
         window.setTimeout(function () {
-          if (!state.rtc || state.rtc.generation !== generation) return;
+          if (!current()) return;
           if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
             fallbackFromRtc("disconnected");
           }
@@ -918,7 +1544,7 @@
       }
     };
     pc.ontrack = function (event) {
-      if (!state.rtc || state.rtc.generation !== generation) return;
+      if (!current()) return;
       var stream = event.streams && event.streams[0];
       var video = byId("preview-video");
       if (!video) return;
@@ -926,83 +1552,107 @@
       video.muted = true;
       var presented = false;
       function markPresented() {
-        if (presented || !state.rtc || state.rtc.generation !== generation) return;
+        if (presented || !current()) return;
         if (!(video.videoWidth > 0 && video.videoHeight > 0)) return;
         presented = true;
         if (rtc.timer) {
           window.clearTimeout(rtc.timer);
           rtc.timer = null;
         }
-        state.rtc.presented = true;
-        state.rtc.retry = 0;
+        rtc.presented = true;
+        rtc.retry = 0;
+        state.rtcRetry = 0;
+        var vp = state.confirmed || {};
+        state.displayMeta = {
+          viewportWidth: Number(vp.width) || state.viewport.width,
+          viewportHeight: Number(vp.height) || state.viewport.height,
+          dpr: Number(vp.dpr) || state.viewport.dpr,
+          pageScaleFactor: 1,
+        };
+        state.displayTabId = rtc.tabId;
+        state.displaySeq = rtc.seq;
         setVideoVisible(true);
         setStatus("connected");
-        wsSend({ type: "rtcPresented", seq: state.rtc.seq, rtcId: state.rtc.rtcId });
+        wsSend({ type: "rtcPresented", seq: rtc.seq, rtcId: rtc.rtcId, tabId: rtc.tabId });
       }
       if (typeof video.requestVideoFrameCallback === "function") {
-        video.requestVideoFrameCallback(function () { markPresented(); });
+        video.requestVideoFrameCallback(function () {
+          if (!current()) return;
+          markPresented();
+        });
       }
-      video.addEventListener("playing", markPresented);
-      video.addEventListener("loadeddata", markPresented);
+      var onPlaying = function () { markPresented(); };
+      var onLoaded = function () { markPresented(); };
+      video.addEventListener("playing", onPlaying);
+      video.addEventListener("loadeddata", onLoaded);
+      rtc.videoListeners = [onPlaying, onLoaded];
       var play = video.play();
       if (play && typeof play.catch === "function") play.catch(function () {});
     };
     rtc.timer = window.setTimeout(function () {
-      if (!state.rtc || state.rtc.generation !== generation || state.rtc.presented) return;
+      if (!current() || rtc.presented) return;
       fallbackFromRtc("first-frame-timeout");
     }, 5000);
     pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false })
       .then(function (offer) {
-        if (!state.rtc || state.rtc.generation !== generation) return null;
+        if (!current()) return null;
         return pc.setLocalDescription(offer).then(function () { return offer; });
       })
       .then(function (offer) {
-        if (!offer || !state.rtc || state.rtc.generation !== generation) return;
+        if (!offer || !current()) return;
         wsSend({
           type: "rtcOffer",
-          tabId: state.activeTabId,
-          seq: state.subSeq,
+          tabId: rtc.tabId,
+          seq: rtc.seq,
           sdp: offer.sdp,
         });
       })
       .catch(function () {
-        fallbackFromRtc("offer-failed");
+        if (current()) fallbackFromRtc("offer-failed");
       });
   }
 
   function handleRtcAnswer(msg) {
-    if (!state.rtc || !state.rtc.pc) return;
+    var rtc = state.rtc;
+    if (!rtc || rtc.closed || !rtc.pc) return;
+    if (rtc.generation !== state.rtcGen) return;
+    if (rtc.tabId !== state.activeTabId) return;
     if (msg.tabId && msg.tabId !== state.activeTabId) return;
-    if (Number(msg.seq) !== state.rtc.seq && Number(msg.seq) !== state.subSeq) return;
-    state.rtc.rtcId = msg.rtcId;
-    state.rtc.seq = Number(msg.seq) || state.rtc.seq;
-    var pending = state.rtc.iceQueue.splice(0, state.rtc.iceQueue.length);
-    var remote = state.rtc.pendingRemoteIce.splice(0, state.rtc.pendingRemoteIce.length);
-    state.rtc.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).then(function () {
-      if (!state.rtc || !state.rtc.pc) return;
+    if (Number(msg.seq) !== rtc.seq && Number(msg.seq) !== state.subSeq) return;
+    if (rtc.rtcId && msg.rtcId && rtc.rtcId !== msg.rtcId) return;
+    rtc.rtcId = msg.rtcId;
+    rtc.seq = Number(msg.seq) || rtc.seq;
+    var pending = rtc.iceQueue.splice(0, rtc.iceQueue.length);
+    var remote = rtc.pendingRemoteIce.splice(0, rtc.pendingRemoteIce.length);
+    rtc.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).then(function () {
+      if (state.rtc !== rtc || rtc.closed || rtc.generation !== state.rtcGen) return;
       pending.forEach(function (candidate) {
-        wsSend({ type: "rtcIce", seq: state.rtc.seq, rtcId: state.rtc.rtcId, candidate: candidate });
+        wsSend({ type: "rtcIce", seq: rtc.seq, rtcId: rtc.rtcId, candidate: candidate, tabId: rtc.tabId });
       });
       remote.forEach(function (candidate) {
-        try { state.rtc.pc.addIceCandidate(candidate); } catch (error) { /* ignore */ }
+        try { rtc.pc.addIceCandidate(candidate); } catch (error) { /* ignore */ }
       });
     }).catch(function () {
-      fallbackFromRtc("answer-failed");
+      if (state.rtc === rtc && !rtc.closed) fallbackFromRtc("answer-failed");
     });
   }
 
   function handleRtcIce(msg) {
-    if (!state.rtc || msg.rtcId !== state.rtc.rtcId) return;
+    var rtc = state.rtc;
+    if (!rtc || rtc.closed || !rtc.pc) return;
+    if (rtc.generation !== state.rtcGen) return;
+    if (rtc.tabId !== state.activeTabId) return;
+    if (msg.rtcId !== rtc.rtcId) return;
     var list = [];
     if (msg.candidate) list.push(msg.candidate);
     if (Array.isArray(msg.candidates)) list = list.concat(msg.candidates);
     list.forEach(function (candidate) {
       var value = typeof candidate === "string" ? { candidate: candidate, sdpMLineIndex: 0 } : candidate;
-      if (!state.rtc.pc || !state.rtc.pc.remoteDescription) {
-        if (state.rtc.pendingRemoteIce.length < 32) state.rtc.pendingRemoteIce.push(value);
+      if (!rtc.pc || !rtc.pc.remoteDescription) {
+        if (rtc.pendingRemoteIce.length < 32) rtc.pendingRemoteIce.push(value);
         return;
       }
-      try { state.rtc.pc.addIceCandidate(value); } catch (error) { /* ignore */ }
+      try { rtc.pc.addIceCandidate(value); } catch (error) { /* ignore */ }
     });
   }
 
@@ -1012,52 +1662,65 @@
       if (!keepPreview) setVideoVisible(false);
       return;
     }
+    rtc.closed = true;
     if (rtc.timer) {
       window.clearTimeout(rtc.timer);
       rtc.timer = null;
     }
+    if (state.rtcRetryTimer) {
+      window.clearTimeout(state.rtcRetryTimer);
+      state.rtcRetryTimer = null;
+    }
+    var video = byId("preview-video");
+    if (video && rtc.videoListeners && rtc.videoListeners.length) {
+      rtc.videoListeners.forEach(function (fn) {
+        try {
+          video.removeEventListener("playing", fn);
+          video.removeEventListener("loadeddata", fn);
+        } catch (error) { /* ignore */ }
+      });
+    }
+    rtc.videoListeners = [];
     if (rtc.pc) {
       try { rtc.pc.onicecandidate = null; } catch (error) { /* ignore */ }
       try { rtc.pc.ontrack = null; } catch (error) { /* ignore */ }
+      try { rtc.pc.onconnectionstatechange = null; } catch (error) { /* ignore */ }
       try { rtc.pc.close(); } catch (error) { /* ignore */ }
     }
-    if (rtc.rtcId && state.wsReady) {
-      wsSend({ type: "rtcStop", seq: rtc.seq || state.subSeq, rtcId: rtc.rtcId });
+    if (rtc.rtcId && wsCanSendRaw()) {
+      wsSend({ type: "rtcStop", seq: rtc.seq || state.subSeq, rtcId: rtc.rtcId, tabId: rtc.tabId });
     }
-    state.rtc = {
-      pc: null,
-      rtcId: null,
-      seq: rtc.seq,
-      tabId: rtc.tabId,
-      presented: false,
-      retry: rtc.retry || 0,
-      timer: null,
-      iceQueue: [],
-      generation: rtc.generation,
-      pendingRemoteIce: [],
-      lastReason: reason || "",
-    };
+    if (state.rtc === rtc) state.rtc = null;
+    state.displayMeta = null;
+    state.displayTabId = "";
+    state.displaySeq = 0;
     setVideoVisible(false);
     setStatus("connected");
   }
 
   function fallbackFromRtc(reason) {
-    var retry = state.rtc && state.rtc.retry ? state.rtc.retry : 0;
-    var canRetry = reason !== "RTC_UNSUPPORTED" && reason !== "no-transceiver" && effectiveVisible() && state.wsReady;
+    var retry = (state.rtc && state.rtc.retry) || state.rtcRetry || 0;
+    var connId = state.connId;
+    var tabId = state.activeTabId;
+    var seq = state.subSeq;
+    var canRetry = reason !== "RTC_UNSUPPORTED" && reason !== "no-transceiver" &&
+      effectiveVisible() && connectionReady() && seq > 0 && state.confirmed &&
+      state.confirmed.tabId === tabId && state.confirmed.seq === seq;
     stopRtc(reason, true);
     setStatus("connected");
     if (!canRetry) return;
     if (retry >= 2) return;
     var delay = retry === 0 ? 5000 : 15000;
-    if (!state.rtc) return;
-    state.rtc.retry = retry + 1;
-    window.setTimeout(function () {
-      if (!effectiveVisible() || !state.wsReady || !state.subSeq) return;
+    state.rtcRetry = retry + 1;
+    state.rtcRetryTimer = window.setTimeout(function () {
+      state.rtcRetryTimer = null;
+      if (connId !== state.connId || tabId !== state.activeTabId || seq !== state.subSeq) return;
+      if (!effectiveVisible() || !connectionReady() || !state.subSeq) return;
       startRtcIfCapable();
     }, delay);
   }
 
-  function acceptJsonFrame(msg) {
+  function acceptJsonFrame(msg, connId) {
     if (!msg || typeof msg.data !== "string" || !msg.data) return;
     var frameId = typeof msg.frameId === "number" && isFinite(msg.frameId) && msg.frameId >= 0
       ? msg.frameId
@@ -1069,10 +1732,11 @@
       metadata: msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {},
       data: msg.data,
       jpeg: null,
+      connId: connId,
     });
   }
 
-  function handleBinaryFrame(buffer) {
+  function handleBinaryFrame(buffer, connId) {
     var decoded = Lib.decodeBinaryFrame(buffer);
     if (!decoded) return;
     acceptFrame({
@@ -1082,33 +1746,23 @@
       metadata: decoded.metadata,
       data: null,
       jpeg: decoded.jpeg,
+      connId: connId,
     });
   }
 
   function acceptFrame(frame) {
-    if (!state.wsReady || !state.subSeq || state.waitingResize) return;
+    if (!state.wsReady || !state.subSeq || state.subPending || !state.confirmed) return;
     if (!effectiveVisible()) return;
     if (state.rtc && state.rtc.presented) return;
-    if (frame.tabId !== state.activeTabId) return;
-    if (Number(frame.seq) !== state.subSeq) return;
+    if (frame.connId !== state.connId || state.confirmed.connId !== state.connId) return;
+    if (frame.tabId !== state.activeTabId || state.confirmed.tabId !== frame.tabId) return;
+    if (Number(frame.seq) !== state.subSeq || state.confirmed.seq !== state.subSeq) return;
     if (!(frame.frameId > state.lastFrameId)) return;
     var meta = frame.metadata || {};
     var vw = Number(meta.viewportWidth);
     var vh = Number(meta.viewportHeight);
     if (!(vw > 0 && vh > 0)) return;
     state.lastFrameId = frame.frameId;
-    state.metadata = {
-      deviceWidth: Number(meta.deviceWidth) || 0,
-      deviceHeight: Number(meta.deviceHeight) || 0,
-      pageScaleFactor: Number(meta.pageScaleFactor) || 1,
-      offsetTop: meta.offsetTop,
-      offsetLeft: meta.offsetLeft,
-      scrollOffsetX: meta.scrollOffsetX,
-      scrollOffsetY: meta.scrollOffsetY,
-      viewportWidth: vw,
-      viewportHeight: vh,
-      dpr: Number(meta.dpr) || state.viewport.dpr,
-    };
     if (state.frameScheduler) state.frameScheduler.enqueue(frame);
   }
 
@@ -1175,10 +1829,17 @@
 
   function frameStillCurrent(frame) {
     return Boolean(
-      state.wsReady &&
+      connectionReady() &&
+      frame.connId === state.connId &&
       state.activeTabId === frame.tabId &&
       state.subSeq === frame.seq &&
-      effectiveVisible()
+      state.confirmed &&
+      state.confirmed.tabId === frame.tabId &&
+      state.confirmed.seq === frame.seq &&
+      state.confirmed.connId === frame.connId &&
+      !state.subPending &&
+      effectiveVisible() &&
+      !(state.rtc && state.rtc.presented && state.rtc.tabId === frame.tabId)
     );
   }
 
@@ -1225,9 +1886,28 @@
       if (canvas.height !== height) canvas.height = height;
       var ctx = canvas.getContext("2d");
       if (!ctx) return;
+      var meta = frame.metadata || {};
+      state.displayMeta = {
+        deviceWidth: Number(meta.deviceWidth) || 0,
+        deviceHeight: Number(meta.deviceHeight) || 0,
+        pageScaleFactor: Number(meta.pageScaleFactor) || 1,
+        offsetTop: meta.offsetTop,
+        offsetLeft: meta.offsetLeft,
+        scrollOffsetX: meta.scrollOffsetX,
+        scrollOffsetY: meta.scrollOffsetY,
+        viewportWidth: Number(meta.viewportWidth) || state.viewport.width,
+        viewportHeight: Number(meta.viewportHeight) || state.viewport.height,
+        dpr: Number(meta.dpr) || state.viewport.dpr,
+      };
+      state.displayTabId = frame.tabId;
+      state.displaySeq = frame.seq;
       var stage = byId("stage");
-      var meta = metaViewport(state.metadata);
-      var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
+      var box = Lib.fitCanvasBox(
+        stage.clientWidth || 800,
+        stage.clientHeight || 600,
+        state.displayMeta.viewportWidth,
+        state.displayMeta.viewportHeight
+      );
       ctx.imageSmoothingEnabled = !isCrispScale(box.scale);
       decoded.draw(ctx);
       state.drawing = true;
@@ -1244,18 +1924,50 @@
   // ---------------------------------------------------------- Input events
 
   function currentMeta() {
-    return metaViewport(state.metadata);
+    var m = state.displayMeta || state.metadata || {
+      viewportWidth: state.viewport.width,
+      viewportHeight: state.viewport.height,
+      dpr: state.viewport.dpr,
+      pageScaleFactor: 1,
+    };
+    return {
+      viewportWidth: Number(m.viewportWidth) || state.viewport.width,
+      viewportHeight: Number(m.viewportHeight) || state.viewport.height,
+      dpr: Number(m.dpr) || state.viewport.dpr,
+      pageScaleFactor: Number(m.pageScaleFactor) || 1,
+    };
+  }
+
+  function surfaceRectForInput() {
+    var meta = currentMeta();
+    var video = byId("preview-video");
+    if (
+      state.rtc &&
+      !state.rtc.closed &&
+      state.rtc.presented &&
+      state.rtc.tabId === state.activeTabId &&
+      video &&
+      !video.hidden
+    ) {
+      var videoRect = video.getBoundingClientRect();
+      return Lib.effectiveVideoRect(
+        videoRect,
+        video.videoWidth || 1280,
+        video.videoHeight || 720,
+        meta.viewportWidth,
+        meta.viewportHeight
+      );
+    }
+    return previewSurface().getBoundingClientRect();
   }
 
   function pointFromEvent(event) {
-    var surface = previewSurface();
-    var rect = surface.getBoundingClientRect();
+    var rect = surfaceRectForInput();
     return Lib.mapCanvasPoint(event.clientX, event.clientY, rect, currentMeta());
   }
 
-  function sendPointer(type, point, button, clickCount) {
-    if (isControlLocked()) return;
-    if (!state.subSeq) return;
+  function sendPointer(type, point, button, clickCount, critical) {
+    if (!canSendInput(Boolean(critical), true)) return false;
     var payload = {
       type: "pointer",
       event: type,
@@ -1263,9 +1975,10 @@
       y: point.y,
       button: button || "left",
       seq: state.subSeq,
+      tabId: state.activeTabId,
     };
     if (clickCount) payload.clickCount = clickCount;
-    wsSend(payload);
+    return wsSend(payload);
   }
 
   function focusInput() {
@@ -1277,28 +1990,63 @@
     }
   }
 
-  function releaseInputs() {
+  function cleanupInteraction(sendRelease) {
+    var ready = wsCanSendRaw() && state.wsReady;
     var locked = isControlLocked();
-    if (!locked) {
-      Object.keys(state.pressed).forEach(function (key) {
-        var pressed = state.pressed[key];
+    if (sendRelease && ready && !locked) {
+      Object.keys(state.pressed).forEach(function (id) {
+        var entry = state.pressed[id];
+        if (!entry || entry.tabId !== state.activeTabId) return;
         wsSend({
           type: "key",
           phase: "up",
-          key: pressed.key,
-          code: pressed.code,
+          key: entry.key,
+          code: entry.code,
           modifiers: 0,
-          seq: state.subSeq,
+          seq: entry.seq,
+          tabId: entry.tabId,
         });
       });
+      if (state.dragEntry && state.dragEntry.tabId === state.activeTabId) {
+        wsSend({
+          type: "pointer",
+          event: "mouseReleased",
+          x: state.lastPoint.x,
+          y: state.lastPoint.y,
+          button: "left",
+          clickCount: state.lastClickCount,
+          seq: state.dragEntry.seq,
+          tabId: state.dragEntry.tabId,
+        });
+      }
     }
     state.pressed = {};
+    var wrap = byId("canvas-wrap");
+    var canvas = byId("canvas");
+    Object.keys(state.capturedPointers).forEach(function (id) {
+      var pointerId = Number(id);
+      [wrap, canvas].forEach(function (node) {
+        try {
+          if (node && typeof node.hasPointerCapture === "function" && node.hasPointerCapture(pointerId)) {
+            node.releasePointerCapture(pointerId);
+          }
+        } catch (error) { /* ignore */ }
+      });
+    });
+    state.capturedPointers = {};
+    state.dragging = false;
+    state.dragEntry = null;
     if (state.touchGesture) state.touchGesture.reset();
     if (state.wheelCoalescer) state.wheelCoalescer.cancel();
-    if (state.dragging) {
-      state.dragging = false;
-      if (!locked) sendPointer("mouseReleased", state.lastPoint, "left", state.lastClickCount);
-    }
+    state.composing = false;
+    try { byId("ime").value = ""; } catch (error) { /* ignore */ }
+    state.lastMovePoint = null;
+    state.lastPressAt = 0;
+    state.lastClickCount = 1;
+  }
+
+  function releaseInputs() {
+    cleanupInteraction(true);
   }
 
   function isTouchPointer(event) {
@@ -1306,6 +2054,7 @@
   }
 
   function sendTap(point, now) {
+    if (!canSendInput(true, true)) return;
     var previous = state.lastPressAt
       ? { button: state.lastPressButton || "left", at: state.lastPressAt, point: state.lastPressPoint }
       : null;
@@ -1315,8 +2064,8 @@
     state.lastPressButton = "left";
     state.lastClickCount = clickCount;
     state.lastPoint = point;
-    sendPointer("mousePressed", point, "left", clickCount);
-    sendPointer("mouseReleased", point, "left", clickCount);
+    sendPointer("mousePressed", point, "left", clickCount, false);
+    sendPointer("mouseReleased", point, "left", clickCount, false);
   }
 
   function wireInputs() {
@@ -1325,7 +2074,7 @@
     state.wheelCoalescer = Lib.createWheelCoalescer({
       intervalMs: 32,
       flush: function (delta) {
-        if (isControlLocked() || !state.subSeq) return;
+        if (!canSendInput(false, true)) return;
         wsSend({
           type: "wheel",
           deltaX: delta.deltaX,
@@ -1333,6 +2082,7 @@
           x: delta.x,
           y: delta.y,
           seq: state.subSeq,
+          tabId: state.activeTabId,
         });
       },
     });
@@ -1344,14 +2094,24 @@
       if (fromControlOverlay(event) || isControlLocked()) return;
       if (isTouchPointer(event)) {
         if (state.touchGesture.state()) return;
+        if (!canSendInput(true, true)) {
+          event.preventDefault();
+          return;
+        }
         focusInput();
         state.touchGesture.begin(event.pointerId, event.clientX, event.clientY);
+        state.capturedPointers[event.pointerId] = true;
         try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
         event.preventDefault();
         return;
       }
       if (event.button !== 0) return;
+      if (!canSendInput(true, true)) {
+        event.preventDefault();
+        return;
+      }
       focusInput();
+      state.capturedPointers[event.pointerId] = true;
       try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
       var point = pointFromEvent(event);
       var now = performance.now();
@@ -1366,7 +2126,8 @@
       state.lastPoint = point;
       state.lastMovePoint = { x: point.x, y: point.y };
       state.dragging = true;
-      sendPointer("mousePressed", point, "left", clickCount);
+      state.dragEntry = { tabId: state.activeTabId, seq: state.subSeq };
+      sendPointer("mousePressed", point, "left", clickCount, false);
       event.preventDefault();
     });
     canvas.addEventListener("pointermove", function (event) {
@@ -1376,7 +2137,8 @@
         if (!gesture) return;
         event.preventDefault();
         if (!gesture.scrolling) return;
-        var rect = canvas.getBoundingClientRect();
+        if (!canSendInput(false, true)) return;
+        var rect = surfaceRectForInput();
         var meta = currentMeta();
         var delta = Lib.mapCanvasDelta(gesture.dx, gesture.dy, rect, meta);
         var wheelPoint = Lib.mapCanvasPoint(event.clientX, event.clientY, rect, meta);
@@ -1386,6 +2148,7 @@
         }
         return;
       }
+      if (!canSendInput(false, true)) return;
       var now = performance.now();
       if (!Lib.pointerMoveAllowed(now, state.lastMoveSent, state.dragging)) return;
       var point = pointFromEvent(event);
@@ -1397,7 +2160,7 @@
       state.lastMoveSent = now;
       state.lastMovePoint = { x: point.x, y: point.y };
       state.lastPoint = point;
-      sendPointer("mouseMoved", point, "none");
+      sendPointer("mouseMoved", point, "none", 0, false);
     });
     var endPointer = function (event) {
       if (isTouchPointer(event)) {
@@ -1408,28 +2171,40 @@
           var ended = state.touchGesture.end(event.pointerId);
           if (!ended) return;
           event.preventDefault();
-          if (ended.tap && !isControlLocked()) {
+          if (ended.tap) {
             sendTap(pointFromEvent(event), performance.now());
           }
         }
+        delete state.capturedPointers[event.pointerId];
         try {
           if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
         } catch (error) { /* ignore */ }
+        maybeFlushDeferredResize();
         return;
       }
       if (!state.dragging) return;
       state.dragging = false;
+      var dragEntry = state.dragEntry;
+      state.dragEntry = null;
+      delete state.capturedPointers[event.pointerId];
+      try {
+        if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      } catch (error) { /* ignore */ }
       var point = pointFromEvent(event);
       state.lastPoint = point;
       state.lastMovePoint = { x: point.x, y: point.y };
-      sendPointer("mouseReleased", point, "left", state.lastClickCount);
+      if (dragEntry) {
+        sendPointer("mouseReleased", point, "left", state.lastClickCount, true);
+      }
+      maybeFlushDeferredResize();
     };
     canvas.addEventListener("pointerup", endPointer);
     canvas.addEventListener("pointercancel", endPointer);
     canvas.addEventListener("contextmenu", function (event) { event.preventDefault(); });
     canvas.addEventListener("wheel", function (event) {
-      if (fromControlOverlay(event) || isControlLocked() || !state.subSeq) return;
+      if (fromControlOverlay(event) || isControlLocked()) return;
       event.preventDefault();
+      if (!canSendInput(false, true)) return;
       var point = pointFromEvent(event);
       if (state.wheelCoalescer) {
         state.wheelCoalescer.push(point, event.deltaX, event.deltaY);
@@ -1437,23 +2212,34 @@
     }, { passive: false });
 
     var ime = byId("ime");
-    ime.addEventListener("compositionstart", function () { state.composing = true; });
+    ime.addEventListener("compositionstart", function () {
+      if (!canSendInput(false, false)) return;
+      state.composing = true;
+    });
     ime.addEventListener("compositionend", function (event) {
+      var wasComposing = state.composing;
       state.composing = false;
       var text = event.data || ime.value;
       ime.value = "";
-      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (!wasComposing || !text) return;
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "text", text: text, seq: state.subSeq, tabId: state.activeTabId });
+      maybeFlushDeferredResize();
     });
     ime.addEventListener("input", function () {
       if (state.composing) return;
       var text = ime.value;
       ime.value = "";
-      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (!text) return;
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "text", text: text, seq: state.subSeq, tabId: state.activeTabId });
     });
     ime.addEventListener("paste", function (event) {
       event.preventDefault();
       var text = event.clipboardData ? event.clipboardData.getData("text") : "";
-      if (text && !isControlLocked()) wsSend({ type: "text", text: text, seq: state.subSeq });
+      if (!text) return;
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "text", text: text, seq: state.subSeq, tabId: state.activeTabId });
     });
     var isKeyCommand = function (event) {
       var mods = Lib.modifiersBitmask(event);
@@ -1462,38 +2248,51 @@
     };
     ime.addEventListener("keydown", function (event) {
       if (state.composing || isControlLocked()) return;
-      if (!isKeyCommand(event)) return; // printable text arrives through input/composition
+      if (!isKeyCommand(event)) return;
       event.preventDefault();
       if (event.repeat && event.ctrlKey && (event.key === "c" || event.key === "v")) {
         return;
       }
-      state.pressed[event.code || event.key] = { key: event.key, code: event.code };
+      if (!canSendInput(true, false)) return;
+      var entry = {
+        key: event.key,
+        code: event.code || "",
+        seq: state.subSeq,
+        tabId: state.activeTabId,
+      };
+      state.pressed[event.code || event.key] = entry;
       wsSend({
         type: "key",
         phase: "down",
         key: event.key,
         code: event.code || "",
         modifiers: Lib.modifiersBitmask(event),
-        seq: state.subSeq,
+        seq: entry.seq,
+        tabId: entry.tabId,
       });
     });
     ime.addEventListener("keyup", function (event) {
       var id = event.code || event.key;
-      if (!state.pressed[id]) return;
+      var entry = state.pressed[id];
+      if (!entry) return;
       event.preventDefault();
       delete state.pressed[id];
       if (isControlLocked()) return;
-      wsSend({
-        type: "key",
-        phase: "up",
-        key: event.key,
-        code: event.code || "",
-        modifiers: Lib.modifiersBitmask(event),
-        seq: state.subSeq,
-      });
+      if (wsCanSendRaw() && state.wsReady && entry.tabId === state.activeTabId && state.subSeq > 0) {
+        wsSend({
+          type: "key",
+          phase: "up",
+          key: event.key,
+          code: event.code || "",
+          modifiers: Lib.modifiersBitmask(event),
+          seq: entry.seq,
+          tabId: entry.tabId,
+        });
+      }
+      maybeFlushDeferredResize();
     });
     window.addEventListener("blur", releaseInputs);
-    window.addEventListener("resize", onStageResize);
+    window.addEventListener("resize", scheduleStageResizeCheck);
     document.addEventListener("visibilitychange", function () {
       applyVisibility();
     });
@@ -1506,7 +2305,7 @@
       applyVisibility();
     });
     if (typeof ResizeObserver === "function") {
-      new ResizeObserver(onStageResize).observe(byId("stage"));
+      new ResizeObserver(scheduleStageResizeCheck).observe(byId("stage"));
     }
   }
 
@@ -1566,13 +2365,17 @@
       void createTab(normalized);
       return;
     }
-    if (!state.subSeq) {
-      showError(t("stale"));
+    if (!canSendInput(true, false)) {
       input.blur();
       return;
     }
-    var ok = wsSend({ type: "navigate", url: normalized, seq: state.subSeq });
-    if (!ok) showError(t("stale"));
+    var ok = wsSend({
+      type: "navigate",
+      url: normalized,
+      seq: state.subSeq,
+      tabId: state.activeTabId,
+    });
+    if (!ok) notifyNotExecuted();
     input.blur();
   }
 
@@ -1586,16 +2389,16 @@
     byId("new-tab").addEventListener("click", function () { void createTab(null); });
     byId("empty-new").addEventListener("click", function () { void createTab(null); });
     byId("back-btn").addEventListener("click", function () {
-      if (isControlLocked()) return;
-      wsSend({ type: "back", seq: state.subSeq });
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "back", seq: state.subSeq, tabId: state.activeTabId });
     });
     byId("forward-btn").addEventListener("click", function () {
-      if (isControlLocked()) return;
-      wsSend({ type: "forward", seq: state.subSeq });
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "forward", seq: state.subSeq, tabId: state.activeTabId });
     });
     byId("reload-btn").addEventListener("click", function () {
-      if (isControlLocked()) return;
-      wsSend({ type: "reload", seq: state.subSeq });
+      if (!canSendInput(true, false)) return;
+      wsSend({ type: "reload", seq: state.subSeq, tabId: state.activeTabId });
     });
     byId("address-form").addEventListener("submit", function (event) {
       event.preventDefault();
@@ -1610,19 +2413,22 @@
       state.quality = next;
       event.target.value = next;
       saveQuality(next);
-      if (state.activeTabId && state.subSeq) {
-        var vp = state.viewport || computeViewport("resize");
-        if (wsSend({
-          type: "resize",
-          width: vp.width,
-          height: vp.height,
-          dpr: vp.dpr,
-          quality: state.quality,
-        })) {
-          state.waitingResize = true;
-        }
-      }
+      if (state.activeTabId) updateSubscriptionTarget();
     });
+    var syncIndicator = byId("sync-indicator");
+    if (syncIndicator) {
+      syncIndicator.addEventListener("click", function () {
+        if (!state.manualReconnect) return;
+        state.manualReconnect = false;
+        state.recoveryUsed = false;
+        updateReadinessUI();
+        if (state.ws) {
+          try { state.ws.close(); } catch (error) { /* ignore */ }
+        } else {
+          connectWs();
+        }
+      });
+    }
     wireInputs();
     if (!access) {
       showError(t("noAccess"));

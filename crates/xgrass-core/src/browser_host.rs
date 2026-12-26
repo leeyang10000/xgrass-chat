@@ -325,6 +325,7 @@ impl TabController {
     }
 }
 
+#[derive(Clone)]
 struct TabRecord {
     id: String,
     owner: TabOwner,
@@ -338,6 +339,8 @@ struct TabRecord {
     doc_version: u64,
     refs: HashMap<String, u64>,
     last_ref_seq: u64,
+    opener_id: Option<String>,
+    main_frame_id: Option<String>,
 }
 
 impl TabRecord {
@@ -349,6 +352,7 @@ impl TabRecord {
             "taskId": self.owner.task_id(),
             "title": self.title,
             "url": self.url,
+            "openerTabId": self.opener_id,
             "active": false,
         })
     }
@@ -358,11 +362,25 @@ struct WorkerTaskState {
     context_id: Option<String>,
 }
 
+#[derive(Clone)]
+struct WindowOpenHint {
+    instance: InstanceKind,
+    opener_tab_id: String,
+    url: String,
+    user_gesture: bool,
+    at: Instant,
+}
+
 #[derive(Debug, Clone)]
 enum HostEvent {
     TabsChanged,
     TabUpdated(String),
     TabClosed(String),
+    TabOpened {
+        tab_id: String,
+        opener_tab_id: Option<String>,
+        user_gesture: bool,
+    },
     Revoked,
 }
 
@@ -371,6 +389,15 @@ struct HostState {
     instances: HashMap<InstanceKind, Arc<Instance>>,
     tabs: HashMap<String, TabRecord>,
     worker_tasks: HashMap<i64, WorkerTaskState>,
+    /// Targets currently being attached/registered (`(instance, targetId)`).
+    registering_targets: HashSet<(InstanceKind, String)>,
+    /// Targets destroyed while registration was in progress, so a late
+    /// attach cannot write a ghost tab.
+    destroyed_targets: HashSet<(InstanceKind, String)>,
+    /// Popup adoption tasks already in flight for a target.
+    pending_adoptions: HashSet<(InstanceKind, String)>,
+    /// Recent `Page.windowOpen` calls used to attribute `noopener` popups.
+    window_open_hints: VecDeque<WindowOpenHint>,
 }
 
 pub(crate) struct HostInner {
@@ -424,6 +451,10 @@ impl BrowserHost {
                 instances: HashMap::new(),
                 tabs: HashMap::new(),
                 worker_tasks: HashMap::new(),
+                registering_targets: HashSet::new(),
+                destroyed_targets: HashSet::new(),
+                pending_adoptions: HashSet::new(),
+                window_open_hints: VecDeque::new(),
             }),
             launch_locks: Mutex::new(HashMap::new()),
             cdp_events,
@@ -670,6 +701,8 @@ impl AppBrowserHost for BrowserHost {
                         doc_version: tab.doc_version,
                         refs: HashMap::new(),
                         last_ref_seq: 0,
+                        opener_id: tab.opener_id.clone(),
+                        main_frame_id: tab.main_frame_id.clone(),
                     })
                     .collect();
                 tabs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1267,6 +1300,10 @@ fn remove_instance_and_tabs(inner: &Arc<HostInner>, kind: InstanceKind) {
                 task.context_id = None;
             }
         }
+        state.registering_targets.retain(|(k, _)| *k != kind);
+        state.destroyed_targets.retain(|(k, _)| *k != kind);
+        state.pending_adoptions.retain(|(k, _)| *k != kind);
+        state.window_open_hints.retain(|hint| hint.instance != kind);
     }
     if let Some(instance) = removed_instance {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1406,6 +1443,563 @@ async fn resolve_task_context(
     Ok(Some(existing_or_missing.unwrap_or(context_id)))
 }
 
+enum TargetClaim {
+    Existing(String),
+    Claimed,
+    Busy,
+}
+
+fn try_claim_target(
+    inner: &Arc<HostInner>,
+    instance: InstanceKind,
+    target_id: &str,
+) -> TargetClaim {
+    let key = (instance, target_id.to_string());
+    let mut state = inner.state.lock().expect("host state");
+    if let Some(tab) = state
+        .tabs
+        .values()
+        .find(|tab| tab.instance == instance && tab.target_id == target_id)
+    {
+        return TargetClaim::Existing(tab.id.clone());
+    }
+    if !state.registering_targets.insert(key.clone()) {
+        return TargetClaim::Busy;
+    }
+    state.destroyed_targets.remove(&key);
+    TargetClaim::Claimed
+}
+
+fn release_target_claim(inner: &Arc<HostInner>, instance: InstanceKind, target_id: &str) {
+    let key = (instance, target_id.to_string());
+    let mut state = inner.state.lock().expect("host state");
+    state.registering_targets.remove(&key);
+    state.destroyed_targets.remove(&key);
+}
+
+struct RegistrationSpec {
+    owner: TabOwner,
+    controller: TabController,
+    context_id: Option<String>,
+    initial_url: String,
+    initial_title: String,
+    opener_id: Option<String>,
+    notify_opened: bool,
+    user_gesture: bool,
+    expected_generation: u64,
+}
+
+/// Shared target registration: attach (flattened), enable Page, refresh the
+/// current URL/title, verify the target still exists, then write `TabRecord`
+/// and notify listeners. The caller must already hold the target claim.
+async fn finish_target_registration(
+    inner: &Arc<HostInner>,
+    instance_kind: InstanceKind,
+    instance: &Arc<Instance>,
+    target_id: &str,
+    spec: RegistrationSpec,
+) -> Result<TabRecord, AppError> {
+    let key = (instance_kind, target_id.to_string());
+    let attached = match instance
+        .cdp
+        .call(
+            None,
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+        )
+        .await
+    {
+        Ok(attached) => attached,
+        Err(error) => {
+            release_target_claim(inner, instance_kind, target_id);
+            return Err(AppError::new(
+                codes::SERVICE_FAILED,
+                format!("attach browser tab: {}", error.message),
+            ));
+        }
+    };
+    let Some(session_id) = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        release_target_claim(inner, instance_kind, target_id);
+        return Err(AppError::new(
+            codes::SERVICE_FAILED,
+            "browser returned no session id",
+        ));
+    };
+    let _ = instance
+        .cdp
+        .call(Some(&session_id), "Page.enable", json!({}))
+        .await;
+    let info = instance
+        .cdp
+        .call(
+            None,
+            "Target.getTargetInfo",
+            json!({ "targetId": target_id }),
+        )
+        .await
+        .ok();
+    let target_info = info.as_ref().and_then(|value| value.get("targetInfo"));
+    let refreshed_url = target_info
+        .and_then(|info| info.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let refreshed_title = target_info
+        .and_then(|info| info.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let still_exists = instance
+        .cdp
+        .call(None, "Target.getTargets", json!({}))
+        .await
+        .ok()
+        .and_then(|value| value.get("targetInfos").cloned())
+        .and_then(|value| value.as_array().cloned())
+        .is_some_and(|infos| {
+            infos
+                .iter()
+                .any(|info| info.get("targetId").and_then(Value::as_str) == Some(target_id))
+        });
+    if !still_exists {
+        release_target_claim(inner, instance_kind, target_id);
+        return Err(AppError::new(
+            codes::TAB_NOT_FOUND,
+            "browser target closed before it could be registered",
+        ));
+    }
+    let url = if !refreshed_url.is_empty()
+        && (refreshed_url != "about:blank"
+            || spec.initial_url.is_empty()
+            || spec.initial_url == "about:blank")
+    {
+        refreshed_url.to_string()
+    } else {
+        spec.initial_url.clone()
+    };
+    let title = if refreshed_title.is_empty() {
+        spec.initial_title.clone()
+    } else {
+        refreshed_title.to_string()
+    };
+    let tab_id = format!("tab-{}", uuid::Uuid::new_v4().simple());
+    let tab = TabRecord {
+        id: tab_id.clone(),
+        owner: spec.owner,
+        controller: spec.controller,
+        instance: instance_kind,
+        context_id: spec.context_id.clone(),
+        target_id: target_id.to_string(),
+        session_id,
+        url,
+        title,
+        doc_version: 1,
+        refs: HashMap::new(),
+        last_ref_seq: 0,
+        opener_id: spec.opener_id.clone(),
+        main_frame_id: None,
+    };
+    let inserted = {
+        let mut state = inner.state.lock().expect("host state");
+        let instance_current = state
+            .instances
+            .get(&instance_kind)
+            .is_some_and(|current| Arc::ptr_eq(current, instance));
+        let owner_valid = instance_current
+            && match spec.owner {
+                TabOwner::User => instance_kind == InstanceKind::User,
+                TabOwner::Worker(task_id) => {
+                    instance_kind == InstanceKind::Worker
+                        && state.worker_tasks.contains_key(&task_id)
+                }
+            };
+        let cancelled = state.app_generation != spec.expected_generation
+            || !owner_valid
+            || state.destroyed_targets.contains(&key)
+            || state.tabs.values().any(|existing| {
+                existing.instance == instance_kind && existing.target_id == target_id
+            });
+        if cancelled {
+            state.registering_targets.remove(&key);
+            state.destroyed_targets.remove(&key);
+            false
+        } else {
+            state.tabs.insert(tab_id.clone(), tab.clone());
+            state.registering_targets.remove(&key);
+            state.destroyed_targets.remove(&key);
+            true
+        }
+    };
+    if !inserted {
+        return Err(AppError::new(
+            codes::TAB_NOT_FOUND,
+            "browser tab was closed or revoked while attaching",
+        ));
+    }
+    let _ = inner.host_events.send(HostEvent::TabsChanged);
+    if spec.notify_opened {
+        let _ = inner.host_events.send(HostEvent::TabOpened {
+            tab_id,
+            opener_tab_id: spec.opener_id,
+            user_gesture: spec.user_gesture,
+        });
+    }
+    Ok(tab)
+}
+
+async fn register_target_with_retry(
+    inner: &Arc<HostInner>,
+    instance_kind: InstanceKind,
+    instance: &Arc<Instance>,
+    target_id: &str,
+    spec: RegistrationSpec,
+) -> Result<TabRecord, AppError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match try_claim_target(inner, instance_kind, target_id) {
+            TargetClaim::Existing(id) => {
+                if let Some(tab) = inner
+                    .state
+                    .lock()
+                    .expect("host state")
+                    .tabs
+                    .get(&id)
+                    .cloned()
+                {
+                    return Ok(tab);
+                }
+            }
+            TargetClaim::Claimed => {
+                return finish_target_registration(inner, instance_kind, instance, target_id, spec)
+                    .await;
+            }
+            TargetClaim::Busy => {
+                if Instant::now() >= deadline {
+                    return Err(AppError::new(
+                        codes::SERVICE_FAILED,
+                        "browser tab registration timed out",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    }
+}
+
+fn target_url_matches_hint(target_url: &str, hint_url: &str) -> bool {
+    target_url == hint_url
+        || hint_url.is_empty()
+        || target_url.is_empty()
+        || target_url == "about:blank"
+        || hint_url == "about:blank"
+}
+
+fn take_window_open_hint(
+    inner: &Arc<HostInner>,
+    instance: InstanceKind,
+    target_url: &str,
+    opener_tab_id: Option<&str>,
+) -> Option<WindowOpenHint> {
+    let mut state = inner.state.lock().expect("host state");
+    let now = Instant::now();
+    while state
+        .window_open_hints
+        .front()
+        .is_some_and(|hint| now.saturating_duration_since(hint.at) > Duration::from_secs(5))
+    {
+        state.window_open_hints.pop_front();
+    }
+    while state.window_open_hints.len() > 64 {
+        state.window_open_hints.pop_front();
+    }
+    let mut matches = Vec::new();
+    for (index, hint) in state.window_open_hints.iter().enumerate() {
+        if hint.instance != instance {
+            continue;
+        }
+        if let Some(opener) = opener_tab_id {
+            if hint.opener_tab_id != opener {
+                continue;
+            }
+        }
+        if !target_url_matches_hint(target_url, &hint.url) {
+            continue;
+        }
+        matches.push(index);
+    }
+    if matches.len() == 1 {
+        state.window_open_hints.remove(matches[0])
+    } else {
+        None
+    }
+}
+
+fn target_is_adoptable_page(info: &Value) -> bool {
+    if info.get("type").and_then(Value::as_str) != Some("page") {
+        return false;
+    }
+    if info
+        .get("subtype")
+        .and_then(Value::as_str)
+        .is_some_and(|subtype| subtype.to_ascii_lowercase().contains("prerender"))
+    {
+        return false;
+    }
+    let url = info
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !(url.starts_with("devtools://")
+        || url.starts_with("chrome://")
+        || url.starts_with("chrome-untrusted://")
+        || url.starts_with("chrome-extension://")
+        || url.starts_with("chrome-search://")
+        || url.starts_with("edge://")
+        || (url.starts_with("about:") && url != "about:blank"))
+}
+
+async fn resolve_popup_spec(
+    inner: &Arc<HostInner>,
+    instance_kind: InstanceKind,
+    info: &Value,
+) -> Option<RegistrationSpec> {
+    let target_id = info.get("targetId").and_then(Value::as_str)?.to_string();
+    let target_url = info
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("about:blank")
+        .to_string();
+    let initial_title = info
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let opener_target_id = info
+        .get("openerId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut opener: Option<(String, TabOwner, TabController, Option<String>)> = None;
+    for attempt in 0..8 {
+        opener = {
+            let state = inner.state.lock().expect("host state");
+            state
+                .tabs
+                .values()
+                .find(|tab| {
+                    tab.instance == instance_kind
+                        && Some(tab.target_id.as_str()) == opener_target_id.as_deref()
+                })
+                .map(|tab| {
+                    (
+                        tab.id.clone(),
+                        tab.owner,
+                        tab.controller,
+                        tab.context_id.clone(),
+                    )
+                })
+        };
+        if opener.is_some() || opener_target_id.is_none() {
+            break;
+        }
+        if attempt < 7 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let mut hint = if let Some((id, _, _, _)) = &opener {
+        take_window_open_hint(inner, instance_kind, &target_url, Some(id))
+    } else {
+        // `openerId` is a CDP target id, not a public tab id. Match a unique
+        // `Page.windowOpen` hint on this instance when the parent tab is not
+        // registered yet, or when Chromium omitted openerId (`noopener`).
+        let mut found = None;
+        for attempt in 0..4 {
+            found = take_window_open_hint(inner, instance_kind, &target_url, None);
+            if found.is_some() {
+                break;
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        found
+    };
+    if opener.is_none() {
+        if let Some(found_hint) = &hint {
+            opener = {
+                let state = inner.state.lock().expect("host state");
+                state
+                    .tabs
+                    .values()
+                    .find(|tab| tab.instance == instance_kind && tab.id == found_hint.opener_tab_id)
+                    .map(|tab| {
+                        (
+                            tab.id.clone(),
+                            tab.owner,
+                            tab.controller,
+                            tab.context_id.clone(),
+                        )
+                    })
+            };
+            if opener.is_none() {
+                hint = None;
+            }
+        }
+    }
+    let context_info = info
+        .get("browserContextId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let expected_generation = inner.state.lock().expect("host state").app_generation;
+    match instance_kind {
+        InstanceKind::User => {
+            let (opener_id, context_id, user_gesture) = if let Some((id, _, _, context)) = opener {
+                (
+                    Some(id),
+                    context,
+                    hint.as_ref().is_some_and(|hint| hint.user_gesture),
+                )
+            } else {
+                (None, None, false)
+            };
+            Some(RegistrationSpec {
+                owner: TabOwner::User,
+                controller: TabController::User,
+                context_id,
+                initial_url: target_url,
+                initial_title,
+                opener_id,
+                notify_opened: true,
+                user_gesture,
+                expected_generation,
+            })
+        }
+        InstanceKind::Worker => {
+            if let Some((opener_id, owner, controller, context_id)) = opener {
+                let task_id = match owner {
+                    TabOwner::Worker(task_id) => task_id,
+                    TabOwner::User => return None,
+                };
+                let valid = {
+                    let state = inner.state.lock().expect("host state");
+                    state.worker_tasks.contains_key(&task_id) && state.tabs.contains_key(&opener_id)
+                };
+                if !valid || target_id.is_empty() {
+                    return None;
+                }
+                return Some(RegistrationSpec {
+                    owner: TabOwner::Worker(task_id),
+                    controller,
+                    context_id,
+                    initial_url: target_url,
+                    initial_title,
+                    opener_id: Some(opener_id),
+                    notify_opened: true,
+                    user_gesture: hint.as_ref().is_some_and(|hint| hint.user_gesture),
+                    expected_generation,
+                });
+            }
+            let Some(context_id) = context_info else {
+                return None;
+            };
+            let task_id = {
+                let state = inner.state.lock().expect("host state");
+                let mut matches = state
+                    .worker_tasks
+                    .iter()
+                    .filter(|(_, task)| task.context_id.as_deref() == Some(context_id.as_str()))
+                    .map(|(task_id, _)| *task_id);
+                let first = matches.next();
+                if first.is_some() && matches.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            }?;
+            Some(RegistrationSpec {
+                owner: TabOwner::Worker(task_id),
+                controller: TabController::Agent,
+                context_id: Some(context_id),
+                initial_url: target_url,
+                initial_title,
+                opener_id: None,
+                notify_opened: true,
+                user_gesture: false,
+                expected_generation,
+            })
+        }
+    }
+}
+
+fn schedule_adopt_target(inner: &Arc<HostInner>, instance_kind: InstanceKind, info: Value) {
+    let Some(target_id) = info
+        .get("targetId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if !target_is_adoptable_page(&info) {
+        return;
+    }
+    let key = (instance_kind, target_id.clone());
+    {
+        let mut state = inner.state.lock().expect("host state");
+        if state
+            .tabs
+            .values()
+            .any(|tab| tab.instance == instance_kind && tab.target_id == target_id)
+            || state.registering_targets.contains(&key)
+            || !state.pending_adoptions.insert(key.clone())
+        {
+            return;
+        }
+    }
+    let task_inner = inner.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let Some(spec) = resolve_popup_spec(&task_inner, instance_kind, &info).await else {
+                return;
+            };
+            let instance = {
+                task_inner
+                    .state
+                    .lock()
+                    .expect("host state")
+                    .instances
+                    .get(&instance_kind)
+                    .cloned()
+            };
+            let Some(instance) = instance else {
+                return;
+            };
+            match try_claim_target(&task_inner, instance_kind, &target_id) {
+                TargetClaim::Existing(_) | TargetClaim::Busy => {}
+                TargetClaim::Claimed => {
+                    let _ = finish_target_registration(
+                        &task_inner,
+                        instance_kind,
+                        &instance,
+                        &target_id,
+                        spec,
+                    )
+                    .await;
+                }
+            }
+        }
+        .await;
+        let _ = result;
+        task_inner
+            .state
+            .lock()
+            .expect("host state")
+            .pending_adoptions
+            .remove(&key);
+    });
+}
+
 pub(crate) async fn create_tab_inner(
     inner: &Arc<HostInner>,
     owner: TabOwner,
@@ -1424,6 +2018,7 @@ pub(crate) async fn create_tab_inner(
             .map(|instance| instance.cdp.port());
         validate_navigation_url(&url, port)?;
     }
+    let expected_generation = inner.state.lock().expect("host state").app_generation;
     let kind = match owner {
         TabOwner::User => InstanceKind::User,
         TabOwner::Worker(_) => InstanceKind::Worker,
@@ -1515,90 +2110,51 @@ pub(crate) async fn create_tab_inner(
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| AppError::new(codes::SERVICE_FAILED, "browser returned no target id"))?;
-    let attached = match instance
-        .cdp
-        .call(
-            None,
-            "Target.attachToTarget",
-            json!({ "targetId": target_id, "flatten": true }),
-        )
-        .await
-    {
-        Ok(attached) => attached,
-        Err(error) => {
-            let _ = instance
-                .cdp
-                .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
-                .await;
-            return Err(AppError::new(
-                codes::SERVICE_FAILED,
-                format!("attach browser tab: {}", error.message),
-            ));
-        }
-    };
-    let session_id = attached
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| AppError::new(codes::SERVICE_FAILED, "browser returned no session id"))?;
-    let _ = instance
-        .cdp
-        .call(Some(&session_id), "Page.enable", json!({}))
-        .await;
-    let tab_id = format!("tab-{}", uuid::Uuid::new_v4().simple());
     let controller = match owner {
         TabOwner::User => TabController::User,
         TabOwner::Worker(_) => TabController::Agent,
     };
-    let tab = TabRecord {
-        id: tab_id.clone(),
+    let spec = RegistrationSpec {
         owner,
         controller,
-        instance: kind,
-        context_id,
-        target_id,
-        session_id,
-        url: url.clone(),
-        title: String::new(),
-        doc_version: 1,
-        refs: HashMap::new(),
-        last_ref_seq: 0,
+        context_id: context_id.clone(),
+        initial_url: url.clone(),
+        initial_title: String::new(),
+        opener_id: None,
+        notify_opened: false,
+        user_gesture: false,
+        expected_generation,
     };
-    let released = {
-        let state = inner.state.lock().expect("host state");
-        match owner {
-            TabOwner::Worker(task_id) => !state.worker_tasks.contains_key(&task_id),
-            TabOwner::User => false,
+    match register_target_with_retry(inner, kind, &instance, &target_id, spec).await {
+        Ok(tab) => Ok(json!({
+            "id": tab.id,
+            "owner": tab.owner.as_str(),
+            "controller": tab.controller.as_str(),
+            "taskId": tab.owner.task_id(),
+            "title": tab.title,
+            "url": tab.url,
+            "openerTabId": tab.opener_id,
+            "active": false,
+        })),
+        Err(error) => {
+            release_target_claim(inner, kind, &target_id);
+            let _ = instance
+                .cdp
+                .call(None, "Target.closeTarget", json!({ "targetId": target_id }))
+                .await;
+            if reserved {
+                if let TabOwner::Worker(task_id) = owner {
+                    inner
+                        .state
+                        .lock()
+                        .expect("host state")
+                        .worker_tasks
+                        .remove(&task_id);
+                }
+            }
+            Err(error)
         }
-    };
-    if released {
-        let _ = instance
-            .cdp
-            .call(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": tab.target_id }),
-            )
-            .await;
-        return Err(AppError::new(
-            codes::TAB_NOT_FOUND,
-            "task ended before the browser tab could be registered",
-        ));
     }
-    {
-        let mut state = inner.state.lock().expect("host state");
-        state.tabs.insert(tab_id.clone(), tab);
-    }
-    let _ = inner.host_events.send(HostEvent::TabsChanged);
-    Ok(json!({
-        "id": tab_id,
-        "owner": owner.as_str(),
-        "controller": controller.as_str(),
-        "taskId": owner.task_id(),
-        "title": "",
-        "url": url,
-        "active": false,
-    }))
 }
 
 pub(crate) async fn delete_tab_inner(
@@ -1750,6 +2306,10 @@ async fn revoke_all(inner: &Arc<HostInner>) {
         state.app_generation = state.app_generation.wrapping_add(1).max(1);
         state.tabs.clear();
         state.worker_tasks.clear();
+        state.registering_targets.clear();
+        state.destroyed_targets.clear();
+        state.pending_adoptions.clear();
+        state.window_open_hints.clear();
         inner.consent.lock().expect("consent lock").clear();
         let tabs: Vec<TabRecord> = Vec::new();
         let instances: Vec<Arc<Instance>> = state.instances.drain().map(|(_, i)| i).collect();
@@ -1826,23 +2386,15 @@ fn apply_target_snapshot(
 /// `targetInfoChanged` for script-driven `document.title` changes and title
 /// updates are useful both to the host UI and worker snapshots.
 async fn refresh_tab_targets(inner: &Arc<HostInner>) {
-    let grouped: Vec<(Arc<Instance>, Vec<(String, String)>)> = {
+    let instances: Vec<(InstanceKind, Arc<Instance>)> = {
         let state = inner.state.lock().expect("host state");
-        let mut by_instance: HashMap<InstanceKind, (Arc<Instance>, Vec<(String, String)>)> =
-            HashMap::new();
-        for (id, tab) in state.tabs.iter() {
-            let Some(instance) = state.instances.get(&tab.instance).cloned() else {
-                continue;
-            };
-            by_instance
-                .entry(tab.instance)
-                .or_insert_with(|| (instance, Vec::new()))
-                .1
-                .push((id.clone(), tab.target_id.clone()));
-        }
-        by_instance.into_values().collect()
+        state
+            .instances
+            .iter()
+            .map(|(kind, instance)| (*kind, instance.clone()))
+            .collect()
     };
-    for (instance, tabs) in grouped {
+    for (kind, instance) in instances {
         let Ok(value) = instance
             .cdp
             .call(None, "Target.getTargets", json!({}))
@@ -1850,10 +2402,19 @@ async fn refresh_tab_targets(inner: &Arc<HostInner>) {
         else {
             continue;
         };
-        let Some(infos) = value.get("targetInfos").and_then(Value::as_array) else {
+        let Some(infos) = value.get("targetInfos").and_then(Value::as_array).cloned() else {
             continue;
         };
-        for (tab_id, target_id) in tabs {
+        let registered: Vec<(String, String)> = {
+            let state = inner.state.lock().expect("host state");
+            state
+                .tabs
+                .iter()
+                .filter(|(_, tab)| tab.instance == kind)
+                .map(|(id, tab)| (id.clone(), tab.target_id.clone()))
+                .collect()
+        };
+        for (tab_id, target_id) in &registered {
             let Some(target) = infos.iter().find(|info| {
                 info.get("targetId").and_then(Value::as_str) == Some(target_id.as_str())
             }) else {
@@ -1867,13 +2428,26 @@ async fn refresh_tab_targets(inner: &Arc<HostInner>) {
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            apply_target_snapshot(inner, &tab_id, &target_id, title, url);
+            apply_target_snapshot(inner, tab_id, target_id, title, url);
+        }
+        for target in infos {
+            let target_id = target.get("targetId").and_then(Value::as_str);
+            if target_id.is_none() || !target_is_adoptable_page(&target) {
+                continue;
+            }
+            schedule_adopt_target(inner, kind, target);
         }
     }
 }
 
 async fn handle_global_event(inner: &Arc<HostInner>, event: CdpEvent) {
     match event.method.as_str() {
+        "Target.targetCreated" => {
+            let Some(info) = event.params.get("targetInfo") else {
+                return;
+            };
+            schedule_adopt_target(inner, event.instance, info.clone());
+        }
         "Target.targetInfoChanged" => {
             let Some(info) = event.params.get("targetInfo") else {
                 return;
@@ -1925,6 +2499,7 @@ async fn handle_global_event(inner: &Arc<HostInner>, event: CdpEvent) {
                 return; // subframe
             }
             let url = frame.get("url").and_then(Value::as_str).unwrap_or_default();
+            let frame_id = frame.get("id").and_then(Value::as_str).map(str::to_string);
             let session = event.session_id.as_deref().unwrap_or_default();
             let changed = {
                 let mut state = inner.state.lock().expect("host state");
@@ -1936,11 +2511,82 @@ async fn handle_global_event(inner: &Arc<HostInner>, event: CdpEvent) {
                     return;
                 };
                 tab.url = url.to_string();
+                if frame_id.is_some() {
+                    tab.main_frame_id = frame_id;
+                }
                 tab.doc_version = tab.doc_version.wrapping_add(1);
                 tab.refs.clear();
                 tab.id.clone()
             };
             let _ = inner.host_events.send(HostEvent::TabUpdated(changed));
+        }
+        "Page.navigatedWithinDocument" => {
+            let url = event
+                .params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let frame_id = event.params.get("frameId").and_then(Value::as_str);
+            let session = event.session_id.as_deref().unwrap_or_default();
+            let changed = {
+                let mut state = inner.state.lock().expect("host state");
+                let Some(tab) = state
+                    .tabs
+                    .values_mut()
+                    .find(|tab| tab.instance == event.instance && tab.session_id == session)
+                else {
+                    return;
+                };
+                if let (Some(main), Some(frame)) = (tab.main_frame_id.as_deref(), frame_id) {
+                    if main != frame {
+                        return;
+                    }
+                }
+                if tab.url == url && frame_id.is_some() {
+                    return;
+                }
+                tab.url = url.to_string();
+                tab.doc_version = tab.doc_version.wrapping_add(1);
+                tab.refs.clear();
+                tab.id.clone()
+            };
+            let _ = inner.host_events.send(HostEvent::TabUpdated(changed));
+        }
+        "Page.windowOpen" => {
+            let session = event.session_id.as_deref().unwrap_or_default();
+            let opener_tab_id = {
+                let state = inner.state.lock().expect("host state");
+                state
+                    .tabs
+                    .values()
+                    .find(|tab| tab.instance == event.instance && tab.session_id == session)
+                    .map(|tab| tab.id.clone())
+            };
+            let Some(opener_tab_id) = opener_tab_id else {
+                return;
+            };
+            let url = event
+                .params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let user_gesture = event
+                .params
+                .get("userGesture")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut state = inner.state.lock().expect("host state");
+            state.window_open_hints.push_back(WindowOpenHint {
+                instance: event.instance,
+                opener_tab_id,
+                url,
+                user_gesture,
+                at: Instant::now(),
+            });
+            while state.window_open_hints.len() > 64 {
+                state.window_open_hints.pop_front();
+            }
         }
         "Target.targetDestroyed" => {
             let target_id = event
@@ -1950,6 +2596,13 @@ async fn handle_global_event(inner: &Arc<HostInner>, event: CdpEvent) {
                 .unwrap_or_default();
             let removed = {
                 let mut state = inner.state.lock().expect("host state");
+                let key = (event.instance, target_id.to_string());
+                if state.registering_targets.contains(&key) {
+                    state.destroyed_targets.insert(key);
+                }
+                state
+                    .pending_adoptions
+                    .remove(&(event.instance, target_id.to_string()));
                 let id = state
                     .tabs
                     .iter()
@@ -2544,6 +3197,7 @@ impl StreamStats {
 struct ActiveSub {
     tab_id: String,
     instance: InstanceKind,
+    owner: TabOwner,
     target_id: String,
     session_id: String,
     width: f64,
@@ -2554,6 +3208,41 @@ struct ActiveSub {
     visible: bool,
     binary_frames: bool,
     relay: bool,
+}
+
+#[derive(Clone)]
+struct DesiredSub {
+    tab_id: String,
+    instance: InstanceKind,
+    owner: TabOwner,
+    target_id: String,
+    session_id: String,
+    width: f64,
+    height: f64,
+    dpr: f64,
+    quality: QualityPreset,
+    request_id: Option<String>,
+    subscribe: bool,
+}
+
+impl DesiredSub {
+    fn matches_active(&self, active: &ActiveSub) -> bool {
+        self.tab_id == active.tab_id
+            && self.instance == active.instance
+            && self.owner == active.owner
+            && self.target_id == active.target_id
+            && self.session_id == active.session_id
+            && self.width == active.width
+            && self.height == active.height
+            && self.dpr == active.dpr
+            && self.quality == active.quality
+    }
+}
+
+struct PendingSwitch {
+    id: u64,
+    desired: DesiredSub,
+    deadline: Instant,
 }
 
 #[derive(Clone)]
@@ -3048,142 +3737,339 @@ fn virtual_key_code(key: &str, code: &str) -> Option<u32> {
     None
 }
 
-async fn setup_subscription(
-    inner: &Arc<HostInner>,
-    outbound: &mpsc::Sender<Value>,
-    active_slot: &Arc<Mutex<Option<ActiveSub>>>,
-    frames: &mut StreamFrames,
+fn parse_request_id(msg: &Value) -> Option<String> {
+    msg.get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .map(str::to_string)
+}
+
+fn subscribed_json(
     tab_id: &str,
+    seq: u64,
     width: f64,
     height: f64,
     dpr: f64,
     quality: QualityPreset,
     binary_frames: bool,
-    relay: bool,
-) -> bool {
-    let tab_info = {
-        let state = inner.state.lock().expect("host state");
-        state.tabs.get(tab_id).map(|tab| {
-            (
-                tab.instance,
-                tab.target_id.clone(),
-                tab.session_id.clone(),
-                state.instances.get(&tab.instance).cloned(),
-            )
-        })
+    request_id: Option<&str>,
+) -> Value {
+    let mut value = json!({
+        "type": "subscribed",
+        "tabId": tab_id,
+        "seq": seq,
+        "width": width,
+        "height": height,
+        "dpr": dpr,
+        "quality": quality.as_str(),
+        "binary": binary_frames,
+    });
+    if let Some(request_id) = request_id {
+        value["requestId"] = json!(request_id);
+    }
+    value
+}
+
+fn resolve_subscribe_desired(inner: &Arc<HostInner>, msg: &Value) -> Result<DesiredSub, Value> {
+    let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+        return Err(json!({
+            "type": "error",
+            "code": "INVALID_ARGUMENTS",
+            "message": "subscribe requires tabId",
+        }));
     };
-    let Some((instance_kind, target_id, session_id, instance)) = tab_info else {
+    let (width, height, dpr) = match parse_viewport(msg) {
+        Ok(values) => values,
+        Err(message) => {
+            return Err(json!({
+                "type": "error",
+                "code": "INVALID_ARGUMENTS",
+                "message": message,
+            }));
+        }
+    };
+    let quality = parse_quality(msg);
+    let request_id = parse_request_id(msg);
+    let state = inner.state.lock().expect("host state");
+    let Some(tab) = state.tabs.get(tab_id) else {
+        return Err(json!({
+            "type": "error",
+            "code": "TAB_NOT_FOUND",
+            "message": "browser tab not found",
+        }));
+    };
+    if !state.instances.contains_key(&tab.instance) {
+        return Err(json!({
+            "type": "error",
+            "code": "BROWSER_EXITED",
+            "message": "browser is not running",
+        }));
+    }
+    Ok(DesiredSub {
+        tab_id: tab.id.clone(),
+        instance: tab.instance,
+        owner: tab.owner,
+        target_id: tab.target_id.clone(),
+        session_id: tab.session_id.clone(),
+        width,
+        height,
+        dpr,
+        quality,
+        request_id,
+        subscribe: true,
+    })
+}
+
+fn resolve_resize_desired(
+    inner: &Arc<HostInner>,
+    msg: &Value,
+    base: &DesiredSub,
+) -> Result<DesiredSub, Value> {
+    let (width, height, dpr) = match parse_viewport(msg) {
+        Ok(values) => values,
+        Err(message) => {
+            return Err(json!({
+                "type": "error",
+                "code": "INVALID_ARGUMENTS",
+                "message": message,
+            }));
+        }
+    };
+    let quality = if msg.get("quality").is_some() {
+        parse_quality(msg)
+    } else {
+        base.quality
+    };
+    let request_id = parse_request_id(msg);
+    {
+        let state = inner.state.lock().expect("host state");
+        if !state.instances.contains_key(&base.instance) {
+            return Err(json!({
+                "type": "error",
+                "code": "BROWSER_EXITED",
+                "message": "browser is not running",
+            }));
+        }
+        let valid = state.tabs.get(&base.tab_id).is_some_and(|tab| {
+            tab.instance == base.instance
+                && tab.owner == base.owner
+                && tab.target_id == base.target_id
+                && tab.session_id == base.session_id
+        });
+        if !valid {
+            return Err(json!({
+                "type": "error",
+                "code": "TAB_NOT_FOUND",
+                "message": "browser tab not found",
+            }));
+        }
+    }
+    Ok(DesiredSub {
+        width,
+        height,
+        dpr,
+        quality,
+        request_id,
+        subscribe: false,
+        ..base.clone()
+    })
+}
+
+fn next_subscription_seq(counter: &mut u64) -> u64 {
+    *counter = counter.saturating_add(1).max(1);
+    *counter
+}
+
+fn desired_from_active(active: &ActiveSub) -> DesiredSub {
+    DesiredSub {
+        tab_id: active.tab_id.clone(),
+        instance: active.instance,
+        owner: active.owner,
+        target_id: active.target_id.clone(),
+        session_id: active.session_id.clone(),
+        width: active.width,
+        height: active.height,
+        dpr: active.dpr,
+        quality: active.quality,
+        request_id: None,
+        subscribe: false,
+    }
+}
+
+async fn commit_desired_switch(
+    inner: &Arc<HostInner>,
+    outbound: &mpsc::Sender<Value>,
+    active_slot: &Arc<Mutex<Option<ActiveSub>>>,
+    frames: &mut StreamFrames,
+    active_rtc: &mut Option<ActiveRtc>,
+    stream_id: u64,
+    control_tx: &mpsc::Sender<Value>,
+    seq_counter: &mut u64,
+    binary_frames: bool,
+    relay: bool,
+    desired: DesiredSub,
+) {
+    let (tab_valid, instance) = {
+        let state = inner.state.lock().expect("host state");
+        let tab_valid = state.tabs.get(&desired.tab_id).is_some_and(|tab| {
+            tab.instance == desired.instance
+                && tab.owner == desired.owner
+                && tab.target_id == desired.target_id
+                && tab.session_id == desired.session_id
+                && match desired.owner {
+                    TabOwner::User => true,
+                    TabOwner::Worker(task_id) => state.worker_tasks.contains_key(&task_id),
+                }
+        });
+        (tab_valid, state.instances.get(&desired.instance).cloned())
+    };
+    if !tab_valid {
         send_event(
             outbound,
-            json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
+            json!({
+                "type": "error",
+                "code": "TAB_NOT_FOUND",
+                "message": "browser tab not found",
+            }),
         )
         .await;
-        return false;
-    };
+        return;
+    }
     let Some(instance) = instance else {
-        send_event(outbound, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
-        return false;
+        send_event(
+            outbound,
+            json!({
+                "type": "error",
+                "code": "BROWSER_EXITED",
+                "message": "browser is not running",
+            }),
+        )
+        .await;
+        return;
     };
     let prev_active = active_slot.lock().expect("active sub").clone();
     if let Some(prev) = prev_active.as_ref() {
-        // Duplicate subscribe for the exact same live subscription is a no-op
-        // (resend the ack, keep sequence/frame ids and capture running).
-        if prev.tab_id == tab_id
-            && prev.instance == instance_kind
-            && prev.target_id == target_id
-            && prev.session_id == session_id
-            && prev.width == width
-            && prev.height == height
-            && prev.dpr == dpr
-            && prev.quality == quality
-            && prev.visible
-            && prev.binary_frames == binary_frames
-            && prev.relay == relay
-        {
+        if desired.matches_active(prev) {
             send_event(
                 outbound,
-                json!({
-                    "type": "subscribed",
-                    "tabId": tab_id,
-                    "seq": prev.seq,
-                    "width": width,
-                    "height": height,
-                    "dpr": dpr,
-                    "quality": quality.as_str(),
-                    "binary": binary_frames,
-                }),
+                subscribed_json(
+                    &prev.tab_id,
+                    prev.seq,
+                    prev.width,
+                    prev.height,
+                    prev.dpr,
+                    prev.quality,
+                    binary_frames,
+                    desired.request_id.as_deref(),
+                ),
             )
             .await;
-            return true;
+            return;
         }
     }
-    let next_seq = prev_active
-        .as_ref()
-        .map(|sub| sub.seq.saturating_add(1))
-        .unwrap_or(1);
-    if let Some(prev) = prev_active {
-        if let Some(prev_instance) = active_instance(inner, &prev).await {
+    let next_seq = next_subscription_seq(seq_counter);
+    if let Some(prev) = prev_active.as_ref() {
+        if let Some(prev_instance) = active_instance(inner, prev).await {
             let _ = prev_instance
                 .cdp
                 .call(Some(&prev.session_id), "Page.stopScreencast", json!({}))
                 .await;
         }
     }
-    *active_slot.lock().expect("active sub") = None;
     frames.reset_subscription();
     let profile = frames.adaptive.profile();
     if let Err(error) = start_screencast(
         &instance,
-        &session_id,
-        &target_id,
-        width,
-        height,
-        dpr,
-        quality,
+        &desired.session_id,
+        &desired.target_id,
+        desired.width,
+        desired.height,
+        desired.dpr,
+        desired.quality,
         profile,
     )
     .await
     {
-        send_event(
-            outbound,
-            json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message }),
-        )
-        .await;
-        return false;
-    }
-    {
-        let mut slot = active_slot.lock().expect("active sub");
-        *slot = Some(ActiveSub {
-            tab_id: tab_id.to_string(),
-            instance: instance_kind,
-            target_id,
-            session_id,
-            width,
-            height,
-            dpr,
-            quality,
-            seq: next_seq,
-            visible: true,
-            binary_frames,
-            relay,
+        let mut restored = false;
+        if let Some(prev) = prev_active.as_ref() {
+            if let Some(prev_instance) = active_instance(inner, prev).await {
+                restored = start_screencast(
+                    &prev_instance,
+                    &prev.session_id,
+                    &prev.target_id,
+                    prev.width,
+                    prev.height,
+                    prev.dpr,
+                    prev.quality,
+                    profile,
+                )
+                .await
+                .is_ok();
+            }
+        }
+        if !restored {
+            *active_slot.lock().expect("active sub") = None;
+            frames.reset_subscription();
+            stop_stream_rtc(inner, stream_id, active_rtc, control_tx);
+        }
+        let mut error_event = json!({
+            "type": "error",
+            "code": "BROWSER_STREAM_FAILED",
+            "message": error.message,
+            "tabId": desired.tab_id,
         });
+        if restored {
+            error_event["restored"] = json!(true);
+        }
+        send_event(outbound, error_event).await;
+        return;
+    }
+    let visible = prev_active
+        .as_ref()
+        .filter(|prev| prev.tab_id == desired.tab_id)
+        .map(|prev| prev.visible)
+        .unwrap_or(true);
+    let active = ActiveSub {
+        tab_id: desired.tab_id.clone(),
+        instance: desired.instance,
+        owner: desired.owner,
+        target_id: desired.target_id.clone(),
+        session_id: desired.session_id.clone(),
+        width: desired.width,
+        height: desired.height,
+        dpr: desired.dpr,
+        quality: desired.quality,
+        seq: next_seq,
+        visible,
+        binary_frames,
+        relay,
+    };
+    *active_slot.lock().expect("active sub") = Some(active.clone());
+    if let Some(rtc) = active_rtc.as_mut() {
+        if rtc.tab_id == desired.tab_id {
+            rtc.seq = next_seq;
+            rtc.session.seq = next_seq;
+        } else {
+            stop_stream_rtc(inner, stream_id, active_rtc, control_tx);
+        }
     }
     send_event(
         outbound,
-        json!({
-            "type": "subscribed",
-            "tabId": tab_id,
-            "seq": next_seq,
-            "width": width,
-            "height": height,
-            "dpr": dpr,
-            "quality": quality.as_str(),
-            "binary": binary_frames,
-        }),
+        subscribed_json(
+            &active.tab_id,
+            active.seq,
+            active.width,
+            active.height,
+            active.dpr,
+            active.quality,
+            binary_frames,
+            desired.request_id.as_deref(),
+        ),
     )
     .await;
-    send_tabs(inner, outbound).await;
-    true
+    if desired.subscribe {
+        send_tabs(inner, outbound).await;
+    }
 }
 
 /// Restart capture for the current subscription after an adaptive profile
@@ -3353,69 +4239,120 @@ async fn capture_tab_jpeg(instance: &Instance, session_id: &str) -> Option<Vec<u
         .filter(|bytes| bytes.len() >= 2)
 }
 
+enum InputCommand {
+    Input { msg: Value, active: ActiveSub },
+    Barrier { id: u64 },
+}
+
+fn same_active_binding(a: &ActiveSub, b: &ActiveSub) -> bool {
+    a.tab_id == b.tab_id
+        && a.instance == b.instance
+        && a.owner == b.owner
+        && a.target_id == b.target_id
+        && a.session_id == b.session_id
+        && a.seq == b.seq
+        && a.width == b.width
+        && a.height == b.height
+        && a.dpr == b.dpr
+        && a.quality == b.quality
+}
+
+fn spawn_input_worker(
+    inner: Arc<HostInner>,
+    outbound: mpsc::Sender<Value>,
+    events: mpsc::UnboundedSender<u64>,
+) -> (mpsc::Sender<InputCommand>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<InputCommand>(128);
+    let handle = tokio::spawn(subscription_input_worker(inner, outbound, events, rx));
+    (tx, handle)
+}
+
+async fn dispatch_bound_input(
+    inner: &Arc<HostInner>,
+    outbound: &mpsc::Sender<Value>,
+    active: &ActiveSub,
+    msg: Value,
+) {
+    let (valid, instance) = {
+        let state = inner.state.lock().expect("host state");
+        let valid = state.tabs.get(&active.tab_id).is_some_and(|tab| {
+            tab.instance == active.instance
+                && tab.owner == active.owner
+                && tab.target_id == active.target_id
+                && tab.session_id == active.session_id
+                && match active.owner {
+                    TabOwner::User => true,
+                    TabOwner::Worker(task_id) => state.worker_tasks.contains_key(&task_id),
+                }
+        });
+        (valid, state.instances.get(&active.instance).cloned())
+    };
+    if !valid {
+        // The tab or task ended after this input was accepted: cancel it
+        // instead of dispatching into a closed or wrong target.
+        return;
+    }
+    let Some(instance) = instance else {
+        send_event(
+            outbound,
+            json!({
+                "type": "error",
+                "code": "BROWSER_EXITED",
+                "message": "browser is not running",
+            }),
+        )
+        .await;
+        return;
+    };
+    let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+    dispatch_input(inner, outbound, &instance, active, kind, &msg).await;
+}
+
 /// Ordered input worker: isolates potentially slow CDP input calls from the
 /// stream loop so preview frames and control messages are never blocked while
-/// key/mouse ordering is preserved.
+/// key/mouse ordering is preserved. Adjacent moves/wheels are coalesced only
+/// within the same accepted subscription.
 async fn subscription_input_worker(
     inner: Arc<HostInner>,
     outbound: mpsc::Sender<Value>,
-    active_slot: Arc<Mutex<Option<ActiveSub>>>,
-    mut rx: mpsc::Receiver<Value>,
+    events: mpsc::UnboundedSender<u64>,
+    mut rx: mpsc::Receiver<InputCommand>,
 ) {
     while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        while let Ok(next) = rx.try_recv() {
-            batch.push(next);
-        }
-        for msg in coalesce_stream_messages(batch) {
-            let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-            let Some(current) = active_slot.lock().expect("active sub").clone() else {
-                send_event(
-                    &outbound,
-                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" }),
-                )
-                .await;
-                continue;
-            };
-            let expected_seq = msg.get("seq").and_then(Value::as_u64);
-            if expected_seq != Some(current.seq) {
-                send_event(
-                    &outbound,
-                    json!({ "type": "error", "code": "STALE_SUBSCRIPTION", "message": "input belongs to an older subscription" }),
-                )
-                .await;
-                continue;
+        match first {
+            InputCommand::Barrier { id } => {
+                let _ = events.send(id);
             }
-            let (exists, instance) = {
-                let state = inner.state.lock().expect("host state");
-                let exists = state.tabs.get(&current.tab_id).is_some_and(|tab| {
-                    tab.session_id == current.session_id && tab.target_id == current.target_id
-                });
-                (exists, state.instances.get(&current.instance).cloned())
-            };
-            if !exists {
-                {
-                    let mut slot = active_slot.lock().expect("active sub");
-                    if slot.as_ref().is_some_and(|item| item.seq == current.seq) {
-                        *slot = None;
+            InputCommand::Input { msg, active } => {
+                let mut pairs = vec![(msg, active)];
+                let mut barrier = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(InputCommand::Input { msg, active }) => pairs.push((msg, active)),
+                        Ok(InputCommand::Barrier { id }) => {
+                            barrier = Some(id);
+                            break;
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                     }
                 }
-                send_event(
-                    &outbound,
-                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab was closed" }),
-                )
-                .await;
-                continue;
+                let mut index = 0;
+                while index < pairs.len() {
+                    let binding = pairs[index].1.clone();
+                    let mut messages = Vec::new();
+                    while index < pairs.len() && same_active_binding(&pairs[index].1, &binding) {
+                        messages.push(pairs[index].0.clone());
+                        index += 1;
+                    }
+                    for message in coalesce_stream_messages(messages) {
+                        dispatch_bound_input(&inner, &outbound, &binding, message).await;
+                    }
+                }
+                if let Some(id) = barrier {
+                    let _ = events.send(id);
+                }
             }
-            let Some(instance) = instance else {
-                send_event(
-                    &outbound,
-                    json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" }),
-                )
-                .await;
-                continue;
-            };
-            dispatch_input(&inner, &outbound, &instance, &current, kind, &msg).await;
         }
     }
 }
@@ -3741,10 +4678,19 @@ async fn dispatch_input(
     }
 }
 
+fn same_stream_generation(left: &Value, right: &Value) -> bool {
+    let left_seq = left.get("seq").and_then(Value::as_u64);
+    let right_seq = right.get("seq").and_then(Value::as_u64);
+    if left_seq.is_none() || left_seq != right_seq {
+        return false;
+    }
+    left.get("tabId").and_then(Value::as_str) == right.get("tabId").and_then(Value::as_str)
+}
+
 /// Collapse bursts of stream input that arrive while one CDP call is in
 /// flight: consecutive `mouseMoved` events keep only the last position and
 /// consecutive wheel events sum their deltas. Never crosses a different
-/// message type or a press/release boundary.
+/// message type, press/release boundary, or subscription generation.
 pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     for msg in messages {
@@ -3755,15 +4701,17 @@ pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
             && out.last().is_some_and(|last| {
                 last.get("type").and_then(Value::as_str) == Some("pointer")
                     && last.get("event").and_then(Value::as_str) == Some("mouseMoved")
+                    && same_stream_generation(last, &msg)
             })
         {
             *out.last_mut().expect("checked") = msg;
             continue;
         }
         if kind == "wheel"
-            && out
-                .last()
-                .is_some_and(|last| last.get("type").and_then(Value::as_str) == Some("wheel"))
+            && out.last().is_some_and(|last| {
+                last.get("type").and_then(Value::as_str) == Some("wheel")
+                    && same_stream_generation(last, &msg)
+            })
         {
             let last = out.last_mut().expect("checked");
             let delta_x = last.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0)
@@ -3774,7 +4722,7 @@ pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
             if let Some(object) = merged.as_object_mut() {
                 object.insert("deltaX".into(), json!(delta_x));
                 object.insert("deltaY".into(), json!(delta_y));
-                for field in ["x", "y", "seq"] {
+                for field in ["x", "y", "seq", "tabId"] {
                     if let Some(value) = msg.get(field) {
                         object.insert(field.into(), value.clone());
                     }
@@ -3786,6 +4734,59 @@ pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
         out.push(msg);
     }
     out
+}
+
+const INPUT_SWITCH_TIMEOUT: Duration = Duration::from_secs(4);
+const NAV_RECOVERY_FIRST: Duration = Duration::from_millis(300);
+const NAV_RECOVERY_SECOND: Duration = Duration::from_millis(1500);
+
+struct NavWatch {
+    tab_id: String,
+    seq: u64,
+    seen_marker: u64,
+    first_deadline: Instant,
+    second_deadline: Instant,
+    first_done: bool,
+}
+
+fn replace_input_worker(
+    inner: &Arc<HostInner>,
+    outbound: &mpsc::Sender<Value>,
+    events: &mpsc::UnboundedSender<u64>,
+    input_tx: &mut mpsc::Sender<InputCommand>,
+    input_worker: &mut tokio::task::JoinHandle<()>,
+) {
+    input_worker.abort();
+    let (new_tx, new_worker) = spawn_input_worker(inner.clone(), outbound.clone(), events.clone());
+    *input_tx = new_tx;
+    *input_worker = new_worker;
+}
+
+async fn inject_current_frame(
+    inner: &Arc<HostInner>,
+    active: &ActiveSub,
+    frames: &mut StreamFrames,
+    active_rtc: &mut Option<ActiveRtc>,
+) -> bool {
+    let Some(instance) = active_instance(inner, active).await else {
+        return false;
+    };
+    let Some(jpeg) = capture_tab_jpeg(&instance, &active.session_id).await else {
+        return false;
+    };
+    if let Some(rtc) = active_rtc
+        .as_mut()
+        .filter(|rtc| rtc.tab_id == active.tab_id && rtc.seq == active.seq)
+    {
+        rtc.session.push_jpeg(&jpeg);
+        rtc.session.request_keyframe();
+        frames.stats.rtc_jpeg_pushed = frames.stats.rtc_jpeg_pushed.saturating_add(1);
+        return true;
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    let metadata = frame_metadata(None, active.width, active.height, active.dpr);
+    frames.push_frame(&active.tab_id, active.seq, metadata, data);
+    true
 }
 
 async fn subscription_loop(
@@ -3802,20 +4803,32 @@ async fn subscription_loop(
     let mut host_rx = inner.host_events.subscribe();
     let mut cdp_rx = inner.cdp_events.subscribe();
     let active_slot: Arc<Mutex<Option<ActiveSub>>> = Arc::new(Mutex::new(None));
-    let (input_tx, input_rx) = mpsc::channel::<Value>(128);
-    let worker = tokio::spawn(subscription_input_worker(
-        inner.clone(),
-        control_tx.clone(),
-        active_slot.clone(),
-        input_rx,
-    ));
+    let (worker_event_tx, mut worker_event_rx) = mpsc::unbounded_channel::<u64>();
+    let (mut input_tx, mut input_worker) =
+        spawn_input_worker(inner.clone(), control_tx.clone(), worker_event_tx.clone());
     let mut frames = StreamFrames::new(Instant::now());
     let mut restart_after_select = false;
     let stream_id = inner.stream_ids.fetch_add(1, Ordering::Relaxed);
     let mut active_rtc: Option<ActiveRtc> = None;
+    let mut seq_counter: u64 = 0;
+    let mut pending_switch: Option<PendingSwitch> = None;
+    let mut barrier_counter: u64 = 0;
+    let mut nav_watch: Option<NavWatch> = None;
+    let mut screencast_marker: u64 = 0;
     send_event(&control_tx, json!({ "type": "stream_open" })).await;
     loop {
-        let wake = frames.retry_at;
+        let switch_deadline = pending_switch.as_ref().map(|pending| pending.deadline);
+        let nav_deadline = nav_watch.as_ref().map(|watch| {
+            if watch.first_done {
+                watch.second_deadline
+            } else {
+                watch.first_deadline
+            }
+        });
+        let wake = [frames.retry_at, switch_deadline, nav_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         tokio::select! {
             msg = inbound.recv() => {
                 let Some(first) = msg else { break };
@@ -3826,119 +4839,82 @@ async fn subscription_loop(
                 for msg in coalesce_stream_messages(batch) {
                     let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
                     match kind {
-                        "subscribe" => {
-                            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "subscribe requires tabId" })).await;
-                                continue;
-                            };
-                            let (width, height, dpr) = match parse_viewport(&msg) {
-                                Ok(values) => values,
-                                Err(message) => {
-                                    send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message })).await;
-                                    continue;
-                                }
-                            };
-                            let previous_tab = active_slot
-                                .lock()
-                                .expect("active sub")
-                                .as_ref()
-                                .map(|sub| sub.tab_id.clone());
-                            setup_subscription(
-                                &inner,
-                                &control_tx,
-                                &active_slot,
-                                &mut frames,
-                                tab_id,
-                                width,
-                                height,
-                                dpr,
-                                parse_quality(&msg),
-                                options.binary_frames,
-                                options.relay,
-                            ).await;
-                            let current_tab = active_slot
-                                .lock()
-                                .expect("active sub")
-                                .as_ref()
-                                .map(|sub| (sub.tab_id.clone(), sub.seq));
-                            if let Some((tab, seq)) = current_tab {
-                                if previous_tab.as_deref() != Some(tab.as_str()) {
-                                    stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
-                                } else if let Some(rtc) = active_rtc.as_mut() {
-                                    rtc.seq = seq;
-                                    rtc.session.seq = seq;
-                                }
-                            }
-                        }
-                        "resize" => {
-                            let Some(current) = active_slot.lock().expect("active sub").clone() else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
-                                continue;
-                            };
-                            let (width, height, dpr) = match parse_viewport(&msg) {
-                                Ok(values) => values,
-                                Err(message) => {
-                                    send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message })).await;
-                                    continue;
-                                }
-                            };
-                            let Some(instance) = active_instance(&inner, &current).await else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
-                                continue;
-                            };
-                            let seq = current.seq + 1;
-                            let quality = if msg.get("quality").is_some() {
-                                parse_quality(&msg)
+                        "subscribe" | "resize" => {
+                            let desired = if kind == "subscribe" {
+                                resolve_subscribe_desired(&inner, &msg)
                             } else {
-                                current.quality
+                                let base = pending_switch
+                                    .as_ref()
+                                    .map(|pending| pending.desired.clone())
+                                    .or_else(|| {
+                                        active_slot
+                                            .lock()
+                                            .expect("active sub")
+                                            .as_ref()
+                                            .map(desired_from_active)
+                                    });
+                                match base {
+                                    Some(base) => resolve_resize_desired(&inner, &msg, &base),
+                                    None => Err(json!({
+                                        "type": "error",
+                                        "code": "TAB_NOT_FOUND",
+                                        "message": "no subscribed tab",
+                                    })),
+                                }
                             };
-                            frames.reset_subscription();
-                            let profile = frames.adaptive.profile();
-                            if let Err(error) = start_screencast(
-                                &instance,
-                                &current.session_id,
-                                &current.target_id,
-                                width,
-                                height,
-                                dpr,
-                                quality,
-                                profile,
-                            ).await {
-                                send_event(&control_tx, json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message })).await;
-                                continue;
-                            }
-                            {
-                                let mut slot = active_slot.lock().expect("active sub");
-                                *slot = Some(ActiveSub {
-                                    width,
-                                    height,
-                                    dpr,
-                                    quality,
-                                    seq,
-                                    ..current.clone()
-                                });
-                            }
-                            if let Some(rtc) = active_rtc.as_mut() {
-                                if rtc.tab_id == current.tab_id {
-                                    rtc.seq = seq;
-                                    rtc.session.seq = seq;
+                            let desired = match desired {
+                                Ok(desired) => desired,
+                                Err(error) => {
+                                    send_event(&control_tx, error).await;
+                                    continue;
+                                }
+                            };
+                            if let Some(pending) = pending_switch.as_mut() {
+                                pending.desired = desired;
+                                pending.deadline = Instant::now() + INPUT_SWITCH_TIMEOUT;
+                            } else {
+                                let active_now = active_slot.lock().expect("active sub").clone();
+                                if let Some(active) = active_now {
+                                    if desired.matches_active(&active) {
+                                        send_event(
+                                            &control_tx,
+                                            subscribed_json(
+                                                &active.tab_id,
+                                                active.seq,
+                                                active.width,
+                                                active.height,
+                                                active.dpr,
+                                                active.quality,
+                                                options.binary_frames,
+                                                desired.request_id.as_deref(),
+                                            ),
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                }
+                                barrier_counter = barrier_counter.wrapping_add(1).max(1);
+                                if input_tx
+                                    .try_send(InputCommand::Barrier { id: barrier_counter })
+                                    .is_ok()
+                                {
+                                    pending_switch = Some(PendingSwitch {
+                                        id: barrier_counter,
+                                        desired,
+                                        deadline: Instant::now() + INPUT_SWITCH_TIMEOUT,
+                                    });
                                 } else {
-                                    stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                                    send_event(
+                                        &control_tx,
+                                        json!({
+                                            "type": "error",
+                                            "code": "BUSY",
+                                            "message": "browser stream input queue is full; slow down input",
+                                        }),
+                                    )
+                                    .await;
                                 }
                             }
-                            send_event(
-                                &control_tx,
-                                json!({
-                                    "type": "subscribed",
-                                    "tabId": current.tab_id,
-                                    "seq": seq,
-                                    "width": width,
-                                    "height": height,
-                                    "dpr": dpr,
-                                    "quality": quality.as_str(),
-                                    "binary": options.binary_frames,
-                                }),
-                            ).await;
                         }
                         "frameAck" => {
                             let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
@@ -3957,7 +4933,15 @@ async fn subscription_loop(
                         }
                         "setVisible" => {
                             let Some(visible) = msg.get("visible").and_then(Value::as_bool) else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "setVisible requires visible" })).await;
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": "INVALID_ARGUMENTS",
+                                        "message": "setVisible requires visible",
+                                    }),
+                                )
+                                .await;
                                 continue;
                             };
                             if !visible {
@@ -3969,26 +4953,64 @@ async fn subscription_loop(
                                 &active_slot,
                                 &mut frames,
                                 visible,
-                            ).await;
+                            )
+                            .await;
                         }
                         "rtcOffer" => {
                             let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "rtcOffer requires tabId" })).await;
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": "INVALID_ARGUMENTS",
+                                        "message": "rtcOffer requires tabId",
+                                    }),
+                                )
+                                .await;
                                 continue;
                             };
                             let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
                             let sdp = msg.get("sdp").and_then(Value::as_str).unwrap_or_default();
                             let current = active_slot.lock().expect("active sub").clone();
                             let Some(current) = current else {
-                                send_event(&control_tx, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": "TAB_NOT_FOUND",
+                                        "message": "no subscribed tab",
+                                    }),
+                                )
+                                .await;
                                 continue;
                             };
                             if current.tab_id != tab_id || current.seq != seq {
-                                send_event(&control_tx, json!({ "type": "error", "code": "STALE_SUBSCRIPTION", "message": "rtcOffer does not match the active subscription" })).await;
+                                let mut error = json!({
+                                    "type": "error",
+                                    "code": "STALE_SUBSCRIPTION",
+                                    "message": "rtcOffer does not match the active subscription",
+                                    "operation": "rtcOffer",
+                                    "kind": "rtc",
+                                    "receivedSeq": seq,
+                                    "activeSeq": current.seq,
+                                    "tabId": current.tab_id,
+                                });
+                                if tab_id != current.tab_id {
+                                    error["requestedTabId"] = json!(tab_id);
+                                }
+                                send_event(&control_tx, error).await;
                                 continue;
                             }
                             if !current.visible {
-                                send_event(&control_tx, json!({ "type": "error", "code": crate::browser_rtc::RTC_UNSUPPORTED, "message": "hidden panels do not start WebRTC" })).await;
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": crate::browser_rtc::RTC_UNSUPPORTED,
+                                        "message": "hidden panels do not start WebRTC",
+                                    }),
+                                )
+                                .await;
                                 continue;
                             }
                             frames.stats.rtc_offers = frames.stats.rtc_offers.saturating_add(1);
@@ -3997,8 +5019,18 @@ async fn subscription_loop(
                                 existing.session.stop();
                                 inner.rtc.release(stream_id, Some(&existing.rtc_id));
                             }
-                            if let Err(error) = inner.rtc.try_acquire(stream_id, rtc_id.clone()) {
-                                send_event(&control_tx, json!({ "type": "error", "code": error.code, "message": error.message })).await;
+                            if let Err(error) =
+                                inner.rtc.try_acquire(stream_id, rtc_id.clone())
+                            {
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": error.code,
+                                        "message": error.message,
+                                    }),
+                                )
+                                .await;
                                 continue;
                             }
                             match crate::browser_rtc::RtcSession::negotiate(
@@ -4018,10 +5050,12 @@ async fn subscription_loop(
                                             "rtcId": rtc_id,
                                             "sdp": answer,
                                         }),
-                                    ).await;
+                                    )
+                                    .await;
                                     if let Some(pending) = frames.pending.as_ref() {
-                                        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
-                                            .decode(pending.data_b64.as_bytes())
+                                        if let Ok(jpeg) =
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(pending.data_b64.as_bytes())
                                         {
                                             session.push_jpeg(&jpeg);
                                             frames.stats.rtc_jpeg_pushed =
@@ -4050,8 +5084,13 @@ async fn subscription_loop(
                                     inner.rtc.release(stream_id, Some(&rtc_id));
                                     send_event(
                                         &control_tx,
-                                        json!({ "type": "error", "code": error.code, "message": error.message }),
-                                    ).await;
+                                        json!({
+                                            "type": "error",
+                                            "code": error.code,
+                                            "message": error.message,
+                                        }),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -4091,7 +5130,8 @@ async fn subscription_loop(
                                     rtc.session.push_jpeg(&jpeg);
                                 }
                             } else {
-                                let current = active_slot.lock().expect("active sub").clone();
+                                let current =
+                                    active_slot.lock().expect("active sub").clone();
                                 if let Some(current) = current {
                                     if let Some(instance) =
                                         active_instance(&inner, &current).await
@@ -4110,16 +5150,29 @@ async fn subscription_loop(
                             let Some(rtc_id) = msg.get("rtcId").and_then(Value::as_str) else {
                                 continue;
                             };
-                            if active_rtc.as_ref().is_some_and(|rtc| rtc.rtc_id == rtc_id) {
-                                stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                            if active_rtc
+                                .as_ref()
+                                .is_some_and(|rtc| rtc.rtc_id == rtc_id)
+                            {
+                                stop_stream_rtc(
+                                    &inner,
+                                    stream_id,
+                                    &mut active_rtc,
+                                    &control_tx,
+                                );
                             }
                         }
                         "takeControl" | "releaseControl" => {
                             let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
                                 send_event(
                                     &control_tx,
-                                    json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": format!("{kind} requires tabId") }),
-                                ).await;
+                                    json!({
+                                        "type": "error",
+                                        "code": "INVALID_ARGUMENTS",
+                                        "message": format!("{kind} requires tabId"),
+                                    }),
+                                )
+                                .await;
                                 continue;
                             };
                             let controller = if kind == "takeControl" {
@@ -4140,26 +5193,125 @@ async fn subscription_loop(
                             if !updated {
                                 send_event(
                                     &control_tx,
-                                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
-                                ).await;
+                                    json!({
+                                        "type": "error",
+                                        "code": "TAB_NOT_FOUND",
+                                        "message": "browser tab not found",
+                                    }),
+                                )
+                                .await;
                                 continue;
                             }
                             send_tabs(&inner, &control_tx).await;
                             send_event(
                                 &control_tx,
-                                json!({ "type": "control", "tabId": tab_id, "controller": controller.as_str() }),
-                            ).await;
+                                json!({
+                                    "type": "control",
+                                    "tabId": tab_id,
+                                    "controller": controller.as_str(),
+                                }),
+                            )
+                            .await;
                         }
-                        "navigate" | "back" | "forward" | "reload" | "pointer" | "wheel" | "key" | "text" => {
-                            if input_tx.try_send(msg).is_err() {
+                        "navigate" | "back" | "forward" | "reload" | "pointer" | "wheel"
+                        | "key" | "text" => {
+                            let current = active_slot.lock().expect("active sub").clone();
+                            let Some(current) = current else {
                                 send_event(
                                     &control_tx,
-                                    json!({ "type": "error", "code": "BUSY", "message": "browser stream input queue is full; slow down input" }),
-                                ).await;
+                                    json!({
+                                        "type": "error",
+                                        "code": "TAB_NOT_FOUND",
+                                        "message": "no subscribed tab",
+                                        "operation": kind,
+                                        "kind": "input",
+                                    }),
+                                )
+                                .await;
+                                continue;
+                            };
+                            let received_seq = msg.get("seq").and_then(Value::as_u64);
+                            let msg_tab = msg.get("tabId").and_then(Value::as_str);
+                            if pending_switch.is_some()
+                                || received_seq != Some(current.seq)
+                                || msg_tab.is_some_and(|tab| tab != current.tab_id)
+                            {
+                                let mut error = json!({
+                                    "type": "error",
+                                    "code": "STALE_SUBSCRIPTION",
+                                    "message": "input belongs to an older subscription",
+                                    "operation": kind,
+                                    "kind": "input",
+                                    "receivedSeq": received_seq,
+                                    "activeSeq": current.seq,
+                                    "tabId": current.tab_id,
+                                });
+                                if let Some(tab) = msg_tab.filter(|tab| *tab != current.tab_id) {
+                                    error["requestedTabId"] = json!(tab);
+                                }
+                                if kind == "pointer" {
+                                    if let Some(event_name) = msg.get("event") {
+                                        error["event"] = event_name.clone();
+                                    }
+                                }
+                                if kind == "key" {
+                                    if let Some(phase) = msg.get("phase") {
+                                        error["phase"] = phase.clone();
+                                    }
+                                }
+                                send_event(&control_tx, error).await;
+                                continue;
+                            }
+                            if input_tx
+                                .try_send(InputCommand::Input {
+                                    msg: msg.clone(),
+                                    active: current,
+                                })
+                                .is_err()
+                            {
+                                send_event(
+                                    &control_tx,
+                                    json!({
+                                        "type": "error",
+                                        "code": "BUSY",
+                                        "message": "browser stream input queue is full; slow down input",
+                                    }),
+                                )
+                                .await;
                             }
                         }
                         _ => {
-                            send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "unsupported browser stream message" })).await;
+                            send_event(
+                                &control_tx,
+                                json!({
+                                    "type": "error",
+                                    "code": "INVALID_ARGUMENTS",
+                                    "message": "unsupported browser stream message",
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            event = worker_event_rx.recv() => {
+                if let Some(id) = event {
+                    if pending_switch.as_ref().is_some_and(|pending| pending.id == id) {
+                        if let Some(pending) = pending_switch.take() {
+                            commit_desired_switch(
+                                &inner,
+                                &control_tx,
+                                &active_slot,
+                                &mut frames,
+                                &mut active_rtc,
+                                stream_id,
+                                &control_tx,
+                                &mut seq_counter,
+                                options.binary_frames,
+                                options.relay,
+                                pending.desired,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -4184,9 +5336,40 @@ async fn subscription_loop(
                             *active_slot.lock().expect("active sub") = None;
                             frames.reset_subscription();
                             stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                            replace_input_worker(
+                                &inner,
+                                &control_tx,
+                                &worker_event_tx,
+                                &mut input_tx,
+                                &mut input_worker,
+                            );
+                            if let Some(pending) = pending_switch.as_mut() {
+                                barrier_counter = barrier_counter.wrapping_add(1).max(1);
+                                pending.id = barrier_counter;
+                                pending.deadline = Instant::now() + INPUT_SWITCH_TIMEOUT;
+                                let _ = input_tx.try_send(InputCommand::Barrier {
+                                    id: barrier_counter,
+                                });
+                            }
                         }
                         send_event(&control_tx, json!({ "type": "closed", "tabId": id })).await;
                         send_tabs(&inner, &control_tx).await;
+                    }
+                    Ok(HostEvent::TabOpened {
+                        tab_id,
+                        opener_tab_id,
+                        user_gesture,
+                    }) => {
+                        send_event(
+                            &control_tx,
+                            json!({
+                                "type": "tabOpened",
+                                "tabId": tab_id,
+                                "openerTabId": opener_tab_id,
+                                "userGesture": user_gesture,
+                            }),
+                        )
+                        .await;
                     }
                     Ok(HostEvent::TabsChanged) | Ok(HostEvent::TabUpdated(_)) => {
                         send_tabs(&inner, &control_tx).await;
@@ -4198,61 +5381,123 @@ async fn subscription_loop(
             event = cdp_rx.recv() => {
                 match event {
                     Ok(event) => {
-                        if event.method != "Page.screencastFrame" {
-                            continue;
-                        }
-                        let Some(current) = active_slot.lock().expect("active sub").clone() else { continue };
-                        if event.instance != current.instance {
-                            continue;
-                        }
-                        if let Some(sid) = event.session_id.as_deref() {
-                            if sid != current.session_id {
-                                continue;
-                            }
-                        }
-                        let frame_session = event
-                            .params
-                            .get("sessionId")
-                            .and_then(|value| value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok())));
-                        if let Some(frame_session) = frame_session {
-                            if let Some(instance) = active_instance(&inner, &current).await {
-                                let cdp = instance.cdp.clone();
-                                let session = current.session_id.clone();
-                                tokio::spawn(async move {
-                                    let _ = cdp.call(Some(&session), "Page.screencastFrameAck", json!({ "sessionId": frame_session })).await;
-                                });
-                            }
-                        }
-                        if !current.visible {
-                            continue;
-                        }
-                        let Some(data) = event.params.get("data").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        if data.is_empty() {
-                            continue;
-                        }
-                        if let Some(rtc) = active_rtc.as_ref() {
-                            if rtc.tab_id == current.tab_id && rtc.seq == current.seq {
-                                if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
-                                    .decode(data.as_bytes())
-                                {
-                                    rtc.session.push_jpeg(&jpeg);
-                                    frames.stats.rtc_jpeg_pushed =
-                                        frames.stats.rtc_jpeg_pushed.saturating_add(1);
-                                }
-                                if rtc.presented {
+                        match event.method.as_str() {
+                            "Page.screencastFrame" => {
+                                let Some(current) = active_slot.lock().expect("active sub").clone() else { continue };
+                                if event.instance != current.instance {
                                     continue;
                                 }
+                                if let Some(sid) = event.session_id.as_deref() {
+                                    if sid != current.session_id {
+                                        continue;
+                                    }
+                                }
+                                let frame_session = event
+                                    .params
+                                    .get("sessionId")
+                                    .and_then(|value| value.as_u64().or_else(|| value.as_i64().and_then(|n| u64::try_from(n).ok())));
+                                if let Some(frame_session) = frame_session {
+                                    if let Some(instance) = active_instance(&inner, &current).await {
+                                        let cdp = instance.cdp.clone();
+                                        let session = current.session_id.clone();
+                                        tokio::spawn(async move {
+                                            let _ = cdp.call(Some(&session), "Page.screencastFrameAck", json!({ "sessionId": frame_session })).await;
+                                        });
+                                    }
+                                }
+                                if !current.visible {
+                                    continue;
+                                }
+                                let Some(data) = event.params.get("data").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                screencast_marker = screencast_marker.wrapping_add(1);
+                                if let Some(rtc) = active_rtc.as_ref() {
+                                    if rtc.tab_id == current.tab_id && rtc.seq == current.seq {
+                                        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
+                                            .decode(data.as_bytes())
+                                        {
+                                            rtc.session.push_jpeg(&jpeg);
+                                            frames.stats.rtc_jpeg_pushed =
+                                                frames.stats.rtc_jpeg_pushed.saturating_add(1);
+                                        }
+                                        if rtc.presented {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let metadata = frame_metadata(
+                                    event.params.get("metadata"),
+                                    current.width,
+                                    current.height,
+                                    current.dpr,
+                                );
+                                frames.push_frame(&current.tab_id, current.seq, metadata, data.to_string());
                             }
+                            "Page.frameNavigated" => {
+                                let is_main = event.params
+                                    .get("frame")
+                                    .is_some_and(|frame| frame.get("parentId").and_then(Value::as_str).is_none());
+                                if !is_main {
+                                    continue;
+                                }
+                                let Some(current) = active_slot.lock().expect("active sub").clone() else { continue };
+                                if event.instance != current.instance {
+                                    continue;
+                                }
+                                if event.session_id.as_deref().is_some_and(|sid| sid != current.session_id) {
+                                    continue;
+                                }
+                                if !current.visible {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                nav_watch = Some(NavWatch {
+                                    tab_id: current.tab_id.clone(),
+                                    seq: current.seq,
+                                    seen_marker: screencast_marker,
+                                    first_deadline: now + NAV_RECOVERY_FIRST,
+                                    second_deadline: now + NAV_RECOVERY_SECOND,
+                                    first_done: false,
+                                });
+                            }
+                            "Page.navigatedWithinDocument" => {
+                                let Some(current) = active_slot.lock().expect("active sub").clone() else { continue };
+                                if event.instance != current.instance {
+                                    continue;
+                                }
+                                if event.session_id.as_deref().is_some_and(|sid| sid != current.session_id) {
+                                    continue;
+                                }
+                                if !current.visible {
+                                    continue;
+                                }
+                                let frame_id = event.params.get("frameId").and_then(Value::as_str);
+                                let main_frame_ok = {
+                                    let state = inner.state.lock().expect("host state");
+                                    state.tabs.get(&current.tab_id).is_some_and(|tab| {
+                                        tab.main_frame_id.as_deref().is_none()
+                                            || frame_id.is_some_and(|frame| Some(frame) == tab.main_frame_id.as_deref())
+                                    })
+                                };
+                                if !main_frame_ok {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                nav_watch = Some(NavWatch {
+                                    tab_id: current.tab_id.clone(),
+                                    seq: current.seq,
+                                    seen_marker: screencast_marker,
+                                    first_deadline: now + NAV_RECOVERY_FIRST,
+                                    second_deadline: now + NAV_RECOVERY_SECOND,
+                                    first_done: false,
+                                });
+                            }
+                            _ => {}
                         }
-                        let metadata = frame_metadata(
-                            event.params.get("metadata"),
-                            current.width,
-                            current.height,
-                            current.dpr,
-                        );
-                        frames.push_frame(&current.tab_id, current.seq, metadata, data.to_string());
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -4263,6 +5508,68 @@ async fn subscription_loop(
                     tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
                 }
             }, if wake.is_some() => {}
+        }
+        let now = Instant::now();
+        if pending_switch
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            let canceled = pending_switch.take();
+            replace_input_worker(
+                &inner,
+                &control_tx,
+                &worker_event_tx,
+                &mut input_tx,
+                &mut input_worker,
+            );
+            let mut error = json!({
+                "type": "error",
+                "code": "INPUT_TIMEOUT",
+                "message": "browser input did not finish in time; the pending switch was cancelled. Try again.",
+                "operation": "switch",
+            });
+            if let Some(pending) = canceled {
+                error["tabId"] = json!(pending.desired.tab_id);
+            }
+            send_event(&control_tx, error).await;
+        }
+        if let Some(watch) = nav_watch.take() {
+            let active_match = active_slot
+                .lock()
+                .expect("active sub")
+                .clone()
+                .filter(|active| {
+                    active.tab_id == watch.tab_id && active.seq == watch.seq && active.visible
+                });
+            if screencast_marker > watch.seen_marker || active_match.is_none() {
+                // New content already arrived or the subscription changed.
+            } else if let Some(active) = active_match {
+                let mut watch = watch;
+                if !watch.first_done && now >= watch.first_deadline {
+                    watch.first_done = true;
+                    let is_rtc = active_rtc
+                        .as_ref()
+                        .is_some_and(|rtc| rtc.tab_id == active.tab_id && rtc.seq == active.seq);
+                    let pushed =
+                        inject_current_frame(&inner, &active, &mut frames, &mut active_rtc).await;
+                    if pushed && !is_rtc {
+                        // A current-page JPEG was queued; consider the page recovered.
+                    } else {
+                        nav_watch = Some(watch);
+                    }
+                } else if watch.first_done && now >= watch.second_deadline {
+                    let is_rtc = active_rtc
+                        .as_ref()
+                        .is_some_and(|rtc| rtc.tab_id == active.tab_id && rtc.seq == active.seq);
+                    if is_rtc {
+                        stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                    }
+                    let _ =
+                        inject_current_frame(&inner, &active, &mut frames, &mut active_rtc).await;
+                } else {
+                    nav_watch = Some(watch);
+                }
+            }
         }
         let current = active_slot.lock().expect("active sub").clone();
         if let Some(active) = current.as_ref() {
@@ -4283,7 +5590,7 @@ async fn subscription_loop(
             restart_active_screencast(&inner, &control_tx, &active_slot, &mut frames).await;
         }
     }
-    worker.abort();
+    input_worker.abort();
     drop(input_tx);
     stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
     let final_active = active_slot.lock().expect("active sub").take();
@@ -4978,12 +6285,24 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let mut buffer = [0u8; 4096];
-                let _ = stream.read(&mut buffer);
-                let body = r#"<!doctype html><html><head><meta charset="utf-8"><title>state</title></head><body><h1 id="h">state fixture</h1><script>
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path.starts_with("/autoopen") {
+                    r#"<!doctype html><html><head><meta charset="utf-8"><title>autoopen</title></head><body style="margin:0"><h1 id="h">autoopen</h1><a id="open" target="_blank" href="/popup?kind=worker" style="position:fixed;left:10px;top:70px;width:180px;height:40px;display:block">open-worker</a></body></html>"#
+                } else if path.starts_with("/popup") {
+                    r#"<!doctype html><html><head><meta charset="utf-8"><title>popup-worker</title></head><body><h1 id="h">popup worker</h1></body></html>"#
+                } else {
+                    r#"<!doctype html><html><head><meta charset="utf-8"><title>state</title></head><body><h1 id="h">state fixture</h1><script>
 const p = new URLSearchParams(location.search);
 if (p.get('set') !== null) { localStorage.setItem('k', p.get('set')); document.cookie = 'ck=' + p.get('set') + '; path=/'; }
 document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') || '') + ';CK=' + document.cookie;
-</script></body></html>"#;
+</script></body></html>"#
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -5142,6 +6461,103 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         assert!(!data_dir.join("runtime").join("browser-profile").exists());
         assert!(user_dir.join("keep-user.txt").is_file());
 
+        host.shutdown_async().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a locally installed Microsoft Edge or Google Chrome"]
+    async fn real_engine_worker_popup_inherits_task_and_is_cleaned_up() {
+        let root = temp_dir("worker-popup");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let resolution = resolve_browser_executable(Some(&data_dir), None);
+        if resolution.executable.is_none() {
+            eprintln!("no local browser engine: {:?}", resolution.reason);
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let port = fixture_server();
+        let base = format!("http://127.0.0.1:{port}");
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            browser_enabled: Some(true),
+            browser_headless: Some(true),
+            browser_persist_login: Some(true),
+            ..Settings::default()
+        }));
+        let (events, _) = broadcast::channel(64);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+        let user_tab = create_tab_inner(&inner, TabOwner::User, None)
+            .await
+            .unwrap();
+        let user_id = user_tab["id"].as_str().unwrap().to_string();
+        let worker = create_tab_inner(&inner, TabOwner::Worker(1), None)
+            .await
+            .unwrap();
+        let worker_id = worker["id"].as_str().unwrap().to_string();
+        worker_navigate(&host, 1, &worker_id, &format!("{base}/autoopen"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let snap = worker_snapshot(&host, 1, &worker_id).await.unwrap();
+        let document = snap["document"].as_str().unwrap().to_string();
+        let reference = snap["refs"]
+            .as_u64()
+            .filter(|count| *count > 0)
+            .map(|_| "e1".to_string())
+            .expect("link reference in worker snapshot");
+        worker_click_ref(&host, 1, &worker_id, Some(&document), &reference)
+            .await
+            .unwrap();
+        let mut child_id = None;
+        for _ in 0..100 {
+            let state = inner.state.lock().expect("host state");
+            if let Some(tab) = state
+                .tabs
+                .values()
+                .find(|tab| tab.owner == TabOwner::Worker(1) && tab.id != worker_id)
+            {
+                child_id = Some(tab.id.clone());
+                assert_eq!(tab.opener_id.as_deref(), Some(worker_id.as_str()));
+                assert_eq!(tab.instance, InstanceKind::Worker);
+                break;
+            }
+            drop(state);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let child_id = child_id.expect("worker popup should be adopted into the same task");
+        // User tab list stays isolated from the worker popup.
+        let listed = host.list_tabs("release:browser").await.unwrap();
+        let ids: Vec<&str> = listed["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tab| tab["id"].as_str())
+            .collect();
+        assert!(ids.contains(&user_id.as_str()));
+        assert!(ids.contains(&worker_id.as_str()));
+        assert!(ids.contains(&child_id.as_str()));
+        assert!(worker_tab(&inner, 1, &child_id).is_ok());
+        assert_eq!(
+            worker_tab(&inner, 2, &child_id).unwrap_err().code,
+            codes::TAB_NOT_FOUND
+        );
+        release_worker_task(&inner, 1).await;
+        assert!(
+            inner
+                .state
+                .lock()
+                .expect("host state")
+                .tabs
+                .values()
+                .all(|tab| tab.owner != TabOwner::Worker(1)),
+            "task popup must be cleaned up with its task"
+        );
+        assert_eq!(host.active_worker_tasks(), 0);
+        host.delete_tab("release:browser", &user_id).await.unwrap();
         host.shutdown_async().await;
         let _ = std::fs::remove_dir_all(root);
     }
@@ -5320,6 +6736,307 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         );
     }
 
+    #[test]
+    fn coalesce_never_crosses_subscription_generation_or_tab() {
+        let moved = |seq: u64, x: f64, tab: &str| json!({ "type": "pointer", "event": "mouseMoved", "x": x, "y": 0.0, "seq": seq, "tabId": tab });
+        let wheel = |seq: u64, delta: f64, tab: &str| json!({ "type": "wheel", "deltaX": 0.0, "deltaY": delta, "x": 1.0, "y": 1.0, "seq": seq, "tabId": tab });
+        // Same generation and tab merge.
+        let merged = coalesce_stream_messages(vec![moved(1, 1.0, "tab-a"), moved(1, 2.0, "tab-a")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["x"], 2.0);
+        // Different generation never merges, nor does a different tab.
+        let generations = coalesce_stream_messages(vec![
+            moved(1, 1.0, "tab-a"),
+            moved(2, 2.0, "tab-a"),
+            moved(2, 3.0, "tab-b"),
+            moved(2, 4.0, "tab-b"),
+        ]);
+        assert_eq!(generations.len(), 3);
+        assert_eq!(generations[0]["x"], 1.0);
+        assert_eq!(generations[1]["x"], 2.0);
+        assert_eq!(generations[2]["x"], 4.0);
+
+        let wheels = coalesce_stream_messages(vec![
+            wheel(1, 10.0, "tab-a"),
+            wheel(2, 20.0, "tab-a"),
+            wheel(2, 30.0, "tab-a"),
+            wheel(2, 40.0, "tab-b"),
+        ]);
+        assert_eq!(wheels.len(), 3);
+        assert_eq!(wheels[0]["deltaY"], 10.0);
+        assert_eq!(wheels[1]["deltaY"], 50.0);
+        assert_eq!(wheels[2]["deltaY"], 40.0);
+        // Missing seq is not assumed to belong to the same generation.
+        let missing = coalesce_stream_messages(vec![
+            json!({ "type": "wheel", "deltaY": 1.0, "x": 1.0, "y": 1.0 }),
+            json!({ "type": "wheel", "deltaY": 2.0, "x": 2.0, "y": 2.0 }),
+        ]);
+        assert_eq!(missing.len(), 2);
+    }
+
+    #[test]
+    fn subscription_sequence_is_connection_unique_and_duplicates_reuse_it() {
+        let active = test_active(true, false);
+        let desired = desired_from_active(&active);
+        assert!(desired.matches_active(&active));
+        // A changed size or quality is a new generation.
+        let mut resized = desired.clone();
+        resized.width = 640.0;
+        assert!(!resized.matches_active(&active));
+        let mut requality = desired.clone();
+        requality.quality = QualityPreset::Sharp;
+        assert!(!requality.matches_active(&active));
+
+        let mut counter = 0u64;
+        assert_eq!(next_subscription_seq(&mut counter), 1);
+        // Clearing the active tab leaves the connection-level counter intact:
+        // the next tab after close must not reuse an older generation.
+        let closed: Option<&ActiveSub> = None;
+        assert!(closed.is_none());
+        assert_eq!(next_subscription_seq(&mut counter), 2);
+        assert_eq!(next_subscription_seq(&mut counter), 3);
+        let subscribed = subscribed_json(
+            "tab-a",
+            3,
+            800.0,
+            600.0,
+            1.0,
+            QualityPreset::Balanced,
+            true,
+            Some("req-1"),
+        );
+        assert_eq!(subscribed["seq"], 3);
+        assert_eq!(subscribed["requestId"], "req-1");
+    }
+
+    #[tokio::test]
+    async fn input_worker_orders_switch_after_press_and_release_and_cancels_on_close() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::sync::mpsc as test_mpsc;
+
+        let root = temp_dir("input-order");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db = Db::open(&data_dir.join("xgrass.db")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let (events, _) = broadcast::channel::<ChatEvent>(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = BrowserHost::new(&data_dir, settings, db, events, approvals);
+        let inner = host.inner();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (observed_tx, mut observed_rx) = test_mpsc::unbounded_channel::<String>();
+        let (allow_tx, mut allow_rx) = test_mpsc::channel::<()>(4);
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            let (mut sink, mut stream) = ws.split();
+            while let Some(Ok(message)) = stream.next().await {
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let id = value.get("id").cloned().unwrap_or(Value::Null);
+                let method = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if method == "Input.dispatchMouseEvent" {
+                    let event = value
+                        .get("params")
+                        .and_then(|params| params.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let _ = observed_tx.send(event.clone());
+                    if event == "mousePressed" {
+                        let _ = allow_rx.recv().await;
+                    }
+                }
+                let reply = json!({ "id": id, "result": {} });
+                if sink
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        reply.to_string().into(),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (cdp_events, _) = broadcast::channel(16);
+        let cdp = Cdp::connect(
+            InstanceKind::User,
+            &format!("ws://127.0.0.1:{port}/"),
+            cdp_events,
+        )
+        .await
+        .expect("fake cdp");
+        let profile_dir = root.join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let instance = Arc::new(Instance {
+            kind: InstanceKind::User,
+            config: InstanceConfig {
+                headless: true,
+                executable: BrowserExecutable {
+                    path: PathBuf::from("fake"),
+                    source: "explicit",
+                    brand: "chrome",
+                    channel: "stable".into(),
+                },
+                persist_login: true,
+                profile_dir: profile_dir.clone(),
+                temp_profile: false,
+            },
+            cdp,
+            child: AsyncMutex::new(None),
+            pid: 0,
+            lock_path: root.join("lock"),
+            profile_dir: profile_dir.clone(),
+            temp_profile: false,
+            stopping: AtomicBool::new(false),
+        });
+        {
+            let mut state = inner.state.lock().expect("host state");
+            state.instances.insert(InstanceKind::User, instance);
+            state.tabs.insert(
+                "tab-a".into(),
+                TabRecord {
+                    id: "tab-a".into(),
+                    owner: TabOwner::User,
+                    controller: TabController::User,
+                    instance: InstanceKind::User,
+                    context_id: None,
+                    target_id: "target-a".into(),
+                    session_id: "session-a".into(),
+                    url: "about:blank".into(),
+                    title: String::new(),
+                    doc_version: 1,
+                    refs: HashMap::new(),
+                    last_ref_seq: 0,
+                    opener_id: None,
+                    main_frame_id: None,
+                },
+            );
+        }
+        let active = ActiveSub {
+            tab_id: "tab-a".into(),
+            instance: InstanceKind::User,
+            owner: TabOwner::User,
+            target_id: "target-a".into(),
+            session_id: "session-a".into(),
+            width: 800.0,
+            height: 600.0,
+            dpr: 1.0,
+            quality: QualityPreset::Balanced,
+            seq: 1,
+            visible: true,
+            binary_frames: true,
+            relay: false,
+        };
+        let pointer = |event: &str, button: &str| {
+            json!({
+                "type": "pointer",
+                "event": event,
+                "x": 10.0,
+                "y": 20.0,
+                "button": button,
+                "seq": 1,
+                "tabId": "tab-a",
+            })
+        };
+        let (out_tx, _out_rx) = mpsc::channel(16);
+        let (worker_events_tx, mut worker_events_rx) = mpsc::unbounded_channel::<u64>();
+        let (input_tx, mut worker) =
+            spawn_input_worker(inner.clone(), out_tx, worker_events_tx);
+
+        // Accepted press + release must both finish on the old target before
+        // the switch barrier is released, even when the press CDP response is
+        // deliberately paused by the test server.
+        input_tx
+            .send(InputCommand::Input {
+                msg: pointer("mousePressed", "left"),
+                active: active.clone(),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputCommand::Input {
+                msg: pointer("mouseReleased", "left"),
+                active: active.clone(),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputCommand::Barrier { id: 7 })
+            .await
+            .unwrap();
+        assert_eq!(observed_rx.recv().await.unwrap(), "mousePressed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), worker_events_rx.recv())
+                .await
+                .is_err(),
+            "barrier must wait for the paused press"
+        );
+        assert!(observed_rx.try_recv().is_err());
+        allow_tx.send(()).await.unwrap();
+        assert_eq!(observed_rx.recv().await.unwrap(), "mouseReleased");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), worker_events_rx.recv())
+                .await
+                .unwrap(),
+            Some(7)
+        );
+
+        // Real close cancels queued input: after the tab disappears, the
+        // already queued release must not be dispatched, but the barrier still
+        // completes so the switch is not blocked.
+        input_tx
+            .send(InputCommand::Input {
+                msg: pointer("mousePressed", "left"),
+                active: active.clone(),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputCommand::Input {
+                msg: pointer("mouseReleased", "left"),
+                active: active.clone(),
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputCommand::Barrier { id: 8 })
+            .await
+            .unwrap();
+        assert_eq!(observed_rx.recv().await.unwrap(), "mousePressed");
+        inner.state.lock().expect("host state").tabs.remove("tab-a");
+        allow_tx.send(()).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), worker_events_rx.recv())
+                .await
+                .unwrap(),
+            Some(8)
+        );
+        assert!(
+            observed_rx.try_recv().is_err(),
+            "closed target must not receive queued release"
+        );
+        worker.abort();
+        let _ = &mut worker;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     #[allow(non_snake_case)]
     async fn USER_CONTROLLING_blocks_worker_input_until_user_returns_control() {
@@ -5345,6 +7062,8 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             doc_version: 1,
             refs: HashMap::new(),
             last_ref_seq: 0,
+            opener_id: None,
+            main_frame_id: None,
         };
         {
             let mut state = inner.state.lock().expect("host state");
@@ -5392,6 +7111,41 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             .json();
         assert_eq!(json["controller"], "agent");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn popup_adoption_only_accepts_top_level_pages() {
+        assert!(target_is_adoptable_page(&json!({
+            "type": "page",
+            "targetId": "t1",
+            "url": "https://example.test/"
+        })));
+        assert!(target_is_adoptable_page(&json!({
+            "type": "page",
+            "targetId": "blank",
+            "url": "about:blank"
+        })));
+        for info in [
+            json!({ "type": "iframe", "targetId": "i1", "url": "https://example.test/" }),
+            json!({ "type": "service_worker", "targetId": "w1", "url": "https://example.test/sw.js" }),
+            json!({ "type": "page", "subtype": "prerender", "targetId": "p1", "url": "https://example.test/" }),
+            json!({ "type": "page", "targetId": "d1", "url": "devtools://devtools/bundled/inspector.html" }),
+            json!({ "type": "page", "targetId": "c1", "url": "chrome://settings" }),
+            json!({ "type": "page", "targetId": "e1", "url": "edge://extensions" }),
+            json!({ "type": "page", "targetId": "a1", "url": "about:srcdoc" }),
+        ] {
+            assert!(!target_is_adoptable_page(&info), "{info}");
+        }
+        assert!(target_url_matches_hint("about:blank", "https://opened.test/"));
+        assert!(target_url_matches_hint("https://opened.test/", "about:blank"));
+        assert!(target_url_matches_hint(
+            "https://opened.test/",
+            "https://opened.test/"
+        ));
+        assert!(!target_url_matches_hint(
+            "https://a.test/",
+            "https://b.test/"
+        ));
     }
 
     #[test]
@@ -5537,6 +7291,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         ActiveSub {
             tab_id: "tab-1".into(),
             instance: InstanceKind::User,
+            owner: TabOwner::User,
             target_id: "target".into(),
             session_id: "session".into(),
             width: 800.0,

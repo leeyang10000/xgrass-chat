@@ -289,6 +289,44 @@
     return { width: w, height: h, dpr: d };
   }
 
+  /**
+   * Effective page content rectangle inside a WebRTC video element.
+   * The encoder emits a fixed 16:9 frame with `add-borders` preserving the
+   * browser viewport aspect, while CSS `object-fit: contain` letterboxes that
+   * frame inside the element. Exclude both bands so pointer/touch/wheel map to
+   * the real page content on non-16:9 viewports.
+   */
+  function effectiveVideoRect(elementRect, videoWidth, videoHeight, viewportWidth, viewportHeight) {
+    if (!elementRect || !(elementRect.width > 0) || !(elementRect.height > 0)) {
+      return { left: 0, top: 0, width: 0, height: 0 };
+    }
+    var vw = Number(videoWidth) > 0 ? Number(videoWidth) : 1280;
+    var vh = Number(videoHeight) > 0 ? Number(videoHeight) : 720;
+    var pw = Number(viewportWidth) > 0 ? Number(viewportWidth) : vw;
+    var ph = Number(viewportHeight) > 0 ? Number(viewportHeight) : vh;
+    var videoScale = Math.min(elementRect.width / vw, elementRect.height / vh);
+    var renderedWidth = vw * videoScale;
+    var renderedHeight = vh * videoScale;
+    var renderedLeft = elementRect.left + (elementRect.width - renderedWidth) / 2;
+    var renderedTop = elementRect.top + (elementRect.height - renderedHeight) / 2;
+    var contentScale = Math.min(renderedWidth / pw, renderedHeight / ph);
+    var width = pw * contentScale;
+    var height = ph * contentScale;
+    return {
+      left: renderedLeft + (renderedWidth - width) / 2,
+      top: renderedTop + (renderedHeight - height) / 2,
+      width: width,
+      height: height,
+    };
+  }
+
+  function subscriptionKey(tabId, viewport, quality) {
+    var vp = viewport || {};
+    return String(tabId || "") + "|" + Math.round(Number(vp.width) || 0) + "x" +
+      Math.round(Number(vp.height) || 0) + "@" + (Number(vp.dpr) || 1) + "|" +
+      normalizeQuality(quality);
+  }
+
   var BINARY_FRAME_VERSION = 1;
   var BINARY_FRAME_MAX_HEADER = 4096;
   var BINARY_FRAME_MAX_BYTES = 1024 * 1024;
@@ -454,6 +492,8 @@
     createWheelCoalescer: createWheelCoalescer,
     fitCanvasBox: fitCanvasBox,
     clampViewport: clampViewport,
+    effectiveVideoRect: effectiveVideoRect,
+    subscriptionKey: subscriptionKey,
     errorMessage: errorMessage,
     normalizeQuality: normalizeQuality,
     qualityPreset: qualityPreset,
