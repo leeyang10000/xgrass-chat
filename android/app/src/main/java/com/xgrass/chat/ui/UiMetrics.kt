@@ -124,6 +124,17 @@ object UiMetrics {
     const val composerMaxLinesMin: Int = 2
     const val composerMaxLinesMax: Int = 6
     const val composerMaxHeightFraction: Float = 0.4f
+    /** RN-parity chat composer panel (only the chat input references RN). */
+    const val composerPanelRadius: Float = 24f
+    const val composerPanelPaddingH: Float = 8f
+    const val composerPanelPaddingTop: Float = 8f
+    const val composerPanelPaddingBottom: Float = 6f
+    const val composerEditorPaddingH: Float = 10f
+    const val composerEditorPaddingV: Float = 8f
+    const val composerToolbarHeight: Float = 48f
+    const val composerToolbarIcon: Float = 48f
+    const val composerAttachmentChipRadius: Float = 12f
+    const val composerAttachmentMaxWidth: Float = 220f
 
     /** Settings. */
     const val settingsInset: Float = 16f

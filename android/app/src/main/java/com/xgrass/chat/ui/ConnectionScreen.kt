@@ -64,9 +64,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -355,6 +358,8 @@ private fun LoginView(
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val account by container.connections.account.collectAsState()
     var mode by rememberSaveable { mutableStateOf("login") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -373,6 +378,10 @@ private fun LoginView(
     var draftTestMessage by remember { mutableStateOf<String?>(null) }
     val busy = account.busy
     val shownError = error ?: account.error
+    val emailFocus = remember { FocusRequester() }
+    val passwordFocus = remember { FocusRequester() }
+    val inviteFocus = remember { FocusRequester() }
+    val serverFocus = remember { FocusRequester() }
 
     LaunchedEffect(account.notice) {
         val message = account.notice ?: return@LaunchedEffect
@@ -414,22 +423,28 @@ private fun LoginView(
         if (busy) return
         if (email.trim().isEmpty()) {
             error = "请输入邮箱"
+            runCatching { emailFocus.requestFocus() }
             return
         }
         if (password.isEmpty()) {
             error = "请输入密码"
+            runCatching { passwordFocus.requestFocus() }
             return
         }
         if (mode == "register" && invite.trim().isEmpty()) {
             error = "请输入邀请码"
+            runCatching { inviteFocus.requestFocus() }
             return
         }
         val serverErr = applyDraftIfNeeded()
         if (serverErr != null) {
             error = serverErr
+            runCatching { serverFocus.requestFocus() }
             return
         }
         error = null
+        focusManager.clearFocus()
+        keyboard?.hide()
         scope.launch {
             val result = if (mode == "register") {
                 container.connections.register(email, password, invite)
@@ -483,6 +498,9 @@ private fun LoginView(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Email,
+                imeAction = ImeAction.Next,
+                onImeAction = { passwordFocus.requestFocus() },
+                focusRequester = emailFocus,
             )
             Spacer(Modifier.height(10.dp))
             Text("密码", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
@@ -495,8 +513,11 @@ private fun LoginView(
                 showPassword = showPassword,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
-                imeAction = ImeAction.Done,
-                onImeAction = { submit() },
+                imeAction = if (mode == "register") ImeAction.Next else ImeAction.Done,
+                onImeAction = {
+                    if (mode == "register") inviteFocus.requestFocus() else submit()
+                },
+                focusRequester = passwordFocus,
                 trailing = {
                     PasswordToggle(
                         visible = showPassword,
@@ -517,6 +538,7 @@ private fun LoginView(
                     modifier = Modifier.fillMaxWidth(),
                     imeAction = ImeAction.Done,
                     onImeAction = { submit() },
+                    focusRequester = inviteFocus,
                 )
             }
             Spacer(Modifier.height(14.dp))
@@ -585,6 +607,8 @@ private fun LoginView(
                             enabled = !busy,
                             modifier = Modifier.fillMaxWidth(),
                             keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Done,
+                            focusRequester = serverFocus,
                         )
                         Spacer(Modifier.height(6.dp))
                         XButton(
@@ -1705,6 +1729,7 @@ private fun LanKeyDialog(
 ) {
     val c = LocalXColors.current
     val existing = dialog.target.isChange
+    val keyFocus = remember { FocusRequester() }
     val title = when {
         dialog.hint?.contains("更换") == true || dialog.hint?.contains("新的") == true -> "更换「${dialog.target.name}」的 API Key"
         existing -> "确认「${dialog.target.name}」"
@@ -1733,6 +1758,11 @@ private fun LanKeyDialog(
             enabled = !dialog.busy,
             modifier = Modifier.fillMaxWidth(),
             keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Go,
+            onImeAction = {
+                if (!dialog.busy && available && dialog.apiKey.isNotBlank()) onSubmit()
+            },
+            focusRequester = keyFocus,
             trailing = {
                 PasswordToggle(
                     visible = dialog.showKey,
@@ -1780,6 +1810,9 @@ private fun ManualNodeDialog(
     onSubmit: () -> Unit,
 ) {
     val c = LocalXColors.current
+    val nameFocus = remember { FocusRequester() }
+    val originFocus = remember { FocusRequester() }
+    val keyFocus = remember { FocusRequester() }
     XDialog(title = "手填直连", onDismiss = { if (!dialog.busy) onCancel() }) {
         Column {
             Text("名称", style = MaterialTheme.typography.bodySmall, color = c.muted)
@@ -1787,7 +1820,9 @@ private fun ManualNodeDialog(
             XTextField(
                 value = dialog.name, onValueChange = { onChange(dialog.copy(name = it, error = null)) },
                 placeholder = "书房电脑", enabled = !dialog.busy, modifier = Modifier.fillMaxWidth(),
-                onImeAction = { },
+                imeAction = ImeAction.Next,
+                onImeAction = { originFocus.requestFocus() },
+                focusRequester = nameFocus,
             )
             Spacer(Modifier.height(10.dp))
             Text("节点地址", style = MaterialTheme.typography.bodySmall, color = c.muted)
@@ -1796,6 +1831,9 @@ private fun ManualNodeDialog(
                 value = dialog.origin, onValueChange = { onChange(dialog.copy(origin = it, error = null)) },
                 placeholder = "https://node.example.com", enabled = !dialog.busy, modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Next,
+                onImeAction = { keyFocus.requestFocus() },
+                focusRequester = originFocus,
             )
             Spacer(Modifier.height(10.dp))
             Text("节点 Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
@@ -1804,6 +1842,9 @@ private fun ManualNodeDialog(
                 value = dialog.token, onValueChange = { onChange(dialog.copy(token = it, error = null)) },
                 placeholder = "xg_…", password = true, showPassword = dialog.showKey,
                 enabled = !dialog.busy, modifier = Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Go,
+                onImeAction = { if (!dialog.busy) onSubmit() },
+                focusRequester = keyFocus,
                 trailing = {
                     PasswordToggle(
                         visible = dialog.showKey,

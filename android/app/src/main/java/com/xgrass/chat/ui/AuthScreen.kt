@@ -39,6 +39,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -183,6 +185,7 @@ fun AuthContent(
                 enabled = !claimBusy,
                 modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done,
                 trailing = {
                     XInlineIconButton(
                         icon = if (showClaim) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
@@ -374,6 +377,8 @@ fun AuthContent(
     }
     if (addKeyOpen) {
         val created = createdKey
+        val addNameFocus = remember { FocusRequester() }
+        val addTokenFocus = remember { FocusRequester() }
         XDialog(
             title = if (created != null) "API Key 已创建" else "添加 API Key",
             onDismiss = { closeAddKeyDialog() },
@@ -387,6 +392,9 @@ fun AuthContent(
                     placeholder = "新 key",
                     enabled = !addKeyBusy,
                     modifier = Modifier.fillMaxWidth(),
+                    imeAction = ImeAction.Next,
+                    onImeAction = { addTokenFocus.requestFocus() },
+                    focusRequester = addNameFocus,
                 )
                 Spacer(Modifier.height(10.dp))
                 Text("API Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
@@ -400,6 +408,8 @@ fun AuthContent(
                     enabled = !addKeyBusy,
                     modifier = Modifier.fillMaxWidth(),
                     keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                    focusRequester = addTokenFocus,
                     trailing = {
                         XInlineIconButton(
                             icon = if (showAddKeyToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,

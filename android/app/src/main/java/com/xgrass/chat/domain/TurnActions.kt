@@ -1,5 +1,7 @@
 package com.xgrass.chat.domain
 
+import com.xgrass.chat.data.AssistantMetrics
+
 /**
  * Per-turn trailing metadata derived purely in the presentation layer.
  * The reducer/domain entries stay untouched; this only decides where the
@@ -15,6 +17,11 @@ data class TurnFooterTarget(
     val toolSteps: Int,
     /** Whether there is a process block (thinking or tools) worth toggling. */
     val hasProcess: Boolean,
+    /** Per-turn usage (history `usage`, live `context`, `done` fallback). */
+    val metrics: AssistantMetrics? = null,
+    /** Stable key of the assistant entry that owns the turn. */
+    val stopReason: String = "stop",
+    val error: String? = null,
 )
 
 /**
@@ -49,7 +56,11 @@ fun deriveTurnFooters(entries: List<ChatEntry>): Map<String, TurnFooterTarget> {
                     text = candidate.text,
                     durationMs = candidate.durationMs.coerceAtLeast(0L),
                     toolSteps = candidate.tools.count { it.name.isNotBlank() && it.name != "job" },
-                    hasProcess = candidate.thinking.isNotBlank() || candidate.tools.isNotEmpty(),
+                    hasProcess = candidate.thinking.isNotBlank() || candidate.tools.isNotEmpty() ||
+                        candidate.processSeqs.isNotEmpty(),
+                    metrics = candidate.metrics,
+                    stopReason = candidate.stopReason,
+                    error = candidate.error,
                 )
             }
         }

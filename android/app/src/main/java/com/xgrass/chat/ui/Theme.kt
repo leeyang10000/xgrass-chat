@@ -5,14 +5,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -51,7 +54,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.PlatformTextStyle
@@ -423,13 +437,25 @@ fun XTextField(
     enabled: Boolean = true,
     singleLine: Boolean = true,
     keyboardType: KeyboardType = KeyboardType.Text,
-    imeAction: ImeAction = ImeAction.Done,
+    /** Null picks Done for single-line and Default (Enter = newline) for multi-line. */
+    imeAction: ImeAction? = null,
+    /**
+     * Business action for the keyboard Done/Go/Search/Send key on single-line
+     * fields. When null the default is to clear focus and hide the keyboard.
+     * Multi-line fields always keep Enter as newline and never fire this.
+     */
     onImeAction: (() -> Unit)? = null,
+    focusRequester: FocusRequester? = null,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
     minHeight: Dp = 48.dp,
     textStyle: TextStyle? = null,
     error: Boolean = false,
 ) {
     val c = LocalXColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
+    val bringIntoView = remember { BringIntoViewRequester() }
     var focused by remember { mutableStateOf(false) }
     val style = textStyle ?: MaterialTheme.typography.bodyMedium
     val shape = RoundedCornerShape(UiRadius.md)
@@ -439,6 +465,23 @@ fun XTextField(
         !enabled -> c.border
         else -> c.borderStrong
     }
+    // Multi-line fields always keep Enter as a newline, never a submit action.
+    val resolvedIme = if (!singleLine) ImeAction.Default else imeAction ?: ImeAction.Done
+    fun finishWithoutAction() {
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
+    val keyboardActions = if (!singleLine) {
+        KeyboardActions()
+    } else {
+        KeyboardActions(
+            onDone = { if (onImeAction != null) onImeAction() else finishWithoutAction() },
+            onGo = { if (onImeAction != null) onImeAction() else finishWithoutAction() },
+            onSearch = { if (onImeAction != null) onImeAction() else finishWithoutAction() },
+            onSend = { if (onImeAction != null) onImeAction() else finishWithoutAction() },
+            onNext = { if (onImeAction != null) onImeAction() else finishWithoutAction() },
+        )
+    }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -447,13 +490,29 @@ fun XTextField(
         textStyle = style.copy(color = if (enabled) c.text else c.tertiary),
         cursorBrush = SolidColor(c.blue),
         visualTransformation = if (password && !showPassword) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (password && !showPassword) KeyboardType.Password else keyboardType, imeAction = imeAction),
-        keyboardActions = KeyboardActions(onDone = { onImeAction?.invoke() }, onSend = { onImeAction?.invoke() }, onGo = { onImeAction?.invoke() }),
-        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (password && !showPassword) KeyboardType.Password else keyboardType,
+            imeAction = resolvedIme,
+        ),
+        keyboardActions = keyboardActions,
+        modifier = modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { state ->
+                focused = state.isFocused
+                onFocusChanged?.invoke(state.isFocused)
+                if (state.isFocused) {
+                    scope.launch {
+                        withFrameNanos { }
+                        delay(120)
+                        runCatching { bringIntoView.bringIntoView() }
+                    }
+                }
+            },
         decorationBox = { inner ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .bringIntoViewRequester(bringIntoView)
                     .heightIn(min = minHeight)
                     .background(if (enabled) c.surface else c.bgSoft, shape)
                     .border(if (focused && enabled) 1.dp else UiRadius.hairline, edge, shape)
@@ -470,6 +529,19 @@ fun XTextField(
             }
         },
     )
+}
+
+/** Hide the IME on the first system/gesture back; leave page/dialog handlers for the next press. */
+@Composable
+fun KeyboardBackPolicy() {
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    BackHandler(enabled = imeVisible) {
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
 }
 
 @Composable

@@ -1,4 +1,7 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:OptIn(
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+)
 
 package com.xgrass.chat.ui
 
@@ -14,6 +17,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,23 +29,31 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,10 +61,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,9 +82,11 @@ import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.ui.components.ApprovalCardView
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
+import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatTimeline
+import com.xgrass.chat.ui.components.LocalChatCodeBlockState
+import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
-import com.xgrass.chat.ui.components.ContextIndicator
 import com.xgrass.chat.ui.components.EmptyChatState
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
@@ -77,8 +97,12 @@ import com.xgrass.chat.ui.components.NoticeTone
 import com.xgrass.chat.ui.components.XStatusPane
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 @Composable
 fun ChatScreen(
@@ -98,13 +122,31 @@ fun ChatScreen(
     val en = locale == "en"
     fun L(zh: String, enText: String) = if (en) enText else zh
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val session by container.nodeManager.info.collectAsState()
     val chat by container.chatController.stateFlow.collectAsState()
-    val listState = rememberLazyListState()
+    // Render cache covers the previous, current and next message viewport (three screens).
+    val listState = rememberLazyListState(
+        cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f),
+    )
+    val density = LocalDensity.current
+    val chatState = rememberUpdatedState(chat)
+    val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
+    val codeBlockState = remember(session?.generation) { ChatCodeBlockState() }
+    LaunchedEffect(defaultCollapsed) { codeBlockState.defaultCollapsed = defaultCollapsed }
+    DisposableEffect(session?.generation) {
+        MarkdownRenderCache.clear()
+        onDispose { MarkdownRenderCache.clear() }
+    }
 
     var taskPanelExpanded by remember { mutableStateOf(true) }
     var attachError by remember { mutableStateOf<String?>(null) }
+    var followBottom by remember { mutableStateOf(true) }
+    var showBackToBottom by remember { mutableStateOf(false) }
+    var nearTop by remember { mutableStateOf(false) }
+    var olderWarmed by remember(session?.generation) { mutableStateOf(false) }
 
     LaunchedEffect(chat.notice) {
         val message = chat.notice ?: return@LaunchedEffect
@@ -147,36 +189,120 @@ fun ChatScreen(
         }
     }
 
-    val lastKey = chat.entries.lastOrNull()?.let { entry ->
-        when (entry) {
-            is com.xgrass.chat.domain.AssistantEntry ->
-                "${entry.id}:${entry.text.length}:${entry.thinking.length}:${entry.tools.size}:${entry.tools.sumOf { it.content.length }}"
-            else -> entry.id
-        }
-    } ?: ""
     val scrolledUnder by remember {
         derivedStateOf {
             listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
         }
     }
 
-    // Follow streaming only while the reader is already at the bottom; scrolling
-    // up during generation must not be yanked back.
-    LaunchedEffect(chat.entries.size, lastKey) {
-        if (chat.entries.isEmpty()) return@LaunchedEffect
-        val olderOffset = if (chat.hasMore || chat.loadingOlder) 1 else 0
-        val targetLast = chat.entries.lastIndex + olderOffset
-        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-        val nearBottom = lastVisible == null || lastVisible >= targetLast - 1
-        if (nearBottom) {
-            val lastIndex = chat.entries.lastIndex + olderOffset
+    suspend fun alignLastEnd() {
+        val count = chatState.value.entries.size
+        if (count == 0) return
+        val lastIndex = count - 1
+        val before = listState.layoutInfo
+        if (before.visibleItemsInfo.lastOrNull()?.index != lastIndex) {
             listState.scrollToItem(lastIndex)
             withFrameNanos { }
+        }
+        val info = listState.layoutInfo
+        val lastVisibleInfo = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
+        val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size - info.viewportEndOffset
+        if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
+    }
+
+    // Observe the real viewport: drag up pauses follow, reaching the bottom resumes it.
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(listState, dragging) {
+        snapshotFlow {
             val info = listState.layoutInfo
-            val lastVisibleInfo = info.visibleItemsInfo.lastOrNull { it.index == lastIndex }
-            if (lastVisibleInfo != null) {
-                val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size - info.viewportEndOffset
-                if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
+            val lastIndex = info.totalItemsCount - 1
+            val last = info.visibleItemsInfo.lastOrNull()
+            val distance = when {
+                lastIndex < 0 -> 0
+                last == null -> Int.MAX_VALUE
+                else -> (last.offset + last.size - info.viewportEndOffset).coerceAtLeast(0)
+            }
+            val firstIndex = info.visibleItemsInfo.firstOrNull()?.index ?: -1
+            Triple(distance, firstIndex, info.visibleItemsInfo.size)
+        }.collect { (distance, firstIndex, _) ->
+            val thresholdPx = with(density) { 4.dp.toPx() }
+            val arrowPx = with(density) { 140.dp.toPx() }
+            val atBottom = distance <= thresholdPx
+            if (atBottom) {
+                followBottom = true
+                showBackToBottom = false
+            } else if (dragging || !followBottom) {
+                if (dragging) followBottom = false
+                showBackToBottom = !followBottom && distance >= arrowPx
+            }
+            nearTop = firstIndex <= 1
+        }
+    }
+
+    // Frame-coalesced follow: conflate streaming updates and align once per frame.
+    LaunchedEffect(listState, followBottom) {
+        if (!followBottom) return@LaunchedEffect
+        snapshotFlow {
+            val entries = chatState.value.entries
+            val last = entries.lastOrNull()
+            val version = when (last) {
+                is com.xgrass.chat.domain.AssistantEntry ->
+                    "${last.id}:${last.text.length}:${last.thinking.length}:${last.tools.size}:${last.tools.sumOf { it.content.length }}:${last.taskCards.size}:${last.processPending}"
+                else -> last?.id
+            }
+            entries.size to version
+        }.conflate().collect {
+            withFrameNanos { }
+            alignLastEnd()
+        }
+    }
+
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    LaunchedEffect(imeVisible, followBottom) {
+        if (followBottom && chatState.value.entries.isNotEmpty()) {
+            withFrameNanos { }
+            alignLastEnd()
+        }
+    }
+
+    // Warm one extra history page after the first paint, matching desktop.
+    LaunchedEffect(session?.generation, chat.hasMore, chat.loadingHistory, chat.loadingOlder, chat.historyError, chat.entries.size) {
+        if (olderWarmed) return@LaunchedEffect
+        if (chat.loadingHistory || chat.loadingOlder || chat.historyError != null) return@LaunchedEffect
+        if (chat.hasMore && chat.beforeSeq != null && chat.entries.isNotEmpty()) {
+            olderWarmed = true
+            container.chatController.loadOlder()
+        }
+    }
+
+    // Auto-prefetch when the reader is within two message viewports of the
+    // loaded top. Stops on no-more/error; retry stays explicit.
+    val measuredHeights = remember { LinkedHashMap<String, Int>() }
+    LaunchedEffect(listState, chat.hasMore, chat.loadingOlder, chat.historyError, chat.beforeSeq, chat.entries.size) {
+        if (!chat.hasMore || chat.loadingOlder || chat.historyError != null || chat.beforeSeq == null) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val entries = chatState.value.entries
+            var visibleSum = 0
+            for (item in info.visibleItemsInfo) {
+                visibleSum += item.size
+                entries.getOrNull(item.index)?.id?.let { key ->
+                    measuredHeights[key] = item.size
+                    if (measuredHeights.size > 320) measuredHeights.remove(measuredHeights.keys.first())
+                }
+            }
+            val first = info.visibleItemsInfo.firstOrNull()
+            val firstIndex = first?.index ?: 0
+            val viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+            val average = if (measuredHeights.isNotEmpty()) measuredHeights.values.average().toFloat()
+            else if (info.visibleItemsInfo.isNotEmpty()) visibleSum.toFloat() / info.visibleItemsInfo.size
+            else viewport / 4f
+            val offsetAbove = if (first != null) (first.offset - info.viewportStartOffset).coerceAtLeast(0) else 0
+            val remaining = firstIndex * average + offsetAbove
+            remaining < viewport * 2f
+        }.distinctUntilChanged().collect { withinBuffer ->
+            if (withinBuffer && chatState.value.hasMore && !chatState.value.loadingOlder && chatState.value.historyError == null) {
+                container.chatController.loadOlder()
             }
         }
     }
@@ -209,7 +335,17 @@ fun ChatScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = {
+                    focusManager.clearFocus()
+                    keyboard?.hide()
+                })
+            },
+    ) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -257,21 +393,74 @@ fun ChatScreen(
                         EmptyChatState(
                             onSuggestion = { text ->
                                 container.chatController.updateDraft(text)
-                                container.chatController.sendCurrentDraft()
+                                if (container.chatController.sendCurrentDraft()) {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                }
                             },
                         )
                     }
                     else -> {
+                        CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
                         ChatTimeline(
                             entries = chat.entries,
                             chat = chat,
                             listState = listState,
-                            hasMore = chat.hasMore,
-                            loadingOlder = chat.loadingOlder,
-                            onLoadOlder = { container.chatController.loadOlder() },
                             onOpenTask = onOpenTask,
                             onOpenPreview = onOpenPreview,
+                            onOpenApp = { key -> container.appsController.openApp(key) },
                         )
+                        }
+                        if (chat.loadingOlder && nearTop) {
+                            Box(
+                                Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
+                                    .background(c.surface, RoundedCornerShape(UiRadius.pill))
+                                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    L("正在加载更早消息…", "Loading earlier messages…"),
+                                    color = c.tertiary,
+                                    style = XType.caption(),
+                                )
+                            }
+                        } else if (chat.historyError != null && nearTop && chat.hasMore) {
+                            Box(
+                                Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
+                                    .background(c.surface, RoundedCornerShape(UiRadius.pill))
+                                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
+                                    .clickable { container.chatController.loadOlder() }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Text(
+                                    L("加载失败 · 点击重试", "Load failed · Tap to retry"),
+                                    color = c.blue,
+                                    style = XType.caption(),
+                                )
+                            }
+                        }
+                        if (showBackToBottom) {
+                            Box(
+                                Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
+                                    .size(44.dp)
+                                    .shadow(3.dp, CircleShape, clip = false)
+                                    .background(c.surface, CircleShape)
+                                    .border(UiRadius.hairline, c.borderStrong, CircleShape)
+                                    .clickable {
+                                        followBottom = true
+                                        showBackToBottom = false
+                                        scope.launch { alignLastEnd() }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Outlined.ArrowDownward,
+                                    contentDescription = L("回到底部", "Back to bottom"),
+                                    tint = c.secondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -381,13 +570,6 @@ fun ChatScreen(
                             },
                             onOpenPreview = onOpenPreview,
                         )
-                    }
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ContextIndicator(percent = chat.contextPercent, en = en)
                     }
                 }
             }

@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -233,6 +234,7 @@ fun AppsLaunchpadScreen(
                 onValueChange = { query = it },
                 placeholder = L("搜索应用…", "Search apps…"),
                 modifier = Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Search,
             )
             Spacer(Modifier.height(8.dp))
             Row(

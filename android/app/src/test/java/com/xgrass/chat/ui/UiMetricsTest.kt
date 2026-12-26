@@ -66,7 +66,10 @@ class UiMetricsTest {
     fun composerRadiiAndSharedDimensionsAreFrozen() {
         assertEquals(28f, UiMetrics.composerRadius)
         assertEquals(20f, UiMetrics.composerRadiusFocusedFooter)
+        assertEquals(24f, UiMetrics.composerPanelRadius)
         assertEquals(696f, UiMetrics.composerMaxWidth)
+        assertEquals(48f, UiMetrics.composerInputMinHeight)
+        assertEquals(48f, UiMetrics.composerToolbarHeight)
         assertEquals(720f, UiMetrics.readingMaxWidth)
         assertEquals(0.82f, UiMetrics.userBubbleMaxFraction)
         assertEquals(20f, UiMetrics.userBubbleRadius)

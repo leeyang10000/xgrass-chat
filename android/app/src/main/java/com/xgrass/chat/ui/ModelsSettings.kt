@@ -37,7 +37,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -480,6 +483,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             XTextField(
                 value = working, onValueChange = { working = it }, placeholder = "/workspace",
                 enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Done,
             )
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -510,6 +514,18 @@ private fun ProviderEditorPage(
 ) {
     val c = LocalXColors.current
     var confirmDiscard by remember { mutableStateOf(false) }
+    val nameFocus = remember { FocusRequester() }
+    val baseFocus = remember { FocusRequester() }
+    val keyFocus = remember { FocusRequester() }
+    val modelFocuses = remember { mutableListOf<Pair<FocusRequester, FocusRequester>>() }
+    modelFocuses.clear()
+    for (focusIndex in form.models.indices) {
+        androidx.compose.runtime.key(focusIndex) {
+            val idFocus = remember { FocusRequester() }
+            val ctxFocus = remember { FocusRequester() }
+            modelFocuses.add(idFocus to ctxFocus)
+        }
+    }
     val initial = remember(form.id) {
         form.copy(saving = false, fetching = false, error = null, envStatus = emptyMap(), apiKey = "")
     }
@@ -551,6 +567,9 @@ private fun ProviderEditorPage(
             XTextField(
                 value = form.displayName, onValueChange = { onChange(form.copy(displayName = it, error = null)) },
                 placeholder = "DeepSeek", enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Next,
+                onImeAction = { baseFocus.requestFocus() },
+                focusRequester = nameFocus,
             )
             Spacer(Modifier.height(12.dp))
             FieldLabel("接口地址")
@@ -558,6 +577,9 @@ private fun ProviderEditorPage(
                 value = form.baseUrl, onValueChange = { onChange(form.copy(baseUrl = it, error = null)) },
                 placeholder = "https://api.example.com", enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Next,
+                onImeAction = { keyFocus.requestFocus() },
+                focusRequester = baseFocus,
             )
             Spacer(Modifier.height(12.dp))
             FieldLabel("API Key", if (form.hasSavedKey) "已配置密钥，留空保持不变" else "尚未配置密钥")
@@ -565,6 +587,11 @@ private fun ProviderEditorPage(
                 value = form.apiKey, onValueChange = { onChange(form.copy(apiKey = it, error = null)) },
                 placeholder = if (form.hasSavedKey) "已配置，留空不变" else "输入 API Key",
                 password = true, enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+                imeAction = if (form.models.isEmpty()) ImeAction.Done else ImeAction.Next,
+                onImeAction = if (form.models.isEmpty()) null else {
+                    { modelFocuses.getOrNull(0)?.first?.requestFocus() }
+                },
+                focusRequester = keyFocus,
             )
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -577,6 +604,9 @@ private fun ProviderEditorPage(
             }
             Spacer(Modifier.height(4.dp))
             for ((index, model) in form.models.withIndex()) {
+                val idFocus = modelFocuses.getOrNull(index)?.first
+                val ctxFocus = modelFocuses.getOrNull(index)?.second
+                val isLastModel = index == form.models.lastIndex
                 Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     XTextField(
                         value = model.id,
@@ -586,6 +616,9 @@ private fun ProviderEditorPage(
                             onChange(form.copy(models = next, error = null))
                         },
                         placeholder = "模型 ID", enabled = !form.saving, modifier = Modifier.weight(1f),
+                        imeAction = ImeAction.Next,
+                        onImeAction = { ctxFocus?.requestFocus() },
+                        focusRequester = idFocus,
                     )
                     Spacer(Modifier.width(6.dp))
                     XTextField(
@@ -597,6 +630,11 @@ private fun ProviderEditorPage(
                         },
                         placeholder = "上下文", enabled = !form.saving, modifier = Modifier.width(82.dp),
                         keyboardType = KeyboardType.Number,
+                        imeAction = if (isLastModel) ImeAction.Done else ImeAction.Next,
+                        onImeAction = if (isLastModel) null else {
+                            { modelFocuses.getOrNull(index + 1)?.first?.requestFocus() }
+                        },
+                        focusRequester = ctxFocus,
                     )
                     Box(Modifier.size(48.dp).clickable(enabled = !form.saving) {
                         onChange(form.copy(models = form.models.toMutableList().also { it.removeAt(index) }))

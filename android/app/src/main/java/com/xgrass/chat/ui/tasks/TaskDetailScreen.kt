@@ -138,6 +138,10 @@ fun TaskDetailScreen(
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp)) {
                     if (state.error != null) {
                         ErrorBanner(state.error, Modifier.padding(bottom = 8.dp))
+                        if (!state.notFound && !state.forbidden) {
+                            XButton("重试加载大纲", onClick = { controller.retry() }, primary = false, enabled = !state.loading)
+                            Spacer(Modifier.height(8.dp))
+                        }
                     }
                     // Metadata
                     Column(
@@ -241,9 +245,14 @@ fun TaskDetailScreen(
                         Text("暂无执行记录", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 10.dp))
                     } else {
                         for (entry in state.entries) {
+                            val assistant = entry as? AssistantEntry
                             TaskEntryView(
                                 entry = entry,
                                 onOpenPreview = onOpenPreview,
+                                loadingProcess = state.loadingProcess,
+                                processErrors = state.processErrors,
+                                onRevealProcess = { assistant?.let { controller.revealProcess(it) } },
+                                onRetryProcess = { seq -> assistant?.let { controller.retryProcess(it, seq) } },
                             )
                             Spacer(Modifier.height(8.dp))
                         }
@@ -331,7 +340,14 @@ private fun MetaRow(label: String, value: String) {
 }
 
 @Composable
-private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> Unit) {
+private fun TaskEntryView(
+    entry: ChatEntry,
+    onOpenPreview: (PreviewRequest) -> Unit,
+    loadingProcess: Set<Int> = emptySet(),
+    processErrors: Map<Int, String> = emptyMap(),
+    onRevealProcess: () -> Unit = {},
+    onRetryProcess: (Int) -> Unit = {},
+) {
     val c = LocalXColors.current
     when (entry) {
         is UserEntry -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -352,13 +368,19 @@ private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> U
         is AssistantEntry -> {
             var toggled by remember(entry.id) { mutableStateOf<Boolean?>(null) }
             val expanded = toggled ?: entry.live
+            val processSeqs = entry.processSeqs
+            val hasProcess = entry.thinking.isNotBlank() || entry.tools.isNotEmpty() ||
+                processSeqs.isNotEmpty() || entry.processPending
+            LaunchedEffect(expanded, processSeqs, entry.processPending) {
+                if (expanded && entry.processPending && processSeqs.isNotEmpty()) onRevealProcess()
+            }
             Column(Modifier.fillMaxWidth()) {
-                val hasProcess = entry.thinking.isNotBlank() || entry.tools.isNotEmpty()
                 if (hasProcess) {
                     val summary = listOf(
                         if (entry.thinking.isNotBlank()) (if (entry.thinkingRunning) "正在思考" else "已思考") else "",
                         if (entry.tools.isNotEmpty()) (if (entry.tools.any { it.running }) "正在执行 ${entry.tools.size} 个步骤" else "已查看 ${entry.tools.size} 个步骤") else "",
-                    ).filter { it.isNotBlank() }.joinToString(" · ")
+                        entry.processSummary,
+                    ).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "工作步骤" }
                     Row(
                         Modifier.fillMaxWidth().clickable { toggled = !expanded }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -377,6 +399,24 @@ private fun TaskEntryView(entry: ChatEntry, onOpenPreview: (PreviewRequest) -> U
                             Text(entry.thinking, color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 14.dp, bottom = 4.dp))
                         }
                         for (tool in entry.tools) Box(Modifier.padding(start = 8.dp)) { ToolRow(tool) }
+                        for (seq in processSeqs) {
+                            val loading = seq in loadingProcess
+                            val failure = processErrors[seq]
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 14.dp, top = 2.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                when {
+                                    loading -> Text("正在加载过程…", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                                    failure != null -> {
+                                        Text("过程加载失败：$failure", color = c.red, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                        Spacer(Modifier.width(8.dp))
+                                        XButton("重试", onClick = { onRetryProcess(seq) }, primary = false)
+                                    }
+                                    else -> Text("待展开加载", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
                     }
                 }
                 if (entry.text.isNotBlank()) {

@@ -35,10 +35,14 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,11 +50,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import com.xgrass.chat.ui.LocalAppLocale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,12 +92,51 @@ import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import io.noties.markwon.ext.tables.TableTheme
 import io.noties.markwon.ext.tasklist.TaskListPlugin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 
-internal class MarkdownRenderer(
+class MarkdownRenderer(
     val markwon: Markwon,
     val plugin: MarkdownPreviewPlugin,
-)
+    val styleKey: String,
+    val version: androidx.compose.runtime.MutableIntState,
+) {
+    val renderLock = Any()
+}
+
+/** Byte-bounded LRU of immutable Markwon-rendered char sequences shared by chat transcripts. */
+internal object MarkdownRenderCache {
+    private class Entry(val value: CharSequence, val bytes: Int)
+    private val map = object : LinkedHashMap<String, Entry>(64, 0.75f, true) {}
+    private var bytes = 0L
+    private const val MAX_BYTES = 4L * 1024 * 1024
+
+    @Synchronized
+    fun get(key: String): CharSequence? = map[key]?.value
+
+    @Synchronized
+    fun put(key: String, value: CharSequence) {
+        val estimate = value.length * 2L + 128L
+        map[key] = Entry(value, estimate.toInt())
+        bytes += estimate
+        val iterator = map.entries.iterator()
+        while (bytes > MAX_BYTES && iterator.hasNext()) {
+            val entry = iterator.next()
+            bytes -= entry.value.bytes
+            iterator.remove()
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        bytes = 0
+    }
+}
 
 @Composable
 internal fun rememberMarkwon(): MarkdownRenderer {
@@ -105,6 +151,11 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     val defaultCollapsed by collapsedFlow.collectAsState()
     val openPreview = LocalOpenPreview.current
     val expansionState = remember(defaultCollapsed) { MarkdownPreviewState(defaultCollapsed) }
+    val version = remember(expansionState) { androidx.compose.runtime.mutableIntStateOf(0) }
+    val styleKey = listOf(
+        colors.dark, colors.blue, colors.text, colors.codeBg, colors.border, colors.borderStrong,
+        colors.tertiary, colors.surfaceStrong, colors.bgSoft, defaultCollapsed,
+    ).joinToString("|")
     return remember(
         nodeManager, openPreview, defaultCollapsed, context, expansionState,
         colors.dark, colors.blue, colors.text, colors.codeBg, colors.border, colors.borderStrong,
@@ -154,16 +205,46 @@ internal fun rememberMarkwon(): MarkdownRenderer {
             blockRadiusPx = 14f * context.resources.displayMetrics.density,
             state = expansionState,
         )
+        previewPlugin.onStateChanged = { version.intValue += 1 }
         builder.usePlugin(previewPlugin)
-        MarkdownRenderer(builder.build(), previewPlugin)
+        MarkdownRenderer(builder.build(), previewPlugin, styleKey, version)
     }
 }
 
 @Composable
-fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolean = true) {
-    val renderer = rememberMarkwon()
+fun MarkdownText(
+    text: String,
+    modifier: Modifier = Modifier,
+    selectable: Boolean = true,
+    renderer: MarkdownRenderer? = null,
+) {
+    val activeRenderer = renderer ?: rememberMarkwon()
     val colors = LocalXColors.current
     val spSize = MaterialTheme.typography.bodyLarge.fontSize.value
+    val version = activeRenderer.version.intValue
+    val initialKey = "${activeRenderer.styleKey}|$spSize|$selectable|$version|$text"
+    var rendered by remember(activeRenderer) { mutableStateOf<CharSequence?>(MarkdownRenderCache.get(initialKey)) }
+    val textState = androidx.compose.runtime.rememberUpdatedState(text)
+    val versionState = androidx.compose.runtime.rememberUpdatedState(version)
+    LaunchedEffect(activeRenderer, spSize, selectable) {
+        snapshotFlow { textState.value to versionState.value }
+            .conflate()
+            .collectLatest { (currentText, currentVersion) ->
+                val key = "${activeRenderer.styleKey}|$spSize|$selectable|$currentVersion|$currentText"
+                val cached = MarkdownRenderCache.get(key)
+                if (cached != null) {
+                    rendered = cached
+                    return@collectLatest
+                }
+                // Debounce a burst of streaming deltas by one frame before parsing.
+                kotlinx.coroutines.delay(8)
+                val prepared = withContext(Dispatchers.Default) {
+                    synchronized(activeRenderer.renderLock) { activeRenderer.markwon.toMarkdown(currentText) }
+                }
+                MarkdownRenderCache.put(key, prepared)
+                rendered = prepared
+            }
+    }
     val content: @Composable () -> Unit = {
         AndroidView(
             modifier = modifier.fillMaxWidth(),
@@ -179,16 +260,17 @@ fun MarkdownText(text: String, modifier: Modifier = Modifier, selectable: Boolea
                 }
             },
             update = { tv ->
-                tv.setTextIsSelectable(selectable)
+                if (tv.isTextSelectable != selectable) tv.setTextIsSelectable(selectable)
                 tv.setTextColor(colors.text.toArgb())
                 tv.setLinkTextColor(colors.blue.toArgb())
                 tv.setLineSpacing(0f, 1f)
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
                 applyLineHeight(tv, 1.65f)
-                renderer.plugin.onRedraw = {
-                    renderer.markwon.setMarkdown(tv, text)
+                val value = rendered
+                if (value != null && tv.tag !== value) {
+                    tv.tag = value
+                    tv.text = value
                 }
-                renderer.markwon.setMarkdown(tv, text)
             },
         )
     }
@@ -421,42 +503,211 @@ fun ReminderCard(
     prompt: String,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    chatStyle: Boolean = false,
 ) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
     val time = remember(occurrenceAt) {
         occurrenceAt?.let {
             java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it))
         } ?: ""
     }
+    if (!chatStyle) {
+        Column(
+            modifier
+                .fillMaxWidth()
+                .background(c.surface, RoundedCornerShape(UiRadius.md))
+                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+                .padding(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .background(c.amber.copy(alpha = 0.12f), RoundedCornerShape(UiRadius.xs))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text("提醒 · 已触发", color = c.amber, style = XType.micro(), fontWeight = FontWeight.Medium)
+                }
+                Spacer(Modifier.weight(1f))
+                if (time.isNotEmpty()) Text(time, color = c.tertiary, style = XType.micro())
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(schedule.title.ifEmpty { "自动提醒" }, style = XType.title16(), color = c.text)
+            val detail = listOf(schedule.frequency, schedule.timeZone).filter { it.isNotBlank() }.joinToString(" · ")
+            if (detail.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(detail, color = c.tertiary, style = XType.caption())
+            }
+            if (prompt.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(prompt, color = c.text, style = XType.body(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        return
+    }
+    var expanded by remember { mutableStateOf(false) }
+    val triggered = occurrenceAt != null
+    val shape = RoundedCornerShape(UiRadius.md)
     Column(
         modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
-            .padding(14.dp),
+            .background(c.surface, shape)
+            .border(UiRadius.hairline, if (triggered) c.blueBorder else c.border, shape),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { if (onClick != null) onClick() else expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(
                 Modifier
-                    .background(c.amber.copy(alpha = 0.12f), RoundedCornerShape(UiRadius.xs))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .size(34.dp)
+                    .background(c.blueSoft, RoundedCornerShape(UiRadius.sm))
+                    .border(UiRadius.hairline, c.blueBorder, RoundedCornerShape(UiRadius.sm)),
+                contentAlignment = Alignment.Center,
             ) {
-                Text("提醒 · 已触发", color = c.amber, style = XType.micro(), fontWeight = FontWeight.Medium)
+                Icon(Icons.Outlined.Schedule, contentDescription = null, tint = c.blue, modifier = Modifier.size(18.dp))
             }
-            Spacer(Modifier.weight(1f))
-            if (time.isNotEmpty()) Text(time, color = c.tertiary, style = XType.micro())
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                if (triggered) {
+                    Text(
+                        if (en) "Reminder · triggered" else "提醒 · 已触发",
+                        color = c.blue,
+                        style = XType.micro(),
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Text(
+                    schedule.title.ifEmpty { if (en) "Reminder" else "自动提醒" },
+                    style = XType.base(14f, 1.4f, FontWeight.SemiBold),
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val detail = listOf(
+                    if (triggered && time.isNotEmpty()) "$time" else schedule.frequency,
+                    schedule.timeZone,
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+                if (detail.isNotBlank()) {
+                    Text(detail, color = c.tertiary, style = XType.caption(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onClick == null) {
+                CardOpenPill(
+                    label = if (expanded) (if (en) "Close" else "收起") else (if (en) "Details" else "详情"),
+                    onClick = { expanded = !expanded },
+                )
+            }
         }
-        Spacer(Modifier.height(6.dp))
-        Text(schedule.title.ifEmpty { "自动提醒" }, style = XType.title16(), color = c.text)
-        val detail = listOf(schedule.frequency, schedule.timeZone).filter { it.isNotBlank() }.joinToString(" · ")
-        if (detail.isNotBlank()) {
+        if (expanded && onClick == null) {
+            Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
+                ReminderDetailRow(if (en) "Next" else "下次", schedule.nextAt?.let { formatScheduleTime(it) } ?: "—")
+                if (schedule.rrule.isNotBlank()) ReminderDetailRow(if (en) "Rule" else "规则", schedule.rrule)
+                if (prompt.isNotBlank()) ReminderDetailRow(if (en) "Prompt" else "内容", prompt)
+                if (schedule.timeZone.isNotBlank()) ReminderDetailRow(if (en) "Time zone" else "时区", schedule.timeZone)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReminderDetailRow(label: String, value: String) {
+    val c = LocalXColors.current
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Text(label, color = c.tertiary, style = XType.caption(), modifier = Modifier.width(64.dp))
+        Text(value, color = c.text, style = XType.body(), modifier = Modifier.weight(1f))
+    }
+}
+
+private fun formatScheduleTime(at: Long): String =
+    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(at))
+
+@Composable
+private fun CardOpenPill(label: String, onClick: () -> Unit) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.pill)
+    Box(
+        Modifier
+            .heightIn(min = 27.dp)
+            .clip(shape)
+            .border(UiRadius.hairline, c.borderStrong, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = c.secondary, style = XType.base(11.5f, 1.35f, FontWeight.Medium), maxLines = 1)
+    }
+}
+
+@Composable
+private fun ChatFileCardRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    iconTint: Color,
+    iconBackground: Color,
+    title: String,
+    meta: String,
+    actionLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    action: (@Composable () -> Unit)? = null,
+) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.md)
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .background(c.surface, shape)
+            .border(UiRadius.hairline, c.border, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(40.dp)
+                .background(iconBackground, RoundedCornerShape(UiRadius.sm))
+                .border(UiRadius.hairline, iconTint.copy(alpha = 0.16f), RoundedCornerShape(UiRadius.sm)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                color = c.text,
+                style = XType.base(13.5f, 1.35f, FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.height(2.dp))
-            Text(detail, color = c.tertiary, style = XType.caption())
+            Text(
+                meta,
+                color = c.tertiary,
+                style = XType.base(11.5f, 1.35f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
-        if (prompt.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(prompt, color = c.text, style = XType.body(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.width(8.dp))
+        if (action != null) action() else {
+            val cLocal = LocalXColors.current
+            Box(
+                Modifier
+                    .heightIn(min = 27.dp)
+                    .clip(RoundedCornerShape(UiRadius.pill))
+                    .border(UiRadius.hairline, cLocal.borderStrong, RoundedCornerShape(UiRadius.pill))
+                    .padding(horizontal = 11.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(actionLabel, color = cLocal.secondary, style = XType.base(11.5f, 1.35f, FontWeight.Medium), maxLines = 1)
+            }
         }
     }
 }
@@ -499,43 +750,33 @@ fun formatSize(bytes: Long): String = when {
 @Composable
 fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
     val c = LocalXColors.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .clickable { onClick(card.taskId) }
-            .padding(14.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "#${card.taskId} ${card.task}",
-                style = XType.base(14f, 1.45f, FontWeight.Medium),
-                color = c.text,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
-            TaskStatusPill(card.status)
-        }
-        if (card.subAgentName.isNotBlank() || card.className.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    listOf(card.subAgentName, card.className).filter { it.isNotBlank() }.joinToString(" · "),
-                    color = c.tertiary,
-                    style = XType.caption(),
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
-            }
-        }
+    val en = LocalAppLocale.current == "en"
+    val status = card.status
+    val tint = when (status) {
+        "failed", "interrupted" -> c.red
+        "completed" -> c.green
+        else -> c.blue
     }
+    val bg = when (status) {
+        "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        else -> c.blueSoft
+    }
+    val title = if (card.task.isNotBlank()) "#${card.taskId} ${card.task}" else "#${card.taskId}"
+    val meta = listOf(
+        card.subAgentName.ifBlank { if (en) "Sub-agent" else "子智能体" },
+        taskStatusLabel(status),
+    ).filter { it.isNotBlank() }.joinToString(" · ")
+    ChatFileCardRow(
+        icon = Icons.Outlined.SmartToy,
+        iconTint = tint,
+        iconBackground = bg,
+        title = title,
+        meta = meta,
+        actionLabel = if (en) "Open" else "打开",
+        onClick = { onClick(card.taskId) },
+    )
 }
-
 @Composable
 fun TaskListPanelView(
     tasks: List<TaskCard>,
@@ -637,120 +878,196 @@ fun TaskStatusPill(status: String) {
 @Composable
 fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val shape = RoundedCornerShape(UiRadius.md)
+    val status = report.status
+    val tint = when (status) {
+        "failed", "interrupted" -> c.red
+        "completed" -> c.green
+        else -> c.blue
+    }
+    val bg = when (status) {
+        "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
+        else -> c.blueSoft
+    }
+    val title = if (report.task.isNotBlank()) "#${report.taskId} ${report.task}" else "#${report.taskId}"
+    val heading = report.title?.trim().orEmpty()
+    val summary = report.summary.trim()
+    val showHeading = heading.isNotBlank() && !summary.replace(Regex("^#+\\s*"), "").startsWith(heading)
     Column(
         Modifier
             .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .clickable { onClick(report.taskId) }
-            .padding(14.dp),
+            .background(c.surface, shape)
+            .border(UiRadius.hairline, c.border, shape),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "#${report.taskId} ${report.title ?: report.subAgentName}",
-                style = XType.base(14f, 1.45f, FontWeight.Medium),
-                color = c.text,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.width(8.dp))
-            TaskStatusPill(report.status)
-        }
-        if (report.summary.isNotBlank()) {
-            Spacer(Modifier.height(8.dp))
-            MarkdownText(report.summary)
-        }
-        if (report.task.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { onClick(report.taskId) }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .background(bg, RoundedCornerShape(UiRadius.sm))
+                    .border(UiRadius.hairline, tint.copy(alpha = 0.16f), RoundedCornerShape(UiRadius.sm)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Outlined.SmartToy, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
                 Text(
-                    report.task,
-                    color = c.tertiary,
-                    style = XType.caption(),
-                    maxLines = 2,
+                    title,
+                    color = c.text,
+                    style = XType.base(13.5f, 1.35f, FontWeight.Medium),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
-                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    listOf(
+                        report.subAgentName.ifBlank { if (en) "Sub-agent" else "子智能体" },
+                        taskStatusLabel(status),
+                    ).filter { it.isNotBlank() }.joinToString(" · "),
+                    color = if (status == "failed") c.red else c.tertiary,
+                    style = XType.base(11.5f, 1.35f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            CardOpenPill(label = if (en) "Open" else "打开", onClick = { onClick(report.taskId) })
+        }
+        if (showHeading || summary.isNotBlank()) {
+            Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 14.dp)) {
+                if (showHeading) {
+                    Text(
+                        heading,
+                        color = c.text,
+                        style = XType.base(13.5f, 1.4f, FontWeight.SemiBold),
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                if (summary.isNotBlank()) {
+                    ChatMarkdownText(summary, messageKey = "report-${report.taskId}")
+                }
             }
         }
     }
 }
-
 @Composable
 fun PlanCardView(card: PlanCard, onOpen: (PlanCard) -> Unit) {
     val c = LocalXColors.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .padding(14.dp),
-    ) {
-        Text("计划 · Markdown", color = c.tertiary, style = XType.caption())
-        Spacer(Modifier.height(4.dp))
-        Text(card.title.ifEmpty { "计划" }, style = XType.title16(), color = c.text)
-        val preview = (card.plan ?: "").lineSequence().filter { it.isNotBlank() }.take(4).joinToString("\n")
-        if (preview.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(preview, color = c.text, style = XType.body(), maxLines = 4, overflow = TextOverflow.Ellipsis)
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Box(
-                Modifier
-                    .heightIn(min = 40.dp)
-                    .clickable { onOpen(card) }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("查看全文", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
-            }
-        }
-    }
+    val en = LocalAppLocale.current == "en"
+    ChatFileCardRow(
+        icon = Icons.Outlined.Description,
+        iconTint = c.blue,
+        iconBackground = c.blueSoft,
+        title = card.title.ifEmpty { if (en) "Plan" else "计划" },
+        meta = if (en) "Plan · Markdown" else "计划 · Markdown",
+        actionLabel = if (en) "Open" else "打开",
+        onClick = { onOpen(card) },
+    )
+}
+@Composable
+private fun presentedMeta(description: String?): String {
+    val trimmed = description?.trim().orEmpty()
+    if (trimmed.isNotEmpty()) return trimmed
+    return if (LocalAppLocale.current == "en") "File" else "文件"
 }
 
 @Composable
-fun PresentedFiles(list: List<PresentedFile>, onOpen: (PresentedFile) -> Unit) {
+fun PresentedFiles(
+    list: List<PresentedFile>,
+    chatStyle: Boolean = false,
+    onOpen: (PresentedFile) -> Unit,
+) {
     if (list.isEmpty()) return
     val c = LocalXColors.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-    ) {
-        for (file in list.distinctBy { it.path }) {
+    val en = LocalAppLocale.current == "en"
+    if (!chatStyle) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(c.surface, RoundedCornerShape(UiRadius.md))
+                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        ) {
+            for (file in list.distinctBy { it.path }) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clickable { onOpen(file) }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Description, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            file.path.substringAfterLast('/').substringAfterLast('\\'),
+                            style = XType.base(14f, 1.45f),
+                            color = c.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!file.description.isNullOrBlank()) {
+                            Text(file.description, color = c.tertiary, style = XType.caption())
+                        }
+                    }
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+        return
+    }
+    val files = list.distinctBy { it.path }
+    var expanded by remember { mutableStateOf(false) }
+    val collapsible = files.size > 4
+    val visible = if (collapsible && !expanded) files.take(4) else files
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (file in visible) {
+            val name = file.path.substringAfterLast('/').substringAfterLast('\\').ifBlank { file.path }
+            ChatFileCardRow(
+                icon = Icons.Outlined.Description,
+                iconTint = c.blue,
+                iconBackground = c.blueSoft,
+                title = name,
+                meta = presentedMeta(file.description),
+                actionLabel = if (en) "Open" else "打开",
+                onClick = { onOpen(file) },
+            )
+        }
+        if (collapsible) {
             Row(
                 Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .clickable { onOpen(file) }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .align(Alignment.CenterHorizontally)
+                    .heightIn(min = 32.dp)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Icon(Icons.Outlined.Description, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        file.path.substringAfterLast('/').substringAfterLast('\\'),
-                        style = XType.base(14f, 1.45f),
-                        color = c.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!file.description.isNullOrBlank()) {
-                        Text(file.description, color = c.tertiary, style = XType.caption())
-                    }
-                }
-                Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                Text(
+                    if (expanded) (if (en) "Collapse" else "收起") else (if (en) "All ${files.size} files" else "全部 ${files.size} 个文件"),
+                    color = c.tertiary,
+                    style = XType.caption(),
+                )
+                Icon(
+                    if (expanded) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+                    contentDescription = null,
+                    tint = c.tertiary,
+                    modifier = Modifier.size(14.dp),
+                )
             }
         }
     }
 }
-
 @Composable
 private fun XCheckbox(checked: Boolean, tint: Color = LocalXColors.current.blue) {
     val c = LocalXColors.current
@@ -843,6 +1160,7 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
         mutableStateOf(ask.questions.associate { q -> q.id to mutableListOf<String>() })
     }
     val otherText = remember(ask.requestId) { mutableStateOf(ask.questions.associate { q -> q.id to "" }) }
+    val answerFocuses = remember(ask.requestId) { List(ask.questions.size) { androidx.compose.ui.focus.FocusRequester() } }
     var submitted by remember(ask.requestId) { mutableStateOf(false) }
     val disabled = busy || submitted
     val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.42f).dp
@@ -865,7 +1183,7 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
                 .heightIn(max = maxBodyHeight)
                 .verticalScroll(rememberScrollState()),
         ) {
-            for (q in ask.questions) {
+            for ((questionIndex, q) in ask.questions.withIndex()) {
                 if (!q.header.isNullOrBlank()) {
                     Text(q.header, color = c.tertiary, style = XType.caption())
                     Spacer(Modifier.height(2.dp))
@@ -916,12 +1234,18 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
                     }
                 }
                 val other = otherText.value[q.id].orEmpty()
+                val isLastField = questionIndex == ask.questions.lastIndex
                 XTextField(
                     value = other,
                     onValueChange = { next -> otherText.value = otherText.value + (q.id to next) },
                     placeholder = if (q.options.isEmpty()) "输入回答" else "其他（可选）",
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     enabled = !disabled,
+                    imeAction = if (isLastField) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Next,
+                    onImeAction = if (isLastField) null else {
+                        { answerFocuses.getOrNull(questionIndex + 1)?.requestFocus() }
+                    },
+                    focusRequester = answerFocuses.getOrNull(questionIndex),
                 )
                 Spacer(Modifier.height(10.dp))
             }

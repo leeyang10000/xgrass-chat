@@ -123,3 +123,25 @@ adb 可见：真机 `R87HPB6PEUHIMJDU`（Redmi 22041211AC，Android 14 / API 34�
 - 改后最终：`./gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 通过；JVM 单元测试 202 个 0 失败（新增 `ThemePaletteTest`、`TurnActionsTest`、`UiMetricsTest` 与 `MarkdownPreviewPluginTest` 扩展）；lint `0 errors, 66 warnings, 8 hints`；Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`（约 34.8 MB）。
 - 未执行（环境阻塞）：本机 `adb` 不在 PATH、无可用模拟器/真机/节点服务，未重新留存设备改前后截图，未做 320/360/412/800 宽度、明暗、六色板真机像素量测、系统字号/缩放、手势/三键导航、键盘升降、旋转、断网重连、通知跳转、真实点击复制/系统分享/选择文字与 TalkBack 实测；这些项需在具备设备的环境按计划第 11 节补测，不以 JVM/lint/编译替代真机验收。
 - 明确未实现/差异：未引入 JetBrains Mono 字体资源（工程无字体文件/授权来源，代码沿用系统等宽并关闭连字），未引入背景模糊（按计划优先稳定 Compose 实色+细描边+轻投影实现）；代码块/表格在原生 Markwon TextView 中以 Span/主题绘制近似，未做独立 Compose 代码卡分块渲染；其余应用/任务/预览页面仅做组件与样式收口，未新增任何计划外业务能力。
+
+## 2026-12-27 原生 Android 回归与界面优化
+
+按《原生 Android 回归与界面优化》计划恢复 `android/` 为 Android 主线，暂停 `mobile/` RN（保留源码、测试、历史产物与 `mobile-v*` 标签，根 `package.json` 移除 `mobile:*`，保留 `android:reverse`），CI 与 `publish-android.yml` 改为在 `android/` 运行 Gradle，原生发布到 `android-v<versionName>` 并拒绝覆盖已存在 tag。未触发任何发布。
+
+实现摘要：
+- **聊天输入 / C1–C2**：聊天输入面板参考 RN 重排为整行编辑区 + 下方固定工具栏且仅在有附件时显示单行横滑附件行；删除底部上下文指示行；点发送受理即清焦并请求收起键盘，拒绝/空白/重复提交不改焦点与内容；多行编辑与回车只换行。
+- **输入框 / D1–D2**：`XTextField` 单行默认 Done（无业务回调时清焦收起）、多行固定换行且不触发保存，支持显式聚焦请求与 BringIntoView；`KeyboardBackPolicy` 让首次系统/手势返回先收键盘，弹窗同理。登录/注册校验通过后清焦收起（失败定位首个无效字段并保持可编辑）、Debug Server、手填直连、局域网 Key“前往”、鉴权新增 Key 与认领 Key 完成只收起、模型供应商与动态模型（增删保持顺序）、工作目录、设置/能力配置、技能创建、MCP 按传输方式单行切换（多行参数/环境变量/请求头保留换行）、应用搜索（Search 收起保留查询）、PDF 跳页（自动聚焦一次、共用 1..shownPages 校验，合法关闭并跳转一次，非法保留输入）与提问单行切换/计划审核多行反馈逐字段接入。聊天空白处点按收键盘并保留草稿。
+- **历史与滚动 / B1–B2**：历史消息优先用服务端 id/seq、缺失时用分页边界+角色+页内序号生成稳定键，重复页不重复插入，游标停滞停止翻页；首屏后静默预取一页、距顶部不足两视口按 beforeSeq 继续预取，慢网/触边失败保留游标可重试；`LazyColumn` 保持稳定 key/contentType 与 `LazyLayoutCacheWindow` 前后各一屏缓存，Compose 键锚定历史前插；向上拖动暂停跟随、离底约 140dp 显示悬浮回底键，点按对齐末条末尾，距底约 4dp 恢复跟随；移除旧 lastKey 循环，流式更新按帧合并。Markdownowner 改为后台解析 + 字节上限 LRU 渲染缓存，切节点/退出清理；聊天代码块流式只重算尾部并复用缓存。
+- **卡片与代码块 / B3**：任务/报告/计划/交付文件/提醒/工作区变更/工作摘要/应用消息按 Tauri 风格对齐文件卡行、图标、状态与操作；代码块新增语言、换行切换、预览、复制（约 1 秒反馈）、折叠/展开，默认折叠读取现有设置、四行截断第三行起渐隐，复制与预览使用完整源码；折叠/换行选择按消息块稳定键保存。
+- **轮末与用量 / B4**：轮末左侧只保留复制回复与反馈，右侧为数据库图标 + 本轮精简 Token 数并打开用量弹窗（供应商/模型、缓存命中率、未缓存输入、缓存读取、输出、计费输入、总 Token、总耗时、首 Token 时间、解码耗时、生成速率）；历史 `usage`、实时 `context` 与兜底 `done` 用 `TurnMetrics` 按轮归并，避免重复计数。
+- **任务详情 / B5**：从任务卡/报告提示先显示摘要并请求 `view=outline`，无提示才并行 `view=meta` 且迟到/失败元数据不覆盖大纲；过程行展开且缺正文时按 `processSeqs` 请求 `view=turn&seq=`，合并同一请求、当前版本内复用、失败仅影响该行并可重试；未再默认全量拉取工具正文，切换/关闭取消旧请求并忽略迟到结果。
+
+实际构建与测试（Windows，`JAVA_HOME=C:\Program Files\Android\Android Studio\jbr`，OpenJDK 25.0.4）：
+- `cd android && ./gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease :app:compileDebugAndroidTestKotlin`：**通过**（BUILD SUCCESSFUL）；JVM 单元测试 **266 个，0 失败 / 0 error / 0 skipped**（39 个测试类）；lint **0 errors, 67 warnings, 8 hints**；Debug APK `android/app/build/outputs/apk/debug/app-debug.apk`（35,306,965 bytes）；Release APK `android/app/build/outputs/apk/release/app-release.apk`（25,317,175 bytes）。`aapt2 dump badging`：`package: name='com.xgrass.chat' versionCode='1' versionName='0.1.0'`，minSdk 26 / targetSdk 35 / compileSdk 37。未设置 `ANDROID_KEYSTORE_FILE`，Release 为 debug keystore 测试签名。已增加 Compose UI 测试依赖与 `KeyboardRulesUiTest`（单行 Done 业务回调一次、无回调清焦、多行不提交、Next 切到下一字段），但未连接设备运行 `connectedDebugAndroidTest`。
+- 新增自动化覆盖：`TurnMetricsTest`（计费/总量/缓存命中/格式化/context 累计与首页 TTFT/解码累计/done 兜底不重复计数）、`ChatDomainRegressionTest`（跨页稳定 ID、重复页、游标停滞、历史 usage 归并、多次 context 后 done、outline processSeqs）、`TaskRepositoryTest`（outline/meta/turn 路径与返回解析）、`TaskPreviewLoadingTest`、`MarkdownRenderCacheTest`（LRU 上限/清理、围栏拆分、块选择状态）、`UiMetricsTest` 冻结 `composerPanelRadius = 24`。
+
+未执行 / 未验证项（不得以构建或 JVM 测试代替）：
+- **改前基线未采集**：本机无 Android 真机/模拟器（`adb` 不可用），未能在同一设备记录改前原生聊天、抽屉、队列、审批、任务列表/详情、输入框、登录与设置页截图及滚动基线；也未完成改后 320dp/常规/横屏/浅深色/大字号/中文字号、软键盘与实体键盘、中文候选选词、手势返回、首次返回只收键盘、未保存保护、通知跳转、审批替换恢复、语音取消等设备端逐项走查。
+- **性能实测未执行**：未用 Perfetto/dumpsys gfxinfo 对 100 轮固定长对话测冷启动、快速往返、边生成边读历史、跨页回底帧耗时 P95/卡顿率/内存峰值；无三屏缓存命中与锚点漂移实测数据。
+- **界面像素级对照未完成**：未在设备上逐类对照 Tauri 卡片/代码块与 RN 输入面板截图；超长单条消息仍未拆成外层 Lazy 行，代码块工具条未实现滚动吸顶；审批/提问/计划审核卡片仅保留原语义并统一输入行为，未做完整桌面样式还原；系统键盘实际可见性、中文候选选词、实体 Enter、手势返回优先级不以模拟 IME 事件代替，需在设备上补测。
+- 未触发 GitHub Actions 手动 CI 或 Android 发布工作流；工作流 YAML 仅静态修改，未在 runner 验证。

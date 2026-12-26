@@ -1,6 +1,8 @@
 package com.xgrass.chat.domain
 
 import com.google.gson.JsonObject
+import com.xgrass.chat.data.AppMessageView
+import com.xgrass.chat.data.AssistantMetrics
 import com.xgrass.chat.data.AttachmentRef
 import com.xgrass.chat.data.ApprovalAsk
 import com.xgrass.chat.data.ChatEvent
@@ -16,9 +18,13 @@ import com.xgrass.chat.data.ScheduleRecord
 import com.xgrass.chat.data.TaskCard
 import com.xgrass.chat.data.TaskReportCard
 import com.xgrass.chat.data.TodoItem
+import com.xgrass.chat.data.WorkerSummaryCard
+import com.xgrass.chat.data.WorkspaceChangedFileView
+import com.xgrass.chat.data.WorkspaceChangesView
 import com.xgrass.chat.data.arr
 import com.xgrass.chat.data.bool
 import com.xgrass.chat.data.int
+import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.long
 import com.xgrass.chat.data.obj
 import com.xgrass.chat.data.objects
@@ -69,6 +75,14 @@ data class AssistantEntry(
     val finalized: Boolean = false,
     val retryText: String? = null,
     val notice: String? = null,
+    val metrics: AssistantMetrics? = null,
+    /** Outline task preview rows without tool bodies: seqs to load on expand. */
+    val processSeqs: List<Int> = emptyList(),
+    val processPending: Boolean = false,
+    val processSummary: String = "",
+    val workerSummary: WorkerSummaryCard? = null,
+    val workspaceChanges: List<WorkspaceChangesView> = emptyList(),
+    val appMessages: List<AppMessageView> = emptyList(),
 ) : ChatEntry
 
 data class CompactEntry(
@@ -150,16 +164,40 @@ data class ChatState(
 }
 
 object ChatReducer {
-    fun fromHistory(payload: HistoryPayload, generation: Long, keepLive: AssistantEntry? = null): ChatState {
+    fun fromHistory(
+        payload: HistoryPayload,
+        generation: Long,
+        keepLive: AssistantEntry? = null,
+        pageBoundary: Int? = null,
+    ): ChatState {
         val entries = ArrayList<ChatEntry>()
-        var index = 0
+        var ordinal = 0
         var roundStart: Long? = null
+        val usedIds = HashSet<String>()
+        val boundary = pageBoundary ?: payload.beforeSeq ?: Int.MAX_VALUE
+        // Stable across pages: prefer the server message id or seq; otherwise a
+        // page-boundary + role + page-ordinal combination. Duplicate pages never
+        // produce duplicate entry ids.
+        fun stableId(item: JsonObject, role: String): String {
+            val explicit = item.strOrNull("id")?.takeIf { it.isNotBlank() }?.let { "id-$it" }
+                ?: item.intOrNull("seq")?.let { "seq-$it" }
+            val base = if (explicit != null) "h-$explicit-$role"
+            else "h-p${boundary.coerceAtLeast(0)}-$role-${ordinal}"
+            ordinal += 1
+            var candidate = base
+            var suffix = 2
+            while (!usedIds.add(candidate)) {
+                candidate = "$base-$suffix"
+                suffix += 1
+            }
+            return candidate
+        }
         for (item in payload.messages) {
             val role = item.str("role")
             when (role) {
                 "compact" -> entries.add(
                     CompactEntry(
-                        id = "history-compact-${index++}",
+                        id = stableId(item, "compact"),
                         timestamp = item.long("timestamp"),
                         count = item.int("count"),
                         summary = item.str("summary"),
@@ -169,7 +207,7 @@ object ChatReducer {
                     val ts = item.long("timestamp")
                     entries.add(
                         AssistantEntry(
-                            id = "history-job-${index++}",
+                            id = stableId(item, "job"),
                             timestamp = roundStart ?: ts,
                             tools = listOf(
                                 ToolUi(
@@ -180,6 +218,7 @@ object ChatReducer {
                                 ),
                             ),
                             finalized = true,
+                            metrics = AssistantMetrics(),
                         ),
                     )
                 }
@@ -194,7 +233,7 @@ object ChatReducer {
                         val schedule = payload.schedules.firstOrNull { s ->
                             (scheduleId != null && s.id == scheduleId) || (title != null && s.title == title)
                         } ?: ScheduleRecord(
-                            id = scheduleId ?: "reminder-$index",
+                            id = scheduleId ?: "reminder-${ordinal}",
                             title = title ?: "自动提醒",
                             prompt = prompt.orEmpty(),
                             target = "this_session",
@@ -204,7 +243,7 @@ object ChatReducer {
                         )
                         entries.add(
                             ReminderEntry(
-                                id = "history-reminder-${index++}",
+                                id = stableId(item, "reminder"),
                                 schedule = schedule.copy(prompt = prompt?.takeIf { it.isNotEmpty() } ?: schedule.prompt),
                                 occurrenceAt = reminderObj.get("occurrenceAt")?.let { runCatching { it.asLong }.getOrNull() } ?: ts,
                                 prompt = prompt.orEmpty(),
@@ -213,7 +252,7 @@ object ChatReducer {
                     } else {
                         entries.add(
                             UserEntry(
-                                id = "history-user-${index++}",
+                                id = stableId(item, "user"),
                                 text = item.str("text"),
                                 timestamp = ts,
                                 attachments = parseAttachments(item),
@@ -227,7 +266,7 @@ object ChatReducer {
                     val tools = item.arr("tools").objects().map { t ->
                         val details = t.obj("details")
                         ToolUi(
-                            id = t.str("id").ifEmpty { "tool-${index}" },
+                            id = t.str("id").ifEmpty { "${item.intOrNull("seq") ?: ordinal}-tool" },
                             name = t.str("name"),
                             args = t.obj("args") ?: JsonObject(),
                             content = t.str("content"),
@@ -263,8 +302,39 @@ object ChatReducer {
                         details.obj("schedule")?.let { schedules.add(ScheduleRecord.fromJson(it)) }
                     }
                     val report = item.obj("taskReport")?.let { TaskReportCard.fromJson(it) }
+                    val usageRaw = item.obj("usage")
+                    val metrics = TurnMetrics.fromHistory(usageRaw) ?: AssistantMetrics()
+                    val usageDuration = TurnMetrics.historyDurationMs(usageRaw)
+                    val process = item.obj("process")
+                    val seq = item.intOrNull("seq")
+                    val processPending = process?.bool("pending") == true && seq != null
+                    val processSeqs = if (processPending) listOf(seq!!) else emptyList()
+                    val processSummary = formatProcessSummary(process)
+                    val workerSummary = item.obj("workerSummary")?.let { ws ->
+                        WorkerSummaryCard(
+                            title = ws.strOrNull("title"),
+                            summary = ws.str("summary"),
+                            files = ws.arr("files").objects().mapNotNull { f ->
+                                val p = f.str("path")
+                                if (p.isBlank()) null else PresentedFile(p, f.strOrNull("description"))
+                            },
+                        )
+                    }
+                    val workspaceChanges = parseWorkspaceChanges(item.obj("workspaceChanges"))
+                    val appMessages = item.arr("appMessages").objects().map { m ->
+                        AppMessageView(
+                            id = m.str("id").ifEmpty { "app-msg-${m.long("timestamp")}" },
+                            appKey = m.str("appKey"),
+                            appId = m.str("appId"),
+                            appName = m.str("appName"),
+                            appChannel = m.str("appChannel", "release"),
+                            text = m.str("text"),
+                            markdown = m.strOrNull("markdown"),
+                            timestamp = m.long("timestamp"),
+                        )
+                    }
                     val assistant = AssistantEntry(
-                        id = "history-assistant-${index++}",
+                        id = stableId(item, "assistant"),
                         timestamp = roundStart ?: ts,
                         thinking = item.str("thinking"),
                         text = item.str("text"),
@@ -276,12 +346,23 @@ object ChatReducer {
                         cards = schedules,
                         error = item.strOrNull("error"),
                         stopReason = item.str("stopReason", "stop"),
-                        durationMs = runCatching { ts - (roundStart ?: ts) }.getOrDefault(0).coerceAtLeast(0),
+                        durationMs = usageDuration
+                            ?: runCatching { ts - (roundStart ?: ts) }.getOrDefault(0).coerceAtLeast(0),
                         finalized = true,
+                        metrics = metrics,
+                        processSeqs = processSeqs,
+                        processPending = processPending,
+                        processSummary = processSummary,
+                        workerSummary = workerSummary,
+                        workspaceChanges = workspaceChanges,
+                        appMessages = appMessages,
                     )
                     val prev = entries.lastOrNull()
-                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty()) {
+                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty() &&
+                        prev.processSeqs.isEmpty()
+                    ) {
                         // Merge consecutive assistant log rows into one turn row.
+                        val groupWall = (ts - prev.timestamp).coerceAtLeast(0)
                         entries[entries.size - 1] = prev.copy(
                             thinking = listOf(prev.thinking, assistant.thinking).filter { it.isNotBlank() }.joinToString("\n"),
                             text = listOf(prev.text, assistant.text).filter { it.isNotBlank() }.joinToString("\n"),
@@ -290,9 +371,23 @@ object ChatReducer {
                             taskCards = mergeTaskCards(prev.taskCards, assistant.taskCards),
                             taskReports = prev.taskReports + assistant.taskReports,
                             presented = prev.presented + assistant.presented,
-                            cards = prev.cards + assistant.cards,
+                            cards = mergeSchedules(prev.cards, assistant.cards),
                             error = assistant.error ?: prev.error,
                             stopReason = assistant.stopReason.ifEmpty { prev.stopReason },
+                            durationMs = when {
+                                groupWall > 0 -> groupWall
+                                usageDuration != null -> usageDuration
+                                else -> prev.durationMs
+                            },
+                            metrics = TurnMetrics.addMetrics(prev.metrics, metrics),
+                            processSeqs = (prev.processSeqs + assistant.processSeqs).distinct(),
+                            processPending = prev.processPending || assistant.processPending,
+                            processSummary = listOf(prev.processSummary, assistant.processSummary)
+                                .filter { it.isNotBlank() }.joinToString(" · "),
+                            workerSummary = assistant.workerSummary ?: prev.workerSummary,
+                            workspaceChanges = (prev.workspaceChanges + assistant.workspaceChanges)
+                                .distinctBy { "${it.turn}|${it.cwd}|${it.added}|${it.deleted}|${it.files.size}" },
+                            appMessages = (prev.appMessages + assistant.appMessages).distinctBy { it.id },
                         )
                     } else {
                         entries.add(assistant)
@@ -315,13 +410,20 @@ object ChatReducer {
         )
     }
 
-    fun prependHistory(state: ChatState, payload: HistoryPayload): ChatState {
-        val older = fromHistory(payload, state.streamGeneration)
+    fun prependHistory(
+        state: ChatState,
+        payload: HistoryPayload,
+        pageBoundary: Int? = null,
+    ): ChatState {
+        val older = fromHistory(payload, state.streamGeneration, pageBoundary = pageBoundary)
+        val existingIds = state.entries.asSequence().map { it.id }.toHashSet()
+        val fresh = older.entries.filterNot { it.id in existingIds }
+        val cursorStalled = payload.beforeSeq == state.beforeSeq || fresh.isEmpty()
         return state.copy(
-            entries = older.entries + state.entries,
+            entries = fresh + state.entries,
             schedules = mergeSchedules(older.schedules, state.schedules),
-            hasMore = payload.hasMore,
-            beforeSeq = payload.beforeSeq,
+            hasMore = payload.hasMore && !cursorStalled,
+            beforeSeq = if (cursorStalled) state.beforeSeq else payload.beforeSeq,
             loadingOlder = false,
             historyError = null,
         )
@@ -373,6 +475,10 @@ object ChatReducer {
             }
             "tool-end" -> applyToolEnd(state, event)
             "context" -> state.copy(
+                entries = withLatestAssistant(state.entries) { a ->
+                    val metrics = TurnMetrics.applyContext(a.metrics, a.live, event.raw)
+                    if (metrics == a.metrics) a else a.copy(metrics = metrics)
+                },
                 pressureTokens = computePressure(event.raw) ?: state.pressureTokens,
                 contextWindow = event.raw.get("context_window")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: state.contextWindow,
             )
@@ -445,8 +551,10 @@ object ChatReducer {
                             live = false,
                             finalized = true,
                             thinkingRunning = false,
-                            durationMs = event.raw.get("duration_ms")?.let { runCatching { it.asLong }.getOrNull() } ?: (now - e.timestamp).coerceAtLeast(1),
+                            durationMs = event.raw.get("duration_ms")?.let { runCatching { it.asLong }.getOrNull() }
+                                ?: (now - e.timestamp).coerceAtLeast(1),
                             stopReason = if (aborted) "aborted" else if (produced || e.error == null) "stop" else "error",
+                            metrics = TurnMetrics.applyDone(e.metrics, event.raw),
                         )
                         if (produced || e.error != null) result else null
                     } else e
@@ -732,6 +840,63 @@ object ChatReducer {
         }
         list.add(AssistantEntry("task-${card.taskId}", System.currentTimeMillis(), taskCards = listOf(card), finalized = true))
         return state.copy(entries = list)
+    }
+
+    private fun withLatestAssistant(
+        entries: List<ChatEntry>,
+        transform: (AssistantEntry) -> AssistantEntry,
+    ): List<ChatEntry> {
+        val live = entries.indexOfLast { it is AssistantEntry && it.live && !it.finalized }
+        val index = if (live >= 0) live else entries.indexOfLast { it is AssistantEntry }
+        if (index < 0) return entries
+        val current = entries[index] as AssistantEntry
+        val next = transform(current)
+        if (next == current) return entries
+        return entries.toMutableList().also { it[index] = next }
+    }
+
+    private fun parseWorkspaceChanges(raw: JsonObject?): List<WorkspaceChangesView> {
+        if (raw == null) return emptyList()
+        val files = raw.arr("files").objects().mapNotNull { f ->
+            val path = f.str("path")
+            if (path.isBlank()) return@mapNotNull null
+            WorkspaceChangedFileView(
+                path = path,
+                display = f.str("display").ifEmpty { path },
+                added = f.int("added"),
+                deleted = f.int("deleted"),
+                binary = f.bool("binary"),
+                oversized = f.bool("oversized"),
+            )
+        }
+        if (files.isEmpty()) return emptyList()
+        return listOf(
+            WorkspaceChangesView(
+                turn = raw.int("turn"),
+                cwd = raw.str("cwd"),
+                files = files,
+                total = if (raw.has("total")) raw.int("total") else files.size,
+                added = if (raw.has("added")) raw.int("added") else files.sumOf { it.added },
+                deleted = if (raw.has("deleted")) raw.int("deleted") else files.sumOf { it.deleted },
+            ),
+        )
+    }
+
+    private fun formatProcessSummary(process: JsonObject?): String {
+        if (process == null) return ""
+        val parts = ArrayList<String>()
+        val thoughts = process.int("thoughts")
+        val commands = process.int("commands")
+        val edits = process.int("edits")
+        val reads = process.int("reads")
+        val tools = process.int("tools")
+        if (thoughts > 0) parts.add("思考 $thoughts")
+        if (reads > 0) parts.add("读取 $reads")
+        if (edits > 0) parts.add("编辑 $edits")
+        if (commands > 0) parts.add("命令 $commands")
+        val other = tools - reads - edits - commands
+        if (other > 0) parts.add("工具 $other")
+        return parts.joinToString(" · ")
     }
 
     private fun ChatState.withLive(transform: (AssistantEntry) -> AssistantEntry): ChatState {

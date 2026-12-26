@@ -53,7 +53,7 @@ internal fun peekFenceLiteral(code: String): String {
  * Expansion state survives renderer recreation on theme/palette changes so a
  * toggle is not lost when colors are re-bound.
  */
-internal class MarkdownPreviewState(val defaultCollapsed: Boolean) {
+class MarkdownPreviewState(val defaultCollapsed: Boolean) {
     private val expandedKeys = mutableSetOf<String>()
     private val collapsedKeys = mutableSetOf<String>()
 
@@ -71,7 +71,7 @@ internal class MarkdownPreviewState(val defaultCollapsed: Boolean) {
     }
 }
 
-internal class MarkdownPreviewPlugin(
+class MarkdownPreviewPlugin(
     private val onOpenPreview: (PreviewRequest) -> Unit,
     private val defaultCollapsed: Boolean = true,
     private val actionColor: Int = Color.parseColor("#4176E6"),
@@ -82,8 +82,10 @@ internal class MarkdownPreviewPlugin(
     private val state: MarkdownPreviewState = MarkdownPreviewState(defaultCollapsed),
 ) : AbstractMarkwonPlugin() {
 
-    /** Invoked after a fence toggle so the host can re-run setMarkdown on its TextView. */
+    /** Invoked after a fence toggle so the host can re-render bound markdown. */
     var onRedraw: (() -> Unit)? = null
+    /** State change hook (Compose version invalidation). */
+    var onStateChanged: (() -> Unit)? = null
 
     internal fun isExpanded(key: String): Boolean = state.isExpanded(key)
 
@@ -149,6 +151,7 @@ internal class MarkdownPreviewPlugin(
             visitor.builder().setSpan(
                 ActionSpan(color = actionColor) {
                     toggleExpanded(key)
+                    onStateChanged?.invoke()
                     onRedraw?.invoke()
                 },
                 toggleStart,

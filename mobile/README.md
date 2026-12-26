@@ -1,6 +1,8 @@
 # Xgrass Chat Mobile（React Native · Android / iOS）
 
-`mobile/` 是新的双端 React Native + TypeScript 客户端，替代旧 `android/`（`com.xgrass.chat`，已标记 Deprecated 并保留历史）。新 Android `applicationId` 与 iOS `Bundle Identifier` 均为 `top.xgrass.chat`，可与旧应用同装，不读写旧应用数据或凭据。
+> **暂停维护（Paused）**：按《原生 Android 回归与界面优化》计划，Android 主线已恢复为 [`android/`](../android/)（Kotlin + Jetpack Compose，`com.xgrass.chat`）。`mobile/` 的 RN Android/iOS 构建、测试与发布暂停，仅保留源码、测试、历史产物与 `mobile-v*` 标签，不再参与默认 CI 或 `publish-android.yml`；不要删除本目录，也不要恢复 RN 构建。仅聊天输入面板的视觉参考保留在 [`src/features/chat/ChatComposer.tsx`](src/features/chat/ChatComposer.tsx)。
+
+`mobile/` 原为双端 React Native + TypeScript 客户端，Android `applicationId` 与 iOS `Bundle Identifier` 均为 `top.xgrass.chat`，可与原生 `com.xgrass.chat` 同装，不读写原生应用数据或凭据。
 
 手机仍是远端节点的视图壳：`xgrass-harness`、Apps、Skills、MCP、PTY、Browser/CUA 及工作区始终运行在节点机器上。
 
@@ -80,14 +82,13 @@ JS 侧契约在 `src/platform/nativeBridge.ts`；原生模块缺失时生产壳�
 - `contracts/v1/devices_register_ios_request.json` / `devices_register_ios_response.json` 与 `contracts/v1/README.md` 已同步
 - `crates/xgrass-host/src/router.rs` + `crates/xgrass-core`：工作区技能创建支持可选 `description` / `content`（与图 40 对齐）
 
-## 构建、签名与发布
+## 构建、签名与发布（历史记录）
 
-- 根目录脚本：`mobile:install`、`mobile:start`、`mobile:android`、`mobile:ios`、`mobile:typecheck`、`mobile:lint`、`mobile:test`；保留 `android:reverse`
+- 根目录 `mobile:*` 脚本已移除；仓库根仅保留 `android:reverse`。本目录仍可用 `pnpm --dir mobile …` 作为历史参考，**不再进入默认 CI 或 `publish-android.yml`**。
 - Android 签名：`ANDROID_KEYSTORE_FILE` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`（后一个缺省同 store 密码）。未配置时 release 使用 Android debug keystore，产物必须视为**测试产物**，不得当正式上架包
-- iOS 签名：证书/描述文件由 macOS/Xcode 另行注入；CI 只验证 Pods 与无签名模拟器构建，正式归档需在具备签名凭据的 macOS 上执行
-- `.github/workflows/ci.yml`：新增移动端 Android job（`typecheck`/`lint`/`test` + `lintDebug`/`assembleDebug`/`assembleRelease` + 产物上传）与 iOS job（macOS runner `pod install` + 模拟器 Debug 构建，无签名）；旧 `android/` 不再参与默认 CI
-- `.github/workflows/publish-android.yml`：手动触发，从 `mobile/` 构建 release APK，发布独立标签 `mobile-v<versionName>` 与产物 `xgrass-chat-mobile-android-<versionName>.apk`，不覆盖旧 `android-v*`、不 SSH/部署/推商店
-- 旧 `android/`（`com.xgrass.chat`）仅保留历史代码/测试/标签，不在本次迁移中修改业务代码或删除
+- iOS 签名：证书/描述文件由 macOS/Xcode 另行注入；历史 CI 曾验证 Pods 与无签名模拟器构建
+- 当前默认 CI 的 `android` job 与 `publish-android.yml` 均从 [`android/`](../android/) 构建原生客户端，产物标签为 `android-v<versionName>`（`xgrass-chat-android-<versionName>.apk`）；历史 `mobile-v*` 保留不删、不覆盖
+- 原生主线为 `android/`（`com.xgrass.chat`）；本目录仅保留源码、测试、历史产物与标签
 
 ## 已知偏差与未验证项（详见 `ACCEPTANCE.md`）
 

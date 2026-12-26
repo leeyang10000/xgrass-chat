@@ -92,7 +92,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -823,6 +827,10 @@ private fun PdfPreview(prepared: PreparedPreview) {
     var panelTab by remember(prepared) { mutableStateOf("thumbs") }
     var jumpOpen by remember(prepared) { mutableStateOf(false) }
     var jumpText by remember { mutableStateOf("") }
+    var jumpError by remember(prepared) { mutableStateOf<String?>(null) }
+    val jumpFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val screenWidthPx = with(density) { 390.dp.toPx() }.toInt().coerceAtLeast(720)
     val currentPage by remember {
         androidx.compose.runtime.derivedStateOf { listState.firstVisibleItemIndex + 1 }
@@ -939,7 +947,11 @@ private fun PdfPreview(prepared: PreparedPreview) {
             Text(
                 "$currentPage/${holder.shownPages}",
                 color = c.text, fontSize = 12.sp,
-                modifier = Modifier.clickable { jumpText = currentPage.toString(); jumpOpen = true }.padding(horizontal = 4.dp, vertical = 8.dp),
+                modifier = Modifier.clickable {
+                    jumpText = currentPage.toString()
+                    jumpError = null
+                    jumpOpen = true
+                }.padding(horizontal = 4.dp, vertical = 8.dp),
             )
             Icon(
                 Icons.Outlined.ChevronRight,
@@ -1007,7 +1019,23 @@ private fun PdfPreview(prepared: PreparedPreview) {
         }
     }
 
+    fun submitJump() {
+        val page = jumpText.toIntOrNull()
+        if (page == null || page !in 1..holder.shownPages) {
+            jumpError = "请输入 1–${holder.shownPages} 之间的页码"
+            return
+        }
+        jumpError = null
+        jumpOpen = false
+        focusManager.clearFocus()
+        keyboard?.hide()
+        kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(page - 1) }
+    }
     if (jumpOpen) {
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(120)
+            runCatching { jumpFocus.requestFocus() }
+        }
         com.xgrass.chat.ui.components.XDialogShell(
             title = "跳转到页码",
             onDismiss = { jumpOpen = false },
@@ -1017,23 +1045,24 @@ private fun PdfPreview(prepared: PreparedPreview) {
                 com.xgrass.chat.ui.components.XDialogActionButton(
                     "跳转",
                     primary = true,
-                    onClick = {
-                        val page = jumpText.toIntOrNull()
-                        if (page != null && page in 1..holder.shownPages) {
-                            jumpOpen = false
-                            kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch { listState.animateScrollToItem(page - 1) }
-                        }
-                    },
+                    onClick = { submitJump() },
                 )
             },
         ) {
             Text("1–${holder.shownPages}", color = c.tertiary, style = XType.caption())
             XTextField(
                 value = jumpText,
-                onValueChange = { jumpText = it.filter { ch -> ch.isDigit() }.take(5) },
+                onValueChange = { jumpText = it.filter { ch -> ch.isDigit() }.take(5); jumpError = null },
                 modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Go,
+                onImeAction = { submitJump() },
+                focusRequester = jumpFocus,
+                error = jumpError != null,
             )
+            if (jumpError != null) {
+                Text(jumpError!!, color = c.red, style = XType.caption())
+            }
         }
     }
 }

@@ -38,6 +38,7 @@ import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.PreviewScreen
 import com.xgrass.chat.ui.SettingsScreen
+import com.xgrass.chat.ui.KeyboardBackPolicy
 import com.xgrass.chat.ui.XgrassTheme
 import com.xgrass.chat.ui.apps.AppViewerScreen
 import com.xgrass.chat.ui.apps.AppsLaunchpadScreen
@@ -175,6 +176,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 
     XgrassTheme(appearance) {
         val c = LocalXColors.current
+        KeyboardBackPolicy()
         CompositionLocalProvider(LocalOpenPreview provides openPreview) {
         Box(Modifier.fillMaxSize().background(c.bg)) {
             if (session == null) {

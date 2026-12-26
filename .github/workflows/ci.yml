@@ -198,19 +198,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11
-          package_json_file: mobile/package.json
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: mobile/pnpm-lock.yaml
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -220,39 +207,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-37 build-tools;36.0.0 ndk;28.2.13676358 cmake;3.22.1'
-
-      - name: Upgrade Ninja (Windows MAX_PATH)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sdk = $env:ANDROID_HOME
-          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
-          $destDir = Join-Path $sdk 'cmake\3.22.1\bin'
-          $dest = Join-Path $destDir 'ninja.exe'
-          if (-not (Test-Path $dest)) { throw "missing $dest" }
-          $ver = (& $dest --version | Out-String).Trim()
-          if ($ver -match '^1\.(1[1-9]|[2-9]\d*)') {
-            Write-Host "ninja $ver already supports long paths"
-            exit 0
-          }
-          $tmp = Join-Path $env:TEMP 'ninja-win.zip'
-          Invoke-WebRequest -Uri 'https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip' -OutFile $tmp
-          $out = Join-Path $env:TEMP 'ninja-1.12.1'
-          Expand-Archive -Path $tmp -DestinationPath $out -Force
-          Copy-Item (Join-Path $out 'ninja.exe') $dest -Force
-          Write-Host "upgraded ninja to $((& $dest --version | Out-String).Trim())"
-
-      - name: Install mobile dependencies
-        shell: bash
-        run: pnpm --dir mobile install --frozen-lockfile
-
-      - name: Mobile typecheck, lint and tests
-        shell: bash
-        run: |
-          pnpm --dir mobile typecheck
-          pnpm --dir mobile lint
-          pnpm --dir mobile test
+          packages: 'platform-tools platforms;android-37 build-tools;36.0.0'
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -260,64 +215,23 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-mobile-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/**/*.gradle') }}
+          key: ${{ runner.os }}-gradle-android-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle*', 'android/gradle.properties') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-mobile-
+            ${{ runner.os }}-gradle-android-
 
-      - name: Android lint, debug and release test APKs
-        working-directory: mobile/android
+      - name: Native Android unit tests, lint, debug and release APKs
+        working-directory: android
         shell: cmd
-        run: gradlew.bat :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
+        run: gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
 
       - name: Upload Android APKs
         uses: actions/upload-artifact@v4
         with:
-          name: xgrass-chat-mobile-android
+          name: xgrass-chat-android
           path: |
-            mobile/android/app/build/outputs/apk/debug/app-debug.apk
-            mobile/android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-
-  ios:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11
-          package_json_file: mobile/package.json
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: mobile/pnpm-lock.yaml
-
-      - name: Install mobile dependencies
-        run: pnpm --dir mobile install --frozen-lockfile
-
-      - name: Install CocoaPods
-        run: |
-          gem install cocoapods --no-document
-          pod --version
-
-      - name: Pods and iOS simulator build (unsigned)
-        working-directory: mobile/ios
-        env:
-          RCT_NEW_ARCH_ENABLED: '1'
-        run: |
-          pod install
-          xcodebuild -workspace XgrassChat.xcworkspace -scheme XgrassChat \
-            -configuration Debug -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO build
-
   docker:
     runs-on: [self-hosted]
     timeout-minutes: 120

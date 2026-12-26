@@ -2,9 +2,11 @@
 
 These JSON fixtures are the shared, versioned cross-endpoint contract for the
 Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
-(`xgrass-server`), the shared UI (`ui/`), and the React Native mobile client
-(`mobile/`, Android/iOS). The deprecated Kotlin Android client (`android/`)
-is historical only.
+(`xgrass-server`), the shared UI (`ui/`), and the Android native client
+(`android/`, Kotlin + Jetpack Compose, `com.xgrass.chat`, the active Android
+mainline). The React Native client (`mobile/`, Android/iOS) is paused and kept
+for source/history only; the server iOS compatibility fields and contract
+fixtures remain intact.
 
 - `protocol_version` is the integer major version `1`.
 - New protocol fields are `snake_case`; legacy business fields keep their
@@ -154,6 +156,6 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
 - `cargo test -p xgrass-host contract`
 - `cargo test -p xgrass-server --test api contract_fixtures_match_server_wire_shapes`
 - `pnpm --dir ui test` (includes `src/transport-contract.test.ts`)
-- `pnpm --dir mobile test` (React Native Android/iOS client contract, transport, controllers and component tests)
+- `cd android && ./gradlew :app:testDebugUnitTest` (active Android native client; consumes these fixtures)
 - `pnpm run test:builtin-apps`
-- Legacy (deprecated) `cd android && ./gradlew :app:testDebugUnitTest` (not part of default CI; new client uses `mobile/`)
+- `pnpm --dir mobile test` (paused React Native client; kept for history/reference only)

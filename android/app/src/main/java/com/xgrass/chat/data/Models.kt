@@ -295,6 +295,55 @@ data class TaskReportCard(
 
 data class PresentedFile(val path: String, val description: String? = null)
 
+data class WorkerSummaryCard(
+    val title: String? = null,
+    val summary: String = "",
+    val files: List<PresentedFile> = emptyList(),
+)
+
+data class WorkspaceChangedFileView(
+    val path: String,
+    val display: String = "",
+    val added: Int = 0,
+    val deleted: Int = 0,
+    val binary: Boolean = false,
+    val oversized: Boolean = false,
+)
+
+data class WorkspaceChangesView(
+    val turn: Int = 0,
+    val cwd: String = "",
+    val files: List<WorkspaceChangedFileView> = emptyList(),
+    val total: Int = 0,
+    val added: Int = 0,
+    val deleted: Int = 0,
+)
+
+data class AppMessageView(
+    val id: String,
+    val appKey: String = "",
+    val appId: String = "",
+    val appName: String = "",
+    val appChannel: String = "release",
+    val text: String = "",
+    val markdown: String? = null,
+    val timestamp: Long = 0,
+)
+
+/** Per-turn usage folded from history `usage`, live `context` notes and the `done` fallback. */
+data class AssistantMetrics(
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadTokens: Long = 0,
+    val cacheWriteTokens: Long = 0,
+    /** Null when the provider did not report a total; metricsTotalTokens then sums buckets. */
+    val totalTokens: Long? = null,
+    val provider: String? = null,
+    val model: String? = null,
+    val firstTokenMs: Long? = null,
+    val decodeMs: Long? = null,
+)
+
 data class ChatEvent(
     val type: String,
     val id: String = "",
@@ -394,6 +443,13 @@ data class HistoryPayload(
         )
     }
 }
+
+data class TaskPreviewTurnPayload(
+    val seq: Int,
+    val thinking: String = "",
+    val tools: List<JsonObject> = emptyList(),
+    val raw: JsonObject = JsonObject(),
+)
 
 data class TaskPreviewPayload(
     val taskId: Int,

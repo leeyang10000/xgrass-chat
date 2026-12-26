@@ -1,6 +1,6 @@
-# Xgrass Chat Android 客户端（Deprecated）
+# Xgrass Chat Android 客户端（原生主线）
 
-> **Deprecated / 已废弃**：本目录为旧版 Kotlin + Jetpack Compose 客户端（`com.xgrass.chat`），仅保留历史代码、标签与验收记录，不再参与默认 CI 或新版发布。新客户端位于 [`mobile/`](../mobile/)（React Native + TypeScript，Android/iOS 同用 `top.xgrass.chat`），与旧包可同装且互不读写。请勿在 `android/` 新增功能或业务修改；以下内容仅为历史参考。
+> **主入口**：本目录是恢复后的 Android 原生主线（Kotlin + Jetpack Compose，`com.xgrass.chat`）。`mobile/` 的 React Native Android/iOS 构建、测试与发布已暂停，仅保留源码、测试、历史产物与 `mobile-v*` 标签。两包（`com.xgrass.chat` 与 `top.xgrass.chat`）仍可共存，原生应用不读取或迁移 RN 数据。CI 与手动发布从 `android/` 运行 Gradle，产物发布到 `android-v<versionName>`（`xgrass-chat-android-<versionName>.apk` 与 `.sha256`），正式发版前需核对历史版本号、签名和标签，不覆盖旧版。
 
 原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 只是第三个远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机运行 `xgrass-harness`、CUA、PTY 或 Apps 运行时。
 
@@ -28,7 +28,7 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.xgrass.chat/.MainActivity
 ```
 
-GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产物写入 Release `android-v<versionName>`（`xgrass-chat-android-<version>.apk` 与 `.sha256`）。同版本再次运行会覆盖 APK。可选仓库 Secrets：`ANDROID_KEYSTORE_BASE64`（JKS/PKCS12 的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`（缺省同 store 密码）；三者须同时配置，否则保持 debug 签名。发新版本先改 `app/build.gradle.kts` 的 `versionName`/`versionCode`。
+GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产物写入 Release `android-v<versionName>`（`xgrass-chat-android-<version>.apk` 与 `.sha256`）。已存在同 tag 时工作流拒绝覆盖，须先改 `app/build.gradle.kts` 的 `versionName`/`versionCode`。可选仓库 Secrets：`ANDROID_KEYSTORE_BASE64`（JKS/PKCS12 的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`（缺省同 store 密码）；三者须同时配置，否则保持 debug 签名。
 
 `local.properties` 中的 `sdk.dir` 是本机路径，不要提交到版本库。
 
@@ -82,15 +82,15 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 - 发送 `POST /api/chat`（`{text, attachments:[{name,data:base64}], mentions, now, plan}`），处理 HTTP 200 的 `ok:false`；系统文件选择器读取 `content://` 附件（单个上限 20 MiB），只发送文件名与 base64，不发送手机路径。
 - 忙时发送按节点设置「排队（本地队列，回复结束后自动发送）」或「立即插话（`/api/steer`）」；支持停止 `/api/abort`、压缩 `/api/compact`、计划模式 `/api/mode`、审批 `/api/approval`、提问 `/api/question`（含取消）、计划审核 `/api/plan-review`。写请求不自动重试。
 - 顶栏：状态栏安全区下最小 56 高，左侧 44 视觉圆形菜单键打开已连接聊天的轻量左抽屉（当前节点/连接状态、账号与设备、连接与节点管理；底部身份栏为弹性节点胶囊 + 应用圆键 + 最右设置圆键，不新增会话列表）。标题胶囊保留 Xgrass 标识与名称、第二行当前节点与真实状态点，点击仍打开原连接面板；空间紧张时优先省略节点名。抽屉模态拦截触摸，系统返回/遮罩先关抽屉；节点切换/断开/通知跳转清理抽屉状态且不重建聊天或丢草稿。
-- 时间线：水平居中阅读列，正文最大宽 720dp、手机左右 16dp；用户气泡右对齐最大宽 82%、四角 20、横 16 纵 8，附件在气泡上方间隔 8，纯附件不画空泡；按行类型控制轮间 24 / 同轮 8 / 连续过程 0 / 功能卡 12 / 轮末 4 间距。过程行前导槽 24 + 间距 8、最小高 32，长详情区可滚动。助手每轮最后一条有效正文下挂一次操作栏：复制（1.4 秒对勾）、系统分享（`ACTION_SEND` text/plain）、只读可选择全文面板；纯错误/纯工具/纯卡片/任务报告不占用，生成中隐藏该轮，历史与分页半轮仍保持单栏。右侧脚注只显示真实 `durationMs > 0` 与真实工具步骤数，并与过程共享折叠状态。
-- 上下文占用显示在输入区下方（15dp 环形指示 + 数值）；空态提供示例提示；麦克风仅在系统语音识别可用时显示。
-- 任务卡、任务报告卡与输入框上方任务列表面板共用同一个只读任务详情；切换节点/退出会递增 generation、取消旧作用域与 HTTP/SSE、清理草稿、历史、弹窗、队列与预览缓存，并丢弃迟到响应。
+- 时间线：水平居中阅读列，正文最大宽 720dp、手机左右 16dp；用户气泡右对齐最大宽 82%、四角 20、横 16 纵 8，附件在气泡上方间隔 8，纯附件不画空泡；按行类型控制轮间 24 / 同轮 8 / 连续过程 0 / 功能卡 12 / 轮末 4 间距。过程行前导槽 24 + 间距 8、最小高 32，长详情区可滚动。助手每轮最后一条有效正文下挂一次操作栏：仅「复制回复」（1.4 秒对勾）；纯错误/纯工具/纯卡片/任务报告不占用，生成中隐藏该轮。右侧为本轮用量芯片（数据库图标 + 精简 Token），点击打开与 Web 一致的单轮性能弹窗；过程展开只由过程标题控制。历史按服务端 id/seq 稳定分页，首屏后静默预取一页，距顶部不足两视口继续加载；向上滚动暂停跟随，离底约 140dp 显示回到底部按钮。
+- 输入区下方不再显示上下文占用行。空态提供示例提示；麦克风仅在系统语音识别可用时显示。点发送受理后立即收起键盘，回车只换行。
+- 任务卡、任务报告卡与输入框上方任务列表面板共用同一个只读任务详情（摘要/大纲先行，展开过程再拉 `view=turn`）；切换节点/退出会递增 generation、取消旧作用域与 HTTP/SSE、清理草稿、历史、弹窗、队列与预览缓存，并丢弃迟到响应。
 
 ## 视觉基础与输入区
 
 - `ui/Theme.kt` 按 Web `ui/src/styles.css` 级联解析 `neutral / warm / forest / ocean / dusk / graphite` 各自浅/深共 12 组语义色（`bg / bgSoft / surface / surfaceStrong / text / secondary / tertiary / caption / border / borderStrong / hover / bubble / blue / blueStrong / blueSoft / blueBorder / green / amber / red / codeBg / overlay`），非默认色板未覆盖字段继承对应明暗基色；品牌标记保留 Xgrass 品牌绿（`#07C160`），常规图标/焦点/选中使用 Web 强调色。`ui/UiMetrics.kt` 集中定义间距 2/4/6/8/12/16/20/24/32、圆角 6/10/14/20/28、字号与行高、过程行/操作栏/输入区/设置行几何及纯函数（输入按钮状态、动态最大行数、时间线间距、抽屉宽度、阅读列宽）。
 - `ui/components/UiPrimitives.kt` 提供玻璃感实色表面（圆角、hairline 描边、轻投影、无可选模糊依赖）、44 视觉/48 触区圆键、圆键胶囊、分组卡、设置图标盘、状态标签、提示横幅、统一圆角 28 且可滚动/动作可换行的 `XDialogShell`。线性图标使用已引入的 Material Icons Extended 矢量，不再用字符模拟齿轮/加号/关闭/麦克风/箭头。
-- 输入区：外层居中最大宽 696dp、左右 12dp；常态圆角 28、聚焦且有页脚时 20；内部边距 6，附件托盘单排 56dp 高（名称省略、大小、删除与预览），主输入行最小 48、圆键 36、发送/停止/语音按原条件逐项复用；`BasicTextField` 15sp/1.45，按扣除键盘后的可用高度 40% 推导最大行数并限制 2–6；计划/压缩页脚胶囊保留，审批/提问/计划审核继续替代普通输入并防重复提交。
+- 输入区：仅聊天输入面板参考 RN。外层居中最大宽 696dp、左右 12dp、面板圆角 24、轻描边；附件行仅在有文件时单行横滑；整行多行编辑区在上、工具栏（添加 / 计划 / 压缩 + 主操作）固定在下；忙时主按钮显示「加入队列」或「立即插话」。`BasicTextField` 15sp/1.45，按扣除键盘后的可用高度 40% 推导最大行数并限制 2–6；审批/提问/计划审核继续替代普通输入并防重复提交。
 - Markdown：Markwon 表格/任务列表/删除线/图片/预览插件链保留；主题色更新代码/链接/表格/引用/列表与代码块标题栏（语言、预览、折叠/展开）和 Web `codeBg` 块背景；展开状态跨主题重绘保留；行高按实际字体度量设置。代码块预览仍只打开完整正文，`fenceKey` / `peekFenceLiteral` 4 行 160 字规则与默认折叠设置不变。
 - 设置目录与子页：分组卡圆角 20、左右 16、组距 24；行最小 52/双行 64、图标盘 32/线性图标 20、标题 15/1.4、说明 12/1.5、分隔线对齐标题；外观页六色板、主题/语言/12–20 字号与真实气泡预览同步。连接/登录/鉴权/预览/任务/应用页复用的弹窗、按钮、输入框、卡片与工具栏已切换为同一组件层。
 
@@ -111,7 +111,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 ## 任务详情
 
 - 入口：聊天中的任务卡（`TaskCard`）、任务报告卡（`TaskReportCard`）、输入区上方可折叠任务列表；均打开同一个 `TaskDetailScreen(taskId)`。
-- 只使用 `GET /api/tasks/{taskId}/preview`，解析 `task/subAgent/class/messages/summary/pendingQuestion`；不展示或保存 class 系统提示与技能原文。清单取最近一次有效非空 `todo_write` 结果（不假设 `latestTodos` 字段）。
+- 打开时已有任务摘要先显示，请求 `GET /api/tasks/{taskId}/preview?view=outline`；没有摘要才并行 `view=meta`。过程行展开且缺正文时再请求 `view=turn&seq=`；不展示或保存 class 系统提示与技能原文。清单取最近一次有效非空 `todo_write` 结果（不假设 `latestTodos` 字段）。
 - 只读；不提供删除/重跑/中断。实时事件复用主聊天唯一 SSE：按 generation 与 `agent.taskId`（报告按 `task_id`）过滤 `subagent`/`subagent-settled`/`subagent-summary`/`subagent-report`，处理文本/推理/tool/retry/等待回答/工作区变更/结束；初次加载期间缓冲增量，结束/重连/回前台重新拉取校准；关闭只取消详情订阅，不影响主聊天流。
 - 加载、空记录、失败重试、404 已删除、403 权限不足、未知状态均有明确文案；同一 `taskId` 在不同节点/代次不复用状态。返回聊天保留滚动位置、草稿与附件。
 

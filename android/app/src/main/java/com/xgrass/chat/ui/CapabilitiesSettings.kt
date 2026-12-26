@@ -32,7 +32,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -179,6 +181,7 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                         value = pathDraft, onValueChange = { pathDraft = it },
                         placeholder = "自动检测", enabled = !busy, modifier = Modifier.fillMaxWidth(),
                         keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Done,
                     )
                     Spacer(Modifier.height(8.dp))
                     XButton("保存引擎路径", onClick = { save(Json.obj("browserExecutablePath" to pathDraft.trim())) }, enabled = !busy && dirty)
@@ -478,6 +481,7 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 XTextField(
                     value = newName, onValueChange = { newName = it },
                     placeholder = "新工作区技能名称", enabled = !busy, modifier = Modifier.weight(1f),
+                    imeAction = ImeAction.Done,
                     onImeAction = { create() },
                 )
                 Spacer(Modifier.width(8.dp))
@@ -815,6 +819,9 @@ private fun McpEditorPage(
 ) {
     val c = LocalXColors.current
     var confirmDiscard by remember { mutableStateOf(false) }
+    val nameFocus = remember { FocusRequester() }
+    val primaryFocus = remember { FocusRequester() }
+    val cwdFocus = remember { FocusRequester() }
     val initial = remember(draft.originalName) {
         draft.copy(saving = false, error = null)
     }
@@ -839,6 +846,9 @@ private fun McpEditorPage(
             XTextField(
                 value = draft.name, onValueChange = { onChange(draft.copy(name = it, error = null)) },
                 placeholder = "server-name", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                imeAction = ImeAction.Next,
+                onImeAction = { primaryFocus.requestFocus() },
+                focusRequester = nameFocus,
             )
             Spacer(Modifier.height(12.dp))
             FieldLabel("传输方式")
@@ -852,6 +862,9 @@ private fun McpEditorPage(
                 XTextField(
                     value = draft.command, onValueChange = { onChange(draft.copy(command = it, error = null)) },
                     placeholder = "npx", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
+                    imeAction = ImeAction.Next,
+                    onImeAction = { cwdFocus.requestFocus() },
+                    focusRequester = primaryFocus,
                 )
                 Spacer(Modifier.height(10.dp))
                 FieldLabel("参数", "每行一个参数")
@@ -866,6 +879,8 @@ private fun McpEditorPage(
                     value = draft.cwd, onValueChange = { onChange(draft.copy(cwd = it)) },
                     placeholder = "/path/to/workdir", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
                     keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done,
+                    focusRequester = cwdFocus,
                 )
                 Spacer(Modifier.height(10.dp))
                 FieldLabel("环境变量", "每行一个 KEY=VALUE")
@@ -880,6 +895,8 @@ private fun McpEditorPage(
                     value = draft.url, onValueChange = { onChange(draft.copy(url = it, error = null)) },
                     placeholder = "https://example.com/mcp", enabled = !draft.saving, modifier = Modifier.fillMaxWidth(),
                     keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Done,
+                    focusRequester = primaryFocus,
                 )
                 Spacer(Modifier.height(10.dp))
                 FieldLabel("请求头", "每行一个 Key: Value")

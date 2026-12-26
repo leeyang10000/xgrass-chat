@@ -40,6 +40,8 @@ class ChatController(
     private var activeGeneration = 0L
     private var historyLoaded = false
     private var approvalNoticeInFlight = false
+    /** Cursor currently being fetched; the same cursor allows only one request. */
+    private var olderCursorInFlight: Int? = null
 
     /** (kind, harnessId, eventId) for local notification fan-out. */
     var onNotification: ((String, String, String) -> Unit)? = null
@@ -59,6 +61,7 @@ class ChatController(
             initialBuffer.clear()
             buffering = false
             historyLoaded = false
+            olderCursorInFlight = null
             publish(ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting"))
         }
         val session = nodeManager.current()
@@ -128,6 +131,12 @@ class ChatController(
                     applyEventLocked(session, event)
                 }
             }
+            // First screen is already published; silently prefetch one older
+            // page so the top buffer exists before the reader reaches it.
+            val shouldPrefetch = synchronized(lock) {
+                gen == activeGeneration && state.hasMore && state.beforeSeq != null && !state.loadingOlder
+            }
+            if (shouldPrefetch) requestOlder(session, gen, silent = true)
         } catch (e: Throwable) {
             if (!isActive(gen)) return
             if (e is HarnessError && e.isNodeAuthRejected) {
@@ -378,27 +387,72 @@ class ChatController(
 
     fun loadOlder() {
         val session = nodeManager.current() ?: return
-        val gen = session.generation
+        requestOlder(session, session.generation, silent = false)
+    }
+
+    private fun requestOlder(session: NodeSession, gen: Long, silent: Boolean) {
         val before = synchronized(lock) {
-            if (state.loadingOlder || !state.hasMore || state.beforeSeq == null) return
+            if (gen != activeGeneration) return
+            if (state.loadingOlder || olderCursorInFlight != null) return
+            if (!state.hasMore || state.beforeSeq == null) return
+            val cursor = state.beforeSeq!!
+            olderCursorInFlight = cursor
             publish(state.copy(loadingOlder = true, historyError = null))
-            state.beforeSeq
-        } ?: return
+            cursor
+        }
         session.scope.launch {
             try {
-                val payload = session.api.getJson("/api/history?beforeSeq=$before")?.let { HistoryPayload.fromJson(it) } ?: return@launch
+                val payload = session.api.getJson("/api/history?beforeSeq=$before")?.let { HistoryPayload.fromJson(it) }
                 if (!isActive(gen)) return@launch
+                if (payload == null) {
+                    synchronized(lock) {
+                        if (gen == activeGeneration) {
+                            olderCursorInFlight = null
+                            publish(state.copy(loadingOlder = false, historyError = if (silent) null else "历史响应为空"))
+                        }
+                    }
+                    return@launch
+                }
                 synchronized(lock) {
-                    if (gen == activeGeneration) publish(ChatReducer.prependHistory(state, payload))
+                    if (gen == activeGeneration) {
+                        olderCursorInFlight = null
+                        publish(ChatReducer.prependHistory(state, payload, pageBoundary = before))
+                    }
                 }
             } catch (e: HarnessError) {
                 if (e.isNodeAuthRejected) {
+                    synchronized(lock) {
+                        if (gen == activeGeneration) olderCursorInFlight = null
+                    }
                     if (isActive(gen)) nodeManager.reportAuthFailure(gen, e)
                     return@launch
                 }
-                if (isActive(gen)) updateState { it.copy(loadingOlder = false, historyError = friendlyError(e)) }
+                if (isActive(gen)) {
+                    synchronized(lock) {
+                        if (gen == activeGeneration) {
+                            olderCursorInFlight = null
+                            // Keep beforeSeq so the same cursor can be retried.
+                            publish(state.copy(loadingOlder = false, historyError = if (silent) null else friendlyError(e)))
+                        }
+                    }
+                }
             } catch (e: Throwable) {
-                if (isActive(gen)) updateState { it.copy(loadingOlder = false, historyError = friendlyError(e)) }
+                if (isActive(gen)) {
+                    synchronized(lock) {
+                        if (gen == activeGeneration) {
+                            olderCursorInFlight = null
+                            publish(state.copy(loadingOlder = false, historyError = if (silent) null else friendlyError(e)))
+                        }
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    if (gen == activeGeneration && olderCursorInFlight == before) olderCursorInFlight = null
+                    if (gen == activeGeneration && state.loadingOlder) {
+                        // Cancelled session scope or stale response: never leave the spinner stuck.
+                        publish(state.copy(loadingOlder = false))
+                    }
+                }
             }
         }
     }

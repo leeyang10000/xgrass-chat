@@ -9,6 +9,7 @@ import com.xgrass.chat.data.PresentedFile
 import com.xgrass.chat.data.QuestionAsk
 import com.xgrass.chat.data.QuestionSpec
 import com.xgrass.chat.data.TaskPreviewPayload
+import com.xgrass.chat.data.TaskPreviewTurnPayload
 import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.data.arr
 import com.xgrass.chat.data.bool
@@ -48,6 +49,10 @@ data class TaskDetailState(
     val summaryFiles: List<PresentedFile> = emptyList(),
     val retryText: String? = null,
     val live: Boolean = false,
+    /** Outline seqs currently loading their tool bodies. */
+    val loadingProcess: Set<Int> = emptySet(),
+    /** Per-seq process load failures; keep the row retryable. */
+    val processErrors: Map<Int, String> = emptyMap(),
 ) {
     val latestTodos: List<TodoItem>
         get() = entries.asSequence()
@@ -74,12 +79,29 @@ class TaskDetailController(
     private var counter = 0
     private var pendingRefetch = false
     private var started = false
+    private var outlineAccepted = false
+    /** Turn bodies loaded in this task-detail version; reused by outline reloads. */
+    private val turnCache = HashMap<Int, TaskPreviewTurnPayload>()
+    private val turnJobs = HashMap<Int, Job>()
 
     fun start() {
         if (started) return
         started = true
         val gen = container.nodeManager.currentGeneration()
-        synchronized(lock) { publish(state.copy(generation = gen)) }
+        val hint = hintToPayload()
+        synchronized(lock) {
+            publish(
+                state.copy(
+                    generation = gen,
+                    payload = hint,
+                    status = hint?.status ?: state.status,
+                    summary = hint?.summary ?: state.summary,
+                    summaryTitle = hint?.summaryTitle ?: state.summaryTitle,
+                    summaryFiles = hint?.summaryFiles ?: state.summaryFiles,
+                    loading = hint == null,
+                ),
+            )
+        }
         jobs += scope.launch { load(silent = false, allowRefetch = true) }
         jobs += scope.launch {
             container.chatController.events.collect { (eventGen, event) ->
@@ -115,8 +137,166 @@ class TaskDetailController(
     fun close() {
         jobs.forEach { it.cancel() }
         jobs.clear()
+        turnJobs.values.forEach { it.cancel() }
+        turnJobs.clear()
+        turnCache.clear()
         scope.cancel()
     }
+
+    /** Paint task/class/report fields immediately from the chat timeline card. */
+    private fun hintToPayload(): TaskPreviewPayload? {
+        val chat = container.chatController.stateFlow.value
+        val card = chat.allTasks.firstOrNull { it.taskId == taskId }
+        val report = chat.entries.asSequence()
+            .filterIsInstance<AssistantEntry>()
+            .flatMap { it.taskReports.asSequence() }
+            .firstOrNull { it.taskId == taskId }
+        if (card == null && report == null) return null
+        val status = card?.status ?: report?.status ?: ""
+        return TaskPreviewPayload(
+            taskId = taskId,
+            taskText = card?.task ?: report?.task ?: "",
+            status = status,
+            createdAt = "",
+            updatedAt = "",
+            subAgentName = card?.subAgentName ?: report?.subAgentName ?: "",
+            classId = card?.classId ?: 0,
+            className = card?.className ?: "",
+            classDescription = "",
+            messages = emptyList(),
+            summary = report?.summary?.takeIf { it.isNotBlank() },
+            summaryTitle = report?.title,
+            summaryFiles = emptyList(),
+            pendingQuestion = null,
+        )
+    }
+
+    /** Explicitly expand one outline process row: fetch only its missing turn bodies. */
+    fun revealProcess(entry: AssistantEntry) {
+        if (!started) return
+        val seqs = entry.processSeqs
+        if (seqs.isEmpty()) return
+        val gen = container.nodeManager.currentGeneration()
+        for (seq in seqs) {
+            val cached = synchronized(lock) { turnCache[seq] }
+            if (cached != null) {
+                synchronized(lock) {
+                    if (gen == container.nodeManager.currentGeneration()) {
+                        applyTurnResultLocked(gen, entry.id, seq, cached)
+                        publish(state.copy(loadingProcess = state.loadingProcess - seq, processErrors = state.processErrors - seq))
+                    }
+                }
+                continue
+            }
+            val inFlight = synchronized(lock) {
+                if (turnJobs[seq]?.isActive == true) {
+                    true
+                } else {
+                    publish(
+                        state.copy(
+                            loadingProcess = state.loadingProcess + seq,
+                            processErrors = state.processErrors - seq,
+                        ),
+                    )
+                    false
+                }
+            }
+            if (inFlight) continue
+            val job = scope.launch {
+                try {
+                    val turn = container.taskRepository.loadTurn(taskId, seq)
+                    synchronized(lock) {
+                        if (gen != container.nodeManager.currentGeneration()) return@launch
+                        turnCache[seq] = turn
+                        applyTurnResultLocked(gen, entry.id, seq, turn)
+                        publish(
+                            state.copy(
+                                loadingProcess = state.loadingProcess - seq,
+                                processErrors = state.processErrors - seq,
+                            ),
+                        )
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    synchronized(lock) { publish(state.copy(loadingProcess = state.loadingProcess - seq)) }
+                    throw e
+                } catch (e: Throwable) {
+                    synchronized(lock) {
+                        if (gen == container.nodeManager.currentGeneration()) {
+                            publish(
+                                state.copy(
+                                    loadingProcess = state.loadingProcess - seq,
+                                    processErrors = state.processErrors + (seq to (e.message ?: "加载过程失败")),
+                                ),
+                            )
+                        }
+                    }
+                } finally {
+                    synchronized(lock) { turnJobs.remove(seq) }
+                }
+            }
+            synchronized(lock) { turnJobs[seq] = job }
+        }
+    }
+
+    fun retryProcess(entry: AssistantEntry, seq: Int) {
+        synchronized(lock) { publish(state.copy(processErrors = state.processErrors - seq)) }
+        revealProcess(entry.copy(processSeqs = listOf(seq), processPending = true))
+    }
+
+    private fun applyTurnResultLocked(gen: Long, entryId: String, seq: Int, turn: TaskPreviewTurnPayload) {
+        var found = false
+        val updated = state.entries.map { item ->
+            if (item is AssistantEntry && item.processSeqs.contains(seq) && (item.id == entryId || !found)) {
+                found = true
+                applyTurnToEntry(item, turn, gen)
+            } else item
+        }
+        if (found) publish(state.copy(entries = updated))
+    }
+
+    private fun applyTurnToEntry(entry: AssistantEntry, turn: TaskPreviewTurnPayload, gen: Long): AssistantEntry {
+        val msg = JsonObject().apply {
+            addProperty("role", "assistant")
+            addProperty("seq", turn.seq)
+            addProperty("thinking", turn.thinking)
+            addProperty("timestamp", 0)
+            val toolsArray = com.google.gson.JsonArray()
+            turn.tools.forEach { toolsArray.add(it) }
+            add("tools", toolsArray)
+        }
+        val parsed = ChatReducer.fromHistory(
+            HistoryPayload(listOf(msg), emptyList(), false, null),
+            gen,
+            pageBoundary = Int.MAX_VALUE,
+        ).entries.firstOrNull() as? AssistantEntry ?: return entry.copy(
+            processSeqs = entry.processSeqs.filter { it != turn.seq },
+            processPending = entry.processSeqs.any { it != turn.seq },
+        )
+        val remaining = entry.processSeqs.filter { it != turn.seq }
+        return entry.copy(
+            thinking = listOf(entry.thinking, parsed.thinking).filter { it.isNotBlank() }.joinToString("\n"),
+            tools = entry.tools + parsed.tools.filter { tool -> entry.tools.none { it.id == tool.id } },
+            planCards = if (parsed.planCards.isNotEmpty()) parsed.planCards else entry.planCards,
+            taskCards = (entry.taskCards + parsed.taskCards).distinctBy { it.taskId },
+            taskReports = entry.taskReports + parsed.taskReports,
+            presented = (entry.presented + parsed.presented).distinctBy { it.path },
+            cards = (entry.cards + parsed.cards).distinctBy { it.id },
+            processSeqs = remaining,
+            processPending = remaining.isNotEmpty(),
+        )
+    }
+
+    private fun applyCachedTurns(entries: List<ChatEntry>, gen: Long): List<ChatEntry> =
+        entries.map { item ->
+            if (item is AssistantEntry && item.processSeqs.isNotEmpty()) {
+                var next: AssistantEntry = item
+                for (seq in item.processSeqs) {
+                    val cached = turnCache[seq] ?: continue
+                    next = applyTurnToEntry(next, cached, gen)
+                }
+                next
+            } else item
+        }
 
     private fun publish(next: TaskDetailState) {
         state = next
@@ -139,39 +319,63 @@ class TaskDetailController(
         val gen = container.nodeManager.currentGeneration()
         synchronized(lock) {
             loadingInitial = true
-            if (!silent) publish(state.copy(loading = true, error = null, notFound = false, forbidden = false))
+            if (!silent) {
+                if (state.payload == null) publish(state.copy(loading = true, error = null, notFound = false, forbidden = false))
+                else publish(state.copy(error = null, notFound = false, forbidden = false))
+            }
         }
+        // Without a card/report hint, request metadata in parallel; a late or
+        // failed meta never overrides an accepted outline.
+        val metaJob = if (state.payload == null) {
+            scope.launch {
+                try {
+                    val meta = container.taskRepository.loadMeta(taskId)
+                    synchronized(lock) {
+                        if (gen != container.nodeManager.currentGeneration()) return@launch
+                        if (outlineAccepted) return@launch
+                        if (meta.taskId <= 0) return@launch
+                        publish(
+                            state.copy(
+                                payload = meta,
+                                generation = gen,
+                                status = meta.status.ifBlank { state.status },
+                                summary = meta.summary ?: state.summary,
+                                summaryTitle = meta.summaryTitle ?: state.summaryTitle,
+                                summaryFiles = if (meta.summaryFiles.isNotEmpty()) meta.summaryFiles else state.summaryFiles,
+                            ),
+                        )
+                    }
+                } catch (_: Throwable) {
+                    // The outline request reports failure.
+                }
+            }
+        } else null
         try {
-            val payload = container.taskRepository.load(taskId)
+            val payload = container.taskRepository.loadOutline(taskId)
+            metaJob?.cancel()
             synchronized(lock) {
                 if (gen != container.nodeManager.currentGeneration()) return
-                val entries = ChatReducer.fromHistory(
-                    HistoryPayload(messages = payload.messages, schedules = emptyList(), hasMore = false, beforeSeq = null),
-                    gen,
-                ).entries
+                outlineAccepted = true
+                val entries = buildEntries(payload, gen)
                 var status = payload.status
-                var lastIndex = entries.indexOfLast { it is AssistantEntry }
-                var adjusted = entries.toMutableList()
-                if ((status == "running" || status == "waiting_user" || status == "retrying") && lastIndex >= 0) {
-                    val a = adjusted[lastIndex] as AssistantEntry
-                    adjusted[lastIndex] = a.copy(live = true, finalized = false)
-                }
                 if (status == "waiting_user" && payload.pendingQuestion == null) status = "waiting_user"
-                publish(state.copy(
-                    generation = gen,
-                    payload = payload,
-                    entries = adjusted,
-                    loading = false,
-                    error = null,
-                    notFound = false,
-                    forbidden = false,
-                    status = status,
-                    pendingQuestion = payload.pendingQuestion,
-                    summary = payload.summary ?: state.summary,
-                    summaryTitle = payload.summaryTitle ?: state.summaryTitle,
-                    summaryFiles = if (payload.summaryFiles.isNotEmpty()) payload.summaryFiles else state.summaryFiles,
-                    live = status == "running" || status == "waiting_user" || status == "retrying",
-                ))
+                publish(
+                    state.copy(
+                        generation = gen,
+                        payload = payload,
+                        entries = entries,
+                        loading = false,
+                        error = null,
+                        notFound = false,
+                        forbidden = false,
+                        status = status,
+                        pendingQuestion = payload.pendingQuestion,
+                        summary = payload.summary ?: state.summary,
+                        summaryTitle = payload.summaryTitle ?: state.summaryTitle,
+                        summaryFiles = if (payload.summaryFiles.isNotEmpty()) payload.summaryFiles else state.summaryFiles,
+                        live = status == "running" || status == "waiting_user" || status == "retrying",
+                    ),
+                )
                 loadingInitial = false
                 val pending = buffered.toList()
                 buffered.clear()
@@ -185,6 +389,7 @@ class TaskDetailController(
                 }
             }
         } catch (e: HarnessError) {
+            metaJob?.cancel()
             if (gen != container.nodeManager.currentGeneration()) return
             synchronized(lock) {
                 loadingInitial = false
@@ -197,15 +402,21 @@ class TaskDetailController(
                     e.code == "stale_connection" -> "连接已切换，任务详情已失效"
                     else -> e.message ?: "加载任务失败"
                 }
-                publish(state.copy(
-                    loading = false,
-                    error = message,
-                    notFound = e.status == 404,
-                    forbidden = e.status == 403,
-                    live = false,
-                ))
+                publish(
+                    state.copy(
+                        loading = false,
+                        error = message,
+                        notFound = e.status == 404,
+                        forbidden = e.status == 403,
+                        live = false,
+                    ),
+                )
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            metaJob?.cancel()
+            throw e
         } catch (e: Throwable) {
+            metaJob?.cancel()
             synchronized(lock) {
                 loadingInitial = false
                 buffered.clear()
@@ -214,6 +425,20 @@ class TaskDetailController(
         }
     }
 
+    private fun buildEntries(payload: TaskPreviewPayload, gen: Long): List<ChatEntry> {
+        val entries = ChatReducer.fromHistory(
+            HistoryPayload(messages = payload.messages, schedules = emptyList(), hasMore = false, beforeSeq = null),
+            gen,
+        ).entries
+        val status = payload.status
+        val lastIndex = entries.indexOfLast { it is AssistantEntry }
+        var adjusted = entries.toMutableList()
+        if ((status == "running" || status == "waiting_user" || status == "retrying") && lastIndex >= 0) {
+            val a = adjusted[lastIndex] as AssistantEntry
+            adjusted[lastIndex] = a.copy(live = true, finalized = false)
+        }
+        return applyCachedTurns(adjusted, gen)
+    }
     private fun applyLiveLocked(event: ChatEvent) {
         when (event.type) {
             "subagent-summary" -> {

@@ -139,14 +139,15 @@ all in-flight requests/subscriptions, clears history/approvals/drafts/Apps and
 revokes object URLs; stale results are dropped. Write requests are never
 auto-replayed after a disconnect.
 
-## 6. Native Android client (`android/`, Deprecated)
+## 6. Android native client (`android/`, mainline)
 
-> Deprecated: `android/` (`com.xgrass.chat`) is kept for history and legacy tags
-> only and is no longer in default CI or new releases. The new Android/iOS
-> React Native client lives in `mobile/` (`top.xgrass.chat`); it reuses the same
-> Server/Harness contracts, now including `client: "ios"` and
-> `platform: "ios"` device registration with APNs-through-FCM generic alert
-> payloads. The notes below describe the legacy client contract lineage.
+> `android/` (`com.xgrass.chat`, Kotlin + Jetpack Compose) is the active Android
+> mainline again; CI and `publish-android.yml` run Gradle from `android/` and
+> publish `android-v<versionName>`. The React Native Android/iOS client in
+> `mobile/` (`top.xgrass.chat`) is paused and kept for source, tests and
+> `mobile-v*` history only; the Server iOS compatibility fields (`client: "ios"`
+> / `platform: "ios"`) and contract fixtures remain intact. Both packages can
+> coexist and do not read or migrate each other's data.
 
 The Android module is a third remote shell over the same two contracts:
 
@@ -173,7 +174,12 @@ The Android module is a third remote shell over the same two contracts:
   `/api/providers*`, `/api/models/list`, `/api/env-status`, `/api/skills*`,
   `/api/mcp*`, `/api/browser-profile/clear`, `/api/cua/*` routes without
   reimplementing node logic. Task detail is read-only through
-  `GET /api/tasks/{id}/preview` plus filtered deltas from the single SSE stream.
+  `GET /api/tasks/{id}/preview?view=outline` (with `view=meta` only when no card
+  hint exists, and `view=turn&seq=` loaded on process-row expansion) plus
+  filtered deltas from the single SSE stream. Chat card/code-block rendering
+  and per-turn usage align with `ui/src/components/AssistantView.tsx`,
+  `ProcessParts.tsx`, `CodeBlock.tsx`, `TurnUsagePanel.tsx` and
+  `ui/src/metrics.ts`.
 - Notifications: local channels + optional foreground `dataSync` service; SSE
   and push share local fixed-text templates and event dedupe. Server-side
   `/v1/devices` + `/v1/harness/notify` fan out only `{kind, harness_id,
