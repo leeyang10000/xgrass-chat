@@ -252,23 +252,56 @@ impl Job {
         (text, lossy)
     }
 
-    /// Read the whole retained tail without advancing the cursor (used by the
-    /// promotion result).
+    fn notification_output(&self) -> (Option<String>, bool) {
+        let mut consumed = self.consumed.lock().expect("job consumed lock");
+        let output = self.output.lock().expect("job output lock");
+        // A notice without inline text must leave the unread window for job_output.
+        if output.len().saturating_sub((*consumed).max(output.dropped)) > INLINE_OUTPUT_BYTES {
+            return (None, *consumed < output.dropped);
+        }
+        let (text, next, lossy) = output.read_from(*consumed);
+        *consumed = next;
+        (Some(text), lossy)
+    }
+
+    /// Read the whole retained tail without advancing the cursor.
     pub fn peek_tail(&self, limit: usize) -> String {
         let output = self.output.lock().expect("job output lock");
         let start = output.len().saturating_sub(limit);
         output.read_from(start).0
     }
 
+    /// Hand a timed-out foreground command back to the notifier. Settlement must
+    /// not race between taking the partial output and enabling notification.
+    pub(crate) fn promote_if_running(&self, limit: usize) -> Option<String> {
+        let state = self.state.lock().expect("job state lock");
+        if state.status.is_terminal() {
+            return None;
+        }
+        let mut consumed = self.consumed.lock().expect("job consumed lock");
+        let output = self.output.lock().expect("job output lock");
+        let mut start = output.text.len().saturating_sub(limit);
+        while !output.text.is_char_boundary(start) {
+            start += 1;
+        }
+        *consumed = output.len();
+        self.awaited.store(false, Ordering::SeqCst);
+        Some(output.text[start..].to_string())
+    }
+
     /// Consume output up to the current end (the caller already returned it).
     pub fn consume_all(&self) {
-        let output = self.output.lock().expect("job output lock");
-        *self.consumed.lock().expect("job consumed lock") = output.len();
+        let mut consumed = self.consumed.lock().expect("job consumed lock");
+        *consumed = self.output.lock().expect("job output lock").len();
     }
 
     /// Snapshot for `job_list`.
     pub fn snapshot(&self) -> Value {
         let state = self.state.lock().expect("job state lock");
+        self.snapshot_from(&state)
+    }
+
+    fn snapshot_from(&self, state: &JobState) -> Value {
         json!({
             "jobId": self.id,
             "kind": self.kind,
@@ -334,10 +367,9 @@ impl Job {
             && !self.killed_by_model.load(Ordering::SeqCst)
         {
             if let Some(notifier) = &self.notifier {
-                let (text, lossy) = self.read_new_output();
+                let (inline_output, lossy) = self.notification_output();
                 let detail =
                     lossy.then(|| "output was truncated before the first read".to_string());
-                let inline_output = (text.len() <= INLINE_OUTPUT_BYTES).then_some(text);
                 let notification = JobNotification {
                     job_id: self.id.clone(),
                     kind: self.kind.clone(),
@@ -396,6 +428,21 @@ impl JobRegistry {
         F: FnOnce(Arc<Job>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = JobCompletion> + Send,
     {
+        self.start_job(kind, label, parent, false, work)
+    }
+
+    pub(crate) fn start_job<F, Fut>(
+        self: &Arc<Self>,
+        kind: &str,
+        label: &str,
+        parent: Option<tokio_util::sync::CancellationToken>,
+        foreground: bool,
+        work: F,
+    ) -> Arc<Job>
+    where
+        F: FnOnce(Arc<Job>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = JobCompletion> + Send,
+    {
         let id = format!("{kind}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         let (done, _) = tokio::sync::watch::channel(false);
         let job = Arc::new(Job {
@@ -415,7 +462,7 @@ impl JobRegistry {
                 .unwrap_or_else(|| self.shutdown.clone())
                 .child_token(),
             done,
-            awaited: AtomicBool::new(false),
+            awaited: AtomicBool::new(foreground),
             killed_by_model: AtomicBool::new(false),
             teardown: AtomicBool::new(false),
             notifier: self.notifier.clone(),
@@ -540,7 +587,7 @@ impl Tool for JobOutputTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "job_output",
-            "Read a background job's output. With wait=true, wait up to timeout_ms for it to finish.",
+            "Read unread output and status when the completion notice is insufficient. With wait=true, wait up to timeout_ms; a timeout does not mean the job finished.",
             json!({
                 "type": "object",
                 "properties": {
@@ -564,6 +611,9 @@ impl Tool for JobOutputTool {
                 format!("unknown job {id:?}"),
             );
         };
+        // An explicit waiter owns the unread output, even if the producer settles
+        // before the wait future resumes.
+        job.mark_awaited();
         if args.get("wait").and_then(Value::as_bool).unwrap_or(false) {
             let timeout = args
                 .get("timeout_ms")
@@ -588,9 +638,14 @@ impl Tool for JobOutputTool {
                 }
             }
         }
-        job.mark_awaited();
-        let (text, lossy) = job.read_new_output();
-        let snapshot = job.snapshot();
+        let (snapshot, (text, lossy)) = {
+            let state = job.state.lock().expect("job state lock");
+            let output = job.read_new_output();
+            if !state.status.is_terminal() {
+                job.awaited.store(false, Ordering::SeqCst);
+            }
+            (job.snapshot_from(&state), output)
+        };
         let mut result = json!({
             "job": snapshot,
             "output": text,
@@ -649,7 +704,11 @@ pub fn register_job_tools(pipeline: &mut crate::tool::ToolPipeline, registry: Ar
 
 /// The system-prompt section explaining background jobs.
 pub fn jobs_system_prompt_section() -> &'static str {
-    "tool:jobs\nTrack every job id you start. A job keeps running across steps and turns. You are notified when a job finishes; do not busy-poll or sleep waiting for one. Use job_output to read output and job_kill to stop a job. For independent long commands, start them together in parallel as background jobs in ONE bash or pwsh call with `commands[]` (one description + command per entry) instead of running them one at a time; read each with job_output after its completion notice."
+    "tool:jobs\nRun short commands directly. Batch independent long commands in one bash or pwsh \
+     call with `commands[]`. Track job ids and wait for required results, not just startup. \
+     Use completion notices directly when sufficient; use `job_output` only for missing output \
+     or status (wait=true to block). Do not busy-poll, sleep or restart a running job. \
+     Use `job_kill` to stop a job."
 }
 
 #[cfg(test)]
@@ -678,6 +737,112 @@ mod tests {
             cancel: None,
             plan_mode: false,
         }
+    }
+
+    struct Notices(tokio::sync::mpsc::UnboundedSender<JobNotification>);
+
+    #[async_trait]
+    impl JobNotifier for Notices {
+        async fn deliver(&self, notification: JobNotification) {
+            self.0.send(notification).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn notices_only_consume_output_they_deliver() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = JobRegistry::new(Some(Arc::new(Notices(tx))));
+        let tool = JobOutputTool::new(registry.clone());
+        for size in [
+            INLINE_OUTPUT_BYTES,
+            INLINE_OUTPUT_BYTES + 1,
+            OUTPUT_RING_BYTES + 1,
+        ] {
+            let job = registry.start("bash", "checks", move |_| async move {
+                JobCompletion::completed(1, "x".repeat(size))
+            });
+            let notice = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(notice.job_id, job.id());
+            assert_eq!(notice.status, JobStatus::Failed);
+            assert_eq!(notice.detail.is_some(), size > OUTPUT_RING_BYTES);
+            let args = json!({ "job_id": job.id() });
+            let first = tool.execute(&context(), args.clone()).await;
+            let result: Value = serde_json::from_str(first.content[0].as_text().unwrap()).unwrap();
+            assert_eq!(result["job"]["exitCode"], 1);
+            if size <= INLINE_OUTPUT_BYTES {
+                assert_eq!(notice.inline_output, Some("x".repeat(size)));
+                assert_eq!(result["output"], "");
+            } else {
+                assert!(notice.inline_output.is_none());
+                assert_eq!(result["output"], "x".repeat(size.min(OUTPUT_RING_BYTES)));
+                assert_eq!(result["outputTruncated"] == true, size > OUTPUT_RING_BYTES);
+            }
+            let second = tool.execute(&context(), args).await;
+            let result: Value = serde_json::from_str(second.content[0].as_text().unwrap()).unwrap();
+            assert_eq!(result["output"], "");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_read_preserves_notification_and_waiter_receives_short_result() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = JobRegistry::new(Some(Arc::new(Notices(tx))));
+        let tool = JobOutputTool::new(registry.clone());
+        for wait in [false, true] {
+            let (finish, ready) = tokio::sync::oneshot::channel();
+            let job = registry.start("bash", "check", move |_| async move {
+                ready.await.unwrap();
+                JobCompletion::completed(0, "done")
+            });
+            job.append_output("started");
+            let ctx = context();
+            let read = tool.execute(&ctx, json!({ "job_id": job.id(), "wait": wait }));
+            let (outcome, _) = tokio::join!(biased; read, async { finish.send(()).unwrap() });
+            let result: Value =
+                serde_json::from_str(outcome.content[0].as_text().unwrap()).unwrap();
+            if wait {
+                assert_eq!(result["job"]["status"], "completed");
+                assert_eq!(result["output"], "starteddone");
+            } else {
+                assert_eq!(result["job"]["status"], "running");
+                assert_eq!(result["output"], "started");
+                let notice = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(notice.inline_output.as_deref(), Some("done"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_owns_output_until_promoted() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = JobRegistry::new(Some(Arc::new(Notices(tx))));
+        let direct = registry.start_job("bash", "direct", None, true, |_| async {
+            JobCompletion::completed(0, "direct result")
+        });
+        direct.wait().await;
+        assert!(direct.promote_if_running(1024).is_none());
+        assert_eq!(direct.read_new_output().0, "direct result");
+
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let slow = registry.start_job("bash", "slow", None, true, move |_| async move {
+            wait.await.unwrap();
+            JobCompletion::completed(0, "final result")
+        });
+        slow.append_output("first part");
+        assert_eq!(slow.promote_if_running(1024).as_deref(), Some("first part"));
+        finish.send(()).unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.job_id, slow.id());
+        assert_eq!(notice.inline_output.as_deref(), Some("final result"));
     }
 
     #[tokio::test]

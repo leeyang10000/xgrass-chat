@@ -109,10 +109,11 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   diagnostic). New apps must set it explicitly.
 - `description`, `icon`, `category`: optional. Prefer a short emoji/glyph for
   `icon`. `category` is a host category key: the UI translates known keys via
-  `apps.category.{key}` (for example `system` → 系统 / System) and displays an
-  unknown key verbatim.
-- `i18n`: optional per-locale display overrides, for example
-  `{ "zh": { "name": "浏览器", "description": "内置浏览器…" } }`. Top-level
+  `apps.category.{key}` (for example, `system` displays as `System` in English)
+  and displays an unknown key verbatim.
+- `i18n`: optional per-locale display overrides. For example, replace the
+  placeholders in `{ "zh": { "name": "<Chinese name>", "description": "<Chinese description>" } }`
+  with the localized text. Top-level
   `name` / `description` remain the default (English) fallback. The host UI
   reads `i18n[locale]` per field and falls back to the top-level text when the
   locale or field is missing; Launchpad search matches both the default and

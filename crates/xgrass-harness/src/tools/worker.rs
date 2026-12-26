@@ -42,12 +42,12 @@ impl Tool for SummaryTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "summary",
-            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task: call no other tool after it, except `promote` in the same message when the task produced a reusable class improvement. Call it only when every requested part is done, or the parts not done are listed in the markdown with the reason.",
+            "Publish the self-contained user-facing answer as markdown, matched to the task's requested depth. This call completes the task: call no other tool after it, except `promote` in the same message when the task produced a reusable class improvement. Only claim success when required outcomes are verified, including required job results. If blocked, distinguish failed from unverified items and give the reason and what is needed.",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Short plain-language topic label (not a formal report banner unless delivering a report)." },
-                    "summary": { "type": "string", "description": "Self-contained user-visible markdown (never a pointer to a workspace file), scaled to the task's depth: 2-4 direct sentences for a quick check, a focused explanation for a follow-up, or a structured report with numbers, comparisons and conclusions only when explicitly requested." },
+                    "summary": { "type": "string", "description": "Self-contained user-visible markdown (never a pointer to a workspace file), scaled to the task's depth: answer quick checks directly; for complex work include the method, verification results and residual risks. Give a structured report only when explicitly requested." },
                     "files": {
                         "type": "array",
                         "description": "Only deliverables the user must open separately (Office documents, spreadsheets, slide decks, images). Leave empty for ordinary query results.",
@@ -86,13 +86,17 @@ impl Tool for SummaryTool {
             .record_summary(title, summary, files.clone())
             .await
         {
-            Ok(value) => ToolOutcome::success(
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
-            )
-            .with_log_event(
-                "subagent/summary",
-                json!({ "title": title, "summary": summary, "files": files }),
-            ),
+            Ok(value) => {
+                let mut outcome = ToolOutcome::success(
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
+                )
+                .with_log_event(
+                    "subagent/summary",
+                    json!({ "title": title, "summary": summary, "files": files }),
+                );
+                outcome.conclude_turn = true;
+                outcome
+            }
             Err(message) => ToolOutcome::failure("summary", "SUMMARY_FAILED", message),
         }
     }
@@ -204,7 +208,12 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(summary.contains("scaled to the task's depth"));
-        assert!(summary.contains("2-4 direct sentences for a quick check"));
+        assert!(summary.contains("answer quick checks directly"));
+        assert!(summary.contains("method, verification results and residual risks"));
+        assert!(schema
+            .description
+            .contains("including required job results"));
+        assert!(schema.description.contains("failed from unverified"));
         assert!(summary.contains("only when explicitly requested"));
         let title = schema.parameters["properties"]["title"]["description"]
             .as_str()

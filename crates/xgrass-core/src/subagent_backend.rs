@@ -957,7 +957,7 @@ impl SubAgentRuntime {
             agent.enqueue(
                 Message::developer(
                     vec![ContentBlock::text(
-                        "The task is not complete. Call `summary` before finishing; the runtime will not mark it completed otherwise.",
+                        "No `summary` was recorded. If the requirements are met, call `summary` now without repeating checks. Otherwise finish only missing work and essential verification. If blocked, report failed or unverified items and why in `summary`.",
                     )],
                     "subagent-gate",
                 ),

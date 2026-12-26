@@ -2037,25 +2037,34 @@ mod tests {
     }
 
     fn tool_response(call_id: &str, name: &str, arguments: &str) -> Vec<StreamChunk> {
-        vec![
-            StreamChunk::BlockStart {
-                index: 0,
-                block_type: "tool-call".into(),
-            },
-            StreamChunk::ToolCallDelta {
-                index: 0,
-                id: call_id.into(),
-                name: Some(name.into()),
-                arguments_delta: arguments.into(),
-            },
-            StreamChunk::BlockEnd {
-                index: 0,
-                block: ContentBlock::ToolCall {
-                    id: call_id.into(),
-                    name: name.into(),
-                    arguments: arguments.into(),
+        tool_batch(&[(call_id, name, arguments)])
+    }
+
+    fn tool_batch(calls: &[(&str, &str, &str)]) -> Vec<StreamChunk> {
+        let mut chunks = Vec::new();
+        for (index, &(call_id, name, arguments)) in calls.iter().enumerate() {
+            chunks.extend([
+                StreamChunk::BlockStart {
+                    index: index as u32,
+                    block_type: "tool-call".into(),
                 },
-            },
+                StreamChunk::ToolCallDelta {
+                    index: index as u32,
+                    id: call_id.into(),
+                    name: Some(name.into()),
+                    arguments_delta: arguments.into(),
+                },
+                StreamChunk::BlockEnd {
+                    index: index as u32,
+                    block: ContentBlock::ToolCall {
+                        id: call_id.into(),
+                        name: name.into(),
+                        arguments: arguments.into(),
+                    },
+                },
+            ]);
+        }
+        chunks.extend([
             StreamChunk::Usage {
                 usage: TokenUsage {
                     input_tokens: 5,
@@ -2067,7 +2076,100 @@ mod tests {
                 reason: FinishReason::ToolCalls,
                 replay_state: None,
             },
-        ]
+        ]);
+        chunks
+    }
+
+    struct WorkerTools;
+
+    #[async_trait]
+    impl crate::tools::worker::SummaryBackend for WorkerTools {
+        async fn record_summary(
+            &self,
+            _title: &str,
+            summary: &str,
+            _files: Value,
+        ) -> Result<Value, String> {
+            if summary == "reject" {
+                return Err("not recorded".into());
+            }
+            Ok(json!({ "recorded": true }))
+        }
+    }
+
+    #[async_trait]
+    impl crate::tools::worker::PromoteBackend for WorkerTools {
+        async fn promote(&self, _args: Value) -> Result<Value, String> {
+            Ok(json!({ "promoted": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_summary_needs_only_one_model_request() {
+        use crate::tools::worker::SummaryTool;
+
+        let response = tool_response("s", "summary", r#"{"title":"Result","summary":"42"}"#);
+        let responses = vec![response.into_iter().map(Ok).collect()];
+        let adapter = Arc::new(RecordingAdapter::new(responses));
+        let (mut agent, _) = setup_adapter("quick-summary", adapter.clone());
+        agent
+            .pipeline
+            .register(Arc::new(SummaryTool::new(Arc::new(WorkerTools))));
+        agent.followup(Message::user("Report the result"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+        assert!(agent
+            .session()
+            .events()
+            .iter()
+            .any(|event| event.kind == "subagent/summary"));
+    }
+
+    #[tokio::test]
+    async fn summary_retries_failure_then_concludes_after_same_message_promote() {
+        use crate::tools::worker::{PromoteTool, SummaryTool};
+
+        let failed = tool_response("s1", "summary", r#"{"title":"Task","summary":"reject"}"#);
+        let success = tool_batch(&[
+            ("s2", "summary", r#"{"title":"Task","summary":"Verified"}"#),
+            (
+                "p",
+                "promote",
+                r#"{"no_change":false,"rationale":"Reusable workflow"}"#,
+            ),
+        ]);
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            failed.into_iter().map(Ok).collect(),
+            success.into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("worker-summary", adapter.clone());
+        agent
+            .pipeline
+            .register(Arc::new(SummaryTool::new(Arc::new(WorkerTools))));
+        agent
+            .pipeline
+            .register(Arc::new(PromoteTool::new(Arc::new(WorkerTools))));
+        agent.followup(Message::user("Report the result"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        let events = events.lock().unwrap();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolEnd { name, outcome, .. } => {
+                    Some((name.as_str(), outcome.is_error, outcome.conclude_turn))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("summary", true, false),
+                ("summary", false, true),
+                ("promote", false, false)
+            ]
+        );
     }
 
     struct UpperTool;

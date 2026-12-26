@@ -89,7 +89,7 @@ fn shell_schema(name: &str, description: &str, with_jobs: bool) -> ToolSchema {
             "commands": {
                 "type": "array",
                 "minItems": 1,
-                "description": "Several independent commands to start together as background jobs in parallel. Use this instead of `command` (do not mix both); every entry needs its own description and command, and the call returns all job ids immediately instead of waiting. Read each with `job_output` when its completion notice arrives.",
+                "description": "Start independent long commands together as background jobs instead of `command` (do not mix both). Each entry needs a description and command. Returned ids only confirm startup. Check completion notices and use `job_output` only for missing results.",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -114,7 +114,7 @@ fn shell_schema(name: &str, description: &str, with_jobs: bool) -> ToolSchema {
     if with_jobs {
         parameters["properties"]["run_in_background"] = json!({
             "type": "boolean",
-            "description": "Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies."
+            "description": "For a long command, return a job id immediately. Use the completion notice or job_output for missing results, job_kill to stop. No timeout applies."
         });
     }
     ToolSchema::new(name, description, parameters)
@@ -193,37 +193,29 @@ fn spawn_shell_job(
     name: &str,
     description: &str,
     command: String,
-    cwd: PathBuf,
-    shell: ShellOverride,
+    options: ShellExecOptions,
+    foreground: bool,
 ) -> std::sync::Arc<crate::jobs::Job> {
     let label = format!("{description}: {command}");
     let shell_handle = ctx.shell.clone();
     let cancel = ctx.cancel.clone();
-    registry.start_with_cancel(name, &label, cancel, move |job| {
+    registry.start_job(name, &label, cancel, foreground, move |job| {
         let out_job = job.clone();
-        let err_job = job.clone();
-        let shell_handle = shell_handle.clone();
-        let shell_override = shell.clone();
-        let command = command.clone();
-        let cwd = cwd.clone();
         let cancel = job.cancel_token();
         async move {
             let result = shell_handle
                 .exec(
                     &command,
                     ShellExecOptions {
-                        shell: Some(shell_override),
-                        cwd: Some(cwd),
-                        env: Vec::new(),
                         inherit_env: true,
-                        timeout: None,
                         cancel: Some(cancel),
                         on_stdout: Some(std::sync::Arc::new(move |text: &str| {
                             out_job.append_output(text)
                         })),
                         on_stderr: Some(std::sync::Arc::new(move |text: &str| {
-                            err_job.append_output(text)
+                            job.append_output(text)
                         })),
+                        ..options
                     },
                 )
                 .await;
@@ -296,8 +288,12 @@ async fn run_shell(
                 name,
                 &description,
                 command,
-                cwd.clone(),
-                shell.clone(),
+                ShellExecOptions {
+                    cwd: Some(cwd.clone()),
+                    shell: Some(shell.clone()),
+                    ..Default::default()
+                },
+                false,
             );
             job_ids.push(job.id().to_string());
             started.push(json!({
@@ -357,8 +353,12 @@ async fn run_shell(
             name,
             description.unwrap_or("shell command"),
             command.to_string(),
-            cwd.clone(),
-            shell,
+            ShellExecOptions {
+                cwd: Some(cwd.clone()),
+                shell: Some(shell),
+                ..Default::default()
+            },
+            !run_in_background,
         );
 
         if run_in_background {
@@ -393,9 +393,7 @@ async fn run_shell(
                 return ToolOutcome::failure(name, "ABORTED", "command aborted");
             }
         }
-        if !job.is_terminal() {
-            let output = job.peek_tail(MAX_OUTPUT_BYTES);
-            job.consume_all();
+        if let Some(output) = job.promote_if_running(MAX_OUTPUT_BYTES) {
             return ToolOutcome::success(
                 serde_json::to_string_pretty(&json!({
                     "kind": "promoted",
@@ -407,7 +405,6 @@ async fn run_shell(
                 .unwrap_or_default(),
             );
         }
-        job.mark_awaited();
         let (text, _) = job.read_new_output();
         let exit_code = job.snapshot()["exitCode"].as_i64().unwrap_or(1) as i32;
         return format_shell_outcome(ctx, name, text, exit_code).await;

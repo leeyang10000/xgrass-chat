@@ -321,6 +321,10 @@ fn route_args(args: &Value) -> Result<(Option<String>, Option<String>), String> 
 #[async_trait]
 impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
+        let task = json!({
+            "type": "string",
+            "description": "This worker's goal, unseen context, constraints and observable success criteria. Include related task_id and exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
+        });
         ToolSchema::new(
             "dispatch_task",
             "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
@@ -328,7 +332,7 @@ impl Tool for DispatchTaskTool {
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
-                    "task": { "type": "string", "description": "One precise, brief task in plain language: the goal and its proportional depth; the conditions and constraints the worker cannot see (from chat/memory); the related task_id when this work relates to a prior task; the exact file paths involved (including presented / summary.files paths to reuse). Not curl/python steps or a markdown file for notes. For a casual question ask for a quick check (1-2 sources) and a direct 2-4 sentence answer; reserve structured reports for explicit report requests. Do not add verify-again, cross-check or test-plan requirements unless the user asked. For code work give the repo or path, the symptom or desired behaviour and any constraints, not step-by-step instructions. Put every part of a multi-part request into the task. Never give two parallel tasks the same file to edit." },
+                    "task": task,
                     "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
@@ -338,7 +342,7 @@ impl Tool for DispatchTaskTool {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                                "task": { "type": "string", "description": "One precise, brief task, same shape as a single task: goal and proportional depth; conditions and constraints from chat/memory; related task_id; exact file paths. Keep casual checks brief. Do not add verify-again, cross-check or test-plan requirements unless the user asked. For code work give the repo or path, the symptom or desired behaviour and any constraints, not step-by-step instructions. Put every part of a multi-part request into the task. Never give two parallel tasks the same file to edit." },
+                                "task": task,
                                 "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                                 "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." }
                             },
@@ -411,7 +415,7 @@ impl Tool for SendSubagentTool {
                         "enum": ["interrupt"],
                         "description": "interrupt the current task; message is ignored. Use only when the user asks to stop, never to revise or retarget a task."
                     },
-                    "message": { "type": "string", "description": "What the user wants next and the target depth, in plain language. To revise a live task, state the changed goal, method, skill or model and tell the worker to adjust in place, keeping unfinished useful work. Deepen one step at a time around the user's follow-up rather than jumping to a full report unless asked. Note: if you omit task_id and the instance's latest task already completed, this starts a fresh worker session (passing the completed task's task_id instead continues that task's own session) — include a brief 1-sentence baseline of the subject and prior finding, plus that task_id and any presented / summary.files paths to reuse, so the follow-up is self-contained. When revising an earlier output, tell the worker to edit those files in place at the same paths instead of creating a copy or a new version. Do not include shell steps or instructions to store notes in a file. Required unless action is interrupt." }
+                    "message": { "type": "string", "description": "Required unless interrupting. Send only the changed goal, constraints and success criteria. Reuse prior results, edit in place and recheck only affected work. Pass task_id to continue; omitting it after completion starts a fresh worker session, so include the prior finding, related task_id and presented / summary.files paths to reuse." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -636,8 +640,10 @@ mod tests {
             ["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(single_task.contains("verify-again"));
-        assert!(batch_task.contains("verify-again"));
+        assert_eq!(single_task, batch_task);
+        assert!(single_task.contains("observable success criteria"));
+        assert!(single_task.contains("Cover the request once across tasks"));
+        assert!(single_task.contains("integration checks together"));
     }
 
     #[tokio::test]
@@ -764,10 +770,9 @@ mod tests {
 
         let dispatch = DispatchTaskTool::new(Arc::new(StubBackend)).schema();
         let dispatch_args = dispatch.parameters.to_string();
-        assert!(dispatch_args.contains("proportional depth"));
-        assert!(dispatch_args.contains("2-4 sentence"));
-        assert!(dispatch_args.contains("reserve structured reports for explicit report requests"));
-        assert!(dispatch_args.contains("relates to a prior task"));
+        assert!(dispatch_args.contains("Keep quick checks narrow"));
+        assert!(dispatch_args.contains("risks and required verification"));
+        assert!(!dispatch_args.contains("2-4 sentence"));
         assert!(dispatch_args.contains("task_id"));
         assert!(dispatch_args.contains("presented / summary.files paths to reuse"));
         assert!(!dispatch_args.contains("workspace paths or a markdown file"));
@@ -776,7 +781,7 @@ mod tests {
         let message = send.parameters["properties"]["message"]["description"]
             .as_str()
             .unwrap_or_default();
-        assert!(message.contains("Deepen one step at a time"));
+        assert!(message.contains("recheck only affected work"));
         assert!(message.contains("starts a fresh worker session"));
         assert!(message.contains("prior finding"));
         assert!(message.contains("task_id"));
