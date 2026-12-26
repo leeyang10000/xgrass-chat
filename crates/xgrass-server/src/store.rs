@@ -168,6 +168,7 @@ pub enum DeviceError {
 #[derive(Debug, Clone)]
 pub struct NotifyRecipient {
     pub id: String,
+    pub platform: String,
     pub provider: String,
     pub token: Option<String>,
     pub token_ciphertext: Option<String>,
@@ -183,8 +184,8 @@ pub fn validate_device_fields(
     push_provider: &str,
     push_token: Option<&str>,
 ) -> Result<(), String> {
-    if platform != "android" {
-        return Err("platform must be android".into());
+    if platform != "android" && platform != "ios" {
+        return Err("platform must be android or ios".into());
     }
     if device_id.is_empty()
         || device_id.len() > MAX_DEVICE_ID_LEN
@@ -1770,15 +1771,15 @@ impl ServerStore {
         &self,
         harness_id: &str,
     ) -> Result<Vec<NotifyRecipient>, String> {
-        let rows: Vec<(String, String, Option<String>, String, String)> = sqlx::query_as(
-            "SELECT CONVERT(d.id USING utf8mb4), d.provider, d.token_ciphertext, CONVERT(d.account_id USING utf8mb4), CONVERT(d.device_id USING utf8mb4) FROM devices d JOIN users u ON u.id = d.account_id AND u.disabled_at IS NULL WHERE d.platform = 'android' AND EXISTS (SELECT 1 FROM api_keys k WHERE k.harness_id = ? AND k.account_id = d.account_id AND k.revoked_at IS NULL) ORDER BY d.id LIMIT 200",
+        let rows: Vec<(String, String, String, Option<String>, String, String)> = sqlx::query_as(
+            "SELECT CONVERT(d.id USING utf8mb4), d.platform, d.provider, d.token_ciphertext, CONVERT(d.account_id USING utf8mb4), CONVERT(d.device_id USING utf8mb4) FROM devices d JOIN users u ON u.id = d.account_id AND u.disabled_at IS NULL WHERE d.platform IN ('android', 'ios') AND EXISTS (SELECT 1 FROM api_keys k WHERE k.harness_id = ? AND k.account_id = d.account_id AND k.revoked_at IS NULL) ORDER BY d.id LIMIT 200",
         )
         .bind(harness_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|_| "list notify recipients failed".to_string())?;
         let mut recipients = Vec::with_capacity(rows.len());
-        for (id, provider, token_ciphertext, account_id, device_id) in rows {
+        for (id, platform, provider, token_ciphertext, account_id, device_id) in rows {
             let token = if provider == "fcm" {
                 match token_ciphertext.as_deref() {
                     Some(ciphertext) => match decrypt_server_secret(
@@ -1802,6 +1803,7 @@ impl ServerStore {
             };
             recipients.push(NotifyRecipient {
                 id,
+                platform,
                 provider,
                 token,
                 token_ciphertext,
@@ -4613,7 +4615,9 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(validate_device_fields("ios", "d1", "none", None).is_err());
+            assert!(validate_device_fields("ios", "d1", "none", None).is_ok());
+            assert!(validate_device_fields("ios", "d1", "fcm", Some("t")).is_ok());
+            assert!(validate_device_fields("windows", "d1", "none", None).is_err());
             assert!(validate_device_fields("android", "d1", "fcm", None).is_err());
             assert!(validate_device_fields("android", "d1", "none", Some("t")).is_err());
 

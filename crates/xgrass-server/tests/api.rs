@@ -1761,6 +1761,20 @@ fn contract_fixtures_match_server_wire_shapes() {
         serde_json::to_value(&register_response).unwrap(),
         register_response_value
     );
+    let ios_register: DeviceRegisterRequest =
+        serde_json::from_value(load("devices_register_ios_request.json")).unwrap();
+    validate_device_request(&ios_register).unwrap();
+    assert_eq!(ios_register.platform, "ios");
+    assert_eq!(ios_register.push_provider, "fcm");
+    assert!(ios_register.push_token.is_some());
+    let ios_response_value = load("devices_register_ios_response.json");
+    let ios_response: DeviceResponse =
+        serde_json::from_value(ios_response_value.clone()).unwrap();
+    assert_eq!(ios_response.device.platform, "ios");
+    assert_eq!(
+        serde_json::to_value(&ios_response).unwrap(),
+        ios_response_value
+    );
     let list_value = load("devices_list_response.json");
     let list: DeviceListResponse = serde_json::from_value(list_value.clone()).unwrap();
     assert_eq!(list.devices.len(), 2);
@@ -2010,6 +2024,7 @@ impl xgrass_server::push::PushSender for FailingTestPushSender {
 
     fn send<'a>(
         &'a self,
+        _platform: &'a str,
         _token: &'a str,
         _message: xgrass_server::push::PushMessage<'a>,
     ) -> xgrass_server::push::BoxFuture<'a, xgrass_server::push::PushResult> {

@@ -7,6 +7,7 @@
 | Harness 数据面 `xgrass-harness` | `cargo run -p xgrass-host --bin xgrass-harness`（或 `pnpm dev`） | 鉴权 Bearer HTTP `/api/*` + fetch SSE `/api/events` |
 | 兼容入口 `xgrass-web` | `cargo run -p xgrass-web`（`pnpm dev:web`） | 同一 `xgrass-host` 实现的薄入口，不再是无鉴权第二套服务 |
 | Tauri 2 桌面 | `npm run tauri dev` | 自动拉起自有 `xgrass-harness` sidecar，经 HTTP/SSE 连接；本机窗口/托盘/截图/安全存储走 IPC |
+| 移动客户端 `mobile/`（React Native + TypeScript） | `pnpm --dir mobile start` / `npm run mobile:android` / `npm run mobile:ios` | iOS + Android 双端客户端（`top.xgrass.chat`），只驱动远端节点；旧 `android/`（`com.xgrass.chat`）已废弃仅保留历史 |
 | Server 控制面 `xgrass-server` | 需 MySQL 8.4 `XGRASS_SERVER_DATABASE_URL`，`cargo run -p xgrass-server -- serve` → <http://127.0.0.1:3100> | 邀请制账号、设备登记、认领、版本化同步、原生应用层中继与远程访问会话、黑名单/权限模板/四类配额、流量统计、管理 API `/v1/admin/*`；只提供 `/v1`、`/health`、内部与中继，不内置浏览器 SPA |
 | 浏览器 Web / Admin 静态镜像 | `deploy/docker/Dockerfile.web` / `Dockerfile.admin`（`xgrass-chat-web` / `xgrass-chat-admin`） | 仅用 Caddy `:80` 提供构建后的 `ui/dist` / `admin/dist`，不反代 `/v1`；边缘在 `chat.example.com` / `chat-admin.example.com` 同域把 `/v1/*` 反代到 Server、GET/HEAD 反代到静态镜像 |
 | 管理后台 `admin/` | `pnpm --dir admin dev`（代理 `/v1` → `127.0.0.1:3100`） | 管理员 Web 控制台（登录、总览、邀请码、用户、设备管理、远程会话、黑名单、权限模板、流量统计、审计日志），生产由独立静态镜像同源托管 |
@@ -92,7 +93,25 @@ npm run tauri dev
 
 桌面端带系统托盘：左键托盘图标显示/隐藏窗口，右键菜单可显示窗口或退出；关闭窗口时隐藏到托盘而不是退出。macOS 关窗口后 Dock 图标也去掉，只留菜单栏托盘，从托盘再次打开时 Dock 图标恢复。debug 与 release 都使用 Windows GUI subsystem，不显示控制台黑框。
 
-## Android 原生客户端
+## 移动客户端（React Native · Android / iOS）
+
+`mobile/` 是新的双端客户端：React Native 0.89.1 + React 19.3 + TypeScript（strict，pnpm 锁定），Android `applicationId` 与 iOS `Bundle Identifier` 均为 `top.xgrass.chat`，可与旧 `com.xgrass.chat` 应用同装互不读写。它只驱动远端节点，在双端提供连接/账号/局域网信任、流式对话与审批/提问/计划、远端设置、应用中心与单活动应用 WebView、统一文件预览、本机通知与 iOS/Android 平台适配（OkHttp/URLSession 私有证书固定、SSE、局域网发现、语音、PDF 渲染、WebView Cookie 清理）。
+
+```bash
+pnpm --dir mobile install --frozen-lockfile
+pnpm --dir mobile typecheck
+pnpm --dir mobile lint
+pnpm --dir mobile test
+npm run mobile:start
+npm run mobile:android    # 需要 ANDROID_HOME / JDK 17+；Debug 默认连接 http://127.0.0.1:3100（adb reverse tcp:3100 tcp:3100）
+npm run mobile:ios        # 需要 macOS + Xcode + CocoaPods（pnpm --dir mobile ios:pods）
+```
+
+Android 构建：`mobile/android/gradlew.bat :app:assembleDebug`（产物 `mobile/android/app/build/outputs/apk/debug/app-debug.apk`）；iOS 在 macOS 上 `cd mobile/ios && pod install` 后用 `XgrassChat.xcworkspace` 构建。运行时说明、平台原生桥、签名与限制见 [`mobile/README.md`](mobile/README.md)，测试/图号证据与未验证项见 [`mobile/ACCEPTANCE.md`](mobile/ACCEPTANCE.md)。原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
+
+## 旧版 Android 原生客户端（Deprecated）
+
+> **Deprecated**：`android/`（`com.xgrass.chat`，Kotlin + Compose）仅保留历史代码、标签与验收记录，不再参与默认 CI 或新版发布；新功能只在 `mobile/` 开发。旧包名与旧数据不迁移、不删除。
 
 `android/` 是独立的 Kotlin + Jetpack Compose 模块（`com.xgrass.chat`，minSdk 26 / targetSdk 35），支持独立局域网发现与可信设备记忆、手填直连、Server 账号与已认领节点（LAN 优先 / 原生中继回退，短周期远程访问票据仅内存保存）、单列聊天与审批/提问/计划、10 个远端设置分区、应用中心与单活动应用 WebView（查看/打开/刷新/关闭/启停节点应用，内置 Tasks 原生任务详情桥）、只读任务详情、应用内图片/音视频/PDF/Office/文本预览以及本地通知 / 可选前台服务 / 可选 FCM。手机只持有视图，应用运行时、工作区、PTY、Chrome/Edge 与 CUA 始终在节点。
 
@@ -101,7 +120,7 @@ cd android
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。GitHub Release 用 Actions → **Publish Android APK** 手动打包（tag `android-v<versionName>`）。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
+Debug APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Windows 下需先将 `JAVA_HOME` 指向 JDK 17+（如 Android Studio 自带 JBR）。Debug 默认连接 `http://127.0.0.1:3100`（配合 `adb reverse tcp:3100 tcp:3100`），Release 固定 `https://chat-server.example.com`。旧发布工作流历史为 Actions → 手动触发并发布 tag `android-v<versionName>`；新版已切换到 `mobile/` 与独立 tag。完整说明、应用 WebView 范围/证书限制/中继 Web Origin 配置与验证环境见 [`android/README.md`](android/README.md)，测试与未验证项见 [`android/ACCEPTANCE.md`](android/ACCEPTANCE.md)，原生中继部署与 `XGRASS_RELAY_WEB_ORIGIN` 见 [`docs/deploy-relay.md`](docs/deploy-relay.md)。
 
 ## 桌面安装包
 
@@ -176,7 +195,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 - `.github/workflows/relay-edge.yml`：仅 `workflow_dispatch`（需 `production-relay` environment 与必填原因）。从当前提交传输并校验 `Caddyfile.site` / `Caddyfile.nodes`；`enable` 安装两个片段，`disable` 只撤下节点站点，`rollback` 按已验证批次整批恢复。校验或重载失败时恢复同一批次快照。普通 Server/Harness 发布不改变中继授权范围。
 - `.github/workflows/publish-harness.yml`：仅 `workflow_dispatch`，校验 tag 后向 ACR 推送 `xgrass-harness` 的输入 tag 与提交 SHA7（去重），并行构建 Windows/Linux/macOS 二进制，并发布 GitHub Release `harness-<tag>`（含 `compose.node.yaml`、`env.node.example` 等与三个二进制包）；**不 SSH、不部署主机、不改 Server/control 面**，只需现有 `ACR_USERNAME`/`ACR_PASSWORD` secrets 与内置 `GITHUB_TOKEN`。
 - `.github/workflows/publish-desktop.yml` 只在 Actions 页面手动触发，不会在 push/tag 时自动运行。可选择 Windows / macOS / Linux，默认全选，产物追加到 `desktop-v<version>` Release，版本取自 `src-tauri/tauri.conf.json`。
-- `.github/workflows/publish-android.yml`：仅 `workflow_dispatch`，在同一 SHA 上跑 JVM 测试/`lintDebug`/`assembleRelease`，把 APK 发到 GitHub Release `android-v<versionName>`（版本取自 `android/app/build.gradle.kts`，同 tag 可覆盖 APK）。可选 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`；未配置时用 Android debug keystore 签名以便侧载，**不 SSH、不部署、不推送 ACR/Play**。
+- `.github/workflows/publish-android.yml`：仅 `workflow_dispatch`，从 `mobile/` 构建 Android release APK（`pnpm --dir mobile install --frozen-lockfile` + `typecheck`/`lint`/`test`，再 `:app:assembleRelease`），把 APK 发到 GitHub Release `mobile-v<versionName>`（版本取自 `mobile/android/app/build.gradle`，同 tag 可覆盖 APK）。可选 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`；未配置时用 Android debug keystore 签名并明确标注为测试产物，**不 SSH、不部署、不推送 ACR/Play，也不覆盖旧 `android-v*` 发布**。
 
 | 平台 | 产物 | 说明 |
 |---|---|---|
@@ -184,7 +203,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 | macOS | unsigned `.dmg` | 未签名/未公证，需右键打开 |
 | Ubuntu x64 | `.deb` | 链接 Ubuntu 24.04 glibc |
 
-桌面发布不需要额外 secrets，只用内置 `GITHUB_TOKEN`。发新版本先改 `src-tauri/tauri.conf.json` 的 `version`，再手动运行工作流。Android 发布同样只用 `GITHUB_TOKEN`；发新版本先改 `android/app/build.gradle.kts` 的 `versionName`/`versionCode`，再运行 **Publish Android APK**。
+桌面发布不需要额外 secrets，只用内置 `GITHUB_TOKEN`。发新版本先改 `src-tauri/tauri.conf.json` 的 `version`，再手动运行工作流。移动端发布同样只用 `GITHUB_TOKEN`；发新版本先改 `mobile/android/app/build.gradle` 的 `versionName`/`versionCode`，再运行 **Publish Android APK**（产物 tag `mobile-v<versionName>`，包名 `top.xgrass.chat`）；旧 `android/` 的 `android-v*` 保留为历史。
 
 ## 环境变量
 

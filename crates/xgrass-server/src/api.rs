@@ -290,6 +290,7 @@ fn is_bearer_client_name(value: &str) -> bool {
     value.eq_ignore_ascii_case("desktop")
         || value.eq_ignore_ascii_case("tauri")
         || value.eq_ignore_ascii_case("android")
+        || value.eq_ignore_ascii_case("ios")
 }
 
 fn wants_desktop_client(body_client: Option<&str>, headers: &axum::http::HeaderMap) -> bool {
@@ -370,14 +371,18 @@ fn client_kind_of(
     if !desktop {
         return "web";
     }
-    let android = headers
+    let header_client = headers
         .get("x-xgrass-client")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.eq_ignore_ascii_case("android"))
-        .unwrap_or(false)
+        .and_then(|value| value.to_str().ok());
+    let is_android = header_client.is_some_and(|value| value.eq_ignore_ascii_case("android"))
         || body.is_some_and(|value| value.eq_ignore_ascii_case("android"));
-    if android {
-        "android"
+    if is_android {
+        return "android";
+    }
+    let is_ios = header_client.is_some_and(|value| value.eq_ignore_ascii_case("ios"))
+        || body.is_some_and(|value| value.eq_ignore_ascii_case("ios"));
+    if is_ios {
+        "ios"
     } else {
         "desktop"
     }
@@ -1784,6 +1789,7 @@ async fn deliver_harness_notify(
         .iter()
         .map(|recipient| FanoutRecipient {
             device_id: recipient.id.clone(),
+            platform: recipient.platform.clone(),
             provider: recipient.provider.clone(),
             token: recipient.token.clone(),
         })
@@ -2193,16 +2199,38 @@ mod tests {
     }
 
     #[test]
-    fn android_body_or_header_requests_bearer_session_like_desktop() {
+    fn android_and_ios_body_or_header_request_bearer_session_like_desktop() {
         let empty = HeaderMap::new();
         assert!(wants_desktop_client(Some("android"), &empty));
         assert!(wants_desktop_client(Some("ANDROID"), &empty));
-        assert!(!wants_desktop_client(Some("ios"), &empty));
+        assert!(wants_desktop_client(Some("ios"), &empty));
+        assert!(wants_desktop_client(Some("IOS"), &empty));
         assert!(!wants_desktop_client(None, &empty));
         assert!(wants_desktop_client(
             None,
             &header_map("x-xgrass-client", "android")
         ));
+        assert!(wants_desktop_client(
+            None,
+            &header_map("x-xgrass-client", "ios")
+        ));
+        assert_eq!(
+            client_kind_of(true, &empty, Some("ios")),
+            "ios",
+            "iOS login must not be labelled Android"
+        );
+        assert_eq!(
+            client_kind_of(true, &empty, Some("ANDROID")),
+            "android"
+        );
+        assert_eq!(
+            client_kind_of(true, &header_map("x-xgrass-client", "ios"), None),
+            "ios"
+        );
+        assert_eq!(
+            client_kind_of(true, &empty, Some("desktop")),
+            "desktop"
+        );
         assert!(wants_desktop_client(
             Some("desktop"),
             &header_map("x-xgrass-client", "tauri")
@@ -2227,10 +2255,22 @@ mod tests {
             parse_strict_body(valid_none.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
         assert!(validate_device_request(&request).is_ok());
 
+        let valid_ios =
+            r#"{"platform":"ios","device_id":"ios-123","push_provider":"fcm","push_token":"apns-token-abc"}"#;
+        let request: DeviceRegisterRequest =
+            parse_strict_body(valid_ios.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(validate_device_request(&request).is_ok());
+        let valid_ios_none =
+            r#"{"platform":"ios","device_id":"ios-123","push_provider":"none"}"#;
+        let request: DeviceRegisterRequest =
+            parse_strict_body(valid_ios_none.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
+        assert!(validate_device_request(&request).is_ok());
+
         // Unknown fields, including arbitrary content, are rejected.
         for body in [
             r#"{"platform":"android","device_id":"d","push_provider":"none","extra":1}"#,
-            r#"{"platform":"ios","device_id":"d","push_provider":"none"}"#,
+            r#"{"platform":"windows","device_id":"d","push_provider":"none"}"#,
+            r#"{"platform":"ios","device_id":"d","push_provider":"apns"}"#,
             r#"{"platform":"android","device_id":"","push_provider":"none"}"#,
             r#"{"platform":"android","device_id":"has space","push_provider":"none"}"#,
             r#"{"platform":"android","device_id":"d","push_provider":"fcm"}"#,

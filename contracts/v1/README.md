@@ -2,7 +2,9 @@
 
 These JSON fixtures are the shared, versioned cross-endpoint contract for the
 Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
-(`xgrass-server`) and the shared UI (`ui/`) and Android client.
+(`xgrass-server`), the shared UI (`ui/`), and the React Native mobile client
+(`mobile/`, Android/iOS). The deprecated Kotlin Android client (`android/`)
+is historical only.
 
 - `protocol_version` is the integer major version `1`.
 - New protocol fields are `snake_case`; legacy business fields keep their
@@ -41,6 +43,7 @@ Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
 | `task_preview.json` | `GET /api/tasks/{id}/preview` | Sanitized task preview sample consumed by Android `TaskPreviewTest`; class prompt/skill content redacted |
 | `settings_patch.json` | `POST /api/settings` / `POST /api/appearance` | Sanitized partial settings/appearance patch samples consumed by Android tests |
 | `devices_register_request.json` / `devices_register_response.json` | `POST /v1/devices` | Android device registration/upsert; response is metadata only (never the push token) |
+| `devices_register_ios_request.json` / `devices_register_ios_response.json` | `POST /v1/devices` | iOS device registration/upsert (`platform:"ios"`); same response metadata rules |
 | `devices_list_response.json` | `GET /v1/devices` | Account-isolated device metadata list; never returns push tokens |
 | `devices_delete_response.json` | `DELETE /v1/devices/{id}` | Account-isolated removal result |
 | `error_device_conflict.json` | `POST /v1/devices` 409 | Device id already registered to another account |
@@ -97,20 +100,23 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
 
 ## Mobile notification protocol
 
-- **Android session shape**: `POST /v1/auth/login` and `/v1/auth/register`
-  accept body `client: "android"` or header `X-Xgrass-Client: android` and
+- **Android/iOS session shape**: `POST /v1/auth/login` and `/v1/auth/register`
+  accept body `client: "android" | "ios"` or header `X-Xgrass-Client: android | ios` and
   return the same Bearer session JSON as the desktop client (`token`,
   `token_kind: "session"`, no HttpOnly cookies). The regular web login keeps
   issuing cookies plus CSRF. Each successful login also enrols a Server-side
-  client installation and enforces login-client policy/quota.
+  client installation and enforces login-client policy/quota; iOS logins are
+  recorded as `ios` rather than `android` or `desktop`.
 - **Devices**: all `/v1/devices*` routes require a user session Bearer (PATs are
   rejected with `403 insufficient_scope`). `POST /v1/devices` accepts exactly
-  `{platform:"android", device_id, push_provider:"fcm"|"none", push_token?}`;
+  `{platform:"android"|"ios", device_id, push_provider:"fcm"|"none", push_token?}`;
   unknown fields, wrong platform/provider, missing FCM token, a token with
   `none`, and oversized values return `400 invalid_input`. Device notification
   registrations are separate from login client installations. Lists are
   account-isolated and never include push tokens. `DELETE /v1/devices/{id}` is
-  scoped to the current account.
+  scoped to the current account. `push_provider:"fcm"` is used for both
+  platforms: Android registers an FCM registration token, while iOS registers
+  the FCM/APNs registration token forwarded through FCM.
 - **Harness notify**: `POST /v1/harness/notify` is authenticated only by the
   node device credential (`xgd_`, same as sync). Body is exactly
   `{kind, harness_id, event_id}`; `kind` is closed to `chat_done`,
@@ -119,17 +125,23 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
   empty/oversized/invalid `event_id` are rejected. Duplicate deliveries for the
   same `(harness_id, event_id, kind)` return `accepted:false, duplicate:true`
   without re-fanning out.
-- **Fan-out authorization**: recipients are Android devices of accounts that
+- **Fan-out authorization**: recipients are Android and iOS devices of accounts that
   own an active (unrevoked) claimed API key for the informing `harness_id`.
   `provider:"none"` devices count as recipients but receive no network push.
   FCM HTTP v1 is an optional replaceable transport configured only from runtime
   environment (`XGRASS_FCM_PROJECT_ID` + `XGRASS_FCM_ACCESS_TOKEN` or
   `XGRASS_FCM_ACCESS_TOKEN_FILE`, optional `XGRASS_FCM_ENDPOINT`); with no
   credentials it is disabled by default and the request still succeeds with
-  `pushed:0`. Push failures/timeouts are counted in `failed` and never fail the
-  response; permanent invalid tokens (`404`/`UNREGISTERED`) remove that stored
-  registration if its ciphertext still matches. Google credentials/private keys
-  are never stored in MySQL.
+  `pushed:0`. Android sends a data-only `{kind,harness_id,event_id}` envelope so
+  the client renders the local notification; iOS sends an APNs alert through
+  FCM with generic localized keys (`XGRASS_CHAT_TITLE` plus
+  `XGRASS_CHAT_DONE` / `XGRASS_REMINDER_DUE` / `XGRASS_APPROVAL_WAITING`) and
+  the same closed data envelope, never chat content, commands or secrets. The
+  iOS client treats a push-delivered event ID as already system-displayed and
+  never posts a duplicate local notification. Push failures/timeouts are counted
+  in `failed` and never fail the response; permanent invalid tokens
+  (`404`/`UNREGISTERED`) remove that stored registration if its ciphertext still
+  matches. Google credentials/private keys are never stored in MySQL.
 - **Host reporting**: an enrolled node whose runtime `XGRASS_SERVER_URL` matches
   its enrolled server best-effort POSTs `done -> chat_done`,
   `schedule-trigger -> schedule_reminder`, `approval-ask -> approval_ask`
@@ -142,5 +154,6 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
 - `cargo test -p xgrass-host contract`
 - `cargo test -p xgrass-server --test api contract_fixtures_match_server_wire_shapes`
 - `pnpm --dir ui test` (includes `src/transport-contract.test.ts`)
+- `pnpm --dir mobile test` (React Native Android/iOS client contract, transport, controllers and component tests)
 - `pnpm run test:builtin-apps`
-- `cd android && ./gradlew :app:testDebugUnitTest` (SSE, meta/error, devices, LAN bindings, settings, task preview, relay fields)
+- Legacy (deprecated) `cd android && ./gradlew :app:testDebugUnitTest` (not part of default CI; new client uses `mobile/`)

@@ -139,7 +139,14 @@ all in-flight requests/subscriptions, clears history/approvals/drafts/Apps and
 revokes object URLs; stale results are dropped. Write requests are never
 auto-replayed after a disconnect.
 
-## 6. Native Android client (`android/`)
+## 6. Native Android client (`android/`, Deprecated)
+
+> Deprecated: `android/` (`com.xgrass.chat`) is kept for history and legacy tags
+> only and is no longer in default CI or new releases. The new Android/iOS
+> React Native client lives in `mobile/` (`top.xgrass.chat`); it reuses the same
+> Server/Harness contracts, now including `client: "ios"` and
+> `platform: "ios"` device registration with APNs-through-FCM generic alert
+> payloads. The notes below describe the legacy client contract lineage.
 
 The Android module is a third remote shell over the same two contracts:
 

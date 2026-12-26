@@ -1,9 +1,10 @@
-name: Publish Android APK
+name: Publish Mobile Android APK
 
-# Manual publish only. Actions → Publish Android APK → Run workflow.
-# Builds the release APK from android/app/build.gradle.kts versionName and
-# publishes GitHub Release android-v<version>. Never SSH, never deploys,
-# never pushes to ACR. Re-running the same version overwrites the APK.
+# Manual publish only. Actions → Publish Mobile Android APK → Run workflow.
+# Builds the release APK from mobile/ (top.xgrass.chat) versionName in
+# mobile/android/app/build.gradle and publishes GitHub Release
+# mobile-v<version>. Never SSH, never deploys, never pushes to ACR/Play, and
+# never overwrites legacy android-v* releases from the deprecated android/ app.
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-android
+  group: publish-mobile-android
   cancel-in-progress: false
 
 jobs:
@@ -26,17 +27,32 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
       - name: Prefer Git Bash over WSL
+        if: runner.os == 'Windows'
         shell: pwsh
         run: Join-Path (git --exec-path) '../../../bin' -Resolve >> $env:GITHUB_PATH
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+          package_json_file: mobile/package.json
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: mobile/pnpm-lock.yaml
 
       - name: Read app version
         id: version
@@ -44,19 +60,19 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$*" >&2; exit 1; }
-          gradle="android/app/build.gradle.kts"
+          gradle="mobile/android/app/build.gradle"
           [ -f "$gradle" ] || fail "missing $gradle"
-          version_name="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)".*/\1/p' "$gradle" | head -n1)"
-          version_code="$(sed -n 's/^[[:space:]]*versionCode = \([0-9][0-9]*\).*/\1/p' "$gradle" | head -n1)"
+          version_name="$(sed -n 's/^[[:space:]]*versionName "\([^"]*\)".*/\1/p' "$gradle" | head -n1)"
+          version_code="$(sed -n 's/^[[:space:]]*versionCode \([0-9][0-9]*\).*/\1/p' "$gradle" | head -n1)"
           [ -n "$version_name" ] || fail "versionName missing in $gradle"
           [ -n "$version_code" ] || fail "versionCode missing in $gradle"
           [[ "$version_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || fail "unexpected versionName '$version_name'"
-          tag="android-v${version_name}"
+          tag="mobile-v${version_name}"
           {
             echo "version_name=$version_name"
             echo "version_code=$version_code"
             echo "tag=$tag"
-            echo "apk_name=xgrass-chat-android-${version_name}.apk"
+            echo "apk_name=xgrass-chat-mobile-android-${version_name}.apk"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
@@ -68,7 +84,39 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-37 build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-37 build-tools;36.0.0 ndk;28.2.13676358 cmake;3.22.1'
+
+      - name: Upgrade Ninja (Windows MAX_PATH)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+          $destDir = Join-Path $sdk 'cmake\3.22.1\bin'
+          $dest = Join-Path $destDir 'ninja.exe'
+          if (-not (Test-Path $dest)) { throw "missing $dest" }
+          $ver = (& $dest --version | Out-String).Trim()
+          if ($ver -match '^1\.(1[1-9]|[2-9]\d*)') {
+            Write-Host "ninja $ver already supports long paths"
+            exit 0
+          }
+          $tmp = Join-Path $env:TEMP 'ninja-win.zip'
+          Invoke-WebRequest -Uri 'https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip' -OutFile $tmp
+          $out = Join-Path $env:TEMP 'ninja-1.12.1'
+          Expand-Archive -Path $tmp -DestinationPath $out -Force
+          Copy-Item (Join-Path $out 'ninja.exe') $dest -Force
+          Write-Host "upgraded ninja to $((& $dest --version | Out-String).Trim())"
+
+      - name: Install mobile dependencies
+        shell: bash
+        run: pnpm --dir mobile install --frozen-lockfile
+
+      - name: Mobile typecheck, lint and tests
+        shell: bash
+        run: |
+          pnpm --dir mobile typecheck
+          pnpm --dir mobile lint
+          pnpm --dir mobile test
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -76,9 +124,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-android-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          key: ${{ runner.os }}-gradle-mobile-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/**/*.gradle') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-android-
+            ${{ runner.os }}-gradle-mobile-
 
       - name: Prepare release keystore
         id: keystore
@@ -97,14 +145,14 @@ jobs:
           sum=$((has_b64 + has_pw + has_alias))
           if [ "$sum" -eq 0 ]; then
             echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "No ANDROID_KEYSTORE_* secrets; release APK will be signed with the Android debug keystore."
+            echo "No ANDROID_KEYSTORE_* secrets; release APK is a test artifact signed with the Android debug keystore."
             exit 0
           fi
           if [ "$sum" -ne 3 ]; then
             echo "::error::ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS must be set together."
             exit 1
           fi
-          keystore="$RUNNER_TEMP/android-release.jks"
+          keystore="$RUNNER_TEMP/mobile-android-release.jks"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
           [ -s "$keystore" ] || { echo "::error::decoded keystore is empty" >&2; exit 1; }
           {
@@ -112,15 +160,15 @@ jobs:
             echo "file=$keystore"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Android unit tests, lint and release APK
-        working-directory: android
+      - name: Android lint and release APK
+        working-directory: mobile/android
         env:
           ANDROID_KEYSTORE_FILE: ${{ steps.keystore.outputs.file }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         shell: cmd
-        run: gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --no-daemon --console=plain
+        run: gradlew.bat :app:lintDebug :app:assembleRelease --no-daemon --console=plain
 
       - name: Stage APK and checksum
         id: artifact
@@ -131,7 +179,7 @@ jobs:
           SIGNING: ${{ steps.keystore.outputs.mode }}
         run: |
           set -euo pipefail
-          src="android/app/build/outputs/apk/release/app-release.apk"
+          src="mobile/android/app/build/outputs/apk/release/app-release.apk"
           [ -f "$src" ] || { echo "::error::missing $src" >&2; exit 1; }
           mkdir -p dist
           cp "$src" "dist/${APK_NAME}"
@@ -159,27 +207,27 @@ jobs:
           if [ "$SIGNING" = "release" ]; then
             signing_line='Signed with the repository ANDROID_KEYSTORE_* secrets.'
           else
-            signing_line='Signed with the Android debug keystore (installable sideload; not a Play upload key). Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS to use a release key.'
+            signing_line='TEST ARTIFACT: signed with the Android debug keystore (installable sideload; not a Play upload key). Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS to use a release key.'
           fi
           cat > release/notes.md <<EOF
-          Xgrass Chat Android \`${VERSION_NAME}\` (${VERSION_CODE})
+          Xgrass Chat Mobile Android \`${VERSION_NAME}\` (${VERSION_CODE})
 
           - Source commit: \`${SOURCE_SHA}\`
-          - Application id: \`com.xgrass.chat\`
-          - minSdk 26 / targetSdk 35
+          - Application id: \`top.xgrass.chat\` (React Native mobile client; installs alongside deprecated \`com.xgrass.chat\`)
+          - minSdk 26 / targetSdk 37
           - Server: \`https://chat-server.example.com\` (release build; no debug Server override)
           - ${signing_line}
           - APK: \`${APK_NAME}\` (${BYTES} bytes)
           - SHA-256: \`${SHA256}\`
 
-          Sideload with \`adb install -r ${APK_NAME}\`. This workflow does not SSH, does not deploy hosts, and does not publish to Play.
+          Sideload with \`adb install -r ${APK_NAME}\`. This workflow does not SSH, does not deploy hosts, and does not publish to Play. It does not overwrite legacy \`android-v*\` releases.
           EOF
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: Xgrass Chat Android ${{ steps.version.outputs.version_name }}
+          name: Xgrass Chat Mobile Android ${{ steps.version.outputs.version_name }}
           body_path: release/notes.md
           draft: ${{ inputs.draft }}
           prerelease: false
@@ -201,7 +249,7 @@ jobs:
           SHA256: ${{ steps.artifact.outputs.sha256 }}
         run: |
           {
-            echo "### Publish Android results"
+            echo "### Publish Mobile Android results"
             echo ""
             echo "- Source commit: \`${SOURCE_SHA}\`"
             echo "- Version: \`${VERSION_NAME:-<unset>}\`"

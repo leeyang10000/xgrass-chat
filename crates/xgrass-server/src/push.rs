@@ -70,7 +70,12 @@ pub enum PushResult {
 /// timeouts and must never block chat handling.
 pub trait PushSender: Send + Sync {
     fn enabled(&self) -> bool;
-    fn send<'a>(&'a self, token: &'a str, message: PushMessage<'a>) -> BoxFuture<'a, PushResult>;
+    fn send<'a>(
+        &'a self,
+        platform: &'a str,
+        token: &'a str,
+        message: PushMessage<'a>,
+    ) -> BoxFuture<'a, PushResult>;
 }
 
 /// Default sender when no FCM credentials are configured.
@@ -82,7 +87,12 @@ impl PushSender for DisabledPushSender {
         false
     }
 
-    fn send<'a>(&'a self, _token: &'a str, _message: PushMessage<'a>) -> BoxFuture<'a, PushResult> {
+    fn send<'a>(
+        &'a self,
+        _platform: &'a str,
+        _token: &'a str,
+        _message: PushMessage<'a>,
+    ) -> BoxFuture<'a, PushResult> {
         Box::pin(async { PushResult::Disabled })
     }
 }
@@ -174,20 +184,58 @@ impl PushSender for FcmPushSender {
         true
     }
 
-    fn send<'a>(&'a self, token: &'a str, message: PushMessage<'a>) -> BoxFuture<'a, PushResult> {
+    fn send<'a>(
+        &'a self,
+        platform: &'a str,
+        token: &'a str,
+        message: PushMessage<'a>,
+    ) -> BoxFuture<'a, PushResult> {
         Box::pin(async move {
             // FCM HTTP v1 requires every `data` value to be a string. Only the
             // fixed event envelope is sent; the phone renders local copy.
-            let payload = json!({
-                "message": {
-                    "token": token,
-                    "data": {
-                        "kind": message.kind.as_str(),
-                        "harness_id": message.harness_id,
-                        "event_id": message.event_id,
-                    }
-                }
+            // Android receives a data-only message (single responsibility:
+            // local notification). iOS receives an APNs alert with generic
+            // localized keys plus the same closed data envelope so the system
+            // can display it even when the app is suspended; the app treats
+            // that ID as already displayed and never posts a duplicate.
+            let envelope = json!({
+                "kind": message.kind.as_str(),
+                "harness_id": message.harness_id,
+                "event_id": message.event_id,
             });
+            let payload = if platform.eq_ignore_ascii_case("ios") {
+                let body_loc_key = match message.kind {
+                    NotifyKind::ChatDone => "XGRASS_CHAT_DONE",
+                    NotifyKind::ScheduleReminder => "XGRASS_REMINDER_DUE",
+                    NotifyKind::ApprovalAsk => "XGRASS_APPROVAL_WAITING",
+                };
+                json!({
+                    "message": {
+                        "token": token,
+                        "notification": {
+                            "title_loc_key": "XGRASS_CHAT_TITLE",
+                            "body_loc_key": body_loc_key,
+                        },
+                        "data": envelope,
+                        "apns": {
+                            "headers": {
+                                "apns-push-type": "alert",
+                                "apns-priority": "10",
+                            },
+                            "payload": {
+                                "aps": { "sound": "default" }
+                            }
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "message": {
+                        "token": token,
+                        "data": envelope
+                    }
+                })
+            };
             let response = match self
                 .client
                 .post(&self.endpoint)
@@ -253,6 +301,8 @@ pub fn sender_from_env() -> Arc<dyn PushSender> {
 pub struct FanoutRecipient {
     /// Internal device row id (used for invalid-token cleanup).
     pub device_id: String,
+    /// Registered device platform: `android` or `ios`.
+    pub platform: String,
     pub provider: String,
     pub token: Option<String>,
 }
@@ -297,6 +347,7 @@ pub async fn fanout_push(
         .filter(|recipient| recipient.provider == "fcm" && recipient.token.is_some())
         .map(|recipient| {
             let device_id = recipient.device_id.clone();
+            let platform = recipient.platform.as_str();
             let token = recipient.token.as_deref().unwrap_or("");
             async move {
                 let message = PushMessage {
@@ -304,7 +355,7 @@ pub async fn fanout_push(
                     harness_id,
                     event_id,
                 };
-                match tokio::time::timeout(timeout, sender.send(token, message)).await {
+                match tokio::time::timeout(timeout, sender.send(platform, token, message)).await {
                     Ok(PushResult::Delivered) => PerRecipient::Delivered,
                     Ok(PushResult::InvalidToken) => PerRecipient::Invalid(device_id),
                     Ok(PushResult::Failed(error)) => {
@@ -380,6 +431,7 @@ mod tests {
 
         fn send<'a>(
             &'a self,
+            _platform: &'a str,
             _token: &'a str,
             _message: PushMessage<'a>,
         ) -> BoxFuture<'a, PushResult> {
@@ -394,8 +446,18 @@ mod tests {
     }
 
     fn recipient(id: &str, provider: &str, token: Option<&str>) -> FanoutRecipient {
+        recipient_on("android", id, provider, token)
+    }
+
+    fn recipient_on(
+        platform: &str,
+        id: &str,
+        provider: &str,
+        token: Option<&str>,
+    ) -> FanoutRecipient {
         FanoutRecipient {
             device_id: id.to_string(),
+            platform: platform.to_string(),
             provider: provider.to_string(),
             token: token.map(str::to_string),
         }
@@ -587,6 +649,7 @@ mod tests {
         .unwrap();
         let result = sender
             .send(
+                "android",
                 "device-token-1",
                 PushMessage {
                     kind: NotifyKind::ApprovalAsk,
@@ -616,6 +679,56 @@ mod tests {
         assert_eq!(data.len(), 3, "notify payload carries no chat content");
         task.abort();
 
+        // iOS via FCM/APNs uses a generic localized alert with the same closed
+        // data envelope, never Android's data-only shape and never chat content.
+        let (base, state, task) = spawn_fcm_mock(StatusCode::OK, "{}", Duration::ZERO).await;
+        let sender = FcmPushSender::with_client(
+            test_client(),
+            format!("{base}/v1/projects/proj/messages:send"),
+            "test-access-token",
+        )
+        .unwrap();
+        let result = sender
+            .send(
+                "ios",
+                "apns-device-token",
+                PushMessage {
+                    kind: NotifyKind::ScheduleReminder,
+                    harness_id: "h_node_1",
+                    event_id: "evt_ios_1",
+                },
+            )
+            .await;
+        assert_eq!(result, PushResult::Delivered);
+        let (_, _, payload) = state.captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            payload["message"]["data"],
+            json!({
+                "kind": "schedule_reminder",
+                "harness_id": "h_node_1",
+                "event_id": "evt_ios_1",
+            })
+        );
+        assert_eq!(
+            payload["message"]["notification"]["title_loc_key"],
+            "XGRASS_CHAT_TITLE"
+        );
+        assert_eq!(
+            payload["message"]["notification"]["body_loc_key"],
+            "XGRASS_REMINDER_DUE"
+        );
+        assert_eq!(
+            payload["message"]["apns"]["headers"]["apns-push-type"],
+            "alert"
+        );
+        assert!(payload["message"].get("android").is_none());
+        assert_eq!(
+            payload["message"]["data"].as_object().unwrap().len(),
+            3,
+            "iOS notify payload carries only the closed event envelope"
+        );
+        task.abort();
+
         let (base, _state, task) =
             spawn_fcm_mock(StatusCode::NOT_FOUND, "{}", Duration::ZERO).await;
         let sender =
@@ -623,6 +736,7 @@ mod tests {
         assert_eq!(
             sender
                 .send(
+                    "android",
                     "bad",
                     PushMessage {
                         kind: NotifyKind::ChatDone,
@@ -646,6 +760,7 @@ mod tests {
         assert_eq!(
             sender
                 .send(
+                    "android",
                     "bad",
                     PushMessage {
                         kind: NotifyKind::ChatDone,
@@ -664,6 +779,7 @@ mod tests {
             FcmPushSender::with_client(test_client(), format!("{base}/send"), "token").unwrap();
         match sender
             .send(
+                "android",
                 "token",
                 PushMessage {
                     kind: NotifyKind::ChatDone,

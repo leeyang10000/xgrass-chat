@@ -1,4 +1,6 @@
-# Xgrass Chat Android 客户端
+# Xgrass Chat Android 客户端（Deprecated）
+
+> **Deprecated / 已废弃**：本目录为旧版 Kotlin + Jetpack Compose 客户端（`com.xgrass.chat`），仅保留历史代码、标签与验收记录，不再参与默认 CI 或新版发布。新客户端位于 [`mobile/`](../mobile/)（React Native + TypeScript，Android/iOS 同用 `top.xgrass.chat`），与旧包可同装且互不读写。请勿在 `android/` 新增功能或业务修改；以下内容仅为历史参考。
 
 原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 只是第三个远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机运行 `xgrass-harness`、CUA、PTY 或 Apps 运行时。
 

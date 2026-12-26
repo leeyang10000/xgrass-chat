@@ -1,0 +1,6 @@
+{
+  "platform": "ios",
+  "device_id": "ios-device-123",
+  "push_provider": "fcm",
+  "push_token": "apns-placeholder-token-not-real"
+}

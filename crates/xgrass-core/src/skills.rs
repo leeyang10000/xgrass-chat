@@ -133,16 +133,57 @@ pub fn validate_name(raw: &str) -> Result<String, String> {
 
 /// Write a minimal `SKILL.md` template and return its path.
 pub fn create(config: &Config, raw_name: &str) -> Result<PathBuf, String> {
+    create_with_details(config, raw_name, None, None)
+}
+
+/// Create a workspace skill directory with optional user-supplied frontmatter
+/// description and body. Description is collapsed to one line so it cannot
+/// break out of YAML frontmatter; content is written as the Markdown body.
+pub fn create_with_details(
+    config: &Config,
+    raw_name: &str,
+    description: Option<&str>,
+    content: Option<&str>,
+) -> Result<PathBuf, String> {
     let name = validate_name(raw_name)?;
+    if let Some(description) = description {
+        if description.chars().count() > 2000 {
+            return Err("技能说明过长".into());
+        }
+    }
+    if let Some(content) = content {
+        if content.len() > 256 * 1024 {
+            return Err("技能内容过长".into());
+        }
+    }
     let dir = workspace_dir(config).join(&name);
     let path = dir.join("SKILL.md");
     if path.exists() {
         return Err(format!("技能 {name} 已存在"));
     }
+    let description_line = description
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "TODO: Describe when to use this skill.".into());
+    let body = content
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let mut text = value.to_string();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "# {name}\n\nWrite the skill steps here. Use paths relative to this directory when referencing files.\n"
+            )
+        });
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
     let template = format!(
-        "---\nname: {name}\ndescription: TODO: Describe when to use this skill.\n---\n\n# {name}\n\nWrite the skill steps here. Use paths relative to this directory when referencing files.\n"
+        "---\nname: {name}\ndescription: {description_line}\n---\n\n{body}"
     );
     std::fs::write(&path, template)
         .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
@@ -346,6 +387,19 @@ mod tests {
         assert!(create(&config, "release-notes").is_err());
         assert!(create(&config, "Bad Name").is_err());
         assert!(create(&config, "trailing-").is_err());
+
+        let detail = create_with_details(
+            &config,
+            "Weekly-Review",
+            Some("Review notes\nwith a line break"),
+            Some("Read the notes first.\n\n- Check owners\n"),
+        )
+        .unwrap();
+        let detail_text = std::fs::read_to_string(&detail).unwrap();
+        assert!(detail_text.contains("name: weekly-review"));
+        assert!(detail_text.contains("description: Review notes with a line break"));
+        assert!(detail_text.contains("Read the notes first."));
+        assert!(detail_text.ends_with("Check owners\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

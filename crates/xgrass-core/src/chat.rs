@@ -1222,7 +1222,12 @@ impl ChatService {
         Ok(self.meta())
     }
 
-    pub async fn create_skill(&self, name: &str) -> Result<Value, String> {
+    pub async fn create_skill(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        content: Option<&str>,
+    ) -> Result<Value, String> {
         let config = self
             .inner
             .runtime
@@ -1230,7 +1235,7 @@ impl ChatService {
             .expect("runtime lock")
             .config
             .clone();
-        crate::skills::create(&config, name)?;
+        crate::skills::create_with_details(&config, name, description, content)?;
         self.reload().await?;
         Ok(self.meta())
     }

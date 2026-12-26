@@ -1,0 +1,111 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+def envOrNull = { String name ->
+    def value = System.getenv(name)
+    return value == null ? null : value.trim()
+}
+
+/**
+ * This is the configuration block to customize your React Native Android app.
+ * By default you don't need to apply any configuration, just uncomment the lines you need.
+ */
+react {
+    autolinkLibrariesWithApp()
+}
+
+/**
+ * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
+ */
+def enableProguardInReleaseBuilds = false
+
+def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
+
+    namespace "top.xgrass.chat"
+    defaultConfig {
+        applicationId "top.xgrass.chat"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        release {
+            def storePath = envOrNull('ANDROID_KEYSTORE_FILE')
+            if (storePath != null) {
+                storeFile file(storePath)
+                storePassword envOrNull('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias envOrNull('ANDROID_KEY_ALIAS')
+                keyPassword envOrNull('ANDROID_KEY_PASSWORD') ?: envOrNull('ANDROID_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+            buildConfigField "String", "DEFAULT_SERVER_URL", "\"http://127.0.0.1:3100\""
+            buildConfigField "String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\""
+        }
+        release {
+            // Installable release artifact without repository secrets uses the
+            // Android debug keystore and is clearly a test artifact. Production
+            // signing injects ANDROID_KEYSTORE_FILE / PASSWORD / ALIAS.
+            signingConfig envOrNull('ANDROID_KEYSTORE_FILE') != null
+                ? signingConfigs.release
+                : signingConfigs.debug
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            buildConfigField "String", "DEFAULT_SERVER_URL", "\"https://chat-server.example.com\""
+            buildConfigField "String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\""
+        }
+    }
+    packaging {
+        resources {
+            excludes += [
+                "META-INF/DEPENDENCIES",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/INDEX.LIST",
+                "META-INF/*.kotlin_module",
+            ]
+        }
+    }
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = false
+    }
+}
+
+dependencies {
+    // The version of react-native is set by the React Native Gradle Plugin
+    implementation("com.facebook.react:react-android")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    } else {
+        implementation jscFlavor
+    }
+}

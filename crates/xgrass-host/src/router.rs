@@ -1871,13 +1871,25 @@ async fn delete_mcp(State(state): State<HostState>, Path(name): Path<String>) ->
 #[derive(Debug, Deserialize)]
 struct CreateSkillRequest {
     name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 async fn create_skill(
     State(state): State<HostState>,
     Json(request): Json<CreateSkillRequest>,
 ) -> impl IntoResponse {
-    match state.service.create_skill(&request.name).await {
+    match state
+        .service
+        .create_skill(
+            &request.name,
+            request.description.as_deref(),
+            request.content.as_deref(),
+        )
+        .await
+    {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }
