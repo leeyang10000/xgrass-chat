@@ -52,8 +52,10 @@ body { height: 100dvh; overflow: hidden; }
 .browser-error { color: var(--danger); border-bottom: 1px solid var(--danger); padding: 5px 8px; overflow-wrap: anywhere; }
 .browser-stage { flex: 1; min-height: 0; position: relative; background: var(--canvas-bg); display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .browser-empty { text-align: center; color: var(--muted); max-width: 320px; padding: 20px; }
-.browser-canvas-wrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 0; }
-.browser-canvas { display: block; background: #ffffff; outline: none; cursor: default; box-shadow: 0 0 0 1px var(--border); touch-action: none; user-select: none; -webkit-user-select: none; }
+.browser-canvas-wrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 0; touch-action: none; }
+.browser-canvas, .browser-video { display: block; background: #ffffff; outline: none; cursor: default; box-shadow: 0 0 0 1px var(--border); touch-action: none; user-select: none; -webkit-user-select: none; }
+.browser-video { object-fit: contain; }
+.browser-video[hidden], .browser-canvas[hidden] { display: none; }
 .browser-ime { position: absolute; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; resize: none; border: 0; padding: 0; font-size: 16px; }
 .browser-control-overlay { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; background: rgba(0, 0, 0, 0.45); color: #ffffff; text-align: center; pointer-events: auto; }
 #control-overlay[hidden] { display: none; }

@@ -1092,7 +1092,8 @@ fn filter_headers_in_place(
                             None
                         } else if raw.starts_with("/apps/") || raw.starts_with("/api/") {
                             Some(format!("{node_prefix}{raw}"))
-                        } else if raw == node_prefix || raw.starts_with(&format!("{node_prefix}/")) {
+                        } else if raw == node_prefix || raw.starts_with(&format!("{node_prefix}/"))
+                        {
                             // Already prefixed once: never concatenate /n/<label> again.
                             Some(raw.to_string())
                         } else {

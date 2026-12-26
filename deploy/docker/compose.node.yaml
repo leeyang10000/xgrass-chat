@@ -32,6 +32,11 @@ services:
       XGRASS_RELAY_WEB_ORIGIN: ${XGRASS_RELAY_WEB_ORIGIN:-https://chat.example.com}
       XGRASS_RELAY_NODE_DOMAIN_SUFFIX: ${XGRASS_RELAY_NODE_DOMAIN_SUFFIX:-chat-nodes.example.com}
       XGRASS_RELAY_CA_FILE: ${XGRASS_RELAY_CA_FILE:-}
+      # Browser stream: default off. auto enables one-path WebRTC when the
+      # image plugins load; otherwise JPEG relay stays in use. STUN is empty
+      # by default (no third-party server).
+      XGRASS_BROWSER_WEBRTC: ${XGRASS_BROWSER_WEBRTC:-off}
+      XGRASS_BROWSER_STUN_URL: ${XGRASS_BROWSER_STUN_URL:-}
       # Opt-in for the image's Debian Chromium path. The binary still validates
       # the exact /usr/bin/chromium -> /usr/lib/chromium/ layout.
       XGRASS_TRUSTED_SYSTEM_CHROMIUM: ${XGRASS_TRUSTED_SYSTEM_CHROMIUM:-1}

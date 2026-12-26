@@ -1132,7 +1132,11 @@ async fn apps_close(
             true
         }
     };
-    (StatusCode::OK, Json(json!({ "ok": true, "revoked": revoked }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "revoked": revoked })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

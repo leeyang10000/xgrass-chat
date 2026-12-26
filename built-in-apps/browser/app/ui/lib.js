@@ -289,6 +289,123 @@
     return { width: w, height: h, dpr: d };
   }
 
+  var BINARY_FRAME_VERSION = 1;
+  var BINARY_FRAME_MAX_HEADER = 4096;
+  var BINARY_FRAME_MAX_BYTES = 1024 * 1024;
+
+  function isFiniteInteger(value) {
+    return typeof value === "number" && isFinite(value) && Math.floor(value) === value && value >= 0;
+  }
+
+  /**
+   * Decode the versioned binary JPEG envelope:
+   * [u8 version=1][u32 BE header_len][UTF-8 JSON header][JPEG bytes].
+   * All lengths and header fields are validated before returning image bytes.
+   * Returns null for any malformed input (never throws).
+   */
+  function decodeBinaryFrame(input) {
+    try {
+      var bytes = input instanceof Uint8Array
+        ? input
+        : input instanceof ArrayBuffer
+          ? new Uint8Array(input)
+          : ArrayBuffer.isView(input)
+            ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+            : null;
+      if (!bytes || bytes.length < 5 + 2 + 1 || bytes.length > BINARY_FRAME_MAX_BYTES) return null;
+      if (bytes[0] !== BINARY_FRAME_VERSION) return null;
+      var headerLength = ((bytes[1] << 24) >>> 0) + (bytes[2] << 16) + (bytes[3] << 8) + bytes[4];
+      if (!(headerLength > 0 && headerLength <= BINARY_FRAME_MAX_HEADER)) return null;
+      if (bytes.length < 5 + headerLength + 2) return null;
+      var headerText = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(5, 5 + headerLength));
+      var header = JSON.parse(headerText);
+      if (!header || typeof header !== "object" || Array.isArray(header)) return null;
+      if (typeof header.tabId !== "string" || !header.tabId || header.tabId.length > 128) return null;
+      if (!isFiniteInteger(header.seq) || !isFiniteInteger(header.frameId)) return null;
+      var jpeg = bytes.subarray(5 + headerLength);
+      if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
+      var metadata = header.metadata && typeof header.metadata === "object" && !Array.isArray(header.metadata)
+        ? header.metadata
+        : {};
+      var viewport = {
+        viewportWidth: Number(header.viewportWidth) || Number(metadata.viewportWidth) || 800,
+        viewportHeight: Number(header.viewportHeight) || Number(metadata.viewportHeight) || 600,
+        dpr: Number(header.dpr) || Number(metadata.dpr) || 1,
+      };
+      return {
+        tabId: header.tabId,
+        seq: header.seq,
+        frameId: header.frameId,
+        jpeg: jpeg,
+        metadata: Object.assign({}, metadata, viewport),
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function base64ToBytes(base64) {
+    var binary = atob(String(base64 || ""));
+    var out = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  /**
+   * One in-progress decode plus one replaceable latest candidate. Results from
+   * an older generation are ignored, and `reset()` never lets a late decode
+   * clear or paint into a newer subscription.
+   */
+  function createFrameScheduler(options) {
+    var opts = options || {};
+    var decode = opts.decode || function (frame) { return Promise.resolve(frame); };
+    var deliver = opts.deliver || function () {};
+    var generation = 0;
+    var inFlight = false;
+    var latest = null;
+    function pump() {
+      if (inFlight || !latest) return;
+      var frame = latest;
+      latest = null;
+      inFlight = true;
+      var token = generation;
+      Promise.resolve()
+        .then(function () { return decode(frame); })
+        .then(function (result) {
+          if (token === generation && result !== null && result !== undefined) {
+            deliver(result, frame);
+          }
+        })
+        .catch(function () {})
+        .then(function () {
+          if (token === generation) {
+            inFlight = false;
+            pump();
+          }
+        });
+    }
+    return {
+      enqueue: function (frame) {
+        latest = frame;
+        pump();
+      },
+      reset: function () {
+        generation += 1;
+        inFlight = false;
+        latest = null;
+      },
+      hasPending: function () {
+        return latest !== null;
+      },
+      isInflight: function () {
+        return inFlight;
+      },
+      generation: function () {
+        return generation;
+      },
+    };
+  }
+
   function errorMessage(error) {
     if (!error) return "Unknown error";
     if (typeof error === "string") return error;
@@ -318,6 +435,10 @@
     return appRootFromPath(pathname) + "/focus";
   }
 
+  function hasWebRtcCapability(capabilities) {
+    return Array.isArray(capabilities) && capabilities.indexOf("webrtc-v1") !== -1;
+  }
+
   return {
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,
@@ -338,5 +459,9 @@
     qualityPreset: qualityPreset,
     pointerMoveAllowed: pointerMoveAllowed,
     clickCountFor: clickCountFor,
+    decodeBinaryFrame: decodeBinaryFrame,
+    base64ToBytes: base64ToBytes,
+    createFrameScheduler: createFrameScheduler,
+    hasWebRtcCapability: hasWebRtcCapability,
   };
 });

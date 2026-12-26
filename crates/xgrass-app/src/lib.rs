@@ -21,7 +21,8 @@ pub use activity::AppActivityCall;
 pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
 pub use host::{
-    match_access_token, AccessKind, AppBrowserHost, AppLibraryHost, AppTasksHost, HostKind,
+    match_access_token, AccessKind, AppBrowserHost, AppLibraryHost, AppTasksHost,
+    BrowserStreamMessage, BrowserStreamOptions, BrowserStreamOutbound, HostKind,
     LibraryHostRequest,
 };
 pub use inbox::AppInbox;

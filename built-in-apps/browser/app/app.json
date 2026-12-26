@@ -1,7 +1,7 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP. User tabs are private; Agent tabs are visible and shared with their task.",
   "i18n": {
     "zh": {

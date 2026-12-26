@@ -5,10 +5,10 @@
 //! paths after a one-time launch ticket is exchanged for a path-scoped HttpOnly
 //! session cookie bound to the node key that called `POST /api/apps/open`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,72 @@ const TICKET_TTL: Duration = Duration::from_secs(60);
 const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MAX_TICKETS: usize = 2048;
 const MAX_SESSIONS: usize = 4096;
+
+/// Internal node-only marker injected by the Apps proxy when a request arrived
+/// through the relay tunnel listener. Any inbound value with this name is
+/// dropped before forwarding to the loopback gateway.
+const APP_PROXY_RELAY_HEADER: &str = "x-xgrass-app-relay";
+const RELAY_MEDIA_TARGET_BYTES_PER_SEC: f64 = 200_000.0;
+const RELAY_MEDIA_BUCKET_CAPACITY: f64 = 250_000.0;
+const RELAY_MEDIA_WINDOW: Duration = Duration::from_secs(5);
+const RELAY_MEDIA_WINDOW_MAX_BYTES: usize = 1_250_000;
+
+fn is_browser_stream_path(path: &str) -> bool {
+    path.starts_with("/apps/") && path.ends_with("/browser/stream")
+}
+
+fn is_browser_frame_text(text: &str) -> bool {
+    text.starts_with("{\"type\":\"frame\"")
+}
+
+/// Actual encoded relay media budget (target 200 KB/s, hard 5 s / 1.25 MB
+/// window). Frames outside the available budget are dropped instead of
+/// queuing in front of control messages; the host's own matching budget keeps
+/// normal frames inside this ceiling.
+#[derive(Debug)]
+struct RelayMediaBudget {
+    tokens: f64,
+    last_refill: Instant,
+    window: VecDeque<(Instant, usize)>,
+    window_bytes: usize,
+}
+
+impl RelayMediaBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: RELAY_MEDIA_BUCKET_CAPACITY,
+            last_refill: now,
+            window: VecDeque::new(),
+            window_bytes: 0,
+        }
+    }
+
+    fn allow(&mut self, bytes: usize, now: Instant) -> bool {
+        while let Some((at, charged)) = self.window.front().copied() {
+            if now.duration_since(at) >= RELAY_MEDIA_WINDOW {
+                self.window.pop_front();
+                self.window_bytes = self.window_bytes.saturating_sub(charged);
+            } else {
+                break;
+            }
+        }
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed.max(0.0) * RELAY_MEDIA_TARGET_BYTES_PER_SEC)
+            .min(RELAY_MEDIA_BUCKET_CAPACITY);
+        if bytes > RELAY_MEDIA_WINDOW_MAX_BYTES
+            || bytes as f64 > RELAY_MEDIA_BUCKET_CAPACITY
+            || self.window_bytes.saturating_add(bytes) > RELAY_MEDIA_WINDOW_MAX_BYTES
+            || self.tokens < bytes as f64
+        {
+            return false;
+        }
+        self.tokens -= bytes as f64;
+        self.window_bytes += bytes;
+        self.window.push_back((now, bytes));
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LaunchTicket {
@@ -115,9 +181,8 @@ pub fn extract_origin_header(headers: &HeaderMap) -> OriginHeader {
         return OriginHeader::Invalid;
     };
     let scheme = parsed.scheme();
-    let tauri_desktop = scheme == "tauri"
-        && parsed.host_str() == Some("localhost")
-        && parsed.port().is_none();
+    let tauri_desktop =
+        scheme == "tauri" && parsed.host_str() == Some("localhost") && parsed.port().is_none();
     if !matches!(scheme, "http" | "https") && !tauri_desktop {
         return OriginHeader::Invalid;
     }
@@ -733,9 +798,7 @@ impl AppSessions {
             .sessions
             .iter()
             .find(|(_, session)| {
-                session.id == session_id
-                    && session.key_id == key_id
-                    && session.app_key == app_key
+                session.id == session_id && session.key_id == key_id && session.app_key == app_key
             })
             .map(|(digest, _)| digest.clone());
         if let Some(digest) = target {
@@ -957,7 +1020,10 @@ fn is_loopback_host_header(raw: &str) -> bool {
     } else {
         host
     };
-    matches!(host.trim_end_matches('.').to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
 }
 
 async fn app_proxy(
@@ -1006,8 +1072,9 @@ async fn app_proxy(
         }
         let headers = parts.headers.clone();
         let cancel = session.cancel.clone();
+        let relay = relay_ctx.is_some();
         let (upstream_stream, selected) =
-            match connect_upstream_websocket(&upstream, &headers, port).await {
+            match connect_upstream_websocket(&upstream, &headers, port, relay).await {
                 Ok(value) => value,
                 Err(_) => {
                     return crate::auth::json_error(
@@ -1021,8 +1088,10 @@ async fn app_proxy(
             Some(protocol) => ws.protocols([protocol]),
             None => ws,
         };
+        let media_budget = (relay && is_browser_stream_path(&path))
+            .then(|| Arc::new(Mutex::new(RelayMediaBudget::new(Instant::now()))));
         return ws.on_upgrade(move |socket| {
-            bridge_websocket(socket, upstream_stream, cancel)
+            bridge_websocket(socket, upstream_stream, cancel, media_budget)
         });
     }
 
@@ -1128,6 +1197,7 @@ fn forward_http_headers(
             || lower == "origin"
             || lower == "referer"
             || lower == "x-xgrass-app-proxy"
+            || lower == APP_PROXY_RELAY_HEADER
         {
             continue;
         }
@@ -1186,6 +1256,7 @@ async fn connect_upstream_websocket(
     upstream_url: &str,
     headers: &axum::http::HeaderMap,
     port: u16,
+    relay: bool,
 ) -> Result<
     (
         tokio_tungstenite::WebSocketStream<
@@ -1204,6 +1275,7 @@ async fn connect_upstream_websocket(
             || lower == "host"
             || lower == "cookie"
             || lower == "origin"
+            || lower == APP_PROXY_RELAY_HEADER
             || lower.starts_with("sec-websocket-")
         {
             continue;
@@ -1217,6 +1289,12 @@ async fn connect_upstream_websocket(
                 client_request.headers_mut().insert(name, value);
             }
         }
+    }
+    if relay {
+        client_request.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::HeaderName::from_static(APP_PROXY_RELAY_HEADER),
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static("1"),
+        );
     }
     let offered = headers
         .get(header::SEC_WEBSOCKET_PROTOCOL)
@@ -1263,6 +1341,7 @@ async fn bridge_websocket(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     cancel: CancellationToken,
+    media_budget: Option<Arc<Mutex<RelayMediaBudget>>>,
 ) {
     let (mut client_tx, mut client_rx) = socket.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
@@ -1298,6 +1377,25 @@ async fn bridge_websocket(
                     break;
                 };
                 let Ok(message) = message else { break };
+                if let Some(budget) = &media_budget {
+                    let now = Instant::now();
+                    let charge = match &message {
+                        UpstreamMessage::Binary(bytes) => Some(bytes.len()),
+                        UpstreamMessage::Text(text) if is_browser_frame_text(text) => {
+                            Some(text.len())
+                        }
+                        _ => None,
+                    };
+                    if let Some(bytes) = charge {
+                        let allowed = budget
+                            .lock()
+                            .map(|mut budget| budget.allow(bytes, now))
+                            .unwrap_or(false);
+                        if !allowed {
+                            continue;
+                        }
+                    }
+                }
                 let mapped = match message {
                     UpstreamMessage::Text(text) => {
                         Some(AxumMessage::Text(text.as_str().to_string().into()))
@@ -1522,7 +1620,10 @@ mod tests {
         );
 
         let mut tauri_origin = headers.clone();
-        tauri_origin.insert(header::ORIGIN, HeaderValue::from_static("tauri://localhost"));
+        tauri_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("tauri://localhost"),
+        );
         assert_eq!(
             extract_origin_header(&tauri_origin),
             OriginHeader::Valid("tauri://localhost".into())
@@ -1542,7 +1643,10 @@ mod tests {
             );
         }
         let mut custom_origin = headers.clone();
-        custom_origin.insert(header::ORIGIN, HeaderValue::from_static("myapp://localhost"));
+        custom_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("myapp://localhost"),
+        );
         assert_eq!(extract_origin_header(&custom_origin), OriginHeader::Invalid);
 
         let mut null_origin = headers.clone();
@@ -1692,5 +1796,39 @@ mod tests {
             forwarded.get("host").and_then(|value| value.to_str().ok()),
             Some("127.0.0.1:4100")
         );
+    }
+
+    #[test]
+    fn browser_relay_media_budget_accounts_encoded_bytes_and_detects_stream_paths() {
+        assert!(is_browser_stream_path(
+            "/apps/release/browser/browser/stream"
+        ));
+        assert!(!is_browser_stream_path(
+            "/apps/release/browser/browser/tabs"
+        ));
+        assert!(!is_browser_stream_path("/browser/stream"));
+        assert!(is_browser_frame_text("{\"type\":\"frame\",\"seq\":1}"));
+        assert!(!is_browser_frame_text("{\"type\":\"tabs\",\"tabs\":[]}"));
+
+        let t0 = Instant::now();
+        let mut budget = RelayMediaBudget::new(t0);
+        assert!(budget.allow(200_000, t0));
+        assert!(budget.allow(50_000, t0));
+        // The next frame waits (is dropped) instead of blocking control.
+        assert!(!budget.allow(50_000, t0));
+        assert!(!budget.allow(300_000, t0));
+        assert!(budget.allow(100_000, t0 + Duration::from_millis(600)));
+        // Five-second hard window ceiling.
+        assert!(!budget.allow(RELAY_MEDIA_WINDOW_MAX_BYTES, t0 + Duration::from_secs(4)));
+        // After the window passes, capacity is restored.
+        assert!(budget.allow(200_000, t0 + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn relay_header_is_stripped_from_client_requests() {
+        let mut headers = HeaderMap::new();
+        headers.insert(APP_PROXY_RELAY_HEADER, HeaderValue::from_static("1"));
+        let forwarded = forward_http_headers(&headers, 4100, true);
+        assert!(forwarded.get(APP_PROXY_RELAY_HEADER).is_none());
     }
 }

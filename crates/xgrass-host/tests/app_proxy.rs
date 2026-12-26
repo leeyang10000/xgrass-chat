@@ -716,8 +716,7 @@ async fn close_with_session_id_revokes_only_that_instance_and_keeps_streams_isol
         (app_path, cookie, session_id)
     }
 
-    let (app_path, cookie_one, session_one) =
-        open_and_exchange(&http, &base, &ready.token).await;
+    let (app_path, cookie_one, session_one) = open_and_exchange(&http, &base, &ready.token).await;
     let (_, cookie_two, session_two) = open_and_exchange(&http, &base, &ready.token).await;
 
     // Both sessions can serve the app and hold an SSE stream.
@@ -820,7 +819,11 @@ async fn close_with_session_id_revokes_only_that_instance_and_keeps_streams_isol
         }
     })
     .await;
-    assert_eq!(closed.ok(), Some(true), "closing session must end its stream");
+    assert_eq!(
+        closed.ok(),
+        Some(true),
+        "closing session must end its stream"
+    );
 
     // Unknown or already-used ids are idempotent and never fall back to revoking all.
     let response = http

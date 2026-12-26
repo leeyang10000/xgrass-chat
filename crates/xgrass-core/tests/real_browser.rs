@@ -144,8 +144,27 @@ async fn run_engine_flow(headless: bool) {
     assert_eq!(tab["owner"], "user");
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(32);
+    let (frame_tx, mut frame_rx) =
+        tokio::sync::mpsc::channel::<xgrass_app::BrowserStreamMessage>(1);
+    let forward_tx = out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(message) = frame_rx.recv().await {
+            if let xgrass_app::BrowserStreamMessage::Json(value) = message {
+                if forward_tx.send(value).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
     let input_tx = host
-        .subscribe("release:browser", out_tx)
+        .subscribe(
+            "release:browser",
+            xgrass_app::BrowserStreamOutbound {
+                control: out_tx,
+                frames: frame_tx,
+            },
+            xgrass_app::BrowserStreamOptions::default(),
+        )
         .expect("subscribe");
     input_tx
         .send(
@@ -166,6 +185,39 @@ async fn run_engine_flow(headless: bool) {
         "expected subscribed, got {subscribed}"
     );
     let seq = subscribed["seq"].as_u64().unwrap();
+    assert!(host
+        .stream_capabilities()
+        .iter()
+        .any(|cap| cap == "binary-jpeg-v1"));
+    input_tx
+        .send(json!({
+            "type": "rtcOffer",
+            "tabId": tab_id,
+            "seq": seq,
+            "sdp": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"
+        }))
+        .await
+        .unwrap();
+    let rtc = next_event(
+        &mut out_rx,
+        |v| {
+            v["type"] == "rtcAnswer"
+                || (v["type"] == "error"
+                    && matches!(
+                        v["code"].as_str(),
+                        Some("RTC_UNSUPPORTED" | "RTC_BUSY" | "RTC_FAILED")
+                    ))
+        },
+        Duration::from_secs(8),
+    )
+    .await;
+    if !host
+        .stream_capabilities()
+        .iter()
+        .any(|cap| cap == "webrtc-v1")
+    {
+        assert_eq!(rtc["code"], "RTC_UNSUPPORTED");
+    }
     input_tx
         .send(json!({ "type": "navigate", "url": format!("http://127.0.0.1:{port}/"), "seq": seq }))
         .await

@@ -140,6 +140,35 @@ pub trait AppTasksHost: Send + Sync {
     fn subscribe_changes(&self, app_key: &str) -> Result<broadcast::Receiver<()>, AppError>;
 }
 
+/// One outbound browser-stream payload. Control messages stay ordered JSON;
+/// JPEG previews may use the versioned binary envelope when the client
+/// negotiated it, or the legacy JSON `frame` message otherwise.
+#[derive(Debug, Clone)]
+pub enum BrowserStreamMessage {
+    Json(Value),
+    Binary(Vec<u8>),
+}
+
+/// Receiver-side channels for one browser stream subscription. Control and
+/// replaceable preview frames are split so a slow preview connection can never
+/// delay or reorder control messages (and vice versa).
+#[derive(Debug, Clone)]
+pub struct BrowserStreamOutbound {
+    pub control: mpsc::Sender<Value>,
+    pub frames: mpsc::Sender<BrowserStreamMessage>,
+}
+
+/// Negotiated stream behavior supplied by the authenticated gateway.
+#[derive(Debug, Clone, Default)]
+pub struct BrowserStreamOptions {
+    /// Send JPEG frames in the versioned binary envelope and require draw
+    /// acknowledgements (default adaptive pause/restart and visibility controls).
+    pub binary_frames: bool,
+    /// The connection traverses the shared relay tunnel, so outbound preview
+    /// bytes must stay inside the relay media budget.
+    pub relay: bool,
+}
+
 /// Browser host control surface. All tabs are opaque host-issued ids; the
 /// gateway never exposes CDP endpoints, targets or raw session identifiers.
 pub trait AppBrowserHost: Send + Sync {
@@ -160,18 +189,25 @@ pub trait AppBrowserHost: Send + Sync {
     /// Open one stream subscription after gateway authentication. Returns the
     /// sender the gateway uses to forward whitelisted client messages. The
     /// host spawns its own task that writes server events into `outbound`;
-    /// slow consumers drop frames while still acknowledging CDP frames. The
-    /// task ends when the sender or `outbound` is dropped or the run revoked.
+    /// slow consumers keep only the newest pending frame while still
+    /// acknowledging CDP frames. The task ends when the sender or `outbound`
+    /// is dropped or the run revoked.
     fn subscribe(
         &self,
         app_key: &str,
-        outbound: mpsc::Sender<Value>,
+        outbound: BrowserStreamOutbound,
+        options: BrowserStreamOptions,
     ) -> Result<mpsc::Sender<Value>, AppError>;
     /// Stop/restart/failure cleanup: disconnect streams and release tabs tied
     /// to this app run.
     fn close_app(&self, app_key: &str);
     /// Process exit cleanup: gracefully close browsers, wait for profile flush.
     fn shutdown(&self);
+    /// Capabilities declared in `auth_ok`. Unknown values are ignored by old
+    /// clients; WebRTC is omitted unless this node both allows and can encode.
+    fn stream_capabilities(&self) -> Vec<String> {
+        vec!["binary-jpeg-v1".into(), "visibility-v1".into()]
+    }
 }
 
 /// Shared helper for parsing simple host access headers and query values.

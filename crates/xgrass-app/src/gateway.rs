@@ -177,10 +177,16 @@ fn gateway_router(state: GatewayState) -> Router {
         )
         .route("/apps/release/{id}/service", any(service_release_root))
         .route("/apps/release/{id}/service/", any(service_release_root))
-        .route("/apps/release/{id}/service/{*path}", any(service_release_path))
+        .route(
+            "/apps/release/{id}/service/{*path}",
+            any(service_release_path),
+        )
         .route("/apps/dev/{task_id}/{id}/service", any(service_dev_root))
         .route("/apps/dev/{task_id}/{id}/service/", any(service_dev_root))
-        .route("/apps/dev/{task_id}/{id}/service/{*path}", any(service_dev_path))
+        .route(
+            "/apps/dev/{task_id}/{id}/service/{*path}",
+            any(service_dev_path),
+        )
         .fallback(not_found)
         .with_state(state)
 }
@@ -317,7 +323,11 @@ fn dev_key(raw_task_id: &str, id: &str) -> Result<AppKey, AppError> {
     key_for("dev", Some(task_id), id)
 }
 
-fn serve_ui_root(state: GatewayState, key: Result<AppKey, AppError>, headers: &HeaderMap) -> Response {
+fn serve_ui_root(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    headers: &HeaderMap,
+) -> Response {
     match key {
         Ok(key) => match serve_ui(&state.inner, &key, None, headers) {
             Ok(response) => response,
@@ -1598,7 +1608,7 @@ async fn browser_tab_delete_release(
     .await
 }
 
-const BROWSER_WS_MESSAGES: [&str; 12] = [
+const BROWSER_WS_MESSAGES: [&str; 18] = [
     "subscribe",
     "resize",
     "navigate",
@@ -1611,13 +1621,162 @@ const BROWSER_WS_MESSAGES: [&str; 12] = [
     "text",
     "takeControl",
     "releaseControl",
+    "frameAck",
+    "setVisible",
+    "rtcOffer",
+    "rtcIce",
+    "rtcPresented",
+    "rtcStop",
 ];
+
+/// Fixed JPEG capability always advertised. WebRTC is supplied by the host
+/// only when the node is built with the encoder and `XGRASS_BROWSER_WEBRTC=auto`.
+const BROWSER_BINARY_CAPABILITY: &str = "binary-jpeg-v1";
+#[allow(dead_code)]
+const BROWSER_VISIBILITY_CAPABILITY: &str = "visibility-v1";
+#[allow(dead_code)]
+const BROWSER_WEBRTC_CAPABILITY: &str = "webrtc-v1";
+const BROWSER_MAX_RTC_CANDIDATES: usize = 32;
+const BROWSER_MAX_RTC_CANDIDATE_BYTES: usize = 2048;
 
 fn is_allowed_browser_message(value: &Value) -> bool {
     let Some(kind) = value.get("type").and_then(Value::as_str) else {
         return false;
     };
     BROWSER_WS_MESSAGES.contains(&kind)
+}
+
+fn compact_string_field(value: &Value, key: &str, max_len: usize) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty() && text.len() <= max_len)
+}
+
+fn valid_rtc_candidate(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.is_empty() && text.len() <= BROWSER_MAX_RTC_CANDIDATE_BYTES,
+        Value::Object(_) => value
+            .get("candidate")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty() && text.len() <= BROWSER_MAX_RTC_CANDIDATE_BYTES),
+        _ => false,
+    }
+}
+
+/// One-way receive-only video offer: exactly one `m=video` section and no
+/// audio/application (DataChannel) media sections.
+pub(crate) fn validate_receive_only_video_sdp(sdp: &str) -> bool {
+    if sdp.is_empty() || sdp.len() > MAX_WS_MESSAGE || !sdp.contains("v=0") {
+        return false;
+    }
+    let mut media = Vec::new();
+    let mut recv_only = false;
+    let mut in_video = false;
+    for line in sdp.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(kind) = line.strip_prefix("m=") {
+            let kind = kind.split_whitespace().next().unwrap_or_default();
+            media.push(kind);
+            in_video = kind == "video";
+            continue;
+        }
+        if !in_video {
+            continue;
+        }
+        match line {
+            "a=recvonly" => recv_only = true,
+            "a=sendonly" | "a=sendrecv" => return false,
+            _ => {}
+        }
+    }
+    media == ["video"] && recv_only
+}
+
+/// Validate client-to-host browser stream messages, including bounded RTC
+/// signaling fields and the 32-candidate / 2 KiB limit per round.
+fn validate_browser_message(value: &Value) -> Result<(), (&'static str, &'static str)> {
+    let kind = value.get("type").and_then(Value::as_str).ok_or((
+        "invalid_arguments",
+        "browser stream message requires a type",
+    ))?;
+    if !is_allowed_browser_message(value) {
+        return Err(("invalid_arguments", "unsupported browser stream message"));
+    }
+    match kind {
+        "frameAck" => {
+            if value.get("frameId").and_then(Value::as_u64).is_none() {
+                return Err(("invalid_arguments", "frameAck requires frameId"));
+            }
+            if value.get("seq").and_then(Value::as_u64).is_none() {
+                return Err(("invalid_arguments", "frameAck requires seq"));
+            }
+        }
+        "setVisible" => {
+            if value.get("visible").and_then(Value::as_bool).is_none() {
+                return Err(("invalid_arguments", "setVisible requires visible"));
+            }
+        }
+        "rtcOffer" => {
+            if value.get("seq").and_then(Value::as_u64).is_none()
+                || !compact_string_field(value, "tabId", 128)
+            {
+                return Err(("invalid_arguments", "rtcOffer requires tabId and seq"));
+            }
+            let sdp = value.get("sdp").and_then(Value::as_str).unwrap_or_default();
+            if !validate_receive_only_video_sdp(sdp) {
+                return Err((
+                    "invalid_arguments",
+                    "rtcOffer must contain one receive-only video media section",
+                ));
+            }
+        }
+        "rtcIce" => {
+            if value.get("seq").and_then(Value::as_u64).is_none()
+                || !compact_string_field(value, "rtcId", 128)
+            {
+                return Err(("invalid_arguments", "rtcIce requires rtcId and seq"));
+            }
+            let mut count = 0usize;
+            if let Some(candidate) = value.get("candidate") {
+                if !valid_rtc_candidate(candidate) {
+                    return Err((
+                        "invalid_arguments",
+                        "rtcIce candidate is invalid or larger than 2 KiB",
+                    ));
+                }
+                count += 1;
+            }
+            if let Some(candidates) = value.get("candidates") {
+                let Some(list) = candidates.as_array() else {
+                    return Err(("invalid_arguments", "rtcIce candidates must be an array"));
+                };
+                if list.len() > BROWSER_MAX_RTC_CANDIDATES || !list.iter().all(valid_rtc_candidate)
+                {
+                    return Err((
+                        "invalid_arguments",
+                        "rtcIce accepts at most 32 candidates of at most 2 KiB each",
+                    ));
+                }
+                count += list.len();
+            }
+            if count == 0 || count > BROWSER_MAX_RTC_CANDIDATES {
+                return Err(("invalid_arguments", "rtcIce requires 1 to 32 candidates"));
+            }
+        }
+        "rtcPresented" | "rtcStop" => {
+            if value.get("seq").and_then(Value::as_u64).is_none()
+                || !compact_string_field(value, "rtcId", 128)
+            {
+                return Err((
+                    "invalid_arguments",
+                    "WebRTC control messages require rtcId and seq",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn is_droppable_browser_overflow(value: &Value) -> bool {
@@ -1661,9 +1820,13 @@ async fn browser_stream_release(
             "host Browser bridge is not available",
         ));
     };
+    let relay = headers
+        .get("x-xgrass-app-relay")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1");
     let inner = state.inner.clone();
     let app_key = app.key.as_string();
-    ws.on_upgrade(move |socket| handle_browser_stream(socket, inner, key, app_key, host))
+    ws.on_upgrade(move |socket| handle_browser_stream(socket, inner, key, app_key, host, relay))
 }
 
 async fn handle_browser_stream(
@@ -1672,16 +1835,25 @@ async fn handle_browser_stream(
     key: AppKey,
     app_key: String,
     host: Arc<dyn crate::host::AppBrowserHost>,
+    relay: bool,
 ) {
     // First packet must authenticate within the timeout; nothing is sent to
     // the host (and no stream data flows) before validation succeeds.
     let auth = tokio::time::timeout(WS_AUTH_TIMEOUT, socket.recv()).await;
+    let mut requested_capabilities = Vec::new();
     let token = match auth {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= MAX_WS_MESSAGE => {
             serde_json::from_str::<Value>(&text)
                 .ok()
                 .filter(|value| value.get("type").and_then(Value::as_str) == Some("auth"))
                 .and_then(|value| {
+                    if let Some(caps) = value.get("capabilities").and_then(Value::as_array) {
+                        for cap in caps.iter().take(16) {
+                            if let Some(cap) = cap.as_str().filter(|cap| cap.len() <= 64) {
+                                requested_capabilities.push(cap.to_string());
+                            }
+                        }
+                    }
                     value
                         .get("access")
                         .and_then(Value::as_str)
@@ -1718,8 +1890,21 @@ async fn handle_browser_stream(
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(16);
-    let input_tx = match host.subscribe(&app_key, out_tx) {
+    let binary_frames = requested_capabilities
+        .iter()
+        .any(|cap| cap == BROWSER_BINARY_CAPABILITY);
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Value>(32);
+    let (frame_tx, mut frame_rx) =
+        tokio::sync::mpsc::channel::<crate::host::BrowserStreamMessage>(1);
+    let outbound = crate::host::BrowserStreamOutbound {
+        control: out_tx,
+        frames: frame_tx,
+    };
+    let options = crate::host::BrowserStreamOptions {
+        binary_frames,
+        relay,
+    };
+    let input_tx = match host.subscribe(&app_key, outbound, options) {
         Ok(tx) => tx,
         Err(error) => {
             let _ = socket
@@ -1733,14 +1918,102 @@ async fn handle_browser_stream(
             return;
         }
     };
+    let capabilities = host.stream_capabilities();
     let _ = socket
         .send(Message::Text(
-            json!({ "type": "auth_ok" }).to_string().into(),
+            json!({
+                "type": "auth_ok",
+                "capabilities": capabilities,
+                "relay": relay,
+            })
+            .to_string()
+            .into(),
         ))
         .await;
+    let (mut sink, mut stream) = socket.split();
+    let cancel = CancellationToken::new();
+    let last_seen = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::channel::<Value>(8);
+    // Reader task: parse, validate and enqueue input immediately without
+    // waiting for socket writes (a slow preview connection must not block
+    // keyboard/mouse input draining).
+    let reader_cancel = cancel.clone();
+    let reader_last_seen = last_seen.clone();
+    let reader_input = input_tx.clone();
+    let reader_key = key.clone();
+    let reader_inner = inner.clone();
+    let reader_token = token.clone();
+    let reader = tokio::spawn(async move {
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = reader_cancel.cancelled() => break,
+                next = stream.next() => next,
+            };
+            let Some(message) = message else { break };
+            match message {
+                Ok(Message::Text(text)) => {
+                    if let Ok(mut seen) = reader_last_seen.lock() {
+                        *seen = std::time::Instant::now();
+                    }
+                    if text.len() > MAX_WS_MESSAGE {
+                        let _ = notice_tx
+                            .try_send(json!({ "type": "error", "code": "payload_too_large", "message": "message exceeds size limit" }));
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                        let _ = notice_tx
+                            .try_send(json!({ "type": "error", "code": "invalid_arguments", "message": "invalid JSON message" }));
+                        continue;
+                    };
+                    if let Err((code, message)) = validate_browser_message(&value) {
+                        let _ = notice_tx
+                            .try_send(json!({ "type": "error", "code": code, "message": message }));
+                        continue;
+                    }
+                    let droppable = is_droppable_browser_overflow(&value);
+                    if reader_input.try_send(value).is_err() && !droppable {
+                        let _ = notice_tx.try_send(json!({
+                            "type": "error",
+                            "code": "BUSY",
+                            "message": "browser stream input queue is full; slow down input"
+                        }));
+                    }
+                }
+                Ok(Message::Binary(_)) => {
+                    if let Ok(mut seen) = reader_last_seen.lock() {
+                        *seen = std::time::Instant::now();
+                    }
+                }
+                Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
+                    if let Ok(mut seen) = reader_last_seen.lock() {
+                        *seen = std::time::Instant::now();
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+            }
+        }
+        // Re-check access on a silent close path; any token revoke also
+        // arrives through access_rx in the writer.
+        let _ = crate::catalog::host_access_valid(
+            &reader_inner,
+            &reader_key,
+            crate::host::AccessKind::Browser,
+            Some(&reader_token),
+        );
+        reader_cancel.cancel();
+    });
     let mut access_rx = inner.host_access_tx.subscribe();
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut notices_open = true;
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
             changed = access_rx.recv() => {
                 let revoked = match changed {
                     Ok(changed) if changed == key => !crate::catalog::host_access_valid(
@@ -1758,60 +2031,77 @@ async fn handle_browser_stream(
                     Ok(_) => false,
                 };
                 if revoked {
-                    let _ = socket.send(Message::Close(None)).await;
+                    cancel.cancel();
                     break;
                 }
             }
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if text.len() > MAX_WS_MESSAGE {
-                            let _ = socket.send(Message::Text(
-                                json!({ "type": "error", "code": "payload_too_large", "message": "message exceeds size limit" })
-                                    .to_string().into(),
-                            )).await;
-                            continue;
-                        }
-                        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                            let _ = socket.send(Message::Text(
-                                json!({ "type": "error", "code": "invalid_arguments", "message": "invalid JSON message" })
-                                    .to_string().into(),
-                            )).await;
-                            continue;
-                        };
-                        if !is_allowed_browser_message(&value) {
-                            let _ = socket.send(Message::Text(
-                                json!({ "type": "error", "code": "invalid_arguments", "message": "unsupported browser stream message" })
-                                    .to_string().into(),
-                            )).await;
-                            continue;
-                        }
-                        let droppable = is_droppable_browser_overflow(&value);
-                        if input_tx.try_send(value).is_err() && !droppable {
-                            let _ = socket.send(Message::Text(
-                                json!({ "type": "error", "code": "BUSY", "message": "browser stream input queue is full; slow down input" })
-                                    .to_string().into(),
-                            )).await;
+            notice = notice_rx.recv(), if notices_open => {
+                match notice {
+                    Some(value) => {
+                        if sink.send(Message::Text(value.to_string().into())).await.is_err() {
+                            cancel.cancel();
+                            break;
                         }
                     }
-                    Some(Ok(Message::Binary(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => {}
+                    None => notices_open = false,
                 }
             }
             outgoing = out_rx.recv() => {
                 match outgoing {
                     Some(value) => {
-                        if socket.send(Message::Text(value.to_string().into())).await.is_err() {
+                        if sink.send(Message::Text(value.to_string().into())).await.is_err() {
+                            cancel.cancel();
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            }
+            frame = frame_rx.recv() => {
+                match frame {
+                    Some(crate::host::BrowserStreamMessage::Json(value)) => {
+                        if sink.send(Message::Text(value.to_string().into())).await.is_err() {
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    Some(crate::host::BrowserStreamMessage::Binary(bytes)) => {
+                        if sink.send(Message::Binary(Bytes::from(bytes))).await.is_err() {
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    None => {
+                        cancel.cancel();
+                        break;
+                    }
+                }
+            }
+            _ = keepalive.tick() => {
+                let idle = last_seen
+                    .lock()
+                    .map(|seen| seen.elapsed())
+                    .unwrap_or_default();
+                if idle >= std::time::Duration::from_secs(15) {
+                    let _ = sink.send(Message::Close(None)).await;
+                    cancel.cancel();
+                    break;
+                }
+                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                    cancel.cancel();
+                    break;
                 }
             }
         }
     }
-    // Dropping input_tx/out_rx ends the host-side subscription task.
+    cancel.cancel();
+    drop(input_tx);
+    let _ = reader.await;
+    let _ = sink.close().await;
+    // Dropping out_rx/frame_rx ends the host-side subscription task.
 }
 
 async fn library_host_release(
@@ -2177,7 +2467,10 @@ fn resolve_service_target(
                 format!("app {key} is not running"),
             ));
         };
-        let Some(process) = entry.processes.iter_mut().find(|process| process.id == service.id)
+        let Some(process) = entry
+            .processes
+            .iter_mut()
+            .find(|process| process.id == service.id)
         else {
             return Err(service_failure(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2296,7 +2589,9 @@ fn validate_service_request_path(raw: &str) -> Result<String, Response> {
     }
     if decoded.contains(&b'\\')
         || decoded.windows(2).any(|pair| pair == b"..")
-        || trimmed.split('/').any(|segment| segment == "." || segment == ".." || segment.is_empty())
+        || trimmed
+            .split('/')
+            .any(|segment| segment == "." || segment == ".." || segment.is_empty())
     {
         return Err(service_failure(
             StatusCode::BAD_REQUEST,
@@ -2307,11 +2602,7 @@ fn validate_service_request_path(raw: &str) -> Result<String, Response> {
     Ok(trimmed.to_string())
 }
 
-fn service_upstream_path(
-    target: &ServiceTarget,
-    requested: &str,
-    query: Option<&str>,
-) -> String {
+fn service_upstream_path(target: &ServiceTarget, requested: &str, query: Option<&str>) -> String {
     let mut path = String::new();
     if target.base_path.is_empty() {
         if requested.is_empty() {
@@ -2353,7 +2644,8 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 fn service_http_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
@@ -2402,7 +2694,8 @@ fn service_forward_headers(
             out.append(name, value);
         }
     }
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("127.0.0.1:{}", target.port)) {
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("127.0.0.1:{}", target.port))
+    {
         out.insert(reqwest::header::HOST, value);
     }
     if let Ok(value) = reqwest::header::HeaderValue::from_str(&target.base_origin) {
@@ -2435,7 +2728,11 @@ fn rewrite_service_location(
         }
         return Ok(format!("{public_base}{value}"));
     }
-    if value.starts_with("//") || value.contains("://") || value.starts_with("http:") || value.starts_with("https:") {
+    if value.starts_with("//")
+        || value.contains("://")
+        || value.starts_with("http:")
+        || value.starts_with("https:")
+    {
         return Err(());
     }
     if value.contains("..") {
@@ -2475,11 +2772,7 @@ async fn service_proxy_request(
                 )
             }
         };
-        let upstream_path = service_upstream_path(
-            &target,
-            &requested,
-            parts.uri.query(),
-        );
+        let upstream_path = service_upstream_path(&target, &requested, parts.uri.query());
         let upstream = format!("ws://127.0.0.1:{}{}", target.port, upstream_path);
         let (upstream_stream, selected) =
             match connect_service_websocket(&upstream, &parts.headers, &target).await {
@@ -2654,9 +2947,10 @@ async fn connect_service_websocket(
                 .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
         }
     }
-    if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(
-        &format!("127.0.0.1:{}", target.port),
-    ) {
+    if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+        "127.0.0.1:{}",
+        target.port
+    )) {
         request.headers_mut().insert(header::HOST, value);
     }
     if let Ok(value) =
@@ -2812,6 +3106,158 @@ mod tests {
         assert!(is_allowed_browser_message(
             &json!({ "type": "releaseControl" })
         ));
+        assert!(
+            validate_browser_message(&json!({ "type": "frameAck", "seq": 1, "frameId": 2 }))
+                .is_ok()
+        );
+        assert!(validate_browser_message(&json!({ "type": "frameAck", "seq": 1 })).is_err());
+        assert!(
+            validate_browser_message(&json!({ "type": "setVisible", "visible": false })).is_ok()
+        );
+        assert!(validate_browser_message(&json!({ "type": "setVisible" })).is_err());
+        let offer = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\na=mid:0\r\n";
+        assert!(validate_receive_only_video_sdp(offer));
+        let sendrecv = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendrecv\r\n";
+        assert!(!validate_receive_only_video_sdp(sendrecv));
+        assert!(validate_browser_message(&json!({
+            "type": "rtcOffer", "tabId": "tab-user-1", "seq": 1, "sdp": offer
+        }))
+        .is_ok());
+        let audio_offer =
+            "v=0\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+        assert!(!validate_receive_only_video_sdp(audio_offer));
+        assert!(validate_browser_message(&json!({
+            "type": "rtcOffer", "tabId": "tab-user-1", "seq": 1, "sdp": audio_offer
+        }))
+        .is_err());
+        let candidate = json!({
+            "type": "rtcIce", "seq": 1, "rtcId": "rtc-1",
+            "candidate": { "candidate": "candidate:1 1 udp 1 127.0.0.1 9 typ host", "sdpMLineIndex": 0 }
+        });
+        assert!(validate_browser_message(&candidate).is_ok());
+        let too_many = json!({
+            "type": "rtcIce", "seq": 1, "rtcId": "rtc-1",
+            "candidates": (0..33).map(|_| "candidate:x").collect::<Vec<_>>()
+        });
+        assert!(validate_browser_message(&too_many).is_err());
+        let oversized = json!({
+            "type": "rtcIce", "seq": 1, "rtcId": "rtc-1",
+            "candidate": "a".repeat(2049)
+        });
+        assert!(validate_browser_message(&oversized).is_err());
+        assert!(validate_browser_message(&json!({
+            "type": "rtcPresented", "seq": 1, "rtcId": "rtc-1"
+        }))
+        .is_ok());
+        assert!(validate_browser_message(&json!({ "type": "rtcStop", "seq": 1 })).is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_stream_negotiates_binary_capability_and_forwards_binary_frames() {
+        use futures_util::{SinkExt, StreamExt};
+        let (manager, root, token, _url) = setup_builtin_host_apps("host-binary").await;
+        let port = manager.gateway_port().unwrap();
+        let ws_url = format!("ws://127.0.0.1:{port}/apps/release/fakebrowser/browser/stream");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "auth",
+                "access": token,
+                "capabilities": ["binary-jpeg-v1"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let auth = ws.next().await.unwrap().unwrap();
+        let auth: Value = serde_json::from_str(auth.to_text().unwrap()).unwrap();
+        assert_eq!(auth["type"], "auth_ok");
+        let capabilities = auth["capabilities"].as_array().unwrap();
+        assert!(capabilities.iter().any(|cap| cap == "binary-jpeg-v1"));
+        assert!(capabilities
+            .iter()
+            .any(|cap| cap == BROWSER_VISIBILITY_CAPABILITY));
+        assert!(
+            !capabilities
+                .iter()
+                .any(|cap| cap == BROWSER_WEBRTC_CAPABILITY),
+            "mock host does not compile a WebRTC encoder"
+        );
+        // A legacy client (no capabilities) still gets auth_ok and works.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "subscribe",
+                "tabId": "tab-user-1",
+                "width": 800,
+                "height": 600,
+                "dpr": 1,
+                "testBinary": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let echo = ws.next().await.unwrap().unwrap();
+        let echo: Value = serde_json::from_str(echo.to_text().unwrap()).unwrap();
+        assert_eq!(echo["type"], "echo");
+        let binary = ws.next().await.unwrap().unwrap();
+        assert!(
+            binary.is_binary(),
+            "negotiated client receives binary frames"
+        );
+        assert_eq!(binary.into_data().as_ref()[0], 1);
+        // RTC signaling with extra media is rejected before reaching the host.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "rtcOffer",
+                "tabId": "tab-user-1",
+                "seq": 1,
+                "sdp": "v=0\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let rejected = ws.next().await.unwrap().unwrap();
+        let rejected: Value = serde_json::from_str(rejected.to_text().unwrap()).unwrap();
+        assert_eq!(rejected["type"], "error");
+        assert_eq!(rejected["code"], "invalid_arguments");
+        // Legacy client never receives binary frames and can still subscribe.
+        let (mut legacy, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        legacy
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "type": "auth", "access": token })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let auth = legacy.next().await.unwrap().unwrap();
+        let auth: Value = serde_json::from_str(auth.to_text().unwrap()).unwrap();
+        assert_eq!(auth["type"], "auth_ok");
+        legacy
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({
+                    "type": "subscribe",
+                    "tabId": "tab-user-1",
+                    "width": 800,
+                    "height": 600,
+                    "dpr": 1,
+                    "testBinary": true
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let echo = legacy.next().await.unwrap().unwrap();
+        let echo: Value = serde_json::from_str(echo.to_text().unwrap()).unwrap();
+        assert_eq!(echo["type"], "echo");
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn temp_root(label: &str) -> PathBuf {
@@ -3172,7 +3618,12 @@ mod tests {
         let response = http.get(&url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FOUND);
         assert_eq!(
-            response.headers().get("location").unwrap().to_str().unwrap(),
+            response
+                .headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "http://127.0.0.1:59998/sub?x=1"
         );
 
@@ -3186,7 +3637,12 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::FOUND);
         assert_eq!(
-            response.headers().get("location").unwrap().to_str().unwrap(),
+            response
+                .headers()
+                .get("location")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "/apps/dev/7/svcpanel/service/"
         );
 
@@ -3203,12 +3659,10 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "invalid_manifest");
-        assert!(
-            body["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("59998")
-        );
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("59998"));
 
         // Static/unknown service routes are rejected with concrete errors too.
         let response = http
@@ -3251,12 +3705,8 @@ mod tests {
         )
         .is_err());
         assert_eq!(
-            rewrite_service_location(
-                "/login?next=1",
-                &target,
-                "/apps/dev/7/svcpanel/service"
-            )
-            .unwrap(),
+            rewrite_service_location("/login?next=1", &target, "/apps/dev/7/svcpanel/service")
+                .unwrap(),
             "/apps/dev/7/svcpanel/service/login?next=1"
         );
 
@@ -4559,17 +5009,30 @@ mod tests {
         fn subscribe(
             &self,
             _app_key: &str,
-            outbound: tokio::sync::mpsc::Sender<Value>,
+            outbound: crate::host::BrowserStreamOutbound,
+            options: crate::host::BrowserStreamOptions,
         ) -> Result<tokio::sync::mpsc::Sender<Value>, AppError> {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(8);
+            let control = outbound.control;
+            let frames = outbound.frames;
+            let binary_allowed = options.binary_frames;
             tokio::spawn(async move {
                 while let Some(message) = rx.recv().await {
-                    if outbound
+                    let binary = binary_allowed
+                        && message.get("testBinary").and_then(Value::as_bool) == Some(true);
+                    if control
                         .send(json!({ "type": "echo", "value": message }))
                         .await
                         .is_err()
                     {
                         break;
+                    }
+                    if binary {
+                        let _ = frames
+                            .send(crate::host::BrowserStreamMessage::Binary(vec![
+                                1, 0, 0, 0, 2, b'{', b'}', 0xff, 0xd8,
+                            ]))
+                            .await;
                     }
                 }
             });

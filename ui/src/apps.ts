@@ -1230,8 +1230,10 @@ export function clearAppActivity(
 }
 
 export const TASKS_APP_KEY = "release:tasks";
+export const BROWSER_APP_KEY = "release:browser";
 export const TASKS_ACTIVE_MESSAGE = "xgrass.tasksActive";
 export const TASKS_OPEN_PREVIEW_MESSAGE = "xgrass.openTaskPreview";
+export const APP_VISIBILITY_MESSAGE = "xgrass.app.visibility";
 
 export interface TasksOpenTaskPreview {
   taskId: number;
@@ -1245,6 +1247,15 @@ export interface TasksActiveMessage {
 
 export function tasksActiveMessage(active: boolean): TasksActiveMessage {
   return { type: TASKS_ACTIVE_MESSAGE, active };
+}
+
+export interface AppVisibilityMessage {
+  type: typeof APP_VISIBILITY_MESSAGE;
+  visible: boolean;
+}
+
+export function appVisibilityMessage(visible: boolean): AppVisibilityMessage {
+  return { type: APP_VISIBILITY_MESSAGE, visible };
 }
 
 /** Positive safe integer or null; strings/floats/negatives/unsafe values reject. */

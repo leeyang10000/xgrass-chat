@@ -1060,7 +1060,9 @@ mod tests {
             .await;
         assert!(outcome.error.is_none());
         assert!(
-            outcome.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("p.png"))),
+            outcome.content.iter().any(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains("p.png"))
+            ),
             "read_image should caption the path: {:?}",
             outcome.content
         );

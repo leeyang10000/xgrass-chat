@@ -33,9 +33,18 @@ sha2.workspace = true
 encoding_rs.workspace = true
 zstd.workspace = true
 ignore = "0.4"
+# Optional; compiled only with `--features browser-webrtc` on the Linux image.
+gstreamer = { version = "0.23", optional = true }
+gstreamer-app = { version = "0.23", optional = true }
+gstreamer-webrtc = { version = "0.23", optional = true }
+gstreamer-sdp = { version = "0.23", optional = true }
+glib = { version = "0.20", optional = true }
 
 [features]
 kb-synonyms-generator = []
+# Linux-only GStreamer WebRTC encoder. Desktop, Server, and default Harness
+# builds stay JPEG-only. The Docker harness image enables this feature.
+browser-webrtc = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-webrtc", "dep:gstreamer-sdp", "dep:glib"]
 
 [[example]]
 name = "build_kb_synonyms"

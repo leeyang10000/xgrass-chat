@@ -7,7 +7,7 @@
 //! when login persistence is on, or get an isolated temporary CDP browser
 //! context each when persistence is off.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -23,7 +24,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tracing::{info, warn};
-use xgrass_app::{codes, AppBrowserHost, AppError, AppKey, AppManager};
+use xgrass_app::{
+    codes, AppBrowserHost, AppError, AppKey, AppManager, BrowserStreamMessage,
+    BrowserStreamOptions, BrowserStreamOutbound,
+};
 use xgrass_harness::tool::{ToolContext, ToolOutcome};
 
 use crate::browser::{
@@ -384,6 +388,9 @@ pub(crate) struct HostInner {
     /// `task_id -> request_id` for pending origin consents.
     pending: Mutex<HashMap<i64, String>>,
     shutting_down: AtomicBool,
+    /// One WebRTC encoder lease for the whole node.
+    rtc: crate::browser_rtc::RtcRegistry,
+    stream_ids: AtomicU64,
 }
 
 pub struct BrowserHost {
@@ -424,6 +431,8 @@ impl BrowserHost {
             consent: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            rtc: crate::browser_rtc::RtcRegistry::new(),
+            stream_ids: AtomicU64::new(1),
         });
         if tokio::runtime::Handle::try_current().is_ok() {
             let task_inner = inner.clone();
@@ -704,13 +713,14 @@ impl AppBrowserHost for BrowserHost {
     fn subscribe(
         &self,
         app_key: &str,
-        outbound: mpsc::Sender<Value>,
+        outbound: BrowserStreamOutbound,
+        options: BrowserStreamOptions,
     ) -> Result<mpsc::Sender<Value>, AppError> {
         let (tx, rx) = mpsc::channel::<Value>(32);
         let inner = self.inner.clone();
         let app_key = app_key.to_string();
         tokio::spawn(async move {
-            subscription_loop(inner, app_key, outbound, rx).await;
+            subscription_loop(inner, app_key, outbound, rx, options).await;
         });
         Ok(tx)
     }
@@ -735,6 +745,10 @@ impl AppBrowserHost for BrowserHost {
                 revoke_all(&inner).await;
             });
         }
+    }
+
+    fn stream_capabilities(&self) -> Vec<String> {
+        crate::browser_rtc::advertised_capabilities()
     }
 }
 
@@ -986,6 +1000,7 @@ async fn launch_instance(
     kind: InstanceKind,
     config: InstanceConfig,
 ) -> Result<Arc<Instance>, AppError> {
+    let launch_started = Instant::now();
     prepare_profile_dir(&config.profile_dir, kind, &config)?;
     let runtime = inner.data_dir.join("runtime");
     let lock_path = runtime.join(format!("browser-{}.lock", kind.as_str()));
@@ -1098,24 +1113,10 @@ async fn launch_instance(
         let _ = std::fs::remove_file(&launch_log);
         cleanup_failed(config.temp_profile, &config.profile_dir, &lock_path);
         if let Some(status) = exited_status {
-            let lower = stderr_tail.to_ascii_lowercase();
-            let sandbox_failure = (lower.contains("sandbox")
-                && (lower.contains("fail")
-                    || lower.contains("permission")
-                    || lower.contains("not permitted")
-                    || lower.contains("no usable")
-                    || lower.contains("namespace")
-                    || lower.contains("cannot")))
-                || lower.contains("failed to move to new namespace")
-                || lower.contains("zygote process exited prematurely")
-                || lower.contains("zygote_host_impl_linux");
-            if sandbox_failure {
-                return Err(AppError::new(
-                    BROWSER_SANDBOX_FAILED,
-                    format!(
-                        "browser sandbox initialization failed ({status}); grant the container a working Chromium sandbox (userns or setuid helper) instead of disabling it: {stderr_tail}"
-                    ),
-                ));
+            if let Some((code, message)) =
+                browser_launch_error_for_stderr(&status.to_string(), &stderr_tail)
+            {
+                return Err(AppError::new(code, message));
             }
             let detail = if stderr_tail.is_empty() {
                 String::new()
@@ -1199,6 +1200,7 @@ async fn launch_instance(
         instance = kind.as_str(),
         pid,
         brand = config.executable.brand,
+        startup_ms = launch_started.elapsed().as_millis() as u64,
         "browser instance started"
     );
     Ok(instance)
@@ -1767,7 +1769,11 @@ async fn revoke_all(inner: &Arc<HostInner>) {
 
 async fn global_event_loop(inner: Arc<HostInner>) {
     let mut rx = inner.cdp_events.subscribe();
-    let mut ticker = tokio::time::interval(Duration::from_millis(350));
+    // Event-first: targetInfoChanged/frameNavigated update immediately. The
+    // low-frequency fallback batches one Target.getTargets per instance
+    // instead of a per-tab Target.getTargetInfo every 350 ms, preserving
+    // script-driven document.title updates.
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -1781,66 +1787,87 @@ async fn global_event_loop(inner: Arc<HostInner>) {
     }
 }
 
-/// Poll `Target.getTargetInfo` for registered tabs. Chrome/Edge do not emit
+fn apply_target_snapshot(
+    inner: &Arc<HostInner>,
+    tab_id: &str,
+    target_id: &str,
+    title: &str,
+    url: &str,
+) {
+    let changed = {
+        let mut state = inner.state.lock().expect("host state");
+        let Some(tab) = state.tabs.get_mut(tab_id) else {
+            return;
+        };
+        if tab.target_id != target_id {
+            return;
+        }
+        let mut changed = false;
+        if tab.title != title {
+            tab.title = title.to_string();
+            changed = true;
+        }
+        if !url.is_empty() && tab.url != url {
+            tab.url = url.to_string();
+            tab.doc_version = tab.doc_version.wrapping_add(1);
+            tab.refs.clear();
+            changed = true;
+        }
+        changed
+    };
+    if changed {
+        let _ = inner
+            .host_events
+            .send(HostEvent::TabUpdated(tab_id.to_string()));
+    }
+}
+
+/// Poll `Target.getTargets` once per running instance. Chrome/Edge do not emit
 /// `targetInfoChanged` for script-driven `document.title` changes and title
 /// updates are useful both to the host UI and worker snapshots.
 async fn refresh_tab_targets(inner: &Arc<HostInner>) {
-    let entries: Vec<(String, Arc<Instance>, String)> = {
+    let grouped: Vec<(Arc<Instance>, Vec<(String, String)>)> = {
         let state = inner.state.lock().expect("host state");
-        state
-            .tabs
-            .iter()
-            .filter_map(|(id, tab)| {
-                state
-                    .instances
-                    .get(&tab.instance)
-                    .map(|instance| (id.clone(), instance.clone(), tab.target_id.clone()))
-            })
-            .collect()
+        let mut by_instance: HashMap<InstanceKind, (Arc<Instance>, Vec<(String, String)>)> =
+            HashMap::new();
+        for (id, tab) in state.tabs.iter() {
+            let Some(instance) = state.instances.get(&tab.instance).cloned() else {
+                continue;
+            };
+            by_instance
+                .entry(tab.instance)
+                .or_insert_with(|| (instance, Vec::new()))
+                .1
+                .push((id.clone(), tab.target_id.clone()));
+        }
+        by_instance.into_values().collect()
     };
-    for (tab_id, instance, target_id) in entries {
-        let Ok(info) = instance
+    for (instance, tabs) in grouped {
+        let Ok(value) = instance
             .cdp
-            .call(
-                None,
-                "Target.getTargetInfo",
-                json!({ "targetId": target_id }),
-            )
+            .call(None, "Target.getTargets", json!({}))
             .await
         else {
             continue;
         };
-        let Some(target) = info.get("targetInfo") else {
+        let Some(infos) = value.get("targetInfos").and_then(Value::as_array) else {
             continue;
         };
-        let url = target
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let title = target
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let changed = {
-            let mut state = inner.state.lock().expect("host state");
-            let Some(tab) = state.tabs.get_mut(&tab_id) else {
+        for (tab_id, target_id) in tabs {
+            let Some(target) = infos.iter().find(|info| {
+                info.get("targetId").and_then(Value::as_str) == Some(target_id.as_str())
+            }) else {
                 continue;
             };
-            let mut changed = false;
-            if tab.title != title {
-                tab.title = title.to_string();
-                changed = true;
-            }
-            if !url.is_empty() && tab.url != url {
-                tab.url = url.to_string();
-                tab.doc_version = tab.doc_version.wrapping_add(1);
-                tab.refs.clear();
-                changed = true;
-            }
-            changed
-        };
-        if changed {
-            let _ = inner.host_events.send(HostEvent::TabUpdated(tab_id));
+            let url = target
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let title = target
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            apply_target_snapshot(inner, &tab_id, &target_id, title, url);
         }
     }
 }
@@ -2176,6 +2203,343 @@ impl QualityPreset {
     }
 }
 
+pub(crate) const BINARY_FRAME_VERSION: u8 = 1;
+pub(crate) const BINARY_FRAME_MAX_HEADER: usize = 4096;
+const MAX_FRAME_BYTES: usize = 1_000_000;
+const FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const RELAY_TARGET_BYTES_PER_SEC: f64 = 200_000.0;
+const RELAY_BUCKET_CAPACITY: f64 = 250_000.0;
+const RELAY_WINDOW: Duration = Duration::from_secs(5);
+const RELAY_WINDOW_MAX_BYTES: usize = 1_250_000;
+const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1280;
+const DEFAULT_CAPTURE_MAX_HEIGHT: u32 = 720;
+
+/// Versioned binary JPEG envelope: `[version=1][header_len: u32 BE][JSON header][JPEG]`.
+pub(crate) fn encode_binary_frame(header: &Value, jpeg: &[u8]) -> Option<Vec<u8>> {
+    let header_bytes = serde_json::to_vec(header).ok()?;
+    if header_bytes.is_empty() || header_bytes.len() > BINARY_FRAME_MAX_HEADER {
+        return None;
+    }
+    let total = 5 + header_bytes.len() + jpeg.len();
+    if total > MAX_FRAME_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(BINARY_FRAME_VERSION);
+    out.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(jpeg);
+    Some(out)
+}
+
+fn base64_decoded_len(raw: &str) -> usize {
+    let padding = raw
+        .as_bytes()
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|byte| **byte == b'=')
+        .count();
+    (raw.len() / 4).saturating_mul(3).saturating_sub(padding)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureProfile {
+    max_width: u32,
+    max_height: u32,
+    jpeg_delta: i32,
+    target_fps: u32,
+}
+
+const CAPTURE_PROFILES: [CaptureProfile; 4] = [
+    CaptureProfile {
+        max_width: DEFAULT_CAPTURE_MAX_WIDTH,
+        max_height: DEFAULT_CAPTURE_MAX_HEIGHT,
+        jpeg_delta: 0,
+        target_fps: 20,
+    },
+    CaptureProfile {
+        max_width: 960,
+        max_height: 540,
+        jpeg_delta: -12,
+        target_fps: 15,
+    },
+    CaptureProfile {
+        max_width: 960,
+        max_height: 540,
+        jpeg_delta: -24,
+        target_fps: 12,
+    },
+    CaptureProfile {
+        max_width: 640,
+        max_height: 360,
+        jpeg_delta: -24,
+        target_fps: 8,
+    },
+];
+
+fn capture_dimensions(
+    width: f64,
+    height: f64,
+    dpr: f64,
+    max_width: u32,
+    max_height: u32,
+) -> (u32, u32) {
+    let raw_width = (width * dpr).max(1.0);
+    let raw_height = (height * dpr).max(1.0);
+    let scale = (max_width as f64 / raw_width)
+        .min(max_height as f64 / raw_height)
+        .min(1.0);
+    (
+        (raw_width * scale).round().max(1.0) as u32,
+        (raw_height * scale).round().max(1.0) as u32,
+    )
+}
+
+/// Classify Chromium launch stderr without treating every zygote crash as a
+/// sandbox denial. Only explicit namespace/sandbox permission failures count.
+fn is_browser_sandbox_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("failed to move to new namespace")
+        || lower.contains("no usable sandbox")
+        || lower.contains("namespace sandbox")
+    {
+        return true;
+    }
+    let mentions_sandbox = lower.contains("sandbox");
+    if mentions_sandbox
+        && (lower.contains("fail")
+            || lower.contains("permission")
+            || lower.contains("not permitted")
+            || lower.contains("no usable")
+            || lower.contains("namespace")
+            || lower.contains("cannot")
+            || lower.contains("denied")
+            || lower.contains("configured correctly")
+            || lower.contains("suid"))
+    {
+        return true;
+    }
+    let mentions_zygote = lower.contains("zygote");
+    mentions_zygote
+        && (mentions_sandbox
+            || lower.contains("namespace")
+            || lower.contains("operation not permitted")
+            || lower.contains("permission denied"))
+}
+
+fn browser_launch_error_for_stderr(
+    status: &str,
+    stderr_tail: &str,
+) -> Option<(&'static str, String)> {
+    if is_browser_sandbox_failure(stderr_tail) {
+        return Some((
+            BROWSER_SANDBOX_FAILED,
+            format!(
+                "{BROWSER_SANDBOX_FAILED}: browser sandbox initialization failed ({status}); check compose security_opt (seccomp/AppArmor), user namespaces or the setuid helper instead of disabling the sandbox: {stderr_tail}"
+            ),
+        ));
+    }
+    None
+}
+
+fn effective_jpeg_quality(quality: QualityPreset, profile: CaptureProfile) -> u32 {
+    let base = quality.jpeg_quality() as i32;
+    (base + profile.jpeg_delta).clamp(30, 92) as u32
+}
+
+#[derive(Debug)]
+struct AdaptiveController {
+    level: usize,
+    last_change: Instant,
+    good_since: Option<Instant>,
+}
+
+impl AdaptiveController {
+    fn new(now: Instant) -> Self {
+        Self {
+            level: 0,
+            last_change: now,
+            good_since: None,
+        }
+    }
+
+    fn profile(&self) -> CaptureProfile {
+        CAPTURE_PROFILES[self.level.min(CAPTURE_PROFILES.len() - 1)]
+    }
+
+    /// Returns true when the capture profile changed (restart collection).
+    fn note_pressure(&mut self, now: Instant) -> bool {
+        self.good_since = None;
+        if now.duration_since(self.last_change) < Duration::from_millis(700) {
+            return false;
+        }
+        self.last_change = now;
+        if self.level + 1 < CAPTURE_PROFILES.len() {
+            self.level += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Recover one step only after at least 5 seconds without pressure.
+    fn note_ok(&mut self, now: Instant) -> bool {
+        if self.level == 0 {
+            return false;
+        }
+        let Some(since) = self.good_since else {
+            self.good_since = Some(now);
+            return false;
+        };
+        if now.duration_since(since) >= Duration::from_secs(5) {
+            self.level -= 1;
+            self.last_change = now;
+            self.good_since = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug)]
+enum BudgetDecision {
+    Allow,
+    Wait(Duration),
+    TooLarge,
+}
+
+/// Relay media budget: target 1.6 Mbps (200 KB/s) with a 250 KB bucket and a
+/// hard 5-second 1.25 MB window. Only preview payload bytes are charged; chat,
+/// input and protocol control stay outside the media bucket.
+#[derive(Debug)]
+struct RelayBudget {
+    tokens: f64,
+    last_refill: Instant,
+    window: VecDeque<(Instant, usize)>,
+    window_bytes: usize,
+}
+
+impl RelayBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: RELAY_BUCKET_CAPACITY,
+            last_refill: now,
+            window: VecDeque::new(),
+            window_bytes: 0,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((at, bytes)) = self.window.front().copied() {
+            if now.duration_since(at) >= RELAY_WINDOW {
+                self.window.pop_front();
+                self.window_bytes = self.window_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens =
+            (self.tokens + elapsed * RELAY_TARGET_BYTES_PER_SEC).min(RELAY_BUCKET_CAPACITY);
+    }
+
+    fn try_charge(&mut self, bytes: usize, now: Instant) -> BudgetDecision {
+        self.prune(now);
+        self.refill(now);
+        if bytes > RELAY_WINDOW_MAX_BYTES || bytes as f64 > RELAY_BUCKET_CAPACITY {
+            return BudgetDecision::TooLarge;
+        }
+        if self.window_bytes + bytes > RELAY_WINDOW_MAX_BYTES {
+            let wait = self
+                .window
+                .front()
+                .map(|(at, _)| RELAY_WINDOW.saturating_sub(now.duration_since(*at)))
+                .unwrap_or(Duration::from_millis(50));
+            return BudgetDecision::Wait(wait.max(Duration::from_millis(10)));
+        }
+        if self.tokens < bytes as f64 {
+            let wait_secs = (bytes as f64 - self.tokens) / RELAY_TARGET_BYTES_PER_SEC;
+            return BudgetDecision::Wait(
+                Duration::from_secs_f64(wait_secs).max(Duration::from_millis(10)),
+            );
+        }
+        self.tokens -= bytes as f64;
+        self.window_bytes += bytes;
+        self.window.push_back((now, bytes));
+        BudgetDecision::Allow
+    }
+}
+
+fn browser_stats_enabled() -> bool {
+    std::env::var("XGRASS_BROWSER_STATS")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Default)]
+struct StreamStats {
+    frames_received: u64,
+    frames_replaced: u64,
+    frames_sent: u64,
+    frames_too_large: u64,
+    frames_budget_wait: u64,
+    ack_timeouts: u64,
+    acks: u64,
+    bytes_sent: u64,
+    ack_ms_total: u64,
+    queue_ms_total: u64,
+    first_frame_ms: u64,
+    rtc_offers: u64,
+    rtc_presented: u64,
+    rtc_jpeg_pushed: u64,
+}
+
+impl StreamStats {
+    fn log_summary(&self, tab_id: &str, seq: u64) {
+        if !browser_stats_enabled() {
+            return;
+        }
+        info!(
+            tab_id,
+            seq,
+            frames_received = self.frames_received,
+            frames_replaced = self.frames_replaced,
+            frames_sent = self.frames_sent,
+            frames_too_large = self.frames_too_large,
+            frames_budget_wait = self.frames_budget_wait,
+            ack_timeouts = self.ack_timeouts,
+            acks = self.acks,
+            bytes_sent = self.bytes_sent,
+            avg_ack_ms = if self.acks > 0 {
+                self.ack_ms_total / self.acks
+            } else {
+                0
+            },
+            avg_queue_ms = if self.frames_sent > 0 {
+                self.queue_ms_total / self.frames_sent
+            } else {
+                0
+            },
+            first_frame_ms = self.first_frame_ms,
+            rtc_offers = self.rtc_offers,
+            rtc_presented = self.rtc_presented,
+            rtc_jpeg_pushed = self.rtc_jpeg_pushed,
+            "browser stream summary"
+        );
+    }
+}
+
 #[derive(Clone)]
 struct ActiveSub {
     tab_id: String,
@@ -2187,6 +2551,298 @@ struct ActiveSub {
     dpr: f64,
     quality: QualityPreset,
     seq: u64,
+    visible: bool,
+    binary_frames: bool,
+    relay: bool,
+}
+
+#[derive(Clone)]
+struct PendingFrame {
+    tab_id: String,
+    seq: u64,
+    frame_id: u64,
+    metadata: Value,
+    data_b64: String,
+    received_at: Instant,
+}
+
+struct InflightFrame {
+    seq: u64,
+    frame_id: u64,
+    sent_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AckOutcome {
+    pressure: bool,
+    restart_profile: bool,
+}
+
+#[derive(Default)]
+struct PumpResult {
+    restart_profile: bool,
+    closed: bool,
+    sent: bool,
+}
+
+struct StreamFrames {
+    pending: Option<PendingFrame>,
+    inflight: Option<InflightFrame>,
+    next_frame_id: u64,
+    budget: RelayBudget,
+    adaptive: AdaptiveController,
+    last_sent_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    started_at: Instant,
+    first_frame_at: Option<Instant>,
+    stats: StreamStats,
+}
+
+impl StreamFrames {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending: None,
+            inflight: None,
+            next_frame_id: 1,
+            budget: RelayBudget::new(now),
+            adaptive: AdaptiveController::new(now),
+            last_sent_at: None,
+            retry_at: None,
+            started_at: now,
+            first_frame_at: None,
+            stats: StreamStats::default(),
+        }
+    }
+
+    fn reset_subscription(&mut self) {
+        self.pending = None;
+        self.inflight = None;
+        self.retry_at = None;
+        self.last_sent_at = None;
+    }
+
+    fn push_frame(&mut self, tab_id: &str, seq: u64, metadata: Value, data_b64: String) {
+        if self.pending.is_some() {
+            self.stats.frames_replaced += 1;
+        }
+        self.stats.frames_received += 1;
+        let frame_id = self.next_frame_id;
+        self.next_frame_id = self.next_frame_id.saturating_add(1);
+        self.pending = Some(PendingFrame {
+            tab_id: tab_id.to_string(),
+            seq,
+            frame_id,
+            metadata,
+            data_b64,
+            received_at: Instant::now(),
+        });
+    }
+
+    fn acknowledge(&mut self, seq: u64, frame_id: u64, now: Instant) -> Option<AckOutcome> {
+        let inflight = self.inflight.as_ref()?;
+        if inflight.seq != seq || frame_id < inflight.frame_id {
+            return None;
+        }
+        let rtt = now.duration_since(inflight.sent_at);
+        self.inflight = None;
+        self.stats.acks += 1;
+        self.stats.ack_ms_total = self
+            .stats
+            .ack_ms_total
+            .saturating_add(rtt.as_millis().min(u64::MAX as u128) as u64);
+        if rtt > Duration::from_millis(350) {
+            Some(AckOutcome {
+                pressure: true,
+                restart_profile: self.adaptive.note_pressure(now),
+            })
+        } else {
+            Some(AckOutcome {
+                pressure: false,
+                restart_profile: false,
+            })
+        }
+    }
+
+    fn note_ack_ok(&mut self, now: Instant) -> bool {
+        self.adaptive.note_ok(now)
+    }
+
+    fn build_message(
+        &self,
+        frame: &PendingFrame,
+        active: &ActiveSub,
+    ) -> Option<(BrowserStreamMessage, usize)> {
+        if active.binary_frames {
+            let header = json!({
+                "tabId": frame.tab_id,
+                "seq": frame.seq,
+                "frameId": frame.frame_id,
+                "viewportWidth": active.width,
+                "viewportHeight": active.height,
+                "dpr": active.dpr,
+                "metadata": frame.metadata,
+            });
+            let jpeg = base64::engine::general_purpose::STANDARD
+                .decode(frame.data_b64.as_bytes())
+                .ok()?;
+            let bytes = encode_binary_frame(&header, &jpeg)?;
+            let size = bytes.len();
+            Some((BrowserStreamMessage::Binary(bytes), size))
+        } else {
+            let value = json!({
+                "type": "frame",
+                "tabId": frame.tab_id,
+                "seq": frame.seq,
+                "frameId": frame.frame_id,
+                "data": frame.data_b64,
+                "metadata": frame.metadata,
+            });
+            let size = value.to_string().len();
+            Some((BrowserStreamMessage::Json(value), size))
+        }
+    }
+
+    fn pump(
+        &mut self,
+        active: &ActiveSub,
+        frame_tx: &mpsc::Sender<BrowserStreamMessage>,
+        now: Instant,
+    ) -> PumpResult {
+        self.retry_at = None;
+        if !active.visible {
+            self.pending = None;
+            return PumpResult::default();
+        }
+        if active.binary_frames {
+            if let Some(inflight) = self.inflight.as_ref() {
+                let deadline = inflight.sent_at + FRAME_ACK_TIMEOUT;
+                if now < deadline {
+                    if self.pending.is_some() || self.first_frame_at.is_some() {
+                        // Wake even without a pending frame so a lost first-frame
+                        // ACK on a static page requests a fresh capture.
+                        self.retry_at = Some(deadline);
+                    }
+                    return PumpResult::default();
+                }
+                self.inflight = None;
+                self.stats.ack_timeouts += 1;
+                let changed = self.adaptive.note_pressure(now);
+                if self.pending.is_none() || changed {
+                    self.pending = None;
+                    return PumpResult {
+                        restart_profile: true,
+                        ..Default::default()
+                    };
+                }
+                // A newer pending frame already exists: send it now instead
+                // of waiting for another capture.
+            }
+        } else {
+            self.inflight = None;
+        }
+        let Some(pending) = self.pending.as_ref() else {
+            return PumpResult::default();
+        };
+        if pending.seq != active.seq || pending.tab_id != active.tab_id {
+            self.pending = None;
+            return PumpResult::default();
+        }
+        let profile = self.adaptive.profile();
+        let interval = Duration::from_millis(1000 / profile.target_fps.max(1) as u64);
+        if let Some(last) = self.last_sent_at {
+            let next = last + interval;
+            if now < next {
+                self.retry_at = Some(next);
+                return PumpResult::default();
+            }
+        }
+        let permit = match frame_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.retry_at = Some(now + Duration::from_millis(10));
+                return PumpResult::default();
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return PumpResult {
+                    closed: true,
+                    ..Default::default()
+                }
+            }
+        };
+        let frame = self.pending.as_ref().expect("checked pending");
+        let Some((message, size)) = self.build_message(frame, active) else {
+            self.pending = None;
+            self.stats.frames_too_large += 1;
+            let changed = self.adaptive.note_pressure(now);
+            return PumpResult {
+                restart_profile: changed,
+                ..Default::default()
+            };
+        };
+        if size > MAX_FRAME_BYTES {
+            self.pending = None;
+            self.stats.frames_too_large += 1;
+            let changed = self.adaptive.note_pressure(now);
+            return PumpResult {
+                restart_profile: changed,
+                ..Default::default()
+            };
+        }
+        if active.relay {
+            match self.budget.try_charge(size, now) {
+                BudgetDecision::Allow => {}
+                BudgetDecision::Wait(wait) => {
+                    self.stats.frames_budget_wait += 1;
+                    self.retry_at = Some(now + wait);
+                    if wait > Duration::from_millis(750) {
+                        let changed = self.adaptive.note_pressure(now);
+                        if changed {
+                            self.pending = None;
+                            return PumpResult {
+                                restart_profile: true,
+                                ..Default::default()
+                            };
+                        }
+                    }
+                    return PumpResult::default();
+                }
+                BudgetDecision::TooLarge => {
+                    self.pending = None;
+                    self.stats.frames_too_large += 1;
+                    let changed = self.adaptive.note_pressure(now);
+                    return PumpResult {
+                        restart_profile: changed,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        let frame = self.pending.take().expect("checked pending");
+        let queue_ms = now
+            .saturating_duration_since(frame.received_at)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.stats.queue_ms_total = self.stats.queue_ms_total.saturating_add(queue_ms);
+        permit.send(message);
+        self.last_sent_at = Some(now);
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(now);
+        }
+        self.stats.frames_sent += 1;
+        self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(size as u64);
+        if active.binary_frames {
+            self.inflight = Some(InflightFrame {
+                seq: frame.seq,
+                frame_id: frame.frame_id,
+                sent_at: now,
+            });
+            self.retry_at = Some(now + FRAME_ACK_TIMEOUT);
+        }
+        PumpResult {
+            sent: true,
+            ..Default::default()
+        }
+    }
 }
 
 fn parse_quality(msg: &Value) -> QualityPreset {
@@ -2241,9 +2897,10 @@ async fn start_screencast(
     height: f64,
     dpr: f64,
     quality: QualityPreset,
+    profile: CaptureProfile,
 ) -> Result<(), CdpError> {
-    // Restarting (resize / reselect) must stop the previous screencast first;
-    // a second Page.startScreencast while active is rejected by Chromium.
+    // Restarting (resize / reselect / adaptive quality) must stop the previous
+    // screencast first; a second Page.startScreencast while active is rejected.
     let _ = instance
         .cdp
         .call(Some(session), "Page.stopScreencast", json!({}))
@@ -2273,6 +2930,8 @@ async fn start_screencast(
             }),
         )
         .await;
+    let (max_width, max_height) =
+        capture_dimensions(width, height, dpr, profile.max_width, profile.max_height);
     instance
         .cdp
         .call(
@@ -2280,9 +2939,9 @@ async fn start_screencast(
             "Page.startScreencast",
             json!({
                 "format": "jpeg",
-                "quality": quality.jpeg_quality(),
-                "maxWidth": (width * dpr).round().max(1.0) as u32,
-                "maxHeight": (height * dpr).round().max(1.0) as u32,
+                "quality": effective_jpeg_quality(quality, profile),
+                "maxWidth": max_width,
+                "maxHeight": max_height,
                 "everyNthFrame": quality.every_nth_frame(),
             }),
         )
@@ -2392,13 +3051,16 @@ fn virtual_key_code(key: &str, code: &str) -> Option<u32> {
 async fn setup_subscription(
     inner: &Arc<HostInner>,
     outbound: &mpsc::Sender<Value>,
-    active: &mut Option<ActiveSub>,
+    active_slot: &Arc<Mutex<Option<ActiveSub>>>,
+    frames: &mut StreamFrames,
     tab_id: &str,
     width: f64,
     height: f64,
     dpr: f64,
     quality: QualityPreset,
-) {
+    binary_frames: bool,
+    relay: bool,
+) -> bool {
     let tab_info = {
         let state = inner.state.lock().expect("host state");
         state.tabs.get(tab_id).map(|tab| {
@@ -2416,17 +3078,50 @@ async fn setup_subscription(
             json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
         )
         .await;
-        return;
+        return false;
     };
     let Some(instance) = instance else {
         send_event(outbound, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
-        return;
+        return false;
     };
-    let next_seq = active
+    let prev_active = active_slot.lock().expect("active sub").clone();
+    if let Some(prev) = prev_active.as_ref() {
+        // Duplicate subscribe for the exact same live subscription is a no-op
+        // (resend the ack, keep sequence/frame ids and capture running).
+        if prev.tab_id == tab_id
+            && prev.instance == instance_kind
+            && prev.target_id == target_id
+            && prev.session_id == session_id
+            && prev.width == width
+            && prev.height == height
+            && prev.dpr == dpr
+            && prev.quality == quality
+            && prev.visible
+            && prev.binary_frames == binary_frames
+            && prev.relay == relay
+        {
+            send_event(
+                outbound,
+                json!({
+                    "type": "subscribed",
+                    "tabId": tab_id,
+                    "seq": prev.seq,
+                    "width": width,
+                    "height": height,
+                    "dpr": dpr,
+                    "quality": quality.as_str(),
+                    "binary": binary_frames,
+                }),
+            )
+            .await;
+            return true;
+        }
+    }
+    let next_seq = prev_active
         .as_ref()
         .map(|sub| sub.seq.saturating_add(1))
         .unwrap_or(1);
-    if let Some(prev) = active.take() {
+    if let Some(prev) = prev_active {
         if let Some(prev_instance) = active_instance(inner, &prev).await {
             let _ = prev_instance
                 .cdp
@@ -2434,6 +3129,9 @@ async fn setup_subscription(
                 .await;
         }
     }
+    *active_slot.lock().expect("active sub") = None;
+    frames.reset_subscription();
+    let profile = frames.adaptive.profile();
     if let Err(error) = start_screencast(
         &instance,
         &session_id,
@@ -2442,6 +3140,7 @@ async fn setup_subscription(
         height,
         dpr,
         quality,
+        profile,
     )
     .await
     {
@@ -2450,19 +3149,25 @@ async fn setup_subscription(
             json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message }),
         )
         .await;
-        return;
+        return false;
     }
-    *active = Some(ActiveSub {
-        tab_id: tab_id.to_string(),
-        instance: instance_kind,
-        target_id,
-        session_id,
-        width,
-        height,
-        dpr,
-        quality,
-        seq: next_seq,
-    });
+    {
+        let mut slot = active_slot.lock().expect("active sub");
+        *slot = Some(ActiveSub {
+            tab_id: tab_id.to_string(),
+            instance: instance_kind,
+            target_id,
+            session_id,
+            width,
+            height,
+            dpr,
+            quality,
+            seq: next_seq,
+            visible: true,
+            binary_frames,
+            relay,
+        });
+    }
     send_event(
         outbound,
         json!({
@@ -2473,151 +3178,213 @@ async fn setup_subscription(
             "height": height,
             "dpr": dpr,
             "quality": quality.as_str(),
+            "binary": binary_frames,
         }),
     )
     .await;
     send_tabs(inner, outbound).await;
+    true
 }
 
-async fn handle_client_message(
+/// Restart capture for the current subscription after an adaptive profile
+/// change (or visibility resume) without changing the subscription generation.
+async fn restart_active_screencast(
     inner: &Arc<HostInner>,
     outbound: &mpsc::Sender<Value>,
-    active: &mut Option<ActiveSub>,
-    msg: Value,
+    active_slot: &Arc<Mutex<Option<ActiveSub>>>,
+    frames: &mut StreamFrames,
 ) {
-    let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
-    match kind {
-        "subscribe" => {
-            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
-                send_event(outbound, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "subscribe requires tabId" })).await;
-                return;
-            };
-            let (width, height, dpr) = match parse_viewport(&msg) {
-                Ok(values) => values,
-                Err(message) => {
-                    send_event(
-                        outbound,
-                        json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message }),
-                    )
-                    .await;
-                    return;
-                }
-            };
-            setup_subscription(
-                inner,
-                outbound,
-                active,
-                tab_id,
-                width,
-                height,
-                dpr,
-                parse_quality(&msg),
-            )
-            .await;
-        }
-        "resize" => {
-            let Some(current) = active.clone() else {
-                send_event(outbound, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
-                return;
-            };
-            let (width, height, dpr) = match parse_viewport(&msg) {
-                Ok(values) => values,
-                Err(message) => {
-                    send_event(
-                        outbound,
-                        json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message }),
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let Some(instance) = active_instance(inner, &current).await else {
-                send_event(outbound, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
-                return;
-            };
-            let seq = current.seq + 1;
-            let quality = if msg.get("quality").is_some() {
-                parse_quality(&msg)
-            } else {
-                current.quality
-            };
-            if let Err(error) = start_screencast(
-                &instance,
-                &current.session_id,
-                &current.target_id,
-                width,
-                height,
-                dpr,
-                quality,
-            )
-            .await
-            {
-                send_event(outbound, json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message })).await;
-                return;
+    let current = active_slot.lock().expect("active sub").clone();
+    let Some(current) = current else { return };
+    if !current.visible {
+        return;
+    }
+    let Some(instance) = active_instance(inner, &current).await else {
+        send_event(outbound, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
+        return;
+    };
+    frames.pending = None;
+    frames.inflight = None;
+    frames.retry_at = None;
+    let profile = frames.adaptive.profile();
+    if let Err(error) = start_screencast(
+        &instance,
+        &current.session_id,
+        &current.target_id,
+        current.width,
+        current.height,
+        current.dpr,
+        current.quality,
+        profile,
+    )
+    .await
+    {
+        send_event(
+            outbound,
+            json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message }),
+        )
+        .await;
+    }
+}
+
+async fn set_subscription_visible(
+    inner: &Arc<HostInner>,
+    outbound: &mpsc::Sender<Value>,
+    active_slot: &Arc<Mutex<Option<ActiveSub>>>,
+    frames: &mut StreamFrames,
+    visible: bool,
+) {
+    let current = active_slot.lock().expect("active sub").clone();
+    let Some(current) = current else {
+        send_event(
+            outbound,
+            json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" }),
+        )
+        .await;
+        return;
+    };
+    if current.visible == visible {
+        return;
+    }
+    frames.pending = None;
+    frames.inflight = None;
+    frames.retry_at = None;
+    {
+        let mut slot = active_slot.lock().expect("active sub");
+        if let Some(slot) = slot.as_mut() {
+            if slot.seq == current.seq {
+                slot.visible = visible;
             }
-            *active = Some(ActiveSub {
-                width,
-                height,
-                dpr,
-                quality,
-                seq,
-                ..current.clone()
-            });
-            send_event(
-                outbound,
-                json!({ "type": "subscribed", "tabId": current.tab_id, "seq": seq, "width": width, "height": height, "dpr": dpr, "quality": quality.as_str() }),
-            )
-            .await;
         }
-        "takeControl" | "releaseControl" => {
-            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+    }
+    if visible {
+        restart_active_screencast(inner, outbound, active_slot, frames).await;
+    } else if let Some(instance) = active_instance(inner, &current).await {
+        let _ = instance
+            .cdp
+            .call(Some(&current.session_id), "Page.stopScreencast", json!({}))
+            .await;
+    }
+}
+
+struct ActiveRtc {
+    rtc_id: String,
+    tab_id: String,
+    seq: u64,
+    presented: bool,
+    session: crate::browser_rtc::RtcSession,
+}
+
+fn stop_stream_rtc(
+    inner: &HostInner,
+    stream_id: u64,
+    rtc: &mut Option<ActiveRtc>,
+    control_tx: &mpsc::Sender<Value>,
+) {
+    let Some(active) = rtc.take() else {
+        return;
+    };
+    let rtc_id = active.rtc_id.clone();
+    let seq = active.seq;
+    active.session.stop();
+    inner.rtc.release(stream_id, Some(&rtc_id));
+    let _ = control_tx.try_send(json!({
+        "type": "rtcStop",
+        "rtcId": rtc_id,
+        "seq": seq,
+    }));
+}
+
+fn rtc_ice_candidates(msg: &Value) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut push = |value: &Value| {
+        if let Some(candidate) = value.as_str().filter(|text| !text.is_empty()) {
+            out.push((candidate.to_string(), 0));
+            return;
+        }
+        let Some(candidate) = value
+            .get("candidate")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        else {
+            return;
+        };
+        let mline = value
+            .get("sdpMLineIndex")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                value
+                    .get("sdpMLineIndex")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| u64::try_from(n).ok())
+            })
+            .unwrap_or(0) as u32;
+        out.push((candidate.to_string(), mline));
+    };
+    if let Some(candidate) = msg.get("candidate") {
+        push(candidate);
+    }
+    if let Some(list) = msg.get("candidates").and_then(Value::as_array) {
+        for candidate in list {
+            push(candidate);
+        }
+    }
+    out
+}
+
+async fn capture_tab_jpeg(instance: &Instance, session_id: &str) -> Option<Vec<u8>> {
+    let shot = instance
+        .cdp
+        .call(
+            Some(session_id),
+            "Page.captureScreenshot",
+            json!({
+                "format": "jpeg",
+                "quality": 70,
+                "captureBeyondViewport": false
+            }),
+        )
+        .await
+        .ok()?;
+    let data = shot.get("data").and_then(Value::as_str)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .ok()
+        .filter(|bytes| bytes.len() >= 2)
+}
+
+/// Ordered input worker: isolates potentially slow CDP input calls from the
+/// stream loop so preview frames and control messages are never blocked while
+/// key/mouse ordering is preserved.
+async fn subscription_input_worker(
+    inner: Arc<HostInner>,
+    outbound: mpsc::Sender<Value>,
+    active_slot: Arc<Mutex<Option<ActiveSub>>>,
+    mut rx: mpsc::Receiver<Value>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        while let Ok(next) = rx.try_recv() {
+            batch.push(next);
+        }
+        for msg in coalesce_stream_messages(batch) {
+            let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+            let Some(current) = active_slot.lock().expect("active sub").clone() else {
                 send_event(
-                    outbound,
-                    json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": format!("{kind} requires tabId") }),
+                    &outbound,
+                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" }),
                 )
                 .await;
-                return;
-            };
-            let controller = if kind == "takeControl" {
-                TabController::User
-            } else {
-                TabController::Agent
-            };
-            let updated = {
-                let mut state = inner.state.lock().expect("host state");
-                match state.tabs.get_mut(tab_id) {
-                    Some(tab) if matches!(tab.owner, TabOwner::Worker(_)) => {
-                        tab.controller = controller;
-                        true
-                    }
-                    _ => false,
-                }
-            };
-            if !updated {
-                send_event(
-                    outbound,
-                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
-                )
-                .await;
-                return;
-            }
-            send_tabs(inner, outbound).await;
-            send_event(
-                outbound,
-                json!({ "type": "control", "tabId": tab_id, "controller": controller.as_str() }),
-            )
-            .await;
-        }
-        "navigate" | "back" | "forward" | "reload" | "pointer" | "wheel" | "key" | "text" => {
-            let Some(current) = active.clone() else {
-                send_event(outbound, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
-                return;
+                continue;
             };
             let expected_seq = msg.get("seq").and_then(Value::as_u64);
             if expected_seq != Some(current.seq) {
-                // Late input from an old subscription/tab is discarded.
-                send_event(outbound, json!({ "type": "error", "code": "STALE_SUBSCRIPTION", "message": "input belongs to an older subscription" })).await;
-                return;
+                send_event(
+                    &outbound,
+                    json!({ "type": "error", "code": "STALE_SUBSCRIPTION", "message": "input belongs to an older subscription" }),
+                )
+                .await;
+                continue;
             }
             let (exists, instance) = {
                 let state = inner.state.lock().expect("host state");
@@ -2627,18 +3394,28 @@ async fn handle_client_message(
                 (exists, state.instances.get(&current.instance).cloned())
             };
             if !exists {
-                *active = None;
-                send_event(outbound, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab was closed" })).await;
-                return;
+                {
+                    let mut slot = active_slot.lock().expect("active sub");
+                    if slot.as_ref().is_some_and(|item| item.seq == current.seq) {
+                        *slot = None;
+                    }
+                }
+                send_event(
+                    &outbound,
+                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab was closed" }),
+                )
+                .await;
+                continue;
             }
             let Some(instance) = instance else {
-                send_event(outbound, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
-                return;
+                send_event(
+                    &outbound,
+                    json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" }),
+                )
+                .await;
+                continue;
             };
-            dispatch_input(inner, outbound, &instance, &current, kind, &msg).await;
-        }
-        _ => {
-            send_event(outbound, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "unsupported browser stream message" })).await;
+            dispatch_input(&inner, &outbound, &instance, &current, kind, &msg).await;
         }
     }
 }
@@ -2653,13 +3430,17 @@ async fn dispatch_input(
 ) {
     // User input is watch-only while an Agent controls its own tab; the UI
     // overlay is defense in depth. User tabs are never gated here.
-    {
+    let controlled_by_agent = {
         let state = inner.state.lock().expect("host state");
-        if let Some(tab) = state.tabs.get(&active.tab_id) {
-            if matches!(tab.owner, TabOwner::Worker(_)) && tab.controller != TabController::User {
-                return;
-            }
-        }
+        state.tabs.get(&active.tab_id).is_some_and(|tab| {
+            matches!(tab.owner, TabOwner::Worker(_)) && tab.controller != TabController::User
+        })
+    };
+    if controlled_by_agent {
+        let _ = outbound
+            .send(json!({ "type": "error", "code": "USER_CONTROLLING", "message": "the agent is controlling this tab; take control first" }))
+            .await;
+        return;
     }
     let session = active.session_id.as_str();
     let error = |code: &str, message: String| {
@@ -3010,15 +3791,31 @@ pub(crate) fn coalesce_stream_messages(messages: Vec<Value>) -> Vec<Value> {
 async fn subscription_loop(
     inner: Arc<HostInner>,
     _app_key: String,
-    outbound: mpsc::Sender<Value>,
+    outbound: BrowserStreamOutbound,
     mut inbound: mpsc::Receiver<Value>,
+    options: BrowserStreamOptions,
 ) {
+    let BrowserStreamOutbound {
+        control: control_tx,
+        frames: frame_tx,
+    } = outbound;
     let mut host_rx = inner.host_events.subscribe();
     let mut cdp_rx = inner.cdp_events.subscribe();
-    let mut active: Option<ActiveSub> = None;
-    let mut pending_frame: Option<Value> = None;
-    send_event(&outbound, json!({ "type": "stream_open" })).await;
+    let active_slot: Arc<Mutex<Option<ActiveSub>>> = Arc::new(Mutex::new(None));
+    let (input_tx, input_rx) = mpsc::channel::<Value>(128);
+    let worker = tokio::spawn(subscription_input_worker(
+        inner.clone(),
+        control_tx.clone(),
+        active_slot.clone(),
+        input_rx,
+    ));
+    let mut frames = StreamFrames::new(Instant::now());
+    let mut restart_after_select = false;
+    let stream_id = inner.stream_ids.fetch_add(1, Ordering::Relaxed);
+    let mut active_rtc: Option<ActiveRtc> = None;
+    send_event(&control_tx, json!({ "type": "stream_open" })).await;
     loop {
+        let wake = frames.retry_at;
         tokio::select! {
             msg = inbound.recv() => {
                 let Some(first) = msg else { break };
@@ -3027,28 +3824,372 @@ async fn subscription_loop(
                     batch.push(next);
                 }
                 for msg in coalesce_stream_messages(batch) {
-                    handle_client_message(&inner, &outbound, &mut active, msg).await;
+                    let kind = msg.get("type").and_then(Value::as_str).unwrap_or_default();
+                    match kind {
+                        "subscribe" => {
+                            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "subscribe requires tabId" })).await;
+                                continue;
+                            };
+                            let (width, height, dpr) = match parse_viewport(&msg) {
+                                Ok(values) => values,
+                                Err(message) => {
+                                    send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message })).await;
+                                    continue;
+                                }
+                            };
+                            let previous_tab = active_slot
+                                .lock()
+                                .expect("active sub")
+                                .as_ref()
+                                .map(|sub| sub.tab_id.clone());
+                            setup_subscription(
+                                &inner,
+                                &control_tx,
+                                &active_slot,
+                                &mut frames,
+                                tab_id,
+                                width,
+                                height,
+                                dpr,
+                                parse_quality(&msg),
+                                options.binary_frames,
+                                options.relay,
+                            ).await;
+                            let current_tab = active_slot
+                                .lock()
+                                .expect("active sub")
+                                .as_ref()
+                                .map(|sub| (sub.tab_id.clone(), sub.seq));
+                            if let Some((tab, seq)) = current_tab {
+                                if previous_tab.as_deref() != Some(tab.as_str()) {
+                                    stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                                } else if let Some(rtc) = active_rtc.as_mut() {
+                                    rtc.seq = seq;
+                                    rtc.session.seq = seq;
+                                }
+                            }
+                        }
+                        "resize" => {
+                            let Some(current) = active_slot.lock().expect("active sub").clone() else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
+                                continue;
+                            };
+                            let (width, height, dpr) = match parse_viewport(&msg) {
+                                Ok(values) => values,
+                                Err(message) => {
+                                    send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": message })).await;
+                                    continue;
+                                }
+                            };
+                            let Some(instance) = active_instance(&inner, &current).await else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "BROWSER_EXITED", "message": "browser is not running" })).await;
+                                continue;
+                            };
+                            let seq = current.seq + 1;
+                            let quality = if msg.get("quality").is_some() {
+                                parse_quality(&msg)
+                            } else {
+                                current.quality
+                            };
+                            frames.reset_subscription();
+                            let profile = frames.adaptive.profile();
+                            if let Err(error) = start_screencast(
+                                &instance,
+                                &current.session_id,
+                                &current.target_id,
+                                width,
+                                height,
+                                dpr,
+                                quality,
+                                profile,
+                            ).await {
+                                send_event(&control_tx, json!({ "type": "error", "code": "BROWSER_STREAM_FAILED", "message": error.message })).await;
+                                continue;
+                            }
+                            {
+                                let mut slot = active_slot.lock().expect("active sub");
+                                *slot = Some(ActiveSub {
+                                    width,
+                                    height,
+                                    dpr,
+                                    quality,
+                                    seq,
+                                    ..current.clone()
+                                });
+                            }
+                            if let Some(rtc) = active_rtc.as_mut() {
+                                if rtc.tab_id == current.tab_id {
+                                    rtc.seq = seq;
+                                    rtc.session.seq = seq;
+                                } else {
+                                    stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                                }
+                            }
+                            send_event(
+                                &control_tx,
+                                json!({
+                                    "type": "subscribed",
+                                    "tabId": current.tab_id,
+                                    "seq": seq,
+                                    "width": width,
+                                    "height": height,
+                                    "dpr": dpr,
+                                    "quality": quality.as_str(),
+                                    "binary": options.binary_frames,
+                                }),
+                            ).await;
+                        }
+                        "frameAck" => {
+                            let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                            let frame_id = msg.get("frameId").and_then(Value::as_u64).unwrap_or(0);
+                            let current = active_slot.lock().expect("active sub").clone();
+                            if current.as_ref().is_some_and(|sub| sub.seq == seq) {
+                                let now = Instant::now();
+                                if let Some(ack) = frames.acknowledge(seq, frame_id, now) {
+                                    if ack.restart_profile
+                                        || (!ack.pressure && frames.note_ack_ok(now))
+                                    {
+                                        restart_after_select = true;
+                                    }
+                                }
+                            }
+                        }
+                        "setVisible" => {
+                            let Some(visible) = msg.get("visible").and_then(Value::as_bool) else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "setVisible requires visible" })).await;
+                                continue;
+                            };
+                            if !visible {
+                                stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                            }
+                            set_subscription_visible(
+                                &inner,
+                                &control_tx,
+                                &active_slot,
+                                &mut frames,
+                                visible,
+                            ).await;
+                        }
+                        "rtcOffer" => {
+                            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "rtcOffer requires tabId" })).await;
+                                continue;
+                            };
+                            let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                            let sdp = msg.get("sdp").and_then(Value::as_str).unwrap_or_default();
+                            let current = active_slot.lock().expect("active sub").clone();
+                            let Some(current) = current else {
+                                send_event(&control_tx, json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "no subscribed tab" })).await;
+                                continue;
+                            };
+                            if current.tab_id != tab_id || current.seq != seq {
+                                send_event(&control_tx, json!({ "type": "error", "code": "STALE_SUBSCRIPTION", "message": "rtcOffer does not match the active subscription" })).await;
+                                continue;
+                            }
+                            if !current.visible {
+                                send_event(&control_tx, json!({ "type": "error", "code": crate::browser_rtc::RTC_UNSUPPORTED, "message": "hidden panels do not start WebRTC" })).await;
+                                continue;
+                            }
+                            frames.stats.rtc_offers = frames.stats.rtc_offers.saturating_add(1);
+                            let rtc_id = format!("rtc-{}", uuid::Uuid::new_v4().simple());
+                            if let Some(existing) = active_rtc.take() {
+                                existing.session.stop();
+                                inner.rtc.release(stream_id, Some(&existing.rtc_id));
+                            }
+                            if let Err(error) = inner.rtc.try_acquire(stream_id, rtc_id.clone()) {
+                                send_event(&control_tx, json!({ "type": "error", "code": error.code, "message": error.message })).await;
+                                continue;
+                            }
+                            match crate::browser_rtc::RtcSession::negotiate(
+                                rtc_id.clone(),
+                                sdp,
+                                &current.tab_id,
+                                current.seq,
+                                control_tx.clone(),
+                            ) {
+                                Ok((session, answer)) => {
+                                    send_event(
+                                        &control_tx,
+                                        json!({
+                                            "type": "rtcAnswer",
+                                            "tabId": current.tab_id,
+                                            "seq": current.seq,
+                                            "rtcId": rtc_id,
+                                            "sdp": answer,
+                                        }),
+                                    ).await;
+                                    if let Some(pending) = frames.pending.as_ref() {
+                                        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
+                                            .decode(pending.data_b64.as_bytes())
+                                        {
+                                            session.push_jpeg(&jpeg);
+                                            frames.stats.rtc_jpeg_pushed =
+                                                frames.stats.rtc_jpeg_pushed.saturating_add(1);
+                                        }
+                                    } else if let Some(instance) =
+                                        active_instance(&inner, &current).await
+                                    {
+                                        if let Some(jpeg) =
+                                            capture_tab_jpeg(&instance, &current.session_id).await
+                                        {
+                                            session.push_jpeg(&jpeg);
+                                            frames.stats.rtc_jpeg_pushed =
+                                                frames.stats.rtc_jpeg_pushed.saturating_add(1);
+                                        }
+                                    }
+                                    active_rtc = Some(ActiveRtc {
+                                        rtc_id,
+                                        tab_id: current.tab_id,
+                                        seq: current.seq,
+                                        presented: false,
+                                        session,
+                                    });
+                                }
+                                Err(error) => {
+                                    inner.rtc.release(stream_id, Some(&rtc_id));
+                                    send_event(
+                                        &control_tx,
+                                        json!({ "type": "error", "code": error.code, "message": error.message }),
+                                    ).await;
+                                }
+                            }
+                        }
+                        "rtcIce" => {
+                            let Some(rtc_id) = msg.get("rtcId").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                            let Some(rtc) = active_rtc.as_ref() else { continue };
+                            if rtc.rtc_id != rtc_id || rtc.seq != seq {
+                                continue;
+                            }
+                            if !inner.rtc.matches(stream_id, rtc_id) {
+                                continue;
+                            }
+                            for (candidate, mline) in rtc_ice_candidates(&msg) {
+                                rtc.session.add_ice(&candidate, mline);
+                            }
+                        }
+                        "rtcPresented" => {
+                            let Some(rtc_id) = msg.get("rtcId").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                            let Some(rtc) = active_rtc.as_mut() else { continue };
+                            if rtc.rtc_id != rtc_id || rtc.seq != seq {
+                                continue;
+                            }
+                            rtc.presented = true;
+                            rtc.session.mark_presented();
+                            frames.stats.rtc_presented =
+                                frames.stats.rtc_presented.saturating_add(1);
+                            if let Some(pending) = frames.pending.as_ref() {
+                                if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
+                                    .decode(pending.data_b64.as_bytes())
+                                {
+                                    rtc.session.push_jpeg(&jpeg);
+                                }
+                            } else {
+                                let current = active_slot.lock().expect("active sub").clone();
+                                if let Some(current) = current {
+                                    if let Some(instance) =
+                                        active_instance(&inner, &current).await
+                                    {
+                                        if let Some(jpeg) =
+                                            capture_tab_jpeg(&instance, &current.session_id)
+                                                .await
+                                        {
+                                            rtc.session.push_jpeg(&jpeg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "rtcStop" => {
+                            let Some(rtc_id) = msg.get("rtcId").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if active_rtc.as_ref().is_some_and(|rtc| rtc.rtc_id == rtc_id) {
+                                stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+                            }
+                        }
+                        "takeControl" | "releaseControl" => {
+                            let Some(tab_id) = msg.get("tabId").and_then(Value::as_str) else {
+                                send_event(
+                                    &control_tx,
+                                    json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": format!("{kind} requires tabId") }),
+                                ).await;
+                                continue;
+                            };
+                            let controller = if kind == "takeControl" {
+                                TabController::User
+                            } else {
+                                TabController::Agent
+                            };
+                            let updated = {
+                                let mut state = inner.state.lock().expect("host state");
+                                match state.tabs.get_mut(tab_id) {
+                                    Some(tab) if matches!(tab.owner, TabOwner::Worker(_)) => {
+                                        tab.controller = controller;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if !updated {
+                                send_event(
+                                    &control_tx,
+                                    json!({ "type": "error", "code": "TAB_NOT_FOUND", "message": "browser tab not found" }),
+                                ).await;
+                                continue;
+                            }
+                            send_tabs(&inner, &control_tx).await;
+                            send_event(
+                                &control_tx,
+                                json!({ "type": "control", "tabId": tab_id, "controller": controller.as_str() }),
+                            ).await;
+                        }
+                        "navigate" | "back" | "forward" | "reload" | "pointer" | "wheel" | "key" | "text" => {
+                            if input_tx.try_send(msg).is_err() {
+                                send_event(
+                                    &control_tx,
+                                    json!({ "type": "error", "code": "BUSY", "message": "browser stream input queue is full; slow down input" }),
+                                ).await;
+                            }
+                        }
+                        _ => {
+                            send_event(&control_tx, json!({ "type": "error", "code": "INVALID_ARGUMENTS", "message": "unsupported browser stream message" })).await;
+                        }
+                    }
                 }
             }
             event = host_rx.recv() => {
                 match event {
                     Ok(HostEvent::Revoked) => {
+                        stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
                         let _ = tokio::time::timeout(
                             Duration::from_millis(200),
-                            outbound.send(json!({ "type": "closed", "reason": "app_stopped" })),
+                            control_tx.send(json!({ "type": "closed", "reason": "app_stopped" })),
                         ).await;
                         break;
                     }
                     Ok(HostEvent::TabClosed(id)) => {
-                        if active.as_ref().is_some_and(|a| a.tab_id == id) {
-                            active = None;
-                            pending_frame = None;
+                        let matches_active = active_slot
+                            .lock()
+                            .expect("active sub")
+                            .as_ref()
+                            .is_some_and(|sub| sub.tab_id == id);
+                        if matches_active {
+                            *active_slot.lock().expect("active sub") = None;
+                            frames.reset_subscription();
+                            stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
                         }
-                        send_event(&outbound, json!({ "type": "closed", "tabId": id })).await;
-                        send_tabs(&inner, &outbound).await;
+                        send_event(&control_tx, json!({ "type": "closed", "tabId": id })).await;
+                        send_tabs(&inner, &control_tx).await;
                     }
                     Ok(HostEvent::TabsChanged) | Ok(HostEvent::TabUpdated(_)) => {
-                        send_tabs(&inner, &outbound).await;
+                        send_tabs(&inner, &control_tx).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -3060,7 +4201,7 @@ async fn subscription_loop(
                         if event.method != "Page.screencastFrame" {
                             continue;
                         }
-                        let Some(current) = active.clone() else { continue };
+                        let Some(current) = active_slot.lock().expect("active sub").clone() else { continue };
                         if event.instance != current.instance {
                             continue;
                         }
@@ -3082,39 +4223,85 @@ async fn subscription_loop(
                                 });
                             }
                         }
-                        let data = event.params.get("data").cloned().unwrap_or(Value::Null);
-                        if data.as_str().is_none() {
+                        if !current.visible {
                             continue;
                         }
-                        let frame = json!({
-                            "type": "frame",
-                            "tabId": current.tab_id,
-                            "seq": current.seq,
-                            "data": data,
-                            "metadata": frame_metadata(event.params.get("metadata"), current.width, current.height, current.dpr),
-                        });
-                        match outbound.try_send(frame) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(frame)) => {
-                                // Keep only the newest frame for slow consumers.
-                                pending_frame = Some(frame);
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        let Some(data) = event.params.get("data").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if data.is_empty() {
+                            continue;
                         }
+                        if let Some(rtc) = active_rtc.as_ref() {
+                            if rtc.tab_id == current.tab_id && rtc.seq == current.seq {
+                                if let Ok(jpeg) = base64::engine::general_purpose::STANDARD
+                                    .decode(data.as_bytes())
+                                {
+                                    rtc.session.push_jpeg(&jpeg);
+                                    frames.stats.rtc_jpeg_pushed =
+                                        frames.stats.rtc_jpeg_pushed.saturating_add(1);
+                                }
+                                if rtc.presented {
+                                    continue;
+                                }
+                            }
+                        }
+                        let metadata = frame_metadata(
+                            event.params.get("metadata"),
+                            current.width,
+                            current.height,
+                            current.dpr,
+                        );
+                        frames.push_frame(&current.tab_id, current.seq, metadata, data.to_string());
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(25)), if pending_frame.is_some() => {
-                if let Some(frame) = pending_frame.take() {
-                    match outbound.try_send(frame) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(frame)) => pending_frame = Some(frame),
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
+            _ = async {
+                if let Some(at) = wake {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
                 }
+            }, if wake.is_some() => {}
+        }
+        let current = active_slot.lock().expect("active sub").clone();
+        if let Some(active) = current.as_ref() {
+            if active_rtc.as_ref().is_some_and(|rtc| rtc.presented) {
+                frames.pending = None;
+                frames.inflight = None;
             }
+            let pump = frames.pump(active, &frame_tx, Instant::now());
+            if pump.closed {
+                break;
+            }
+            if pump.restart_profile {
+                restart_after_select = true;
+            }
+        }
+        if restart_after_select {
+            restart_after_select = false;
+            restart_active_screencast(&inner, &control_tx, &active_slot, &mut frames).await;
+        }
+    }
+    worker.abort();
+    drop(input_tx);
+    stop_stream_rtc(&inner, stream_id, &mut active_rtc, &control_tx);
+    let final_active = active_slot.lock().expect("active sub").take();
+    if let Some(active) = final_active {
+        frames.stats.first_frame_ms = frames
+            .first_frame_at
+            .map(|at| {
+                at.saturating_duration_since(frames.started_at)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            })
+            .unwrap_or(0);
+        frames.stats.log_summary(&active.tab_id, active.seq);
+        if let Some(instance) = active_instance(&inner, &active).await {
+            let _ = instance
+                .cdp
+                .call(Some(&active.session_id), "Page.stopScreencast", json!({}))
+                .await;
         }
     }
 }
@@ -4205,5 +5392,303 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             .json();
         assert_eq!(json["controller"], "agent");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn webrtc_offer_without_encoder_is_unsupported_capability() {
+        assert!(
+            !crate::browser_rtc::encoder_available()
+                || cfg!(all(feature = "browser-webrtc", target_os = "linux"))
+        );
+        let caps = crate::browser_rtc::advertised_capabilities();
+        assert!(caps
+            .iter()
+            .any(|cap| cap == crate::browser_rtc::BINARY_JPEG_CAPABILITY));
+        if crate::browser_rtc::WebrtcMode::from_env() != crate::browser_rtc::WebrtcMode::Auto
+            || !crate::browser_rtc::encoder_available()
+        {
+            assert!(!caps
+                .iter()
+                .any(|cap| cap == crate::browser_rtc::WEBRTC_CAPABILITY));
+        }
+    }
+
+    #[test]
+    fn sandbox_failure_classifier_distinguishes_namespace_denial_from_generic_zygote_crash() {
+        for line in [
+            "Failed to move to new namespace: PID=123, Namespace=net: Operation not permitted",
+            "The SUID sandbox helper binary was found, but is not configured correctly",
+            "No usable sandbox! Update your kernel or see docs",
+            "chrome-sandbox: permission denied",
+        ] {
+            assert!(is_browser_sandbox_failure(line), "{line}");
+            let (code, message) = browser_launch_error_for_stderr("exited with status 134", line)
+                .expect("sandbox classification");
+            assert_eq!(code, BROWSER_SANDBOX_FAILED);
+            assert!(message.contains("BROWSER_SANDBOX_FAILED"), "{message}");
+        }
+        // Arbitrary zygote/crash output without sandbox context must stay a
+        // normal process-exit error, not a sandbox hint.
+        for line in [
+            "zygote process exited prematurely",
+            "zygote_host_impl_linux.cc(123) Check failed: 1 == 1",
+            "Received signal 11 SEGV_MAPERR",
+            "",
+        ] {
+            assert!(!is_browser_sandbox_failure(line), "{line}");
+            assert!(browser_launch_error_for_stderr("exited with status 1", line).is_none());
+        }
+    }
+
+    #[test]
+    fn binary_frame_envelope_validates_header_bounds_and_lengths() {
+        let header = json!({
+            "tabId": "tab-1",
+            "seq": 3,
+            "frameId": 42,
+            "viewportWidth": 800,
+            "viewportHeight": 600,
+            "dpr": 1,
+            "metadata": { "deviceWidth": 800, "deviceHeight": 600 },
+        });
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4];
+        let bytes = encode_binary_frame(&header, &jpeg).expect("encoded");
+        assert_eq!(bytes[0], BINARY_FRAME_VERSION);
+        let header_len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        assert!(header_len > 0 && header_len <= BINARY_FRAME_MAX_HEADER);
+        let parsed: Value = serde_json::from_slice(&bytes[5..5 + header_len]).unwrap();
+        assert_eq!(parsed["tabId"], "tab-1");
+        assert_eq!(parsed["seq"], 3);
+        assert_eq!(parsed["frameId"], 42);
+        assert_eq!(&bytes[5 + header_len..], &jpeg);
+        // Header larger than the bound is rejected.
+        let huge = json!({ "tabId": "x".repeat(BINARY_FRAME_MAX_HEADER) });
+        assert!(encode_binary_frame(&huge, &jpeg).is_none());
+        // Base64 length estimate matches the real decoded length.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        assert_eq!(base64_decoded_len(&encoded), jpeg.len());
+    }
+
+    #[test]
+    fn relay_budget_targets_1_6_mbps_and_caps_bursts() {
+        let t0 = Instant::now();
+        let mut budget = RelayBudget::new(t0);
+        assert!(matches!(
+            budget.try_charge(200_000, t0),
+            BudgetDecision::Allow
+        ));
+        assert!(matches!(
+            budget.try_charge(50_000, t0),
+            BudgetDecision::Allow
+        ));
+        // Bucket empty: a new frame waits instead of bursting past 2 Mbps.
+        match budget.try_charge(50_000, t0) {
+            BudgetDecision::Wait(wait) => assert!(wait >= Duration::from_millis(200)),
+            other => panic!("expected wait, got {other:?}"),
+        }
+        // Inputs larger than the bucket happen at the budget unit level here.
+        assert!(matches!(
+            budget.try_charge(300_000, t0),
+            BudgetDecision::TooLarge
+        ));
+        assert!(matches!(
+            budget.try_charge(100_000, t0 + Duration::from_millis(600)),
+            BudgetDecision::Allow
+        ));
+        // Five-second window cap: 1.25 MB max even with replenished tokens.
+        assert!(matches!(
+            budget.try_charge(RELAY_WINDOW_MAX_BYTES, t0 + Duration::from_secs(4)),
+            BudgetDecision::TooLarge
+        ));
+    }
+
+    #[test]
+    fn adaptive_controller_steps_down_quickly_and_recovers_after_five_seconds() {
+        let t0 = Instant::now();
+        let mut adaptive = AdaptiveController::new(t0);
+        assert_eq!(adaptive.profile().max_width, 1280);
+        assert_eq!(adaptive.profile().target_fps, 20);
+        assert!(!adaptive.note_pressure(t0 + Duration::from_millis(100)));
+        assert!(adaptive.note_pressure(t0 + Duration::from_millis(800)));
+        assert_eq!(adaptive.profile().max_width, 960);
+        assert_eq!(adaptive.profile().target_fps, 15);
+        assert!(!adaptive.note_pressure(t0 + Duration::from_millis(900)));
+        assert!(adaptive.note_pressure(t0 + Duration::from_secs(2)));
+        assert_eq!(adaptive.profile().target_fps, 12);
+        assert!(adaptive.note_pressure(t0 + Duration::from_secs(3)));
+        assert_eq!(adaptive.profile().max_width, 640);
+        let t4 = t0 + Duration::from_secs(4);
+        assert!(!adaptive.note_ok(t4));
+        assert!(!adaptive.note_ok(t4 + Duration::from_secs(3)));
+        assert!(adaptive.note_ok(t4 + Duration::from_secs(5)));
+        assert_eq!(adaptive.profile().max_width, 960);
+        // Capture dimensions stay within 1280x720 and preserve aspect ratio.
+        assert_eq!(capture_dimensions(800.0, 600.0, 1.0, 1280, 720), (800, 600));
+        assert_eq!(capture_dimensions(800.0, 600.0, 2.0, 1280, 720), (960, 720));
+        assert_eq!(capture_dimensions(640.0, 480.0, 1.0, 1280, 720), (640, 480));
+        assert_eq!(capture_dimensions(800.0, 600.0, 1.0, 960, 540), (720, 540));
+        assert_eq!(
+            capture_dimensions(1600.0, 900.0, 1.0, 1280, 720),
+            (1280, 720)
+        );
+    }
+
+    fn test_active(binary_frames: bool, relay: bool) -> ActiveSub {
+        ActiveSub {
+            tab_id: "tab-1".into(),
+            instance: InstanceKind::User,
+            target_id: "target".into(),
+            session_id: "session".into(),
+            width: 800.0,
+            height: 600.0,
+            dpr: 1.0,
+            quality: QualityPreset::Balanced,
+            seq: 1,
+            visible: true,
+            binary_frames,
+            relay,
+        }
+    }
+
+    fn test_metadata() -> Value {
+        json!({
+            "deviceWidth": 800,
+            "deviceHeight": 600,
+            "pageScaleFactor": 1,
+            "viewportWidth": 800,
+            "viewportHeight": 600,
+            "dpr": 1,
+        })
+    }
+
+    #[tokio::test]
+    async fn stream_frames_keeps_latest_pending_and_requires_matching_draw_ack() {
+        let t0 = Instant::now();
+        let active = test_active(true, false);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<BrowserStreamMessage>(1);
+        let mut frames = StreamFrames::new(t0);
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        frames.push_frame("tab-1", 1, test_metadata(), "AAEC".into());
+        assert_eq!(frames.stats.frames_replaced, 1);
+        let result = frames.pump(&active, &frame_tx, t0);
+        assert!(result.sent);
+        match frame_rx.try_recv().expect("first frame") {
+            BrowserStreamMessage::Binary(bytes) => {
+                assert_eq!(bytes[0], BINARY_FRAME_VERSION);
+                let header_len =
+                    u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+                let header: Value = serde_json::from_slice(&bytes[5..5 + header_len]).unwrap();
+                // Only the latest pending frame (frameId 2) is encoded.
+                assert_eq!(header["frameId"], 2);
+                assert_eq!(header["seq"], 1);
+            }
+            _ => panic!("expected binary frame"),
+        }
+        // While one frame is in flight, newer frames replace the pending slot
+        // and are not sent until the matching draw ack arrives.
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        frames.push_frame("tab-1", 1, test_metadata(), "AAEC".into());
+        assert!(
+            !frames
+                .pump(&active, &frame_tx, t0 + Duration::from_millis(60))
+                .sent
+        );
+        assert!(frame_rx.try_recv().is_err());
+        // A late ack from an older subscription must not clear the in-flight frame.
+        assert!(frames
+            .acknowledge(2, 3, t0 + Duration::from_millis(70))
+            .is_none());
+        assert!(frames.inflight.is_some());
+        // Matching ack clears it; the latest pending frame goes out.
+        assert!(frames
+            .acknowledge(1, 3, t0 + Duration::from_millis(80))
+            .is_some());
+        assert!(frames.inflight.is_none());
+        let sent = frames.pump(&active, &frame_tx, t0 + Duration::from_millis(120));
+        assert!(sent.sent);
+        let BrowserStreamMessage::Binary(bytes) = frame_rx.try_recv().expect("second frame") else {
+            panic!("expected binary frame");
+        };
+        let header_len = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        let header: Value = serde_json::from_slice(&bytes[5..5 + header_len]).unwrap();
+        assert_eq!(header["frameId"], 4);
+    }
+
+    #[tokio::test]
+    async fn stream_frames_legacy_json_is_paced_and_carries_frame_id() {
+        let t0 = Instant::now();
+        let active = test_active(false, false);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<BrowserStreamMessage>(1);
+        let mut frames = StreamFrames::new(t0);
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        assert!(frames.pump(&active, &frame_tx, t0).sent);
+        let BrowserStreamMessage::Json(value) = frame_rx.try_recv().expect("json frame") else {
+            panic!("expected json frame");
+        };
+        assert_eq!(value["type"], "frame");
+        assert_eq!(value["seq"], 1);
+        assert_eq!(value["frameId"], 1);
+        assert_eq!(value["data"], "AAAA");
+        // Legacy clients have no ACK; the server time-gates at target FPS.
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        assert!(
+            !frames
+                .pump(&active, &frame_tx, t0 + Duration::from_millis(10))
+                .sent
+        );
+        assert!(frames.retry_at.is_some());
+        assert!(frame_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_frames_ack_timeout_recovers_and_relay_budget_skips_oversize() {
+        let t0 = Instant::now();
+        let active = test_active(true, false);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<BrowserStreamMessage>(1);
+        let mut frames = StreamFrames::new(t0);
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        assert!(frames.pump(&active, &frame_tx, t0).sent);
+        let _ = frame_rx.try_recv();
+        frames.push_frame("tab-1", 1, test_metadata(), " AAEC".trim().into());
+        let late = t0 + FRAME_ACK_TIMEOUT + Duration::from_millis(10);
+        let result = frames.pump(&active, &frame_tx, late);
+        assert!(!result.sent);
+        assert_eq!(frames.stats.ack_timeouts, 1);
+        // After timeout recovery the next fresh frame is accepted.
+        frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        let result = frames.pump(&active, &frame_tx, late + Duration::from_millis(10));
+        assert!(result.sent);
+        // Lost ACK on a static page (no newer frame) requests a fresh capture.
+        let mut static_frames = StreamFrames::new(t0);
+        let (static_tx, mut static_rx) = mpsc::channel::<BrowserStreamMessage>(1);
+        static_frames.push_frame("tab-1", 1, test_metadata(), "AAAA".into());
+        assert!(static_frames.pump(&active, &static_tx, t0).sent);
+        let _ = static_rx.try_recv();
+        let recovered = static_frames.pump(&active, &static_tx, late);
+        assert!(recovered.restart_profile);
+        assert_eq!(static_frames.stats.ack_timeouts, 1);
+        assert!(static_rx.try_recv().is_err());
+        // Oversized relay frame is rejected (budget unit > bucket) and triggers
+        // profile pressure without blocking control messages.
+        let mut relay_active = test_active(true, true);
+        relay_active.seq = 2;
+        let mut relay_frames = StreamFrames::new(t0);
+        relay_frames.adaptive.last_change = t0 - Duration::from_secs(1);
+        relay_frames.budget.try_charge(200_000, t0);
+        relay_frames.budget.try_charge(50_000, t0);
+        relay_frames.push_frame("tab-1", 2, test_metadata(), "A".repeat(400_000));
+        let (relay_tx, mut relay_rx) = mpsc::channel::<BrowserStreamMessage>(1);
+        let result = relay_frames.pump(&relay_active, &relay_tx, t0);
+        assert!(!result.sent);
+        assert!(result.restart_profile);
+        assert!(relay_frames.pending.is_none());
+        assert_eq!(relay_frames.stats.frames_too_large, 1);
+        assert!(relay_rx.try_recv().is_err());
+        // A tiny frame with no budget left waits instead of charging or
+        // dropping control messages.
+        relay_frames.push_frame("tab-1", 2, test_metadata(), "AAAA".into());
+        let wait_result = relay_frames.pump(&relay_active, &relay_tx, t0);
+        assert!(!wait_result.sent);
+        assert!(relay_frames.retry_at.is_some());
     }
 }

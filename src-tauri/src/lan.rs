@@ -310,9 +310,7 @@ fn build_pinned_client(
 pub(crate) fn build_tls_connector(
     ca_pem: Option<&str>,
 ) -> Result<Option<tokio_tungstenite::Connector>, String> {
-    let pinned = ca_pem
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let pinned = ca_pem.map(str::trim).filter(|value| !value.is_empty());
     let trusted_ca_env = std::env::var("XGRASS_TRUSTED_CA")
         .ok()
         .map(|value| value.trim().to_string())
@@ -344,9 +342,7 @@ pub(crate) fn build_tls_connector(
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(
-        config,
-    ))))
+    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(config))))
 }
 
 fn der_to_pem(der: &[u8]) -> String {

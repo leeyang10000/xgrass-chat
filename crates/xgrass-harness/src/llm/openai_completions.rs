@@ -184,9 +184,12 @@ pub(crate) fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> V
         }
         messages.extend(project_message(message));
         if let Message::Tool { content, .. } = message {
-            pending_images.extend(content.iter().filter_map(project_user_part).filter(|part| {
-                part.get("type").and_then(Value::as_str) == Some("image_url")
-            }));
+            pending_images.extend(
+                content
+                    .iter()
+                    .filter_map(project_user_part)
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url")),
+            );
         }
     }
     flush_tool_images(&mut messages, &mut pending_images);
@@ -888,7 +891,9 @@ mod tests {
             Message::tool_result(
                 "c1",
                 vec![
-                    crate::llm::ContentBlock::text("Read image C:\\tmp\\panda.jpg (image/jpeg, 12 bytes)."),
+                    crate::llm::ContentBlock::text(
+                        "Read image C:\\tmp\\panda.jpg (image/jpeg, 12 bytes).",
+                    ),
                     jpeg_image("C:\\tmp\\panda.jpg", "abc"),
                 ],
                 false,
@@ -900,10 +905,7 @@ mod tests {
             .iter()
             .find(|entry| entry["role"] == "tool")
             .expect("tool message");
-        assert!(tool["content"]
-            .as_str()
-            .unwrap_or("")
-            .contains("panda.jpg"));
+        assert!(tool["content"].as_str().unwrap_or("").contains("panda.jpg"));
         let image = messages
             .iter()
             .find(|entry| {

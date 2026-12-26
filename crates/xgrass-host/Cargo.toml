@@ -45,6 +45,10 @@ tar = "0.4"
 flate2 = "1"
 if-addrs = "0.13"
 
+[features]
+default = []
+browser-webrtc = ["xgrass-core/browser-webrtc"]
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 

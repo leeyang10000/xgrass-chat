@@ -2,9 +2,11 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
 import {
+  BROWSER_APP_KEY,
   TASKS_APP_KEY,
   appEmojiIcon,
   appErrorMessage,
+  appVisibilityMessage,
   gatewayOriginFromUrl,
   shouldAutoRecoverAppProxy,
   shouldUseDesktopAppProxy,
@@ -220,15 +222,28 @@ export function AppPane({
   };
 
   const sendTasksActive = (record: AppTabRecord, active: boolean) => {
-    if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return;
+    if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return false;
     const frame = frameRefs.current.get(record.instanceId);
     const origin = actualFrameOrigin(frame, record);
-    if (!origin) return;
-    if (!frame || !frame.contentWindow) return;
+    if (!origin) return false;
+    if (!frame || !frame.contentWindow) return false;
     try {
       frame.contentWindow.postMessage(tasksActiveMessage(active), origin);
     } catch {
       // Invalid/unloaded frame: activation is display-only, never access.
+    }
+    return true;
+  };
+
+  const sendAppVisibility = (record: AppTabRecord, active: boolean) => {
+    if (!record.app.builtin || record.app.key !== BROWSER_APP_KEY) return;
+    const frame = frameRefs.current.get(record.instanceId);
+    const origin = actualFrameOrigin(frame, record);
+    if (!origin || !frame?.contentWindow) return;
+    try {
+      frame.contentWindow.postMessage(appVisibilityMessage(active), origin);
+    } catch {
+      // Unloaded frame: the Browser UI re-reads document visibility on load.
     }
   };
 
@@ -249,7 +264,14 @@ export function AppPane({
         // ignore unloaded frame
       }
     }
-  }, [records, selectedKey]);
+    for (const record of records) {
+      if (!record.app.builtin || record.app.key !== BROWSER_APP_KEY) continue;
+      sendAppVisibility(
+        record,
+        Boolean(visible) && record.instanceId === selectedKey,
+      );
+    }
+  }, [records, selectedKey, visible]);
 
   // Host-side preview bridge: only the selected, live, builtin release:tasks
   // iframe from the expected gateway origin may request a preview. Also
@@ -642,12 +664,17 @@ export function AppPane({
                   })}
                   sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
                   referrerPolicy="no-referrer"
-                  onLoad={() =>
+                  onLoad={() => {
                     sendTasksActive(
                       record,
                       record.instanceId === selectedKeyRef.current,
-                    )
-                  }
+                    );
+                    sendAppVisibility(
+                      record,
+                      Boolean(visible) &&
+                        record.instanceId === selectedKeyRef.current,
+                    );
+                  }}
                 />
               ) : null}
             </div>

@@ -8,6 +8,7 @@ import {
   TASKS_ACTIVE_MESSAGE,
   acceptTasksFocusSeq,
   appErrorMessage,
+  appVisibilityMessage,
   appCategories,
   appCategoryText,
   appEmojiIcon,
@@ -1205,6 +1206,14 @@ test("tasks preview messages require selected builtin release:tasks, matching or
   assert.deepEqual(tasksActiveMessage(false), {
     type: "xgrass.tasksActive",
     active: false,
+  });
+  assert.deepEqual(appVisibilityMessage(true), {
+    type: "xgrass.app.visibility",
+    visible: true,
+  });
+  assert.deepEqual(appVisibilityMessage(false), {
+    type: "xgrass.app.visibility",
+    visible: false,
   });
 });
 

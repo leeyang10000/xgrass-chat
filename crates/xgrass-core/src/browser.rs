@@ -505,8 +505,8 @@ pub fn validate_candidate(
             | "microsoft-edge-beta"
             | "microsoft-edge-dev"
     );
-    let trusted_system_chromium = trusted_system_chromium_enabled()
-        && is_trusted_system_chromium_path(path, &canonical);
+    let trusted_system_chromium =
+        trusted_system_chromium_enabled() && is_trusted_system_chromium_path(path, &canonical);
     let is_chrome_file = matches!(
         file.as_str(),
         "chrome.exe"
@@ -699,10 +699,7 @@ mod tests {
                 assert!(note.is_none());
             } else {
                 assert!(forced);
-                assert_eq!(
-                    note,
-                    Some("no display server; browser forced headless")
-                );
+                assert_eq!(note, Some("no display server; browser forced headless"));
             }
         }
     }

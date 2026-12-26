@@ -141,7 +141,11 @@ impl ProxyInstance {
         error_code: Option<&str>,
         http_status: Option<u16>,
     ) {
-        let session_id = self.state.lock().ok().and_then(|state| state.session_id.clone());
+        let session_id = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.session_id.clone());
         let _ = app.emit_to(
             "main",
             PROXY_STATUS_EVENT,
@@ -358,7 +362,9 @@ fn validate_node_base(app: &AppHandle, raw: &str) -> Result<NodeBase, String> {
     let host_header = match parsed.port() {
         Some(port) => format!(
             "{}:{port}",
-            parsed.host_str().ok_or_else(|| "LAN node base is missing a host".to_string())?
+            parsed
+                .host_str()
+                .ok_or_else(|| "LAN node base is missing a host".to_string())?
         ),
         None => parsed
             .host_str()
@@ -392,7 +398,9 @@ fn parse_app_key(key: &str) -> Result<String, String> {
         let Some((task, id)) = rest.split_once(':') else {
             return Err("invalid dev app key".into());
         };
-        let task_id: i64 = task.parse().map_err(|_| "invalid dev task id".to_string())?;
+        let task_id: i64 = task
+            .parse()
+            .map_err(|_| "invalid dev task id".to_string())?;
         let valid = task_id > 0
             && !id.is_empty()
             && id.len() <= 64
@@ -452,7 +460,9 @@ fn validate_path_segments(raw: &str) -> Result<(), String> {
         out
     };
     if decoded.contains(&b'\\')
-        || decoded.split(|b| *b == b'/').any(|segment| segment == b"." || segment == b"..")
+        || decoded
+            .split(|b| *b == b'/')
+            .any(|segment| segment == b"." || segment == b"..")
     {
         return Err("invalid request path".into());
     }
@@ -472,11 +482,7 @@ fn parse_xg_app_cookie(raw: &str, node_path_prefix: &str, app_prefix: &str) -> O
     let (name, value) = first.split_once('=')?;
     let name = name.trim();
     let value = value.trim();
-    if !name.starts_with("xg_app_")
-        || name.len() > 128
-        || value.is_empty()
-        || value.len() > 1024
-    {
+    if !name.starts_with("xg_app_") || name.len() > 128 || value.is_empty() || value.len() > 1024 {
         return None;
     }
     let mut path = None;
@@ -529,9 +535,7 @@ fn rewrite_redirect_url(
         return Err("launch redirect is not a controlled app path".into());
     }
     let path = parsed.path();
-    if path != app_prefix
-        && !path.starts_with(&format!("{app_prefix}/"))
-    {
+    if path != app_prefix && !path.starts_with(&format!("{app_prefix}/")) {
         return Err("launch redirect escapes the opened app".into());
     }
     let mut out_path = path.to_string();
@@ -567,10 +571,7 @@ fn rewrite_redirect_url(
     Ok((out, service_prefix))
 }
 
-fn rewrite_location(
-    raw: &str,
-    instance: &ProxyInstance,
-) -> Result<String, String> {
+fn rewrite_location(raw: &str, instance: &ProxyInstance) -> Result<String, String> {
     let value = raw.trim();
     if value.is_empty()
         || value.contains('\r')
@@ -638,10 +639,12 @@ fn map_error_code(message: &str, generation: Option<String>) -> &'static str {
         "certificate_untrusted"
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "timeout"
-    } else if generation
-        .as_deref()
-        .is_some_and(|code| matches!(code, "forbidden_origin" | "forbidden_app_origin" | "forbidden_launch_origin"))
-    {
+    } else if generation.as_deref().is_some_and(|code| {
+        matches!(
+            code,
+            "forbidden_origin" | "forbidden_app_origin" | "forbidden_launch_origin"
+        )
+    }) {
         "origin_mismatch"
     } else if matches!(
         generation.as_deref(),
@@ -653,8 +656,10 @@ fn map_error_code(message: &str, generation: Option<String>) -> &'static str {
         Some("unknown_app" | "app_stopped" | "not_found")
     ) {
         "app_not_started"
-    } else if matches!(generation.as_deref(), Some("service_failed" | "gateway" | "service_unavailable"))
-    {
+    } else if matches!(
+        generation.as_deref(),
+        Some("service_failed" | "gateway" | "service_unavailable")
+    ) {
         "service_unavailable"
     } else {
         "service_unavailable"
@@ -662,11 +667,7 @@ fn map_error_code(message: &str, generation: Option<String>) -> &'static str {
 }
 
 fn error_response(status: StatusCode, code: &str) -> Response {
-    let mut response = (
-        status,
-        Json(json!({ "code": code, "message": code })),
-    )
-        .into_response();
+    let mut response = (status, Json(json!({ "code": code, "message": code }))).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
@@ -721,7 +722,10 @@ fn validate_request_origin(
         }
         return Err(error_response(StatusCode::FORBIDDEN, "origin_mismatch"));
     }
-    if matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+    if matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
         return Err(error_response(StatusCode::FORBIDDEN, "origin_mismatch"));
     }
     Ok(())
@@ -767,7 +771,8 @@ fn map_route(
     service_prefix: Option<&str>,
     entry_pending: bool,
 ) -> Result<MappedRoute, Response> {
-    validate_path_segments(path).map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_path"))?;
+    validate_path_segments(path)
+        .map_err(|_| error_response(StatusCode::BAD_REQUEST, "invalid_path"))?;
     let token_prefix = format!("/n/{}", instance.token);
     if let Some(stripped) = path.strip_prefix(&token_prefix) {
         if !stripped.starts_with("/apps/") {
@@ -776,7 +781,10 @@ fn map_route(
         let app_path = stripped;
         if app_path == "/apps/__launch" || app_path == "/apps/__launch.js" {
             if *method != Method::GET && *method != Method::HEAD {
-                return Err(error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
+                return Err(error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                ));
             }
             return Ok(MappedRoute::LaunchAsset {
                 upstream_path: with_query(app_path, query),
@@ -784,7 +792,10 @@ fn map_route(
         }
         if app_path == "/apps/__launch/exchange" {
             if *method != Method::POST {
-                return Err(error_response(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
+                return Err(error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                ));
             }
             return Ok(MappedRoute::Exchange {
                 upstream_path: with_query(app_path, query),
@@ -811,10 +822,16 @@ fn map_route(
     // and always map into that app's controlled `/service` subtree, never the
     // Harness management API.
     let Some(service_prefix) = service_prefix else {
-        return Err(error_response(StatusCode::FORBIDDEN, "root_path_not_authorized"));
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "root_path_not_authorized",
+        ));
     };
     if !exchange_done {
-        return Err(error_response(StatusCode::FORBIDDEN, "root_path_not_authorized"));
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "root_path_not_authorized",
+        ));
     }
     let suffix = if path == "/" {
         "/".to_string()
@@ -973,7 +990,12 @@ async fn exchange_request(
             .await
             .ok()
             .and_then(Result::ok)
-            .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_string));
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
         let code = map_error_code("", upstream_code);
         instance.fail(app, code, Some(status.as_u16()));
         let status_out = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -1110,7 +1132,10 @@ async fn forward_http(
     let body_stream = body
         .into_data_stream()
         .map(|item| item.map_err(std::io::Error::other));
-    let mut builder = instance.client.request(method.clone(), url).headers(headers);
+    let mut builder = instance
+        .client
+        .request(method.clone(), url)
+        .headers(headers);
     if method != Method::GET && method != Method::HEAD {
         builder = builder.body(reqwest::Body::wrap_stream(body_stream));
     }
@@ -1280,9 +1305,7 @@ async fn handle_websocket(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     if let Some(offered) = offered.as_deref() {
-        if let Ok(value) =
-            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered)
-        {
+        if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(offered) {
             client_request
                 .headers_mut()
                 .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
@@ -1303,12 +1326,9 @@ async fn handle_websocket(
                 .map(|(name, value)| format!("{name}={value}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Ok(value) =
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&joined)
+            if let Ok(value) = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&joined)
             {
-                client_request
-                    .headers_mut()
-                    .insert(header::COOKIE, value);
+                client_request.headers_mut().insert(header::COOKIE, value);
             }
         }
     }
@@ -1501,7 +1521,8 @@ async fn proxy_handler(AxumState(runtime): AxumState<ProxyRuntime>, request: Req
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     let method = request.method().clone();
-    if let Err(response) = validate_request_origin(instance, request.headers(), &method, websocket) {
+    if let Err(response) = validate_request_origin(instance, request.headers(), &method, websocket)
+    {
         return response;
     }
     let path = request.uri().path().to_string();
@@ -1554,7 +1575,10 @@ async fn proxy_handler(AxumState(runtime): AxumState<ProxyRuntime>, request: Req
                     let mut out = HeaderMap::new();
                     for (name, value) in upstream.headers().iter() {
                         let lower = name.as_str().to_ascii_lowercase();
-                        if is_hop_by_hop(&lower) || lower == "content-length" || lower == "set-cookie" {
+                        if is_hop_by_hop(&lower)
+                            || lower == "content-length"
+                            || lower == "set-cookie"
+                        {
                             continue;
                         }
                         if let (Ok(header_name), Ok(header_value)) = (
@@ -1764,7 +1788,9 @@ pub fn app_proxy_create(
         app: app.clone(),
         instance: instance.clone(),
     };
-    let router = Router::new().fallback(any(proxy_handler)).with_state(runtime);
+    let router = Router::new()
+        .fallback(any(proxy_handler))
+        .with_state(runtime);
     let server_cancel = cancel.clone();
     let task = tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {

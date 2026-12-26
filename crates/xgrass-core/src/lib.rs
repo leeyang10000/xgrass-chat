@@ -11,6 +11,7 @@ pub mod artifacts;
 pub mod browser;
 pub mod browser_host;
 pub mod browser_mcp;
+mod browser_rtc;
 pub mod capability;
 pub mod chat;
 pub mod config;

@@ -177,6 +177,122 @@ test("touch gesture distinguishes tap vs single-finger scroll and never emits mo
   assert.equal(gesture.end(4), null);
 });
 
+test("browser UI negotiates binary frames, acks draws and pauses hidden panels", () => {
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  assert.ok(app.includes("binary-jpeg-v1"), "auth advertises binary capability");
+  assert.ok(app.includes("webrtc-v1"), "auth advertises webrtc capability");
+  assert.ok(app.includes("hasWebRtcCapability"), "client gates RTC on advertised webrtc-v1");
+  assert.ok(app.includes("RTCPeerConnection"), "WebRTC peer connection is used when advertised");
+  assert.ok(app.includes("requestVideoFrameCallback"), "first video frame uses rVFC when available");
+  assert.ok(app.includes('type: "rtcOffer"'), "client sends rtcOffer");
+  assert.ok(app.includes('type: "rtcPresented"'), "first decoded frame acknowledges rtcPresented");
+  assert.ok(app.includes("setVisible\", visible: visible"), "hide and show both send setVisible");
+  assert.ok(app.includes("decodeBinaryFrame"), "binary envelope decoder is used");
+  assert.ok(app.includes("createFrameScheduler"), "frames use bounded decode scheduler");
+  assert.ok(app.includes("createImageBitmap"), "binary JPEG prefers createImageBitmap");
+  assert.ok(app.includes('type: "frameAck"'), "drawn frames are acknowledged");
+  assert.ok(app.includes("frameId"), "frames are ordered by independent frameId");
+  assert.ok(app.includes('type: "setVisible"'), "hidden panels pause transmission");
+  assert.ok(app.includes("xgrass.app.visibility"), "parent visibility messages are handled");
+  assert.ok(app.includes("busy"), "BUSY input overflow is surfaced to the user");
+  assert.ok(!app.includes("state.frameSeq"), "subscription seq is not reused as frame sequence");
+});
+
+test("WebRTC capability helper is opt-in and ignores unknown values", () => {
+  assert.equal(Lib.hasWebRtcCapability(["binary-jpeg-v1", "webrtc-v1"]), true);
+  assert.equal(Lib.hasWebRtcCapability(["binary-jpeg-v1"]), false);
+  assert.equal(Lib.hasWebRtcCapability(null), false);
+});
+
+test("binary JPEG frame envelope validates version, bounds and JPEG bytes", () => {
+  const header = {
+    tabId: "tab-1",
+    seq: 7,
+    frameId: 12,
+    viewportWidth: 800,
+    viewportHeight: 600,
+    dpr: 2,
+    metadata: { deviceWidth: 1600, deviceHeight: 1200, pageScaleFactor: 1 },
+  };
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const envelope = new Uint8Array(5 + headerBytes.length + jpeg.length);
+  envelope[0] = 1;
+  new DataView(envelope.buffer).setUint32(1, headerBytes.length, false);
+  envelope.set(headerBytes, 5);
+  envelope.set(jpeg, 5 + headerBytes.length);
+  const decoded = Lib.decodeBinaryFrame(envelope);
+  assert.ok(decoded);
+  assert.equal(decoded.tabId, "tab-1");
+  assert.equal(decoded.seq, 7);
+  assert.equal(decoded.frameId, 12);
+  assert.equal(decoded.metadata.viewportWidth, 800);
+  assert.equal(decoded.metadata.viewportHeight, 600);
+  assert.equal(decoded.metadata.dpr, 2);
+  assert.deepEqual(Array.from(decoded.jpeg), Array.from(jpeg));
+
+  // Wrong version, truncated payload, oversized header, bad JPEG magic and bad JSON all reject.
+  const wrongVersion = envelope.slice();
+  wrongVersion[0] = 2;
+  assert.equal(Lib.decodeBinaryFrame(wrongVersion), null);
+  assert.equal(Lib.decodeBinaryFrame(envelope.slice(0, 5 + headerBytes.length + 1)), null);
+  const hugeHeader = new Uint8Array(10);
+  hugeHeader[0] = 1;
+  new DataView(hugeHeader.buffer).setUint32(1, 4097, false);
+  assert.equal(Lib.decodeBinaryFrame(hugeHeader), null);
+  const badJpeg = envelope.slice();
+  badJpeg[5 + headerBytes.length] = 0x00;
+  assert.equal(Lib.decodeBinaryFrame(badJpeg), null);
+  const badJsonHeader = new TextEncoder().encode("{not json");
+  const badEnvelope = new Uint8Array(5 + badJsonHeader.length + jpeg.length);
+  badEnvelope[0] = 1;
+  new DataView(badEnvelope.buffer).setUint32(1, badJsonHeader.length, false);
+  badEnvelope.set(badJsonHeader, 5);
+  badEnvelope.set(jpeg, 5 + badJsonHeader.length);
+  assert.equal(Lib.decodeBinaryFrame(badEnvelope), null);
+  // A non-binary JSON frame still decodes through the base64 fallback helper.
+  assert.deepEqual(Array.from(Lib.base64ToBytes("/9j/")), [0xff, 0xd8, 0xff]);
+});
+
+test("frame scheduler keeps one in-flight decode and replaces stale latest candidates", async () => {
+  const pending = [];
+  let generationStarts = 0;
+  const delivered = [];
+  const scheduler = Lib.createFrameScheduler({
+    decode: (frame) => {
+      generationStarts += 1;
+      return new Promise((resolve) => pending.push({ frame, resolve }));
+    },
+    deliver: (result) => delivered.push(result),
+  });
+  scheduler.enqueue({ id: 1 });
+  scheduler.enqueue({ id: 2 });
+  scheduler.enqueue({ id: 3 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(scheduler.isInflight(), true);
+  assert.equal(generationStarts, 1, "only one decode starts at a time");
+  assert.equal(scheduler.hasPending(), true, "latest candidate is kept");
+  // Finish decode 1: it is delivered, then only latest (3) starts.
+  pending.shift().resolve({ id: 1 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(delivered, [{ id: 1 }]);
+  assert.equal(generationStarts, 2);
+  assert.equal(pending[0].frame.id, 3);
+  // Reset invalidates both the in-flight decode and any candidate.
+  scheduler.reset();
+  pending.shift().resolve({ id: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(delivered, [{ id: 1 }], "late result after reset is ignored");
+  scheduler.enqueue({ id: 4 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(generationStarts, 3);
+  pending.shift().resolve({ id: 4 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(delivered, [{ id: 1 }, { id: 4 }]);
+});
+
 test("wheel coalescer merges high-frequency deltas within the interval and flushes latest point", () => {
   const sent = [];
   let now = 1000;

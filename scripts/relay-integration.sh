@@ -97,6 +97,10 @@ if (!joined.includes('seccomp=unconfined') && !joined.includes('seccomp:unconfin
 if (!joined.includes('apparmor=unconfined') && !joined.includes('apparmor:unconfined')) {
   throw new Error('compose.node.yaml must relax AppArmor for Chromium user namespaces');
 }
+const env = harness.environment || {};
+if (env.XGRASS_BROWSER_WEBRTC !== undefined && !['off', 'auto'].includes(String(env.XGRASS_BROWSER_WEBRTC))) {
+  throw new Error('compose.node.yaml XGRASS_BROWSER_WEBRTC must be off or auto');
+}
 NODE
 
 say "starting real Harness image smoke container (Chromium sandbox + fonts + Node/Python)"
@@ -125,6 +129,8 @@ uid="$(docker exec "$harness_smoke_container" id -u)"
 [ "$uid" = "10001" ] || die "Harness image user changed unexpectedly (uid=$uid)"
 docker exec "$harness_smoke_container" sh -c 'test -x /usr/bin/chromium && test -x /usr/bin/node && test -x /usr/bin/python3' \
   || die "Harness image is missing Chromium/Node/Python runtime"
+docker exec "$harness_smoke_container" sh -c 'ls /usr/lib/*/gstreamer-1.0/libgstwebrtc.so >/dev/null && ls /usr/lib/*/gstreamer-1.0/libgstvpx.so >/dev/null && ls /usr/lib/*/gstreamer-1.0/libgstnice.so >/dev/null' \
+  || die "Harness image is missing GStreamer webrtcbin/VP8/nice plugins"
 docker exec "$harness_smoke_container" sh -c 'find /usr/share/fonts -iname "*CJK*" -print -quit | grep -q .' \
   || die "Harness image is missing Chinese fonts"
 docker cp scripts/harness-browser-smoke.mjs "$harness_smoke_container:/tmp/harness-browser-smoke.mjs" >/dev/null

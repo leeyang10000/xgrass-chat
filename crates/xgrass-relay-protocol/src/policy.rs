@@ -608,7 +608,10 @@ mod tests {
             "PATCH",
             "/apps/dev/7/demo/service/api/items/1"
         ));
-        assert!(is_allowed_app_request("DELETE", "/apps/dev/7/demo/service/x"));
+        assert!(is_allowed_app_request(
+            "DELETE",
+            "/apps/dev/7/demo/service/x"
+        ));
         for (method, target) in [
             ("PUT", "/apps/release/library/schema"),
             ("PATCH", "/apps/release/library/documents/doc-1/metadata"),

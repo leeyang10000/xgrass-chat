@@ -20,6 +20,9 @@
       connecting: "正在连接…",
       disconnected: "已断开",
       error: "错误",
+      webrtcDirect: "WebRTC 直连",
+      relayPreview: "中继",
+      localPreview: "本地预览",
       noAccess: "缺少 Browser 访问凭据，请从启动台重新打开 Browser。",
       appStopped: "Browser 应用已停止或重启；旧连接和工具已失效，请重新从启动台打开。",
       userHint: "用户标签仅本机用户可见；Agent 标签对本任务可见且可被任务读取。",
@@ -33,6 +36,7 @@
       qualityBalanced: "均衡",
       qualitySharp: "清晰",
       stale: "输入已过期，已丢弃。",
+      busy: "输入过快，浏览器尚未处理完上一批操作，请稍候再试。",
       unsupportedUrl: "只允许打开 http(s) 地址。",
       canvasAria: "网页画面",
     },
@@ -52,6 +56,9 @@
       connecting: "Connecting…",
       disconnected: "Disconnected",
       error: "Error",
+      webrtcDirect: "WebRTC direct",
+      relayPreview: "Relay",
+      localPreview: "Local preview",
       noAccess: "Missing Browser access capability. Reopen Browser from the Launchpad.",
       appStopped: "The Browser app stopped or restarted; old connections and tools are invalid. Reopen it from the Launchpad.",
       userHint: "User tabs are private to you; Agent tabs are visible to and readable by their task.",
@@ -65,6 +72,7 @@
       qualityBalanced: "Balanced",
       qualitySharp: "Sharp",
       stale: "Input was stale and discarded.",
+      busy: "Input is arriving too fast for the browser to process; please wait a moment.",
       unsupportedUrl: "Only http(s) addresses can be opened.",
       canvasAria: "Page canvas",
     },
@@ -108,10 +116,21 @@
     reconnectDelay: 500,
     closedByApp: false,
     subSeq: 0,
+    lastSubscribeKey: "",
     waitingResize: false,
     metadata: null,
     viewport: { width: 800, height: 600, dpr: 1 },
-    frameSeq: 0,
+    lastFrameId: 0,
+    shownFrameId: 0,
+    binaryFrames: false,
+    capabilities: [],
+    relay: false,
+    streamVisible: true,
+    panelVisible: true,
+    rtc: null,
+    frameScheduler: null,
+    readyPaint: null,
+    paintScheduled: false,
     focusSeq: 0,
     dragging: false,
     lastMoveSent: 0,
@@ -158,9 +177,16 @@
     bar.hidden = !message;
   }
 
+  function connectionLabelKey() {
+    if (state.rtc && state.rtc.presented) return "webrtcDirect";
+    if (state.relay) return "relayPreview";
+    return "localPreview";
+  }
+
   function setStatus(status, key) {
     var node = byId("connection-status");
     node.setAttribute("data-state", status);
+    if (status === "connected" && !key) key = connectionLabelKey();
     node.textContent = t(key || status);
   }
 
@@ -360,6 +386,7 @@
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
           state.activeTabId = null;
           state.subSeq = 0;
+          state.lastSubscribeKey = "";
         }
         if (!state.activeTabId && state.tabs.length > 0) {
           selectTab(state.tabs[0].id);
@@ -408,7 +435,7 @@
         if (state.activeTabId === tabId) {
           state.activeTabId = state.tabs.length ? state.tabs[0].id : null;
           state.subSeq = 0;
-          state.frameSeq = 0;
+          state.lastSubscribeKey = "";
           clearCanvas();
           if (state.activeTabId && state.wsReady) {
             sendSubscribe();
@@ -431,9 +458,11 @@
 
   function selectTab(tabId) {
     if (!tabId) return;
+    if (tabId === state.activeTabId && state.subSeq && state.wsReady && !state.waitingResize) return;
+    stopRtc("tab-change", true);
     state.activeTabId = tabId;
     state.subSeq = 0;
-    state.frameSeq = 0;
+    state.lastSubscribeKey = "";
     state.waitingResize = false;
     clearCanvas();
     renderTabs();
@@ -446,7 +475,19 @@
     }
   }
 
+  function resetStreamFrames() {
+    if (state.frameScheduler) state.frameScheduler.reset();
+    if (state.readyPaint && state.readyPaint.decoded && typeof state.readyPaint.decoded.close === "function") {
+      try { state.readyPaint.decoded.close(); } catch (error) { /* ignore */ }
+    }
+    state.readyPaint = null;
+    state.paintScheduled = false;
+    state.lastFrameId = 0;
+    state.shownFrameId = 0;
+  }
+
   function clearCanvas() {
+    resetStreamFrames();
     var canvas = byId("canvas");
     var ctx = canvas.getContext("2d");
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -476,10 +517,22 @@
     state.ws = socket;
     state.wsReady = false;
     state.wsAuthed = false;
+    state.binaryFrames = false;
+    state.capabilities = [];
+    socket.binaryType = "arraybuffer";
     socket.onopen = function () {
-      socket.send(JSON.stringify({ type: "auth", access: access }));
+      socket.send(JSON.stringify({ type: "auth", access: access, capabilities: ["binary-jpeg-v1", "webrtc-v1"] }));
     };
     socket.onmessage = function (event) {
+      if (event.data instanceof ArrayBuffer) {
+        handleBinaryFrame(event.data);
+        return;
+      }
+      if (event.data && typeof event.data === "object" && typeof event.data.arrayBuffer === "function") {
+        event.data.arrayBuffer().then(handleBinaryFrame).catch(function () {});
+        return;
+      }
+      if (typeof event.data !== "string") return;
       var msg;
       try {
         msg = JSON.parse(event.data);
@@ -493,10 +546,18 @@
     };
     socket.onclose = function () {
       if (state.ws === socket) {
+        stopRtc("ws-close", true);
         state.ws = null;
         state.wsReady = false;
         state.wsAuthed = false;
         state.subSeq = 0;
+        state.lastSubscribeKey = "";
+        state.binaryFrames = false;
+        state.capabilities = [];
+        state.relay = false;
+        state.waitingResize = false;
+        state.streamVisible = true;
+        clearCanvas();
       }
       if (!state.closedByApp) {
         setStatus("disconnected", "disconnected");
@@ -533,7 +594,10 @@
         state.wsAuthed = true;
         state.wsReady = true;
         state.reconnectDelay = 500;
-        setStatus("connected", "connected");
+        state.capabilities = Array.isArray(msg.capabilities) ? msg.capabilities : [];
+        state.binaryFrames = state.capabilities.indexOf("binary-jpeg-v1") !== -1;
+        state.relay = Boolean(msg.relay);
+        setStatus("connected");
         showError("");
         if (state.activeTabId) sendSubscribe();
         break;
@@ -542,6 +606,7 @@
         if (state.activeTabId && !state.tabs.some(function (tab) { return tab.id === state.activeTabId; })) {
           state.activeTabId = null;
           state.subSeq = 0;
+          state.lastSubscribeKey = "";
           clearCanvas();
           if (state.tabs.length) {
             selectTab(state.tabs[0].id);
@@ -560,22 +625,39 @@
         if (msg.tabId !== state.activeTabId) break;
         state.waitingResize = false;
         state.subSeq = Number(msg.seq) || 0;
-        state.frameSeq = 0;
+        resetStreamFrames();
         state.viewport = Lib.clampViewport(msg.width, msg.height, msg.dpr);
+        state.lastSubscribeKey = subscriptionKey(state.activeTabId, state.viewport);
         state.metadata = {
           viewportWidth: state.viewport.width,
           viewportHeight: state.viewport.height,
           dpr: state.viewport.dpr,
         };
+        state.streamVisible = true;
         layoutCanvas();
+        if (!effectiveVisible()) {
+          state.streamVisible = false;
+          stopRtc("hidden", true);
+          if (state.binaryFrames && state.subSeq) {
+            wsSend({ type: "setVisible", visible: false });
+          }
+        } else {
+          startRtcIfCapable();
+        }
+        break;
+      case "rtcAnswer":
+        handleRtcAnswer(msg);
+        break;
+      case "rtcIce":
+        handleRtcIce(msg);
+        break;
+      case "rtcStop":
+        if (state.rtc && msg.rtcId === state.rtc.rtcId) {
+          fallbackFromRtc("host-stop");
+        }
         break;
       case "frame":
-        if (msg.tabId !== state.activeTabId) break;
-        if (state.waitingResize) break;
-        if (!state.subSeq || Number(msg.seq) !== state.subSeq) break;
-        if (Number(msg.seq) < state.frameSeq) break;
-        state.frameSeq = Number(msg.seq);
-        drawFrame(msg.data, msg.metadata || {});
+        acceptJsonFrame(msg);
         break;
       case "control":
         if (msg.tabId) {
@@ -592,6 +674,8 @@
           state.closedByApp = true;
           state.wsReady = false;
           state.subSeq = 0;
+          state.lastSubscribeKey = "";
+          resetStreamFrames();
           showError(t("appStopped"));
           setStatus("disconnected", "disconnected");
           if (state.ws) {
@@ -604,6 +688,7 @@
           if (state.activeTabId === msg.tabId) {
             state.activeTabId = null;
             state.subSeq = 0;
+            state.lastSubscribeKey = "";
             clearCanvas();
             if (state.tabs.length) {
               selectTab(state.tabs[0].id);
@@ -616,10 +701,21 @@
         }
         break;
       case "error":
-        if (msg.code === "BUSY") break;
+        if (msg.code === "BUSY") {
+          showError(t("busy"));
+          break;
+        }
+        if (msg.code === "RTC_UNSUPPORTED" || msg.code === "RTC_BUSY" || msg.code === "RTC_FAILED") {
+          fallbackFromRtc(msg.code);
+          break;
+        }
         showError(Lib.errorMessage(msg));
+        if (state.waitingResize && (msg.code === "BROWSER_STREAM_FAILED" || msg.code === "INVALID_ARGUMENTS" || msg.code === "BROWSER_EXITED")) {
+          state.waitingResize = false;
+        }
         if (msg.code === "TAB_NOT_FOUND") {
           state.subSeq = 0;
+          state.lastSubscribeKey = "";
           void refreshTabs();
         } else if (msg.code === "STALE_SUBSCRIPTION") {
           /* late input discarded by server */
@@ -643,12 +739,40 @@
     return clamped;
   }
 
-  function sendSubscribe() {
+  function subscriptionKey(tabId, vp) {
+    return String(tabId) + "|" + vp.width + "x" + vp.height + "@" + vp.dpr + "|" + state.quality;
+  }
+
+  function sendSubscribe(force) {
     if (!state.activeTabId) return;
     var vp = computeViewport("subscribe");
+    var key = subscriptionKey(state.activeTabId, vp);
+    if (!force && state.subSeq && !state.waitingResize && key === state.lastSubscribeKey) return;
     state.viewport = vp;
     state.waitingResize = false;
+    state.lastSubscribeKey = key;
     wsSend({ type: "subscribe", tabId: state.activeTabId, width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality });
+  }
+
+  function effectiveVisible() {
+    return state.panelVisible && !document.hidden;
+  }
+
+  function applyVisibility(force) {
+    var visible = effectiveVisible();
+    if (!force && visible === state.streamVisible) return;
+    state.streamVisible = visible;
+    if (!state.activeTabId || !state.subSeq) {
+      if (!visible) resetStreamFrames();
+      return;
+    }
+    wsSend({ type: "setVisible", visible: visible });
+    if (!visible) {
+      stopRtc("hidden", true);
+      resetStreamFrames();
+      return;
+    }
+    startRtcIfCapable();
   }
 
   var resizeTimer = null;
@@ -656,13 +780,20 @@
     if (resizeTimer) window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(function () {
       resizeTimer = null;
+      if (!effectiveVisible()) {
+        layoutCanvas();
+        return;
+      }
       if (!state.activeTabId || !state.wsReady || !state.subSeq) {
         layoutCanvas();
         return;
       }
       var vp = computeViewport("resize");
       state.waitingResize = true;
-      wsSend({ type: "resize", width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality });
+      state.lastSubscribeKey = subscriptionKey(state.activeTabId, vp);
+      if (!wsSend({ type: "resize", width: vp.width, height: vp.height, dpr: vp.dpr, quality: state.quality })) {
+        state.waitingResize = false;
+      }
     }, 120);
   }
 
@@ -681,35 +812,433 @@
 
   function layoutCanvas() {
     var canvas = byId("canvas");
+    var video = byId("preview-video");
     var stage = byId("stage");
     var meta = metaViewport(state.metadata);
     var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
     canvas.style.width = box.width + "px";
     canvas.style.height = box.height + "px";
     canvas.style.imageRendering = isCrispScale(box.scale) ? "crisp-edges" : "auto";
+    if (video) {
+      video.style.width = box.width + "px";
+      video.style.height = box.height + "px";
+    }
   }
 
-  function drawFrame(data, metadata) {
-    if (typeof data !== "string" || !data) return;
-    state.metadata = metadata || state.metadata;
-    var seqAtLoad = state.frameSeq;
-    var img = new Image();
-    img.onload = function () {
-      if (state.frameSeq !== seqAtLoad || !state.activeTabId) return;
+  function previewSurface() {
+    var video = byId("preview-video");
+    if (video && state.rtc && state.rtc.presented && !video.hidden) return video;
+    return byId("canvas");
+  }
+
+  function setVideoVisible(visible) {
+    var video = byId("preview-video");
+    var canvas = byId("canvas");
+    if (!video) return;
+    video.hidden = !visible;
+    canvas.hidden = Boolean(visible);
+    if (!visible) {
+      try { video.srcObject = null; } catch (error) { /* ignore */ }
+    }
+    layoutCanvas();
+  }
+
+  function rtcCapable() {
+    return Lib.hasWebRtcCapability(state.capabilities)
+      && typeof RTCPeerConnection === "function"
+      && effectiveVisible()
+      && state.wsReady
+      && state.subSeq
+      && state.activeTabId;
+  }
+
+  function startRtcIfCapable() {
+    if (!rtcCapable()) return;
+    if (state.rtc && state.rtc.pc && state.rtc.tabId === state.activeTabId && state.rtc.pc.connectionState !== "failed") {
+      state.rtc.seq = state.subSeq;
+      return;
+    }
+    void startRtc();
+  }
+
+  function startRtc() {
+    if (!rtcCapable()) return;
+    var generation = (state.rtc && state.rtc.generation ? state.rtc.generation : 0) + 1;
+    stopRtc("restart", true);
+    var pc;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+    } catch (error) {
+      return;
+    }
+    var rtc = {
+      pc: pc,
+      rtcId: null,
+      seq: state.subSeq,
+      tabId: state.activeTabId,
+      presented: false,
+      retry: state.rtc && state.rtc.retry ? state.rtc.retry : 0,
+      timer: null,
+      iceQueue: [],
+      generation: generation,
+      pendingRemoteIce: [],
+    };
+    state.rtc = rtc;
+    try {
+      pc.addTransceiver("video", { direction: "recvonly" });
+    } catch (error) {
+      fallbackFromRtc("no-transceiver");
+      return;
+    }
+    pc.onicecandidate = function (event) {
+      if (!state.rtc || state.rtc.generation !== generation) return;
+      if (!event.candidate) return;
+      var payload = event.candidate.toJSON ? event.candidate.toJSON() : {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex,
+      };
+      if (state.rtc.rtcId) {
+        wsSend({ type: "rtcIce", seq: state.rtc.seq, rtcId: state.rtc.rtcId, candidate: payload });
+      } else if (state.rtc.iceQueue.length < 32) {
+        state.rtc.iceQueue.push(payload);
+      }
+    };
+    pc.onconnectionstatechange = function () {
+      if (!state.rtc || state.rtc.generation !== generation) return;
+      var conn = pc.connectionState;
+      if (conn === "failed") fallbackFromRtc("failed");
+      else if (conn === "disconnected") {
+        window.setTimeout(function () {
+          if (!state.rtc || state.rtc.generation !== generation) return;
+          if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
+            fallbackFromRtc("disconnected");
+          }
+        }, 1000);
+      }
+    };
+    pc.ontrack = function (event) {
+      if (!state.rtc || state.rtc.generation !== generation) return;
+      var stream = event.streams && event.streams[0];
+      var video = byId("preview-video");
+      if (!video) return;
+      video.srcObject = stream || new MediaStream(event.track ? [event.track] : []);
+      video.muted = true;
+      var presented = false;
+      function markPresented() {
+        if (presented || !state.rtc || state.rtc.generation !== generation) return;
+        if (!(video.videoWidth > 0 && video.videoHeight > 0)) return;
+        presented = true;
+        if (rtc.timer) {
+          window.clearTimeout(rtc.timer);
+          rtc.timer = null;
+        }
+        state.rtc.presented = true;
+        state.rtc.retry = 0;
+        setVideoVisible(true);
+        setStatus("connected");
+        wsSend({ type: "rtcPresented", seq: state.rtc.seq, rtcId: state.rtc.rtcId });
+      }
+      if (typeof video.requestVideoFrameCallback === "function") {
+        video.requestVideoFrameCallback(function () { markPresented(); });
+      }
+      video.addEventListener("playing", markPresented);
+      video.addEventListener("loadeddata", markPresented);
+      var play = video.play();
+      if (play && typeof play.catch === "function") play.catch(function () {});
+    };
+    rtc.timer = window.setTimeout(function () {
+      if (!state.rtc || state.rtc.generation !== generation || state.rtc.presented) return;
+      fallbackFromRtc("first-frame-timeout");
+    }, 5000);
+    pc.createOffer({ offerToReceiveVideo: true, offerToReceiveAudio: false })
+      .then(function (offer) {
+        if (!state.rtc || state.rtc.generation !== generation) return null;
+        return pc.setLocalDescription(offer).then(function () { return offer; });
+      })
+      .then(function (offer) {
+        if (!offer || !state.rtc || state.rtc.generation !== generation) return;
+        wsSend({
+          type: "rtcOffer",
+          tabId: state.activeTabId,
+          seq: state.subSeq,
+          sdp: offer.sdp,
+        });
+      })
+      .catch(function () {
+        fallbackFromRtc("offer-failed");
+      });
+  }
+
+  function handleRtcAnswer(msg) {
+    if (!state.rtc || !state.rtc.pc) return;
+    if (msg.tabId && msg.tabId !== state.activeTabId) return;
+    if (Number(msg.seq) !== state.rtc.seq && Number(msg.seq) !== state.subSeq) return;
+    state.rtc.rtcId = msg.rtcId;
+    state.rtc.seq = Number(msg.seq) || state.rtc.seq;
+    var pending = state.rtc.iceQueue.splice(0, state.rtc.iceQueue.length);
+    var remote = state.rtc.pendingRemoteIce.splice(0, state.rtc.pendingRemoteIce.length);
+    state.rtc.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp }).then(function () {
+      if (!state.rtc || !state.rtc.pc) return;
+      pending.forEach(function (candidate) {
+        wsSend({ type: "rtcIce", seq: state.rtc.seq, rtcId: state.rtc.rtcId, candidate: candidate });
+      });
+      remote.forEach(function (candidate) {
+        try { state.rtc.pc.addIceCandidate(candidate); } catch (error) { /* ignore */ }
+      });
+    }).catch(function () {
+      fallbackFromRtc("answer-failed");
+    });
+  }
+
+  function handleRtcIce(msg) {
+    if (!state.rtc || msg.rtcId !== state.rtc.rtcId) return;
+    var list = [];
+    if (msg.candidate) list.push(msg.candidate);
+    if (Array.isArray(msg.candidates)) list = list.concat(msg.candidates);
+    list.forEach(function (candidate) {
+      var value = typeof candidate === "string" ? { candidate: candidate, sdpMLineIndex: 0 } : candidate;
+      if (!state.rtc.pc || !state.rtc.pc.remoteDescription) {
+        if (state.rtc.pendingRemoteIce.length < 32) state.rtc.pendingRemoteIce.push(value);
+        return;
+      }
+      try { state.rtc.pc.addIceCandidate(value); } catch (error) { /* ignore */ }
+    });
+  }
+
+  function stopRtc(reason, keepPreview) {
+    var rtc = state.rtc;
+    if (!rtc) {
+      if (!keepPreview) setVideoVisible(false);
+      return;
+    }
+    if (rtc.timer) {
+      window.clearTimeout(rtc.timer);
+      rtc.timer = null;
+    }
+    if (rtc.pc) {
+      try { rtc.pc.onicecandidate = null; } catch (error) { /* ignore */ }
+      try { rtc.pc.ontrack = null; } catch (error) { /* ignore */ }
+      try { rtc.pc.close(); } catch (error) { /* ignore */ }
+    }
+    if (rtc.rtcId && state.wsReady) {
+      wsSend({ type: "rtcStop", seq: rtc.seq || state.subSeq, rtcId: rtc.rtcId });
+    }
+    state.rtc = {
+      pc: null,
+      rtcId: null,
+      seq: rtc.seq,
+      tabId: rtc.tabId,
+      presented: false,
+      retry: rtc.retry || 0,
+      timer: null,
+      iceQueue: [],
+      generation: rtc.generation,
+      pendingRemoteIce: [],
+      lastReason: reason || "",
+    };
+    setVideoVisible(false);
+    setStatus("connected");
+  }
+
+  function fallbackFromRtc(reason) {
+    var retry = state.rtc && state.rtc.retry ? state.rtc.retry : 0;
+    var canRetry = reason !== "RTC_UNSUPPORTED" && reason !== "no-transceiver" && effectiveVisible() && state.wsReady;
+    stopRtc(reason, true);
+    setStatus("connected");
+    if (!canRetry) return;
+    if (retry >= 2) return;
+    var delay = retry === 0 ? 5000 : 15000;
+    if (!state.rtc) return;
+    state.rtc.retry = retry + 1;
+    window.setTimeout(function () {
+      if (!effectiveVisible() || !state.wsReady || !state.subSeq) return;
+      startRtcIfCapable();
+    }, delay);
+  }
+
+  function acceptJsonFrame(msg) {
+    if (!msg || typeof msg.data !== "string" || !msg.data) return;
+    var frameId = typeof msg.frameId === "number" && isFinite(msg.frameId) && msg.frameId >= 0
+      ? msg.frameId
+      : state.lastFrameId + 1;
+    acceptFrame({
+      tabId: msg.tabId,
+      seq: Number(msg.seq),
+      frameId: frameId,
+      metadata: msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {},
+      data: msg.data,
+      jpeg: null,
+    });
+  }
+
+  function handleBinaryFrame(buffer) {
+    var decoded = Lib.decodeBinaryFrame(buffer);
+    if (!decoded) return;
+    acceptFrame({
+      tabId: decoded.tabId,
+      seq: decoded.seq,
+      frameId: decoded.frameId,
+      metadata: decoded.metadata,
+      data: null,
+      jpeg: decoded.jpeg,
+    });
+  }
+
+  function acceptFrame(frame) {
+    if (!state.wsReady || !state.subSeq || state.waitingResize) return;
+    if (!effectiveVisible()) return;
+    if (state.rtc && state.rtc.presented) return;
+    if (frame.tabId !== state.activeTabId) return;
+    if (Number(frame.seq) !== state.subSeq) return;
+    if (!(frame.frameId > state.lastFrameId)) return;
+    var meta = frame.metadata || {};
+    var vw = Number(meta.viewportWidth);
+    var vh = Number(meta.viewportHeight);
+    if (!(vw > 0 && vh > 0)) return;
+    state.lastFrameId = frame.frameId;
+    state.metadata = {
+      deviceWidth: Number(meta.deviceWidth) || 0,
+      deviceHeight: Number(meta.deviceHeight) || 0,
+      pageScaleFactor: Number(meta.pageScaleFactor) || 1,
+      offsetTop: meta.offsetTop,
+      offsetLeft: meta.offsetLeft,
+      scrollOffsetX: meta.scrollOffsetX,
+      scrollOffsetY: meta.scrollOffsetY,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      dpr: Number(meta.dpr) || state.viewport.dpr,
+    };
+    if (state.frameScheduler) state.frameScheduler.enqueue(frame);
+  }
+
+  function decodeWithImage(frame) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      var objectUrl = null;
+      var cleanup = function () {
+        if (objectUrl) {
+          try { URL.revokeObjectURL(objectUrl); } catch (error) { /* ignore */ }
+          objectUrl = null;
+        }
+      };
+      img.onload = function () {
+        cleanup();
+        resolve({
+          width: img.naturalWidth || img.width || 1,
+          height: img.naturalHeight || img.height || 1,
+          draw: function (ctx) { ctx.drawImage(img, 0, 0); },
+          close: function () {},
+        });
+      };
+      img.onerror = function () {
+        cleanup();
+        reject(new Error("image decode failed"));
+      };
+      try {
+        if (frame.jpeg) {
+          objectUrl = URL.createObjectURL(new Blob([frame.jpeg], { type: "image/jpeg" }));
+          img.src = objectUrl;
+        } else {
+          img.src = "data:image/jpeg;base64," + frame.data;
+        }
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
+    });
+  }
+
+  function decodeFrame(frame) {
+    if (typeof createImageBitmap === "function" && typeof Blob === "function") {
+      var bytes = null;
+      try {
+        bytes = frame.jpeg ? frame.jpeg : (frame.data ? Lib.base64ToBytes(frame.data) : null);
+      } catch (error) {
+        bytes = null;
+      }
+      if (bytes) {
+        return createImageBitmap(new Blob([bytes], { type: "image/jpeg" }))
+          .then(function (bitmap) {
+            return {
+              width: bitmap.width || 1,
+              height: bitmap.height || 1,
+              draw: function (ctx) { ctx.drawImage(bitmap, 0, 0); },
+              close: function () { if (typeof bitmap.close === "function") bitmap.close(); },
+            };
+          })
+          .catch(function () { return decodeWithImage(frame); });
+      }
+    }
+    return decodeWithImage(frame);
+  }
+
+  function frameStillCurrent(frame) {
+    return Boolean(
+      state.wsReady &&
+      state.activeTabId === frame.tabId &&
+      state.subSeq === frame.seq &&
+      effectiveVisible()
+    );
+  }
+
+  function sendFrameAck(frame) {
+    if (!state.binaryFrames || !state.wsReady) return;
+    wsSend({
+      type: "frameAck",
+      tabId: frame.tabId,
+      seq: frame.seq,
+      frameId: frame.frameId,
+      drawn: true,
+    });
+  }
+
+  function presentFrame(decoded, frame) {
+    if (!frameStillCurrent(frame)) {
+      if (decoded && typeof decoded.close === "function") decoded.close();
+      return;
+    }
+    if (state.readyPaint && state.readyPaint.decoded && typeof state.readyPaint.decoded.close === "function") {
+      try { state.readyPaint.decoded.close(); } catch (error) { /* ignore */ }
+    }
+    state.readyPaint = { decoded: decoded, frame: frame };
+    if (!state.paintScheduled) {
+      state.paintScheduled = true;
+      window.requestAnimationFrame(flushPaint);
+    }
+  }
+
+  function flushPaint() {
+    state.paintScheduled = false;
+    var entry = state.readyPaint;
+    state.readyPaint = null;
+    if (!entry) return;
+    var decoded = entry.decoded;
+    var frame = entry.frame;
+    try {
+      if (!frameStillCurrent(frame)) return;
       var canvas = byId("canvas");
-      canvas.width = img.naturalWidth || img.width || 1;
-      canvas.height = img.naturalHeight || img.height || 1;
+      var width = decoded.width || 1;
+      var height = decoded.height || 1;
+      // Only resize the backing store when dimensions actually change.
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
       var ctx = canvas.getContext("2d");
       if (!ctx) return;
       var stage = byId("stage");
       var meta = metaViewport(state.metadata);
       var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
       ctx.imageSmoothingEnabled = !isCrispScale(box.scale);
-      ctx.drawImage(img, 0, 0);
+      decoded.draw(ctx);
       state.drawing = true;
+      state.shownFrameId = frame.frameId;
       layoutCanvas();
-    };
-    img.src = "data:image/jpeg;base64," + data;
+      sendFrameAck(frame);
+    } finally {
+      if (decoded && typeof decoded.close === "function") {
+        try { decoded.close(); } catch (error) { /* ignore */ }
+      }
+    }
   }
 
   // ---------------------------------------------------------- Input events
@@ -719,8 +1248,8 @@
   }
 
   function pointFromEvent(event) {
-    var canvas = byId("canvas");
-    var rect = canvas.getBoundingClientRect();
+    var surface = previewSurface();
+    var rect = surface.getBoundingClientRect();
     return Lib.mapCanvasPoint(event.clientX, event.clientY, rect, currentMeta());
   }
 
@@ -791,7 +1320,7 @@
   }
 
   function wireInputs() {
-    var canvas = byId("canvas");
+    var canvas = byId("canvas-wrap");
     state.touchGesture = Lib.createTouchGesture({ threshold: 8 });
     state.wheelCoalescer = Lib.createWheelCoalescer({
       intervalMs: 32,
@@ -807,8 +1336,12 @@
         });
       },
     });
+    function fromControlOverlay(event) {
+      var target = event.target;
+      return Boolean(target && target.closest && target.closest("#control-overlay"));
+    }
     canvas.addEventListener("pointerdown", function (event) {
-      if (isControlLocked()) return;
+      if (fromControlOverlay(event) || isControlLocked()) return;
       if (isTouchPointer(event)) {
         if (state.touchGesture.state()) return;
         focusInput();
@@ -837,7 +1370,7 @@
       event.preventDefault();
     });
     canvas.addEventListener("pointermove", function (event) {
-      if (isControlLocked()) return;
+      if (fromControlOverlay(event) || isControlLocked()) return;
       if (isTouchPointer(event)) {
         var gesture = state.touchGesture.move(event.pointerId, event.clientX, event.clientY);
         if (!gesture) return;
@@ -895,7 +1428,7 @@
     canvas.addEventListener("pointercancel", endPointer);
     canvas.addEventListener("contextmenu", function (event) { event.preventDefault(); });
     canvas.addEventListener("wheel", function (event) {
-      if (isControlLocked() || !state.subSeq) return;
+      if (fromControlOverlay(event) || isControlLocked() || !state.subSeq) return;
       event.preventDefault();
       var point = pointFromEvent(event);
       if (state.wheelCoalescer) {
@@ -961,6 +1494,17 @@
     });
     window.addEventListener("blur", releaseInputs);
     window.addEventListener("resize", onStageResize);
+    document.addEventListener("visibilitychange", function () {
+      applyVisibility();
+    });
+    window.addEventListener("message", function (event) {
+      if (event.origin !== window.location.origin) return;
+      if (event.source !== window.parent && event.source !== window) return;
+      var data = event.data;
+      if (!data || typeof data !== "object" || data.type !== "xgrass.app.visibility") return;
+      state.panelVisible = Boolean(data.visible);
+      applyVisibility();
+    });
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(onStageResize).observe(byId("stage"));
     }
@@ -1034,6 +1578,11 @@
 
   function init() {
     applyLabels();
+    state.frameScheduler = Lib.createFrameScheduler({
+      decode: decodeFrame,
+      deliver: presentFrame,
+    });
+    state.panelVisible = true;
     byId("new-tab").addEventListener("click", function () { void createTab(null); });
     byId("empty-new").addEventListener("click", function () { void createTab(null); });
     byId("back-btn").addEventListener("click", function () {
