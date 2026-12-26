@@ -14,6 +14,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(all(feature = "browser-webrtc", target_os = "linux"))]
+use gstreamer as gst;
+#[cfg(all(feature = "browser-webrtc", target_os = "linux"))]
 use serde_json::json;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -446,8 +448,8 @@ impl GstRtc {
         appsrc.set_format(gst::Format::Time);
         appsrc.set_is_live(true);
         appsrc.set_block(false);
-        appsrc.set_max_buffers(1);
-        appsrc.set_leaky_type(gstreamer_app::AppLeakyType::Downstream);
+        appsrc.set_property("max-buffers", 1u32);
+        appsrc.set_property_from_str("leaky-type", "downstream");
         appsrc.set_caps(Some(&gst::Caps::builder("image/jpeg").build()));
         let encoder = pipeline
             .by_name("encoder")
@@ -511,6 +513,7 @@ impl GstRtc {
         if candidate.is_empty() {
             return;
         }
+        let candidate = candidate.to_string();
         let _ = self
             .webrtc
             .emit_by_name::<()>("add-ice-candidate", &[&sdp_m_line_index, &candidate]);
@@ -556,6 +559,7 @@ impl GstRtc {
     }
 
     fn stop(&self) {
+        use gstreamer::prelude::*;
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
