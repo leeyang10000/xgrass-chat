@@ -3,8 +3,9 @@ import type { KeyboardEvent, PointerEvent } from "react";
 import { Puzzle, RefreshCw, X } from "lucide-react";
 import {
   BROWSER_APP_KEY,
+  KNOWLEDGE_APP_KEY,
+  LIBRARY_APP_KEY,
   TASKS_APP_KEY,
-  appEmojiIcon,
   appErrorMessage,
   appVisibilityMessage,
   gatewayOriginFromUrl,
@@ -14,6 +15,8 @@ import {
   launchErrorReasonKey,
   launchIframeKey,
   localizedAppText,
+  parseOpenKnowledgeImportMessage,
+  parseOpenLibraryTaskMessage,
   parseTasksPreviewMessage,
   resolveAppPaneLaunch,
   visibleAppProxyPhase,
@@ -29,6 +32,7 @@ import {
 import type { AppActivityEvent } from "../types";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
+import { BuiltInAppIcon } from "./BuiltInAppIcon";
 
 export interface AppPaneProps {
   records: AppTabRecord[];
@@ -49,6 +53,13 @@ export interface AppPaneProps {
   onOpenTaskPreview?: (
     preview: TasksOpenTaskPreview & { recordUrl: string },
   ) => void;
+  /** Validated Library request to open Knowledge with one artifact. */
+  onOpenKnowledgeImport?: (artifactId: string) => void;
+  /** Validated Tasks request to open Library filtered to one task. */
+  onOpenLibraryTask?: (taskId: number) => void;
+  /** Pending cross-app navigation requests to deliver to an open iframe. */
+  pendingKnowledgeImport?: { artifactId: string; nonce: number } | null;
+  pendingLibraryTask?: { taskId: number; nonce: number } | null;
 }
 
 function frameOrigin(
@@ -141,6 +152,10 @@ export function AppPane({
   onCloseTab,
   onRefresh,
   onOpenTaskPreview,
+  onOpenKnowledgeImport,
+  onOpenLibraryTask,
+  pendingKnowledgeImport,
+  pendingLibraryTask,
 }: AppPaneProps) {
   const { t, locale } = useLocale();
   const wrapRef = useRef<HTMLElement>(null);
@@ -164,9 +179,13 @@ export function AppPane({
   const recordsRef = useRef(records);
   const selectedKeyRef = useRef(selectedKey);
   const onOpenTaskPreviewRef = useRef(onOpenTaskPreview);
+  const onOpenKnowledgeImportRef = useRef(onOpenKnowledgeImport);
+  const onOpenLibraryTaskRef = useRef(onOpenLibraryTask);
   recordsRef.current = records;
   selectedKeyRef.current = selectedKey;
   onOpenTaskPreviewRef.current = onOpenTaskPreview;
+  onOpenKnowledgeImportRef.current = onOpenKnowledgeImport;
+  onOpenLibraryTaskRef.current = onOpenLibraryTask;
 
   // Clear stale launch/refresh errors only for the instance whose ticket state
   // changed (new ticket or a new in-flight open), never for unrelated tabs.
@@ -221,8 +240,11 @@ export function AppPane({
     sentTicketsRef.current.set(record.instanceId, frame);
   };
 
+  const sendsActiveMessage = (key: string) =>
+    key === TASKS_APP_KEY || key === LIBRARY_APP_KEY || key === KNOWLEDGE_APP_KEY;
+
   const sendTasksActive = (record: AppTabRecord, active: boolean) => {
-    if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) return false;
+    if (!record.app.builtin || !sendsActiveMessage(record.app.key)) return false;
     const frame = frameRefs.current.get(record.instanceId);
     const origin = actualFrameOrigin(frame, record);
     if (!origin) return false;
@@ -247,10 +269,66 @@ export function AppPane({
     }
   };
 
+  const deliveredNavigationRef = useRef<Set<string>>(new Set());
+  const sendPendingNavigation = (record: AppTabRecord, force = false) => {
+    if (!record.app.builtin) return;
+    const frame = frameRefs.current.get(record.instanceId);
+    const origin = actualFrameOrigin(frame, record);
+    if (!origin || !frame?.contentWindow) return;
+    if (
+      record.app.key === KNOWLEDGE_APP_KEY &&
+      pendingKnowledgeImport
+    ) {
+      const key = `k:${record.instanceId}:${pendingKnowledgeImport.nonce}`;
+      if (!force && deliveredNavigationRef.current.has(key)) return;
+      deliveredNavigationRef.current.add(key);
+      try {
+        frame.contentWindow.postMessage(
+          {
+            type: "xgrass.knowledgePendingArtifact",
+            artifactId: pendingKnowledgeImport.artifactId,
+          },
+          origin,
+        );
+      } catch {
+        deliveredNavigationRef.current.delete(key);
+      }
+    }
+    if (record.app.key === LIBRARY_APP_KEY && pendingLibraryTask) {
+      const key = `l:${record.instanceId}:${pendingLibraryTask.nonce}`;
+      if (!force && deliveredNavigationRef.current.has(key)) return;
+      deliveredNavigationRef.current.add(key);
+      try {
+        frame.contentWindow.postMessage(
+          {
+            type: "xgrass.openLibraryTask",
+            taskId: pendingLibraryTask.taskId,
+          },
+          origin,
+        );
+      } catch {
+        deliveredNavigationRef.current.delete(key);
+      }
+    }
+  };
+
+  useEffect(() => {
+    for (const record of records) {
+      if (!record.app.builtin) continue;
+      if (
+        record.app.key !== KNOWLEDGE_APP_KEY &&
+        record.app.key !== LIBRARY_APP_KEY
+      ) {
+        continue;
+      }
+      sendPendingNavigation(record);
+    }
+  }, [records, selectedKey, visible, pendingKnowledgeImport, pendingLibraryTask]);
+
   // Activation follows the selected instance and is re-sent on frame load.
   useEffect(() => {
     for (const record of records) {
-      if (!record.app.builtin || record.app.key !== TASKS_APP_KEY) continue;
+      if (!record.app.builtin || !sendsActiveMessage(record.app.key)) continue;
       const frame = frameRefs.current.get(record.instanceId);
       const origin = actualFrameOrigin(frame, record);
       if (!origin) continue;
@@ -311,24 +389,40 @@ export function AppPane({
       );
       if (!selected) return;
       const frame = frameRefs.current.get(selected.instanceId);
-      const parsed = parseTasksPreviewMessage(
-        {
-          source: event.source,
-          origin: event.origin,
-          data: event.data,
-        },
-        {
-          selected: true,
-          record: selected,
-          expectedSource: frame?.contentWindow ?? null,
-          expectedOrigin: actualFrameOrigin(frame, selected),
-        },
+      const messageContext = {
+        selected: true,
+        record: selected,
+        expectedSource: frame?.contentWindow ?? null,
+        expectedOrigin: actualFrameOrigin(frame, selected),
+      };
+      const messageEvent = {
+        source: event.source,
+        origin: event.origin,
+        data: event.data,
+      };
+      const parsed = parseTasksPreviewMessage(messageEvent, messageContext);
+      if (parsed) {
+        onOpenTaskPreviewRef.current?.({
+          ...parsed,
+          recordUrl: selected.url,
+        });
+        return;
+      }
+      const knowledgeImport = parseOpenKnowledgeImportMessage(
+        messageEvent,
+        messageContext,
       );
-      if (!parsed) return;
-      onOpenTaskPreviewRef.current?.({
-        ...parsed,
-        recordUrl: selected.url,
-      });
+      if (knowledgeImport) {
+        onOpenKnowledgeImportRef.current?.(knowledgeImport.artifactId);
+        return;
+      }
+      const libraryTaskId = parseOpenLibraryTaskMessage(
+        messageEvent,
+        messageContext,
+      );
+      if (libraryTaskId !== null) {
+        onOpenLibraryTaskRef.current?.(libraryTaskId);
+      }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -494,7 +588,6 @@ export function AppPane({
               const instanceId = record.instanceId;
               const selected = instanceId === selectedKey;
               const dev = isDevApp(record.app);
-              const glyph = appEmojiIcon(record.app.icon);
               const appName = localizedAppText(record.app, locale).name;
               return (
                 <div
@@ -512,9 +605,11 @@ export function AppPane({
                     onClick={() => onSelect(instanceId)}
                   >
                     <span className="app-pane-tab-icon" aria-hidden="true">
-                      {glyph ?? (
-                        <Puzzle size={13} strokeWidth={1.75} />
-                      )}
+                      <BuiltInAppIcon
+                        app={record.app}
+                        variant="tab"
+                        fallback={<Puzzle size={13} strokeWidth={1.75} />}
+                      />
                     </span>
                     <span
                       className="app-pane-tab-name"
@@ -674,6 +769,7 @@ export function AppPane({
                       Boolean(visible) &&
                         record.instanceId === selectedKeyRef.current,
                     );
+                    sendPendingNavigation(record, true);
                   }}
                 />
               ) : null}

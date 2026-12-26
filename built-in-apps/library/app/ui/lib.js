@@ -47,6 +47,14 @@
     }
   }
 
+  function formatBytes(value) {
+    var bytes = Number(value);
+    if (!Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
   function isAllowedImageMime(mime) {
     return mime === "image/png" || mime === "image/jpeg" || mime === "image/webp";
   }
@@ -58,9 +66,6 @@
     return error.message || String(error);
   }
 
-  // Static UIs are served at `/apps/{channel}/{id}/ui/{entry}`. Entry is
-  // `ui/index.html`, so the page lives at `.../ui/ui/index.html`. Host routes
-  // (`/library/...`, `/focus`) sit next to `/ui/`, not next to the HTML file.
   function appRootFromPath(pathname) {
     var path = String(pathname || "");
     var marker = path.indexOf("/ui/");
@@ -79,8 +84,6 @@
   function hostFocusPath(pathname) {
     return appRootFromPath(pathname) + "/focus";
   }
-
-  // ------------------------------------------------ mobile single-column view
 
   var MOBILE_BREAKPOINT = 640;
 
@@ -144,20 +147,30 @@
     return state.pane === pane;
   }
 
-  /** Import/reindex only accepts workspace-relative node paths, never URLs or absolute paths. */
-  function isWorkspaceRelativePath(path) {
-    var raw = String(path == null ? "" : path).trim();
-    if (!raw || raw.length > 2048) return false;
-    if (raw.charAt(0) === "/" || raw.charAt(0) === "\\") return false;
-    if (/^[a-zA-Z]:/.test(raw)) return false;
-    if (/[\u0000-\u001f\u007f]/.test(raw)) return false;
-    if (raw.indexOf("\\") !== -1) return false;
-    var parts = raw.split("/");
-    for (var i = 0; i < parts.length; i += 1) {
-      var part = parts[i];
-      if (!part || part === "." || part === "..") return false;
-    }
-    return true;
+  function filterParams(state) {
+    var base = state || {};
+    return {
+      offset: base.offset,
+      limit: base.limit,
+      taskId: base.taskId,
+      search: base.search,
+      kind: base.kind,
+      since: base.since,
+    };
+  }
+
+  function previewStatusTextKey(status) {
+    if (status === "missing") return "missing";
+    if (status === "too_large") return "tooLarge";
+    if (status === "unsupported") return "unsupported";
+    return "";
+  }
+
+  function decodeBase64ToBytes(encoded) {
+    var binary = atob(String(encoded || ""));
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
   }
 
   return {
@@ -167,6 +180,7 @@
     hostCapabilityBase: hostCapabilityBase,
     hostFocusPath: hostFocusPath,
     formatTime: formatTime,
+    formatBytes: formatBytes,
     isAllowedImageMime: isAllowedImageMime,
     errorMessage: errorMessage,
     MOBILE_BREAKPOINT: MOBILE_BREAKPOINT,
@@ -178,6 +192,8 @@
     libraryAfterDelete: libraryAfterDelete,
     libraryWithScroll: libraryWithScroll,
     libraryPaneVisible: libraryPaneVisible,
-    isWorkspaceRelativePath: isWorkspaceRelativePath,
+    filterParams: filterParams,
+    previewStatusTextKey: previewStatusTextKey,
+    decodeBase64ToBytes: decodeBase64ToBytes,
   };
 });

@@ -10,6 +10,7 @@
   var BASE_COLUMNS = [
     "pending",
     "running",
+    "retrying",
     "waiting_user",
     "interrupted",
     "completed",
@@ -57,7 +58,7 @@
     pending: "pending",
     running: "running",
     working: "running",
-    retrying: "running",
+    retrying: "retrying",
     waiting_user: "waiting_user",
     interrupted: "interrupted",
     completed: "completed",
@@ -126,14 +127,38 @@
     return "class " + String(classId);
   }
 
-  function filterSnapshot(snapshot, query) {
+  function normalizeFilterOptions(query, options) {
+    if (query && typeof query === "object" && !Array.isArray(query)) return query;
+    var opts = options && typeof options === "object" ? options : {};
+    return {
+      query: query == null ? "" : query,
+      status: opts.status,
+      executor: opts.executor,
+      hasDeliveries: opts.hasDeliveries,
+    };
+  }
+
+  function taskTitle(task) {
+    if (!task) return "";
+    var explicit = typeof task.title === "string" ? task.title.trim() : "";
+    if (explicit) return explicit;
+    var text = taskText(task);
+    var lines = text.split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+    var first = lines.length ? lines[0] : "";
+    return truncateText(first, 80);
+  }
+
+  function filterSnapshot(snapshot, query, options) {
     var source = normalizeSnapshot(snapshot);
-    var needle = String(query == null ? "" : query).trim().toLowerCase();
-    if (!needle) {
+    var opts = normalizeFilterOptions(query, options);
+    var needle = String(opts.query == null ? "" : opts.query).trim().toLowerCase();
+    var statusFilter = typeof opts.status === "string" ? opts.status.trim() : "";
+    var executorFilter = typeof opts.executor === "string" ? opts.executor.trim() : "";
+    if (!needle && !statusFilter && !executorFilter && !opts.hasDeliveries) {
       return {
         classes: source.classes.slice(),
         subAgents: source.subAgents.slice(),
-        tasks: source.tasks.slice(),
+        tasks: sortTasksByUpdated(source.tasks),
       };
     }
     var subNames = {};
@@ -141,17 +166,124 @@
       subNames[String(sub.id)] = typeof sub.name === "string" ? sub.name : "";
     });
     var tasks = source.tasks.filter(function (task) {
-      var name = Object.prototype.hasOwnProperty.call(subNames, String(task.subAgentId))
-        ? subNames[String(task.subAgentId)]
-        : "";
-      var haystack = (taskText(task) + "\n" + subAgentName({ subAgents: source.subAgents }, task) + "\n" + name).toLowerCase();
+      var bucket = statusBucket(task.status);
+      if (statusFilter) {
+        if (statusFilter === "active") {
+          if (bucket !== "running" && bucket !== "retrying") return false;
+        } else if (statusFilter === "ended") {
+          if (bucket !== "completed" && bucket !== "failed" && bucket !== "interrupted") return false;
+        } else if (statusFilter !== bucket && String(task.status || "").trim() !== statusFilter) {
+          return false;
+        }
+      }
+      var subName = subAgentName(source, task);
+      if (executorFilter && String(task.subAgentId) !== executorFilter && subName !== executorFilter) {
+        return false;
+      }
+      if (opts.hasDeliveries && !(Number(task.deliveryCount) > 0)) return false;
+      if (!needle) return true;
+      var todos = Array.isArray(task.todos) ? task.todos : [];
+      var todoText = todos.map(function (todo) {
+        return todo && typeof todo.content === "string" ? todo.content : "";
+      }).join("\n");
+      var haystack = [
+        "#" + String(task.id),
+        String(task.id),
+        taskText(task),
+        typeof task.title === "string" ? task.title : "",
+        typeof task.summary === "string" ? task.summary : "",
+        typeof task.error === "string" ? task.error : "",
+        subName,
+        className(source, task.classId),
+        todoText,
+      ].join("\n").toLowerCase();
       return haystack.indexOf(needle) !== -1;
     });
     return {
       classes: source.classes.slice(),
       subAgents: source.subAgents.slice(),
-      tasks: tasks,
+      tasks: sortTasksByUpdated(tasks),
     };
+  }
+
+  function sortTasksByUpdated(tasks) {
+    return (Array.isArray(tasks) ? tasks : []).slice().sort(function (left, right) {
+      var a = String(left && left.updatedAt ? left.updatedAt : "");
+      var b = String(right && right.updatedAt ? right.updatedAt : "");
+      if (a !== b) return a < b ? 1 : -1;
+      var ai = typeof left.id === "number" ? left.id : 0;
+      var bi = typeof right.id === "number" ? right.id : 0;
+      return bi - ai;
+    });
+  }
+
+  function statusCounts(tasks) {
+    var counts = { all: 0, pending: 0, running: 0, retrying: 0, waiting_user: 0, interrupted: 0, completed: 0, failed: 0, other: 0, active: 0, ended: 0 };
+    (Array.isArray(tasks) ? tasks : []).forEach(function (task) {
+      if (!task || typeof task !== "object") return;
+      counts.all += 1;
+      var bucket = statusBucket(task.status);
+      counts[bucket] = (counts[bucket] || 0) + 1;
+      if (bucket === "running" || bucket === "retrying") counts.active += 1;
+      if (bucket === "completed" || bucket === "failed" || bucket === "interrupted") counts.ended += 1;
+    });
+    return counts;
+  }
+
+  function taskSummaryLine(task) {
+    if (!task || typeof task !== "object") return "";
+    var summary = typeof task.summary === "string" ? task.summary.trim() : "";
+    if (summary) return truncateText(summary, 160);
+    var title = typeof task.title === "string" ? task.title.trim() : "";
+    if (title) return truncateText(title, 160);
+    return "";
+  }
+
+  function taskErrorLine(task) {
+    if (!task || typeof task !== "object") return "";
+    var error = typeof task.error === "string" ? task.error.trim() : "";
+    if (error) return truncateText(error, 160);
+    return "";
+  }
+
+  function currentTodo(todos) {
+    var list = Array.isArray(todos) ? todos : [];
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i];
+      if (item && item.status === "in_progress") return { item: item, index: i, next: false };
+    }
+    return nextTodo(todos);
+  }
+
+  function nextTodo(todos) {
+    var list = Array.isArray(todos) ? todos : [];
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i];
+      if (item && item.status === "pending") return { item: item, index: i, next: true };
+    }
+    for (var j = 0; j < list.length; j += 1) {
+      var candidate = list[j];
+      if (candidate && candidate.status !== "completed" && candidate.status !== "cancelled") {
+        return { item: candidate, index: j, next: true };
+      }
+    }
+    return null;
+  }
+
+  function visibleTodos(todos, expanded, limit) {
+    var list = Array.isArray(todos) ? todos : [];
+    if (expanded) return list.slice();
+    var max = limit > 0 ? limit : 3;
+    if (list.length <= max) return list.slice();
+    var current = currentTodo(list);
+    if (!current || current.index < max) return list.slice(0, max);
+    var indexes = [];
+    for (var i = 0; i < list.length && indexes.length < max - 1; i += 1) {
+      if (i !== current.index) indexes.push(i);
+    }
+    indexes.push(current.index);
+    indexes.sort(function (left, right) { return left - right; });
+    return indexes.map(function (index) { return list[index]; });
   }
 
   function sortTasksDesc(tasks) {
@@ -188,11 +320,29 @@
   function progressFor(todos) {
     var list = Array.isArray(todos) ? todos : [];
     var completed = 0;
+    var pending = 0;
+    var inProgress = 0;
+    var cancelled = 0;
+    var unknown = 0;
     for (var i = 0; i < list.length; i += 1) {
       var item = list[i];
-      if (item && item.status === "completed") completed += 1;
+      var status = item && typeof item.status === "string" ? item.status : "";
+      if (status === "completed") completed += 1;
+      else if (status === "pending") pending += 1;
+      else if (status === "in_progress") inProgress += 1;
+      else if (status === "cancelled") cancelled += 1;
+      else unknown += 1;
     }
-    return { completed: completed, total: list.length };
+    var total = pending + inProgress + completed;
+    return {
+      completed: completed,
+      total: total,
+      pending: pending,
+      inProgress: inProgress,
+      cancelled: cancelled,
+      unknown: unknown,
+      allCancelled: list.length > 0 && cancelled === list.length,
+    };
   }
 
   function truncateText(value, maxChars) {
@@ -667,6 +817,10 @@
       var subNode = classNode.children[subKey];
       var taskKey = String(taskId);
       var todos = Array.isArray(task.todos) ? task.todos : [];
+      var progress = progressFor(todos);
+      var progressText = todos.length > 0 && progress.total > 0
+        ? " · " + progress.completed + "/" + progress.total
+        : "";
       var todoNodes = [];
       todos.forEach(function (todo, index) {
         if (!todo || typeof todo !== "object") return;
@@ -684,6 +838,8 @@
         id: taskId,
         taskId: taskId,
         text: taskText(task),
+        titleText: taskTitle(task),
+        progressText: progressText,
         status: typeof task.status === "string" ? task.status : "",
         title: subAgentName(base, task),
         children: todoNodes,
@@ -770,6 +926,8 @@
         output.taskId = node.taskId;
         output.status = node.status;
         output.subAgentName = node.title;
+        output.progressText = node.progressText || "";
+        output.titleText = node.titleText || "";
       }
       if (node.type === "todo") output.status = node.status;
       if (node.type === "class" || node.type === "subAgent") {
@@ -848,6 +1006,15 @@
     subAgentName: subAgentName,
     className: className,
     filterSnapshot: filterSnapshot,
+    sortTasksByUpdated: sortTasksByUpdated,
+    sortTasksDesc: sortTasksDesc,
+    taskTitle: taskTitle,
+    statusCounts: statusCounts,
+    taskSummaryLine: taskSummaryLine,
+    taskErrorLine: taskErrorLine,
+    currentTodo: currentTodo,
+    nextTodo: nextTodo,
+    visibleTodos: visibleTodos,
     buildBoardColumns: buildBoardColumns,
     progressFor: progressFor,
     truncateText: truncateText,

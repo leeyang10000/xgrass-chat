@@ -53,9 +53,16 @@ test("access hash parsing, query building, truncation and progress", () => {
     { id: "c", content: "three", status: "weird" },
     { id: "d", content: "four", status: "pending" },
   ]);
-  assert.deepEqual(progress, { completed: 1, total: 4 });
-  assert.deepEqual(Lib.progressFor([]), { completed: 0, total: 0 });
-  assert.deepEqual(Lib.progressFor(null), { completed: 0, total: 0 });
+  assert.equal(progress.completed, 1);
+  assert.equal(progress.total, 3);
+  assert.equal(progress.unknown, 1);
+  assert.equal(progress.cancelled, 0);
+  assert.deepEqual(Lib.progressFor([]), {
+    completed: 0, total: 0, pending: 0, inProgress: 0, cancelled: 0, unknown: 0, allCancelled: false,
+  });
+  assert.deepEqual(Lib.progressFor(null), {
+    completed: 0, total: 0, pending: 0, inProgress: 0, cancelled: 0, unknown: 0, allCancelled: false,
+  });
 });
 
 test("board columns bucket statuses, preserve real status and order ids descending", () => {
@@ -78,6 +85,7 @@ test("board columns bucket statuses, preserve real status and order ids descendi
     [
       "pending",
       "running",
+      "retrying",
       "waiting_user",
       "interrupted",
       "completed",
@@ -88,13 +96,16 @@ test("board columns bucket statuses, preserve real status and order ids descendi
   const byKey = Object.fromEntries(columns.map((column) => [column.key, column]));
   assert.equal(byKey.pending.count, 2);
   assert.deepEqual(byKey.pending.tasks.map((task) => task.id), [9, 1]);
-  assert.equal(byKey.running.count, 3);
-  assert.deepEqual(byKey.running.tasks.map((task) => task.id), [4, 3, 2]);
+  assert.equal(byKey.running.count, 2);
+  assert.deepEqual(byKey.running.tasks.map((task) => task.id), [3, 2]);
+  assert.equal(byKey.retrying.count, 1);
+  assert.deepEqual(byKey.retrying.tasks.map((task) => task.id), [4]);
   // Real statuses stay intact for display.
   assert.deepEqual(
     byKey.running.tasks.map((task) => task.status).sort(),
-    ["retrying", "running", "working"],
+    ["running", "working"],
   );
+  assert.deepEqual(byKey.retrying.tasks.map((task) => task.status), ["retrying"]);
   assert.equal(byKey.waiting_user.count, 1);
   assert.equal(byKey.interrupted.count, 1);
   assert.equal(byKey.completed.count, 1);
@@ -102,7 +113,7 @@ test("board columns bucket statuses, preserve real status and order ids descendi
   assert.equal(byKey.other.count, 2);
   assert.deepEqual(byKey.other.tasks.map((task) => task.id), [11, 10]);
   assert.equal(Lib.statusBucket("working"), "running");
-  assert.equal(Lib.statusBucket("retrying"), "running");
+  assert.equal(Lib.statusBucket("retrying"), "retrying");
   assert.equal(Lib.statusBucket("sleeping"), "other");
 
   const noOther = Lib.buildBoardColumns([{ id: 1, status: "pending" }]);
@@ -111,6 +122,7 @@ test("board columns bucket statuses, preserve real status and order ids descendi
     [
       "pending",
       "running",
+      "retrying",
       "waiting_user",
       "interrupted",
       "completed",
@@ -610,4 +622,111 @@ test("native bridge installs onmessage before ready, replies active and buffers 
   assert.deepEqual(posted[2], { type: "xgrass.openTaskPreview", taskId: 10 });
   channel.dispose();
   assert.equal(bridge.onmessage, null);
+});
+
+
+test("task list filters search id content worker role and checklist, and sort by updated time", () => {
+  const data = snapshot([
+    {
+      id: 12, classId: 1, subAgentId: 4, task: "核对资料 Alpha", status: "running",
+      updatedAt: "2026-01-01T00:00:00Z", deliveryCount: 2,
+      todos: [{ id: "a", content: "核对引用来源", status: "in_progress" }],
+    },
+    {
+      id: 13, classId: 2, subAgentId: 5, task: "Draft report", status: "completed",
+      updatedAt: "2026-01-02T00:00:00Z", deliveryCount: 0, summary: "交付报告",
+      todos: [{ id: "b", content: "完成初稿", status: "completed" }],
+    },
+    { id: 14, classId: 99, subAgentId: 404, task: "orphan", status: "failed", updatedAt: "2026-01-01T00:00:00Z" },
+  ]);
+  assert.deepEqual(Lib.filterSnapshot(data, "核对引用").tasks.map((task) => task.id), [12]);
+  assert.deepEqual(Lib.filterSnapshot(data, "#13").tasks.map((task) => task.id), [13]);
+  assert.deepEqual(Lib.filterSnapshot(data, "Writer").tasks.map((task) => task.id), [13]);
+  assert.deepEqual(Lib.filterSnapshot(data, "Research").tasks.map((task) => task.id), [12]);
+  assert.deepEqual(Lib.filterSnapshot(data, "", { hasDeliveries: true }).tasks.map((task) => task.id), [12]);
+  assert.deepEqual(Lib.filterSnapshot(data, "", { status: "active" }).tasks.map((task) => task.id), [12]);
+  assert.deepEqual(Lib.filterSnapshot(data, "", { executor: "5" }).tasks.map((task) => task.id), [13]);
+  const sorted = Lib.filterSnapshot(data, "");
+  assert.deepEqual(sorted.tasks.map((task) => task.id), [13, 14, 12]);
+  assert.equal(Lib.taskTitle(data.tasks[0]), "核对资料 Alpha");
+  assert.equal(Lib.taskTitle({ task: "第一行\n第二行" }), "第一行");
+  assert.equal(Lib.taskTitle({ title: "明确标题", task: "正文" }), "明确标题");
+  const counts = Lib.statusCounts(data.tasks);
+  assert.equal(counts.all, 3);
+  assert.equal(counts.active, 1);
+  assert.equal(counts.completed, 1);
+  assert.equal(counts.failed, 1);
+});
+
+test("checklist preview keeps the in-progress item visible after three items and expands in original order", () => {
+  const todos = [
+    { id: "1", content: "one", status: "completed" },
+    { id: "2", content: "two", status: "cancelled" },
+    { id: "3", content: "three", status: "pending" },
+    { id: "4", content: "four", status: "in_progress" },
+    { id: "5", content: "five", status: "pending" },
+  ];
+  const visible = Lib.visibleTodos(todos, false, 3);
+  assert.deepEqual(visible.map((item) => item.id), ["1", "2", "4"]);
+  assert.equal(Lib.currentTodo(todos).item.content, "four");
+  assert.equal(Lib.currentTodo(todos).next, false);
+  assert.deepEqual(Lib.visibleTodos(todos, true, 3).map((item) => item.id), ["1", "2", "3", "4", "5"]);
+  const noActive = [
+    { id: "a", content: "done", status: "completed" },
+    { id: "b", content: "later", status: "pending" },
+  ];
+  const next = Lib.currentTodo(noActive);
+  assert.equal(next.next, true);
+  assert.equal(next.item.content, "later");
+  // No unknown statuses count as completed; all cancelled never render 0/0.
+  const cancelled = Lib.progressFor([
+    { id: "a", content: "a", status: "cancelled" },
+    { id: "b", content: "b", status: "cancelled" },
+  ]);
+  assert.equal(cancelled.total, 0);
+  assert.equal(cancelled.cancelled, 2);
+  assert.equal(cancelled.allCancelled, true);
+});
+
+test("mind map task nodes include checklist progress counts", () => {
+  const layout = Lib.layoutMindMap(snapshot([
+    {
+      id: 12, classId: 1, subAgentId: 4, task: "核对资料", status: "running",
+      todos: [
+        { id: "a", content: "one", status: "completed" },
+        { id: "b", content: "two", status: "in_progress" },
+        { id: "c", content: "three", status: "cancelled" },
+        { id: "d", content: "four", status: "completed" },
+      ],
+    },
+  ]), "");
+  const taskNode = layout.nodes.find((node) => node.type === "task");
+  assert.equal(taskNode.progressText, " · 2/3");
+  assert.ok(layout.nodes.some((node) => node.type === "todo"));
+});
+
+test("task status and checklist progress stay independent across edge cases", () => {
+  const allDone = Lib.progressFor([
+    { status: "completed" }, { status: "completed" }, { status: "completed" },
+    { status: "completed" }, { status: "completed" },
+  ]);
+  assert.equal(allDone.completed, 5);
+  assert.equal(allDone.total, 5);
+  // Task is still running even though every checklist item is done.
+  assert.equal(Lib.statusBucket("running"), "running");
+  // A completed task with unfinished checklist items is still completed.
+  const stillPending = Lib.progressFor([{ status: "completed" }, { status: "pending" }]);
+  assert.equal(stillPending.completed, 1);
+  assert.equal(stillPending.total, 2);
+  assert.equal(Lib.statusBucket("completed"), "completed");
+  // Failed with no files and waiting user keep their task status; progress
+  // absence never implies completion.
+  const empty = Lib.progressFor([]);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.allCancelled, false);
+  assert.equal(Lib.statusBucket("failed"), "failed");
+  assert.equal(Lib.statusBucket("waiting_user"), "waiting_user");
+  assert.equal(Lib.taskErrorLine({ error: "boom" }), "boom");
+  assert.equal(Lib.taskSummaryLine({ summary: "done" }), "done");
+  assert.equal(Lib.taskSummaryLine({ error: "boom" }), "");
 });

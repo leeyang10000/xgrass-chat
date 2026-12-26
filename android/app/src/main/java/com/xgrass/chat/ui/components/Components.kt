@@ -367,6 +367,8 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
         for (item in todos) {
             val done = item.status == "completed"
             val active = item.status == "in_progress"
+            val cancelled = item.status == "cancelled"
+            val unknown = !done && !active && !cancelled && item.status != "pending"
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -375,14 +377,26 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
                     when {
                         done -> Icon(
                             Icons.Outlined.CheckCircle,
-                            contentDescription = null,
+                            contentDescription = "已完成",
                             tint = c.green,
                             modifier = Modifier.size(16.dp),
                         )
                         active -> StatusDot(StatusTone.Progress, size = 7)
+                        cancelled -> Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "已取消",
+                            tint = c.tertiary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        unknown -> Icon(
+                            Icons.Outlined.RadioButtonUnchecked,
+                            contentDescription = "未知状态",
+                            tint = c.amber,
+                            modifier = Modifier.size(16.dp),
+                        )
                         else -> Icon(
                             Icons.Outlined.RadioButtonUnchecked,
-                            contentDescription = null,
+                            contentDescription = "待处理",
                             tint = c.tertiary,
                             modifier = Modifier.size(16.dp),
                         )
@@ -391,9 +405,9 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(6.dp))
                 Text(
                     item.content,
-                    color = if (done) c.tertiary else c.text,
+                    color = if (done || cancelled) c.tertiary else c.text,
                     style = XType.base(14f, 1.55f),
-                    textDecoration = if (done) TextDecoration.LineThrough else null,
+                    textDecoration = if (done || cancelled) TextDecoration.LineThrough else null,
                 )
             }
         }

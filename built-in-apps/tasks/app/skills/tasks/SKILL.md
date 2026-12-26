@@ -1,14 +1,15 @@
 ---
 name: tasks
-description: Use the built-in read-only Tasks app to show the cross-session task board and mind map and optionally focus one task by id. The Tasks host MCP only asks the host UI to show/focus Tasks; it cannot read or modify tasks.
+description: Use the built-in read-only Tasks app to show the cross-session task list, board and mind map with live status, current step, checklist and delivery counts, and optionally focus one task by id. The Tasks host MCP only asks the host UI to show/focus Tasks; it cannot read or modify tasks.
 ---
 
 # Tasks
 
 The built-in Tasks app is installed as `release:tasks` and normally
 autostarts. It is a **read-only** view across all sessions of the current
-workspace: a kanban-style board with status columns and an SVG mind map grouped
-by class, sub-agent, task and todo checklist.
+workspace with three views sharing the same status filter, worker filter,
+delivery filter and search: the default **List**, a kanban **Board** and an SVG
+**Mind map** grouped by class, sub-agent, task and todo checklist.
 
 ## Tasks host MCP: focus only
 
@@ -28,13 +29,26 @@ exposed as `app-tasks-tasks`. It provides exactly one tool:
 
 ## What the app shows
 
-- Board columns: `pending`, `running`, `waiting_user`, `interrupted`,
-  `completed`, `failed`, plus an `other` column only when tasks use unknown or
-  sleeping statuses. `working` and `retrying` appear under running with their
-  real status. Cards show todo progress (completed/total) and up to three
-  checklist items.
+- List (default): rows sorted by latest update then id, showing title, id,
+  status, worker, role, update time, current-workspace delivery count, current
+  step/result/failure content, progress and up to three checklist items with
+  the current item kept visible; "Show all" expands the full checklist in
+  place without opening task detail.
+- Board: columns for pending, running, retrying, waiting user, interrupted,
+  completed and failed, plus other only when unknown/sleeping statuses appear.
 - Mind map: class → sub-agent → task → todo from left to right, searchable,
-  pan/zoomable. Task nodes and board cards open the host TaskPreview.
+  pan/zoomable; task nodes carry checklist progress counts.
+- Clicking a row/card/node opens the host TaskPreview/TaskDetail directly.
+  The delivery count opens the Library filtered to that source task; the
+  Library can navigate back to the same task detail. Clicking the source task
+  inside Library returns to the task detail.
+- Checklist progress counts only `completed` against pending + in_progress +
+  completed; `cancelled` is shown separately and unknown statuses are never
+  counted as completed. Task status and checklist progress stay independent.
+- The snapshot distinguishes an explicit cleared checklist, invalid records
+  and an unreadable session log (`todosState`), and refreshes on checklist,
+  waiting-user, retry and completion delivery events. Disconnected SSE marks
+  data as potentially stale and re-reads on reconnect.
 
 ## Boundaries
 

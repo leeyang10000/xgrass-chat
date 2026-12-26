@@ -1,0 +1,39 @@
+{
+  "id": "knowledge",
+  "name": "Knowledge",
+  "version": "0.1.0",
+  "description": "Built-in personal knowledge base: manage multiple collections, upload and replace files into managed copies, search pages and locate original passages.",
+  "i18n": {
+    "zh": {
+      "name": "知识库",
+      "description": "内置个人知识库：管理多个资料库，上传或替换受管副本，按库检索并定位原文页。"
+    }
+  },
+  "channel": "release",
+  "icon": "📖",
+  "category": "system",
+  "multiInstance": false,
+  "ui": {
+    "type": "static",
+    "entry": "ui/index.html"
+  },
+  "host": {
+    "knowledge": true
+  },
+  "mcp": [
+    {
+      "name": "knowledge",
+      "command": "host",
+      "args": []
+    }
+  ],
+  "skills": [
+    "skills/knowledge/SKILL.md"
+  ],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ]
+}

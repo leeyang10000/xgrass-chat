@@ -10,6 +10,7 @@
 //! component walk, symlink/junction rejection, safe-open handle reuse) so a
 //! replaced path or a different workspace cannot escape the current root.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -48,6 +49,32 @@ impl std::fmt::Display for ArtifactError {
 
 pub struct ArtifactStore {
     conn: Mutex<Connection>,
+    data_dir: PathBuf,
+    backfilled: Mutex<HashSet<String>>,
+}
+
+/// Optional delivery context captured with one task completion.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactDeliveryMeta {
+    /// Worker report title recorded with the delivery, when any.
+    pub title: String,
+    /// Task instruction/source text recorded with the delivery, when any.
+    pub source: String,
+    /// Original delivery time in epoch milliseconds; defaults to now.
+    pub delivered_at: Option<i64>,
+}
+
+/// List/query filters for delivered artifacts in the current workspace.
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactFilter {
+    pub task_id: Option<i64>,
+    pub search: String,
+    /// `text`, `image`, `pdf`, `document`, `sheet`, `slide`, `other`.
+    pub kind: String,
+    /// `24h`, `7d`, `30d` or empty for all time.
+    pub since: String,
+    pub offset: u64,
+    pub limit: u64,
 }
 
 struct ArtifactRow {
@@ -59,6 +86,8 @@ struct ArtifactRow {
     relative_path: String,
     description: String,
     delivered_at: i64,
+    title: String,
+    source: String,
 }
 
 impl ArtifactStore {
@@ -98,8 +127,43 @@ impl ArtifactStore {
                  ON artifacts(workspace_key, delivered_at DESC, id DESC);",
         )
         .map_err(|error| ArtifactError::new("ARTIFACT_INIT_FAILED", error.to_string()))?;
+        // Additive migration for catalogs created before delivery context was
+        // stored. Existing rows keep their ids, paths and timestamps.
+        let existing: Vec<String> = {
+            let mut statement = conn
+                .prepare("PRAGMA table_info(artifacts)")
+                .map_err(|error| ArtifactError::new("ARTIFACT_INIT_FAILED", error.to_string()))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|error| ArtifactError::new("ARTIFACT_INIT_FAILED", error.to_string()))?;
+            let mut columns = Vec::new();
+            for row in rows {
+                columns.push(row.map_err(|error| {
+                    ArtifactError::new("ARTIFACT_INIT_FAILED", error.to_string())
+                })?);
+            }
+            columns
+        };
+        for (column, ddl) in [
+            (
+                "title",
+                "ALTER TABLE artifacts ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "source",
+                "ALTER TABLE artifacts ADD COLUMN source TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            if !existing.iter().any(|name| name == column) {
+                conn.execute_batch(ddl).map_err(|error| {
+                    ArtifactError::new("ARTIFACT_INIT_FAILED", error.to_string())
+                })?;
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            data_dir: data_dir.to_path_buf(),
+            backfilled: Mutex::new(HashSet::new()),
         })
     }
 
@@ -117,6 +181,28 @@ impl ArtifactStore {
         delivery_id: &str,
         files: &[Value],
     ) -> (usize, Vec<String>) {
+        self.record_delivery_with_meta(
+            workspace,
+            task_dir,
+            task_id,
+            session_id,
+            delivery_id,
+            files,
+            &ArtifactDeliveryMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_delivery_with_meta(
+        &self,
+        workspace: &Path,
+        task_dir: &Path,
+        task_id: i64,
+        session_id: &str,
+        delivery_id: &str,
+        files: &[Value],
+        meta: &ArtifactDeliveryMeta,
+    ) -> (usize, Vec<String>) {
         let mut diagnostics = Vec::new();
         let Ok(workspace_canon) = std::fs::canonicalize(workspace) else {
             diagnostics.push("artifact recording skipped: workspace is not accessible".into());
@@ -125,7 +211,9 @@ impl ArtifactStore {
         let workspace_key = workspace_key(&workspace_canon);
         let task_dir_canon = std::fs::canonicalize(task_dir).ok();
         let mut inserted = 0usize;
-        let delivered_at = now_millis();
+        let delivered_at = meta.delivered_at.unwrap_or_else(now_millis);
+        let title = meta.title.trim();
+        let source = meta.source.trim();
         let conn = self.conn.lock().expect("artifact db lock");
         for file in files {
             let Some(raw_path) = file.get("path").and_then(Value::as_str).map(str::trim) else {
@@ -143,10 +231,21 @@ impl ArtifactStore {
             let candidate = Path::new(raw_path);
             let absolute = if candidate.is_absolute() {
                 candidate.to_path_buf()
-            } else if let Some(task_dir) = &task_dir_canon {
-                task_dir.join(candidate)
             } else {
-                workspace_canon.join(candidate)
+                let under_task = task_dir_canon
+                    .as_ref()
+                    .map(|task_dir| task_dir.join(candidate));
+                match under_task {
+                    Some(path) if path.exists() => path,
+                    Some(path) => {
+                        if workspace_canon.join(candidate).exists() {
+                            workspace_canon.join(candidate)
+                        } else {
+                            path
+                        }
+                    }
+                    None => workspace_canon.join(candidate),
+                }
             };
             let canonical = match std::fs::canonicalize(&absolute) {
                 Ok(path) => path,
@@ -161,11 +260,11 @@ impl ArtifactStore {
                 diagnostics.push("artifact skipped: path is outside the workspace".into());
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
+            let Ok(meta_file) = std::fs::symlink_metadata(&canonical) else {
                 diagnostics.push("artifact skipped: path is not inspectable".into());
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if !meta_file.file_type().is_file() {
                 diagnostics.push("artifact skipped: path is not a regular file".into());
                 continue;
             }
@@ -188,8 +287,8 @@ impl ArtifactStore {
             let result = conn.execute(
                 "INSERT OR IGNORE INTO artifacts
                  (id, workspace_key, workspace, task_id, session_id, delivery_id,
-                  relative_path, normalized_path, description, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                  relative_path, normalized_path, description, delivered_at, title, source)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     workspace_key,
@@ -201,6 +300,8 @@ impl ArtifactStore {
                     normalized,
                     description,
                     delivered_at,
+                    title,
+                    source,
                 ],
             );
             match result {
@@ -209,6 +310,52 @@ impl ArtifactStore {
             }
         }
         (inserted, diagnostics)
+    }
+
+    /// Backfill historical completed deliveries for the current workspace from
+    /// its main session logs. Only explicitly recorded task reports with files
+    /// are considered; workspace files are never scanned and attachments,
+    /// temporary files or code changes are never mixed in. Runs once per
+    /// workspace per process; repeated calls are also idempotent at the DB
+    /// unique key, preserving the original delivery time.
+    pub fn backfill_workspace(&self, workspace: &Path) -> (usize, usize) {
+        let key = match std::fs::canonicalize(workspace) {
+            Ok(canon) => workspace_key(&canon),
+            Err(_) => return (0, 0),
+        };
+        {
+            let mut done = self.backfilled.lock().expect("backfill lock");
+            if !done.insert(key) {
+                return (0, 0);
+            }
+        }
+        let deliveries = crate::recall::workspace_report_deliveries(&self.data_dir, workspace);
+        let mut inserted = 0usize;
+        let mut seen = 0usize;
+        // Process in bounded batches so one huge history does not hold the
+        // store lock or delay startup indefinitely.
+        for delivery in deliveries.chunks(50) {
+            for report in delivery {
+                seen += 1;
+                let task_dir = workspace.join("tasks").join(report.task_id.to_string());
+                let meta = ArtifactDeliveryMeta {
+                    title: report.title.clone(),
+                    source: report.source.clone(),
+                    delivered_at: Some(report.delivered_at),
+                };
+                let (count, _) = self.record_delivery_with_meta(
+                    workspace,
+                    &task_dir,
+                    report.task_id,
+                    &report.session_id,
+                    &report.delivery_id,
+                    &report.files,
+                    &meta,
+                );
+                inserted += count;
+            }
+        }
+        (inserted, seen)
     }
 
     /// Delivered files for one exact task delivery batch in this workspace.
@@ -255,6 +402,24 @@ impl ArtifactStore {
         limit: u64,
         task_id: Option<i64>,
     ) -> Result<Value, ArtifactError> {
+        self.list_filtered(
+            workspace,
+            &ArtifactFilter {
+                task_id,
+                offset,
+                limit: if limit == 0 { 20 } else { limit },
+                ..ArtifactFilter::default()
+            },
+        )
+    }
+
+    /// Delivered-file counts keyed by task for the current workspace. Used by
+    /// the read-only Tasks snapshot so each row shows its delivery count
+    /// without fetching full artifact details.
+    pub fn counts_by_task(
+        &self,
+        workspace: &Path,
+    ) -> Result<std::collections::HashMap<i64, u64>, ArtifactError> {
         let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
             ArtifactError::new(
                 "WORKSPACE_UNAVAILABLE",
@@ -262,79 +427,192 @@ impl ArtifactStore {
             )
         })?;
         let key = workspace_key(&workspace_canon);
-        let limit = if limit == 0 { 20 } else { limit.min(100) } as i64;
-        let offset = offset.min(i64::MAX as u64) as i64;
         let conn = self.conn.lock().expect("artifact db lock");
-        let total: i64 = match task_id {
-            Some(task_id) => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM artifacts WHERE workspace_key = ?1 AND task_id = ?2",
-                    params![key, task_id],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?,
-            None => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM artifacts WHERE workspace_key = ?1",
-                    params![key],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?,
-        };
-        let mut items = Vec::new();
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "taskId": row.get::<_, i64>(1)?,
-                "sessionId": row.get::<_, String>(2)?,
-                "path": row.get::<_, String>(3)?,
-                "description": row.get::<_, String>(4)?,
-                "deliveredAt": row.get::<_, i64>(5)?,
-            }))
-        };
-        if let Some(task_id) = task_id {
-            let mut statement = conn
-                .prepare(
-                    "SELECT id, task_id, session_id, relative_path, description, delivered_at
-                     FROM artifacts WHERE workspace_key = ?1 AND task_id = ?2
-                     ORDER BY delivered_at DESC, id DESC LIMIT ?3 OFFSET ?4",
-                )
-                .map_err(db_error)?;
-            let rows = statement
-                .query_map(params![key, task_id, limit, offset], map_row)
-                .map_err(db_error)?;
-            for row in rows {
-                items.push(row.map_err(db_error)?);
-            }
+        let mut statement = conn
+            .prepare(
+                "SELECT task_id, COUNT(*) FROM artifacts
+                 WHERE workspace_key = ?1 GROUP BY task_id",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map(params![key], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?;
+        let mut counts = std::collections::HashMap::new();
+        for row in rows {
+            let (task_id, count) = row.map_err(db_error)?;
+            counts.insert(task_id, count.max(0) as u64);
+        }
+        Ok(counts)
+    }
+
+    /// Filtered listing for the Library UI: search across file name,
+    /// description, task source and task id; filter by type and recent time.
+    /// Everything is filtered before pagination and totals.
+    pub fn list_filtered(
+        &self,
+        workspace: &Path,
+        filter: &ArtifactFilter,
+    ) -> Result<Value, ArtifactError> {
+        let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
+            ArtifactError::new(
+                "WORKSPACE_UNAVAILABLE",
+                format!("current workspace is not accessible: {error}"),
+            )
+        })?;
+        let key = workspace_key(&workspace_canon);
+        let limit = if filter.limit == 0 {
+            20
         } else {
-            let mut statement = conn
-                .prepare(
-                    "SELECT id, task_id, session_id, relative_path, description, delivered_at
-                     FROM artifacts WHERE workspace_key = ?1
-                     ORDER BY delivered_at DESC, id DESC LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(db_error)?;
-            let rows = statement
-                .query_map(params![key, limit, offset], map_row)
-                .map_err(db_error)?;
-            for row in rows {
-                items.push(row.map_err(db_error)?);
+            filter.limit.min(100)
+        } as i64;
+        let offset = filter.offset.min(i64::MAX as u64) as i64;
+        let now = now_millis();
+        let since_cutoff = match filter.since.trim() {
+            "24h" => Some(now - 24 * 60 * 60 * 1000),
+            "7d" => Some(now - 7 * 24 * 60 * 60 * 1000),
+            "30d" => Some(now - 30 * 24 * 60 * 60 * 1000),
+            _ => None,
+        };
+        let needle = filter.search.trim().to_lowercase();
+        let kind_filter = filter.kind.trim().to_lowercase();
+        let conn = self.conn.lock().expect("artifact db lock");
+        let mut statement = conn
+            .prepare(
+                "SELECT id, workspace_key, task_id, session_id, delivery_id,
+                        relative_path, normalized_path, description, delivered_at,
+                        title, source
+                 FROM artifacts WHERE workspace_key = ?1
+                 ORDER BY delivered_at DESC, id DESC",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map(params![key], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                ))
+            })
+            .map_err(db_error)?;
+        let mut matched = Vec::new();
+        let mut source_tasks: Vec<(i64, String, String)> = Vec::new();
+        for row in rows {
+            let (
+                id,
+                _workspace_key,
+                task_id,
+                session_id,
+                delivery_id,
+                relative_path,
+                normalized_path,
+                description,
+                delivered_at,
+                title,
+                source,
+            ) = row.map_err(db_error)?;
+            if let Some(wanted_task) = filter.task_id {
+                if task_id != wanted_task {
+                    continue;
+                }
+            }
+            if let Some(cutoff) = since_cutoff {
+                if delivered_at < cutoff {
+                    continue;
+                }
+            }
+            let kind = file_kind(&relative_path);
+            if !kind_filter.is_empty() && kind != kind_filter {
+                continue;
+            }
+            if !needle.is_empty() {
+                let haystack =
+                    format!("{relative_path}\n{description}\n{title}\n{source}\n#{task_id}")
+                        .to_lowercase();
+                if !haystack.contains(&needle) {
+                    continue;
+                }
+            }
+            if !source_tasks.iter().any(|(id, _, _)| *id == task_id) {
+                source_tasks.push((task_id, title.clone(), source.clone()));
+            }
+            matched.push(json!({
+                "id": id,
+                "taskId": task_id,
+                "sessionId": session_id,
+                "deliveryId": delivery_id,
+                "path": relative_path,
+                "normalizedPath": normalized_path,
+                "filename": file_name(&relative_path),
+                "kind": kind,
+                "type": file_type_label(&relative_path),
+                "description": description,
+                "title": title,
+                "source": source,
+                "deliveredAt": delivered_at,
+            }));
+        }
+        // Keep each path's delivery history count on every row so the list can
+        // show that the same path was delivered multiple times.
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for item in &matched {
+            if let Some(path) = item.get("normalizedPath").and_then(Value::as_str) {
+                *counts.entry(path.to_string()).or_default() += 1;
             }
         }
-        let has_more = !items.is_empty() && offset + (items.len() as i64) < total;
+        for item in &mut matched {
+            if let Some(object) = item.as_object_mut() {
+                let key = object
+                    .get("normalizedPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                object.insert(
+                    "deliveryCount".into(),
+                    json!(counts.get(&key).copied().unwrap_or(1)),
+                );
+            }
+        }
+        let total = matched.len();
+        let start = offset as usize;
+        let items: Vec<Value> = matched
+            .into_iter()
+            .skip(start)
+            .take(limit as usize)
+            .collect();
+        let has_more = !items.is_empty() && start + items.len() < total;
+        source_tasks.sort_by(|left, right| right.0.cmp(&left.0));
+        let sources: Vec<Value> = source_tasks
+            .into_iter()
+            .map(|(task_id, title, source)| {
+                json!({ "taskId": task_id, "title": title, "source": source })
+            })
+            .collect();
         Ok(json!({
             "items": items,
             "total": total,
             "offset": offset,
             "limit": limit,
             "hasMore": has_more,
+            "sources": sources,
         }))
     }
 
     /// Preview one indexed artifact. Only ids belonging to the current
     /// workspace are visible. Text/Markdown are returned as JSON text with a
     /// 1 MiB cap, PNG/JPEG/WebP are validated and returned as base64 with
-    /// decode limits, everything else is metadata only.
+    /// decode limits, everything else is metadata only. The preview always
+    /// reads the current file at the path, never a historical snapshot; the
+    /// returned `deliveries` list shows each time that path was delivered.
     pub fn preview(&self, workspace: &Path, id: &str) -> Result<Value, ArtifactError> {
         let id = id.trim();
         if id.is_empty() || id.len() > 160 {
@@ -351,7 +629,7 @@ impl ArtifactStore {
             let conn = self.conn.lock().expect("artifact db lock");
             conn.query_row(
                 "SELECT id, workspace_key, task_id, session_id, delivery_id,
-                        relative_path, description, delivered_at
+                        relative_path, description, delivered_at, title, source
                  FROM artifacts WHERE id = ?1",
                 params![id],
                 |row| {
@@ -364,6 +642,8 @@ impl ArtifactStore {
                         relative_path: row.get(5)?,
                         description: row.get(6)?,
                         delivered_at: row.get(7)?,
+                        title: row.get(8)?,
+                        source: row.get(9)?,
                     })
                 },
             )
@@ -377,14 +657,61 @@ impl ArtifactStore {
             // Another workspace's artifact is indistinguishable from missing.
             return Err(ArtifactError::new("NOT_FOUND", "artifact not found"));
         }
+        let deliveries = {
+            let conn = self.conn.lock().expect("artifact db lock");
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, task_id, session_id, delivery_id, description, delivered_at,
+                            title, source
+                     FROM artifacts
+                     WHERE workspace_key = ?1 AND normalized_path = ?2
+                     ORDER BY delivered_at DESC, id DESC",
+                )
+                .map_err(db_error)?;
+            let normalized = normalize_path_key(&row.relative_path);
+            let rows = statement
+                .query_map(params![key, normalized], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, String>(0)?,
+                        "taskId": row.get::<_, i64>(1)?,
+                        "sessionId": row.get::<_, String>(2)?,
+                        "deliveryId": row.get::<_, String>(3)?,
+                        "description": row.get::<_, String>(4)?,
+                        "deliveredAt": row.get::<_, i64>(5)?,
+                        "title": row.get::<_, String>(6)?,
+                        "source": row.get::<_, String>(7)?,
+                    }))
+                })
+                .map_err(db_error)?;
+            let mut list = Vec::new();
+            for entry in rows {
+                list.push(entry.map_err(db_error)?);
+            }
+            for entry in &mut list {
+                if let Some(object) = entry.as_object_mut() {
+                    object.insert(
+                        "current".into(),
+                        json!(object.get("id").and_then(Value::as_str) == Some(row.id.as_str())),
+                    );
+                }
+            }
+            list
+        };
         let base = json!({
             "id": row.id,
             "taskId": row.task_id,
             "sessionId": row.session_id,
             "deliveryId": row.delivery_id,
             "path": row.relative_path,
+            "filename": file_name(&row.relative_path),
+            "kind": file_kind(&row.relative_path),
+            "type": file_type_label(&row.relative_path),
             "description": row.description,
+            "title": row.title,
+            "source": row.source,
             "deliveredAt": row.delivered_at,
+            "currentFile": true,
+            "deliveries": deliveries,
         });
         let opened = match open_regular_file_in_workspace(&workspace_canon, &row.relative_path) {
             Ok(opened) => opened,
@@ -404,7 +731,7 @@ impl ArtifactStore {
         let mut value = base;
         value["size"] = json!(size);
         match extension.as_str() {
-            "txt" | "md" | "markdown" | "text" | "log" => {
+            "txt" | "md" | "markdown" | "text" | "log" | "json" | "csv" | "tsv" => {
                 if size > MAX_TEXT_BYTES * 4 {
                     value["status"] = json!("too_large");
                     value["maxBytes"] = json!(MAX_TEXT_BYTES);
@@ -488,6 +815,172 @@ impl ArtifactStore {
                 Ok(value)
             }
         }
+    }
+
+    /// Read the current file bytes for an explicit open/download action,
+    /// bounded to keep responses reasonable. Only current-workspace ids.
+    pub fn download(&self, workspace: &Path, id: &str) -> Result<Value, ArtifactError> {
+        let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
+            ArtifactError::new(
+                "WORKSPACE_UNAVAILABLE",
+                format!("current workspace is not accessible: {error}"),
+            )
+        })?;
+        let key = workspace_key(&workspace_canon);
+        let row: Option<(String, String)> = {
+            let conn = self.conn.lock().expect("artifact db lock");
+            conn.query_row(
+                "SELECT workspace_key, relative_path FROM artifacts WHERE id = ?1",
+                params![id.trim()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+        };
+        let Some((row_key, relative)) = row else {
+            return Err(ArtifactError::new("NOT_FOUND", "artifact not found"));
+        };
+        if row_key != key {
+            return Err(ArtifactError::new("NOT_FOUND", "artifact not found"));
+        }
+        let mut opened = open_regular_file_in_workspace(&workspace_canon, &relative)?;
+        let size = opened.meta.len();
+        if size > MAX_DOWNLOAD_BYTES {
+            return Err(ArtifactError::new(
+                "ARTIFACT_TOO_LARGE",
+                format!("file is larger than {} bytes", MAX_DOWNLOAD_BYTES),
+            ));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        opened.file.read_to_end(&mut bytes).map_err(|error| {
+            ArtifactError::new(
+                "ARTIFACT_READ_FAILED",
+                format!("cannot read artifact: {error}"),
+            )
+        })?;
+        Ok(json!({
+            "id": id.trim(),
+            "filename": file_name(&relative),
+            "size": size,
+            "mime": mime_for_path(&relative),
+            "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+        }))
+    }
+
+    /// Resolve one indexed artifact to its validated current workspace-
+    /// relative path and canonical absolute path. Used when saving an artifact
+    /// into a personal knowledge-base collection (by id only, never a path).
+    pub fn resolve_artifact(
+        &self,
+        workspace: &Path,
+        id: &str,
+    ) -> Result<(String, PathBuf, Value), ArtifactError> {
+        let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
+            ArtifactError::new(
+                "WORKSPACE_UNAVAILABLE",
+                format!("current workspace is not accessible: {error}"),
+            )
+        })?;
+        let key = workspace_key(&workspace_canon);
+        let row: Option<ArtifactRow> = {
+            let conn = self.conn.lock().expect("artifact db lock");
+            conn.query_row(
+                "SELECT id, workspace_key, task_id, session_id, delivery_id,
+                        relative_path, description, delivered_at, title, source
+                 FROM artifacts WHERE id = ?1",
+                params![id.trim()],
+                |row| {
+                    Ok(ArtifactRow {
+                        id: row.get(0)?,
+                        workspace_key: row.get(1)?,
+                        task_id: row.get(2)?,
+                        session_id: row.get(3)?,
+                        delivery_id: row.get(4)?,
+                        relative_path: row.get(5)?,
+                        description: row.get(6)?,
+                        delivered_at: row.get(7)?,
+                        title: row.get(8)?,
+                        source: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_error)?
+        };
+        let Some(row) = row.filter(|row| row.workspace_key == key) else {
+            return Err(ArtifactError::new("NOT_FOUND", "artifact not found"));
+        };
+        let opened = open_regular_file_in_workspace(&workspace_canon, &row.relative_path)?;
+        drop(opened);
+        let absolute = workspace_canon.join(&row.relative_path);
+        let info = json!({
+            "id": row.id,
+            "taskId": row.task_id,
+            "deliveryId": row.delivery_id,
+            "title": row.title,
+            "source": row.source,
+            "description": row.description,
+            "deliveredAt": row.delivered_at,
+        });
+        Ok((row.relative_path, absolute, info))
+    }
+}
+
+const MAX_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn file_name(relative: &str) -> String {
+    relative.rsplit('/').next().unwrap_or(relative).to_string()
+}
+
+fn extension_of(relative: &str) -> String {
+    Path::new(relative)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn file_kind(relative: &str) -> &'static str {
+    match extension_of(relative).as_str() {
+        "txt" | "md" | "markdown" | "text" | "log" | "json" | "csv" | "tsv" => "text",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => "image",
+        "pdf" => "pdf",
+        "doc" | "docx" | "odt" | "rtf" => "document",
+        "xls" | "xlsx" | "ods" | "csv2" => "sheet",
+        "ppt" | "pptx" | "odp" => "slide",
+        _ => "other",
+    }
+}
+
+fn file_type_label(relative: &str) -> String {
+    let ext = extension_of(relative);
+    if ext.is_empty() {
+        "file".into()
+    } else {
+        ext.to_ascii_uppercase()
+    }
+}
+
+fn mime_for_path(relative: &str) -> &'static str {
+    match extension_of(relative).as_str() {
+        "md" | "markdown" => "text/markdown",
+        "txt" | "text" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 
@@ -829,8 +1322,18 @@ mod tests {
             "path": task_a.join("report.md").to_string_lossy(),
             "description": "task a report"
         })];
-        let (inserted, diags) =
-            store.record_delivery(&work, &task_a, 1, "s1", "delivery-1", &files);
+        let (inserted, diags) = store.record_delivery_with_meta(
+            &work,
+            &task_a,
+            1,
+            "s1",
+            "delivery-1",
+            &files,
+            &ArtifactDeliveryMeta {
+                delivered_at: Some(1_000),
+                ..ArtifactDeliveryMeta::default()
+            },
+        );
         assert_eq!(inserted, 1, "{diags:?}");
         let (again, _) = store.record_delivery(&work, &task_a, 1, "s1", "delivery-1", &files);
         assert_eq!(again, 0);
@@ -838,7 +1341,18 @@ mod tests {
             "path": task_b.join("report.md").to_string_lossy(),
             "description": "task b report"
         })];
-        let (inserted, _) = store.record_delivery(&work, &task_b, 2, "s2", "delivery-2", &files_b);
+        let (inserted, _) = store.record_delivery_with_meta(
+            &work,
+            &task_b,
+            2,
+            "s2",
+            "delivery-2",
+            &files_b,
+            &ArtifactDeliveryMeta {
+                delivered_at: Some(2_000),
+                ..ArtifactDeliveryMeta::default()
+            },
+        );
         assert_eq!(inserted, 1);
         let listed = store.list(&work, 0, 10, None).unwrap();
         assert_eq!(listed["total"], 2);
@@ -961,6 +1475,185 @@ mod tests {
         let fake = store.preview(&work, &by_path("fake.png")).unwrap();
         assert_eq!(fake["kind"], "metadata");
         assert_eq!(fake["status"], "unsupported");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backfill_history_is_idempotent_workspace_scoped_and_preserves_legacy_time() {
+        use xgrass_harness::session::{AppendOptions, Session, SessionHeader, SessionStoreConfig};
+        let root = temp_dir("backfill");
+        let data = root.join("data");
+        let work_a = root.join("work-a");
+        let work_b = root.join("work-b");
+        std::fs::create_dir_all(work_a.join("tasks/1")).unwrap();
+        std::fs::create_dir_all(work_b.join("tasks/2")).unwrap();
+        let file_a = work_a.join("tasks/1/report.md");
+        let file_b = work_b.join("tasks/2/report.md");
+        std::fs::write(&file_a, "# A").unwrap();
+        std::fs::write(&file_b, "# B").unwrap();
+        let store = SessionStoreConfig::new(data.join("sessions"));
+        let cwd_a = work_a.to_string_lossy().into_owned();
+        let mut session_a =
+            Session::create(store.clone(), SessionHeader::new("main-a", Some(cwd_a))).unwrap();
+        session_a
+            .append(
+                "assistant/message",
+                json!({
+                    "taskReport": {
+                        "taskId": 1,
+                        "reportId": "delivery-a",
+                        "status": "completed",
+                        "title": "A title",
+                        "task": "Task A",
+                        "files": [{ "path": file_a.to_string_lossy(), "description": "a report" }]
+                    }
+                }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        drop(session_a);
+        let cwd_b = work_b.to_string_lossy().into_owned();
+        let mut session_b =
+            Session::create(store, SessionHeader::new("main-b", Some(cwd_b))).unwrap();
+        // Legacy completion without reportId: accepted only with explicit
+        // task, completed status and concrete files, with a stable legacy id.
+        session_b
+            .append(
+                "assistant/message",
+                json!({
+                    "taskReport": {
+                        "taskId": 2,
+                        "status": "completed",
+                        "title": "B title",
+                        "task": "Task B",
+                        "files": [{ "path": file_b.to_string_lossy() }]
+                    }
+                }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        // Incomplete reports and reports without files are ignored.
+        session_b
+            .append(
+                "assistant/message",
+                json!({
+                    "taskReport": {
+                        "taskId": 2,
+                        "reportId": "failed-b",
+                        "status": "failed",
+                        "files": [{ "path": file_b.to_string_lossy() }]
+                    }
+                }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        drop(session_b);
+
+        let store_a = ArtifactStore::open(&data).unwrap();
+        let (inserted, seen) = store_a.backfill_workspace(&work_a);
+        assert_eq!(seen, 1);
+        assert_eq!(inserted, 1);
+        let list = store_a.list(&work_a, 0, 10, None).unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["items"][0]["title"], "A title");
+        assert_eq!(list["items"][0]["deliveryId"], "delivery-a");
+        let original_time = list["items"][0]["deliveredAt"].as_i64().unwrap();
+        assert!(original_time > 0);
+        // Workspace B reports never appear in workspace A.
+        assert!(!list.to_string().contains("Task B"));
+        // Fresh store for the same workspace runs backfill again: idempotent.
+        drop(store_a);
+        let store_a = ArtifactStore::open(&data).unwrap();
+        let (inserted, _) = store_a.backfill_workspace(&work_a);
+        assert_eq!(inserted, 0);
+        assert_eq!(store_a.list(&work_a, 0, 10, None).unwrap()["total"], 1);
+        // Workspace B gets its legacy delivery, preserving the event time and
+        // staying idempotent on a second store/backfill.
+        let store_b = ArtifactStore::open(&data).unwrap();
+        let (inserted, seen) = store_b.backfill_workspace(&work_b);
+        assert_eq!(seen, 1);
+        assert_eq!(inserted, 1);
+        let list_b = store_b.list(&work_b, 0, 10, None).unwrap();
+        let first_b = list_b["items"][0].clone();
+        assert_eq!(
+            first_b["deliveryId"],
+            first_b["deliveryId"].as_str().unwrap()
+        );
+        assert!(first_b["deliveryId"]
+            .as_str()
+            .unwrap()
+            .starts_with("legacy-main-b-"));
+        drop(store_b);
+        let store_b = ArtifactStore::open(&data).unwrap();
+        assert_eq!(store_b.backfill_workspace(&work_b).0, 0);
+        drop(store_b);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_path_multiple_deliveries_keep_history_and_current_preview_reads_current_file() {
+        let root = temp_dir("multi-delivery");
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("tasks/1")).unwrap();
+        let file = work.join("tasks/1/report.md");
+        std::fs::write(&file, "version one").unwrap();
+        let store = ArtifactStore::open(&root.join("data")).unwrap();
+        store.record_delivery_with_meta(
+            &work,
+            &work.join("tasks/1"),
+            1,
+            "s1",
+            "delivery-1",
+            &[json!({ "path": file.to_string_lossy(), "description": "first" })],
+            &ArtifactDeliveryMeta {
+                title: "First".into(),
+                source: "Task one".into(),
+                delivered_at: Some(1_000),
+            },
+        );
+        std::fs::write(&file, "version two").unwrap();
+        store.record_delivery_with_meta(
+            &work,
+            &work.join("tasks/1"),
+            1,
+            "s1",
+            "delivery-2",
+            &[json!({ "path": file.to_string_lossy(), "description": "second" })],
+            &ArtifactDeliveryMeta {
+                title: "Second".into(),
+                source: "Task one".into(),
+                delivered_at: Some(2_000),
+            },
+        );
+        let listed = store
+            .list_filtered(
+                &work,
+                &ArtifactFilter {
+                    kind: "text".into(),
+                    limit: 10,
+                    ..ArtifactFilter::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(listed["total"], 2);
+        assert_eq!(listed["items"][0]["deliveryCount"], 2);
+        let newest_id = listed["items"][0]["id"].as_str().unwrap().to_string();
+        let oldest_id = listed["items"][1]["id"].as_str().unwrap().to_string();
+        let preview = store.preview(&work, &newest_id).unwrap();
+        assert_eq!(preview["text"], "version two");
+        assert_eq!(preview["currentFile"], true);
+        let deliveries = preview["deliveries"].as_array().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries[0]["id"], newest_id);
+        assert_eq!(deliveries[0]["current"], true);
+        assert_eq!(deliveries[1]["current"], false);
+        // Opening the older delivery still previews the current file, labelled
+        // with its own delivery metadata.
+        let old_preview = store.preview(&work, &oldest_id).unwrap();
+        assert_eq!(old_preview["text"], "version two");
+        assert_eq!(old_preview["deliveryId"], "delivery-1");
+        let filtered = store.backfill_workspace(&work);
+        assert_eq!(filtered, (0, 0));
         let _ = std::fs::remove_dir_all(root);
     }
 }

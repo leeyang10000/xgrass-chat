@@ -364,7 +364,7 @@ async fn install_locked(
     {
         return Err(AppError::new(
             codes::INVALID_MANIFEST,
-            "host.pty, host.browser, host.library, host.tasks and command \"host\" are reserved for built-in apps",
+            "host.pty, host.browser, host.library, host.tasks, host.knowledge and command \"host\" are reserved for built-in apps",
         ));
     }
     let id = manifest.id.clone();

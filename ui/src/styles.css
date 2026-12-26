@@ -3752,6 +3752,25 @@ html.dialog-open .topbar {
   margin-top: 10px;
 }
 
+.task-preview-library-btn {
+  margin-top: 10px;
+  align-self: flex-start;
+  border: 1px solid var(--border);
+  background: var(--panel, transparent);
+  color: var(--fg);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.task-preview-library-btn:hover,
+.task-preview-library-btn:focus-visible {
+  border-color: var(--blue);
+  color: var(--blue);
+  outline: none;
+}
+
 /* -------------------------------------------------------- presented files */
 
 .presented-files {
@@ -9346,6 +9365,68 @@ html.tauri .attachment-preview-overlay {
   line-height: 1;
   cursor: pointer;
   transition: border-color 110ms ease, background-color 110ms ease;
+}
+
+.builtin-app-icon {
+  --builtin-bg: var(--blue);
+  --builtin-tab: var(--blue);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 0;
+}
+
+.builtin-app-icon[data-kind="library"] {
+  --builtin-bg: #2f6fb0;
+  --builtin-tab: #3b82c4;
+}
+
+.builtin-app-icon[data-kind="knowledge"] {
+  --builtin-bg: #6b5bd2;
+  --builtin-tab: #7c6be0;
+}
+
+.builtin-app-icon[data-kind="tasks"] {
+  --builtin-bg: #2f8a55;
+  --builtin-tab: #379a61;
+}
+
+.builtin-app-icon[data-kind="browser"] {
+  --builtin-bg: #c47a1a;
+  --builtin-tab: #d08824;
+}
+
+.builtin-app-icon[data-kind="terminal"] {
+  --builtin-bg: #3d4654;
+  --builtin-tab: #5b6676;
+}
+
+@media (prefers-color-scheme: dark) {
+  .builtin-app-icon[data-kind="library"] { --builtin-bg: #3579bd; --builtin-tab: #79c0ff; }
+  .builtin-app-icon[data-kind="knowledge"] { --builtin-bg: #7464dc; --builtin-tab: #a79bff; }
+  .builtin-app-icon[data-kind="tasks"] { --builtin-bg: #2f8a55; --builtin-tab: #56d364; }
+  .builtin-app-icon[data-kind="browser"] { --builtin-bg: #b56d12; --builtin-tab: #e3b341; }
+  .builtin-app-icon[data-kind="terminal"] { --builtin-bg: #4c5666; --builtin-tab: #a9b4c4; }
+}
+
+.builtin-app-icon[data-variant="launcher"] {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--builtin-bg);
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(15, 23, 42, 0.18);
+}
+
+.builtin-app-icon[data-variant="tab"] {
+  width: 17px;
+  height: 17px;
+  color: var(--builtin-tab);
+}
+
+.builtin-app-emoji {
+  line-height: 1;
 }
 
 .app-card-icon:hover {

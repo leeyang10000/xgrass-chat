@@ -1,7 +1,7 @@
 {
   "id": "terminal",
   "name": "Terminal",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Built-in terminal. The user terminal tab is private; workers use the app-terminal-pty MCP tools for their own sessions.",
   "i18n": {
     "zh": {
@@ -13,10 +13,27 @@
   "icon": "💻",
   "category": "system",
   "multiInstance": false,
-  "ui": { "type": "static", "entry": "ui/index.html" },
-  "host": { "pty": true },
-  "mcp": [{ "name": "pty", "command": "host", "args": [] }],
-  "skills": ["skills/terminal/SKILL.md"],
+  "ui": {
+    "type": "static",
+    "entry": "ui/index.html"
+  },
+  "host": {
+    "pty": true
+  },
+  "mcp": [
+    {
+      "name": "pty",
+      "command": "host",
+      "args": []
+    }
+  ],
+  "skills": [
+    "skills/terminal/SKILL.md"
+  ],
   "xgrassChatVersionRequirement": ">=0.1.0",
-  "platforms": ["windows", "macos", "linux"]
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ]
 }

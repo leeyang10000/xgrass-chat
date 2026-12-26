@@ -475,6 +475,17 @@ export default function App() {
   // Host-level TaskPreview opened from the built-in Tasks app (board/mind map
   // clicks and worker focus). Chat cards keep their own existing previews.
   const [taskPreviewId, setTaskPreviewId] = useState<number | null>(null);
+  // Cross-built-in navigation requests validated by AppPane from trusted
+  // iframes: Library -> Knowledge import and Tasks -> Library filtered files.
+  const [knowledgeImportRequest, setKnowledgeImportRequest] = useState<{
+    artifactId: string;
+    nonce: number;
+  } | null>(null);
+  const [libraryTaskRequest, setLibraryTaskRequest] = useState<{
+    taskId: number;
+    nonce: number;
+  } | null>(null);
+  const appNavigationNonceRef = useRef(0);
   // Highest accepted focus sequence per Tasks run, keyed by the in-memory run
   // URL. Never logged or persisted; a stop/restart URL change resets it.
   const tasksFocusSeqRef = useRef(emptyTasksFocusSeqState());
@@ -1087,6 +1098,35 @@ export default function App() {
       });
     },
     [requestAppTicket],
+  );
+
+  const handleOpenKnowledgeImport = useCallback(
+    (artifactId: string) => {
+      appNavigationNonceRef.current += 1;
+      setKnowledgeImportRequest({
+        artifactId,
+        nonce: appNavigationNonceRef.current,
+      });
+      void openApp("release:knowledge").catch((failure) => {
+        setAppsActionError(
+          t("apps.openFailed", { message: appErrorMessage(failure) }),
+        );
+      });
+    },
+    [openApp, t],
+  );
+
+  const handleOpenLibraryTask = useCallback(
+    (taskId: number) => {
+      appNavigationNonceRef.current += 1;
+      setLibraryTaskRequest({ taskId, nonce: appNavigationNonceRef.current });
+      void openApp("release:library").catch((failure) => {
+        setAppsActionError(
+          t("apps.openFailed", { message: appErrorMessage(failure) }),
+        );
+      });
+    },
+    [openApp, t],
   );
 
   const launchApp = useCallback(
@@ -3081,6 +3121,10 @@ export default function App() {
             onCloseTab={closeAppTab}
             onRefresh={refreshApp}
             onOpenTaskPreview={handleOpenTaskPreview}
+            onOpenKnowledgeImport={handleOpenKnowledgeImport}
+            onOpenLibraryTask={handleOpenLibraryTask}
+            pendingKnowledgeImport={knowledgeImportRequest}
+            pendingLibraryTask={libraryTaskRequest}
           />
         ) : null}
       </div>
@@ -3133,6 +3177,10 @@ export default function App() {
           key={taskPreviewId}
           taskId={taskPreviewId}
           onClose={() => setTaskPreviewId(null)}
+          onOpenLibrary={(id) => {
+            setTaskPreviewId(null);
+            handleOpenLibraryTask(id);
+          }}
         />
       ) : null}
       </div>

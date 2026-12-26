@@ -1,22 +1,39 @@
 {
   "id": "library",
   "name": "Library",
-  "version": "0.1.1",
-  "description": "Built-in Library: shared knowledge-base documents and cross-task delivered artifacts. Workers manage documents through the existing KB tools; the library host MCP only focuses the panel.",
+  "version": "0.2.0",
+  "description": "Built-in Library: read-only delivered files for the current workspace, with source task, delivery history and previews.",
   "i18n": {
     "zh": {
       "name": "资料库",
-      "description": "内置资料库：共享知识库文档与跨任务交付的产物。Worker 通过现有知识库工具管理文档；library 宿主 MCP 仅用于聚焦面板。"
+      "description": "内置资料库：当前工作区的任务交付文件中心，支持按来源任务查看、交付历史与文件预览。"
     }
   },
   "channel": "release",
   "icon": "📚",
   "category": "system",
   "multiInstance": false,
-  "ui": { "type": "static", "entry": "ui/index.html" },
-  "host": { "library": true },
-  "mcp": [{ "name": "library", "command": "host", "args": [] }],
-  "skills": ["skills/library/SKILL.md"],
+  "ui": {
+    "type": "static",
+    "entry": "ui/index.html"
+  },
+  "host": {
+    "library": true
+  },
+  "mcp": [
+    {
+      "name": "library",
+      "command": "host",
+      "args": []
+    }
+  ],
+  "skills": [
+    "skills/library/SKILL.md"
+  ],
   "xgrassChatVersionRequirement": ">=0.1.0",
-  "platforms": ["windows", "macos", "linux"]
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ]
 }

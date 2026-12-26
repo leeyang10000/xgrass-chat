@@ -12,6 +12,7 @@ import {
   appCategories,
   appCategoryText,
   appEmojiIcon,
+  builtInAppKind,
   appExportable,
   appPlatformReducer,
   appStatusKey,
@@ -48,6 +49,8 @@ import {
   normalizeAppSplitRatio,
   parseTasksOpenPreviewPayload,
   parseTasksPreviewMessage,
+  parseOpenKnowledgeImportMessage,
+  parseOpenLibraryTaskMessage,
   pendingAppOpenForRpc,
   planAppOpen,
   positiveSafeTaskId,
@@ -175,6 +178,13 @@ test("launchpad fixture lists release and dev apps with DEV badge, search and ca
   assert.equal(appEmojiIcon("📝"), "📝");
   assert.equal(appEmojiIcon("ui/icon.png"), null);
   assert.equal(appEmojiIcon("https://example"), null);
+  assert.equal(builtInAppKind({ id: "library", builtin: true }), "library");
+  assert.equal(builtInAppKind({ id: "knowledge", builtin: true }), "knowledge");
+  assert.equal(builtInAppKind({ id: "tasks", builtin: true }), "tasks");
+  assert.equal(builtInAppKind({ id: "browser", builtin: true }), "browser");
+  assert.equal(builtInAppKind({ id: "terminal", builtin: true }), "terminal");
+  assert.equal(builtInAppKind({ id: "library", builtin: false }), null);
+  assert.equal(builtInAppKind({ id: "custom", builtin: true }), null);
 
   assert.deepEqual(normalizeAppListPayload(null), { apps: [], diagnostics: [] });
   assert.deepEqual(normalizeAppListPayload(undefined), {
@@ -1136,13 +1146,22 @@ test("tasks preview messages require selected builtin release:tasks, matching or
     }),
     null,
   );
-  const otherApp = summary("release:library", { builtin: true });
+  const otherApp = summary("release:terminal", { builtin: true });
   assert.equal(
     parseTasksPreviewMessage(event, {
       ...baseContext,
       record: { ...openRecord(otherApp), app: { ...otherApp, builtin: true } },
     }),
     null,
+  );
+  // Library may also navigate back to the same task detail.
+  const library = summary("release:library", { builtin: true });
+  assert.deepEqual(
+    parseTasksPreviewMessage(event, {
+      ...baseContext,
+      record: { ...openRecord(library), app: { ...library, builtin: true } },
+    }),
+    { taskId: 12 },
   );
   // Hidden / closed tab or missing record.
   assert.equal(
@@ -2332,6 +2351,72 @@ test("Tasks preview validation accepts the proxy iframe origin and rejects stale
       event,
       { ...baseContext, expectedOrigin: "http://127.0.0.1:45555" },
     ),
+    null,
+  );
+});
+
+
+test("library and tasks cross-app navigation messages only accept trusted apps and safe ids", () => {
+  const validate = (
+    app: ReturnType<typeof summary>,
+    data: unknown,
+  ) => {
+    const record = openRecord(app);
+    const frame = {};
+    const context = { selected: true, record, expectedSource: frame };
+    const event = { source: frame, origin: "http://127.0.0.1:4567", data };
+    return {
+      knowledge: parseOpenKnowledgeImportMessage(event, context),
+      task: parseOpenLibraryTaskMessage(event, context),
+      context,
+      event,
+    };
+  };
+  const library = summary("release:library", { builtin: true });
+  const ok = validate(library, {
+    type: "xgrass.openKnowledgeImport",
+    artifactId: "art-abc123",
+    filename: "report.md",
+    taskId: 7,
+  });
+  assert.deepEqual(ok.knowledge, {
+    artifactId: "art-abc123",
+    filename: "report.md",
+    taskId: 7,
+  });
+  assert.equal(ok.task, null);
+  // Wrong app, wrong origin, hidden tab and malformed ids reject.
+  const tasks = summary("release:tasks", { builtin: true });
+  assert.equal(
+    validate(tasks, { type: "xgrass.openKnowledgeImport", artifactId: "art-1" }).knowledge,
+    null,
+  );
+  assert.equal(
+    parseOpenKnowledgeImportMessage(
+      { ...ok.event, origin: "https://evil.example" },
+      ok.context,
+    ),
+    null,
+  );
+  assert.equal(
+    parseOpenKnowledgeImportMessage(ok.event, { ...ok.context, selected: false }),
+    null,
+  );
+  for (const artifactId of ["", "   ", "../x", "x".repeat(200), 12, null]) {
+    assert.equal(
+      validate(library, { type: "xgrass.openKnowledgeImport", artifactId }).knowledge,
+      null,
+    );
+  }
+  const taskRequest = validate(tasks, { type: "xgrass.openLibraryTask", taskId: 9 });
+  assert.equal(taskRequest.task, 9);
+  assert.equal(taskRequest.knowledge, null);
+  assert.equal(
+    validate(tasks, { type: "xgrass.openLibraryTask", taskId: "9" }).task,
+    null,
+  );
+  assert.equal(
+    validate(library, { type: "xgrass.openLibraryTask", taskId: 9 }).task,
     null,
   );
 });

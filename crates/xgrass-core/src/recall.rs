@@ -819,6 +819,175 @@ fn query(
     }))
 }
 
+/// One successfully completed task report discovered in a main session log
+/// for the current workspace. Used by the delivered-artifact catalog to
+/// backfill historical deliveries idempotently without scanning workspaces.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceReportDelivery {
+    pub delivery_id: String,
+    pub task_id: i64,
+    pub session_id: String,
+    pub title: String,
+    pub source: String,
+    pub delivered_at: i64,
+    pub files: Vec<Value>,
+}
+
+fn report_delivery(
+    session_id: &str,
+    event: &SessionEvent,
+    report: &Value,
+) -> Option<WorkspaceReportDelivery> {
+    let task_id = report
+        .get("taskId")
+        .or_else(|| report.get("task_id"))
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)?;
+    if report.get("status").and_then(Value::as_str) != Some("completed") {
+        return None;
+    }
+    let files: Vec<Value> = report
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|file| {
+            file.get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| !path.trim().is_empty())
+        })
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    let report_id = report
+        .get("reportId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    // Legacy records have no reportId. Only accept them when the completion
+    // event clearly belongs to one task and carries concrete files, and derive
+    // a stable id from the session/seq so repeated backfills stay idempotent.
+    let delivery_id = report_id
+        .clone()
+        .unwrap_or_else(|| format!("legacy-{session_id}-{}-{task_id}", event.seq));
+    let title = report
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let source = report
+        .get("task")
+        .and_then(Value::as_str)
+        .or_else(|| report.get("taskText").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let report_session = report
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(WorkspaceReportDelivery {
+        delivery_id,
+        task_id,
+        session_id: report_session,
+        title,
+        source,
+        delivered_at: event.time,
+        files,
+    })
+}
+
+/// Collect historical completed deliveries for `workspace` from all main
+/// session logs stored under `data_dir/sessions`. Only session headers whose
+/// `cwd` resolves to the same workspace are inspected. Files are not touched
+/// here; the artifact store validates and records each one.
+pub(crate) fn workspace_report_deliveries(
+    data_dir: &Path,
+    workspace: &Path,
+) -> Vec<WorkspaceReportDelivery> {
+    let store = SessionStoreConfig::new(data_dir.join("sessions"));
+    let workspace_canon = std::fs::canonicalize(workspace).ok();
+    let cwd = workspace.to_string_lossy().into_owned();
+    let project = xgrass_harness::session::project_dir(&store.root, Some(&cwd));
+    let Ok(entries) = std::fs::read_dir(&project) else {
+        return Vec::new();
+    };
+    let mut deliveries = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.zstd") {
+                continue;
+            }
+            let Ok((header, events)) = xgrass_harness::session::read_session_log_file(&path) else {
+                continue;
+            };
+            let Some(header_cwd) = header.cwd.as_deref() else {
+                continue;
+            };
+            let same_workspace = match &workspace_canon {
+                Some(canon) => std::fs::canonicalize(header_cwd)
+                    .ok()
+                    .is_some_and(|other| other == *canon),
+                None => header_cwd == cwd,
+            };
+            if !same_workspace {
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for event in &events {
+                let report = if let Some(report) = event.data.get("taskReport") {
+                    Some(report)
+                } else if event.kind == "tool/result" {
+                    event
+                        .data
+                        .get("meta")
+                        .and_then(|meta| meta.get("taskReport"))
+                } else {
+                    None
+                };
+                let Some(report) = report else {
+                    continue;
+                };
+                let Some(delivery) = report_delivery(&header.id, event, report) else {
+                    continue;
+                };
+                // tool/result copies duplicate the same reportId; without an
+                // id keep only assistant completion cards.
+                if delivery.delivery_id.starts_with("legacy-") && event.kind != "assistant/message"
+                {
+                    continue;
+                }
+                if seen.insert(delivery.delivery_id.clone()) {
+                    deliveries.push(delivery);
+                }
+            }
+        }
+    }
+    deliveries.sort_by(|left, right| {
+        left.delivered_at
+            .cmp(&right.delivered_at)
+            .then_with(|| left.delivery_id.cmp(&right.delivery_id))
+    });
+    deliveries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

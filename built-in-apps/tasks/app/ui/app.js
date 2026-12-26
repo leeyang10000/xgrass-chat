@@ -6,25 +6,28 @@
   var TEXT = {
     zh: {
       title: "任务",
+      viewList: "列表",
       viewBoard: "看板",
       viewMap: "脑图",
       viewsLabel: "视图",
-      searchPlaceholder: "搜索任务正文或子智能体名…",
+      searchPlaceholder: "搜索编号、任务内容、执行者、角色或待办…",
       searchLabel: "搜索任务",
       refresh: "刷新",
       retry: "重试",
       loading: "正在加载任务…",
       emptyTitle: "还没有任务",
-      emptyHint: "派发 worker 任务后，这里会显示跨会话的任务看板和脑图。",
+      emptyHint: "派发 worker 任务后，这里会显示跨会话的任务列表、看板和脑图。",
       noMatches: "没有匹配的任务",
-      noMatchesHint: "尝试清空搜索或使用其他关键词。",
+      noMatchesHint: "尝试清空搜索或调整筛选条件。",
       authMissing: "缺少 Tasks 访问凭据，请从启动台重新打开 Tasks。",
       authInvalid: "Tasks 访问凭据无效或已过期，请从启动台重新打开 Tasks。",
       loadFailed: "加载任务失败：{message}",
       refreshFailed: "刷新任务失败：{message}（保留上次成功数据）",
+      staleData: "连接已断开，当前数据可能已过期，正在重连…",
       columnEmpty: "暂无任务",
       colPending: "待处理",
       colRunning: "运行中",
+      colRetrying: "重试中",
       colWaiting: "等待用户",
       colInterrupted: "已中断",
       colCompleted: "已完成",
@@ -32,44 +35,73 @@
       colOther: "其他",
       statusPending: "待处理",
       statusRunning: "运行中",
-      statusWorking: "工作中",
+      statusWorking: "运行中",
       statusRetrying: "重试中",
       statusWaiting: "等待用户",
       statusInterrupted: "已中断",
       statusCompleted: "已完成",
       statusFailed: "失败",
-      statusSleeping: "休眠",
-      statusUnknown: "未知",
-      moreTodos: "还有 {count} 项",
+      statusSleeping: "未知状态",
+      statusUnknown: "未知状态",
+      statusFilterLabel: "状态",
+      statusAll: "全部状态",
+      statusActive: "进行中",
+      statusEnded: "已结束",
+      executorFilterLabel: "执行者",
+      executorAll: "全部执行者",
+      hasDeliveries: "有交付",
+      progressDone: "已完成 {completed}/{total}",
+      progressCancelled: "已取消 {count} 项",
+      progressUnknown: "未知 {count} 项",
+      progressNext: "下一步：{text}",
+      progressCurrent: "正在{text}",
+      expandAll: "展开全部 {count} 项",
+      collapse: "收起",
+      deliveryCount: "交付 {count} 个文件",
+      noDelivery: "无交付",
+      needReply: "需要你回复",
+      currentStep: "当前步骤：{text}",
+      lastStep: "最后记录：{text}",
+      resultSummary: "结果：{text}",
+      failureReason: "失败原因：{text}",
+      interruptedReason: "中断原因：{text}",
+      worker: "执行者",
+      role: "角色",
+      updated: "更新 {time}",
+      openTaskAria: "打开任务 #{id}：{text}",
       zoomIn: "放大",
       zoomOut: "缩小",
       fit: "适应视口",
       reset: "重置",
       mapHint: "拖动平移，滚轮或按钮缩放；点击任务打开详情",
-      openTaskAria: "打开任务 #{id}：{text}",
       totalTasks: "共 {total} 个任务，当前显示 {visible} 个",
+      todoColumn: "当前",
+      none: "—",
     },
     en: {
       title: "Tasks",
+      viewList: "List",
       viewBoard: "Board",
       viewMap: "Mind map",
       viewsLabel: "Views",
-      searchPlaceholder: "Search task text or sub-agent name…",
+      searchPlaceholder: "Search id, task text, worker, role or checklist…",
       searchLabel: "Search tasks",
       refresh: "Refresh",
       retry: "Retry",
       loading: "Loading tasks…",
       emptyTitle: "No tasks yet",
-      emptyHint: "After worker tasks are dispatched, their board and mind map appear here across sessions.",
+      emptyHint: "After worker tasks are dispatched, their list, board and mind map appear here across sessions.",
       noMatches: "No matching tasks",
-      noMatchesHint: "Try clearing the search or using another keyword.",
+      noMatchesHint: "Try clearing the search or adjusting filters.",
       authMissing: "Missing Tasks access capability. Reopen Tasks from the Launchpad.",
       authInvalid: "Tasks access capability is invalid or expired. Reopen Tasks from the Launchpad.",
       loadFailed: "Could not load tasks: {message}",
       refreshFailed: "Could not refresh tasks: {message} (keeping the last successful data)",
+      staleData: "Connection lost. Data may be stale while reconnecting…",
       columnEmpty: "No tasks",
       colPending: "Pending",
       colRunning: "Running",
+      colRetrying: "Retrying",
       colWaiting: "Waiting user",
       colInterrupted: "Interrupted",
       colCompleted: "Completed",
@@ -77,22 +109,48 @@
       colOther: "Other",
       statusPending: "Pending",
       statusRunning: "Running",
-      statusWorking: "Working",
+      statusWorking: "Running",
       statusRetrying: "Retrying",
       statusWaiting: "Waiting user",
       statusInterrupted: "Interrupted",
       statusCompleted: "Completed",
       statusFailed: "Failed",
-      statusSleeping: "Sleeping",
-      statusUnknown: "Unknown",
-      moreTodos: "{count} more",
+      statusSleeping: "Unknown status",
+      statusUnknown: "Unknown status",
+      statusFilterLabel: "Status",
+      statusAll: "All statuses",
+      statusActive: "Active",
+      statusEnded: "Ended",
+      executorFilterLabel: "Worker",
+      executorAll: "All workers",
+      hasDeliveries: "Has deliveries",
+      progressDone: "Completed {completed}/{total}",
+      progressCancelled: "{count} cancelled",
+      progressUnknown: "{count} unknown",
+      progressNext: "Next: {text}",
+      progressCurrent: "Working on {text}",
+      expandAll: "Show all {count} items",
+      collapse: "Collapse",
+      deliveryCount: "{count} delivered file(s)",
+      noDelivery: "No deliveries",
+      needReply: "Your reply is needed",
+      currentStep: "Current step: {text}",
+      lastStep: "Last recorded: {text}",
+      resultSummary: "Result: {text}",
+      failureReason: "Failure: {text}",
+      interruptedReason: "Interrupted: {text}",
+      worker: "Worker",
+      role: "Role",
+      updated: "Updated {time}",
+      openTaskAria: "Open task #{id}: {text}",
       zoomIn: "Zoom in",
       zoomOut: "Zoom out",
       fit: "Fit viewport",
       reset: "Reset",
       mapHint: "Drag to pan, wheel or buttons to zoom; click a task to open details",
-      openTaskAria: "Open task #{id}: {text}",
       totalTasks: "{total} tasks, {visible} shown",
+      todoColumn: "Current",
+      none: "—",
     },
   };
 
@@ -132,10 +190,13 @@
     return node;
   }
 
-  var SVG_NS = "http://www.w3.org/2000/svg";
+  function clear(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+    return node;
+  }
 
   function svgEl(tag, attrs, children) {
-    var node = document.createElementNS(SVG_NS, tag);
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
     if (attrs) {
       Object.keys(attrs).forEach(function (key) {
         var value = attrs[key];
@@ -157,16 +218,22 @@
   var MAX_ZOOM = 2.5;
 
   var state = {
-    view: "board",
+    view: "list",
     query: "",
+    statusFilter: "",
+    executorFilter: "",
+    hasDeliveries: false,
+    expanded: {},
     snapshot: null,
     hasLoaded: false,
     loading: true,
     error: "",
+    disconnected: false,
     authInvalid: false,
     authMessage: "",
     activated: false,
     parentOrigin: "",
+    pendingLibraryTask: null,
     nativeChannel: null,
     parentHandshake: null,
     zoom: 1,
@@ -190,6 +257,7 @@
     focusStopped: false,
     calibrationTimer: null,
     controllers: [],
+    listScroll: 0,
     unloaded: false,
     messageHandler: null,
   };
@@ -217,6 +285,23 @@
   function openTask(taskId) {
     if (!state.focus) return;
     state.focus.openTask(taskId);
+  }
+
+  function openLibraryForTask(taskId) {
+    try {
+      window.localStorage.setItem("xgrass.libraryPendingTask", String(taskId));
+    } catch (error) { /* storage unavailable */ }
+    var message = { type: "xgrass.openLibraryTask", taskId: taskId };
+    if (state.nativeChannel) {
+      state.nativeChannel.send(message);
+      return;
+    }
+    if (!window.parent || window.parent === window) return;
+    if (state.parentOrigin && state.activated) {
+      try { window.parent.postMessage(message, state.parentOrigin); } catch (error) { /* ignore */ }
+    } else {
+      state.pendingLibraryTask = taskId;
+    }
   }
 
   function readError(resp) {
@@ -292,9 +377,7 @@
           throw authError;
         }
         if (!resp.ok) {
-          return readError(resp).then(function (error) {
-            throw error;
-          });
+          return readError(resp).then(function (error) { throw error; });
         }
         return resp.json();
       })
@@ -344,7 +427,6 @@
     }
     var controller = trackController(new AbortController());
     state.sseController = controller;
-    var readerRef = null;
     fetch(apiBase + "/events", {
       method: "GET",
       headers: {
@@ -364,10 +446,15 @@
         if (!resp.body || typeof resp.body.getReader !== "function") {
           throw new Error("stream unavailable");
         }
-        // Subscribed successfully: reset reconnect backoff.
         state.sseBackoff = 1000;
+        if (state.disconnected) {
+          state.disconnected = false;
+          render();
+        }
+        // On reconnect, explicitly re-read the snapshot because events may
+        // have been missed while disconnected.
+        if (state.hasLoaded && state.refresher) state.refresher.kick();
         var reader = resp.body.getReader();
-        readerRef = reader;
         var decoder = new TextDecoder("utf-8");
         var parser = Lib.createSseParser(function (event) {
           if (event.event === "ready" || event.event === "changed") {
@@ -391,6 +478,10 @@
         releaseController(controller);
         if (state.sseController === controller) state.sseController = null;
         if (state.unloaded || state.sseStopped || state.authInvalid) return;
+        if (!state.disconnected) {
+          state.disconnected = true;
+          renderBanner();
+        }
         scheduleSseReconnect();
       })
       .catch(function (error) {
@@ -402,9 +493,12 @@
           handleAuthInvalid();
           return;
         }
+        if (!state.disconnected) {
+          state.disconnected = true;
+          renderBanner();
+        }
         scheduleSseReconnect();
       });
-    return readerRef;
   }
 
   // ---------------------------------------------------------------- focus
@@ -482,11 +576,19 @@
   function handleActivation(active) {
     if (state.focus) state.focus.setActive(active);
     state.activated = active;
+    if (active && state.pendingLibraryTask !== null && state.parentOrigin) {
+      var pendingTaskId = state.pendingLibraryTask;
+      state.pendingLibraryTask = null;
+      try {
+        window.parent.postMessage(
+          { type: "xgrass.openLibraryTask", taskId: pendingTaskId },
+          state.parentOrigin,
+        );
+      } catch (error) { /* ignore */ }
+    }
     if (active) {
       startCalibration();
       if (state.refresher && !state.authInvalid && access) {
-        // Immediately calibrate on every activation (including re-activation
-        // after the host hid this iframe away).
         state.error = "";
         state.refresher.kick();
       }
@@ -495,7 +597,7 @@
     }
   }
 
-  // ---------------------------------------------------------------- render
+  // ---------------------------------------------------------------- labels
 
   function statusLabel(status) {
     var key = String(status || "").trim();
@@ -510,7 +612,7 @@
       failed: "statusFailed",
       sleeping: "statusSleeping",
     };
-    return map[key] ? t(map[key]) : (key || t("statusUnknown"));
+    return map[key] ? t(map[key]) : t("statusUnknown");
   }
 
   function statusGlyph(status) {
@@ -524,7 +626,7 @@
       interrupted: "!",
       completed: "✓",
       failed: "✕",
-      sleeping: "z",
+      sleeping: "?",
     };
     return glyphs[key] || "•";
   }
@@ -533,15 +635,25 @@
     var key = String(status || "").trim();
     if (key === "completed") return "✓";
     if (key === "in_progress") return "◐";
-    if (key === "cancelled") return "–";
+    if (key === "cancelled") return "×";
     if (key === "pending") return "○";
-    return "•";
+    return "?";
+  }
+
+  function todoStatusText(status) {
+    var key = String(status || "").trim();
+    if (key === "completed") return lang === "zh" ? "已完成" : "Completed";
+    if (key === "in_progress") return lang === "zh" ? "进行中" : "In progress";
+    if (key === "cancelled") return lang === "zh" ? "已取消" : "Cancelled";
+    if (key === "pending") return lang === "zh" ? "待处理" : "Pending";
+    return lang === "zh" ? "未知状态" : "Unknown status";
   }
 
   function columnLabel(key) {
     var map = {
       pending: "colPending",
       running: "colRunning",
+      retrying: "colRetrying",
       waiting_user: "colWaiting",
       interrupted: "colInterrupted",
       completed: "colCompleted",
@@ -554,6 +666,7 @@
   function applyLabels() {
     document.title = t("title");
     byId("tasks-title").textContent = t("title");
+    byId("view-list-btn").textContent = t("viewList");
     byId("view-board-btn").textContent = t("viewBoard");
     byId("view-map-btn").textContent = t("viewMap");
     var views = document.querySelector(".tasks-views");
@@ -562,6 +675,9 @@
     search.placeholder = t("searchPlaceholder");
     search.setAttribute("aria-label", t("searchLabel"));
     byId("refresh-btn").textContent = t("refresh");
+    byId("status-filter-label").textContent = t("statusFilterLabel");
+    byId("executor-filter-label").textContent = t("executorFilterLabel");
+    byId("has-deliveries-label").textContent = t("hasDeliveries");
     byId("zoom-out-btn").title = t("zoomOut");
     byId("zoom-out-btn").setAttribute("aria-label", t("zoomOut"));
     byId("zoom-in-btn").title = t("zoomIn");
@@ -572,9 +688,52 @@
     byId("map-svg").setAttribute("aria-label", t("viewMap"));
   }
 
+  function renderFilters() {
+    var snapshot = state.snapshot || { tasks: [], subAgents: [] };
+    var counts = Lib.statusCounts(snapshot.tasks);
+    var statusOptions = [
+      ["", t("statusAll") + " (" + counts.all + ")"],
+      ["active", t("statusActive") + " (" + counts.active + ")"],
+      ["pending", t("statusPending") + " (" + (counts.pending || 0) + ")"],
+      ["running", t("statusRunning") + " (" + ((counts.running || 0)) + ")"],
+      ["retrying", t("statusRetrying") + " (" + (counts.retrying || 0) + ")"],
+      ["waiting_user", t("statusWaiting") + " (" + (counts.waiting_user || 0) + ")"],
+      ["completed", t("statusCompleted") + " (" + (counts.completed || 0) + ")"],
+      ["failed", t("statusFailed") + " (" + (counts.failed || 0) + ")"],
+      ["interrupted", t("statusInterrupted") + " (" + (counts.interrupted || 0) + ")"],
+      ["ended", t("statusEnded") + " (" + counts.ended + ")"],
+    ];
+    if (counts.other > 0) statusOptions.push(["other", t("colOther") + " (" + counts.other + ")"]);
+    var statusSelect = clear(byId("status-filter"));
+    statusOptions.forEach(function (entry) {
+      var option = el("option", { value: entry[0], text: entry[1] });
+      if (entry[0] === state.statusFilter) option.selected = true;
+      statusSelect.appendChild(option);
+    });
+    var executorSelect = clear(byId("executor-filter"));
+    var allOption = el("option", { value: "", text: t("executorAll") });
+    if (!state.executorFilter) allOption.selected = true;
+    executorSelect.appendChild(allOption);
+    var seen = {};
+    snapshot.tasks.forEach(function (task) {
+      var key = String(task.subAgentId);
+      if (seen[key]) return;
+      seen[key] = true;
+      var option = el("option", { value: key, text: Lib.subAgentName(snapshot, task) });
+      if (key === state.executorFilter) option.selected = true;
+      executorSelect.appendChild(option);
+    });
+    if (state.executorFilter && !seen[state.executorFilter]) {
+      var fallback = el("option", { value: state.executorFilter, text: state.executorFilter });
+      fallback.selected = true;
+      executorSelect.appendChild(fallback);
+    }
+    var checkbox = byId("has-deliveries");
+    checkbox.checked = state.hasDeliveries;
+  }
+
   function showStateMessage(title, detail, retry) {
-    var box = byId("state-view");
-    box.textContent = "";
+    var box = clear(byId("state-view"));
     if (title) box.appendChild(el("div", { className: "tasks-state-title", text: title }));
     if (detail) box.appendChild(el("div", { className: "tasks-state-text", text: detail }));
     if (retry) {
@@ -615,6 +774,18 @@
         text: t("retry"),
         onClick: retryLoad,
       }));
+      return;
+    }
+    if (state.disconnected && state.snapshot) {
+      banner.hidden = false;
+      banner.className = "tasks-banner tasks-banner-warn";
+      banner.appendChild(el("span", { text: t("staleData") }));
+      banner.appendChild(el("button", {
+        type: "button",
+        className: "tasks-link-btn",
+        text: t("retry"),
+        onClick: retryLoad,
+      }));
     }
   }
 
@@ -631,66 +802,222 @@
     });
   }
 
-  function buildCard(task) {
+  // ------------------------------------------------------------ task cards
+
+  function progressLine(task) {
     var todos = Array.isArray(task.todos) ? task.todos : [];
+    var progress = Lib.progressFor(todos);
     var bucket = Lib.statusBucket(task.status);
-    var taskText = typeof task.task === "string" ? task.task : "";
-    var subName = Lib.subAgentName(state.snapshot, task);
-    var card = el("button", {
-      type: "button",
-      className: "tasks-card",
-      "data-bucket": bucket,
-      "data-status": typeof task.status === "string" ? task.status : "",
-      title: taskText,
-    });
-    var status = el("span", {
-      className: "tasks-status",
-      "data-bucket": bucket,
-      "data-status": typeof task.status === "string" ? task.status : "",
-    }, [
-      el("span", { className: "tasks-status-icon", text: statusGlyph(task.status), "aria-hidden": "true" }),
-      el("span", { text: statusLabel(task.status) }),
+    var active = bucket === "running" || bucket === "retrying";
+    var parts = [];
+    if (progress.total > 0) {
+      parts.push(t("progressDone", { completed: progress.completed, total: progress.total }));
+    }
+    if (progress.cancelled > 0) {
+      parts.push(t("progressCancelled", { count: progress.cancelled }));
+    }
+    if (progress.unknown > 0) {
+      parts.push(t("progressUnknown", { count: progress.unknown }));
+    }
+    if (todos.length > 0 && active) {
+      var current = Lib.currentTodo(todos);
+      if (current && current.item && current.item.status === "in_progress") {
+        parts.push(t("progressCurrent", { text: current.item.content || "" }));
+      } else if (current && current.next) {
+        parts.push(t("progressNext", { text: current.item.content || "" }));
+      }
+    }
+    return { text: parts.join(" · "), progress: progress, active: active };
+  }
+
+  function buildProgress(task) {
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    if (todos.length === 0) return null;
+    var line = progressLine(task);
+    var progress = line.progress;
+    var fill = el("div", { className: "tasks-progress-fill" });
+    var percent = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
+    fill.style.width = percent + "%";
+    if (line.active) fill.className = "tasks-progress-fill tasks-progress-live";
+    var node = el("div", { className: "tasks-progress" }, [
+      el("span", { className: "tasks-progress-label", text: line.text }),
+      progress.total > 0 || progress.cancelled > 0 ? el("div", { className: "tasks-progress-bar" }, [fill]) : null,
     ]);
-    card.appendChild(el("div", { className: "tasks-card-head" }, [
-      el("span", { className: "tasks-id", text: "#" + String(task.id) }),
-      el("span", { className: "tasks-subagent", text: subName, title: subName }),
-      status,
-    ]));
-    card.appendChild(el("div", { className: "tasks-card-text", text: taskText, title: taskText }));
-    if (todos.length > 0) {
-      var progress = Lib.progressFor(todos);
-      var fill = el("div", { className: "tasks-progress-fill" });
-      fill.style.width = progress.total > 0
-        ? Math.round((progress.completed / progress.total) * 100) + "%"
-        : "0%";
-      card.appendChild(el("div", { className: "tasks-progress" }, [
+    if (!line.active) node.setAttribute("data-ended", "true");
+    return node;
+  }
+
+  function buildTodoList(task, compact) {
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    if (todos.length === 0) return null;
+    var key = String(task.id);
+    var expanded = Boolean(state.expanded[key]);
+    var visible = Lib.visibleTodos(todos, expanded, 3);
+    var list = el("ul", { className: "tasks-todos" });
+    visible.forEach(function (todo) {
+      if (!todo || typeof todo !== "object") return;
+      var todoStatus = typeof todo.status === "string" ? todo.status : "";
+      var content = typeof todo.content === "string" ? todo.content : "";
+      list.appendChild(el("li", { className: "tasks-todo", "data-status": todoStatus || "unknown" }, [
         el("span", {
-          className: "tasks-progress-label",
-          text: String(progress.completed) + "/" + String(progress.total),
+          className: "tasks-todo-mark",
+          text: todoGlyph(todoStatus),
+          role: "img",
+          "aria-label": todoStatusText(todoStatus),
+          title: todoStatusText(todoStatus),
         }),
-        el("div", { className: "tasks-progress-bar" }, [fill]),
+        el("span", { className: "tasks-todo-text", text: content }),
+        todoStatus === "in_progress" ? el("span", { className: "tasks-todo-current", text: t("todoColumn") }) : null,
       ]));
-      var list = el("div", { className: "tasks-todos" });
-      todos.slice(0, 3).forEach(function (todo) {
-        var todoStatus = todo && typeof todo.status === "string" ? todo.status : "pending";
-        var content = todo && typeof todo.content === "string" ? todo.content : "";
-        list.appendChild(el("div", { className: "tasks-todo", "data-status": todoStatus, title: content }, [
-          el("span", { className: "tasks-todo-mark", text: todoGlyph(todoStatus), "aria-hidden": "true" }),
-          el("span", { className: "tasks-todo-text", text: content }),
-        ]));
-      });
-      if (todos.length > 3) {
-        list.appendChild(el("div", {
-          className: "tasks-todo-more",
-          text: t("moreTodos", { count: todos.length - 3 }),
+    });
+    var wrap = el("div", { className: "tasks-card-todos" }, [list]);
+    if (todos.length > 3) {
+      wrap.appendChild(el("button", {
+        type: "button",
+        className: "tasks-link-btn tasks-expand-btn",
+        "aria-expanded": expanded ? "true" : "false",
+        text: expanded ? t("collapse") : t("expandAll", { count: todos.length }),
+        onClick: function (event) {
+          event.stopPropagation();
+          state.expanded[key] = !expanded;
+          render();
+        },
+      }));
+    }
+    return wrap;
+  }
+
+  function contentBlock(task) {
+    var bucket = Lib.statusBucket(task.status);
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    var children = [];
+    if (bucket === "waiting_user") {
+      children.push(el("div", { className: "tasks-content-highlight", text: t("needReply") }));
+    }
+    if (bucket === "running" || bucket === "retrying") {
+      var current = Lib.currentTodo(todos);
+      if (current && current.item && current.item.status === "in_progress") {
+        children.push(el("div", { className: "tasks-content-line", text: t("currentStep", { text: current.item.content || "" }) }));
+      }
+    } else if (bucket === "completed") {
+      var summary = Lib.taskSummaryLine(task);
+      if (summary) {
+        children.push(el("div", { className: "tasks-content-line", text: t("resultSummary", { text: summary }) }));
+      }
+    } else if (bucket === "failed" || bucket === "interrupted") {
+      var error = Lib.taskErrorLine(task);
+      if (error) {
+        children.push(el("div", {
+          className: "tasks-content-line tasks-content-error",
+          text: t(bucket === "failed" ? "failureReason" : "interruptedReason", { text: error }),
         }));
       }
-      card.appendChild(list);
+      var lastStep = null;
+      for (var i = todos.length - 1; i >= 0; i -= 1) {
+        if (todos[i] && typeof todos[i].content === "string" && todos[i].content.trim()) {
+          if (lastStep === null || todos[i].status === "in_progress") lastStep = todos[i];
+          if (todos[i].status === "in_progress") break;
+        }
+      }
+      if (lastStep) {
+        children.push(el("div", { className: "tasks-content-line", text: t("lastStep", { text: lastStep.content }) }));
+      }
     }
-    card.addEventListener("click", function () {
-      openTask(task.id);
+    if (children.length === 0) return null;
+    return el("div", { className: "tasks-content" }, children);
+  }
+
+  function buildTaskRow(task, compact) {
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    var bucket = Lib.statusBucket(task.status);
+    var title = Lib.taskTitle(task);
+    var taskText = typeof task.task === "string" ? task.task : "";
+    var subName = Lib.subAgentName(state.snapshot, task);
+    var roleName = Lib.className(state.snapshot, task.classId);
+    var deliveryCount = Number(task.deliveryCount || 0);
+    var card = el("article", {
+      className: compact ? "tasks-card" : "tasks-row",
+      "data-bucket": bucket,
+      "data-status": typeof task.status === "string" ? task.status : "",
+      "data-task-id": String(task.id),
     });
+    var main = el("button", {
+      type: "button",
+      className: compact ? "tasks-card-main" : "tasks-row-main",
+      title: taskText || title,
+      "aria-label": t("openTaskAria", { id: task.id, text: title || taskText }),
+      onClick: function (event) {
+        event.stopPropagation();
+        openTask(task.id);
+      },
+    }, [
+      el("div", { className: "tasks-card-head" }, [
+        compact ? null : el("span", { className: "tasks-title-text", text: title || t("none") }),
+        compact ? el("span", { className: "tasks-card-title", text: title || t("none") }) : null,
+        el("span", { className: "tasks-id", text: "#" + String(task.id) }),
+      ]),
+      el("div", { className: "tasks-card-head-2" }, [
+        el("span", {
+          className: "tasks-status",
+          "data-bucket": bucket,
+          "data-status": typeof task.status === "string" ? task.status : "",
+        }, [
+          el("span", { className: "tasks-status-icon", text: statusGlyph(task.status), "aria-hidden": "true" }),
+          el("span", { text: statusLabel(task.status) }),
+        ]),
+        taskText && taskText.trim() !== (title || "").trim()
+          ? el("span", { className: "tasks-card-text", text: Lib.truncateText(taskText, compact ? 90 : 220) })
+          : null,
+      ]),
+    ]);
+    card.appendChild(main);
+    var meta = el("div", { className: "tasks-meta" });
+    if (subName) meta.appendChild(el("span", { className: "tasks-meta-item", text: t("worker") + ": " + subName }));
+    if (roleName) meta.appendChild(el("span", { className: "tasks-meta-item", text: t("role") + ": " + roleName }));
+    if (task.updatedAt) meta.appendChild(el("span", { className: "tasks-meta-item", text: t("updated", { time: formatShortTime(task.updatedAt) }) }));
+    card.appendChild(meta);
+    var footer = el("div", { className: "tasks-card-footer" });
+    if (deliveryCount > 0) {
+      footer.appendChild(el("button", {
+        type: "button",
+        className: "tasks-delivery-btn",
+        text: t("deliveryCount", { count: deliveryCount }),
+        onClick: function (event) {
+          event.stopPropagation();
+          openLibraryForTask(task.id);
+        },
+      }));
+    }
+    var progress = buildProgress(task);
+    if (progress) footer.appendChild(progress);
+    if (footer.childNodes.length > 0) card.appendChild(footer);
+    var content = contentBlock(task);
+    if (content) card.appendChild(content);
+    var todoList = buildTodoList(task, compact);
+    if (todoList) card.appendChild(todoList);
     return card;
+  }
+
+  function formatShortTime(value) {
+    if (!value) return "";
+    var date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    try {
+      return date.toLocaleString();
+    } catch (error) {
+      return String(value);
+    }
+  }
+
+  function renderList(tasks) {
+    var list = clear(byId("task-list"));
+    if (tasks.length === 0) {
+      list.appendChild(el("div", { className: "tasks-muted tasks-empty", text: t("columnEmpty") }));
+      return;
+    }
+    tasks.forEach(function (task) {
+      list.appendChild(buildTaskRow(task, false));
+    });
   }
 
   function captureBoardScroll() {
@@ -708,7 +1035,7 @@
   function renderBoard(tasks) {
     var board = byId("board");
     var previous = captureBoardScroll();
-    board.textContent = "";
+    clear(board);
     var columns = Lib.buildBoardColumns(tasks);
     columns.forEach(function (column) {
       var body = el("div", { className: "tasks-col-body" });
@@ -716,7 +1043,7 @@
         body.appendChild(el("div", { className: "tasks-col-empty tasks-muted", text: t("columnEmpty") }));
       }
       column.tasks.forEach(function (task) {
-        body.appendChild(buildCard(task));
+        body.appendChild(buildTaskRow(task, true));
       });
       var section = el("section", {
         className: "tasks-col",
@@ -735,6 +1062,8 @@
     });
     board.scrollLeft = previous.left;
   }
+
+  // ---------------------------------------------------------------- mind map
 
   function clampZoom(value) {
     return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, value));
@@ -823,11 +1152,11 @@
     setMapPan(cx - worldX * nextZoom, cy - worldY * nextZoom, nextZoom);
   }
 
-  function renderMap() {
+  function renderMap(filteredSnapshot) {
     var svg = byId("map-svg");
-    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    clear(svg);
     state.mapGroup = null;
-    var layout = Lib.layoutMindMap(state.snapshot, state.query);
+    var layout = Lib.layoutMindMap(filteredSnapshot, "");
     state.layout = layout;
     if (!layout.nodes || layout.nodes.length === 0) return;
     var group = svgEl("g", { class: "tasks-map-viewport" });
@@ -865,12 +1194,15 @@
       }));
       var maxChars = Math.max(6, Math.floor((node.width - 18) / 7));
       var labelText = node.text || "";
-      if (isTask) labelText = "#" + String(node.id) + " " + labelText;
-      var label = Lib.truncateText(labelText, isTask ? maxChars : maxChars);
+      if (isTask) {
+        var title = node.titleText || node.text || "";
+        labelText = "#" + String(node.id) + " " + title + (node.progressText || "");
+      }
+      var label = Lib.truncateText(labelText, maxChars);
       if (isTask) {
         nodeGroup.setAttribute("aria-label", t("openTaskAria", {
           id: node.id,
-          text: Lib.truncateText(node.text || "", 60),
+          text: Lib.truncateText(node.titleText || node.text || "", 60),
         }));
         nodeGroup.addEventListener("click", function (event) {
           event.stopPropagation();
@@ -904,20 +1236,30 @@
 
   function render() {
     applyLabels();
+    renderFilters();
+    var listView = byId("list-view");
     var boardView = byId("board-view");
     var mapView = byId("map-view");
     var stateView = byId("state-view");
+    listView.hidden = true;
     boardView.hidden = true;
     mapView.hidden = true;
     stateView.hidden = true;
+    byId("view-list-btn").setAttribute("aria-selected", state.view === "list" ? "true" : "false");
     byId("view-board-btn").setAttribute("aria-selected", state.view === "board" ? "true" : "false");
     byId("view-map-btn").setAttribute("aria-selected", state.view === "map" ? "true" : "false");
     renderBanner();
 
     var snapshot = state.snapshot;
-    var filtered = snapshot ? Lib.filterSnapshot(snapshot, state.query) : null;
+    var filtered = snapshot ? Lib.filterSnapshot(snapshot, {
+      query: state.query,
+      status: state.statusFilter,
+      executor: state.executorFilter,
+      hasDeliveries: state.hasDeliveries,
+    }) : null;
+    var filteredSorted = filtered ? Object.assign({}, filtered, { tasks: Lib.sortTasksByUpdated(filtered.tasks) }) : null;
     var hasTasks = Boolean(snapshot && snapshot.tasks.length > 0);
-    var hasVisible = Boolean(filtered && filtered.tasks.length > 0);
+    var hasVisible = Boolean(filteredSorted && filteredSorted.tasks.length > 0);
     var showData = Boolean(snapshot && hasTasks && hasVisible);
 
     if (!showData) {
@@ -941,13 +1283,19 @@
       return;
     }
 
-    renderStatusBar(filtered.tasks.length);
-    if (state.view === "board") {
+    renderStatusBar(filteredSorted.tasks.length);
+    if (state.view === "list") {
+      listView.hidden = false;
+      var list = byId("task-list");
+      var previousListScroll = list.scrollTop || state.listScroll;
+      renderList(filteredSorted.tasks);
+      list.scrollTop = previousListScroll;
+    } else if (state.view === "board") {
       boardView.hidden = false;
-      renderBoard(filtered.tasks);
+      renderBoard(filteredSorted.tasks);
     } else {
       mapView.hidden = false;
-      renderMap();
+      renderMap(filteredSorted);
     }
   }
 
@@ -999,9 +1347,7 @@
       Object.keys(state.mapPointers).forEach(function (id) {
         try { svg.setPointerCapture(Number(id)); } catch (error) { /* ignore */ }
       });
-    } catch (error) {
-      /* ignore */
-    }
+    } catch (error) { /* ignore */ }
     byId("map-wrap").classList.add("tasks-dragging");
   }
 
@@ -1097,9 +1443,7 @@
     try {
       var svg = byId("map-svg");
       if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
-    } catch (error) {
-      /* ignore */
-    }
+    } catch (error) { /* ignore */ }
     var remaining = mapPointersList();
     if (remaining.length === 1) {
       state.dragJustEnded = true;
@@ -1126,8 +1470,6 @@
       var rawId = mapTaskIdAt(event);
       var taskId = Lib.taskIdFromString(rawId);
       if (taskId !== null) {
-        // Opening happens here instead of on click, because pointer capture
-        // can retarget the synthetic click to the SVG root.
         state.suppressMapClickUntil = Date.now() + 250;
         openTask(taskId);
       }
@@ -1144,7 +1486,14 @@
       origin: event.origin,
       data: event.data,
     });
-    if (!result) return;
+    if (!result) {
+      // Record the exact parent origin for display-only host navigation messages
+      // (opening the Library filtered by this task); never trust arbitrary origins.
+      if (event.source === window.parent && typeof event.origin === "string" && event.origin && event.origin !== "null") {
+        if (!state.parentOrigin) state.parentOrigin = event.origin;
+      }
+      return;
+    }
     state.parentOrigin = result.origin || "";
     handleActivation(result.active);
   }
@@ -1194,9 +1543,6 @@
     state.messageHandler = onWindowMessage;
     window.addEventListener("message", onWindowMessage);
 
-    // Android top-level WebView has no iframe parent: use the trusted native
-    // message listener bridge. Desktop/Web iframes use the exact-origin
-    // parent handshake; a top-level page without a bridge never messages itself.
     var nativeBridge = window.parent === window &&
       window.xgrassTasksNative &&
       typeof window.xgrassTasksNative.postMessage === "function"
@@ -1218,13 +1564,16 @@
           if (!window.parent || window.parent === window) return;
           try {
             window.parent.postMessage(message, targetOrigin);
-          } catch (error) {
-            /* ignore */
-          }
+          } catch (error) { /* ignore */ }
         },
       });
     }
 
+    byId("view-list-btn").addEventListener("click", function () {
+      if (state.view === "list") return;
+      state.view = "list";
+      render();
+    });
     byId("view-board-btn").addEventListener("click", function () {
       if (state.view === "board") return;
       state.view = "board";
@@ -1237,6 +1586,18 @@
     });
     byId("task-search").addEventListener("input", function (event) {
       state.query = event.target.value || "";
+      render();
+    });
+    byId("status-filter").addEventListener("change", function (event) {
+      state.statusFilter = event.target.value;
+      render();
+    });
+    byId("executor-filter").addEventListener("change", function (event) {
+      state.executorFilter = event.target.value;
+      render();
+    });
+    byId("has-deliveries").addEventListener("change", function (event) {
+      state.hasDeliveries = Boolean(event.target.checked);
       render();
     });
     byId("refresh-btn").addEventListener("click", function () {
@@ -1257,11 +1618,6 @@
     svg.addEventListener("pointermove", onMapPointerMove);
     svg.addEventListener("pointerup", endMapPointer);
     svg.addEventListener("pointercancel", endMapPointer);
-    byId("map-wrap").addEventListener("pointerdown", function (event) {
-      if (event.target === svg || event.target === svg.ownerSVGElement) {
-        /* handled by svg listener */
-      }
-    });
     window.addEventListener("resize", function () {
       if (state.view === "map" && state.layout) {
         var clamped = clampPan(state.panX, state.panY, state.zoom);
@@ -1270,6 +1626,9 @@
         applyMapTransform();
       }
     });
+    byId("task-list").addEventListener("scroll", function () {
+      state.listScroll = byId("task-list").scrollTop;
+    }, { passive: true });
 
     window.addEventListener("beforeunload", cleanup);
     window.addEventListener("pagehide", cleanup);

@@ -9,78 +9,32 @@
   <body>
     <div class="library-shell">
       <header class="library-head">
-        <div class="library-title">Library</div>
-        <nav class="library-tabs" role="tablist">
-          <button id="tab-kb" class="library-tab" type="button" role="tab" aria-selected="true" data-tab="kb"></button>
-          <button id="tab-artifacts" class="library-tab" type="button" role="tab" aria-selected="false" data-tab="artifacts"></button>
-        </nav>
+        <div id="library-title" class="library-title">Library</div>
+        <div class="library-head-spacer"></div>
+        <button id="refresh-btn" class="library-btn" type="button"></button>
       </header>
+      <div class="library-toolbar">
+        <input id="search-input" class="library-input" type="search" spellcheck="false" autocomplete="off" />
+        <select id="kind-filter" class="library-select"></select>
+        <select id="since-filter" class="library-select"></select>
+        <select id="source-filter" class="library-select"></select>
+      </div>
+      <div id="library-error" class="library-error" hidden></div>
       <main class="library-main">
-        <section id="view-kb" class="library-view" role="tabpanel">
-          <div class="library-toolbar">
-            <input id="kb-search" class="library-input" type="search" spellcheck="false" />
-            <button id="kb-search-btn" class="library-btn" type="button"></button>
-            <button id="kb-refresh-btn" class="library-btn" type="button"></button>
-          </div>
-          <div id="kb-error" class="library-error" hidden></div>
-          <div class="library-columns">
-            <div id="kb-list-col" class="library-col library-col-list">
-              <div id="kb-list" class="library-list"></div>
-              <div class="library-pager">
-                <button id="kb-prev" class="library-btn" type="button"></button>
-                <span id="kb-page" class="library-muted"></span>
-                <button id="kb-next" class="library-btn" type="button"></button>
-              </div>
-            </div>
-            <div id="kb-detail-col" class="library-col library-col-detail">
-              <button id="kb-back" class="library-btn library-back-btn" type="button"></button>
-              <div id="kb-detail" class="library-detail"></div>
-              <details class="library-box">
-                <summary id="kb-import-title"></summary>
-                <label class="library-field">
-                  <span id="kb-import-path-label"></span>
-                  <input id="kb-import-path" class="library-input" type="text" spellcheck="false" />
-                </label>
-                <label class="library-field">
-                  <span id="kb-import-name-label"></span>
-                  <input id="kb-import-name" class="library-input" type="text" spellcheck="false" />
-                </label>
-                <label class="library-field">
-                  <span id="kb-import-meta-label"></span>
-                  <textarea id="kb-import-meta" class="library-textarea" rows="3" spellcheck="false">{}</textarea>
-                </label>
-                <button id="kb-import-btn" class="library-btn library-btn-primary" type="button"></button>
-              </details>
-              <details class="library-box">
-                <summary id="kb-schema-title"></summary>
-                <p id="kb-schema-hint" class="library-muted"></p>
-                <textarea id="kb-schema" class="library-textarea" rows="5" spellcheck="false"></textarea>
-                <button id="kb-schema-save" class="library-btn" type="button"></button>
-              </details>
+        <div id="library-columns" class="library-columns">
+          <div id="list-col" class="library-col library-col-list">
+            <div id="artifact-list" class="library-list"></div>
+            <div class="library-pager">
+              <button id="prev-btn" class="library-btn" type="button"></button>
+              <span id="page-label" class="library-muted"></span>
+              <button id="next-btn" class="library-btn" type="button"></button>
             </div>
           </div>
-        </section>
-        <section id="view-artifacts" class="library-view" role="tabpanel" hidden>
-          <div class="library-toolbar">
-            <input id="art-task" class="library-input library-input-small" type="text" inputmode="numeric" spellcheck="false" />
-            <button id="art-refresh-btn" class="library-btn" type="button"></button>
+          <div id="detail-col" class="library-col library-col-detail">
+            <button id="back-btn" class="library-btn library-back-btn" type="button"></button>
+            <div id="detail-box" class="library-detail"></div>
           </div>
-          <div id="art-error" class="library-error" hidden></div>
-          <div class="library-columns">
-            <div id="art-list-col" class="library-col library-col-list">
-              <div id="art-list" class="library-list"></div>
-              <div class="library-pager">
-                <button id="art-prev" class="library-btn" type="button"></button>
-                <span id="art-page" class="library-muted"></span>
-                <button id="art-next" class="library-btn" type="button"></button>
-              </div>
-            </div>
-            <div id="art-detail-col" class="library-col library-col-detail">
-              <button id="art-back" class="library-btn library-back-btn" type="button"></button>
-              <div id="art-preview" class="library-detail"></div>
-            </div>
-          </div>
-        </section>
+        </div>
       </main>
       <div id="library-status" class="library-status" hidden></div>
     </div>

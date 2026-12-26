@@ -317,6 +317,9 @@ fn is_controlled_app_write(method: &str, path: &str) -> bool {
     if rest == "library" || rest.starts_with("library/") {
         return true;
     }
+    if rest == "knowledge" || rest.starts_with("knowledge/") {
+        return true;
+    }
     let segments: Vec<&str> = rest.split('/').collect();
     match segments.as_slice() {
         ["browser", "tabs", tab] if !tab.is_empty() => method == "DELETE",
@@ -390,7 +393,10 @@ pub fn allows_host_access_header(header: &str, method: &str, raw_target: &str) -
     }
     match parts.next() {
         Some("focus") => method == "GET" && parts.next().is_none(),
-        Some(segment) if segment == cap => parts.next().is_some(),
+        Some(segment) if segment == cap => {
+            let tail: Vec<&str> = parts.collect();
+            !tail.is_empty() && tail.iter().all(|part| !part.is_empty())
+        }
         _ => false,
     }
 }
@@ -401,6 +407,10 @@ pub fn allows_tasks_access_header(method: &str, raw_target: &str) -> bool {
 
 pub fn allows_library_access_header(method: &str, raw_target: &str) -> bool {
     allows_host_access_header("x-library-access", method, raw_target)
+}
+
+pub fn allows_knowledge_access_header(method: &str, raw_target: &str) -> bool {
+    allows_host_access_header("x-knowledge-access", method, raw_target)
 }
 
 pub fn allows_browser_access_header(method: &str, raw_target: &str) -> bool {
@@ -730,6 +740,34 @@ mod tests {
         assert!(!allows_browser_access_header(
             "GET",
             "/apps/release/browser/ui/ui/index.html"
+        ));
+        assert!(allows_knowledge_access_header(
+            "POST",
+            "/apps/release/knowledge/knowledge/uploads"
+        ));
+        assert!(allows_knowledge_access_header(
+            "GET",
+            "/apps/release/knowledge/focus"
+        ));
+        assert!(!allows_knowledge_access_header(
+            "POST",
+            "/apps/release/library/library/documents"
+        ));
+        assert!(!allows_knowledge_access_header(
+            "GET",
+            "/apps/dev/1/knowledge/knowledge/collections"
+        ));
+        assert!(is_allowed_app_request(
+            "POST",
+            "/apps/release/knowledge/knowledge/uploads/abc/complete"
+        ));
+        assert!(is_allowed_app_request(
+            "DELETE",
+            "/apps/release/knowledge/knowledge/documents/kb-1"
+        ));
+        assert!(!is_allowed_app_request(
+            "PUT",
+            "/apps/release/knowledge/ui/ui/app.js"
         ));
     }
 }

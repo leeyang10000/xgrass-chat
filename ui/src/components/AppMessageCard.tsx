@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { ExternalLink, Puzzle } from "lucide-react";
 import type { AppMessageRecord } from "../types";
-import { appEmojiIcon, appErrorMessage, isDevApp } from "../apps";
+import { appErrorMessage, isDevApp } from "../apps";
+import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
 import { Markdown } from "./Markdown";
 
@@ -22,7 +23,9 @@ export function AppMessageCard({
   const [error, setError] = useState<string | null>(null);
   const dev = message.appChannel === "dev" || isDevApp({ channel: message.appChannel });
   const body = message.markdown?.trim() ? message.markdown : message.text;
-  const glyph = appEmojiIcon(message.appIcon);
+  const appId = message.appKey.startsWith("release:")
+    ? message.appKey.slice("release:".length)
+    : "";
   const open = async () => {
     if (opening) return;
     if (!onOpenApp) {
@@ -43,7 +46,16 @@ export function AppMessageCard({
     <article className="app-message-card" data-channel={message.appChannel}>
       <header className="app-message-head">
         <span className="app-message-icon" aria-hidden="true">
-          {glyph ?? <Puzzle size={16} strokeWidth={1.75} />}
+          <BuiltInAppIcon
+            app={{
+              id: appId,
+              icon: message.appIcon,
+              builtin: Boolean(appId) && message.appChannel !== "dev",
+            }}
+            variant="tab"
+            size={16}
+            fallback={<Puzzle size={16} strokeWidth={1.75} />}
+          />
         </span>
         <span className="app-message-name" title={message.appName}>
           {message.appName}

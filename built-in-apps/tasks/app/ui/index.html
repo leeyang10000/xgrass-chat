@@ -11,7 +11,8 @@
       <header class="tasks-head">
         <div id="tasks-title" class="tasks-title">Tasks</div>
         <nav class="tasks-views" role="tablist" aria-label="Views">
-          <button id="view-board-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="true" data-view="board"></button>
+          <button id="view-list-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="true" data-view="list"></button>
+          <button id="view-board-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="false" data-view="board"></button>
           <button id="view-map-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="false" data-view="map"></button>
         </nav>
         <label class="tasks-search">
@@ -19,9 +20,26 @@
         </label>
         <button id="refresh-btn" class="tasks-btn" type="button"></button>
       </header>
+      <div class="tasks-filters" role="group">
+        <label class="tasks-filter">
+          <span id="status-filter-label" class="tasks-muted"></span>
+          <select id="status-filter" class="tasks-select"></select>
+        </label>
+        <label class="tasks-filter">
+          <span id="executor-filter-label" class="tasks-muted"></span>
+          <select id="executor-filter" class="tasks-select"></select>
+        </label>
+        <label class="tasks-check">
+          <input id="has-deliveries" type="checkbox" />
+          <span id="has-deliveries-label"></span>
+        </label>
+      </div>
       <div id="tasks-banner" class="tasks-banner" role="status" hidden></div>
       <main class="tasks-main">
-        <section id="board-view" class="tasks-view" role="tabpanel">
+        <section id="list-view" class="tasks-view tasks-list-view" role="tabpanel">
+          <div id="task-list" class="tasks-list"></div>
+        </section>
+        <section id="board-view" class="tasks-view" role="tabpanel" hidden>
           <div id="board" class="tasks-board"></div>
         </section>
         <section id="map-view" class="tasks-view tasks-map-view" role="tabpanel" hidden>

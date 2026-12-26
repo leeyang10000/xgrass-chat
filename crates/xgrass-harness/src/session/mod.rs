@@ -786,6 +786,14 @@ pub fn read_session_events(
     read_log(&path)
 }
 
+/// Read a session log by its physical path (used by history backfill which
+/// discovers project session directories without decoding their ids).
+pub fn read_session_log_file(
+    path: &Path,
+) -> Result<(SessionHeader, Vec<SessionEvent>), SessionError> {
+    read_log(path)
+}
+
 /// Rebuild the ordered surface from already-read events. Read-only: no lease
 /// is taken, so history replay can run while a turn holds the writer.
 pub fn replay_surface(events: &[SessionEvent]) -> Result<Vec<u64>, SessionError> {

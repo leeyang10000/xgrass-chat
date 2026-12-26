@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Knowledge</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="kb-shell">
+      <header class="kb-head">
+        <div id="kb-title" class="kb-title">Knowledge</div>
+        <div id="kb-breadcrumb" class="kb-breadcrumb"></div>
+        <div class="kb-head-spacer"></div>
+        <button id="kb-refresh" class="kb-btn" type="button"></button>
+      </header>
+      <div id="kb-banner" class="kb-banner" role="status" hidden></div>
+      <main class="kb-main">
+        <div id="kb-upload-panel" class="kb-upload-panel" hidden></div>
+        <section id="home-view" class="kb-view"></section>
+        <section id="collection-view" class="kb-view" hidden>
+          <div class="kb-toolbar">
+            <input id="kb-search" class="kb-input" type="search" spellcheck="false" />
+            <label class="kb-scope"><input id="kb-all-scope" type="checkbox" /><span id="kb-all-scope-label"></span></label>
+            <button id="kb-search-btn" class="kb-btn" type="button"></button>
+            <button id="kb-import-btn" class="kb-btn kb-btn-primary" type="button"></button>
+            <button id="kb-artifact-btn" class="kb-btn" type="button"></button>
+          </div>
+          <input id="kb-file-input" type="file" multiple accept=".pdf,.docx,.pptx,.md,.markdown,.txt" hidden />
+          <div id="kb-search-results" class="kb-search-results" hidden></div>
+          <div id="kb-list" class="kb-list"></div>
+          <div class="kb-pager">
+            <button id="kb-prev" class="kb-btn" type="button"></button>
+            <span id="kb-page" class="kb-muted"></span>
+            <button id="kb-next" class="kb-btn" type="button"></button>
+          </div>
+          <div id="kb-dropzone" class="kb-dropzone" hidden></div>
+          <div id="kb-artifact-panel" class="kb-panel" hidden></div>
+        </section>
+        <section id="detail-view" class="kb-view kb-detail-view" hidden>
+          <div class="kb-detail-head">
+            <button id="kb-detail-back" class="kb-btn" type="button"></button>
+            <h2 id="kb-detail-title" class="kb-detail-title"></h2>
+          </div>
+          <div id="kb-detail-actions" class="kb-detail-actions"></div>
+          <form id="kb-edit-form" class="kb-edit-form" hidden></form>
+          <div id="kb-detail-info" class="kb-detail-info"></div>
+          <div id="kb-pages-controls" class="kb-row"></div>
+          <div id="kb-pages" class="kb-pages"></div>
+        </section>
+      </main>
+      <div id="kb-status" class="kb-status" hidden></div>
+    </div>
+    <script src="lib.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

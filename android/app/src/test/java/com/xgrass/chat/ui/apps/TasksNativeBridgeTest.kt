@@ -2,7 +2,9 @@ package com.xgrass.chat.ui.apps
 
 import com.xgrass.chat.data.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TasksNativeBridgeTest {
@@ -18,5 +20,63 @@ class TasksNativeBridgeTest {
         assertNull(TasksNativeBridge.positiveInteger(raw, "taskId", Int.MAX_VALUE.toLong()))
         val rawString = Json.parseObject("""{"taskId":"7"}""")!!
         assertNull(TasksNativeBridge.positiveInteger(rawString, "taskId", Int.MAX_VALUE.toLong()))
+    }
+
+    @Test
+    fun documentUrlValidationIsScopedToTrustedTasksAndLibraryPrefixes() {
+        val origin = "https://node.example:8443"
+        assertTrue(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "$origin/apps/release/tasks/ui/ui/index.html#tasksAccess=t",
+                origin,
+                TasksNativeBridge.TASKS_PATH_PREFIX,
+            ),
+        )
+        assertTrue(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "$origin/apps/release/library/ui/ui/index.html#libraryAccess=t",
+                origin,
+                "/apps/release/library",
+            ),
+        )
+        assertTrue(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "$origin/apps/release/knowledge/ui/ui/index.html#knowledgeAccess=t",
+                origin,
+                TasksNativeBridge.KNOWLEDGE_PATH_PREFIX,
+            ),
+        )
+        assertFalse(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "$origin/apps/release/knowledge/ui/ui/index.html#knowledgeAccess=t",
+                origin,
+                "/apps/release/library",
+            ),
+        )
+        assertFalse(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "https://evil.example/apps/release/library/ui/ui/index.html",
+                origin,
+                "/apps/release/library",
+            ),
+        )
+        assertFalse(
+            TasksNativeBridge.isAllowedDocumentUrl(
+                "$origin/apps/release/library/knowledge/documents",
+                origin,
+                "/apps/release/library",
+            ),
+        )
+    }
+
+    @Test
+    fun artifactIdRejectsPathsAndOversizedValues() {
+        assertTrue(TasksNativeBridge.validArtifactId("art-abc_1.2"))
+        assertTrue(TasksNativeBridge.validArtifactId("kb:doc-1"))
+        assertFalse(TasksNativeBridge.validArtifactId(""))
+        assertFalse(TasksNativeBridge.validArtifactId("../x"))
+        assertFalse(TasksNativeBridge.validArtifactId("a/b"))
+        assertFalse(TasksNativeBridge.validArtifactId("x".repeat(161)))
+        assertFalse(TasksNativeBridge.validArtifactId("has space"))
     }
 }

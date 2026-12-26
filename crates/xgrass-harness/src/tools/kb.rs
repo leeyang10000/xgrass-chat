@@ -43,6 +43,16 @@ impl std::error::Error for KbError {}
 pub trait KbBackend: Send + Sync {
     /// Newest-first document listing.
     async fn browse(&self, offset: u64, limit: u64) -> Result<Value, KbError>;
+    /// Collection-scoped listing; default ignores the scope for old backends.
+    async fn browse_in(
+        &self,
+        collection_id: Option<String>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, KbError> {
+        let _ = collection_id;
+        self.browse(offset, limit).await
+    }
     /// Keyword FTS or metadata filtering/aggregation.
     async fn search(&self, args: Value) -> Result<Value, KbError>;
     /// Current metadata fields.
@@ -59,6 +69,15 @@ pub trait KbBackend: Send + Sync {
     async fn index_document(&self, ctx: &ToolContext, args: Value) -> Result<Value, KbError>;
     /// Remove documents by name.
     async fn remove_documents(&self, doc_names: &[String]) -> Result<Value, KbError>;
+    /// Collection-scoped removal; default forwards to the legacy call.
+    async fn remove_documents_in(
+        &self,
+        doc_names: &[String],
+        collection_id: Option<String>,
+    ) -> Result<Value, KbError> {
+        let _ = collection_id;
+        self.remove_documents(doc_names).await
+    }
 }
 
 fn success(value: Value) -> ToolOutcome {
@@ -102,6 +121,14 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, KbError> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| KbError::invalid(format!("{key} must be a non-empty string")))
+}
+
+fn arg_str_optional(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn doc_name_description() -> &'static str {
@@ -209,7 +236,8 @@ impl Tool for BrowseDocumentsTool {
                 "type": "object",
                 "properties": {
                     "offset": { "type": "integer", "minimum": 0, "description": "Zero-based pagination offset; pass `next_offset` from the previous response." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Documents per page (1-50, default 10)." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Documents per page (1-50, default 10)." },
+                    "collectionId": { "type": "string", "description": "Optional knowledge-base collection id to restrict the listing." }
                 }
             }),
         )
@@ -218,7 +246,8 @@ impl Tool for BrowseDocumentsTool {
     async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10);
-        match self.backend.browse(offset, limit).await {
+        let collection_id = arg_str_optional(&args, "collectionId");
+        match self.backend.browse_in(collection_id, offset, limit).await {
             Ok(value) => success(value),
             Err(error) => failure("browse_documents", error),
         }
@@ -236,6 +265,7 @@ impl Tool for SearchDocumentsTool {
                 "properties": {
                     "query": { "type": "string", "description": "Keywords for keyword mode. Synonyms are expanded automatically; search again with different wording if nothing matches." },
                     "mode": { "type": "string", "enum": ["keyword", "metadata"], "description": "keyword (default) searches page text; metadata filters/aggregates declared fields." },
+                    "collectionId": { "type": "string", "description": "Optional knowledge-base collection id; filtering happens before pagination." },
                     "metadata_filter": {
                         "type": "object",
                         "description": "Metadata filter for metadata mode. Supports equality, $eq/$ne/$in/$gt/$gte/$lt/$lte, and $and/$or.",
@@ -428,6 +458,7 @@ impl Tool for IndexDocumentTool {
                 "properties": {
                     "path": { "type": "string", "minLength": 1, "description": "Source file path, resolved by the sandbox filesystem; a relative path resolves against the workspace." },
                     "name": { "type": "string", "description": "Document name shown in the library; defaults to the file name. A duplicate name gets a numeric suffix." },
+                    "collectionId": { "type": "string", "description": "Optional target knowledge-base collection id; defaults to the default collection." },
                     "metadata": {
                         "type": "object",
                         "description": "Flat metadata using declared schema fields. Keys must exist in the schema and values must match their declared type.",
@@ -468,7 +499,8 @@ impl Tool for RemoveDocumentTool {
                         "minItems": 1,
                         "maxItems": 10,
                         "description": "Document names copied verbatim from browse_documents or search_documents; at most 10."
-                    }
+                    },
+                    "collectionId": { "type": "string", "description": "Optional collection id; required when the same name exists in multiple collections." }
                 },
                 "required": ["doc_names"]
             }),
@@ -498,7 +530,12 @@ impl Tool for RemoveDocumentTool {
                 KbError::invalid("doc_names must be 1-10 non-empty strings"),
             );
         }
-        match self.backend.remove_documents(&names).await {
+        let collection_id = arg_str_optional(&args, "collectionId");
+        match self
+            .backend
+            .remove_documents_in(&names, collection_id)
+            .await
+        {
             Ok(value) => success(value),
             Err(error) => failure("remove_document", error),
         }

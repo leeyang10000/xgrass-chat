@@ -145,6 +145,10 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/release/{id}/library/{*path}",
             any(library_host_release),
         )
+        .route(
+            "/apps/release/{id}/knowledge/{*path}",
+            any(knowledge_host_release),
+        )
         .route("/apps/release/{id}/tasks/board", get(tasks_board_release))
         .route("/apps/release/{id}/tasks/events", get(tasks_events_release))
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
@@ -1255,6 +1259,7 @@ fn host_route_app(
         crate::host::AccessKind::Browser => app.manifest.host.browser,
         crate::host::AccessKind::Library => app.manifest.host.library,
         crate::host::AccessKind::Tasks => app.manifest.host.tasks,
+        crate::host::AccessKind::Knowledge => app.manifest.host.knowledge,
     };
     if !declared {
         return Err(AppError::new(
@@ -1379,6 +1384,8 @@ async fn focus_release(
         crate::host::AccessKind::Library
     } else if app.manifest.host.tasks {
         crate::host::AccessKind::Tasks
+    } else if app.manifest.host.knowledge {
+        crate::host::AccessKind::Knowledge
     } else {
         return host_error_response(AppError::new(
             codes::NOT_FOUND,
@@ -2138,6 +2145,97 @@ async fn library_host_release(
         return host_error_response(AppError::new(
             codes::SERVICE_FAILED,
             "host Library bridge is not available",
+        ));
+    };
+    let body_value = if method == Method::GET || method == Method::HEAD {
+        Value::Null
+    } else {
+        let bytes = match axum::body::to_bytes(body, MAX_HOST_BODY).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return host_error_response(AppError::new(
+                    codes::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {MAX_HOST_BODY} bytes"),
+                ))
+            }
+        };
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(error) => {
+                    return host_error_response(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        format!("invalid JSON body: {error}"),
+                    ))
+                }
+            }
+        }
+    };
+    let normalized = if path.starts_with('/') {
+        path.trim_start_matches('/').to_string()
+    } else {
+        path
+    };
+    // Encode the method into the request path for core dispatch: the host
+    // contract sees `<METHOD> <path>` so GET/PUT schema can share one route.
+    // Query values are merged into body query map by core callers.
+    let request = crate::host::LibraryHostRequest {
+        path: format!("{} {}", method.as_str(), normalized),
+        query: query.into_iter().collect(),
+        body: body_value,
+    };
+    match host.handle(&app.key.as_string(), request).await {
+        Ok(value) => {
+            let mut response = (StatusCode::OK, Json(value)).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Err(error) => host_error_response(error),
+    }
+}
+
+async fn knowledge_host_release(
+    State(state): State<GatewayState>,
+    Path((id, path)): Path<(String, String)>,
+    method: Method,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Knowledge,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Knowledge,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .knowledge_host
+        .read()
+        .expect("knowledge host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Knowledge bridge is not available",
         ));
     };
     let body_value = if method == Method::GET || method == Method::HEAD {
@@ -5552,6 +5650,139 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert!(open_url.starts_with("http://127.0.0.1:"));
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct MockKnowledgeHost;
+
+    impl crate::host::AppKnowledgeHost for MockKnowledgeHost {
+        fn handle<'a>(
+            &'a self,
+            _app_key: &'a str,
+            request: crate::host::LibraryHostRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "ok": true,
+                    "path": request.path,
+                    "collectionId": request
+                        .query
+                        .iter()
+                        .find(|(name, _)| name == "collectionId")
+                        .map(|(_, value)| value.clone()),
+                    "body": request.body,
+                }))
+            })
+        }
+    }
+
+    async fn setup_builtin_knowledge() -> (Arc<AppManager>, PathBuf) {
+        let root = temp_root("host-knowledge");
+        let builtin = root.join("builtin");
+        let app = builtin.join("knowledge").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "knowledge",
+                "name": "knowledge",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "knowledge": true },
+                "mcp": [{ "name": "knowledge", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>knowledge ui</h1>").unwrap();
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        manager.attach_knowledge(Arc::new(MockKnowledgeHost));
+        let key = AppKey::release("knowledge");
+        manager.start(&key).await.unwrap();
+        (manager, root)
+    }
+
+    #[tokio::test]
+    async fn host_knowledge_routes_require_per_run_tokens_and_reject_foreign_origins() {
+        let (manager, root) = setup_builtin_knowledge().await;
+        let key = AppKey::release("knowledge");
+        let url = manager.open_record(&key).unwrap().url;
+        let token = url
+            .split('#')
+            .nth(1)
+            .and_then(|fragment| fragment.strip_prefix("knowledgeAccess="))
+            .expect("knowledge access fragment")
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!url.contains('?'), "token must be in fragment: {url}");
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let endpoint =
+            format!("http://127.0.0.1:{port}/apps/release/knowledge/knowledge/collections");
+        let response = http.get(&endpoint).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .post(&endpoint)
+            .header("x-knowledge-access", "wrong")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .post(&endpoint)
+            .header("x-knowledge-access", &token)
+            .header("content-type", "application/json")
+            .body(r#"{"name":"Work"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["path"], "POST collections");
+        assert_eq!(body["body"]["name"], "Work");
+        let response = http
+            .post(&endpoint)
+            .header("x-knowledge-access", &token)
+            .header("content-type", "application/json")
+            .header("origin", "https://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .post(&endpoint)
+            .header("x-library-access", &token)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // Restart rotates the per-run token.
+        manager.stop(&key).await.unwrap();
+        manager.start(&key).await.unwrap();
+        let response = http
+            .post(&endpoint)
+            .header("x-knowledge-access", &token)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

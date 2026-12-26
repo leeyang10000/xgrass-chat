@@ -62,15 +62,47 @@ where
 // ---------------------------------------------------------------------------
 // persisted shapes
 
+pub const DEFAULT_COLLECTION_ID: &str = "default";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    collections: Vec<CollectionRecord>,
     #[serde(default)]
     documents: Vec<DocumentRecord>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CollectionRecord {
+    id: String,
+    name: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+impl CollectionRecord {
+    fn default_collection() -> Self {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        Self {
+            id: DEFAULT_COLLECTION_ID.to_string(),
+            name: "Default".to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+}
+
+fn default_collection_id() -> String {
+    DEFAULT_COLLECTION_ID.to_string()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct DocumentRecord {
+    #[serde(default)]
     id: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     description: String,
@@ -86,6 +118,17 @@ pub(crate) struct DocumentRecord {
     /// workspace file through the Library UI. Never an absolute path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_path: Option<String>,
+    /// Personal knowledge-base collection that owns this document. Legacy
+    /// records without a field belong to the stable default collection.
+    #[serde(default = "default_collection_id")]
+    collection_id: String,
+    /// KB-relative managed copy path (`files/{doc_id}/{filename}`) saved for
+    /// uploaded/replaced/artifact documents. Never an absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_path: Option<String>,
+    /// Artifact id when this document was saved from a delivered artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_artifact_id: Option<String>,
 }
 
 fn completed_status() -> String {
@@ -155,6 +198,13 @@ pub(crate) struct IndexFileRequest {
     pub existing_id: Option<String>,
     /// Workspace-relative source path for Library UI records.
     pub source_path: Option<String>,
+    /// Target knowledge-base collection; defaults to the default collection.
+    pub collection_id: Option<String>,
+    /// KB-relative managed copy path when the indexed source is a managed
+    /// upload/replacement.
+    pub managed_path: Option<String>,
+    /// Artifact id when importing a delivered artifact.
+    pub source_artifact_id: Option<String>,
 }
 
 /// Shared on-disk KB state for one data root. Worker tools, compaction
@@ -177,7 +227,39 @@ impl KbShared {
                 format!("cannot create {}: {error}", root.display()),
             )
         })?;
-        let manifest: Manifest = read_json(&root.join("manifest.json"))?.unwrap_or_default();
+        let mut manifest: Manifest = read_json(&root.join("manifest.json"))?.unwrap_or_default();
+        if manifest.collections.is_empty() {
+            manifest
+                .collections
+                .push(CollectionRecord::default_collection());
+        }
+        if !manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id == DEFAULT_COLLECTION_ID)
+        {
+            manifest
+                .collections
+                .insert(0, CollectionRecord::default_collection());
+        }
+        let mut migrated = false;
+        for document in &mut manifest.documents {
+            if document.collection_id.trim().is_empty() {
+                document.collection_id = DEFAULT_COLLECTION_ID.to_string();
+                migrated = true;
+            }
+            if !manifest
+                .collections
+                .iter()
+                .any(|collection| collection.id == document.collection_id)
+            {
+                document.collection_id = DEFAULT_COLLECTION_ID.to_string();
+                migrated = true;
+            }
+        }
+        if migrated {
+            let _ = write_json(&root.join("manifest.json"), &manifest);
+        }
         let schema: MetadataSchema =
             read_json(&root.join("metadata_schema.json"))?.unwrap_or_default();
         let conn = Connection::open(root.join("index.db")).map_err(|error| {
@@ -311,6 +393,425 @@ impl KbService {
         self.shared.clone()
     }
 
+    // ---------------------------------------------------------- collections
+
+    /// List personal knowledge-base collections with document counts.
+    pub fn list_collections(&self) -> Result<Value, KbError> {
+        let state = self.shared.state.lock().expect("kb state lock");
+        let mut collections: Vec<Value> = state
+            .manifest
+            .collections
+            .iter()
+            .map(|collection| {
+                let count = state
+                    .manifest
+                    .documents
+                    .iter()
+                    .filter(|document| document.collection_id == collection.id)
+                    .count();
+                json!({
+                    "id": collection.id,
+                    "name": collection.name,
+                    "isDefault": collection.id == DEFAULT_COLLECTION_ID,
+                    "documentCount": count,
+                    "createdAt": collection.created_at,
+                    "updatedAt": collection.updated_at,
+                })
+            })
+            .collect();
+        collections.sort_by(|left, right| {
+            let left_default = left["isDefault"].as_bool().unwrap_or(false);
+            let right_default = right["isDefault"].as_bool().unwrap_or(false);
+            right_default
+                .cmp(&left_default)
+                .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+        });
+        Ok(json!({ "success": true, "collections": collections }))
+    }
+
+    pub fn create_collection(&self, name: &str) -> Result<Value, KbError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(KbError::invalid("collection name must be 1-80 characters"));
+        }
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        if state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.name.eq_ignore_ascii_case(name))
+        {
+            return Err(KbError::new(
+                "ALREADY_EXISTS",
+                format!("collection \"{name}\" already exists"),
+            ));
+        }
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let record = CollectionRecord {
+            id: format!("col-{}", uuid::Uuid::new_v4().simple()),
+            name: name.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        state.manifest.collections.push(record.clone());
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.collections.pop();
+            return Err(error);
+        }
+        Ok(json!({
+            "success": true,
+            "id": record.id,
+            "name": record.name,
+            "isDefault": false,
+            "documentCount": 0,
+        }))
+    }
+
+    pub fn rename_collection(&self, id: &str, name: &str) -> Result<Value, KbError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(KbError::invalid("collection name must be 1-80 characters"));
+        }
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        if state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id != id && collection.name.eq_ignore_ascii_case(name))
+        {
+            return Err(KbError::new(
+                "ALREADY_EXISTS",
+                format!("collection \"{name}\" already exists"),
+            ));
+        }
+        let Some(collection) = state
+            .manifest
+            .collections
+            .iter_mut()
+            .find(|collection| collection.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("collection {id} not found"),
+            ));
+        };
+        let previous_name = collection.name.clone();
+        let previous_updated = collection.updated_at.clone();
+        collection.name = name.to_string();
+        collection.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let result = write_json(&self.shared.root.join("manifest.json"), &state.manifest);
+        if let Err(error) = result {
+            if let Some(collection) = state
+                .manifest
+                .collections
+                .iter_mut()
+                .find(|collection| collection.id == id)
+            {
+                collection.name = previous_name;
+                collection.updated_at = previous_updated;
+            }
+            return Err(error);
+        }
+        Ok(json!({ "success": true, "id": id, "name": name }))
+    }
+
+    /// Describe what deleting one collection would affect. Non-empty
+    /// collections default to moving their documents back to the default
+    /// collection; the default collection itself is never deletable.
+    pub fn collection_impact(&self, id: &str) -> Result<Value, KbError> {
+        let state = self.shared.state.lock().expect("kb state lock");
+        let Some(collection) = state
+            .manifest
+            .collections
+            .iter()
+            .find(|collection| collection.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("collection {id} not found"),
+            ));
+        };
+        let documents: Vec<Value> = state
+            .manifest
+            .documents
+            .iter()
+            .filter(|document| document.collection_id == id)
+            .map(|document| json!({ "id": document.id, "name": document.name }))
+            .collect();
+        Ok(json!({
+            "success": true,
+            "id": collection.id,
+            "name": collection.name,
+            "isDefault": collection.id == DEFAULT_COLLECTION_ID,
+            "documentCount": documents.len(),
+            "documents": documents,
+            "defaultTargetId": DEFAULT_COLLECTION_ID,
+        }))
+    }
+
+    /// Delete a non-default collection. If it has documents, `confirm` must be
+    /// true and the documents move to `move_to` (default: default collection)
+    /// before the collection row disappears. Documents themselves, their ids
+    /// and the search index are preserved.
+    pub fn delete_collection(
+        &self,
+        id: &str,
+        move_to: Option<&str>,
+        confirm: bool,
+    ) -> Result<Value, KbError> {
+        if id == DEFAULT_COLLECTION_ID {
+            return Err(KbError::invalid("the default collection cannot be deleted"));
+        }
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        if !state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id == id)
+        {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("collection {id} not found"),
+            ));
+        }
+        let affected = state
+            .manifest
+            .documents
+            .iter()
+            .filter(|document| document.collection_id == id)
+            .count();
+        let target = move_to
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_COLLECTION_ID);
+        if target == id {
+            return Err(KbError::invalid(
+                "choose another collection to move documents into",
+            ));
+        }
+        if affected > 0 && !confirm {
+            return Err(KbError::new(
+                "CONFIRM_REQUIRED",
+                format!(
+                    "collection has {affected} document(s); confirm to move them to the target collection and delete"
+                ),
+            ));
+        }
+        if !state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id == target)
+        {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("target collection {target} not found"),
+            ));
+        }
+        let mut changed_docs: Vec<DocumentRecord> = Vec::new();
+        let restore_memory = |state: &mut State, changed: &[DocumentRecord]| {
+            for restored in changed {
+                if let Some(document) = state
+                    .manifest
+                    .documents
+                    .iter_mut()
+                    .find(|document| document.id == restored.id)
+                {
+                    *document = restored.clone();
+                }
+            }
+        };
+        for document in &mut state.manifest.documents {
+            if document.collection_id == id {
+                let old = document.clone();
+                document.collection_id = target.to_string();
+                if let Err(error) =
+                    write_json(&self.document_path(&document.id, "doc.json"), document)
+                {
+                    restore_memory(&mut state, &changed_docs);
+                    for restored in &changed_docs {
+                        let _ = write_json(&self.document_path(&restored.id, "doc.json"), restored);
+                    }
+                    return Err(error);
+                }
+                changed_docs.push(old);
+            }
+        }
+        let removed_collection = state
+            .manifest
+            .collections
+            .iter()
+            .find(|collection| collection.id == id)
+            .cloned();
+        state
+            .manifest
+            .collections
+            .retain(|collection| collection.id != id);
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            restore_memory(&mut state, &changed_docs);
+            if let Some(collection) = removed_collection {
+                state.manifest.collections.push(collection);
+            }
+            for restored in &changed_docs {
+                let _ = write_json(&self.document_path(&restored.id, "doc.json"), restored);
+            }
+            return Err(error);
+        }
+        Ok(json!({
+            "success": true,
+            "id": id,
+            "deleted": true,
+            "movedDocuments": changed_docs.len(),
+            "targetCollectionId": target,
+        }))
+    }
+
+    pub fn move_document_by_id(&self, id: &str, collection_id: &str) -> Result<Value, KbError> {
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        if !state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id == collection_id)
+        {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("collection {collection_id} not found"),
+            ));
+        }
+        let Some(index) = state
+            .manifest
+            .documents
+            .iter()
+            .position(|document| document.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("document {id} not found"),
+            ));
+        };
+        let old = state.manifest.documents[index].clone();
+        let mut record = old.clone();
+        record.collection_id = collection_id.to_string();
+        write_json(&self.document_path(id, "doc.json"), &record)?;
+        state.manifest.documents[index] = record.clone();
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents[index] = old;
+            return Err(error);
+        }
+        Ok(json!({ "success": true, "id": id, "collectionId": record.collection_id }))
+    }
+
+    pub fn rename_document_by_id(&self, id: &str, name: &str) -> Result<Value, KbError> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 240 {
+            return Err(KbError::invalid("document name must be 1-240 characters"));
+        }
+        self.edit_document_by_id(id, Some(name), None, None)
+    }
+
+    /// Edit a document's display name, description and/or metadata by id.
+    pub fn edit_document_by_id(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        metadata: Option<Value>,
+    ) -> Result<Value, KbError> {
+        let mut state = self.shared.state.lock().expect("kb state lock");
+        if let Some(metadata) = &metadata {
+            if !metadata.is_object() {
+                return Err(KbError::invalid("metadata must be an object"));
+            }
+            validate_metadata(metadata, &state.schema)?;
+        }
+        let Some(index) = state
+            .manifest
+            .documents
+            .iter()
+            .position(|document| document.id == id)
+        else {
+            return Err(KbError::new(
+                "NOT_FOUND",
+                format!("document {id} not found"),
+            ));
+        };
+        let old = state.manifest.documents[index].clone();
+        let mut record = old.clone();
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 240 {
+                return Err(KbError::invalid("document name must be 1-240 characters"));
+            }
+            if state.manifest.documents.iter().any(|document| {
+                document.id != id
+                    && document.collection_id == record.collection_id
+                    && document.name == name
+            }) {
+                return Err(KbError::new(
+                    "ALREADY_EXISTS",
+                    format!("document \"{name}\" already exists in this collection"),
+                ));
+            }
+            record.name = name.to_string();
+        }
+        if let Some(description) = description {
+            record.description = description.trim().to_string();
+        }
+        if let Some(metadata) = metadata {
+            record.metadata = metadata_object(&metadata);
+        }
+        if record.name != old.name {
+            let tree: Option<TreeNode> = read_json(&self.document_path(id, "tree.json"))?;
+            let pages: Vec<Page> =
+                read_json(&self.document_path(id, "pages.json"))?.unwrap_or_default();
+            if let Some(tree) = tree {
+                let _ = state
+                    .conn
+                    .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id]);
+                if let Err(error) = insert_fts(&state.conn, &record, &tree, &pages) {
+                    let _ = insert_fts(&state.conn, &old, &tree, &pages);
+                    return Err(error);
+                }
+            }
+        }
+        write_json(&self.document_path(id, "doc.json"), &record)?;
+        state.manifest.documents[index] = record.clone();
+        if let Err(error) = write_json(&self.shared.root.join("manifest.json"), &state.manifest) {
+            state.manifest.documents[index] = old;
+            return Err(error);
+        }
+        Ok(json!({
+            "success": true,
+            "id": record.id,
+            "name": record.name,
+            "description": record.description,
+            "collectionId": record.collection_id,
+            "metadata": record.metadata,
+        }))
+    }
+
+    /// Validate and resolve a collection id argument (empty means default).
+    fn resolve_collection_id(state: &State, requested: Option<&str>) -> Result<String, KbError> {
+        let id = requested
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_COLLECTION_ID);
+        if state
+            .manifest
+            .collections
+            .iter()
+            .any(|collection| collection.id == id)
+        {
+            Ok(id.to_string())
+        } else {
+            Err(KbError::new(
+                "NOT_FOUND",
+                format!("collection {id} not found"),
+            ))
+        }
+    }
+
     fn citations(&self) -> Arc<Mutex<CitationCatalog>> {
         self.deps
             .read()
@@ -339,8 +840,41 @@ impl KbService {
 
     /// Newest-first document listing.
     pub fn browse_documents(&self, offset: u64, limit: u64) -> Result<Value, KbError> {
+        self.browse_documents_scoped(None, offset, limit)
+    }
+
+    /// Newest-first document listing restricted to one collection.
+    pub fn browse_collection(
+        &self,
+        collection_id: &str,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, KbError> {
+        self.browse_documents_scoped(Some(collection_id), offset, limit)
+    }
+
+    fn browse_documents_scoped(
+        &self,
+        collection_id: Option<&str>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, KbError> {
         let state = self.shared.state.lock().expect("kb state lock");
-        let mut documents = state.manifest.documents.clone();
+        let collection = match collection_id {
+            Some(id) => Some(Self::resolve_collection_id(&state, Some(id))?),
+            None => None,
+        };
+        let mut documents: Vec<DocumentRecord> = state
+            .manifest
+            .documents
+            .iter()
+            .filter(|document| {
+                collection
+                    .as_deref()
+                    .is_none_or(|id| document.collection_id == id)
+            })
+            .cloned()
+            .collect();
         documents.sort_by(|left, right| {
             right
                 .created_at
@@ -359,6 +893,7 @@ impl KbService {
         let has_more = !window.is_empty() && offset + window.len() < total;
         Ok(json!({
             "success": true,
+            "collectionId": collection,
             "documents": window,
             "total": total,
             "sort": "time",
@@ -411,6 +946,14 @@ impl KbService {
             return Ok(empty_keyword_result(query));
         };
         let state = self.shared.state.lock().expect("kb state lock");
+        let collection = args
+            .get("collectionId")
+            .or_else(|| args.get("collection_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Self::resolve_collection_id(&state, Some(value)))
+            .transpose()?;
         let mut statement = state
             .conn
             .prepare(
@@ -453,6 +996,12 @@ impl KbService {
             let Some(document) = by_id.get(doc_id.as_str()) else {
                 continue;
             };
+            if collection
+                .as_deref()
+                .is_some_and(|id| document.collection_id != id)
+            {
+                continue;
+            }
             let entry = grouped.entry(doc_id.clone()).or_insert_with(|| {
                 rank.push((doc_id.clone(), score));
                 (score, Vec::new())
@@ -594,9 +1143,23 @@ impl KbService {
             })
             .unwrap_or_default();
         let state = self.shared.state.lock().expect("kb state lock");
+        let collection = args
+            .get("collectionId")
+            .or_else(|| args.get("collection_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Self::resolve_collection_id(&state, Some(value)))
+            .transpose()?;
         let aggregates = parse_aggregates(args.get("aggregates"), &state.schema)?;
         let mut documents: Vec<&DocumentRecord> = Vec::new();
         for document in &state.manifest.documents {
+            if collection
+                .as_deref()
+                .is_some_and(|id| document.collection_id != id)
+            {
+                continue;
+            }
             if matches_filter(&filter, &document.metadata)? {
                 documents.push(document);
             }
@@ -1041,6 +1604,13 @@ impl KbService {
             return Err(KbError::invalid(format!("{path} is not a file")));
         }
         let _ = kind;
+        let collection_id = args
+            .get("collectionId")
+            .or_else(|| args.get("collection_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         self.index_file(IndexFileRequest {
             absolute_path: absolute,
             requested_name,
@@ -1048,6 +1618,9 @@ impl KbService {
             cancel: ctx.cancel.clone(),
             existing_id: None,
             source_path: None,
+            collection_id,
+            managed_path: None,
+            source_artifact_id: None,
         })
         .await
     }
@@ -1072,10 +1645,11 @@ impl KbService {
         if !metadata.is_object() {
             return Err(KbError::invalid("metadata must be an object"));
         }
-        {
+        let collection_id = {
             let state = self.shared.state.lock().expect("kb state lock");
             validate_metadata(&metadata, &state.schema)?;
-        }
+            Self::resolve_collection_id(&state, request.collection_id.as_deref())?
+        };
         let requested_name = request
             .requested_name
             .clone()
@@ -1157,6 +1731,8 @@ impl KbService {
                 description,
                 &metadata,
                 request.source_path.clone(),
+                request.managed_path.clone(),
+                request.source_artifact_id.clone(),
             )?
         } else {
             self.persist_document(
@@ -1167,6 +1743,9 @@ impl KbService {
                 description,
                 &metadata,
                 request.source_path.clone(),
+                &collection_id,
+                request.managed_path.clone(),
+                request.source_artifact_id.clone(),
             )?
         };
         Ok(json!({
@@ -1242,6 +1821,9 @@ impl KbService {
             description.clone(),
             &metadata,
             None,
+            DEFAULT_COLLECTION_ID,
+            None,
+            None,
         )?;
         Ok(json!({
             "success": true,
@@ -1255,6 +1837,7 @@ impl KbService {
     }
 
     /// Write one finished tree to disk, the manifest, and the FTS index.
+    #[allow(clippy::too_many_arguments)]
     fn persist_document(
         &self,
         state: &mut State,
@@ -1264,11 +1847,14 @@ impl KbService {
         description: String,
         metadata: &Value,
         source_path: Option<String>,
+        collection_id: &str,
+        managed_path: Option<String>,
+        source_artifact_id: Option<String>,
     ) -> Result<(String, String), KbError> {
         let id = format!("kb-{}", uuid::Uuid::new_v4());
         let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let page_count = pages.len() as u32;
-        let name = unique_name(&state.manifest, requested_name);
+        let name = unique_name_in_collection(&state.manifest, requested_name, collection_id);
         let record = DocumentRecord {
             id: id.clone(),
             name: name.clone(),
@@ -1278,6 +1864,9 @@ impl KbService {
             page_count,
             metadata: metadata_object(metadata),
             source_path,
+            collection_id: collection_id.to_string(),
+            managed_path,
+            source_artifact_id,
         };
         let dir = self.shared.root.join("docs").join(&id);
         std::fs::create_dir_all(&dir).map_err(|error| {
@@ -1319,6 +1908,8 @@ impl KbService {
         description: String,
         metadata: &Value,
         source_path: Option<String>,
+        managed_path: Option<String>,
+        source_artifact_id: Option<String>,
     ) -> Result<(String, String), KbError> {
         let Some(index) = state
             .manifest
@@ -1341,6 +1932,9 @@ impl KbService {
             page_count: pages.len() as u32,
             metadata: metadata_object(metadata),
             source_path: source_path.or(existing.source_path.clone()),
+            collection_id: existing.collection_id.clone(),
+            managed_path: managed_path.or(existing.managed_path.clone()),
+            source_artifact_id: source_artifact_id.or(existing.source_artifact_id.clone()),
         };
         let docs_root = self.shared.root.join("docs");
         std::fs::create_dir_all(&docs_root).map_err(|error| {
@@ -1425,6 +2019,15 @@ impl KbService {
         if had_target {
             let _ = std::fs::remove_dir_all(&backup);
         }
+        if let Some(old_managed) = existing.managed_path.as_ref() {
+            if record.managed_path.as_deref() != Some(old_managed.as_str()) {
+                let old_path = self.shared.root.join(old_managed);
+                let _ = std::fs::remove_file(&old_path);
+                if let Some(parent) = old_path.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
         Ok((id.to_string(), record.name))
     }
 
@@ -1443,8 +2046,54 @@ impl KbService {
             "created_at": document.created_at,
             "page_count": document.page_count,
             "metadata": document.metadata,
+            "collectionId": document.collection_id,
             "source": document.source_path,
+            "managed": document.managed_path.is_some(),
+            "managedAvailable": document
+                .managed_path
+                .as_ref()
+                .is_some_and(|path| self.shared.root.join(path).is_file()),
+            "sourceArtifactId": document.source_artifact_id,
+            "sourceAvailable": document.managed_path.as_ref().is_some_and(|path| self.shared.root.join(path).is_file())
+                || document.source_path.is_some(),
         }))
+    }
+
+    /// KB-relative managed copy path for one document, when it has one.
+    pub fn managed_path_by_id(&self, id: &str) -> Result<Option<String>, KbError> {
+        let state = self.shared.state.lock().expect("kb state lock");
+        Ok(find_document_by_id(&state.manifest, id)?
+            .managed_path
+            .clone())
+    }
+
+    /// Validated absolute path of a document's managed copy inside the KB root.
+    pub fn managed_absolute_for_id(&self, id: &str) -> Result<PathBuf, KbError> {
+        let managed = self
+            .managed_path_by_id(id)?
+            .ok_or_else(|| KbError::new("SOURCE_UNAVAILABLE", "document has no managed copy"))?;
+        let path = self.shared.root.join(&managed);
+        let root_canon =
+            std::fs::canonicalize(&self.shared.root).unwrap_or_else(|_| self.shared.root.clone());
+        let canon = std::fs::canonicalize(&path).map_err(|_| {
+            KbError::new(
+                "SOURCE_UNAVAILABLE",
+                "managed copy is missing; replace the document with a new file",
+            )
+        })?;
+        if !canon.starts_with(&root_canon) {
+            return Err(KbError::new(
+                "SOURCE_UNAVAILABLE",
+                "managed copy escapes the KB root",
+            ));
+        }
+        if !canon.is_file() {
+            return Err(KbError::new(
+                "SOURCE_UNAVAILABLE",
+                "managed copy is not a regular file",
+            ));
+        }
+        Ok(canon)
     }
 
     /// Update one document's metadata by id, validating against the schema.
@@ -1515,6 +2164,13 @@ impl KbService {
             state.manifest.documents.insert(index, removed);
             return Err(error);
         }
+        if let Some(managed) = &removed.managed_path {
+            let path = self.shared.root.join(managed);
+            let _ = std::fs::remove_file(&path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
         Ok(json!({
             "success": true,
             "id": id,
@@ -1546,26 +2202,70 @@ impl KbService {
         }))
     }
 
-    /// Delete documents by name.
+    /// Delete documents by name. Legacy calls without a collection still
+    /// work; when the same name exists in more than one collection the result
+    /// is marked ambiguous instead of guessing and deleting the wrong record.
     pub fn remove_documents(&self, doc_names: &[String]) -> Result<Value, KbError> {
+        self.remove_documents_scoped(doc_names, None)
+    }
+
+    pub fn remove_documents_in(
+        &self,
+        doc_names: &[String],
+        collection_id: Option<&str>,
+    ) -> Result<Value, KbError> {
+        self.remove_documents_scoped(doc_names, collection_id)
+    }
+
+    fn remove_documents_scoped(
+        &self,
+        doc_names: &[String],
+        collection_id: Option<&str>,
+    ) -> Result<Value, KbError> {
         if doc_names.is_empty() {
             return Err(KbError::invalid("doc_names must be a non-empty array"));
         }
         let mut state = self.shared.state.lock().expect("kb state lock");
+        let scoped = match collection_id {
+            Some(id) => Some(Self::resolve_collection_id(&state, Some(id))?),
+            None => None,
+        };
         let mut results = Vec::new();
         let mut removed_ids = Vec::new();
         for name in doc_names {
-            let found = state
+            let candidates: Vec<&DocumentRecord> = state
                 .manifest
                 .documents
                 .iter()
-                .filter(|document| document.name == *name)
-                .max_by(|left, right| left.created_at.cmp(&right.created_at))
-                .map(|document| document.id.clone());
-            let Some(id) = found else {
+                .filter(|document| {
+                    document.name == *name
+                        && scoped
+                            .as_deref()
+                            .is_none_or(|id| document.collection_id == id)
+                })
+                .collect();
+            if candidates.is_empty() {
                 results.push(json!({ "doc_name": name, "status": "not_found" }));
                 continue;
-            };
+            }
+            let distinct_collections: HashSet<&str> = candidates
+                .iter()
+                .map(|document| document.collection_id.as_str())
+                .collect();
+            if distinct_collections.len() > 1 {
+                results.push(json!({
+                    "doc_name": name,
+                    "status": "ambiguous",
+                    "error": "the same name exists in multiple collections; pass collectionId",
+                    "collections": distinct_collections.into_iter().collect::<Vec<_>>(),
+                }));
+                continue;
+            }
+            let id = candidates
+                .iter()
+                .max_by(|left, right| left.created_at.cmp(&right.created_at))
+                .map(|document| document.id.clone())
+                .expect("non-empty candidates");
             let dir = self.shared.root.join("docs").join(&id);
             if let Err(error) = std::fs::remove_dir_all(&dir) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -1577,11 +2277,24 @@ impl KbService {
                     continue;
                 }
             }
-            let deleted = state
+            let _ = state
                 .conn
-                .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id])
-                .map_err(|error| KbError::new("KB_WRITE_FAILED", error.to_string()))?;
-            let _ = deleted;
+                .execute("DELETE FROM docs_fts WHERE doc_id = ?1", params![id]);
+            if let Some(document) = state
+                .manifest
+                .documents
+                .iter()
+                .find(|document| document.id == id)
+                .cloned()
+            {
+                if let Some(managed) = &document.managed_path {
+                    let path = self.shared.root.join(managed);
+                    let _ = std::fs::remove_file(&path);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+            }
             removed_ids.push(id);
             results.push(json!({ "doc_name": name, "status": "deleted" }));
         }
@@ -1747,6 +2460,15 @@ impl KbBackend for KbService {
         self.browse_documents(offset, limit)
     }
 
+    async fn browse_in(
+        &self,
+        collection_id: Option<String>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, KbError> {
+        self.browse_documents_scoped(collection_id.as_deref(), offset, limit)
+    }
+
     async fn search(&self, args: Value) -> Result<Value, KbError> {
         KbService::search(self, args)
     }
@@ -1777,6 +2499,14 @@ impl KbBackend for KbService {
 
     async fn remove_documents(&self, doc_names: &[String]) -> Result<Value, KbError> {
         KbService::remove_documents(self, doc_names)
+    }
+
+    async fn remove_documents_in(
+        &self,
+        doc_names: &[String],
+        collection_id: Option<String>,
+    ) -> Result<Value, KbError> {
+        KbService::remove_documents_in(self, doc_names, collection_id.as_deref())
     }
 }
 
@@ -1872,10 +2602,17 @@ fn completed_document(document: &DocumentRecord) -> Value {
         "created_at": document.created_at,
         "page_count": document.page_count,
         "metadata": document.metadata,
+        "collectionId": document.collection_id,
+        "managed": document.managed_path.is_some(),
     });
     if let Some(source) = &document.source_path {
         if let Some(object) = value.as_object_mut() {
             object.insert("source".into(), json!(source));
+        }
+    }
+    if let Some(artifact) = &document.source_artifact_id {
+        if let Some(object) = value.as_object_mut() {
+            object.insert("sourceArtifactId".into(), json!(artifact));
         }
     }
     value
@@ -2918,6 +3655,31 @@ fn clamp_limit(limit: u64) -> usize {
     }
 }
 
+fn unique_name_in_collection(manifest: &Manifest, requested: &str, collection_id: &str) -> String {
+    let exists = |name: &str| {
+        manifest
+            .documents
+            .iter()
+            .any(|document| document.collection_id == collection_id && document.name == name)
+    };
+    if !exists(requested) {
+        return requested.to_owned();
+    }
+    let (stem, extension) = match requested.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (requested, String::new()),
+    };
+    let mut index = 1u32;
+    loop {
+        let candidate = format!("{stem}_{index}{extension}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+#[allow(dead_code)]
 fn unique_name(manifest: &Manifest, requested: &str) -> String {
     let exists = |name: &str| {
         manifest
@@ -3403,6 +4165,9 @@ mod tests {
                 page_count: 1,
                 metadata: BTreeMap::new(),
                 source_path: None,
+                collection_id: DEFAULT_COLLECTION_ID.into(),
+                managed_path: None,
+                source_artifact_id: None,
             });
             state.manifest.documents.push(DocumentRecord {
                 id: "kb-new".into(),
@@ -3413,6 +4178,9 @@ mod tests {
                 page_count: 2,
                 metadata: BTreeMap::new(),
                 source_path: None,
+                collection_id: DEFAULT_COLLECTION_ID.into(),
+                managed_path: None,
+                source_artifact_id: None,
             });
         }
         let document = kb.get_document("legacy.md").unwrap();
@@ -3860,6 +4628,9 @@ mod tests {
                 cancel: None,
                 existing_id: Some(id.clone()),
                 source_path: None,
+                collection_id: None,
+                managed_path: None,
+                source_artifact_id: None,
             })
             .await
             .unwrap_err();
@@ -3880,6 +4651,9 @@ mod tests {
                 cancel: None,
                 existing_id: Some(id.clone()),
                 source_path: None,
+                collection_id: None,
+                managed_path: None,
+                source_artifact_id: None,
             })
             .await
             .unwrap_err();

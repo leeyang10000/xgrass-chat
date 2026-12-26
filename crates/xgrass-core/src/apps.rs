@@ -73,6 +73,8 @@ pub(crate) struct AppRuntime {
     kb_error: Option<String>,
     /// Host Library bridge attached to the manager.
     library: Arc<crate::library_host::LibraryHost>,
+    /// Host Knowledge bridge attached to the manager.
+    knowledge: Arc<crate::knowledge_host::KnowledgeHost>,
     /// Cross-task delivered artifact catalog.
     artifacts: Result<Arc<crate::artifacts::ArtifactStore>, String>,
     /// Host Browser bridge (local Chrome/Edge CDP); attached when available.
@@ -130,12 +132,17 @@ impl AppRuntime {
             None
         };
         let library = Arc::new(crate::library_host::LibraryHost::new(
+            artifacts.clone(),
+            config.workdir.clone(),
+        ));
+        manager.attach_library(library.clone());
+        let knowledge = Arc::new(crate::knowledge_host::KnowledgeHost::new(
             None,
             host_kb_error,
             artifacts.clone(),
             config.workdir.clone(),
         ));
-        manager.attach_library(library.clone());
+        manager.attach_knowledge(knowledge.clone());
         // Built-in autostart happens only after host bridges are attached; the
         // chat runtime calls `autostart` once PTY and settings are ready.
         Ok(Arc::new(Self {
@@ -147,6 +154,7 @@ impl AppRuntime {
             kb_shared,
             kb_error,
             library,
+            knowledge,
             artifacts,
             browser_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
@@ -181,11 +189,24 @@ impl AppRuntime {
         kb: Option<Arc<crate::kb::KbService>>,
         error: Option<String>,
     ) {
-        self.library.set_kb(kb, error);
+        self.knowledge.set_kb(kb, error);
+        self.library.set_artifacts(
+            self.artifact_store(),
+            self.artifact_error().map(str::to_string),
+        );
+        self.knowledge.set_artifacts(
+            self.artifact_store(),
+            self.artifact_error().map(str::to_string),
+        );
+    }
+
+    pub(crate) fn knowledge_host(&self) -> Arc<crate::knowledge_host::KnowledgeHost> {
+        self.knowledge.clone()
     }
 
     pub(crate) fn update_workdir(&self, workdir: &Path) {
         self.library.set_workdir(workdir);
+        self.knowledge.set_workdir(workdir);
     }
 
     pub(crate) fn set_browser_host(&self, host: Arc<crate::browser_host::BrowserHost>) {
@@ -208,6 +229,7 @@ impl AppRuntime {
         let existing = self.tasks_host.read().expect("tasks host lock").clone();
         if let Some(host) = existing {
             host.update_config(data_dir, workdir);
+            host.attach_artifacts(self.artifact_store());
             return;
         }
         let host = Arc::new(crate::tasks_host::TasksHost::new(
@@ -216,6 +238,7 @@ impl AppRuntime {
             workdir.to_path_buf(),
             self.events.clone(),
         ));
+        host.attach_artifacts(self.artifact_store());
         self.manager.attach_tasks(host.clone());
         *self.tasks_host.write().expect("tasks host lock") = Some(host);
     }
@@ -412,8 +435,33 @@ impl AppRuntime {
                                     manager: self.manager.clone(),
                                     app_key: capability.key.clone(),
                                     server: name.clone(),
-                                    library: self.library.clone(),
                                 });
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    false,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Knowledge) => {
+                                if !self.manager.has_knowledge_host() {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Knowledge bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                }
+                                let provider =
+                                    Arc::new(crate::knowledge_host::KnowledgeMcpProvider {
+                                        manager: self.manager.clone(),
+                                        app_key: capability.key.clone(),
+                                        server: name.clone(),
+                                        knowledge: self.knowledge.clone(),
+                                    });
                                 let tools = provider.tool_names();
                                 self.register_host_provider(
                                     &mut injection,
@@ -736,7 +784,9 @@ impl AppRuntime {
                 if host {
                     let names = match server.host_kind {
                         Some(HostKind::Pty) => pty_mcp_tool_names(&name),
-                        Some(HostKind::Library) | Some(HostKind::Tasks) => {
+                        Some(HostKind::Library)
+                        | Some(HostKind::Tasks)
+                        | Some(HostKind::Knowledge) => {
                             vec![format!("mcp__{name}__focus")]
                         }
                         Some(HostKind::Browser) => {

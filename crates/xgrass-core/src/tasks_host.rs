@@ -39,10 +39,19 @@ struct FileStamp {
     modified: Option<SystemTime>,
 }
 
+#[derive(Clone, Default)]
+struct SessionDisplay {
+    todos: Vec<Value>,
+    todos_state: String,
+    title: String,
+    summary: String,
+    error: String,
+}
+
 struct CacheEntry {
     path: PathBuf,
     stamp: Option<FileStamp>,
-    todos: Vec<Value>,
+    display: SessionDisplay,
 }
 
 struct TodoCache {
@@ -68,6 +77,7 @@ pub(crate) struct TasksHost {
     invalidate_tx: broadcast::Sender<()>,
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     parse_count: Arc<AtomicUsize>,
+    artifacts: RwLock<Option<Arc<crate::artifacts::ArtifactStore>>>,
 }
 
 impl std::fmt::Debug for TasksHost {
@@ -142,7 +152,14 @@ impl TasksHost {
             invalidate_tx,
             listener: Mutex::new(listener),
             parse_count: Arc::new(AtomicUsize::new(0)),
+            artifacts: RwLock::new(None),
         }
+    }
+
+    /// Attach the delivered-artifact catalog so snapshots can include each
+    /// task's current-workspace delivery count. Optional in unit tests.
+    pub(crate) fn attach_artifacts(&self, artifacts: Option<Arc<crate::artifacts::ArtifactStore>>) {
+        *self.artifacts.write().expect("tasks artifacts lock") = artifacts;
     }
 
     /// Configuration rebuild: update the session root/workdir and drop cached
@@ -178,14 +195,23 @@ impl TasksHost {
         let classes = self.classes.clone();
         let cache = self.cache.clone();
         let parse_count = self.parse_count.clone();
-        tokio::task::spawn_blocking(move || build_board(&classes, &config, &cache, &parse_count))
-            .await
-            .map_err(|error| {
-                AppError::new(
-                    codes::SERVICE_FAILED,
-                    format!("tasks snapshot task failed: {error}"),
-                )
-            })?
+        let artifacts = self.artifacts.read().expect("tasks artifacts lock").clone();
+        tokio::task::spawn_blocking(move || {
+            build_board(
+                &classes,
+                &config,
+                &cache,
+                &parse_count,
+                artifacts.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| {
+            AppError::new(
+                codes::SERVICE_FAILED,
+                format!("tasks snapshot task failed: {error}"),
+            )
+        })?
     }
 
     #[cfg(test)]
@@ -216,6 +242,7 @@ fn event_invalidates_tasks(event: &ChatEvent) -> bool {
                 | "question-answered"
                 | "question-unanswered"
                 | "interrupted"
+                | "retry"
                 | "message",
             ) => true,
             Some("tool-end") => {
@@ -228,7 +255,9 @@ fn event_invalidates_tasks(event: &ChatEvent) -> bool {
             }
             Some(_) => false,
         },
-        ChatEvent::SubagentSettled { .. } | ChatEvent::SubagentSummary { .. } => true,
+        ChatEvent::SubagentSettled { .. }
+        | ChatEvent::SubagentSummary { .. }
+        | ChatEvent::SubagentReport { .. } => true,
         ChatEvent::ToolEnd { tool_name, .. } => matches!(
             tool_name.as_str(),
             "dispatch_task" | "send_subagent" | "sub_agent" | "agent_class"
@@ -242,6 +271,7 @@ fn build_board(
     config: &TasksConfig,
     cache: &Arc<Mutex<TodoCache>>,
     parse_count: &Arc<AtomicUsize>,
+    artifacts: Option<&crate::artifacts::ArtifactStore>,
 ) -> Result<Value, AppError> {
     let tasks = classes
         .list_tasks(TaskFilter::default())
@@ -263,6 +293,13 @@ fn build_board(
 
     let store = SessionStoreConfig::new(config.data_dir.join("sessions"));
     let cwd = config.workdir.to_string_lossy().into_owned();
+    let delivery_counts = match artifacts {
+        Some(store) => {
+            store.backfill_workspace(&config.workdir);
+            store.counts_by_task(&config.workdir).unwrap_or_default()
+        }
+        None => HashMap::new(),
+    };
     let mut referenced_classes: BTreeMap<i64, Value> = BTreeMap::new();
     let mut referenced_subs: BTreeMap<i64, Value> = BTreeMap::new();
     let mut tasks_out = Vec::with_capacity(tasks.len());
@@ -291,21 +328,27 @@ fn build_board(
                 }),
             }
         });
-        let todos = match task.session_id.as_deref() {
+        let display = match task.session_id.as_deref() {
             Some(session_id) if !session_id.is_empty() => {
-                load_todos_cached(&store, &cwd, cache, parse_count, session_id, task.id)
+                load_session_display(&store, &cwd, cache, parse_count, session_id, task.id)
             }
-            _ => Vec::new(),
+            _ => SessionDisplay::default(),
         };
+        let delivery_count = delivery_counts.get(&task.id).copied().unwrap_or(0);
         tasks_out.push(json!({
             "id": task.id,
             "classId": task.class_id,
             "subAgentId": task.sub_agent_id,
             "task": task.task,
+            "title": display.title,
+            "summary": display.summary,
+            "error": display.error,
+            "deliveryCount": delivery_count,
             "status": task.status,
             "createdAt": task.created_at,
             "updatedAt": task.updated_at,
-            "todos": todos,
+            "todos": display.todos,
+            "todosState": if display.todos_state.is_empty() { "none" } else { display.todos_state.as_str() },
         }));
     }
 
@@ -324,14 +367,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-fn load_todos_cached(
+fn load_session_display(
     store: &SessionStoreConfig,
     cwd: &str,
     cache: &Arc<Mutex<TodoCache>>,
     parse_count: &Arc<AtomicUsize>,
     session_id: &str,
     task_id: i64,
-) -> Vec<Value> {
+) -> SessionDisplay {
     let path = log_path(store, Some(cwd), session_id);
     let session_lock = {
         let mut guard = cache.lock().expect("tasks cache lock");
@@ -349,17 +392,26 @@ fn load_todos_cached(
         let guard = cache.lock().expect("tasks cache lock");
         if let Some(entry) = guard.entries.get(session_id) {
             if entry.path == path && entry.stamp == stamp {
-                return entry.todos.clone();
+                return entry.display.clone();
             }
         }
     }
     // Never hold the cache lock (or a SQLite lock) across session file I/O.
-    let todos = match read_session_events(store, Some(cwd), session_id) {
+    // A log that cannot be read yields an empty display; callers distinguish
+    // this from an explicit clearing by keeping the real task status.
+    let display = match read_session_events(store, Some(cwd), session_id) {
         Ok((_header, events)) => {
             parse_count.fetch_add(1, Ordering::SeqCst);
-            extract_latest_todos(&events, task_id)
+            let mut display = extract_session_display(&events, task_id);
+            let (todos, todos_state) = extract_todos_with_state(&events, task_id);
+            display.todos = todos;
+            display.todos_state = todos_state.to_string();
+            display
         }
-        Err(_) => Vec::new(),
+        Err(_) => SessionDisplay {
+            todos_state: "unavailable".into(),
+            ..SessionDisplay::default()
+        },
     };
     let stamp_after = file_stamp(&path);
     {
@@ -369,18 +421,102 @@ fn load_todos_cached(
             CacheEntry {
                 path,
                 stamp: stamp_after,
-                todos: todos.clone(),
+                display: display.clone(),
             },
         );
     }
-    todos
+    display
+}
+
+/// Extract display-safe result summary, title and failure reason from a child
+/// session log. Only explicitly recorded `subagent/summary` content and
+/// concrete error events are used; nothing is inferred from task text.
+fn extract_session_display(events: &[SessionEvent], _task_id: i64) -> SessionDisplay {
+    let mut display = SessionDisplay::default();
+    if let Some(event) = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "subagent/summary")
+    {
+        if let Some(title) = event.data.get("title").and_then(Value::as_str) {
+            display.title = collapse_short(title, 120);
+        }
+        if let Some(summary) = event.data.get("summary").and_then(Value::as_str) {
+            display.summary = collapse_short(summary, 240);
+        }
+    }
+    for event in events.iter().rev() {
+        let reason = match event.kind.as_str() {
+            "turn/end" => {
+                let reason = event.data.get("reason");
+                let kind = reason
+                    .and_then(|value| value.get("kind"))
+                    .and_then(Value::as_str);
+                if !matches!(kind, Some("error") | Some("aborted")) {
+                    continue;
+                }
+                reason
+                    .and_then(|value| {
+                        value
+                            .get("error")
+                            .and_then(|error| error.get("message"))
+                            .or_else(|| value.get("message"))
+                    })
+                    .and_then(Value::as_str)
+            }
+            "error" => event
+                .data
+                .get("message")
+                .or_else(|| event.data.get("error"))
+                .and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(message) = reason.map(str::trim).filter(|text| !text.is_empty()) {
+            display.error = collapse_short(message, 240);
+            break;
+        }
+    }
+    // Only use an error while there is no recorded completion summary.
+    if !display.summary.is_empty() {
+        display.error.clear();
+    }
+    display
+}
+
+fn collapse_short(value: &str, limit: usize) -> String {
+    let mut text = value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.trim_start_matches(|ch: char| matches!(ch, '#' | '>' | '-' | '*' | ' '))
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > limit {
+        text = text
+            .chars()
+            .take(limit.saturating_sub(1))
+            .collect::<String>()
+            + "…";
+    }
+    text
 }
 
 /// Mirror `TaskPreview.tsx::latestTodos`: walk backwards for the newest
-/// executed `todo_write` whose checklist has at least one item with a string
-/// `content`. `details` is `tool/result.meta.todos`, with the legacy
-/// `todo/write` event immediately after a meta-less result as fallback.
+/// executed `todo_write` tool result. `details` is `tool/result.meta.todos`,
+/// with the legacy `todo/write` event immediately after a meta-less result as
+/// fallback. Only the latest executed result counts: an explicit empty array
+/// clears the checklist, and invalid records are reported distinctly instead
+/// of resurrecting an older checklist or pretending all steps are complete.
 pub(crate) fn extract_latest_todos(events: &[SessionEvent], task_id: i64) -> Vec<Value> {
+    extract_todos_with_state(events, task_id).0
+}
+
+fn extract_todos_with_state(events: &[SessionEvent], task_id: i64) -> (Vec<Value>, &'static str) {
     let mut call_names: HashMap<String, String> = HashMap::new();
     for event in events {
         if event.kind != "assistant/message" {
@@ -427,16 +563,28 @@ pub(crate) fn extract_latest_todos(events: &[SessionEvent], task_id: i64) -> Vec
             }
         }
         let Some(items) = raw.and_then(Value::as_array) else {
+            // A meta record without a todo array is an invalid record; keep
+            // looking at earlier valid results instead of treating it as done.
             continue;
         };
+        if items.is_empty() {
+            return (Vec::new(), "cleared");
+        }
         let mut todos = Vec::new();
+        let mut invalid = 0usize;
         for (index, item) in items.iter().enumerate() {
             let Some(object) = item.as_object() else {
+                invalid += 1;
                 continue;
             };
             let Some(content) = object.get("content").and_then(Value::as_str) else {
+                invalid += 1;
                 continue;
             };
+            if content.trim().is_empty() {
+                invalid += 1;
+                continue;
+            }
             let id = object
                 .get("id")
                 .and_then(Value::as_str)
@@ -456,10 +604,12 @@ pub(crate) fn extract_latest_todos(events: &[SessionEvent], task_id: i64) -> Vec
             }));
         }
         if !todos.is_empty() {
-            return todos;
+            let state = if invalid > 0 { "partial" } else { "ok" };
+            return (todos, state);
         }
+        return (Vec::new(), "invalid");
     }
-    Vec::new()
+    (Vec::new(), "none")
 }
 
 // ---------------------------------------------------------------------------
@@ -748,11 +898,16 @@ mod tests {
             vec![
                 "classId",
                 "createdAt",
+                "deliveryCount",
+                "error",
                 "id",
                 "status",
                 "subAgentId",
+                "summary",
                 "task",
+                "title",
                 "todos",
+                "todosState",
                 "updatedAt"
             ]
         );
@@ -850,11 +1005,11 @@ mod tests {
         assert_eq!(now_todos[1]["status"], "weird");
         // Legacy fallback uses todo/write after meta-less result.
         assert_eq!(by_id(legacy.id)["todos"][0]["content"], "legacy item");
-        // All-invalid checklist falls back to the older valid one.
-        assert_eq!(
-            by_id(empty_fallback.id)["todos"][0]["content"],
-            "valid meta"
-        );
+        // The newest executed checklist is an invalid record: report it
+        // distinctly and do not resurrect the older valid checklist as done.
+        assert_eq!(by_id(empty_fallback.id)["todos"], json!([]));
+        assert_eq!(by_id(empty_fallback.id)["todosState"], json!("invalid"));
+        assert_eq!(by_id(now.id)["todosState"], json!("partial"));
         // Missing session log yields an empty list without failing others.
         assert_eq!(by_id(bad.id)["todos"], json!([]));
         let _ = std::fs::remove_dir_all(root);
@@ -1151,6 +1306,113 @@ mod tests {
             .await
             .is_none());
         manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn explicit_clear_summary_error_and_delivery_counts_are_projected() {
+        let root = temp_root("display");
+        let (host, classes) = make_manager(&root);
+        let workdir = root.join("work");
+        let class = classes
+            .create_class("c", "", "", vec![], vec![], vec![])
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "w").unwrap();
+        let clear = classes
+            .create_task(class.id, sub.id, "clear me", None)
+            .unwrap();
+        let done = classes
+            .create_task(class.id, sub.id, "finish me", None)
+            .unwrap();
+        let failed = classes
+            .create_task(class.id, sub.id, "fail me", None)
+            .unwrap();
+        classes.set_task_session(clear.id, "s-clear").unwrap();
+        classes.set_task_session(done.id, "s-done").unwrap();
+        classes.set_task_session(failed.id, "s-fail").unwrap();
+        classes.set_task_status(done.id, "completed").unwrap();
+        classes.set_task_status(failed.id, "failed").unwrap();
+        write_child_session(
+            &root,
+            &workdir,
+            "s-clear",
+            &[
+                json!({ "kind": "meta", "todos": [{ "id": "a", "content": "old", "status": "completed" }] }),
+                json!({ "kind": "empty", "todos": [] }),
+            ],
+        );
+        let store = test_session_config(&root);
+        let header = SessionHeader::new("s-done", Some(workdir.to_string_lossy().into_owned()));
+        let mut done_session = Session::create(store.clone(), header).unwrap();
+        done_session
+            .append(
+                "subagent/summary",
+                json!({ "title": "季度总结", "summary": "## 结论\n已完成全部核对 [1]", "files": [] }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        drop(done_session);
+        let header = SessionHeader::new("s-fail", Some(workdir.to_string_lossy().into_owned()));
+        let mut fail_session = Session::create(store, header).unwrap();
+        fail_session
+            .append(
+                "turn/end",
+                json!({ "reason": { "kind": "error", "error": { "code": "TRANSPORT", "message": "network down" } } }),
+                AppendOptions::default(),
+            )
+            .unwrap();
+        drop(fail_session);
+        // Delivery counts come from the workspace artifact catalog.
+        std::fs::create_dir_all(workdir.join("tasks").join(done.id.to_string())).unwrap();
+        std::fs::write(
+            workdir
+                .join("tasks")
+                .join(done.id.to_string())
+                .join("report.md"),
+            "# x",
+        )
+        .unwrap();
+        let artifacts =
+            Arc::new(crate::artifacts::ArtifactStore::open(&root.join("data")).unwrap());
+        artifacts.record_delivery(
+            &workdir,
+            &workdir.join("tasks").join(done.id.to_string()),
+            done.id,
+            "s-done",
+            "delivery-1",
+            &[json!({ "path": workdir.join("tasks").join(done.id.to_string()).join("report.md").to_string_lossy() })],
+        );
+        host.0.attach_artifacts(Some(artifacts));
+        let board = host.0.board_snapshot().await.unwrap();
+        let by_id = |id: i64| -> Value {
+            board["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| task["id"].as_i64() == Some(id))
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(by_id(clear.id)["todos"], json!([]));
+        assert_eq!(by_id(clear.id)["todosState"], json!("cleared"));
+        assert_eq!(by_id(done.id)["title"], json!("季度总结"));
+        assert_eq!(by_id(done.id)["summary"], json!("结论 已完成全部核对 [1]"));
+        assert_eq!(by_id(done.id)["deliveryCount"], json!(1));
+        assert_eq!(by_id(failed.id)["error"], json!("network down"));
+        // A session with no readable log is distinct from an explicit clear.
+        let missing = classes
+            .create_task(class.id, sub.id, "missing", None)
+            .unwrap();
+        classes.set_task_session(missing.id, "s-missing").unwrap();
+        let board = host.0.board_snapshot().await.unwrap();
+        let missing_task = board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"].as_i64() == Some(missing.id))
+            .cloned()
+            .unwrap();
+        assert_eq!(missing_task["todosState"], json!("unavailable"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -51,13 +51,21 @@ export function TodoListPanel({ todos }: { todos: TodoItem[] }) {
   const [open, setOpen] = useState(true);
   const count = (status: TodoStatus) =>
     todos.filter((item) => item.status === status).length;
-  // Same order and separator as deepseek-harness: done, active, pending. En
-  // spaces (U+2002) because HTML collapses runs of ASCII spaces.
+  const unknownCount = todos.filter(
+    (item) =>
+      item.status !== "completed" &&
+      item.status !== "in_progress" &&
+      item.status !== "pending" &&
+      item.status !== "cancelled",
+  ).length;
+  // Same order and separator as deepseek-harness: done, active, pending,
+  // cancelled, unknown. En spaces (U+2002) because HTML collapses ASCII runs.
   const summary = (
     [
       ["completed", "todolist.completed"],
       ["in_progress", "todolist.inProgress"],
       ["pending", "todolist.pending"],
+      ["cancelled", "todolist.cancelled"],
     ] as const
   )
     .map(([status, key]) => {
@@ -65,6 +73,7 @@ export function TodoListPanel({ todos }: { todos: TodoItem[] }) {
       return n > 0 ? t(key, { count: n }) : "";
     })
     .filter(Boolean)
+    .concat(unknownCount > 0 ? [t("todolist.unknown", { count: unknownCount })] : [])
     .join("\u2002·\u2002");
 
   return (

@@ -135,6 +135,23 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+/** Drops landing on the right-hand app pane belong to the open app, not the chat composer. */
+function isAppPaneDropTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(".app-pane"));
+}
+
+function isPointInsideAppPane(position: { x: number; y: number } | null | undefined): boolean {
+  if (!position) return false;
+  const rect = document.querySelector(".app-pane")?.getBoundingClientRect();
+  if (!rect) return false;
+  return (
+    position.x >= rect.left &&
+    position.x <= rect.right &&
+    position.y >= rect.top &&
+    position.y <= rect.bottom
+  );
+}
+
 export function Composer({
   running,
   value,
@@ -264,13 +281,18 @@ export function Composer({
     const onDragEnter = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      if (isAppPaneDropTarget(event.target)) return;
       setDragDepth((depth) => depth + 1);
     };
     const onDragOver = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
       if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = blockedRef.current ? "none" : "copy";
+        event.dataTransfer.dropEffect = isAppPaneDropTarget(event.target)
+          ? "copy"
+          : blockedRef.current
+            ? "none"
+            : "copy";
       }
     };
     const onDragLeave = (event: DragEvent) => {
@@ -299,6 +321,7 @@ export function Composer({
       event.preventDefault();
       setDragDepth(0);
       htmlDropAtRef.current = Date.now();
+      if (isAppPaneDropTarget(event.target)) return;
       if (blockedRef.current) return;
       const dropped = Array.from(event.dataTransfer?.files ?? []);
       if (dropped.length > 0) addFilesRef.current(dropped);
@@ -330,7 +353,11 @@ export function Composer({
         getCurrentWebview().onDragDropEvent((event) => {
           const payload = event.payload;
           if (payload.type === "enter" || payload.type === "over") {
-            setDragDepth(1);
+            if (isPointInsideAppPane(payload.position)) {
+              setDragDepth(0);
+            } else {
+              setDragDepth(1);
+            }
             return;
           }
           if (payload.type === "leave") {
@@ -340,6 +367,7 @@ export function Composer({
           if (payload.type !== "drop") return;
           setDragDepth(0);
           if (Date.now() - htmlDropAtRef.current < 1000) return;
+          if (isPointInsideAppPane(payload.position)) return;
           if (blockedRef.current) return;
           void Promise.all(payload.paths.map((path) => fileFromPath(path)))
             .then((picked) => {

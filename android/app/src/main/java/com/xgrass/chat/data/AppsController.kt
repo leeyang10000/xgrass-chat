@@ -130,6 +130,8 @@ class AppsController(
     private var uiVisible = false
     private var pendingWorker: PendingWorkerOpen? = null
     private val seenWorkerEvents = LinkedHashSet<String>()
+    @Volatile private var pendingLibraryTaskId: Int? = null
+    @Volatile private var pendingKnowledgeArtifactId: String? = null
 
     fun refreshList() {
         val session = nodeManager.current() ?: return
@@ -258,6 +260,31 @@ class AppsController(
                 }
             }
         }
+    }
+
+    fun openLibraryForTask(taskId: Int) {
+        if (taskId <= 0) return
+        pendingLibraryTaskId = taskId
+        openApp("release:library")
+    }
+
+    fun consumePendingLibraryTask(): Int? {
+        val id = pendingLibraryTaskId
+        pendingLibraryTaskId = null
+        return id
+    }
+
+    fun openKnowledgeForArtifact(artifactId: String) {
+        val id = artifactId.trim()
+        if (id.isEmpty() || id.length > 160) return
+        pendingKnowledgeArtifactId = id
+        openApp("release:knowledge")
+    }
+
+    fun consumePendingKnowledgeArtifact(): String? {
+        val id = pendingKnowledgeArtifactId
+        pendingKnowledgeArtifactId = null
+        return id
     }
 
     /** Manual Launchpad open. Multi-instance re-opens replace the current phone view. */

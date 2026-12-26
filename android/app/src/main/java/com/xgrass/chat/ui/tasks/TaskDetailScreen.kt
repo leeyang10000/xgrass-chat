@@ -80,6 +80,7 @@ fun TaskDetailScreen(
     session: SessionInfo?,
     onBack: () -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
+    onOpenLibrary: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     BackHandler { onBack() }
@@ -166,17 +167,62 @@ fun TaskDetailScreen(
                     }
 
                     val todos = state.latestTodos
+                    val completed = todos.count { it.status == "completed" }
+                    val pendingTodos = todos.count { it.status == "pending" }
+                    val inProgress = todos.count { it.status == "in_progress" }
+                    val cancelled = todos.count { it.status == "cancelled" }
+                    val validTotal = completed + pendingTodos + inProgress
+                    val currentTodo = todos.firstOrNull { it.status == "in_progress" }
+                    if (state.status == "waiting_user") {
+                        Spacer(Modifier.height(10.dp))
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(c.surface, RoundedCornerShape(UiRadius.md))
+                                .border(UiRadius.hairline, c.amber.copy(alpha = 0.5f), RoundedCornerShape(UiRadius.md))
+                                .padding(12.dp),
+                        ) {
+                            Text("需要你回复", color = c.amber, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Spacer(Modifier.height(2.dp))
+                            Text("任务正在等待你在主对话中回答提问。", color = c.muted, fontSize = 12.sp)
+                        }
+                    }
                     Spacer(Modifier.height(14.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("任务清单", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         if (todos.isNotEmpty()) {
-                            Text("${todos.count { it.status == "completed" }}/${todos.size}", color = c.muted, fontSize = 12.sp)
+                            val parts = buildList {
+                                if (validTotal > 0) add("已完成 $completed/$validTotal")
+                                if (cancelled > 0) add("已取消 $cancelled 项")
+                                val unknown = todos.size - validTotal - cancelled
+                                if (unknown > 0) add("未知 $unknown 项")
+                            }
+                            Text(parts.joinToString(" · "), color = c.muted, fontSize = 12.sp)
                         }
                     }
                     Spacer(Modifier.height(4.dp))
                     if (todos.isEmpty()) {
                         Text("暂无任务清单", color = c.muted, style = MaterialTheme.typography.bodySmall)
                     } else {
+                        if ((state.status == "running" || state.status == "retrying") && currentTodo != null) {
+                            Text(
+                                "当前步骤：${currentTodo.content}",
+                                color = c.blue,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        } else if ((state.status == "running" || state.status == "retrying") && todos.any { it.status == "pending" }) {
+                            val next = todos.firstOrNull { it.status == "pending" }
+                            if (next != null) {
+                                Text(
+                                    "下一步：${next.content}",
+                                    color = c.muted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(bottom = 6.dp),
+                                )
+                            }
+                        }
                         TodoChecklist(todos)
                     }
 
@@ -250,11 +296,18 @@ fun TaskDetailScreen(
                                     onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path)))
                                 }
                             }
+                            Spacer(Modifier.height(10.dp))
+                            XButton("查看交付文件", onClick = onOpenLibrary, primary = false)
                         }
                     } else if (!state.live && state.status in setOf("completed", "failed", "interrupted")) {
                         Text("总结", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(4.dp))
                         Text("该任务没有记录总结或交付文件。", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(10.dp))
+                        XButton("查看交付文件", onClick = onOpenLibrary, primary = false)
+                    } else {
+                        Spacer(Modifier.height(10.dp))
+                        XButton("查看交付文件", onClick = onOpenLibrary, primary = false)
                     }
                     Spacer(Modifier.height(28.dp))
                 }

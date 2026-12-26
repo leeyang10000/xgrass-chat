@@ -1122,13 +1122,24 @@ impl SubAgentRuntime {
             if let Some(store) = self.env.apps.artifact_store() {
                 let workspace = PathBuf::from(&self.cwd);
                 let task_dir = task_workspace_dir(&workspace, task_id);
-                let (_, diagnostics) = store.record_delivery(
+                let task_source = self
+                    .classes
+                    .get_task(task_id)
+                    .map(|task| task.task)
+                    .unwrap_or_default();
+                let meta = crate::artifacts::ArtifactDeliveryMeta {
+                    title: report.title.clone(),
+                    source: task_source,
+                    delivered_at: None,
+                };
+                let (_, diagnostics) = store.record_delivery_with_meta(
                     &workspace,
                     &task_dir,
                     task_id,
                     &handle.session_id,
                     &delivery_id,
                     &report.files,
+                    &meta,
                 );
                 for diagnostic in diagnostics {
                     warn!("task {task_id} artifact index: {diagnostic}");

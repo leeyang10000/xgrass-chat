@@ -96,6 +96,29 @@ export function isBuiltinSkill(skill: Pick<SkillInfo, "source">): boolean {
   return skill.source === "builtin";
 }
 
+export type BuiltInAppKind =
+  | "library"
+  | "knowledge"
+  | "tasks"
+  | "browser"
+  | "terminal";
+
+const BUILTIN_APP_IDS: Record<string, BuiltInAppKind> = {
+  library: "library",
+  knowledge: "knowledge",
+  tasks: "tasks",
+  browser: "browser",
+  terminal: "terminal",
+};
+
+/** Vector identity for the five seeded built-in apps; third-party apps return null. */
+export function builtInAppKind(
+  app: Pick<AppSummary, "id" | "builtin"> | null | undefined,
+): BuiltInAppKind | null {
+  if (!app || app.builtin !== true) return null;
+  return BUILTIN_APP_IDS[app.id] ?? null;
+}
+
 /** Short emoji/glyph from a manifest `icon`; paths and URLs are rejected. */
 export function appEmojiIcon(icon: string | null | undefined): string | null {
   const trimmed = icon?.trim();
@@ -1230,7 +1253,11 @@ export function clearAppActivity(
 }
 
 export const TASKS_APP_KEY = "release:tasks";
+export const LIBRARY_APP_KEY = "release:library";
+export const KNOWLEDGE_APP_KEY = "release:knowledge";
 export const BROWSER_APP_KEY = "release:browser";
+export const OPEN_KNOWLEDGE_IMPORT_MESSAGE = "xgrass.openKnowledgeImport";
+export const OPEN_LIBRARY_TASK_MESSAGE = "xgrass.openLibraryTask";
 export const TASKS_ACTIVE_MESSAGE = "xgrass.tasksActive";
 export const TASKS_OPEN_PREVIEW_MESSAGE = "xgrass.openTaskPreview";
 export const APP_VISIBILITY_MESSAGE = "xgrass.app.visibility";
@@ -1540,7 +1567,9 @@ export function parseTasksPreviewMessage(
   const record = context.record;
   if (!record || !record.app) return null;
   if (record.app.builtin !== true) return null;
-  if (record.app.key !== TASKS_APP_KEY) return null;
+  if (record.app.key !== TASKS_APP_KEY && record.app.key !== LIBRARY_APP_KEY) {
+    return null;
+  }
   if (!context.expectedSource || event.source !== context.expectedSource) {
     return null;
   }
@@ -1556,6 +1585,68 @@ export function parseTasksPreviewMessage(
 
 /** Alias with the vocabulary used by callers/tests. */
 export const validateTasksPreviewMessage = parseTasksPreviewMessage;
+
+export interface OpenKnowledgeImportPayload {
+  artifactId: string;
+  filename: string;
+  taskId?: number;
+}
+
+/** Strict validation for Library -> host "save to Knowledge" requests. */
+export function parseOpenKnowledgeImportMessage(
+  event: TasksPreviewMessageEvent | null | undefined,
+  context: TasksPreviewMessageContext | null | undefined,
+): OpenKnowledgeImportPayload | null {
+  if (!event || typeof event !== "object" || !context) return null;
+  if (context.selected !== true) return null;
+  const record = context.record;
+  if (!record || !record.app) return null;
+  if (record.app.builtin !== true || record.app.key !== LIBRARY_APP_KEY) return null;
+  if (!context.expectedSource || event.source !== context.expectedSource) return null;
+  const origin =
+    context.expectedOrigin !== undefined
+      ? context.expectedOrigin
+      : gatewayOriginFromUrl(record.url);
+  if (!origin || typeof event.origin !== "string" || event.origin !== origin) {
+    return null;
+  }
+  const data = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const payload = data as Record<string, unknown>;
+  if (payload.type !== OPEN_KNOWLEDGE_IMPORT_MESSAGE) return null;
+  if (typeof payload.artifactId !== "string") return null;
+  const artifactId = payload.artifactId.trim();
+  if (!artifactId || artifactId.length > 160) return null;
+  if (!/^[A-Za-z0-9._:-]+$/.test(artifactId)) return null;
+  const filename = typeof payload.filename === "string" ? payload.filename.slice(0, 240) : "";
+  const taskId = positiveSafeTaskId(payload.taskId);
+  return taskId === null
+    ? { artifactId, filename }
+    : { artifactId, filename, taskId };
+}
+
+/** Strict validation for Tasks -> host "view delivered files" requests. */
+export function parseOpenLibraryTaskMessage(
+  event: TasksPreviewMessageEvent | null | undefined,
+  context: TasksPreviewMessageContext | null | undefined,
+): number | null {
+  if (!event || typeof event !== "object" || !context) return null;
+  if (context.selected !== true) return null;
+  const record = context.record;
+  if (!record || !record.app) return null;
+  if (record.app.builtin !== true || record.app.key !== TASKS_APP_KEY) return null;
+  if (!context.expectedSource || event.source !== context.expectedSource) return null;
+  const origin =
+    context.expectedOrigin !== undefined
+      ? context.expectedOrigin
+      : gatewayOriginFromUrl(record.url);
+  if (!origin || typeof event.origin !== "string" || event.origin !== origin) return null;
+  const data = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const payload = data as Record<string, unknown>;
+  if (payload.type !== OPEN_LIBRARY_TASK_MESSAGE) return null;
+  return positiveSafeTaskId(payload.taskId);
+}
 
 export interface TasksFocusSeqState {
   /** Remembered in host memory only to detect a new app run; never printed. */

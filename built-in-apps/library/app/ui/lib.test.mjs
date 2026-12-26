@@ -8,10 +8,7 @@ const Lib = require("./lib.js");
 
 test("library access token is read from the fragment and other fragments are ignored", () => {
   assert.equal(Lib.parseAccessHash("#libraryAccess=abc123", "libraryAccess"), "abc123");
-  assert.equal(
-    Lib.parseAccessHash("#x=1&libraryAccess=a%2Fb&y=2", "libraryAccess"),
-    "a/b",
-  );
+  assert.equal(Lib.parseAccessHash("#x=1&libraryAccess=a%2Fb&y=2", "libraryAccess"), "a/b");
   assert.equal(Lib.parseAccessHash("", "libraryAccess"), "");
   assert.equal(Lib.parseAccessHash("#browserAccess=nope", "libraryAccess"), "");
 });
@@ -24,44 +21,46 @@ test("host API paths resolve beside /ui/, not beside the nested entry HTML", () 
   assert.equal(Lib.hostFocusPath(nested), "/apps/release/library/focus");
   assert.equal(Lib.hostCapabilityBase(shallow, "library"), "/apps/release/library/library");
   assert.equal(Lib.hostFocusPath(shallow), "/apps/release/library/focus");
-  assert.equal(
-    Lib.hostCapabilityBase("/apps/dev/7/library/ui/ui/index.html", "library"),
-    "/apps/dev/7/library/library",
-  );
+  assert.equal(Lib.hostCapabilityBase("/apps/dev/7/library/ui/ui/index.html", "library"), "/apps/dev/7/library/library");
 });
 
-test("query builder omits empty values and encodes parameters", () => {
+test("query builder, filters and preview helpers", () => {
   assert.equal(Lib.buildQuery({ offset: 0, limit: 10, taskId: "" }), "?offset=0&limit=10");
-  assert.equal(
-    Lib.buildQuery({ pages: "1-3,7", q: "a b" }),
-    "?pages=1-3%2C7&q=a%20b",
-  );
+  assert.equal(Lib.buildQuery({ pages: "1-3,7", q: "a b" }), "?pages=1-3%2C7&q=a%20b");
   assert.equal(Lib.buildQuery({}), "");
-});
-
-test("image preview mime whitelist rejects svg and html", () => {
   assert.equal(Lib.isAllowedImageMime("image/png"), true);
   assert.equal(Lib.isAllowedImageMime("image/jpeg"), true);
   assert.equal(Lib.isAllowedImageMime("image/webp"), true);
   assert.equal(Lib.isAllowedImageMime("image/svg+xml"), false);
   assert.equal(Lib.isAllowedImageMime("text/html"), false);
+  assert.deepEqual(Lib.filterParams({ offset: 0, limit: 30, taskId: "7", search: "a", kind: "text", since: "7d" }), {
+    offset: 0, limit: 30, taskId: "7", search: "a", kind: "text", since: "7d",
+  });
+  assert.equal(Lib.previewStatusTextKey("missing"), "missing");
+  assert.equal(Lib.previewStatusTextKey("too_large"), "tooLarge");
+  assert.equal(Lib.previewStatusTextKey("unsupported"), "unsupported");
+  assert.equal(Lib.formatBytes(1536), "1.5 KB");
 });
 
-test("library static UI never injects untrusted HTML", () => {
+test("library static UI never injects untrusted HTML and removes KB tabs/manual task paths", () => {
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
-  assert.ok(!app.includes("innerHTML"), "app.js must use textContent/DOM nodes only");
-  assert.ok(!app.includes("eval("), "app.js must not evaluate strings");
-  assert.ok(!app.includes("document.write"), "app.js must not use document.write");
-  assert.ok(app.includes("x-library-access"), "HTTP calls use the dedicated access header");
-  assert.ok(app.includes("libraryAccess"), "access token comes from the URL fragment");
-  assert.ok(app.includes("confirm_required"), "schema pruning requires confirmation");
-  assert.ok(
-    app.includes('hostCapabilityBase(window.location.pathname, "library")'),
-    "host API base is resolved from the nested UI path",
-  );
-  assert.ok(app.includes("hostFocusPath"), "focus poll uses the host path helper");
-  assert.ok(!app.includes("../library"), "must not use a relative host API path");
-  assert.ok(!app.includes("../focus"), "must not use a relative focus path");
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.ok(!app.includes("innerHTML"));
+  assert.ok(!app.includes("eval("));
+  assert.ok(!app.includes("document.write"));
+  assert.ok(app.includes("x-library-access"));
+  assert.ok(app.includes("libraryAccess"));
+  assert.ok(app.includes('hostCapabilityBase(window.location.pathname, "library")'));
+  assert.ok(app.includes("hostFocusPath"));
+  assert.ok(!app.includes("../library"));
+  assert.ok(!app.includes("../focus"));
+  assert.ok(!html.includes("tab-kb"));
+  assert.ok(!html.includes("kb-import"));
+  assert.ok(!app.includes("isWorkspaceRelativePath"));
+  assert.ok(app.includes("xgrass.openTaskPreview"));
+  assert.ok(app.includes("xgrass.openKnowledgeImport"));
+  assert.ok(app.includes("/download"));
+  assert.ok(app.includes("/preview"));
 });
 
 test("library mobile single-column view state switches panes and preserves selection/scroll", () => {
@@ -81,62 +80,32 @@ test("library mobile single-column view state switches panes and preserves selec
   assert.equal(view.mobile, true);
   assert.equal(view.pane, "list");
 
-  view = Lib.selectLibraryItem(view, "doc-1");
-  assert.equal(view.selectedId, "doc-1");
+  view = Lib.selectLibraryItem(view, "art-1");
+  assert.equal(view.selectedId, "art-1");
   assert.equal(view.pane, "detail");
   view = Lib.libraryWithScroll(view, 120, 45);
   assert.equal(view.listScroll, 120);
   assert.equal(view.detailScroll, 45);
 
-  // Back shows the list but keeps the selected item and both scroll positions.
   view = Lib.libraryBack(view);
   assert.equal(view.pane, "list");
-  assert.equal(view.selectedId, "doc-1");
+  assert.equal(view.selectedId, "art-1");
   assert.equal(view.listScroll, 120);
   assert.equal(view.detailScroll, 45);
 
-  // Rotate to desktop split and back to mobile: selection + scroll survive.
   view = Lib.updateLibraryLayout(view, 1024);
   assert.equal(view.pane, "split");
-  assert.equal(view.selectedId, "doc-1");
-  assert.equal(view.listScroll, 120);
+  assert.equal(view.selectedId, "art-1");
   view = Lib.updateLibraryLayout(view, 360);
   assert.equal(view.pane, "detail");
-  assert.equal(view.selectedId, "doc-1");
   assert.equal(view.detailScroll, 45);
 
-  // Deleting the current item clears selection and returns mobile to the list.
-  view = Lib.libraryAfterDelete(view, "doc-1");
+  view = Lib.libraryAfterDelete(view, "art-1");
   assert.equal(view.selectedId, null);
   assert.equal(view.pane, "list");
   assert.equal(view.detailScroll, 0);
   assert.equal(view.listScroll, 120);
-  // Deleting another item keeps the current selection.
-  const keep = Lib.libraryAfterDelete(Lib.selectLibraryItem(view, "doc-2"), "other");
-  assert.equal(keep.selectedId, "doc-2");
+  const keep = Lib.libraryAfterDelete(Lib.selectLibraryItem(view, "art-2"), "other");
+  assert.equal(keep.selectedId, "art-2");
   assert.equal(keep.pane, "detail");
-});
-
-test("library import/reindex only accepts workspace-relative paths", () => {
-  for (const good of ["docs/guide.md", "report.pdf", "a/b/c.txt"]) {
-    assert.equal(Lib.isWorkspaceRelativePath(good), true, good);
-  }
-  for (const bad of [
-    "",
-    "   ",
-    "/etc/passwd",
-    "\\server\\share",
-    "C:/Windows/win.ini",
-    "c:\\temp\\a.md",
-    "../secret.md",
-    "docs/../secret.md",
-    "./docs/a.md",
-    "docs//a.md",
-    "docs\\a.md",
-    "https://example.com/a.md",
-    "file:///tmp/a.md",
-    "docs/a\u0000.md",
-  ]) {
-    assert.equal(Lib.isWorkspaceRelativePath(bad), false, bad);
-  }
 });

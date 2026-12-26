@@ -77,3 +77,19 @@ body { height: 100dvh; overflow: hidden; }
   .browser-address-form { order: 10; flex-basis: 100%; }
   .browser-connection { margin-left: auto; }
 }
+
+/* Unified built-in surface polish: tabs, address bar and connection status. */
+.browser-tab:focus-visible,
+.browser-icon-btn:focus-visible,
+.browser-btn:focus-visible,
+.browser-address:focus-visible,
+.browser-quality:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.browser-tab[aria-selected="true"] { border-color: var(--border); border-top: 2px solid var(--accent); font-weight: 600; }
+.browser-toolbar { gap: 6px; padding: 6px 8px; }
+.browser-icon-btn:hover:not(:disabled), .browser-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.browser-address:focus { border-color: var(--accent); }
+.browser-connection { display: inline-flex; align-items: center; gap: 4px; padding: 0 4px; }
+.browser-connection::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: currentColor; opacity: 0.8; }

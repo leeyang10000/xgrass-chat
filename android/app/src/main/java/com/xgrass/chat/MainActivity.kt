@@ -233,6 +233,13 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                             state = appsViewer,
                             tasksActive = tasksActive,
                             onOpenTask = { id -> taskId = id },
+                            onOpenLibrary = { id ->
+                                taskId = null
+                                container.appsController.openLibraryForTask(id)
+                            },
+                            onOpenKnowledge = { artifactId ->
+                                container.appsController.openKnowledgeForArtifact(artifactId)
+                            },
                             onBack = { container.appsController.closeView() },
                         )
                     }
@@ -255,6 +262,10 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                             session = session,
                             onBack = { taskId = null },
                             onOpenPreview = openPreview,
+                            onOpenLibrary = {
+                                taskId = null
+                                container.appsController.openLibraryForTask(id)
+                            },
                         )
                     }
                 }

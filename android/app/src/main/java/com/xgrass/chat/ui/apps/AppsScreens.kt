@@ -20,7 +20,10 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.ValueCallback
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -385,6 +388,7 @@ private fun AppCard(
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            BuiltInAppIcon(app = app, size = 42.dp, modifier = Modifier.padding(end = 10.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
@@ -462,6 +466,8 @@ fun AppViewerScreen(
     state: AppViewerState,
     tasksActive: Boolean,
     onOpenTask: (Int) -> Unit,
+    onOpenLibrary: (Int) -> Unit = {},
+    onOpenKnowledge: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val c = LocalXColors.current
@@ -542,6 +548,8 @@ fun AppViewerScreen(
                             state = state,
                             tasksActive = tasksActive,
                             onOpenTask = onOpenTask,
+                            onOpenLibrary = onOpenLibrary,
+                            onOpenKnowledge = onOpenKnowledge,
                         )
                     }
                 }
@@ -564,6 +572,8 @@ private fun AppWebView(
     state: AppViewerState.Showing,
     tasksActive: Boolean,
     onOpenTask: (Int) -> Unit,
+    onOpenLibrary: (Int) -> Unit,
+    onOpenKnowledge: (String) -> Unit,
 ) {
     val c = LocalXColors.current
     val host = container.appsViewHost
@@ -571,6 +581,8 @@ private fun AppWebView(
     val locale = LocalAppLocale.current
     val activeState = rememberUpdatedState(tasksActive)
     val openTaskState = rememberUpdatedState(onOpenTask)
+    val openLibraryState = rememberUpdatedState(onOpenLibrary)
+    val openKnowledgeState = rememberUpdatedState(onOpenKnowledge)
     val bridge = remember(state.openId) {
         TasksNativeBridge(
             expectedOrigin = state.origin,
@@ -582,6 +594,19 @@ private fun AppWebView(
             },
             isActive = { activeState.value },
             onOpenTask = { id -> openTaskState.value(id) },
+            onOpenLibrary = { id -> openLibraryState.value(id) },
+            onOpenKnowledge = { id -> openKnowledgeState.value(id) },
+            pendingLibraryTask = {
+                if (state.appKey == "release:library") controller.consumePendingLibraryTask() else null
+            },
+            pendingKnowledgeArtifact = {
+                if (state.appKey == "release:knowledge") controller.consumePendingKnowledgeArtifact() else null
+            },
+            pathPrefix = when (state.appKey) {
+                "release:library" -> TasksNativeBridge.LIBRARY_PATH_PREFIX
+                "release:knowledge" -> TasksNativeBridge.KNOWLEDGE_PATH_PREFIX
+                else -> TasksNativeBridge.TASKS_PATH_PREFIX
+            },
         )
     }
     var jsDialog by remember(state.openId) { mutableStateOf<JsDialogState?>(null) }
@@ -592,6 +617,23 @@ private fun AppWebView(
     LaunchedEffect(state.openId, tasksActive) {
         bridge.syncActive()
     }
+
+    // Only the trusted built-in Knowledge app may pick local files. The
+    // WebView hands us its ValueCallback and we return content:// URIs via the
+    // system document picker; every other app keeps the deny behavior.
+    var fileChooserCallback by remember(state.openId) {
+        mutableStateOf<ValueCallback<Array<Uri>>?>(null)
+    }
+    val knowledgeFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val callback = fileChooserCallback
+        fileChooserCallback = null
+        if (callback == null) return@rememberLauncherForActivityResult
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        callback.onReceiveValue(uris)
+    }
+    val isTrustedKnowledge = state.builtin && state.appKey == "release:knowledge"
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(
@@ -706,11 +748,23 @@ private fun AppWebView(
 
                     override fun onShowFileChooser(
                         webView: WebView,
-                        filePathCallback: android.webkit.ValueCallback<Array<Uri>>,
+                        filePathCallback: ValueCallback<Array<Uri>>?,
                         fileChooserParams: FileChooserParams,
                     ): Boolean {
-                        filePathCallback.onReceiveValue(null)
-                        return false
+                        if (!isTrustedKnowledge) {
+                            filePathCallback?.onReceiveValue(null)
+                            return false
+                        }
+                        fileChooserCallback?.onReceiveValue(null)
+                        fileChooserCallback = filePathCallback
+                        return try {
+                            knowledgeFilePicker.launch(fileChooserParams.createIntent())
+                            true
+                        } catch (_: Throwable) {
+                            fileChooserCallback = null
+                            filePathCallback?.onReceiveValue(null)
+                            false
+                        }
                     }
 
                     override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean = false
@@ -722,7 +776,7 @@ private fun AppWebView(
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean = true
                 }
 
-                if (state.builtin && state.appKey == "release:tasks") {
+                if (state.builtin && (state.appKey == "release:tasks" || state.appKey == "release:library" || state.appKey == "release:knowledge")) {
                     bridge.attach(webView)
                 }
                 host.attach(webView)

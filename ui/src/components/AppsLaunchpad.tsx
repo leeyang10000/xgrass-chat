@@ -24,7 +24,6 @@ import type { AppDiagnostic, AppSummary } from "../types";
 import {
   appCategories,
   appCategoryText,
-  appEmojiIcon,
   appExportable,
   appStatusKey,
   appUninstallable,
@@ -32,6 +31,7 @@ import {
   isDevApp,
   localizedAppText,
 } from "../apps";
+import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { fileToBase64, transport } from "../transport";
@@ -54,10 +54,6 @@ export interface AppsLaunchpadProps {
 interface PendingImport {
   data: string;
   fileName: string;
-}
-
-function appGlyph(app: AppSummary): string | null {
-  return appEmojiIcon(app.icon);
 }
 
 function errorText(failure: unknown): string {
@@ -261,7 +257,6 @@ export function AppsLaunchpad({
   };
 
   const hasActiveFilter = query.trim() !== "" || category !== "";
-  const glyphFor = (app: AppSummary) => appGlyph(app);
   const actionsBusy = busyKey !== null;
 
   return createPortal(
@@ -491,7 +486,6 @@ export function AppsLaunchpad({
               {filtered.map((app) => {
                 const dev = isDevApp(app);
                 const running = app.status === "running";
-                const glyph = glyphFor(app);
                 const busy = busyKey === app.key;
                 const localized = localizedAppText(app, locale);
                 const name = localized.name;
@@ -510,7 +504,7 @@ export function AppsLaunchpad({
                       aria-label={t("apps.openApp", { name })}
                       title={t("apps.openApp", { name })}
                     >
-                      {glyph ?? <Puzzle size={22} strokeWidth={1.6} aria-hidden="true" />}
+                      <BuiltInAppIcon app={app} variant="launcher" />
                     </button>
                     <div className="app-card-main">
                       <div className="app-card-title-row">

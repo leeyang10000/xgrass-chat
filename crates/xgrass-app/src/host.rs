@@ -18,6 +18,7 @@ pub enum HostKind {
     Browser,
     Library,
     Tasks,
+    Knowledge,
 }
 
 impl HostKind {
@@ -27,6 +28,7 @@ impl HostKind {
             Self::Browser => "browser",
             Self::Library => "library",
             Self::Tasks => "tasks",
+            Self::Knowledge => "knowledge",
         }
     }
 
@@ -38,6 +40,7 @@ impl HostKind {
             "browser" => Some(Self::Browser),
             "library" => Some(Self::Library),
             "tasks" => Some(Self::Tasks),
+            "knowledge" => Some(Self::Knowledge),
             _ => None,
         }
     }
@@ -49,6 +52,7 @@ impl HostKind {
             Self::Browser => Some(AccessKind::Browser),
             Self::Library => Some(AccessKind::Library),
             Self::Tasks => Some(AccessKind::Tasks),
+            Self::Knowledge => Some(AccessKind::Knowledge),
         }
     }
 }
@@ -63,6 +67,7 @@ pub enum AccessKind {
     Browser,
     Library,
     Tasks,
+    Knowledge,
 }
 
 impl AccessKind {
@@ -71,6 +76,7 @@ impl AccessKind {
             Self::Browser => "browser",
             Self::Library => "library",
             Self::Tasks => "tasks",
+            Self::Knowledge => "knowledge",
         }
     }
 
@@ -79,6 +85,7 @@ impl AccessKind {
             Self::Browser => "browserAccess",
             Self::Library => "libraryAccess",
             Self::Tasks => "tasksAccess",
+            Self::Knowledge => "knowledgeAccess",
         }
     }
 
@@ -87,6 +94,7 @@ impl AccessKind {
             Self::Browser => "x-browser-access",
             Self::Library => "x-library-access",
             Self::Tasks => "x-tasks-access",
+            Self::Knowledge => "x-knowledge-access",
         }
     }
 }
@@ -97,7 +105,12 @@ mod access_kind_tests {
 
     #[test]
     fn access_tokens_follow_capability_id_convention() {
-        for kind in [AccessKind::Browser, AccessKind::Library, AccessKind::Tasks] {
+        for kind in [
+            AccessKind::Browser,
+            AccessKind::Library,
+            AccessKind::Tasks,
+            AccessKind::Knowledge,
+        ] {
             assert_eq!(kind.header_name(), format!("x-{}-access", kind.as_str()));
             assert_eq!(kind.fragment_key(), format!("{}Access", kind.as_str()));
         }
@@ -125,6 +138,17 @@ pub struct LibraryHostRequest {
     pub path: String,
     pub query: Vec<(String, String)>,
     pub body: Value,
+}
+
+/// Knowledge host requests are resolved by core through the one shared
+/// `KbService` plus managed-copy upload handling. Same request shape as the
+/// Library bridge, mounted at `/apps/release/{id}/knowledge/{*path}`.
+pub trait AppKnowledgeHost: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: LibraryHostRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
 }
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

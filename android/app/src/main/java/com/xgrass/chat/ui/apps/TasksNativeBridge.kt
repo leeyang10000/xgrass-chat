@@ -25,6 +25,11 @@ class TasksNativeBridge(
     private val isStillValid: () -> Boolean,
     private val isActive: () -> Boolean,
     private val onOpenTask: (Int) -> Unit,
+    private val onOpenLibrary: (Int) -> Unit = {},
+    private val onOpenKnowledge: (String) -> Unit = {},
+    private val pendingLibraryTask: () -> Int? = { null },
+    private val pendingKnowledgeArtifact: () -> String? = { null },
+    private val pathPrefix: String = TASKS_PATH_PREFIX,
 ) {
     private var webView: WebView? = null
     private var attached = false
@@ -82,6 +87,12 @@ class TasksNativeBridge(
         runCatching { proxy.postMessage(message.toString()) }
     }
 
+    fun postJson(message: JsonObject) {
+        val proxy = replyProxy ?: return
+        if (!ready || !isStillValid()) return
+        runCatching { proxy.postMessage(message.toString()) }
+    }
+
     private fun handle(
         view: WebView,
         message: WebMessageCompat,
@@ -100,6 +111,19 @@ class TasksNativeBridge(
                 ready = true
                 replyProxy = proxy
                 syncActive()
+                val taskId = pendingLibraryTask()
+                if (taskId != null && taskId > 0) {
+                    postJson(Json.obj("type" to TYPE_OPEN_LIBRARY, "taskId" to taskId))
+                }
+                val artifactId = pendingKnowledgeArtifact()?.trim().orEmpty()
+                if (artifactId.isNotEmpty() && validArtifactId(artifactId)) {
+                    postJson(
+                        Json.obj(
+                            "type" to "xgrass.knowledgePendingArtifact",
+                            "artifactId" to artifactId,
+                        ),
+                    )
+                }
             }
             TYPE_OPEN_PREVIEW -> {
                 if (!ready) return
@@ -116,16 +140,25 @@ class TasksNativeBridge(
                 }
                 onOpenTask(taskId.toInt())
             }
+            TYPE_OPEN_LIBRARY -> {
+                if (!ready || !isActive()) return
+                if (pathPrefix != TASKS_PATH_PREFIX) return
+                val taskId = positiveInteger(payload, "taskId", Int.MAX_VALUE.toLong()) ?: return
+                onOpenLibrary(taskId.toInt())
+            }
+            TYPE_OPEN_KNOWLEDGE -> {
+                if (!ready || !isActive()) return
+                if (pathPrefix != LIBRARY_PATH_PREFIX) return
+                val artifactId = payload.str("artifactId").orEmpty()
+                if (!validArtifactId(artifactId)) return
+                onOpenKnowledge(artifactId.trim())
+            }
             else -> Unit
         }
     }
 
-    private fun validTasksDocument(rawUrl: String?): Boolean {
-        if (rawUrl.isNullOrBlank()) return false
-        if (!AppUrlPolicy.isAllowedAbsoluteUrl(rawUrl, expectedOrigin, TASKS_PATH_PREFIX)) return false
-        val url = rawUrl.toHttpUrlOrNull() ?: return false
-        return url.encodedPath.startsWith("$TASKS_PATH_PREFIX/ui/")
-    }
+    private fun validTasksDocument(rawUrl: String?): Boolean =
+        isAllowedDocumentUrl(rawUrl, expectedOrigin, pathPrefix)
 
     private fun sameOrigin(raw: String, expected: String): Boolean {
         val a = raw.toHttpUrlOrNull() ?: return false
@@ -138,9 +171,27 @@ class TasksNativeBridge(
         const val TYPE_READY = "xgrass.tasksReady"
         const val TYPE_ACTIVE = "xgrass.tasksActive"
         const val TYPE_OPEN_PREVIEW = "xgrass.openTaskPreview"
+        const val TYPE_OPEN_LIBRARY = "xgrass.openLibraryTask"
+        const val TYPE_OPEN_KNOWLEDGE = "xgrass.openKnowledgeImport"
         const val TASKS_PATH_PREFIX = "/apps/release/tasks"
+        const val LIBRARY_PATH_PREFIX = "/apps/release/library"
+        const val KNOWLEDGE_PATH_PREFIX = "/apps/release/knowledge"
         private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
         private val POSITIVE_INT = Regex("^[1-9][0-9]*$")
+        private val ARTIFACT_ID = Regex("^[A-Za-z0-9._:-]+$")
+
+        fun validArtifactId(raw: String): Boolean {
+            val id = raw.trim()
+            return id.isNotEmpty() && id.length <= 160 && ARTIFACT_ID.matches(id)
+        }
+
+        /** Trusted app document check, shared by Tasks and Library bridges. */
+        fun isAllowedDocumentUrl(rawUrl: String?, expectedOrigin: String, pathPrefix: String): Boolean {
+            if (rawUrl.isNullOrBlank()) return false
+            if (!AppUrlPolicy.isAllowedAbsoluteUrl(rawUrl, expectedOrigin, pathPrefix)) return false
+            val url = rawUrl.toHttpUrlOrNull() ?: return false
+            return url.encodedPath.startsWith("$pathPrefix/ui/")
+        }
 
         /** Strict JSON positive integer: rejects strings, floats, negatives and overflow. */
         fun positiveInteger(obj: JsonObject, name: String, max: Long): Long? {

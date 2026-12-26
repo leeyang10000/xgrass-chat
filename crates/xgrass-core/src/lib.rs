@@ -21,6 +21,7 @@ pub mod events;
 pub mod handoff;
 pub mod history;
 pub mod kb;
+pub mod knowledge_host;
 pub mod library_host;
 pub mod mcp;
 pub mod memory;

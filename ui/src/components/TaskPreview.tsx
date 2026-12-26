@@ -129,10 +129,12 @@ export function TaskPreview({
   taskId,
   hint,
   onClose,
+  onOpenLibrary,
 }: {
   taskId: number;
   hint?: TaskPreviewHint;
   onClose: () => void;
+  onOpenLibrary?: (taskId: number) => void;
 }) {
   const { t } = useLocale();
   useDialogChrome(true);
@@ -569,6 +571,23 @@ export function TaskPreview({
   );
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
+  const currentTodo = todos.find((item) => item.status === "in_progress") ?? null;
+  const latestWorkerSummary = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry.kind === "assistant" && entry.workerSummary) {
+        return entry.workerSummary;
+      }
+    }
+    return null;
+  }, [entries]);
+  const latestFailure = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry.kind === "assistant" && entry.error) return entry.error;
+    }
+    return null;
+  }, [entries]);
   const turnLoads = useRef(new Map<string, Promise<void>>());
   const revealProcess = useCallback(
     async (entry: AssistantEntry) => {
@@ -693,6 +712,10 @@ export function TaskPreview({
             <>
               <section className="task-preview-meta">
                 <div>
+                  <span className="task-preview-label">{t("task.id")}</span>
+                  <span>#{task.id}</span>
+                </div>
+                <div>
                   <span className="task-preview-label">{t("task.subAgent")}</span>
                   <span>
                     #{subAgent.id} · {subAgent.name}
@@ -725,7 +748,83 @@ export function TaskPreview({
                   {task.task}
                 </div>
               </section>
+              {status === "waiting_user" && pendingQuestion ? (
+                <div className="task-preview-question task-preview-top-question">
+                  <span className="task-preview-question-head">
+                    {t("task.waitingUser")}
+                  </span>
+                  {pendingQuestion.questions.map((question) => (
+                    <div key={`top-${question.id}`}>
+                      {question.header ? (
+                        <strong>{question.header}: </strong>
+                      ) : null}
+                      {question.question}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {(status === "running" || status === "retrying") && currentTodo ? (
+                <div className="task-preview-current-step">
+                  <span className="task-preview-label">
+                    {t("task.currentStep")}
+                  </span>
+                  <span>{currentTodo.content}</span>
+                </div>
+              ) : null}
               {todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
+              {latestWorkerSummary &&
+              (status === "completed" ||
+                status === "failed" ||
+                status === "interrupted" ||
+                status === "waiting_user") ? (
+                <section className="task-preview-result">
+                  <h4>{t("task.result")}</h4>
+                  {latestWorkerSummary.title ? (
+                    <div className="task-preview-result-title">
+                      {latestWorkerSummary.title}
+                    </div>
+                  ) : null}
+                  {latestWorkerSummary.summary ? (
+                    <div className="task-preview-task-text">
+                      {latestWorkerSummary.summary}
+                    </div>
+                  ) : null}
+                  {latestWorkerSummary.files &&
+                  latestWorkerSummary.files.length > 0 ? (
+                    <ul className="task-preview-files">
+                      {latestWorkerSummary.files.map((file) => (
+                        <li key={file.path}>
+                          <span>{file.path}</span>
+                          {file.description ? (
+                            <span className="task-preview-label">
+                              {" "}
+                              · {file.description}
+                            </span>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </section>
+              ) : null}
+              {onOpenLibrary ? (
+                <button
+                  type="button"
+                  className="task-preview-library-btn"
+                  onClick={() => onOpenLibrary(taskId)}
+                >
+                  {t("task.viewDeliveries")}
+                </button>
+              ) : null}
+              {(status === "failed" || status === "interrupted") &&
+              latestFailure ? (
+                <section className="task-preview-failure">
+                  <span className="task-preview-label">
+                    {t("task.failure")}
+                  </span>
+                  <span>{latestFailure}</span>
+                </section>
+              ) : null}
             </>
           ) : null}
           <section className="task-preview-chat">
