@@ -295,6 +295,12 @@ pub enum ChatEvent {
         shadowed: usize,
         summary: String,
     },
+    /// One background compaction job changed state (`queued`, `running`,
+    /// `ready`, `applied`, `no-history`, `superseded`, `failed`, `cancelled`).
+    /// The payload carries id, source, trigger, covered counts and failure.
+    CompactionJob {
+        job: Value,
+    },
     TurnEnd {
         turn: u64,
         duration_ms: u64,
@@ -419,6 +425,10 @@ pub struct LiveSnapshot {
     pub questions: Vec<LiveQuestionAsk>,
     pub plan_reviews: Vec<LivePlanReviewAsk>,
     pub compaction: bool,
+    /// Latest state per background compaction job (deduped by id), so a
+    /// reconnecting client restores progress without replaying old events.
+    #[serde(default)]
+    pub compaction_jobs: Vec<Value>,
 }
 
 impl LiveSnapshot {
@@ -444,6 +454,7 @@ struct LiveMirrorState {
     questions: Vec<LiveQuestionAsk>,
     plan_reviews: Vec<LivePlanReviewAsk>,
     compaction: bool,
+    compaction_jobs: Vec<Value>,
 }
 
 impl LiveMirrorState {
@@ -457,6 +468,8 @@ impl LiveMirrorState {
         self.questions.clear();
         self.plan_reviews.clear();
         self.compaction = false;
+        // Compaction jobs are independent of the chat turn; stopping a turn
+        // does not cancel them. Keep the bounded job snapshot for reconnects.
     }
 
     fn snapshot(&self) -> LiveSnapshot {
@@ -470,6 +483,7 @@ impl LiveMirrorState {
             questions: self.questions.clone(),
             plan_reviews: self.plan_reviews.clone(),
             compaction: self.compaction,
+            compaction_jobs: self.compaction_jobs.clone(),
         }
     }
 
@@ -660,6 +674,23 @@ impl LiveMirrorState {
             }
             ChatEvent::CompactionStart { .. } => self.compaction = true,
             ChatEvent::CompactionEnd { .. } => self.compaction = false,
+            ChatEvent::CompactionJob { job } => {
+                if let Some(id) = job.get("id").and_then(Value::as_str) {
+                    if let Some(existing) = self
+                        .compaction_jobs
+                        .iter_mut()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                    {
+                        *existing = job.clone();
+                    } else {
+                        self.compaction_jobs.push(job.clone());
+                        if self.compaction_jobs.len() > 20 {
+                            let overflow = self.compaction_jobs.len() - 20;
+                            self.compaction_jobs.drain(..overflow);
+                        }
+                    }
+                }
+            }
             ChatEvent::Done { .. } => self.clear(),
             ChatEvent::Error { .. } => {}
             _ => {}

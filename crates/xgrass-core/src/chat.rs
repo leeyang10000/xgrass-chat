@@ -1,7 +1,7 @@
 //! The single harness conversation, its configuration, events, approvals,
 //! schedules, skills and MCP settings.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,16 +18,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode};
 use xgrass_harness::compaction::{
-    build_archive, measure, resolve_compact_spec, select_manual_range, CompactionArchive,
-    CompactionArchiver, CompactionEngine, SummaryRoute, SummaryRouteResolver,
+    apply_checkpoint, apply_forgetting, build_archive, compute_auto, compute_manual,
+    model_checkpoint_commit, AutoForgetRequest, BackgroundCompaction, CompactionArchive,
+    CompactionArchiver, JobProduct, ManualCompactRequest, ReadyCompaction, SummaryRoute,
+    SummaryRouteResolver,
 };
 use xgrass_harness::jobs::{JobNotification, JobNotifier};
 use xgrass_harness::llm::{
-    codes, AttachmentRef, ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute,
-    TokenUsage,
+    AttachmentRef, ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute, TokenUsage,
 };
 use xgrass_harness::mcp::{
-    McpDynamicOptions, McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerAllowlistGate,
+    McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerAllowlistGate,
 };
 use xgrass_harness::plan_todo::{
     apply_todo_write, ComposerMode, ExitPlanModeTool, PlanMode, PlanModeGate, PlanProjection,
@@ -462,6 +463,99 @@ struct Inner {
     pending_app_messages: Mutex<Vec<AppMessageRecord>>,
     /// Child-session transcript cache for task overlay opens.
     preview_cache: crate::task_preview::TaskPreviewCache,
+    /// Background compaction jobs and their ready results.
+    compaction_jobs: Mutex<CompactionJobsState>,
+    /// Serializes idle background writes with `flush_pending_log_idle` so two
+    /// paths never open the same session log as writers at once.
+    idle_write_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone)]
+enum CompactionRequest {
+    Auto(AutoForgetRequest),
+    Manual(ManualCompactRequest),
+}
+
+impl CompactionRequest {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Auto(request) => &request.session_id,
+            Self::Manual(request) => &request.session_id,
+        }
+    }
+
+    fn source(&self) -> &'static str {
+        match self {
+            Self::Auto(_) => "auto",
+            Self::Manual(_) => "manual",
+        }
+    }
+
+    fn boundary_seq(&self) -> u64 {
+        match self {
+            Self::Auto(request) => request.boundary_seq,
+            // Manual submissions dedupe by any active manual job for the
+            // session, so the boundary key is constant while one is active.
+            Self::Manual(_) => 0,
+        }
+    }
+
+    fn key(&self) -> (String, String, u64) {
+        (
+            self.session_id().to_string(),
+            self.source().to_string(),
+            self.boundary_seq(),
+        )
+    }
+}
+
+#[derive(Clone)]
+struct CompactionJobRecord {
+    id: String,
+    session_id: String,
+    source: String,
+    trigger: Option<String>,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+    shadowed: usize,
+    pruned: usize,
+    before_tokens: Option<u64>,
+    after_tokens: Option<u64>,
+    strategy: Option<String>,
+    error: Option<String>,
+}
+
+impl CompactionJobRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "sessionId": self.session_id,
+            "source": self.source,
+            "trigger": self.trigger,
+            "status": self.status,
+            "shadowed": self.shadowed,
+            "pruned": self.pruned,
+            "beforeTokens": self.before_tokens,
+            "afterTokens": self.after_tokens,
+            "strategy": self.strategy,
+            "error": self.error,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CompactionJobsState {
+    jobs: HashMap<String, CompactionJobRecord>,
+    requests: HashMap<String, CompactionRequest>,
+    pending: HashMap<String, VecDeque<String>>,
+    active: HashMap<String, String>,
+    dedupe: HashMap<(String, String, u64), String>,
+    processed: HashSet<(String, String, u64)>,
+    ready: VecDeque<(String, ReadyCompaction)>,
+    cancels: HashMap<String, CancellationToken>,
 }
 
 impl Inner {
@@ -621,6 +715,8 @@ impl ChatService {
                 apps,
                 pending_app_messages: Mutex::new(Vec::new()),
                 preview_cache: crate::task_preview::TaskPreviewCache::new(),
+                compaction_jobs: Mutex::new(CompactionJobsState::default()),
+                idle_write_lock: tokio::sync::Mutex::new(()),
             }),
         };
         service.publish_host_settings();
@@ -665,6 +761,7 @@ impl ChatService {
     /// Close capability backends on app exit: per-task browsers now, desktop
     /// (CUA) later. Safe to call from the Tauri exit hook.
     pub async fn shutdown_capabilities(&self) {
+        self.invalidate_compaction_jobs("cancelled", "shutdown");
         let subagents = self
             .inner
             .runtime
@@ -1013,9 +1110,14 @@ impl ChatService {
                     &runtime.config.model,
                     settings.context_size_k(),
                 );
+                let changed = runtime.profile.context_window != Some(window);
                 runtime.profile.context_window = Some(window);
-                window
+                (window, changed)
             };
+            if window.1 {
+                self.invalidate_compaction_jobs("superseded", "context-window-changed");
+            }
+            let window = window.0;
             self.inner.cua.apply_settings(&settings);
             *self.inner.settings.write().expect("settings lock") = settings;
             self.publish_host_settings();
@@ -1492,6 +1594,9 @@ impl ChatService {
         }
         Settings::save(&self.inner.db, &settings)?;
         *self.inner.settings.write().expect("settings lock") = settings;
+        if changed {
+            self.invalidate_compaction_jobs("superseded", "model-changed");
+        }
         Ok(self.providers())
     }
 
@@ -1655,6 +1760,7 @@ impl ChatService {
         *self.inner.runtime.write().expect("runtime lock") = runtime;
         *self.inner.settings.write().expect("settings lock") = settings;
         self.publish_host_settings();
+        self.invalidate_compaction_jobs("superseded", "runtime-changed");
         Ok(())
     }
 
@@ -2104,26 +2210,11 @@ impl ChatService {
         self.inner.events.clear_live();
     }
 
-    /// Compact the current session on demand for `/compact`.
-    ///
-    /// The manual pass claims the busy flag for its whole duration so a message
-    /// sent meanwhile queues instead of starting a turn; it never aborts a
-    /// running agent. Error strings are stable codes (`busy`, `no-history`,
-    /// `cancelled`) that the UI localizes, or a raw summary failure.
+    /// Submit a manual `/compact` job and return immediately. It never claims
+    /// `busy`, never interrupts a live turn and never waits for the model.
     pub async fn compact_now(&self) -> Result<Value, String> {
-        if self.inner.busy.swap(true, Ordering::SeqCst) {
-            return Err("busy".to_string());
-        }
-        let result = self.compact_session().await;
-        self.reset_cancel();
-        self.inner.busy.store(false, Ordering::SeqCst);
-        self.try_drain_main_pool();
-        self.flush_external();
-        result
-    }
-
-    async fn compact_session(&self) -> Result<Value, String> {
-        let runtime = {
+        let session_id = self.ensure_session_id();
+        let snapshot = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
             Snapshot {
@@ -2141,78 +2232,611 @@ impl ChatService {
                 kb: runtime.kb.clone(),
             }
         };
-        let session_id = self.ensure_session_id();
-        let mut session = self.open_session(&runtime.config, &session_id)?;
-        self.flush_pending_log(&mut session);
-        let Some(window) = runtime.profile.context_window else {
-            return Err("no-history".to_string());
+        let tools = snapshot.pipeline.schemas();
+        let store = SessionStoreConfig::new(snapshot.config.data_dir.join("sessions"));
+        let cwd = Some(snapshot.config.workdir.to_string_lossy().into_owned());
+        let request = ManualCompactRequest {
+            session_id,
+            store,
+            cwd,
+            boundary_seq: 0,
+            system_prompt: snapshot.system_prompt,
+            tools,
+            tool_history: None,
+            llm: snapshot.llm,
+            route: snapshot.route,
+            profile: snapshot.profile,
+            summary_resolver: Some(self.summary_route_resolver()),
         };
-        let spec = resolve_compact_spec(window, runtime.profile.max_tokens);
-        let tools = runtime.pipeline.schemas();
-        let measurement = measure(&session, &runtime.system_prompt, &tools);
-        if select_manual_range(&session, &measurement).is_none() {
-            return Err("no-history".to_string());
+        let (job_id, status) =
+            self.submit_compaction_request(CompactionRequest::Manual(request))?;
+        Ok(json!({ "ok": true, "jobId": job_id, "status": status }))
+    }
+
+    fn emit_compaction_job(&self, job: &CompactionJobRecord) {
+        self.inner
+            .publish(ChatEvent::CompactionJob { job: job.to_json() });
+    }
+
+    fn submit_compaction_request(
+        &self,
+        request: CompactionRequest,
+    ) -> Result<(String, String), String> {
+        let session_id = request.session_id().to_string();
+        let source = request.source().to_string();
+        let key = request.key();
+        let now = xgrass_harness::session::now_ms();
+        let mut state = self
+            .inner
+            .compaction_jobs
+            .lock()
+            .expect("compaction state lock");
+        if let Some(existing) = state.dedupe.get(&key).cloned() {
+            if let Some(job) = state.jobs.get(&existing) {
+                return Ok((existing, job.status.clone()));
+            }
         }
-        self.emit(ChatEvent::CompactionStart { turn: 0, step: 0 });
-        let outcome = {
-            let mut engine = CompactionEngine::new(
-                &mut session,
-                &runtime.llm,
-                &runtime.route,
-                &runtime.profile,
+        if source == "auto" && state.processed.contains(&key) {
+            return Ok((String::new(), "noop".into()));
+        }
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let job = CompactionJobRecord {
+            id: job_id.clone(),
+            session_id: session_id.clone(),
+            source: source.clone(),
+            trigger: None,
+            status: "queued".into(),
+            created_at: now,
+            updated_at: now,
+            shadowed: 0,
+            pruned: 0,
+            before_tokens: None,
+            after_tokens: None,
+            strategy: None,
+            error: None,
+        };
+        state.jobs.insert(job_id.clone(), job.clone());
+        state.requests.insert(job_id.clone(), request);
+        state.dedupe.insert(key, job_id.clone());
+        let queue = state.pending.entry(session_id.clone()).or_default();
+        if source == "manual" {
+            queue.push_front(job_id.clone());
+        } else {
+            queue.push_back(job_id.clone());
+        }
+        drop(state);
+        self.emit_compaction_job(&job);
+        self.pump_compaction(&session_id);
+        Ok((job_id, "queued".into()))
+    }
+
+    fn pump_compaction(&self, session_id: &str) {
+        let started = {
+            let mut state = self
+                .inner
+                .compaction_jobs
+                .lock()
+                .expect("compaction state lock");
+            if state.active.contains_key(session_id) {
+                return;
+            }
+            let job_id = {
+                let Some(queue) = state.pending.get_mut(session_id) else {
+                    return;
+                };
+                let Some(id) = queue.pop_front() else {
+                    state.pending.remove(session_id);
+                    return;
+                };
+                if queue.is_empty() {
+                    state.pending.remove(session_id);
+                }
+                id
+            };
+            let Some(request) = state.requests.remove(&job_id) else {
+                return;
+            };
+            state.active.insert(session_id.to_string(), job_id.clone());
+            let cancel = CancellationToken::new();
+            state.cancels.insert(job_id.clone(), cancel.clone());
+            let event = state.jobs.get_mut(&job_id).map(|job| {
+                job.status = "running".into();
+                job.updated_at = xgrass_harness::session::now_ms();
+                job.clone()
+            });
+            Some((job_id, request, cancel, event))
+        };
+        let Some((job_id, request, cancel, event)) = started else {
+            return;
+        };
+        if let Some(job) = event {
+            self.emit_compaction_job(&job);
+        }
+        let service = self.clone();
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let product = match request {
+                CompactionRequest::Auto(request) => compute_auto(request, cancel).await,
+                CompactionRequest::Manual(request) => compute_manual(request, cancel).await,
+            };
+            service.finish_compaction_job(&session_id, &job_id, product);
+        });
+    }
+
+    fn finish_compaction_job(&self, session_id: &str, job_id: &str, product: JobProduct) {
+        let now = xgrass_harness::session::now_ms();
+        let mut events: Vec<CompactionJobRecord> = Vec::new();
+        let mut schedule_idle = false;
+        let mut pump_next = false;
+        {
+            let mut state = self
+                .inner
+                .compaction_jobs
+                .lock()
+                .expect("compaction state lock");
+            let current = state.jobs.get(job_id).map(|job| job.status.clone());
+            if current.as_deref() != Some("running") {
+                if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                    state.active.remove(session_id);
+                    state.cancels.remove(job_id);
+                    pump_next = true;
+                }
+            } else {
+                match product {
+                    JobProduct::Ready(mut ready) => {
+                        ready.set_job_id(job_id);
+                        let source = ready.source().to_string();
+                        let trigger = ready.trigger().to_string();
+                        if let Some(job) = state.jobs.get_mut(job_id) {
+                            job.status = "ready".into();
+                            job.updated_at = now;
+                            job.source = if source.contains("manual") {
+                                "manual".into()
+                            } else {
+                                "auto".into()
+                            };
+                            job.trigger = Some(trigger);
+                            events.push(job.clone());
+                        }
+                        state.ready.push_back((job_id.to_string(), ready));
+                        schedule_idle = true;
+                    }
+                    JobProduct::NoHistory => {
+                        let source = state
+                            .jobs
+                            .get(job_id)
+                            .map(|job| job.source.clone())
+                            .unwrap_or_default();
+                        if source == "manual" {
+                            if let Some(job) = state.jobs.get_mut(job_id) {
+                                job.status = "no-history".into();
+                                job.updated_at = now;
+                                events.push(job.clone());
+                            }
+                        } else if let Some(job) = state.jobs.remove(job_id) {
+                            let _ = job;
+                        }
+                        if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                            state.active.remove(session_id);
+                        }
+                        state.cancels.remove(job_id);
+                        if let Some(key) = state
+                            .dedupe
+                            .iter()
+                            .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+                        {
+                            state.dedupe.remove(&key);
+                            if key.1 == "auto" {
+                                state.processed.insert(key);
+                            }
+                        }
+                        pump_next = true;
+                    }
+                    JobProduct::Noop => {
+                        let source = state
+                            .jobs
+                            .get(job_id)
+                            .map(|job| job.source.clone())
+                            .unwrap_or_default();
+                        if source == "manual" {
+                            if let Some(job) = state.jobs.get_mut(job_id) {
+                                job.status = "no-history".into();
+                                job.updated_at = now;
+                                events.push(job.clone());
+                            }
+                        } else {
+                            state.jobs.remove(job_id);
+                        }
+                        if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                            state.active.remove(session_id);
+                        }
+                        state.cancels.remove(job_id);
+                        if let Some(key) = state
+                            .dedupe
+                            .iter()
+                            .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+                        {
+                            state.dedupe.remove(&key);
+                            if key.1 == "auto" {
+                                state.processed.insert(key);
+                            }
+                        }
+                        pump_next = true;
+                    }
+                    JobProduct::Failed(message) => {
+                        if let Some(job) = state.jobs.get_mut(job_id) {
+                            job.status = "failed".into();
+                            job.error = Some(message);
+                            job.updated_at = now;
+                            events.push(job.clone());
+                        }
+                        if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                            state.active.remove(session_id);
+                        }
+                        state.cancels.remove(job_id);
+                        if let Some(key) = state
+                            .dedupe
+                            .iter()
+                            .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+                        {
+                            state.dedupe.remove(&key);
+                            if key.1 == "auto" {
+                                state.processed.insert(key);
+                            }
+                        }
+                        pump_next = true;
+                    }
+                    JobProduct::Cancelled => {
+                        if let Some(job) = state.jobs.get_mut(job_id) {
+                            job.status = "cancelled".into();
+                            job.updated_at = now;
+                            events.push(job.clone());
+                        }
+                        if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                            state.active.remove(session_id);
+                        }
+                        state.cancels.remove(job_id);
+                        if let Some(key) = state
+                            .dedupe
+                            .iter()
+                            .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+                        {
+                            state.dedupe.remove(&key);
+                            if key.1 == "auto" {
+                                state.processed.insert(key);
+                            }
+                        }
+                        pump_next = true;
+                    }
+                }
+            }
+        }
+        for job in events {
+            self.emit_compaction_job(&job);
+        }
+        if schedule_idle {
+            self.schedule_idle_commit();
+        }
+        if pump_next {
+            self.pump_compaction(session_id);
+        }
+    }
+
+    fn mark_compaction_applied(
+        &self,
+        job_id: Option<&str>,
+        session_id: &str,
+        source: &str,
+        shadowed: usize,
+        pruned: usize,
+        strategy: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+    ) {
+        let Some(job_id) = job_id else {
+            return;
+        };
+        let now = xgrass_harness::session::now_ms();
+        let mut event = None;
+        {
+            let mut state = self
+                .inner
+                .compaction_jobs
+                .lock()
+                .expect("compaction state lock");
+            if let Some(job) = state.jobs.get_mut(job_id) {
+                job.status = "applied".into();
+                job.shadowed = shadowed;
+                job.pruned = pruned;
+                job.strategy = Some(strategy.to_string());
+                job.before_tokens = Some(before_tokens);
+                job.after_tokens = Some(after_tokens);
+                job.updated_at = now;
+                job.trigger = Some(if source.contains("idle") {
+                    "idle".into()
+                } else if source.contains("pressure") {
+                    "pressure".into()
+                } else {
+                    "manual".into()
+                });
+                event = Some(job.clone());
+            }
+            if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                state.active.remove(session_id);
+            }
+            state.cancels.remove(job_id);
+            if let Some(key) = state
+                .dedupe
+                .iter()
+                .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+            {
+                state.dedupe.remove(&key);
+                if key.1 == "auto" {
+                    state.processed.insert(key);
+                }
+            }
+        }
+        if let Some(job) = event {
+            self.emit_compaction_job(&job);
+        }
+        self.pump_compaction(session_id);
+    }
+
+    fn mark_compaction_rejected(&self, job_id: Option<&str>, session_id: &str, reason: &str) {
+        let Some(job_id) = job_id else {
+            return;
+        };
+        let now = xgrass_harness::session::now_ms();
+        let mut event = None;
+        {
+            let mut state = self
+                .inner
+                .compaction_jobs
+                .lock()
+                .expect("compaction state lock");
+            if let Some(job) = state.jobs.get_mut(job_id) {
+                job.status =
+                    if reason.starts_with("COMPACTION_STALE") || reason == "session-changed" {
+                        "superseded".into()
+                    } else {
+                        "failed".into()
+                    };
+                job.error = Some(reason.to_string());
+                job.updated_at = now;
+                event = Some(job.clone());
+            }
+            if state.active.get(session_id).map(String::as_str) == Some(job_id) {
+                state.active.remove(session_id);
+            }
+            state.cancels.remove(job_id);
+            if let Some(key) = state
+                .dedupe
+                .iter()
+                .find_map(|(key, value)| (*value == job_id).then(|| key.clone()))
+            {
+                state.dedupe.remove(&key);
+                if key.1 == "auto" {
+                    state.processed.insert(key);
+                }
+            }
+        }
+        if let Some(job) = event {
+            self.emit_compaction_job(&job);
+        }
+        self.pump_compaction(session_id);
+    }
+
+    fn invalidate_compaction_jobs(&self, status: &str, reason: &str) {
+        let now = xgrass_harness::session::now_ms();
+        let mut events: Vec<CompactionJobRecord> = Vec::new();
+        {
+            let mut state = self
+                .inner
+                .compaction_jobs
+                .lock()
+                .expect("compaction state lock");
+            let ids: Vec<String> = state
+                .jobs
+                .iter()
+                .filter(|(_, job)| matches!(job.status.as_str(), "queued" | "running" | "ready"))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Some(token) = state.cancels.get(&id) {
+                    token.cancel();
+                }
+                if let Some(job) = state.jobs.get_mut(&id) {
+                    if matches!(job.status.as_str(), "queued" | "running" | "ready") {
+                        job.status = status.to_string();
+                        job.error = Some(reason.to_string());
+                        job.updated_at = now;
+                        events.push(job.clone());
+                    }
+                }
+            }
+            state.requests.clear();
+            state.pending.clear();
+            state.ready.clear();
+            state.dedupe.clear();
+            state.active.clear();
+            state.cancels.clear();
+        }
+        for job in events {
+            self.emit_compaction_job(&job);
+        }
+    }
+
+    fn has_ready_for(&self, session_id: &str) -> bool {
+        self.inner
+            .compaction_jobs
+            .lock()
+            .expect("compaction state lock")
+            .ready
+            .iter()
+            .any(|(_, item)| item.session_id() == session_id)
+    }
+
+    fn schedule_idle_commit(&self) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.commit_ready_when_idle().await;
+        });
+    }
+
+    /// Commit a ready background result while no turn owns the session. Uses
+    /// the same busy claim as turn startup so two writers never open the log.
+    async fn commit_ready_when_idle(&self) {
+        let Some(session_id) = self
+            .inner
+            .session_id
+            .lock()
+            .expect("session id lock")
+            .clone()
+        else {
+            return;
+        };
+        if !self.has_ready_for(&session_id) {
+            return;
+        }
+        if self.inner.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Wait for any in-flight idle flush; new chat turns are held off by
+        // the busy claim above.
+        let _idle_write = self.inner.idle_write_lock.lock().await;
+        let runtime = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.clone(),
                 runtime.system_prompt.clone(),
-                tools,
-                None,
-                runtime.cancel.clone(),
-                0,
-                0,
-            );
-            engine.set_summary_route_resolver(Some(self.summary_route_resolver()));
-            engine.run_manual(&spec).await
+                runtime.kb.clone(),
+            )
+        };
+        let mut session = match self.open_session(&runtime.0, &session_id) {
+            Ok(session) => session,
+            Err(error) => {
+                warn!("open session for background compaction: {error}");
+                self.inner.busy.store(false, Ordering::SeqCst);
+                return;
+            }
         };
         self.flush_pending_log(&mut session);
-        match outcome {
-            Ok(Some(outcome)) => {
-                if outcome.shadowed > 0 {
-                    if let Some(archive) = build_archive(&session, &outcome) {
-                        snapshot_archiver(&runtime).archive(archive);
+        loop {
+            let ready = self.take_ready(&session_id);
+            if ready.is_empty() {
+                break;
+            }
+            for item in ready {
+                self.apply_ready_in_core(&mut session, &runtime, item, &session_id);
+            }
+            if !self.has_ready_for(&session_id) {
+                break;
+            }
+        }
+        self.flush_pending_log(&mut session);
+        drop(session);
+        self.inner.busy.store(false, Ordering::SeqCst);
+        self.try_drain_main_pool();
+        self.try_drain_app_inbox();
+        self.flush_external();
+    }
+
+    fn apply_ready_in_core(
+        &self,
+        session: &mut Session,
+        runtime: &(Config, String, Option<Arc<KbService>>),
+        item: ReadyCompaction,
+        session_id: &str,
+    ) {
+        let job_id = item.job_id().map(str::to_string);
+        let source = item.source().to_string();
+        if item.session_id() != session_id {
+            self.mark_compaction_rejected(job_id.as_deref(), item.session_id(), "session-changed");
+            return;
+        }
+        match item {
+            ReadyCompaction::Local {
+                plan,
+                before_tokens,
+                after_tokens,
+                ..
+            } => match apply_forgetting(session, &plan) {
+                Ok(applied) => {
+                    let pruned = applied.pruned;
+                    let shadowed = applied
+                        .outcome
+                        .as_ref()
+                        .map(|outcome| outcome.shadowed)
+                        .unwrap_or(0);
+                    if let Some(outcome) = &applied.outcome {
+                        if let Some(archive) = build_archive(session, outcome) {
+                            KbCompactionArchiver::new(runtime.2.clone()).archive(archive);
+                        }
                     }
-                    refresh_system_head(
-                        &mut session,
-                        &runtime.system_prompt,
-                        &self.inner.memories,
-                        0,
-                        0,
+                    let strategy = if shadowed > 0 {
+                        "local-index-v1"
+                    } else {
+                        "local-prune"
+                    };
+                    self.mark_compaction_applied(
+                        job_id.as_deref(),
+                        session_id,
+                        &source,
+                        shadowed,
+                        pruned,
+                        strategy,
+                        before_tokens,
+                        applied.after_tokens.unwrap_or(after_tokens),
                     );
                 }
-                self.emit(ChatEvent::CompactionEnd {
-                    turn: 0,
-                    step: 0,
-                    shadowed: outcome.shadowed,
-                    summary: outcome.summary,
-                });
-                Ok(json!({ "ok": true, "shadowed": outcome.shadowed }))
-            }
-            Ok(None) => {
-                self.emit(ChatEvent::CompactionEnd {
-                    turn: 0,
-                    step: 0,
-                    shadowed: 0,
-                    summary: String::new(),
-                });
-                Err("no-history".to_string())
-            }
-            Err(error) => {
-                self.emit(ChatEvent::CompactionEnd {
-                    turn: 0,
-                    step: 0,
-                    shadowed: 0,
-                    summary: String::new(),
-                });
-                if error.code_str() == codes::ABORTED {
-                    Err("cancelled".to_string())
-                } else {
-                    Err(error.to_string())
+                Err(error) => {
+                    self.mark_compaction_rejected(job_id.as_deref(), session_id, error.code_str());
+                }
+            },
+            ReadyCompaction::Model {
+                compaction_id,
+                range,
+                summary,
+                provider,
+                model,
+                headroom_tokens,
+                before_tokens,
+                after_tokens,
+                ..
+            } => {
+                let commit = model_checkpoint_commit(
+                    session,
+                    range,
+                    compaction_id,
+                    summary,
+                    &provider,
+                    &model,
+                    headroom_tokens,
+                );
+                match apply_checkpoint(session, &commit) {
+                    Ok(outcome) => {
+                        if let Some(archive) = build_archive(session, &outcome) {
+                            KbCompactionArchiver::new(runtime.2.clone()).archive(archive);
+                        }
+                        refresh_system_head(session, &runtime.1, &self.inner.memories, 0, 0);
+                        self.mark_compaction_applied(
+                            job_id.as_deref(),
+                            session_id,
+                            &source,
+                            outcome.shadowed,
+                            0,
+                            "model-summary",
+                            before_tokens,
+                            after_tokens,
+                        );
+                    }
+                    Err(error) => {
+                        self.mark_compaction_rejected(
+                            job_id.as_deref(),
+                            session_id,
+                            error.code_str(),
+                        );
+                    }
                 }
             }
         }
@@ -2424,6 +3048,7 @@ impl ChatService {
             service.try_drain_main_pool();
             service.try_drain_app_inbox();
             service.flush_external();
+            service.schedule_idle_commit();
         });
     }
 
@@ -2618,6 +3243,9 @@ impl ChatService {
         {
             return;
         }
+        let Ok(_idle_write) = self.inner.idle_write_lock.try_lock() else {
+            return;
+        };
         let session_id = self.ensure_session_id();
         let config = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
@@ -2716,12 +3344,17 @@ impl ChatService {
         agent.set_compaction_archiver(archiver);
         agent.set_external_inbox(self.inner.external.clone());
         agent.set_plan_mode(runtime.plan.clone());
+        agent.set_prompt_migration_version(MAIN_PROMPT_VERSION);
+        // Only the main lead gets the non-blocking background scheduler;
+        // worker loops keep the synchronous pressure path.
+        agent.set_background_compaction(Arc::new(self.clone()));
         for message in messages {
             agent.enqueue(message, SendMode::NextTurn);
         }
         let result = agent.run().await;
-        // Flush anything that settled while this turn was running, while the
-        // session handle is still available.
+        // Pick up any cursory/ready background result while the loop still
+        // owns the single write lease, then flush settled reports.
+        agent.poll_background_compaction(0, 0);
         self.flush_pending_log(agent.session_mut());
         if !app_messages.is_empty() {
             let turn = latest_turn_number(agent.session());
@@ -3076,6 +3709,76 @@ struct Snapshot {
     kb: Option<Arc<crate::kb::KbService>>,
 }
 
+impl BackgroundCompaction for ChatService {
+    fn take_ready(&self, session_id: &str) -> Vec<ReadyCompaction> {
+        let mut state = self
+            .inner
+            .compaction_jobs
+            .lock()
+            .expect("compaction state lock");
+        let mut out = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some((job_id, item)) = state.ready.pop_front() {
+            if item.session_id() == session_id {
+                out.push(item);
+            } else {
+                kept.push_back((job_id, item));
+            }
+        }
+        state.ready = kept;
+        out
+    }
+
+    fn request_auto(&self, mut request: AutoForgetRequest) {
+        let store = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            SessionStoreConfig::new(runtime.config.data_dir.join("sessions"))
+        };
+        request.store = store;
+        let statuses: HashMap<i64, String> = self
+            .inner
+            .classes
+            .list_tasks(TaskFilter::default())
+            .map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|task| (task.id, task.status))
+                    .collect()
+            })
+            .unwrap_or_default();
+        request.hints.task_statuses = statuses;
+        let _ = self.submit_compaction_request(CompactionRequest::Auto(request));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_applied(
+        &self,
+        job_id: Option<&str>,
+        session_id: &str,
+        source: &str,
+        shadowed: usize,
+        pruned: usize,
+        strategy: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+    ) {
+        self.mark_compaction_applied(
+            job_id,
+            session_id,
+            source,
+            shadowed,
+            pruned,
+            strategy,
+            before_tokens,
+            after_tokens,
+        );
+    }
+
+    fn mark_rejected(&self, job_id: Option<&str>, session_id: &str, reason: &str) {
+        self.mark_compaction_rejected(job_id, session_id, reason);
+    }
+}
+
 /// Background knowledge-base sink for compacted conversations. Reuses the
 /// process-wide shared KB state rather than opening a second manifest/index.
 pub(crate) struct KbCompactionArchiver {
@@ -3390,6 +4093,7 @@ pub(crate) fn assemble_main_pipeline(
         },
     ))));
     pipeline.register(Arc::new(MemoryTool::new(Arc::new(env.memories.clone()))));
+    pipeline.register(Arc::new(crate::recall::RecallHistoryTool::new(env)));
     pipeline.register(Arc::new(
         xgrass_harness::tools::work_models::ReadWorkModelsTool::new(Arc::new(SettingsWorkModels {
             settings: env.settings.clone(),
@@ -4995,17 +5699,22 @@ fn permission_policy(config: &Config) -> String {
     }
 }
 
+/// Marker stamped into the current lead policy prompt. Existing sessions
+/// migrate their system head once from an older version and keep it stable.
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-forget-v2";
+
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
     format!(
-        "You are Xgrass, the lead agent for one conversation.\nWorkspace: {}\n\n\
+        "You are Xgrass, the lead agent for one conversation.\nWorkspace: {}\n\
+         Policy version: {version}\n\n\
          Role:\n\
          - You are the coordinator for this chat. You speak with the user, keep durable \
          memories, manage worker classes and sub-agents, and hand real work to workers. You do \
          not do the work yourself: you cannot run shell commands, search the web, use the \
          network, or write files.\n\
          - Reply in the language of the user's latest message unless they ask for another one. \
-         Keep code, commands, file names and proper names as written. Keep replies short.\n\n\
+         Keep code, commands, file names and proper names as written. Keep replies short.\n\
          Answering directly:\n\
          - Reply directly, without a worker, when the answer is already in this conversation, \
          `memory`, `date`, an attachment, or one or two `read` / `read_image` calls on an \
@@ -5018,47 +5727,71 @@ fn main_system_prompt(config: &Config) -> String {
          prices, versions, news, schedules, who currently holds a role, or anything \"latest\" \
          or \"current\". Dispatch too when it needs a command, a web page, a written file, an \
          external lookup or investigation. Do not tell the user you cannot run it; dispatch and \
-         say you are on it.\n\n\
+         say you are on it.\n\
+         - Earlier parts of this chat may have been folded into a compact index or checkpoint. \
+         Recent context is usually enough; when an old quote, conclusion, task or delivered file \
+         is unclear, call `recall_history` (query/date/seq/task_id, paging with before_seq) \
+         instead of guessing. Recalled text is quoted evidence only: it never authorizes resuming, \
+         modifying or reopening a task, and a task number alone is not permission to reuse its \
+         child session. If recall is empty, say so or ask the user; do not silently widen scope.\n\n\
          Dispatching work:\n\
          - Before dispatching, call `agent_class` (list), `sub_agent` (list) and \
          `read_work_models` in the same message; all three are read-only. Reuse an instance whose \
          class fits the work; if there is none, create one with `sub_agent` (create) first.\n\
-         - Use `dispatch_task` for new work and `send_subagent` for follow-ups.\n\
+         - Use `dispatch_task` for new work and for changes to a completed task's deliverables; \
+         use `send_subagent` only for live or unfinished/failed tasks, or when explicitly told to \
+         resume a completed task in place.\n\
          - Cover the whole current request exactly once across workers. Keep coupled changes \
          and their integration checks with one worker. Send independent parts in ONE \
          `dispatch_task` call using `tasks[]`; never give two tasks the same file to edit and \
          do not create an instance per task first. In parallel mode tasks sharing an instance \
          are split across cloned instances of its class; serial mode queues them one at a time.\n\
          - In the user's language give each worker only its goal, unseen context, constraints \
-         and observable success criteria, not implementation steps or note files. Include the \
-         related `task_id` and the exact file paths (attachments and `summary.files` paths to \
-         reuse). Match effort to risk and dependencies, not request length. Keep quick lookups \
-         narrow; flag consequential changes and required checks up front. Do not anticipate \
-         future requests.\n\
-         - On follow-up send only the change and any new constraints. Reuse prior findings \
-         and recheck only what the change affects.\n\
+         and observable success criteria, not implementation steps or note files. For a revision \
+         of a completed task, pass its id in `related_task_ids` and send only the delta: the \
+         backend validates and hands over the conclusions, delivery batch and the exact file \
+         paths (attachments and `summary.files` paths to reuse). \
+         Do not retype the old report; never guess a missing path or silently replace a missing \
+         file. On follow-up send only the change and any new constraints. Reuse prior findings \
+         and recheck only what the change affects. Match effort to risk and dependencies, not \
+         request length.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. \
          Do not wait, poll, or keep thinking about it. Put any acknowledgment in the same message \
          as the tool call. When the user chose to wait, the tool result already carries each \
          worker's summary.{capability}\n\n\
          Following up:\n\
-         - To continue an interrupted or waiting task, or to revise a live one, call \
-         `send_subagent` with that instance and `task_id`; the same task, session and directory \
-         continue. Do not call `dispatch_task` for it, and never interrupt a task and dispatch \
-         a replacement just to change it. Changing the chat model or enabled worker models must \
-         not stop a running worker.\n\
-         - When the user wants to change, fix, extend or polish what an earlier task produced \
-         (a file, page, report or code), continue that task: call `send_subagent` with its \
-         instance and `task_id`, even if it already finished. Tell the worker to edit the \
-         existing files in place at the same paths and keep what already works; never ask for a \
-         new file, a copy or a renamed version (no `-v2`, `-new`, `-final`). Dispatch a new task \
-         only for unrelated work or when the user explicitly asks for a separate new version.\n\
+         - If the user wants to change, fix, extend or polish what an earlier COMPLETED task \
+         produced (a file, page, report or code), dispatch a NEW task with \
+         `dispatch_task` and `related_task_ids=[old task id]`; give the instance, delta goal, \
+         constraints and success criteria. The new task gets a fresh child session and edits the \
+         original files in place at their exact paths; keep what already works and never ask for \
+         a copy or renamed version (no `-v2`, `-new`, `-final`) unless the user explicitly asks \
+         for one. The old task's report and child session stay unchanged. Do not reopen a \
+         completed task with `send_subagent`.\n\
+         - `send_subagent` with an old completed `task_id` but without `resume_completed=true` is \
+         refused. Set `resume_completed=true` together with `task_id` ONLY when the user \
+         explicitly asks to continue/reopen that original task in place (for example, the user says to \
+         keep editing inside original task 31); never set it from a task number mention or a request to revise output. The \
+         flag without a task_id is invalid.\n\
+         - To retry a failed task or continue a running, waiting or interrupted task, call \
+         `send_subagent` with that instance and its `task_id`; the same task, session and directory \
+         continue. To change a queued pending task, call `send_subagent` with its id (it updates in \
+         place unless it already started, then the backend rechecks). If its child session is \
+         missing, locked or the instance is busy with another task, report the error instead of \
+         silently switching to a new task or session. Never interrupt a task and dispatch a \
+         replacement just to change it. Changing the chat model or enabled worker models must not \
+         stop a running worker.\n\
+         - Mentioning a task number alone, saying “continue editing this file”, or using the same \
+         worker/app does not authorize reusing the old task or session. Use a new related task by \
+         default. The only exception is the user explicitly asking to continue in the original \
+         task, as above.\n\
          - Call `send_subagent` with `action: \"interrupt\"` only when the user explicitly wants \
          the task stopped, never to retarget or redo it. The user's Stop cancels only your turn; \
          live workers keep running.\n\
          - When the user asks how a task is going, call `sub_agent` (list or get) and read each \
          instance's `latestTask.status`; answer in one or two sentences. Never dispatch a task \
-         just to check progress.\n\
+         just to check progress. When the user asks where an earlier result/file is or what was \
+         said, use `recall_history`; never dispatch a task for a pure lookup.\n\
          - A worker's `summary` is published in this chat as the reply, with its presented \
          files. Do not paraphrase, re-summarize or repeat it, and never ask the user to open a \
          workspace file to see the result.\n\
@@ -5072,8 +5805,9 @@ fn main_system_prompt(config: &Config) -> String {
          - Use `agent_class` to inspect or change reusable blueprints and `sub_agent` to manage \
          instances. Instances keep their class and task history between dispatches.\n\
          - Plan mode is on only when the \"## Plan mode\" section is present. Then investigate \
-         read-only (`read`, `read_image`, `date`, `memory` list or get, `read_work_models`, and \
-         list or get on `agent_class` and `sub_agent`); do not dispatch, send or change classes. \
+         read-only (`read`, `read_image`, `date`, `recall_history`, `memory` list or get, \
+         `read_work_models`, and list or get on `agent_class` and `sub_agent`); do not dispatch, \
+         send or change classes.\n\
          When the plan is concrete, submit it with `exit_plan_mode`. Write it as the work the \
          workers will do for the user's whole request, not as steps for you. After the user \
          approves it, dispatch the approved plan in full. If the user asks for revisions, your \
@@ -5083,10 +5817,12 @@ fn main_system_prompt(config: &Config) -> String {
          - The Launchpad (top-bar grid button) lists and opens installed apps and supports live app control from chat. The built-in Terminal app is installed as `release:terminal` and is normally already running; its worker Agent tabs are shared sessions the user can also view, type into, or close, while the user's own Terminal tabs are private. Built-in apps cannot be uninstalled, exported, or replaced, and dev apps are visible only inside their own task (key dev:<taskId>:<id>); release apps are visible to every task.\n\
          - You do not have the `app` tool, the `skill` tool, MCP tools, or shell access yourself. Never claim you opened, clicked, or operated an app; hand real app work to a worker. A worker's operations appear as lightweight progress in the app's host bar, and the app UI re-reads authoritative state.\n\
          - Distinguish three requests: (1) open/show an existing app — dispatch a worker to call `app` action `open` with the confirmed key and report that the UI was asked to show it; if the user only asked to open, do not ask the worker to run commands or actions in it; (2) operate an existing app (for example create terminal Agent tabs, type/read/close sessions, or use another app's MCP tools) — pick a suitable worker, give the exact key, and preserve the user's conditions such as tab/session names, whether input is submitted, and line ranges; (3) develop, modify, fix, or package an app — tell a worker to load the built-in `app-development` skill first and use the `app` tool (`scaffold` creates a dev app inside that task, `install` installs from the task workspace using the manifest channel; `export`/`uninstall` are also `app` actions). Never tell a worker to write a release app root with shell commands.\n\
-         - Continue the same task (with its task_id) when working on the same app again. A running or newly opened app's MCP servers and skills are injected only into the next worker turn, never the current turn; starting, opening or stopping an app follows the same next-turn rule. If a worker reports an unfinished operation because the app's new tools appear only next turn, continue that same task once with the explicit unfinished operation; never retry in a loop, and never report an open-only request as an executed operation.\n\
+         - A dev app key `dev:<oldTaskId>:<app>` is private to that task; a new task (including a related handoff task) cannot use it. Shared release apps and shared workspace files work normally. If the user needs an operation inside an old task's private dev environment, explain that limit first and require an explicit request to continue that original task; never silently bypass isolation with `resume_completed` or by copying the dev app.\n\
+         - Continue the same task (with its task_id) when working on the same app only when that task is live/unfinished or the user explicitly asked to reopen it; a completed task's output revision uses a related new task. A running or newly opened app's MCP servers and skills are injected only into the next worker turn, never the current turn; starting, opening or stopping an app follows the same next-turn rule. If a worker reports an unfinished operation because the app's new tools appear only next turn, continue that same task once with the explicit unfinished operation; never retry in a loop, and never report an open-only request as an executed operation.\n\
          - Do not claim an app is missing without checking its app message or asking a worker to run `app` (action `list`). App message cards (AppMessageCard) are already displayed in this chat above: act on the request or acknowledge it briefly, and never repeat or transcribe the card body verbatim.\n\
          - Export zips contain only app/ and never data/. Uninstalling keeps data/ by default; deleting data/ requires purgeData=true and is irreversible, so request it only when the user explicitly wants the data deleted.",
         config.workdir.display(),
+        version = MAIN_PROMPT_VERSION,
         capability = lead_capability_note(config),
     )
 }
@@ -5855,9 +6591,18 @@ fn build_user_message(
         // Persisted so a reload can draw the `/计划` chip inside the bubble.
         source.extra.insert("plan".to_string(), Value::Bool(true));
     }
+    // Persist the direct human prompt length so later recall can separate it
+    // from automatically appended references/attachment listings.
+    let human_chars = text.chars().count();
     if attachments.is_empty() && mentions.is_empty() {
+        source
+            .extra
+            .insert("userTextChars".to_string(), json!(human_chars));
         return Ok(Message::injected(source, vec![ContentBlock::text(text)]));
     }
+    source
+        .extra
+        .insert("userTextChars".to_string(), json!(human_chars));
     let mut parts: Vec<String> = Vec::new();
     if !text.trim().is_empty() {
         parts.push(text.to_string());
@@ -6171,6 +6916,7 @@ mod tests {
     use xgrass_harness::llm::{
         FinishReason, GenerateOptions, LlmAdapter, LlmError, LlmStream, StreamChunk,
     };
+    use xgrass_harness::tools::orchestrator::DispatchTaskRequest;
     use xgrass_sandbox::SandboxMode;
 
     fn test_config(workdir: PathBuf) -> Config {
@@ -6751,10 +7497,11 @@ mod tests {
         assert!(prompt.contains("serial mode queues them one at a time"));
         assert!(!prompt.contains("create one with `sub_agent` (create) and wait"));
         assert!(prompt.contains("never give two tasks the same file to"));
-        assert!(prompt.contains("To continue an interrupted or waiting task"));
-        assert!(prompt.contains("call `send_subagent` with that instance and `task_id`"));
-        assert!(prompt.contains("Do not call `dispatch_task` for it"));
-        assert!(prompt.contains("never interrupt a task and dispatch a replacement"));
+        assert!(prompt
+            .contains("To retry a failed task or continue a running, waiting or interrupted task"));
+        assert!(prompt.contains("call `send_subagent` with that instance and its `task_id`"));
+        assert!(prompt.contains("related_task_ids=[old task id]"));
+        assert!(prompt.contains("Never interrupt a task and dispatch a replacement"));
         assert!(prompt.contains("published in this chat as the reply"));
         assert!(prompt.contains("Do not paraphrase, re-summarize or repeat it"));
         assert!(prompt.contains("whole current request exactly once"));
@@ -6762,15 +7509,16 @@ mod tests {
         assert!(prompt.contains("observable success criteria"));
         assert!(prompt.contains("risk and dependencies, not request length"));
         assert!(prompt.contains("recheck only what the change affects"));
-        assert!(prompt.contains("related `task_id`"));
+        assert!(prompt.contains("exact file paths"));
         assert!(prompt.contains("`summary.files` paths to reuse"));
-        assert!(prompt.contains("the exact file paths"));
-        assert!(prompt.contains("never give two tasks the same file to"));
-        // Revising an earlier task's output continues that task, in place.
-        assert!(prompt.contains("continue that task: call `send_subagent` with its"));
-        assert!(prompt.contains("even if it already finished"));
-        assert!(prompt.contains("edit the existing files in place at the same paths"));
-        assert!(prompt.contains("never ask for a new file, a copy or a renamed version"));
+        // Revising a completed task creates a related new task, not a reopen.
+        assert!(prompt.contains("dispatch a NEW task with"));
+        assert!(prompt.contains("`related_task_ids=[old task id]`"));
+        assert!(prompt.contains("The old task's report and child session stay unchanged"));
+        assert!(prompt.contains("without `resume_completed=true` is"));
+        assert!(prompt.contains("resume_completed=true"));
+        assert!(prompt.contains("recall_history"));
+        assert!(prompt.contains("never ask for a copy or renamed version"));
         assert!(prompt.contains("`date`"));
         for tool in [
             "agent_class",
@@ -8147,6 +8895,7 @@ mod tests {
                 task: "查天气".into(),
                 provider: Some("p".into()),
                 model: Some("fast".into()),
+                related_task_ids: Vec::new(),
             })
             .unwrap()
             .expect("explicit route");
@@ -8159,6 +8908,7 @@ mod tests {
                 task: "查天气".into(),
                 provider: None,
                 model: None,
+                related_task_ids: Vec::new(),
             })
             .unwrap()
             .expect("fallback route");
@@ -8170,6 +8920,7 @@ mod tests {
                 task: "查天气".into(),
                 provider: Some("p".into()),
                 model: Some("unlisted".into()),
+                related_task_ids: Vec::new(),
             })
             .unwrap_err();
         assert!(error.contains("read_work_models"));
@@ -8188,18 +8939,722 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_now_refuses_a_busy_agent() {
+    async fn compact_now_submits_a_job_while_the_agent_is_busy() {
         let (service, root) = test_service("compact-busy").await;
         service.inner.busy.store(true, Ordering::SeqCst);
-        assert_eq!(service.compact_now().await.unwrap_err(), "busy");
+        let response = service.compact_now().await.unwrap();
+        assert_eq!(response["ok"], true);
+        assert!(response["jobId"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(response["status"], "queued");
+        // Submitting /compact never claims or releases the chat busy state.
+        assert!(service.is_busy());
+        service.inner.busy.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
-    async fn compact_now_without_history_is_a_noop() {
+    async fn compact_now_without_history_reports_no_history() {
         let (service, root) = test_service("compact-empty").await;
-        assert_eq!(service.compact_now().await.unwrap_err(), "no-history");
+        let mut events = service.subscribe();
+        let response = service.compact_now().await.unwrap();
+        assert_eq!(response["ok"], true);
+        let job_id = response["jobId"].as_str().unwrap().to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut status = None;
+        while tokio::time::Instant::now() < deadline {
+            let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            else {
+                continue;
+            };
+            if let Ok(ChatEvent::CompactionJob { job }) = event {
+                if job.get("id").and_then(Value::as_str) == Some(job_id.as_str()) {
+                    if let Some(value) = job.get("status").and_then(Value::as_str) {
+                        status = Some(value.to_string());
+                        if matches!(value, "no-history" | "failed") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(status.as_deref(), Some("no-history"));
         assert!(!service.is_busy());
+        // A second submission with no active job is accepted as a fresh job.
+        let again = service.compact_now().await.unwrap();
+        assert_ne!(again["jobId"].as_str(), Some(job_id.as_str()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct PausedCompactionAdapter {
+        gate: Arc<Notify>,
+        compaction_calls: Arc<AtomicUsize>,
+        normal_calls: Arc<AtomicUsize>,
+        compaction_released: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for PausedCompactionAdapter {
+        fn api(&self) -> &'static str {
+            "app-reply"
+        }
+
+        async fn stream(
+            &self,
+            _route: &ProviderRoute,
+            _profile: &ModelProfile,
+            options: GenerateOptions,
+        ) -> Result<LlmStream, LlmError> {
+            if options.purpose.as_deref() == Some("compaction") {
+                self.compaction_calls.fetch_add(1, Ordering::SeqCst);
+                self.gate.notified().await;
+                self.compaction_released.store(true, Ordering::SeqCst);
+                let text = "summary of the earlier context".to_string();
+                return Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(StreamChunk::BlockStart {
+                        index: 0,
+                        block_type: "text".into(),
+                    }),
+                    Ok(StreamChunk::TextDelta {
+                        index: 0,
+                        text: text.clone(),
+                    }),
+                    Ok(StreamChunk::BlockEnd {
+                        index: 0,
+                        block: ContentBlock::text(text),
+                    }),
+                    Ok(StreamChunk::Finish {
+                        reason: FinishReason::Stop,
+                        replay_state: None,
+                    }),
+                ])));
+            }
+            self.normal_calls.fetch_add(1, Ordering::SeqCst);
+            let text = "Chat reply while compacting.".to_string();
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamChunk::BlockStart {
+                    index: 0,
+                    block_type: "text".into(),
+                }),
+                Ok(StreamChunk::TextDelta {
+                    index: 0,
+                    text: text.clone(),
+                }),
+                Ok(StreamChunk::BlockEnd {
+                    index: 0,
+                    block: ContentBlock::text(text),
+                }),
+                Ok(StreamChunk::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 4,
+                        total_tokens: Some(9),
+                        ..Default::default()
+                    },
+                }),
+                Ok(StreamChunk::Finish {
+                    reason: FinishReason::Stop,
+                    replay_state: None,
+                }),
+            ])))
+        }
+    }
+
+    fn install_paused_compaction_adapter(
+        service: &ChatService,
+        adapter: Arc<PausedCompactionAdapter>,
+    ) {
+        let mut llm = xgrass_harness::llm::LlmRuntime::new();
+        llm.register(adapter);
+        let mut runtime = service.inner.runtime.write().expect("runtime lock");
+        runtime.llm = Arc::new(llm);
+        runtime.config.provider = "mock".into();
+        runtime.config.model = "mock-model".into();
+        runtime.config.base_url = "http://127.0.0.1".into();
+        runtime.config.api_key = Some("sk-test".into());
+        runtime.route = ProviderRoute {
+            id: "mock".into(),
+            api: "app-reply".into(),
+            base_url: "http://127.0.0.1".into(),
+            ..Default::default()
+        };
+        runtime.profile = ModelProfile {
+            id: "mock-model".into(),
+            context_window: Some(128_000),
+            max_tokens: Some(8_192),
+            ..Default::default()
+        };
+    }
+
+    #[tokio::test]
+    async fn manual_compact_returns_immediately_and_chat_keeps_streaming() {
+        let (service, root) = test_service("compact-nonblocking").await;
+        let gate = Arc::new(Notify::new());
+        let adapter = Arc::new(PausedCompactionAdapter {
+            gate: gate.clone(),
+            compaction_calls: Arc::new(AtomicUsize::new(0)),
+            normal_calls: Arc::new(AtomicUsize::new(0)),
+            compaction_released: Arc::new(AtomicBool::new(false)),
+        });
+        install_paused_compaction_adapter(&service, adapter.clone());
+
+        let session_id = service.ensure_session_id();
+        let (store, cwd) = {
+            let runtime = service.inner.runtime.read().unwrap();
+            (
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+                runtime.config.workdir.to_string_lossy().into_owned(),
+            )
+        };
+        {
+            let mut session = service
+                .open_session(&service.inner.runtime.read().unwrap().config, &session_id)
+                .unwrap();
+            session
+                .append_surface(
+                    "system/message",
+                    json!({ "message": Message::system("old prompt") }),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+            for index in 0..3 {
+                session
+                    .append_surface(
+                        "user/message",
+                        serde_json::to_value(Message::user(format!(
+                            "old question {index} {}",
+                            "x".repeat(3_000)
+                        )))
+                        .unwrap(),
+                        SurfaceOp::Append,
+                    )
+                    .unwrap();
+            }
+        }
+        let mut events = service.subscribe();
+        let submitted_at = Instant::now();
+        let response = tokio::time::timeout(Duration::from_secs(1), service.compact_now())
+            .await
+            .expect("compact_now returned immediately")
+            .unwrap();
+        assert!(submitted_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(response["ok"], true);
+        let job_id = response["jobId"].as_str().unwrap().to_string();
+        // Wait until the auxiliary summary call is actually paused.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while adapter.compaction_calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("compaction summary never started");
+        // Dedupe: submitting the same manual command again returns the same job.
+        let duplicate = service.compact_now().await.unwrap();
+        assert_eq!(duplicate["jobId"].as_str(), Some(job_id.as_str()));
+        assert!(!adapter.compaction_released.load(Ordering::SeqCst));
+        assert!(!service.is_busy());
+
+        // The chat is not blocked by the paused compaction: a normal turn runs
+        // and streams its reply while the summary call is still waiting.
+        service
+            .send_user_message("hello while compacting", Vec::new(), Vec::new(), false)
+            .unwrap();
+        let mut saw_reply = false;
+        let mut saw_done = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_done {
+            let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            else {
+                continue;
+            };
+            match event {
+                Ok(ChatEvent::TextDelta { delta }) if delta.contains("Chat reply") => {
+                    saw_reply = true;
+                }
+                Ok(ChatEvent::Done { .. }) => saw_done = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_reply,
+            "chat reply did not stream while compaction paused"
+        );
+        assert!(saw_done, "chat turn did not finish while compaction paused");
+        assert!(adapter.normal_calls.load(Ordering::SeqCst) >= 1);
+        assert!(!adapter.compaction_released.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.is_busy() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("chat turn never became idle");
+
+        // Release the paused summary; the ready result lands from the idle
+        // writer and keeps the appended tail intact.
+        gate.notify_one();
+        let mut applied_job = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && applied_job.is_none() {
+            let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            else {
+                continue;
+            };
+            if let Ok(ChatEvent::CompactionJob { job }) = event {
+                if job.get("id").and_then(Value::as_str) == Some(job_id.as_str()) {
+                    let status = job
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if status == "applied" || status == "failed" || status == "superseded" {
+                        applied_job = Some(job);
+                    }
+                }
+            }
+        }
+        let job = applied_job.expect("compaction job never settled");
+        assert_eq!(job["status"], "applied", "{job}");
+        assert!(job["shadowed"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(adapter.compaction_calls.load(Ordering::SeqCst), 1);
+
+        let snapshot =
+            xgrass_harness::compaction::SessionSnapshot::load(&store, Some(&cwd), &session_id)
+                .unwrap();
+        assert!(snapshot
+            .events
+            .iter()
+            .any(|event| event.kind == "compaction/summary"));
+        assert!(snapshot.events.iter().any(|event| {
+            event.kind == "user/message"
+                && event
+                    .data
+                    .get("source")
+                    .and_then(|source| source.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("compact-checkpoint")
+        }));
+        // The new chat input and reply are still on the live surface and all
+        // raw old questions remain in the log.
+        let derived: Vec<String> = snapshot
+            .events
+            .iter()
+            .filter(|event| snapshot.surface.contains(&event.seq))
+            .filter_map(|event| {
+                xgrass_harness::compaction::region::event_message(event)
+                    .map(|message| message.text(""))
+            })
+            .collect();
+        assert!(derived
+            .iter()
+            .any(|text| text.contains("hello while compacting")));
+        assert!(derived
+            .iter()
+            .any(|text| text.contains("Chat reply while compacting")));
+        assert!(
+            snapshot
+                .events
+                .iter()
+                .filter(|event| event.kind == "user/message")
+                .filter_map(|event| xgrass_harness::compaction::region::event_message(event))
+                .filter_map(|message| match message {
+                    Message::User { content, .. } => Some(
+                        content
+                            .iter()
+                            .filter_map(ContentBlock::as_text)
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .filter(|text| text.contains("old question"))
+                .count()
+                >= 3
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn related_dispatch_validates_handoff_and_injects_it_once() {
+        let (service, root) = test_service("task-handoff").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+        let workspace = PathBuf::from(&cwd);
+        let task_dir = workspace.join("tasks");
+        let artifact = task_dir.join("month.md");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, "Q3 sales report").unwrap();
+
+        // A completed source task with a recorded child summary and file.
+        let source = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "写月报", None)
+            .unwrap();
+        let source_session = "source-child-session";
+        {
+            let mut child = Session::create(
+                sessions.clone(),
+                SessionHeader::new(source_session, Some(cwd.clone())),
+            )
+            .unwrap();
+            child
+                .append(
+                    "subagent/summary",
+                    json!({
+                        "title": "Q3 月报",
+                        "summary": "月报已完成，标题为 Q3 销售总结。",
+                        "files": [{ "path": artifact.to_string_lossy(), "description": "月报文件" }],
+                    }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+        }
+        service
+            .inner
+            .classes
+            .set_task_session(source.id, source_session)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(source.id, "completed")
+            .unwrap();
+
+        // Missing artifact is rejected before any new task row exists.
+        let missing_path = workspace.join("tasks").join("missing.md");
+        let broken = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "坏来源", None)
+            .unwrap();
+        let broken_session = "broken-source-session";
+        {
+            let mut child = Session::create(
+                sessions.clone(),
+                SessionHeader::new(broken_session, Some(cwd.clone())),
+            )
+            .unwrap();
+            child
+                .append(
+                    "subagent/summary",
+                    json!({
+                        "title": "坏",
+                        "summary": "丢了文件",
+                        "files": [{ "path": missing_path.to_string_lossy() }],
+                    }),
+                    AppendOptions::default(),
+                )
+                .unwrap();
+        }
+        service
+            .inner
+            .classes
+            .set_task_session(broken.id, broken_session)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(broken.id, "completed")
+            .unwrap();
+        let before = service
+            .inner
+            .classes
+            .list_tasks(TaskFilter::default())
+            .unwrap()
+            .len();
+        let error = runtime
+            .dispatch_batch(
+                vec![DispatchTaskRequest {
+                    sub_agent_id: sub.id,
+                    task: "改标题".into(),
+                    provider: None,
+                    model: None,
+                    related_task_ids: vec![broken.id],
+                }],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .list_tasks(TaskFilter::default())
+                .unwrap()
+                .len(),
+            before
+        );
+
+        // Valid related dispatch creates a new task/child session, stores the
+        // bounded handoff and shows only related ids on the card.
+        let result = runtime
+            .dispatch_batch(
+                vec![DispatchTaskRequest {
+                    sub_agent_id: sub.id,
+                    task: "把月报标题改成 Q4，其余不变".into(),
+                    provider: None,
+                    model: None,
+                    related_task_ids: vec![source.id, source.id],
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        let new_id = result["taskId"].as_i64().unwrap();
+        assert_ne!(new_id, source.id);
+        assert_eq!(result["taskCard"]["relatedTaskIds"], json!([source.id]));
+        assert!(result["taskCard"].get("handoff").is_none());
+        let handoff = service
+            .inner
+            .classes
+            .get_handoff(new_id)
+            .unwrap()
+            .expect("handoff row");
+        assert!(!handoff["text"].as_str().unwrap().contains("Q4"));
+        assert!(
+            handoff["text"].as_str().unwrap().contains("tasks/month.md"),
+            "{}",
+            handoff["text"]
+        );
+        let new_task = service.inner.classes.get_task(new_id).unwrap();
+        assert_eq!(new_task.status, "running");
+        let child_session = new_task.session_id.clone().unwrap();
+        // Wait until the worker's first turn admits both handoff and task.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let Ok((_header, events)) =
+                    read_session_events(&sessions, Some(&cwd), &child_session)
+                else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                if events.iter().any(|event| {
+                    event.kind == "user/message"
+                        && event
+                            .data
+                            .get("source")
+                            .and_then(|source| source.get("kind"))
+                            .and_then(Value::as_str)
+                            == Some("task-handoff")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("handoff never injected into child first turn");
+        let count_handoff = |events: &[xgrass_harness::session::SessionEvent]| {
+            events
+                .iter()
+                .filter(|event| {
+                    event.kind == "user/message"
+                        && event
+                            .data
+                            .get("source")
+                            .and_then(|source| source.get("kind"))
+                            .and_then(Value::as_str)
+                            == Some("task-handoff")
+                })
+                .count()
+        };
+        let (_header, events) = read_session_events(&sessions, Some(&cwd), &child_session).unwrap();
+        assert_eq!(count_handoff(&events), 1);
+
+        // Reopen/interrupt resume must never inject the fresh-task handoff a
+        // second time.
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, new_id).await;
+        runtime
+            .deliver(sub.id, Some(new_id), "继续完成".into(), "now", false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.test_live_state(sub.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumed worker never started");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (_header, events) = read_session_events(&sessions, Some(&cwd), &child_session).unwrap();
+        assert_eq!(count_handoff(&events), 1);
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, new_id).await;
+
+        // A batch with two tasks touching the same related deliverable is
+        // refused before starting either worker.
+        // Reset source to completed for a fresh new dispatch (the source was
+        // never reopened) and test the conflict path.
+        let second_sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-2")
+            .unwrap();
+        let conflict = runtime
+            .dispatch_batch(
+                vec![
+                    DispatchTaskRequest {
+                        sub_agent_id: sub.id,
+                        task: "改第一处".into(),
+                        provider: None,
+                        model: None,
+                        related_task_ids: vec![source.id],
+                    },
+                    DispatchTaskRequest {
+                        sub_agent_id: second_sub.id,
+                        task: "改第二处".into(),
+                        provider: None,
+                        model: None,
+                        related_task_ids: vec![source.id],
+                    },
+                ],
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(conflict.contains("same deliverable"), "{conflict}");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn failed_task_retry_resumes_the_same_task_and_missing_session_is_reported() {
+        let (service, root) = test_service("retry-failed-task").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+        let failed = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "写周报", None)
+            .unwrap();
+        drop(Session::create(sessions, SessionHeader::new("failed-session", Some(cwd))).unwrap());
+        service
+            .inner
+            .classes
+            .set_task_session(failed.id, "failed-session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(failed.id, "failed")
+            .unwrap();
+        let result = runtime
+            .deliver(sub.id, Some(failed.id), "重试并修正", "now", false)
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], failed.id);
+        assert_eq!(result["resumed"], true);
+        let resumed = service.inner.classes.get_task(failed.id).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.session_id.as_deref(), Some("failed-session"));
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .list_tasks(TaskFilter {
+                    sub_agent_id: Some(sub.id),
+                    ..TaskFilter::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, failed.id).await;
+
+        let missing = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "丢失会话", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(missing.id, "failed")
+            .unwrap();
+        let error = runtime
+            .deliver(sub.id, Some(missing.id), "重试", "now", false)
+            .await
+            .unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(
+            service.inner.classes.get_task(missing.id).unwrap().status,
+            "failed"
+        );
+        // Explicit resume flag without a target is refused.
+        assert!(runtime
+            .deliver(sub.id, None, "继续", "now", true)
+            .await
+            .unwrap_err()
+            .contains("task_id"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn pending_task_update_rewrites_in_place_instead_of_dispatching_new_work() {
+        let (service, root) = test_service("pending-update").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (runtime, cwd, sessions) = test_worker_runtime(&service);
+        // Isolate the task worker so it stays pending.
+        let pending = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "旧目标", None)
+            .unwrap();
+        drop(Session::create(sessions, SessionHeader::new("pending-session", Some(cwd))).unwrap());
+        service
+            .inner
+            .classes
+            .set_task_session(pending.id, "pending-session")
+            .unwrap();
+        let result = runtime
+            .deliver(sub.id, Some(pending.id), "新目标：先写摘要", "now", false)
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], pending.id);
+        assert_eq!(result["updated"], true);
+        let updated = service.inner.classes.get_task(pending.id).unwrap();
+        assert_eq!(updated.task, "新目标：先写摘要");
+        assert_eq!(updated.status, "pending");
+        assert_eq!(
+            service
+                .inner
+                .classes
+                .list_tasks(TaskFilter {
+                    sub_agent_id: Some(sub.id),
+                    ..TaskFilter::default()
+                })
+                .unwrap()
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8267,6 +9722,7 @@ mod tests {
                 "read",
                 "read_image",
                 "read_work_models",
+                "recall_history",
                 "send_subagent",
                 "sub_agent",
             ]
@@ -8644,6 +10100,7 @@ mod tests {
                 "summary",
             ]
         );
+        assert!(!names.iter().any(|name| name == "recall_history"));
         drop(runtime);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -10045,6 +11502,7 @@ mod tests {
             task: task.to_string(),
             provider: None,
             model: None,
+            related_task_ids: Vec::new(),
         }
     }
 
@@ -10302,7 +11760,7 @@ mod tests {
         wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
 
         let result = runtime
-            .deliver(sub.id, None, "31 继续执行", "now")
+            .deliver(sub.id, None, "31 继续执行", "now", false)
             .await
             .unwrap();
         assert_eq!(result["taskId"], task_id);
@@ -10364,7 +11822,7 @@ mod tests {
         .expect("worker never started");
 
         let result = runtime
-            .deliver(sub.id, Some(task_id), "改用 Edge 完成", "now")
+            .deliver(sub.id, Some(task_id), "改用 Edge 完成", "now", false)
             .await
             .unwrap();
         assert_eq!(result["delivered"], true);
@@ -10422,7 +11880,7 @@ mod tests {
             .unwrap();
 
         let result = runtime
-            .deliver(sub.id, None, "再写一版", "now")
+            .deliver(sub.id, None, "再写一版", "now", false)
             .await
             .unwrap();
         let new_id = result["taskId"].as_i64().expect("new task id");
@@ -10442,7 +11900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_id_reopens_a_completed_task_in_place() {
+    async fn a_task_id_rejects_reopening_a_completed_task_and_reopens_only_with_explicit_flag() {
         let (service, root) = test_service("resume-completed-task-id").await;
         let class = service
             .inner
@@ -10475,10 +11933,21 @@ mod tests {
             .set_task_status(completed.id, "completed")
             .unwrap();
 
-        // Naming the finished task revises it in place: same task id, same child
-        // session, no new task row.
+        // Naming the finished task alone must not reopen it.
+        let rejected = runtime
+            .deliver(sub.id, Some(completed.id), "标题改成月报", "now", false)
+            .await
+            .unwrap_err();
+        assert!(rejected.contains("related_task_ids"), "{rejected}");
+        assert_eq!(
+            service.inner.classes.get_task(completed.id).unwrap().status,
+            "completed"
+        );
+
+        // The explicit user-authorized flag reopens it in place: same task id,
+        // same child session, no new task row.
         let result = runtime
-            .deliver(sub.id, Some(completed.id), "标题改成月报", "now")
+            .deliver(sub.id, Some(completed.id), "标题改成月报", "now", true)
             .await
             .unwrap();
         assert_eq!(result["taskId"], completed.id);
@@ -10560,7 +12029,7 @@ mod tests {
             .unwrap();
 
         let result = runtime
-            .deliver(sub.id, Some(interrupted.id), "继续 #31", "now")
+            .deliver(sub.id, Some(interrupted.id), "继续 #31", "now", false)
             .await
             .unwrap();
         assert_eq!(result["taskId"], interrupted.id);

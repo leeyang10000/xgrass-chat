@@ -98,6 +98,14 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "composer.builtinCompact"), "Compact older context now to free space (takes no arguments)");
   assert.equal(translate("zh", "composer.compactNoHistory"), "暂无可压缩的历史记录。");
   assert.equal(translate("en", "composer.compactNoHistory"), "No compactable history yet.");
+  assert.equal(
+    translate("zh", "composer.compactSubmitted"),
+    "已提交后台压缩，可继续聊天。",
+  );
+  assert.equal(
+    translate("en", "composer.compactSubmitted"),
+    "Background compaction submitted; you can keep chatting.",
+  );
   assert.equal(translate("zh", "task.status.completed"), "已完成");
   assert.equal(translate("en", "task.status.waitingUser"), "Waiting for you");
   assert.equal(translate("en", "task.previewTitle", { id: 7 }), "Task #7");

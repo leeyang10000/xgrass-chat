@@ -725,6 +725,32 @@ export interface LivePlanReviewAskSnapshot {
  * First frame on every `/api/events` connection: the live turn state at the
  * moment of subscribe, followed by every event broadcast after it.
  */
+/** One background compaction job state (`compaction-job` event / snapshot). */
+export interface CompactionJobView {
+  id: string;
+  sessionId?: string;
+  source: "manual" | "auto" | string;
+  trigger?: "idle" | "pressure" | "manual" | string | null;
+  status:
+    | "queued"
+    | "running"
+    | "ready"
+    | "applied"
+    | "no-history"
+    | "superseded"
+    | "failed"
+    | "cancelled"
+    | string;
+  shadowed?: number;
+  pruned?: number;
+  beforeTokens?: number | null;
+  afterTokens?: number | null;
+  strategy?: string | null;
+  error?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 export interface LiveSnapshotEvent {
   type: "live-snapshot";
   busy: boolean;
@@ -736,6 +762,7 @@ export interface LiveSnapshotEvent {
   questions: LiveQuestionAskSnapshot[];
   plan_reviews: LivePlanReviewAskSnapshot[];
   compaction?: boolean;
+  compaction_jobs?: CompactionJobView[];
 }
 
 export type ChatEvent =
@@ -868,6 +895,7 @@ export type ChatEvent =
       shadowed: number;
       summary: string;
     }
+  | { type: "compaction-job"; job: CompactionJobView }
   | { type: "turn-end"; turn: number; duration_ms: number }
   | { type: "app-open"; app: AppOpenRecord; source?: "worker" }
   | { type: "app-list"; apps: AppSummary[] }
@@ -1214,6 +1242,8 @@ export interface CompactEntry {
   kind: "compact";
   id: string;
   timestamp: number;
+  /** Background compaction job id, when this row tracks one job. */
+  jobId?: string;
   /** Surface messages the checkpoint replaced (0 while still running). */
   count: number;
   summary: string;

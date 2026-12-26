@@ -6957,8 +6957,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         };
         let (out_tx, _out_rx) = mpsc::channel(16);
         let (worker_events_tx, mut worker_events_rx) = mpsc::unbounded_channel::<u64>();
-        let (input_tx, mut worker) =
-            spawn_input_worker(inner.clone(), out_tx, worker_events_tx);
+        let (input_tx, mut worker) = spawn_input_worker(inner.clone(), out_tx, worker_events_tx);
 
         // Accepted press + release must both finish on the old target before
         // the switch barrier is released, even when the press CDP response is
@@ -7136,8 +7135,14 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         ] {
             assert!(!target_is_adoptable_page(&info), "{info}");
         }
-        assert!(target_url_matches_hint("about:blank", "https://opened.test/"));
-        assert!(target_url_matches_hint("https://opened.test/", "about:blank"));
+        assert!(target_url_matches_hint(
+            "about:blank",
+            "https://opened.test/"
+        ));
+        assert!(target_url_matches_hint(
+            "https://opened.test/",
+            "about:blank"
+        ));
         assert!(target_url_matches_hint(
             "https://opened.test/",
             "https://opened.test/"

@@ -48,8 +48,9 @@ pub fn build_archive(session: &Session, outcome: &CompactionOutcome) -> Option<C
     if outcome.shadowed_seqs.is_empty() {
         return None;
     }
+    let is_model = outcome.strategy != super::LOCAL_STRATEGY;
     let summary_event = session.events().iter().find(|event| {
-        event.kind == "compaction/summary"
+        (event.kind == "compaction/summary" || (event.kind == "compaction/local" && !is_model))
             && event
                 .data
                 .get("compactionId")
@@ -85,9 +86,18 @@ pub fn build_archive(session: &Session, outcome: &CompactionOutcome) -> Option<C
     let _ = writeln!(markdown, "- provider: {provider}");
     let _ = writeln!(markdown, "- model: {model}");
     let _ = writeln!(markdown, "- shadowed tokens: {shadowed_tokens}");
+    let _ = writeln!(markdown, "- strategy: {}", outcome.strategy);
+    if let Some(reason) = summary_event
+        .and_then(|event| event.data.get("reason"))
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(markdown, "- reason: {reason}");
+    }
     let _ = writeln!(markdown, "- cwd: {}", session.cwd().unwrap_or_default());
-    markdown.push_str("\n## Summary\n\n");
-    markdown.push_str(outcome.summary.trim());
+    if is_model {
+        markdown.push_str("\n## Summary\n\n");
+        markdown.push_str(outcome.summary.trim());
+    }
     markdown.push_str("\n\n## Conversation\n");
     if rounds.is_empty() {
         markdown.push_str("\n_No plain conversation turns were kept in this compaction._\n");
@@ -146,9 +156,14 @@ fn collect_rounds(session: &Session, seqs: &[u64]) -> Vec<Round> {
                 });
             }
             "assistant/message" => {
-                let Some(Message::Assistant { .. }) = region::event_message(event) else {
+                let Some(Message::Assistant { source, .. }) = region::event_message(event) else {
                     continue;
                 };
+                // Worker reports and other injected assistant rows are not the
+                // conversation's public answers.
+                if source.kind != "model" {
+                    continue;
+                }
                 let Some(text) = plain_text(event) else {
                     continue;
                 };
@@ -242,6 +257,7 @@ mod tests {
             summary: summary.into(),
             compaction_id: "abcdefgh-1234".into(),
             shadowed_seqs: vec![0, 1, 2, 3, 4, 5],
+            strategy: "model-summary".into(),
         }
     }
 

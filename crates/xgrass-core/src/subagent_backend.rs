@@ -40,6 +40,7 @@ use crate::chat::{
     PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
+use crate::handoff;
 use crate::sandbox_host::CwdScopedHost;
 use crate::settings::{Settings, WorkerModel};
 
@@ -378,7 +379,7 @@ impl SubAgentRuntime {
     }
 
     fn task_card(&self, task: &TaskRecord, sub: &SubAgentRecord, class: &ClassRecord) -> Value {
-        json!({
+        let mut card = json!({
             "taskId": task.id,
             "sessionId": task.session_id,
             "subAgentId": sub.id,
@@ -389,7 +390,16 @@ impl SubAgentRuntime {
             "status": task.status,
             "provider": task.provider,
             "model": task.model,
-        })
+        });
+        // Only relation ids travel on the visible card; the bounded handoff
+        // material itself is stored separately and injected once into the new
+        // child's first turn.
+        if let Ok(Some(payload)) = self.classes.get_handoff(task.id) {
+            if let Some(ids) = payload.get("relatedTaskIds") {
+                card["relatedTaskIds"] = ids.clone();
+            }
+        }
+        card
     }
 
     /// Full task card for an existing task, used by follow-up deliveries so the
@@ -480,7 +490,22 @@ impl SubAgentRuntime {
 
         self.classes.set_task_session(task.id, &session_id)?;
         let first = Message::user(task.task.clone());
-        self.start_child(task, sub, class, session, Some((first, SendMode::NextTurn)))
+        // A handoff is injected only into a brand-new child's first turn;
+        // queue waits and restarts still find it in task_handoffs.
+        let handoff = self
+            .classes
+            .get_handoff(task.id)
+            .ok()
+            .flatten()
+            .and_then(|payload| handoff::handoff_injection_text(&payload));
+        self.start_child(
+            task,
+            sub,
+            class,
+            session,
+            Some((first, SendMode::NextTurn)),
+            handoff,
+        )
     }
 
     /// Reopen a task's existing child session after an unclean shutdown and
@@ -521,12 +546,15 @@ impl SubAgentRuntime {
         repair_dangling_tool_calls(&mut session)?;
         let sub = self.classes.get_sub_agent(task.sub_agent_id)?;
         let class = self.classes.get_class(task.class_id)?;
+        // Reopening an existing child never injects the fresh-task handoff a
+        // second time.
         self.start_child(
             task.clone(),
             sub,
             class,
             session,
             Some((first, SendMode::NextTurn)),
+            None,
         )
     }
 
@@ -634,6 +662,7 @@ impl SubAgentRuntime {
         class: ClassRecord,
         session: Session,
         initial: Option<(Message, SendMode)>,
+        handoff: Option<String>,
     ) -> Result<(), String> {
         let session_id = session.header().id.clone();
         let workdir = PathBuf::from(&self.cwd);
@@ -825,6 +854,15 @@ impl SubAgentRuntime {
                     ),
                     SendMode::NextTurn,
                 ));
+        }
+        if let Some(text) = handoff {
+            external.lock().expect("child external lock").push((
+                Message::injected(
+                    MessageSource::kind("task-handoff"),
+                    vec![ContentBlock::text(text)],
+                ),
+                SendMode::NextTurn,
+            ));
         }
         if let Some((message, mode)) = initial {
             external
@@ -1302,6 +1340,7 @@ impl SubAgentRuntime {
                 task: task.to_string(),
                 provider: None,
                 model: None,
+                related_task_ids: Vec::new(),
             }],
             false,
         )
@@ -1353,6 +1392,40 @@ impl SubAgentRuntime {
             .iter()
             .map(|request| self.task_model(request))
             .collect::<Result<Vec<_>, _>>()?;
+        let parent_session = self.parent_id();
+        let workspace = PathBuf::from(&self.cwd);
+        let mut seen_handoff_paths: HashMap<String, usize> = HashMap::new();
+        let mut handoffs: Vec<Option<Value>> = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            if request.related_task_ids.iter().any(|id| *id <= 0) {
+                return Err("related_task_ids must contain positive integers".into());
+            }
+            handoff::reject_private_dev_apps(&request.task, &request.related_task_ids)?;
+            if request.related_task_ids.is_empty() {
+                handoffs.push(None);
+                continue;
+            }
+            let payload = handoff::build_task_handoff(
+                &self.classes,
+                &self.session_store,
+                &self.cwd,
+                &workspace,
+                &parent_session,
+                &request.related_task_ids,
+            )?;
+            for path in handoff::handoff_artifact_paths(&payload) {
+                if let Some(owner) = seen_handoff_paths.get(&path) {
+                    if *owner != index {
+                        return Err(format!(
+                            "tasks[{owner}] and tasks[{index}] both reference the same deliverable `{path}`; merge coupled edits into one task so two workers never write the same artifact"
+                        ));
+                    }
+                } else {
+                    seen_handoff_paths.insert(path, index);
+                }
+            }
+            handoffs.push(Some(payload));
+        }
         let parallel = self
             .settings
             .read()
@@ -1361,20 +1434,24 @@ impl SubAgentRuntime {
             != "serial";
         let mut seen_instances = HashSet::new();
         let mut ids = Vec::with_capacity(requests.len());
-        for (request, model) in requests.iter().zip(models) {
+        for ((request, model), handoff_payload) in requests.iter().zip(models).zip(handoffs.iter())
+        {
             let mut sub = self.classes.get_sub_agent(request.sub_agent_id)?;
             if parallel && !seen_instances.insert(sub.id) {
                 let name = next_clone_name(&self.classes, &sub.name)?;
                 sub = self.classes.create_sub_agent(sub.class_id, &name)?;
             }
             let class = self.classes.get_class(sub.class_id)?;
-            let created = self.classes.create_task(
+            let created = self.classes.create_task_with_handoff(
                 class.id,
                 sub.id,
                 &request.task,
                 model
                     .as_ref()
                     .map(|entry| (entry.provider.as_str(), entry.model.as_str())),
+                handoff_payload
+                    .as_ref()
+                    .map(|payload| (parent_session.as_str(), payload)),
             )?;
             ids.push(created.id);
         }
@@ -1425,16 +1502,21 @@ impl SubAgentRuntime {
         wait_for_task_ids(ids, &self.finished, &self.done_notify).await;
     }
 
-    /// Deliver to a live loop, resume an interrupted task the user wants to
-    /// continue, or dispatch new work. A `task_id` targets one specific task;
-    /// omitting it resumes the instance's latest interrupted task.
+    /// Deliver to a live loop, continue/retry an unfinished task on its old
+    /// id, reject a completed task unless explicitly resumed, or dispatch new
+    /// work. `resume_completed` is the explicit user authorization to reopen a
+    /// completed task in place.
     pub(crate) async fn deliver(
         self: &Arc<Self>,
         sub_agent_id: i64,
         task_id: Option<i64>,
         message: &str,
         mode: &str,
+        resume_completed: bool,
     ) -> Result<Value, String> {
+        if resume_completed && task_id.is_none() {
+            return Err("resume_completed requires task_id".into());
+        }
         let live_task = self
             .live
             .lock()
@@ -1443,14 +1525,21 @@ impl SubAgentRuntime {
             .map(|handle| handle.task_id.load(Ordering::SeqCst));
         if let Some(live_task) = live_task {
             // One loop per instance. Steering a different task would silently
-            // retarget the message into the running task, so refuse instead;
-            // the queued task starts when the live loop settles.
+            // retarget the message into the running task, so refuse instead.
             if let Some(target) = task_id {
                 if target != live_task {
                     return Err(format!(
                         "sub-agent {sub_agent_id} is already running task {live_task}; task {target} waits behind it"
                     ));
                 }
+            }
+            if resume_completed {
+                // A completed task should not have a live loop; if it does,
+                // never silently send an explicit resume into another task.
+                return Err(format!(
+                    "sub-agent {sub_agent_id} is still active on task {live_task}; task {} cannot be reopened right now",
+                    task_id.unwrap_or(live_task)
+                ));
             }
             return <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await;
         }
@@ -1468,21 +1557,206 @@ impl SubAgentRuntime {
             }
             None => self.classes.latest_task_for_sub_agent(sub_agent_id)?,
         };
-        if let Some(task) = target {
-            // An interrupted or waiting task is always reopened. A completed one
-            // is reopened only when the caller named it with `task_id`: that is a
-            // request to revise its output in place, on the same session and
-            // `tasks/{id}` directory. Without a `task_id` a send after completion
-            // still dispatches new work.
-            let resumable = matches!(task.status.as_str(), "interrupted" | "waiting_user")
-                || (task_id.is_some() && task.status == "completed");
-            if let Some(session_id) = task.session_id.as_deref() {
-                if resumable {
-                    return self.resume_delivery(&task, session_id, message, mode);
+        let Some(task) = target else {
+            if resume_completed {
+                return Err("resume_completed requires an existing task_id".into());
+            }
+            return self.dispatch(sub_agent_id, message).await;
+        };
+        if task_id.is_none() {
+            // Legacy no-id semantics: a completed latest task still starts new
+            // work; pending/unfinished latest tasks are continued in place.
+            return match task.status.as_str() {
+                "pending" => self.update_pending_delivery(task, message).await,
+                "interrupted" | "waiting_user" | "running" => {
+                    self.continue_existing_task(&task, message, mode).await
                 }
+                _ => self.dispatch(sub_agent_id, message).await,
+            };
+        }
+        self.deliver_targeted(&task, message, mode, resume_completed)
+            .await
+    }
+
+    /// Route an explicit `task_id` delivery according to the authoritative
+    /// status and live state.
+    async fn deliver_targeted(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        message: &str,
+        mode: &str,
+        resume_completed: bool,
+    ) -> Result<Value, String> {
+        match task.status.as_str() {
+            "completed" => {
+                if !resume_completed {
+                    return Err(format!(
+                        "task {} is already completed; dispatch a new task with related_task_ids=[{}] to revise its deliverables, or pass resume_completed=true together with task_id only when the user explicitly asks to continue task {} in place",
+                        task.id, task.id, task.id
+                    ));
+                }
+                self.continue_existing_task(task, message, mode).await
+            }
+            "failed" | "interrupted" | "waiting_user" | "running" => {
+                self.continue_existing_task(task, message, mode).await
+            }
+            "pending" => {
+                if resume_completed {
+                    return Err(format!(
+                        "task {} is still pending, not completed; omit resume_completed",
+                        task.id
+                    ));
+                }
+                self.update_pending_delivery(task.clone(), message).await
+            }
+            other => Err(format!("task {} has unknown status {other}", task.id)),
+        }
+    }
+
+    /// Continue/retry an existing task on its own id/session. Never falls back
+    /// to creating a replacement task when the session is missing or busy.
+    async fn continue_existing_task(
+        self: &Arc<Self>,
+        task: &TaskRecord,
+        message: &str,
+        mode: &str,
+    ) -> Result<Value, String> {
+        // Recheck live state right before resuming: another dispatch may have
+        // started in between.
+        let live_task = {
+            self.live
+                .lock()
+                .expect("live agents lock")
+                .get(&task.sub_agent_id)
+                .map(|handle| handle.task_id.load(Ordering::SeqCst))
+        };
+        if let Some(live_task) = live_task {
+            if live_task == task.id && task.status != "completed" {
+                return <Self as SubagentBackend>::send(self, task.sub_agent_id, message, mode)
+                    .await;
+            }
+            return Err(format!(
+                "sub-agent {} is already running task {live_task}; task {} cannot be reopened right now",
+                task.sub_agent_id, task.id
+            ));
+        }
+        let Some(session_id) = task.session_id.as_deref() else {
+            return Err(format!(
+                "task {} cannot be resumed because its child session is missing; not switching to another session or creating a replacement task",
+                task.id
+            ));
+        };
+        // Clear the old in-memory completion before starting the new run so a
+        // waiter never reads a stale report and a fast new finish is not
+        // erased. Restore it if reopening fails.
+        let previous_report = self
+            .finished
+            .lock()
+            .expect("finished tasks lock")
+            .remove(&task.id);
+        match self.resume_delivery(task, session_id, message, mode) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                if let Some(previous) = previous_report {
+                    self.finished
+                        .lock()
+                        .expect("finished tasks lock")
+                        .entry(task.id)
+                        .or_insert(previous);
+                }
+                Err(format!(
+                    "task {} cannot be resumed on its existing child session: {error}; not switching to a new task or session",
+                    task.id
+                ))
             }
         }
-        self.dispatch(sub_agent_id, message).await
+    }
+
+    /// Atomically rewrite a still-pending task's instruction; if it started
+    /// between read and update, re-check authoritative state and route there.
+    async fn update_pending_delivery(
+        self: &Arc<Self>,
+        task: TaskRecord,
+        message: &str,
+    ) -> Result<Value, String> {
+        if self.classes.update_pending_task(task.id, message)? {
+            let name = self
+                .classes
+                .get_sub_agent(task.sub_agent_id)
+                .map(|sub| sub.name)
+                .unwrap_or_default();
+            let refreshed = self.classes.get_task(task.id)?;
+            let card = self.task_card_for(task.id)?;
+            return Ok(json!({
+                "subAgentId": refreshed.sub_agent_id,
+                "delivered": true,
+                "updated": true,
+                "resumed": false,
+                "mode": "now",
+                "taskId": refreshed.id,
+                "status": refreshed.status,
+                "message": message,
+                "subAgentName": name,
+                "taskCard": card.clone(),
+                "taskCards": [card],
+            }));
+        }
+        // It changed status after our read: re-verify target and deliver
+        // against the refreshed record (bounded, no blind retry loop).
+        let refreshed = self.classes.get_task(task.id)?;
+        let live_task = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&refreshed.sub_agent_id)
+            .map(|handle| handle.task_id.load(Ordering::SeqCst));
+        if let Some(live_task) = live_task {
+            if live_task == refreshed.id {
+                return <Self as SubagentBackend>::send(
+                    self,
+                    refreshed.sub_agent_id,
+                    message,
+                    "now",
+                )
+                .await;
+            }
+            return Err(format!(
+                "sub-agent {} is already running task {live_task}; task {} could not be updated",
+                refreshed.sub_agent_id, refreshed.id
+            ));
+        }
+        if refreshed.status == "pending" {
+            // Extremely narrow race: retry the atomic update once.
+            if self.classes.update_pending_task(refreshed.id, message)? {
+                let card = self.task_card_for(refreshed.id)?;
+                return Ok(json!({
+                    "subAgentId": refreshed.sub_agent_id,
+                    "delivered": true,
+                    "updated": true,
+                    "resumed": false,
+                    "mode": "now",
+                    "taskId": refreshed.id,
+                    "status": refreshed.status,
+                    "message": message,
+                    "taskCard": card.clone(),
+                    "taskCards": [card],
+                }));
+            }
+            return Err(format!(
+                "task {} changed while it was being updated; retry with its current status",
+                refreshed.id
+            ));
+        }
+        // The task started before we could rewrite it: deliver to the live
+        // task or resume its existing session, never to a new task.
+        if refreshed.status == "completed" {
+            return Err(format!(
+                "task {} already completed before it could be updated; dispatch a new task with related_task_ids=[{}] instead",
+                refreshed.id, refreshed.id
+            ));
+        }
+        self.continue_existing_task(&refreshed, message, "now")
+            .await
     }
 
     /// Reopen a resumed task without creating a task row, and return the same
@@ -1495,12 +1769,6 @@ impl SubAgentRuntime {
         mode: &str,
     ) -> Result<Value, String> {
         self.resume_interrupted(task, session_id, message)?;
-        // A reopened task that had finished must not leave its old report for a
-        // waiting dispatch to pick up; the next finish writes a fresh one.
-        self.finished
-            .lock()
-            .expect("finished tasks lock")
-            .remove(&task.id);
         let name = self
             .classes
             .get_sub_agent(task.sub_agent_id)
@@ -3483,9 +3751,10 @@ impl OrchestratorBackend for Orchestrator {
         task_id: Option<i64>,
         message: &str,
         mode: &str,
+        resume_completed: bool,
     ) -> Result<Value, String> {
         self.runtime
-            .deliver(sub_agent_id, task_id, message, mode)
+            .deliver(sub_agent_id, task_id, message, mode, resume_completed)
             .await
     }
 

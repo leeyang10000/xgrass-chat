@@ -14,8 +14,10 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::compaction::{
-    build_archive, resolve_compact_spec, CompactionArchiver, CompactionEngine, CompactionOutcome,
-    SummaryRouteResolver,
+    apply_checkpoint, apply_forgetting, build_archive, last_complete_human_turn_end_ms,
+    model_checkpoint_commit, resolve_compact_spec, AutoForgetRequest, BackgroundCompaction,
+    CompactionArchiver, CompactionEngine, CompactionOutcome, ForgetHints, ForgetPolicy,
+    ReadyCompaction, SummaryRouteResolver,
 };
 use crate::host::{HostFs, HostShell};
 use crate::llm::estimate::{
@@ -27,6 +29,7 @@ use crate::llm::{
     TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
 };
 use crate::memory::MemorySnapshot;
+use crate::session::SessionStoreConfig;
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
 use crate::tool::{
     tool_result_event_data, ToolCallRequest, ToolContext, ToolOutcome, ToolPipeline,
@@ -330,6 +333,15 @@ pub struct AgentLoop {
     /// Per-turn workspace change recorder; snapshots on TurnStart and records
     /// a `workspace/changes` event on TurnEnd when files changed.
     workspace_changes: Option<Arc<TurnRecorder>>,
+    /// Main-only background compaction scheduler. `None` keeps the original
+    /// synchronous pressure path for standalone/sub-agent loops.
+    background_compaction: Option<Arc<dyn BackgroundCompaction>>,
+    /// Local forgetting safety policy; window thresholds still come from spec.
+    forget_policy: ForgetPolicy,
+    /// At most one local archive fold per human turn.
+    local_archive_done_this_turn: bool,
+    /// Main-only prompt version marker: an older logged head is replaced once.
+    prompt_migration_version: Option<&'static str>,
 }
 
 impl AgentLoop {
@@ -388,7 +400,27 @@ impl AgentLoop {
             memory: None,
             archiver: None,
             workspace_changes: None,
+            background_compaction: None,
+            forget_policy: ForgetPolicy::default(),
+            local_archive_done_this_turn: false,
+            prompt_migration_version: None,
         }
+    }
+
+    /// Migrate an older main-session system head once to the current policy
+    /// version; later turns keep the logged head untouched.
+    pub fn set_prompt_migration_version(&mut self, version: &'static str) {
+        self.prompt_migration_version = Some(version);
+    }
+
+    /// Attach the main-session background compaction scheduler.
+    pub fn set_background_compaction(&mut self, scheduler: Arc<dyn BackgroundCompaction>) {
+        self.background_compaction = Some(scheduler);
+    }
+
+    /// Override local-forgetting safety parameters (tests).
+    pub fn set_forget_policy(&mut self, policy: ForgetPolicy) {
+        self.forget_policy = policy;
     }
 
     /// Attach the shared inbox the shell pushes follow-ups and steers into.
@@ -570,6 +602,7 @@ impl AgentLoop {
             self.turn += 1;
             let turn = self.turn;
             self.step = 0;
+            self.local_archive_done_this_turn = false;
             self.append("turn/start", json!({ "turn": turn }), false)?;
             self.emit(AgentEvent::TurnStart { turn });
             if let Some(recorder) = self.workspace_changes.clone() {
@@ -750,8 +783,16 @@ impl AgentLoop {
             }
         }
         self.ensure_system_prompt(turn, step);
+        // Apply any ready background result before measuring this request.
+        self.poll_background_compaction(turn, step);
         let tools = self.pipeline.schemas();
-        self.compact_pressure(turn, step, &tools).await;
+        if self.background_compaction.is_some() {
+            // Main session: submit background work only and keep the current
+            // request unchanged; sub-agents keep the original sync path.
+            self.schedule_background_if_due(step, &tools);
+        } else {
+            self.compact_pressure(turn, step, &tools).await;
+        }
         self.log_request_header(turn, step)?;
         self.log_request_context(turn, step)?;
 
@@ -1292,9 +1333,35 @@ impl AgentLoop {
 
     fn ensure_system_prompt(&mut self, turn: u64, step: u64) {
         // An existing session keeps the head already in its log: memory CRUD
-        // never rewrites it. Only the very first head of a new session carries
-        // the current snapshot.
+        // never rewrites it. Main sessions migrate once when the logged head
+        // lacks the current policy version marker; plan/memory sections are
+        // preserved by rendering the effective prompt below.
         if let Some(logged) = self.logged_system_text() {
+            if let Some(version) = self.prompt_migration_version {
+                if !logged.contains(version) {
+                    let seq = self.session.surface().iter().copied().find(|seq| {
+                        self.session
+                            .events()
+                            .get(*seq as usize)
+                            .is_some_and(|event| event.kind == "system/message")
+                    });
+                    if let Some(seq) = seq {
+                        let prompt = self.effective_system_prompt();
+                        self.write_system_message(
+                            turn,
+                            step,
+                            &prompt,
+                            SurfaceOp::Replace {
+                                start_seq: seq,
+                                end_seq: seq,
+                            },
+                        );
+                        self.last_system_prompt = prompt;
+                        self.system_prompt_logged = true;
+                        return;
+                    }
+                }
+            }
             if !self.system_prompt_logged || logged != self.last_system_prompt {
                 self.last_system_prompt = logged;
                 self.system_prompt_logged = true;
@@ -1335,7 +1402,9 @@ impl AgentLoop {
         self.system_prompt_logged = true;
     }
 
-    /// Archive the shadowed transcript and refresh the memory snapshot.
+    /// Archive the shadowed transcript and refresh the memory snapshot after a
+    /// model-written checkpoint. Local-index folds archive but never rewrite
+    /// the system head.
     fn after_compaction(&mut self, turn: u64, step: u64, outcome: &CompactionOutcome) {
         if outcome.shadowed == 0 || outcome.shadowed_seqs.is_empty() {
             return;
@@ -1345,7 +1414,9 @@ impl AgentLoop {
                 archiver.archive(archive);
             }
         }
-        self.replace_system_head(turn, step);
+        if outcome.strategy == "model-summary" {
+            self.replace_system_head(turn, step);
+        }
     }
 
     /// Run one step, recovering from provider-confirmed context overflow by
@@ -1572,6 +1643,183 @@ impl AgentLoop {
                 });
             }
         }
+    }
+
+    /// Poll and apply any background compaction results ready for this
+    /// session. Called at request boundaries and when the turn closes while the
+    /// loop still owns the single write lease.
+    pub fn poll_background_compaction(&mut self, turn: u64, step: u64) {
+        let Some(scheduler) = self.background_compaction.clone() else {
+            return;
+        };
+        let session_id = self.session.id().to_string();
+        let ready = scheduler.take_ready(&session_id);
+        for item in ready {
+            let job_id = item.job_id().map(str::to_string);
+            let session_of = item.session_id().to_string();
+            let source = item.source().to_string();
+            if session_of != session_id {
+                scheduler.mark_rejected(job_id.as_deref(), &session_of, "session-changed");
+                continue;
+            }
+            match item {
+                ReadyCompaction::Local {
+                    plan,
+                    before_tokens,
+                    after_tokens,
+                    ..
+                } => match apply_forgetting(&mut self.session, &plan) {
+                    Ok(applied) => {
+                        let pruned = applied.pruned;
+                        let shadowed = applied
+                            .outcome
+                            .as_ref()
+                            .map(|outcome| outcome.shadowed)
+                            .unwrap_or(0);
+                        if let Some(outcome) = &applied.outcome {
+                            if let Some(archiver) = &self.archiver {
+                                if let Some(archive) = build_archive(&self.session, outcome) {
+                                    archiver.archive(archive);
+                                }
+                            }
+                            self.local_archive_done_this_turn = true;
+                        }
+                        if pruned > 0 || shadowed > 0 {
+                            self.last_billed_input = None;
+                        }
+                        let strategy = if shadowed > 0 {
+                            "local-index-v1"
+                        } else {
+                            "local-prune"
+                        };
+                        scheduler.mark_applied(
+                            job_id.as_deref(),
+                            &session_id,
+                            &source,
+                            shadowed,
+                            pruned,
+                            strategy,
+                            before_tokens,
+                            applied.after_tokens.unwrap_or(after_tokens),
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!("background local compaction rejected: {error}");
+                        scheduler.mark_rejected(job_id.as_deref(), &session_id, error.code_str());
+                    }
+                },
+                ReadyCompaction::Model {
+                    compaction_id,
+                    range,
+                    summary,
+                    provider,
+                    model,
+                    headroom_tokens,
+                    before_tokens,
+                    after_tokens,
+                    ..
+                } => {
+                    let before_seqs = range.shadowed.clone();
+                    let mut commit = model_checkpoint_commit(
+                        &self.session,
+                        range,
+                        compaction_id,
+                        summary,
+                        &provider,
+                        &model,
+                        headroom_tokens,
+                    );
+                    commit.turn = turn;
+                    commit.step = step;
+                    match apply_checkpoint(&mut self.session, &commit) {
+                        Ok(outcome) => {
+                            let outcome = CompactionOutcome {
+                                shadowed: outcome.shadowed,
+                                summary: outcome.summary,
+                                compaction_id: outcome.compaction_id,
+                                shadowed_seqs: before_seqs,
+                                strategy: outcome.strategy,
+                            };
+                            self.after_compaction(turn, step, &outcome);
+                            self.last_billed_input = None;
+                            scheduler.mark_applied(
+                                job_id.as_deref(),
+                                &session_id,
+                                &source,
+                                outcome.shadowed,
+                                0,
+                                "model-summary",
+                                before_tokens,
+                                after_tokens,
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!("background model compaction rejected: {error}");
+                            scheduler.mark_rejected(
+                                job_id.as_deref(),
+                                &session_id,
+                                error.code_str(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Submit one automatic background check at this request boundary. Only a
+    /// cheap measurement runs here; disk/log work and any model call happen on
+    /// the scheduler.
+    fn schedule_background_if_due(&mut self, step: u64, tools: &[ToolSchema]) {
+        let Some(scheduler) = self.background_compaction.clone() else {
+            return;
+        };
+        let spec = self
+            .profile
+            .context_window
+            .map(|window| resolve_compact_spec(window, self.profile.max_tokens));
+        let heuristic =
+            crate::compaction::measure(&self.session, &self.last_system_prompt, tools).total_tokens;
+        let total = self
+            .last_billed_input
+            .map(|billed| billed.max(heuristic))
+            .unwrap_or(heuristic);
+        let pressure = spec.is_some_and(|spec| total >= spec.threshold_tokens);
+        let now = crate::session::now_ms();
+        let idle_due = step == 1
+            && last_complete_human_turn_end_ms(&self.session).is_some_and(|end| {
+                now >= end && now.saturating_sub(end) >= self.forget_policy.idle_after_ms
+            });
+        if !pressure && !idle_due {
+            return;
+        }
+        let tool_history = ToolHistory {
+            tools: self.tool_baseline.clone(),
+            updates: self.tool_updates.clone(),
+        };
+        scheduler.request_auto(AutoForgetRequest {
+            session_id: self.session.id().to_string(),
+            store: SessionStoreConfig::new(
+                // Store path is supplied by the core bridge; this placeholder
+                // is overwritten by `ChatService::request_auto`.
+                std::path::PathBuf::new(),
+            ),
+            cwd: self.session.cwd().map(str::to_string),
+            boundary_seq: self.session.next_seq(),
+            now_ms: now,
+            allow_idle: step == 1,
+            local_archive_done: self.local_archive_done_this_turn,
+            billed_input: self.last_billed_input,
+            system_prompt: self.last_system_prompt.clone(),
+            tools: tools.to_vec(),
+            tool_history: Some(tool_history),
+            llm: self.runtime.clone(),
+            route: self.route.clone(),
+            profile: self.profile.clone(),
+            summary_resolver: self.summary_route_resolver.clone(),
+            policy: self.forget_policy.clone(),
+            hints: ForgetHints::default(),
+        });
     }
 
     /// Force one balanced compaction after an overflow. Returns whether the
@@ -2993,6 +3241,84 @@ mod tests {
         assert!(settled.iter().any(
             |event| matches!(event, AgentEvent::CompactionEnd { shadowed, .. } if *shadowed > 0)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_old_main_prompt_migrates_once_and_keeps_plan_and_memory_sections() {
+        struct FixedMemory;
+        impl crate::memory::MemorySnapshot for FixedMemory {
+            fn system_section(&self) -> String {
+                "## Memories\n\n- m1: fresh".into()
+            }
+        }
+        let (mut agent, _) = setup(
+            "prompt-migration",
+            vec![text_response("one"), text_response("two")],
+            false,
+        );
+        agent.set_system_prompt("You are a test.\nPolicy version: new-v2");
+        agent.set_prompt_migration_version("new-v2");
+        agent.set_memory_snapshot(Arc::new(FixedMemory));
+        let plan = Arc::new(crate::plan_todo::PlanMode::new(true));
+        agent.set_plan_mode(plan);
+        {
+            let session = agent.session_mut();
+            session
+                .append_surface(
+                    "system/message",
+                    json!({ "message": Message::system("You are a test. old policy") }),
+                    SurfaceOp::Append,
+                )
+                .unwrap();
+        }
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        let systems: Vec<_> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "system/message")
+            .collect();
+        assert_eq!(systems.len(), 2, "old head is kept raw, one replacement");
+        let replaced: Message = serde_json::from_value(systems[1].data["message"].clone()).unwrap();
+        let replaced_text = replaced.text("\n");
+        assert!(replaced_text.contains("Policy version: new-v2"));
+        assert!(replaced_text.contains("## Memories"));
+        assert!(replaced_text.contains("## Plan mode"));
+        let live_system = agent
+            .session()
+            .surface()
+            .iter()
+            .filter_map(|seq| agent.session().events().get(*seq as usize))
+            .find(|event| event.kind == "system/message")
+            .and_then(|event| event.data.get("message"))
+            .and_then(|value| serde_json::from_value::<Message>(value.clone()).ok())
+            .unwrap();
+        assert!(live_system.text("\n").contains("Policy version: new-v2"));
+
+        // A later turn in the same session must not replace the head again.
+        agent.followup(Message::user("again"));
+        agent.run().await.unwrap();
+        let systems_after: Vec<_> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "system/message")
+            .collect();
+        assert_eq!(systems_after.len(), 2);
+        assert_eq!(
+            agent
+                .session()
+                .surface()
+                .iter()
+                .filter(|seq| agent
+                    .session()
+                    .events()
+                    .get(**seq as usize)
+                    .is_some_and(|event| event.kind == "system/message"))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -70,12 +70,23 @@ fn is_message_event(kind: &str) -> bool {
 /// Price the current surface against a request carrying `system_prompt` and
 /// `tools`.
 pub fn measure(session: &Session, system_prompt: &str, tools: &[ToolSchema]) -> Measurement {
+    measure_parts(session.events(), session.surface(), system_prompt, tools)
+}
+
+/// Read-only counterpart of [`measure`] over an arbitrary committed log
+/// snapshot (no write lease needed).
+pub fn measure_parts(
+    events: &[SessionEvent],
+    surface: &[u64],
+    system_prompt: &str,
+    tools: &[ToolSchema],
+) -> Measurement {
     let system_tokens = estimate_system_prompt(system_prompt);
     let tools_tokens = estimate_tools(tools);
     let mut nodes = Vec::new();
     let mut message_tokens = 0u64;
-    for seq in session.surface() {
-        let Some(event) = session.events().get(*seq as usize) else {
+    for seq in surface {
+        let Some(event) = events.get(*seq as usize) else {
             continue;
         };
         if !is_message_event(&event.kind) {
@@ -112,15 +123,23 @@ pub fn measure(session: &Session, system_prompt: &str, tools: &[ToolSchema]) -> 
     }
 }
 
-/// Count open tool calls before one surface seq. A balanced boundary has none,
-/// so replacing the span cannot split a call from its result.
-fn open_tool_calls_before(session: &Session, cutoff: u64) -> usize {
+/// Count open tool calls before one surface node, in surface order. After a
+/// `Replace` event seqs are no longer monotonic, so scan the surface order
+/// rather than comparing `seq < cutoff`.
+fn open_tool_calls_before_parts(
+    events: &[SessionEvent],
+    surface: &[u64],
+    cutoff: u64,
+) -> Option<usize> {
+    if !surface.contains(&cutoff) {
+        return None;
+    }
     let mut open: BTreeSet<String> = BTreeSet::new();
-    for seq in session.surface() {
-        if *seq >= cutoff {
+    for &seq in surface {
+        if seq == cutoff {
             break;
         }
-        let Some(event) = session.events().get(*seq as usize) else {
+        let Some(event) = events.get(seq as usize) else {
             continue;
         };
         match event.kind.as_str() {
@@ -141,12 +160,59 @@ fn open_tool_calls_before(session: &Session, cutoff: u64) -> usize {
             _ => {}
         }
     }
-    open.len()
+    Some(open.len())
 }
 
 /// Whether replacing the surface up to (but excluding) `seq` is safe.
 pub fn balanced_before(session: &Session, seq: u64) -> bool {
-    open_tool_calls_before(session, seq) == 0
+    balanced_before_parts(session.events(), session.surface(), seq)
+}
+
+/// Snapshot-safe balanced boundary check.
+pub fn balanced_before_parts(events: &[SessionEvent], surface: &[u64], seq: u64) -> bool {
+    open_tool_calls_before_parts(events, surface, seq) == Some(0)
+}
+
+/// Snapshot-safe balanced boundary check immediately after `seq` (inclusive).
+pub fn balanced_after_parts(events: &[SessionEvent], surface: &[u64], seq: u64) -> bool {
+    if !surface.contains(&seq) {
+        return false;
+    }
+    let mut open: BTreeSet<String> = BTreeSet::new();
+    for &current in surface {
+        let Some(event) = events.get(current as usize) else {
+            if current == seq {
+                break;
+            }
+            continue;
+        };
+        match event.kind.as_str() {
+            "assistant/message" => {
+                if let Some(message) = event_message(event) {
+                    for block in message.content() {
+                        if let ContentBlock::ToolCall { id, .. } = block {
+                            open.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            "tool/result" => {
+                if let Some(Message::Tool { tool_call_id, .. }) = event_message(event) {
+                    open.remove(&tool_call_id);
+                }
+            }
+            _ => {}
+        }
+        if current == seq {
+            break;
+        }
+    }
+    open.is_empty()
+}
+
+/// Whether the surface is tool-balanced right after `end_seq`.
+pub fn balanced_after(session: &Session, end_seq: u64) -> bool {
+    balanced_after_parts(session.events(), session.surface(), end_seq)
 }
 
 /// Select the oldest balanced span whose removal still leaves a priced recent
@@ -157,7 +223,23 @@ pub fn select_compactable_range(
     measurement: &Measurement,
     retain_tokens: u64,
 ) -> Option<Range> {
-    select_range(session, measurement, retain_tokens, false)
+    select_range(
+        session.events(),
+        session.surface(),
+        measurement,
+        retain_tokens,
+        false,
+    )
+}
+
+/// Snapshot-safe counterpart of [`select_compactable_range`].
+pub fn select_compactable_range_parts(
+    events: &[SessionEvent],
+    surface: &[u64],
+    measurement: &Measurement,
+    retain_tokens: u64,
+) -> Option<Range> {
+    select_range(events, surface, measurement, retain_tokens, false)
 }
 
 /// Select the span for a manual `/compact`: only the current uncompressed
@@ -165,11 +247,21 @@ pub fn select_compactable_range(
 /// checkpoints and the history they already folded stay in the surface, so the
 /// summarizer never re-merges them into one summary.
 pub fn select_manual_range(session: &Session, measurement: &Measurement) -> Option<Range> {
-    select_range(session, measurement, 0, true)
+    select_range(session.events(), session.surface(), measurement, 0, true)
+}
+
+/// Snapshot-safe counterpart of [`select_manual_range`].
+pub fn select_manual_range_parts(
+    events: &[SessionEvent],
+    surface: &[u64],
+    measurement: &Measurement,
+) -> Option<Range> {
+    select_range(events, surface, measurement, 0, true)
 }
 
 fn select_range(
-    session: &Session,
+    events: &[SessionEvent],
+    surface: &[u64],
     measurement: &Measurement,
     retain_tokens: u64,
     since_last_checkpoint: bool,
@@ -196,7 +288,7 @@ fn select_range(
     }
     // A protected start that is itself unbalanced (a session beginning with a
     // tool result) cannot be compacted safely.
-    if !balanced_before(session, nodes[first_idx].seq) {
+    if !balanced_before_parts(events, surface, nodes[first_idx].seq) {
         return None;
     }
 
@@ -212,7 +304,7 @@ fn select_range(
     if keep_from <= first_idx {
         return None;
     }
-    while keep_from > first_idx && !balanced_before(session, nodes[keep_from].seq) {
+    while keep_from > first_idx && !balanced_before_parts(events, surface, nodes[keep_from].seq) {
         keep_from -= 1;
     }
     if keep_from <= first_idx {
@@ -416,5 +508,55 @@ mod tests {
         let measurement = measure(&session, "", &[]);
         assert_eq!(measurement.total_tokens, 0);
         assert!(select_compactable_range(&session, &measurement, 0).is_none());
+    }
+
+    #[test]
+    fn balanced_boundaries_scan_surface_order_after_replacements() {
+        let mut session = temp_session("nonmonotonic");
+        push(&mut session, "system/message", &Message::system("prompt"));
+        let first_user = push_seq(&mut session, "user/message", &Message::user("one"));
+        let call = push_seq(
+            &mut session,
+            "assistant/message",
+            &Message::assistant(
+                vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+                "p",
+                "m",
+            ),
+        );
+        let next = push_seq(&mut session, "user/message", &Message::user("next"));
+        // Replace the first user node with a new higher seq so surface order is
+        // no longer monotonic by seq.
+        let replacement = session
+            .append_surface(
+                "user/message",
+                serde_json::to_value(Message::user("replaced")).unwrap(),
+                SurfaceOp::Replace {
+                    start_seq: first_user,
+                    end_seq: first_user,
+                },
+            )
+            .unwrap();
+        assert!(replacement > call);
+        assert_eq!(session.surface(), &[0, replacement, call, next]);
+        // The tool call is still open before `next`, even though `next < call`
+        // would have looked closed to a naive `seq < cutoff` scan.
+        assert!(!balanced_before(&session, next));
+        assert!(balanced_before(&session, call));
+    }
+
+    fn push_seq(session: &mut Session, kind: &str, message: &Message) -> u64 {
+        let value = if kind == "user/message" {
+            serde_json::to_value(message).unwrap()
+        } else {
+            json!({ "message": message })
+        };
+        session
+            .append_surface(kind, value, SurfaceOp::Append)
+            .unwrap()
     }
 }

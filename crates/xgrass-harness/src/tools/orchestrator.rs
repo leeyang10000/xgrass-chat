@@ -18,6 +18,10 @@ pub struct DispatchTaskRequest {
     /// model.
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Completed earlier task ids whose deliverables this task revises. The
+    /// backend validates ownership/status/paths and injects one bounded
+    /// handoff into the fresh child's first turn.
+    pub related_task_ids: Vec<i64>,
 }
 
 /// Persistence/orchestration seam the shell provides. The lead never touches
@@ -48,6 +52,7 @@ pub trait OrchestratorBackend: Send + Sync {
         task_id: Option<i64>,
         message: &str,
         mode: &str,
+        resume_completed: bool,
     ) -> Result<Value, String>;
 
     /// Interrupt a live instance according to the General `onInterrupt`
@@ -267,11 +272,14 @@ impl DispatchTaskTool {
                         .ok_or_else(|| format!("tasks[{index}] is missing task"))?;
                     let (provider, model) =
                         route_args(item).map_err(|message| format!("tasks[{index}]: {message}"))?;
+                    let related_task_ids = related_task_ids(item)
+                        .map_err(|message| format!("tasks[{index}]: {message}"))?;
                     Ok(DispatchTaskRequest {
                         sub_agent_id,
                         task: task.to_string(),
                         provider,
                         model,
+                        related_task_ids,
                     })
                 })
                 .collect();
@@ -287,11 +295,13 @@ impl DispatchTaskTool {
             .filter(|task| !task.is_empty())
             .ok_or_else(|| "missing task".to_string())?;
         let (provider, model) = route_args(args)?;
+        let related_task_ids = related_task_ids(args)?;
         Ok(vec![DispatchTaskRequest {
             sub_agent_id,
             task: task.to_string(),
             provider,
             model,
+            related_task_ids,
         }])
     }
 }
@@ -318,31 +328,63 @@ fn route_args(args: &Value) -> Result<(Option<String>, Option<String>), String> 
     }
 }
 
+/// Parse optional positive related task ids, preserving first-seen order and
+/// dropping duplicates. Anything other than positive integers is refused.
+fn related_task_ids(args: &Value) -> Result<Vec<i64>, String> {
+    let Some(value) = args.get("related_task_ids") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err("related_task_ids must be an array of positive integers".into());
+    };
+    let mut ids = Vec::new();
+    for item in items {
+        let id = item
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "related_task_ids must contain only positive integers".to_string())?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 #[async_trait]
 impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
         let task = json!({
             "type": "string",
-            "description": "This worker's goal, unseen context, constraints and observable success criteria. Include related task_id and exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
+            "description": "This worker's goal, unseen context, constraints and observable success criteria. When revising a completed task, pass its id in related_task_ids and give only the delta; do not retype the whole old report. Include exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
+        });
+        let related = json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "description": "Completed earlier task ids whose deliverables this task revises (must be positive, deduped). Creates a NEW task and child session; the backend validates status/paths and injects one bounded handoff (conclusions, delivery batch, exact paths). Use instead of reopening a completed task; omit for unrelated work."
         });
         ToolSchema::new(
             "dispatch_task",
-            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. Returns task cards the user can open.",
+            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. When the user asks to change or extend what a COMPLETED task produced, dispatch a new task with `related_task_ids` (default); it gets a fresh child session and a bounded handoff of the old deliverables edited in place. Never put two tasks that edit the same file in one batch; merge coupled edits into one task. Returns task cards the user can open.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
                     "task": task,
+                    "related_task_ids": related.clone(),
                     "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
                         "type": "array",
-                        "description": "Several independent tasks in one call. In parallel mode tasks sharing a sub_agent_id are split across cloned instances of its class and start together; in serial mode they stay FIFO on the same instance. Use this instead of one dispatch per task or creating an instance per task.",
+                        "description": "Several independent tasks in one call. In parallel mode tasks sharing a sub_agent_id are split across cloned instances of its class and start together; in serial mode they stay FIFO on the same instance. Use this instead of one dispatch per task or creating an instance per task. Never reference the same deliverable file from two tasks in one batch.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
                                 "task": task,
+                                "related_task_ids": related,
                                 "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                                 "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." }
                             },
@@ -404,18 +446,19 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a sub-agent, continue an interrupted task or interrupt its current task. To revise a task that is still running, queued, interrupted or already completed (change the goal, method, skill, model or redo it), send it a message here with its `task_id`; the same task, child session and directory continue. Never interrupt and dispatch a replacement task just to change it. With a live loop the message is delivered immediately: a working worker picks it up at its next step, a sleeping one at its next turn. With no live loop, an interrupted or waiting task is reopened on the same task id, child session and task directory; so is a completed task when you pass its `task_id` (use this to revise its output in place). Without a `task_id`, a completed latest task becomes a fresh dispatched task. `action: interrupt` stops the running task the way the General setting says (tell it to wrap up or stop immediately); use it only when the user explicitly wants the task stopped.",
+            "Send a message to a live sub-agent, continue an unfinished task (pending/running/waiting/interrupted or failed retry) on the same task id/session/directory, or interrupt its current task. For a COMPLETED task: do NOT reopen it by default; dispatch a new task with `related_task_ids` so the completed task, report and session stay unchanged. Passing only its task_id without `resume_completed` is refused. Set `resume_completed=true` together with `task_id` only when the user explicitly asks to continue or edit in that original task. The flag without task_id is invalid. With a live loop the message is delivered immediately; without one, an unfinished/failed task is resumed on its existing child session. If that session is missing, locked or the instance is busy with another task, the call explains why and never silently switches to a new task or session. Omitting task_id after completion starts a fresh worker session; include the prior finding, related task_id and presented / summary.files paths to reuse. Omitting task_id also updates/continues a pending or running latest task. Never interrupt and dispatch a replacement task just to change it. `action: interrupt` stops the running task the way the General setting says; use only when the user explicitly wants it stopped.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "task_id": { "type": "number", "description": "Optional task id to continue or revise. Pass it whenever the user revises a task, including one that already finished (running, queued, interrupted, waiting or completed). Omit it only when the latest task is the interrupted one being continued; otherwise new work is dispatched." },
+                    "task_id": { "type": "number", "description": "Exact task id for continuing an unfinished/failed task, or with resume_completed=true for an explicitly authorized completed task. Omit to continue the live/pending latest task or start new work." },
+                    "resume_completed": { "type": "boolean", "description": "Default false. Only true when the user explicitly requires continuing/reopening the named completed task in place; requires task_id. Never set it from a task number alone or a request to revise deliverables (use related dispatch instead)." },
                     "action": {
                         "type": "string",
                         "enum": ["interrupt"],
                         "description": "interrupt the current task; message is ignored. Use only when the user asks to stop, never to revise or retarget a task."
                     },
-                    "message": { "type": "string", "description": "Required unless interrupting. Send only the changed goal, constraints and success criteria. Reuse prior results, edit in place and recheck only affected work. Pass task_id to continue; omitting it after completion starts a fresh worker session, so include the prior finding, related task_id and presented / summary.files paths to reuse." }
+                    "message": { "type": "string", "description": "Required unless interrupting. For a live/pending/failed task send only the change or retry guidance and recheck only affected work. Omitting task_id after completion starts a fresh worker session, so include the prior finding, related task_id and presented / summary.files paths to reuse, or dispatch a new task with related_task_ids instead. For an explicitly reopened completed task send the in-place change." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -447,11 +490,22 @@ impl Tool for SendSubagentTool {
             return ToolOutcome::failure("send_subagent", "INVALID_ARGUMENTS", "missing message");
         };
         let task_id = args.get("task_id").and_then(Value::as_i64);
+        let resume_completed = args
+            .get("resume_completed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if resume_completed && task_id.is_none() {
+            return ToolOutcome::failure(
+                "send_subagent",
+                "INVALID_ARGUMENTS",
+                "resume_completed requires task_id",
+            );
+        }
         // Delivery is always immediate; an older `mode` argument is ignored so
         // a stale prompt cannot turn it back into a queued message.
         match self
             .backend
-            .send_subagent(sub_agent_id, task_id, message, "now")
+            .send_subagent(sub_agent_id, task_id, message, "now", resume_completed)
             .await
         {
             Ok(value) => {
@@ -535,6 +589,7 @@ mod tests {
                 .map(|(index, request)| {
                     json!({
                         "taskId": 7 + index as i64,
+                        "relatedTaskIds": request.related_task_ids,
                         "subAgentId": request.sub_agent_id,
                         "subAgentName": "agent-1",
                         "classId": 1,
@@ -556,6 +611,7 @@ mod tests {
             task_id: Option<i64>,
             _message: &str,
             mode: &str,
+            _resume_completed: bool,
         ) -> Result<Value, String> {
             Ok(json!({
                 "subAgentId": sub_agent_id,

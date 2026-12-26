@@ -189,7 +189,9 @@ export function CompactRow({ entry }: { entry: CompactEntry }) {
   const label =
     entry.count > 0
       ? t("history.compacted", { count: entry.count })
-      : t("history.compactedEmpty");
+      : entry.live
+        ? t("composer.compactSubmitted")
+        : t("history.compactedEmpty");
   return (
     <div className="compact-row">
       <details>

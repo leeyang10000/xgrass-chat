@@ -211,6 +211,41 @@ impl ArtifactStore {
         (inserted, diagnostics)
     }
 
+    /// Delivered files for one exact task delivery batch in this workspace.
+    /// Used by history recall so a newer delivery never mixes with older ones.
+    pub fn list_delivery(
+        &self,
+        workspace: &Path,
+        task_id: i64,
+        delivery_id: &str,
+    ) -> Result<Vec<(String, String)>, ArtifactError> {
+        let workspace_canon = std::fs::canonicalize(workspace).map_err(|error| {
+            ArtifactError::new(
+                "WORKSPACE_UNAVAILABLE",
+                format!("current workspace is not accessible: {error}"),
+            )
+        })?;
+        let key = workspace_key(&workspace_canon);
+        let conn = self.conn.lock().expect("artifact db lock");
+        let mut statement = conn
+            .prepare(
+                "SELECT relative_path, description FROM artifacts
+                 WHERE workspace_key = ?1 AND task_id = ?2 AND delivery_id = ?3
+                 ORDER BY delivered_at DESC, id DESC",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map(params![key, task_id, delivery_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(db_error)?);
+        }
+        Ok(items)
+    }
+
     /// List delivered artifacts for the current workspace, newest first with a
     /// stable id tie-break, optionally filtered by task id.
     pub fn list(

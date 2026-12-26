@@ -346,13 +346,21 @@ fn is_checkpoint(event: &xgrass_harness::session::SessionEvent) -> bool {
 /// notices) belongs to that round until the next prompt. Compaction
 /// checkpoints are skipped so a page is real chat, never a summary plus a
 /// reconstructed span.
+fn is_surface_replacement(event: &xgrass_harness::session::SessionEvent) -> bool {
+    event.surface_op.as_ref().is_some_and(|op| {
+        op.get("op").and_then(Value::as_str) == Some("replace") || op.as_str() == Some("replace")
+    })
+}
+
 fn conversation_rounds(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Round> {
     let mut rounds: Vec<Round> = Vec::new();
     // Display events before the first human prompt (usually a job notice)
     // stay with the first round instead of becoming an unpaged orphan.
     let mut leading: Vec<u64> = Vec::new();
     for event in events {
-        if !is_display_event(event) || is_checkpoint(event) {
+        // Original-history pages skip checkpoints and compaction/prune
+        // replacement copies; the original tool results stay visible.
+        if !is_display_event(event) || is_checkpoint(event) || is_surface_replacement(event) {
             continue;
         }
         if is_human_user(event) {
@@ -2841,5 +2849,59 @@ mod tests {
         let messages = built["messages"].as_array().unwrap();
         assert!(messages[1].get("appMessages").is_none());
         assert_eq!(messages[1]["text"], "Hi.");
+    }
+
+    #[test]
+    fn raw_history_skips_checkpoints_and_prune_replacements_and_keeps_originals() {
+        let mut events = Vec::new();
+        events.push(event(
+            0,
+            "user/message",
+            serde_json::to_value(Message::user("question")).unwrap(),
+        ));
+        let call = Message::assistant(
+            vec![tool_call("c1", "read", json!({ "file_path": "a" }))],
+            "p",
+            "m",
+        );
+        events.push(event(1, "assistant/message", json!({ "message": call })));
+        let original = Message::tool_result(
+            "c1",
+            vec![ContentBlock::text("original full result")],
+            false,
+        );
+        events.push(event(2, "tool/result", json!({ "message": original })));
+        let pruned = Message::tool_result("c1", vec![ContentBlock::text("pruned copy")], false);
+        let mut replacement = event(3, "tool/result", json!({ "message": pruned }));
+        replacement.surface_op = Some(json!({ "op": "replace", "startSeq": 2, "endSeq": 2 }));
+        replacement.source_event_seqs = Some(vec![2]);
+        events.push(replacement);
+        events.push(checkpoint_event(4, 0, 1, 2));
+        events.push(event(
+            5,
+            "user/message",
+            serde_json::to_value(Message::user("tail")).unwrap(),
+        ));
+        let payload = build_latest(&events, &[]);
+        let messages = payload["messages"].as_array().unwrap();
+        let texts: Vec<String> = messages
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert!(texts.iter().any(|text| text == "question"));
+        assert!(texts.iter().any(|text| text == "tail"));
+        assert!(!texts.iter().any(|text| text == "summary"));
+        let tools = messages
+            .iter()
+            .flat_map(|item| {
+                item.get("tools")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["content"], "original full result");
+        assert_ne!(tools[0]["content"], "pruned copy");
     }
 }

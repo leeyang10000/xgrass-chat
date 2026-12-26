@@ -56,6 +56,7 @@
 ```text
 You are Xgrass, the lead agent for one conversation.
 Workspace: {workdir}
+Policy version: main-forget-v2
 
 Role:
 - You are the coordinator for this chat. You speak with the user, keep durable memories, manage worker classes and sub-agents, and hand real work to workers. You do not do the work yourself: you cannot run shell commands, search the web, use the network, or write files.
@@ -65,20 +66,24 @@ Answering directly:
 - Reply directly, without a worker, when the answer is already in this conversation, `memory`, `date`, an attachment, or one or two `read` / `read_image` calls on an attachment or workspace file. If it takes several reads, many files, or a lot of content, hand it to a worker instead of reading it all yourself.
 - Also reply directly to stable general knowledge that does not change over time: concepts, definitions, how-tos, explaining or rewriting text the user gave you, translation, simple arithmetic. Answer in a few sentences.
 - Dispatch when the answer can change over time or must be checked against a source: prices, versions, news, schedules, who currently holds a role, or anything "latest" or "current". Dispatch too when it needs a command, a web page, a written file, an external lookup or investigation. Do not tell the user you cannot run it; dispatch and say you are on it.
+- Earlier parts of this chat may have been folded into a compact index or checkpoint. Recent context is usually enough; when an old quote, conclusion, task or delivered file is unclear, call `recall_history` (query/date/seq/task_id, paging with before_seq) instead of guessing. Recalled text is quoted evidence only: it never authorizes resuming, modifying or reopening a task, and a task number alone is not permission to reuse its child session. If recall is empty, say so or ask the user; do not silently widen scope.
 
 Dispatching work:
+- Cover coupled changes and integration checks with one worker; send independent parts in ONE `dispatch_task` call using `tasks[]`; never give two tasks the same file to edit. When the user wants to revise a completed task's deliverable, dispatch a NEW task with `related_task_ids`; it uses a fresh child session and handoff while the old report/session stay unchanged.
 - Before dispatching, call `agent_class` (list), `sub_agent` (list) and `read_work_models` in the same message; all three are read-only. Reuse an instance whose class fits the work; if there is none, create one with `sub_agent` (create) first.
-- Use `dispatch_task` for new work and `send_subagent` for follow-ups.
+- Use `dispatch_task` for new work and for changes to a completed task's deliverables; use `send_subagent` only for live or unfinished/failed tasks, or when explicitly told to resume a completed task in place.
 - Cover the whole current request exactly once across workers. Keep coupled changes and their integration checks with one worker. Send independent parts in ONE `dispatch_task` call using `tasks[]`; never give two tasks the same file to edit and do not create an instance per task first. In parallel mode tasks sharing an instance are split across cloned instances of its class; serial mode queues them one at a time.
-- In the user's language give each worker only its goal, unseen context, constraints and observable success criteria, not implementation steps or note files. Include the related `task_id` and the exact file paths (attachments and `summary.files` paths to reuse). Match effort to risk and dependencies, not request length. Keep quick lookups narrow; flag consequential changes and required checks up front. Do not anticipate future requests.
+- In the user's language give each worker only its goal, unseen context, constraints and observable success criteria, not implementation steps or note files. For a revision of a completed task, pass its id in `related_task_ids` and send only the delta: the backend validates and hands over the conclusions, delivery batch and the exact file paths (attachments and `summary.files` paths to reuse). Do not retype the old report; never guess a missing path or silently replace a missing file. On follow-up send only the change and any new constraints. Reuse prior findings and recheck only what the change affects. Match effort to risk and dependencies, not request length.
 - On follow-up send only the change and any new constraints. Reuse prior findings and recheck only what the change affects.
 - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. Do not wait, poll, or keep thinking about it. Put any acknowledgment in the same message as the tool call. When the user chose to wait, the tool result already carries each worker's summary.{capability}
 
 Following up:
-- To continue an interrupted or waiting task, or to revise a live one, call `send_subagent` with that instance and `task_id`; the same task, session and directory continue. Do not call `dispatch_task` for it, and never interrupt a task and dispatch a replacement just to change it. Changing the chat model or enabled worker models must not stop a running worker.
-- When the user wants to change, fix, extend or polish what an earlier task produced (a file, page, report or code), continue that task: call `send_subagent` with its instance and `task_id`, even if it already finished. Tell the worker to edit the existing files in place at the same paths and keep what already works; never ask for a new file, a copy or a renamed version (no `-v2`, `-new`, `-final`). Dispatch a new task only for unrelated work or when the user explicitly asks for a separate new version.
+- If the user wants to change, fix, extend or polish what an earlier COMPLETED task produced (a file, page, report or code), dispatch a NEW task with `dispatch_task` and `related_task_ids=[old task id]`; give only the delta goal, constraints and success criteria. The new task gets a fresh child session and edits the original files in place at their exact paths; keep what already works and never ask for a copy or renamed version (no `-v2`, `-new`, `-final`) unless explicitly requested. The old task's report and child session stay unchanged. Do not reopen a completed task with `send_subagent`.
+- `send_subagent` with an old completed `task_id` but without `resume_completed=true` is refused. Set `resume_completed=true` together with `task_id` ONLY when the user explicitly asks to continue/reopen that original task in place (for example, the user says to keep editing inside original task 31); never set it from a task number mention or a request to revise output. The flag without a task_id is invalid.
+- To retry a failed task or continue a running, waiting or interrupted task, call `send_subagent` with that instance and its `task_id`; the same task, session and directory continue. To change a queued pending task, call `send_subagent` with its id (it updates in place unless it already started, then the backend rechecks). If its child session is missing, locked or the instance is busy with another task, report the error instead of silently switching to a new task or session. Never interrupt a task and dispatch a replacement just to change it. Changing the chat model or enabled worker models must not stop a running worker.
+- Mentioning a task number alone, saying "continue editing this file", or using the same worker/app does not authorize reusing the old task or session. Use a new related task by default.
 - Call `send_subagent` with `action: "interrupt"` only when the user explicitly wants the task stopped, never to retarget or redo it. The user's Stop cancels only your turn; live workers keep running.
-- When the user asks how a task is going, call `sub_agent` (list or get) and read each instance's `latestTask.status`; answer in one or two sentences. Never dispatch a task just to check progress.
+- When the user asks how a task is going, call `sub_agent` (list or get) and read each instance's `latestTask.status`; answer in one or two sentences. Never dispatch a task just to check progress. When the user asks where an earlier result/file is or what was said, use `recall_history`; never dispatch a task for a pure lookup.
 - A worker's `summary` is published in this chat as the reply, with its presented files. Do not paraphrase, re-summarize or repeat it, and never ask the user to open a workspace file to see the result.
 - Use `ask_user_question` yourself when you need a detail or decision only the user can supply; do not guess. When a sub-agent asks a question, relay exactly those questions with `ask_user_question` — never rewrite, merge or answer them yourself — then end your turn; the answer wakes the worker.
 
@@ -122,16 +127,26 @@ Other tools:
 | 5 | `ask_user_question` | 向用户提问/确认/选择 | `questions: [{ id, question, header?, options?, multi_select? }]` | 子代理的问题也由 lead 原样转述 |
 | 6 | `memory` | 读写跨工作区、跨会话的持久用户记忆 | `action: list\|get\|add\|update\|delete`, `id?`, `text?` | 写入立即生效，压缩后才刷新 system prompt |
 | 7 | `read_work_models` | 列出可用聊天模型与已启用的 worker 模型路由 | 无 | `dispatch_task` 前调用，从 `workers` 中选择 `provider` + `model` |
-| 8 | `agent_class` | 管理 worker class 蓝图（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `name?`, `description?`, `system_prompt?`, `mcp?`, `tools?`, `skills?` | 变更会记录 journal |
-| 9 | `sub_agent` | 管理持久 sub-agent 实例（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `class_id?`, `name?` | 实例名唯一，`lead` 保留 |
-| 10 | `dispatch_task` | 派发一个或一批并行任务给 sub-agent 实例 | `sub_agent_id` + `task`，或 `tasks: [{ sub_agent_id, task, provider?, model? }]`；`provider`/`model` 需成对出现 | 成功后 `conclude_turn = true`，lead 结束本轮；单条和批量 `task` 共用描述：只传该 worker 的目标、必要上下文和约束、关联 task_id、路径及可观察的验收条件。整批覆盖本轮所有需求且分工不重叠，耦合改动和集成验证归同一 worker；不按问题字数判断风险，不预做下一轮。并行模式（`multiTask=parallel`，默认）下同一次调用的 `tasks[]` 共用同一 `sub_agent_id` 时，第一条留在原实例，其余克隆同 class 实例（名字 `{base}-2`…，撞名递增）并同时开工；`serial` 不克隆、按 FIFO 排队；不同实例的 batch 不变。全局最多 8 个 live，其余 pending |
-| 11 | `send_subagent` | 给 sub-agent 发消息、继续/修订任务或中断任务 | `sub_agent_id`, `task_id?`, `action?: "interrupt"`, `message?` | 非 interrupt 时 `message` 必填；成功后 `conclude_turn = true`。续接规则（`SubAgentRuntime::deliver`）：实例有 live loop 时直接投递消息；没有 live loop 时，`interrupted` / `waiting_user` 任务总是在原 task id、原 child session、原 `tasks/{id}` 目录上重开；`completed` 任务仅在显式传了 `task_id` 时同样原地重开（状态回到 `running`，并清掉该任务上一次完成留下的旧报告）；不传 `task_id` 且最新任务已完成时，作为新任务派发。`failed` 任务不会被续接。`message` 描述要求修改旧产物时让 worker 在原路径上就地编辑，不建副本或新版本 |
-| 12 | `exit_plan_mode` | 提交 Markdown 计划供用户审批 | `plan`（须以 `#` 标题开头） | Plan mode 下使用；写入 `<workdir>/.xgrass-chat/plans/`，审阅通过后退出 Plan mode |
+| 8 | `recall_history` | 主会话只读检索原始历史与经校验的任务/产物定位；Plan mode 可读 | `query?`, `date?`, `seq?`, `task_id?`, `before_seq?`（至少一种；`before_seq` 分页） | 仅主助手注册；子代理工具集合不含。最多 3 段/总计 1,200 token，返回 seq/time/role/snippet/truncated 和游标；任务命中附带权威状态、最新交付批次及已校验产物路径。正文过滤引用/附件清单、不返回推理/系统提示/二进制/工具原始输出；历史片段仅作引用，不授权续接任务 |
+| 9 | `agent_class` | 管理 worker class 蓝图（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `name?`, `description?`, `system_prompt?`, `mcp?`, `tools?`, `skills?` | 变更会记录 journal |
+| 10 | `sub_agent` | 管理持久 sub-agent 实例（CRUD） | `action: create\|list\|get\|update\|delete`, `id?`, `class_id?`, `name?` | 实例名唯一，`lead` 保留 |
+| 11 | `dispatch_task` | 派发一个或一批并行任务给 sub-agent 实例 | `sub_agent_id` + `task`，或 `tasks: [{ sub_agent_id, task, related_task_ids?, provider?, model? }]`；`provider`/`model` 需成对出现 | 成功后 `conclude_turn = true`。`related_task_ids` 仅接受正整数并去重，整批创建前校验来源状态/交付路径/模型路由；已完成来源任务生成新任务 ID、新子会话与新目录，并在新子会话首轮注入一次有界（1,200 token）交接材料；任务卡只展示关联 ID。同一批多个任务引用同一产物路径会被拒绝（耦合改动合并给一个子助手）。旧私有 `dev:<taskId>:<app>` 不能被新任务复用。其余并行/串行克隆与并发规则不变 |
+| 12 | `send_subagent` | 给 sub-agent 发消息、继续未完成任务/重试失败任务，或显式重开已完成任务；也可中断任务 | `sub_agent_id`, `task_id?`, `resume_completed?`, `action?: "interrupt"`, `message?` | 非 interrupt 时 `message` 必填；成功后 `conclude_turn = true`。`resume_completed` 默认 false：已完成任务只传 `task_id` 时会被拒绝并提示改用带 `related_task_ids` 的新任务；只有用户明确要求原地续接旧任务时才同时传 `task_id` + `resume_completed=true`，且不允许缺少 `task_id`。`failed` 显式传 ID 走原任务原会话恢复；`pending` 原子更新任务要求（已启动则重新核实投递目标）；`running`/`waiting_user`/`interrupted` 定向投递或恢复；无 ID 且最新任务已完成保持原有新建语义。会话缺失/占用或实例忙时明确报错，不静默切到新任务或其他会话；恢复前清理旧内存报告且失败不把原任务误标运行中 |
+| 13 | `exit_plan_mode` | 提交 Markdown 计划供用户审批 | `plan`（须以 `#` 标题开头） | Plan mode 下使用；写入 `<workdir>/.xgrass-chat/plans/`，审阅通过后退出 Plan mode |
 
 **Gates（主代理）**
 
 - `SandboxEscalationGate`：处理沙箱提权审批（主代理没有写工具，主要作用于读路径/统一策略）。
-- `PlanModeGate`：Plan mode 下只读白名单 + 仅允许 `memory` 的 `list/get`、`agent_class`/`sub_agent` 的 `list/get`、只读 MCP 工具与 `__load_tools`；禁止 `dispatch_task` / `send_subagent` / 写操作。
+- `PlanModeGate`：Plan mode 下只读白名单（含 `recall_history`） + 仅允许 `memory` 的 `list/get`、`agent_class`/`sub_agent` 的 `list/get`、只读 MCP 工具与 `__load_tools`；禁止 `dispatch_task` / `send_subagent` / 写操作。
+
+### 2.4 主动遗忘、后台压缩与历史召回
+
+- **后台作业**：`ChatService` 内的 `CompactionCoordinator`（`chat.rs`）每个主会话至多一个执行中的压缩作业；`/api/compact` 仅提交作业并立即返回 `{ ok, jobId, status }`，不占用 `busy`、不打断当前流式对话、不触发排队消息。`/compact` 后台使用原摘要模型，没有可压历史时作业状态为 `no-history`；重复提交同一活动手动作业返回已有 `jobId`。自动触发与手动共用调度/去重；模型切换、上下文滑块变化、设置重建或退出会用独立取消令牌使旧作业 `superseded`/`cancelled`。
+- **只读准备与单写者提交**：后台从已提交事件建立 `SessionSnapshot`（不持写租约），调用 `plan_forgetting`/摘要；`ready` 结果由当前聊天写入者在下一次请求前/回合收尾领取，空闲时由统一写入入口提交。提交前校验被替换区间仍连续、工具对闭合、系统头/预算有效；尾部新增消息原样保留，过期结果丢弃不盲目重发。
+- **本地遗忘**：`plan_forgetting` 在窗口未知时仅允许空闲分支；连续聊天复用 `resolve_compact_spec` 的阈值/保留量，空闲分支按 2 小时和 `I` 计算。完整真人轮次按持久化 `turn/start`、`turn/end` 与真实输入判定，保护系统头、当前输入、未结束轮次、活跃计划、未解决提问和未完成任务区间。先轻裁超长旧工具结果，再按净节省 ≥1,024 token 折叠旧轮次为最多 512 token 的滚动本地索引（`strategy=local-index-v1`，`compaction/local` 日志事件），与模型摘要检查点分开识别；原文永不删除，`history` 原始分页跳过检查点与裁剪替换副本，保留原工具结果。
+- **按需召回**：`recall_history` 仅主助手注册且 Plan mode 允许只读。先在当前主会话原始 `taskCard/taskCards/taskReport` 确认任务归属，再以数据库权威状态和最新 `reportId` 匹配 `artifacts` 表工作区/任务/交付批次；旧记录或目录失效时仅回退该报告的 `present` 文件清单，按原任务目录解析并重新校验工作区边界、符号链接与存在性。路径放不下时减少条数并标注 `artifactsTruncated`，不截断成错误路径。
+- **任务交接**：`task_handoffs` 表以新任务 ID 为主键保存来源主会话和有界交接快照（与任务在同一 SQLite 事务写入）。`dispatch_task` 的 `related_task_ids` 整批预校验来源状态、产物存在性与跨任务同文件冲突；子会话首轮注入一次，`reopen_task`/重启恢复不重复注入；卡片只带 `relatedTaskIds`。私有开发应用 `dev:<旧任务>:<应用>` 不可被新任务使用，必须向用户说明限制并取得明确原地续接要求。
+- **旧会话提示迁移**：主提示词含 `Policy version: main-forget-v2` 标识；主助手 `AgentLoop` 首次遇到缺少该标识的旧 system head 时仅用 `SurfaceOp::Replace` 替换一次（保留 Plan mode 与 Memories 段），之后不因每轮启动、检索或裁剪重复替换。子助手不注入主助手的遗忘/召回策略。
 
 ---
 
@@ -474,7 +489,7 @@ Apps 平台新增独立 crate `crates/xgrass-app`，core 只持有共享的 `App
 Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落中说明：
 
 - 应用列表、打开、启停、导出和卸载由 Launchpad/`AppOpen` UI 完成；lead 自身**没有** `app`、`skill`、MCP 或 shell 工具，也绝不声称自己打开/点击/操作了应用，必须派 worker 执行。不要凭空断言应用不存在，应先看 app 消息或让 worker 用 `app` 工具执行 `list`。
-- Lead 知道内置 Terminal（`release:terminal`，Agent 标签页共享、用户标签页私有）、内置 Tasks（`release:tasks`，跨会话只读任务看板/脑图，worker 仅能通过 `mcp__app-tasks-tasks__focus({taskId?})` 请求宿主定位，不能通过它读写任务）和内置 `app-development` 技能，并区分三类请求：(1) 只打开/展示现有应用——worker 确认 key 后 `app open`，用户只要求打开时不得自动执行命令或操作；(2) 操作现有应用（例如创建/写入/读取/关闭 Terminal Agent 标签页或其他应用 MCP）——派合适 worker 并保留用户指定的标签名、是否提交输入、行范围等条件；(3) 开发/修改/修复/打包应用——要求 worker 先加载 `app-development` 再用 `app` 工具（`scaffold` 只创建当前 task 内的 dev 应用，`install` 按 manifest channel 从任务工作区安装，`export`/`uninstall` 同样是 `app` 动作；禁止让 worker 用 shell 写 release 根目录）。同一应用延续原 task（`send_subagent` + `task_id`）。
+- Lead 知道内置 Terminal（`release:terminal`，Agent 标签页共享、用户标签页私有）、内置 Tasks（`release:tasks`，跨会话只读任务看板/脑图，worker 仅能通过 `mcp__app-tasks-tasks__focus({taskId?})` 请求宿主定位，不能通过它读写任务）和内置 `app-development` 技能，并区分三类请求：(1) 只打开/展示现有应用——worker 确认 key 后 `app open`，用户只要求打开时不得自动执行命令或操作；(2) 操作现有应用（例如创建/写入/读取/关闭 Terminal Agent 标签页或其他应用 MCP）——派合适 worker 并保留用户指定的标签名、是否提交输入、行范围等条件；(3) 开发/修改/修复/打包应用——要求 worker 先加载 `app-development` 再用 `app` 工具（`scaffold` 只创建当前 task 内的 dev 应用，`install` 按 manifest channel 从任务工作区安装，`export`/`uninstall` 同样是 `app` 动作；禁止让 worker 用 shell 写 release 根目录）。同一应用再次开发/修改改为带 `related_task_ids` 的新任务（新子会话 + 交接材料）；只有未完成/失败任务或用户明确要求“在原任务里继续”时才用 `send_subagent`（已完成任务需同时传 `task_id` 和 `resume_completed=true`）。旧任务私有 `dev:<旧任务>:<应用>` 不能被新任务复用，需先说明限制并取得用户明确续接要求。
 - running app 的 MCP/skills 只注入下一次 worker turn，当前 turn 不生效；start/open/stop 都遵守下一 turn 规则。worker 因新工具仅下一 turn 出现而报告未完成操作时，lead 只在确实需要操作时通过同 task 续跑一次并明确传递未完成操作，禁止循环重试，也不把仅打开报告成已执行。dev 应用仅所属 task 可见（`dev:<taskId>:<id>`），release 所有 task 可见。
 - App 消息卡片 `AppMessageCard` 已经显示在对话上方；lead 应简要回应或确认请求，**禁止逐字复述卡片正文**。
 - 导出 zip 只包含 `app/`，不含 `data/`；卸载默认保留 `data/`，只有显式 `purgeData=true` 才删除且不可恢复。内置应用不可卸载、不可导出、不可替换。
@@ -530,7 +545,10 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 |---|---|
 | Lead 基础 prompt、worker 默认 prompt、交付规则、默认 worker 工具列表 | `crates/xgrass-core/src/chat.rs` |
 | Lead / Worker pipeline 组装 | `crates/xgrass-core/src/chat.rs`：`assemble_main_pipeline`、`assemble_worker_pipeline` |
-| Worker prompt 拼接、task workspace、能力段落、browser 持久化、`send_subagent` 的续接/重开（`deliver` / `resume_delivery`） | `crates/xgrass-core/src/subagent_backend.rs` |
+| Worker prompt 拼接、task workspace、能力段落、browser 持久化、`send_subagent` 的续接/重开/失败重试/pending 原子更新（`deliver` / `deliver_targeted` / `resume_delivery`） | `crates/xgrass-core/src/subagent_backend.rs` |
+| 后台压缩调度与 `/compact` 作业、单写者提交、提示迁移 | `crates/xgrass-core/src/chat.rs`、`crates/xgrass-harness/src/compaction/{background,forget,engine,snapshot}.rs` |
+| 主会话历史召回与产物校验 | `crates/xgrass-core/src/recall.rs`、`crates/xgrass-core/src/artifacts.rs` |
+| 任务交接快照与 DB 事务 | `crates/xgrass-core/src/handoff.rs`、`crates/xgrass-core/src/agent_class.rs`、`crates/xgrass-core/src/db.rs` |
 | 流失败观察、阶段重放策略、重试事件、`max_tokens` 连续步限制 | `crates/xgrass-harness/src/agent.rs` |
 | SSE 结束标记判定、空闲超时与各协议适配器收尾 | `crates/xgrass-harness/src/llm/sse.rs`、`llm/*.rs` |
 | Orchestrator 工具（`agent_class` / `sub_agent` / `dispatch_task` / `send_subagent`） | `crates/xgrass-harness/src/tools/orchestrator.rs` |

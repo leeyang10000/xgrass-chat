@@ -10,6 +10,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::db::Db;
 
@@ -447,6 +448,19 @@ impl ClassStore {
         task: &str,
         model: Option<(&str, &str)>,
     ) -> Result<TaskRecord, String> {
+        self.create_task_with_handoff(class_id, sub_agent_id, task, model, None)
+    }
+
+    /// Create a task and, when supplied, its handoff snapshot in one SQLite
+    /// transaction. Handoff rows are optional and absent for plain dispatch.
+    pub fn create_task_with_handoff(
+        &self,
+        class_id: i64,
+        sub_agent_id: i64,
+        task: &str,
+        model: Option<(&str, &str)>,
+        handoff: Option<(&str, &Value)>,
+    ) -> Result<TaskRecord, String> {
         let task = task.trim();
         if task.is_empty() {
             return Err("task text must not be empty".into());
@@ -456,16 +470,67 @@ impl ClassStore {
             Some((provider, model)) => (Some(provider.trim()), Some(model.trim())),
             None => (None, None),
         };
-        let conn = self.db.connection();
-        conn.execute(
+        let mut conn = self.db.connection();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin task transaction: {e}"))?;
+        tx.execute(
             "INSERT INTO tasks (class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at)
              VALUES (?1, ?2, ?3, 'pending', NULL, ?4, ?5, ?6, ?7)",
             params![class_id, sub_agent_id, task, provider, model, now, now],
         )
         .map_err(|e| format!("create task: {e}"))?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        if let Some((source_session_id, payload)) = handoff {
+            let payload = serde_json::to_string(payload)
+                .map_err(|e| format!("serialize task handoff: {e}"))?;
+            tx.execute(
+                "INSERT OR REPLACE INTO task_handoffs (task_id, source_session_id, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, source_session_id, payload, now],
+            )
+            .map_err(|e| format!("store task handoff: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit task transaction: {e}"))?;
         drop(conn);
         self.get_task(id)
+    }
+
+    /// Optional bounded handoff snapshot attached to a new task.
+    pub fn get_handoff(&self, task_id: i64) -> Result<Option<Value>, String> {
+        let conn = self.db.connection();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM task_handoffs WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("read task handoff {task_id}: {e}"))?;
+        match raw {
+            Some(raw) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|e| format!("parse task handoff {task_id}: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    /// Update the instruction of a still-pending task atomically. Returns
+    /// `false` when the task already started or settled.
+    pub fn update_pending_task(&self, id: i64, task: &str) -> Result<bool, String> {
+        let task = task.trim();
+        if task.is_empty() {
+            return Err("task text must not be empty".into());
+        }
+        let conn = self.db.connection();
+        let changed = conn
+            .execute(
+                "UPDATE tasks SET task = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending'",
+                params![task, now(), id],
+            )
+            .map_err(|e| format!("update pending task {id}: {e}"))?;
+        Ok(changed == 1)
     }
 
     pub fn get_task(&self, id: i64) -> Result<TaskRecord, String> {

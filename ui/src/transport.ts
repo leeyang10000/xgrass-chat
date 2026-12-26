@@ -944,13 +944,23 @@ export const transport = {
     await requestJson("/api/abort", { method: "POST", body: {} });
   },
 
-  /** Compact the current session now, outside the pressure threshold. */
-  async compact(): Promise<void> {
-    const data = await requestJson<{ ok?: boolean; error?: string }>("/api/compact", {
+  /** Submit a background `/compact` job; resolution means accepted, not applied. */
+  async compact(): Promise<{ ok: boolean; jobId: string; status: string }> {
+    const data = await requestJson<{
+      ok?: boolean;
+      jobId?: string;
+      status?: string;
+      error?: string;
+    }>("/api/compact", {
       method: "POST",
       body: {},
     });
     if (data && data.ok === false) throw new Error(data.error || "压缩失败");
+    return {
+      ok: data?.ok !== false,
+      jobId: data?.jobId ?? "",
+      status: data?.status ?? "queued",
+    };
   },
 
   /** Resolve one pending approval from the composer overlay. */

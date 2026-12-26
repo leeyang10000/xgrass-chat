@@ -28,6 +28,192 @@ pub struct CompactionOutcome {
     pub compaction_id: String,
     /// Events folded into the checkpoint, in log order.
     pub shadowed_seqs: Vec<u64>,
+    /// `model-summary` or `local-index-v1`.
+    pub strategy: String,
+}
+
+/// One verified checkpoint ready to be written by the single session writer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckpointCommit {
+    pub compaction_id: String,
+    pub turn: u64,
+    pub step: u64,
+    pub range: Range,
+    pub strategy: String,
+    pub summary: String,
+    pub message: Message,
+    pub event_kind: String,
+    pub event_data: Value,
+}
+
+/// Validate and write one prepared checkpoint (model summary or local index).
+/// The only mutation is the final `SurfaceOp::Replace`; failures before it
+/// leave the live surface untouched.
+pub fn apply_checkpoint(
+    session: &mut Session,
+    commit: &CheckpointCommit,
+) -> Result<CompactionOutcome, LlmError> {
+    if commit.range.shadowed.is_empty() {
+        return Err(LlmError::code(
+            "COMPACTION_EMPTY_RANGE",
+            "checkpoint has no shadowed events",
+        ));
+    }
+    // Every shadowed event must still appear as one contiguous run in the
+    // current surface. Appended tail events are fine; rewritten/replaced
+    // earlier spans are stale and must be dropped instead of overwriting.
+    let start_pos = session
+        .surface()
+        .iter()
+        .position(|seq| *seq == commit.range.start)
+        .ok_or_else(|| {
+            LlmError::code(
+                "COMPACTION_STALE",
+                "checkpoint range start is no longer on the surface",
+            )
+        })?;
+    let end_pos = start_pos + commit.range.shadowed.len();
+    if end_pos > session.surface().len()
+        || session.surface()[start_pos..end_pos] != commit.range.shadowed[..]
+    {
+        return Err(LlmError::code(
+            "COMPACTION_STALE",
+            "checkpoint range no longer matches the live surface",
+        ));
+    }
+    if !region::balanced_before(session, commit.range.start)
+        || !region::balanced_after(session, commit.range.end)
+    {
+        return Err(LlmError::code(
+            "COMPACTION_UNBALANCED",
+            "checkpoint range would split a tool call/result pair",
+        ));
+    }
+    let estimate = estimate_message(&commit.message);
+    if estimate >= commit.range.shadowed_tokens {
+        return Err(LlmError::code(
+            "COMPACTION_NOT_SMALLER",
+            format!(
+                "summary is not smaller than the shadowed content ({estimate} >= {} estimated tokens)",
+                commit.range.shadowed_tokens
+            ),
+        ));
+    }
+    let start_seq = session
+        .append(
+            "compaction/start",
+            json!({
+                "compactionId": commit.compaction_id,
+                "turn": commit.turn,
+                "step": commit.step,
+                "strategy": commit.strategy,
+            }),
+            AppendOptions::default(),
+        )
+        .map_err(compaction_io)?;
+    let event_seq = session
+        .append(
+            commit.event_kind.clone(),
+            commit.event_data.clone(),
+            AppendOptions::default(),
+        )
+        .map_err(compaction_io)?;
+    let mut cites = Vec::with_capacity(commit.range.shadowed.len() + 2);
+    cites.push(start_seq);
+    cites.push(event_seq);
+    cites.extend(commit.range.shadowed.iter().copied());
+    let value = serde_json::to_value(&commit.message)
+        .map_err(|error| LlmError::code("COMPACTION_SERIALIZE", error.to_string()))?;
+    session
+        .append(
+            "user/message",
+            value,
+            AppendOptions {
+                surface: Some(SurfaceOp::Replace {
+                    start_seq: commit.range.start,
+                    end_seq: commit.range.end,
+                }),
+                source_event_seqs: Some(cites),
+                ..Default::default()
+            },
+        )
+        .map_err(compaction_io)?;
+    session
+        .append(
+            "compaction/end",
+            json!({ "compactionId": commit.compaction_id }),
+            AppendOptions::default(),
+        )
+        .map_err(compaction_io)?;
+    Ok(CompactionOutcome {
+        shadowed: commit.range.shadowed.len(),
+        summary: commit.summary.clone(),
+        compaction_id: commit.compaction_id.clone(),
+        shadowed_seqs: commit.range.shadowed.clone(),
+        strategy: commit.strategy.clone(),
+    })
+}
+
+/// Build the commit envelope for one model-written summary.
+pub fn model_checkpoint_commit(
+    session: &Session,
+    range: Range,
+    compaction_id: String,
+    summary: String,
+    route_id: &str,
+    model_id: &str,
+    headroom_tokens: u64,
+) -> CheckpointCommit {
+    let mut compacted_count = range.shadowed.len();
+    for seq in &range.shadowed {
+        let Some(event) = session.events().get(*seq as usize) else {
+            continue;
+        };
+        let Some(Message::User { source, .. }) = region::event_message(event) else {
+            continue;
+        };
+        if source.kind != "compact-checkpoint" {
+            continue;
+        }
+        let prior = source
+            .extra
+            .get("compactedCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        compacted_count = compacted_count.saturating_sub(1).saturating_add(prior);
+    }
+    let mut source = MessageSource::kind("compact-checkpoint");
+    source
+        .extra
+        .insert("compactedCount".into(), json!(compacted_count));
+    source
+        .extra
+        .insert("compactionId".into(), json!(compaction_id));
+    source
+        .extra
+        .insert("strategy".into(), json!("model-summary"));
+    let message = Message::injected(source, summarizer::frame_summary(&summary));
+    CheckpointCommit {
+        event_data: json!({
+            "compactionId": compaction_id,
+            "summary": summary,
+            "shadowedRange": { "start": range.start, "end": range.end },
+            "shadowedSeqs": range.shadowed,
+            "shadowedTokenCount": range.shadowed_tokens,
+            "provider": route_id,
+            "model": model_id,
+            "maxTokens": headroom_tokens,
+            "strategy": "model-summary",
+        }),
+        event_kind: "compaction/summary".into(),
+        compaction_id,
+        turn: 0,
+        step: 0,
+        range,
+        strategy: "model-summary".into(),
+        summary,
+        message,
+    }
 }
 
 /// Owns the mutable session for one compaction pass.
@@ -178,21 +364,6 @@ impl<'a> CompactionEngine<'a> {
         spec: &CompactSpec,
     ) -> Result<CompactionOutcome, LlmError> {
         let compaction_id = uuid::Uuid::new_v4().to_string();
-        // The start event is the lock: it lands before the auxiliary call so a
-        // crash mid-summarization is an unmatched start, not a silent gap.
-        let start_seq = self
-            .session
-            .append(
-                "compaction/start",
-                json!({
-                    "compactionId": compaction_id,
-                    "turn": self.turn,
-                    "step": self.step,
-                }),
-                AppendOptions::default(),
-            )
-            .map_err(compaction_io)?;
-
         let messages = self.replay_input(&range);
         let target = self.summary_route();
         let summary = match summarizer::summarize(
@@ -209,119 +380,20 @@ impl<'a> CompactionEngine<'a> {
         .await
         {
             Ok(summary) => summary,
-            Err(error) => {
-                let _ = self.session.append(
-                    "compaction/end",
-                    json!({
-                        "compactionId": compaction_id,
-                        "error": error.to_string(),
-                    }),
-                    AppendOptions::default(),
-                );
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
-
-        let mut source = MessageSource::kind("compact-checkpoint");
-        // A checkpoint shadowing an earlier checkpoint represents the earlier
-        // count too, so the folded transcript row stays cumulative.
-        let mut compacted_count = range.shadowed.len();
-        for seq in &range.shadowed {
-            let Some(event) = self.session.events().get(*seq as usize) else {
-                continue;
-            };
-            let Some(Message::User { source, .. }) = region::event_message(event) else {
-                continue;
-            };
-            if source.kind != "compact-checkpoint" {
-                continue;
-            }
-            let prior = source
-                .extra
-                .get("compactedCount")
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as usize;
-            compacted_count = compacted_count.saturating_sub(1).saturating_add(prior);
-        }
-        source
-            .extra
-            .insert("compactedCount".into(), json!(compacted_count));
-        source
-            .extra
-            .insert("compactionId".into(), json!(compaction_id));
-        let checkpoint = Message::injected(source, summarizer::frame_summary(&summary));
-        // The replacement must genuinely lower the next request's pressure.
-        if estimate_message(&checkpoint) >= range.shadowed_tokens {
-            let _ = self.session.append(
-                "compaction/end",
-                json!({
-                    "compactionId": compaction_id,
-                    "error": "summary is not smaller than the shadowed content",
-                }),
-                AppendOptions::default(),
-            );
-            return Err(LlmError::code(
-                "COMPACTION_NOT_SMALLER",
-                format!(
-                    "summary is not smaller than the shadowed content ({} >= {} estimated tokens)",
-                    estimate_message(&checkpoint),
-                    range.shadowed_tokens
-                ),
-            ));
-        }
-
-        let summary_seq = self
-            .session
-            .append(
-                "compaction/summary",
-                json!({
-                    "compactionId": compaction_id,
-                    "summary": summary.clone(),
-                    "shadowedRange": { "start": range.start, "end": range.end },
-                    "shadowedSeqs": range.shadowed.clone(),
-                    "shadowedTokenCount": range.shadowed_tokens,
-                    "provider": target.route.id,
-                    "model": target.profile.id,
-                    "maxTokens": spec.headroom_tokens,
-                }),
-                AppendOptions::default(),
-            )
-            .map_err(compaction_io)?;
-
-        let mut cites = Vec::with_capacity(range.shadowed.len() + 2);
-        cites.push(start_seq);
-        cites.push(summary_seq);
-        cites.extend(range.shadowed.iter().copied());
-        let value = serde_json::to_value(&checkpoint)
-            .map_err(|error| LlmError::code("COMPACTION_SERIALIZE", error.to_string()))?;
-        self.session
-            .append(
-                "user/message",
-                value,
-                AppendOptions {
-                    surface: Some(SurfaceOp::Replace {
-                        start_seq: range.start,
-                        end_seq: range.end,
-                    }),
-                    source_event_seqs: Some(cites),
-                    ..Default::default()
-                },
-            )
-            .map_err(compaction_io)?;
-        self.session
-            .append(
-                "compaction/end",
-                json!({ "compactionId": compaction_id }),
-                AppendOptions::default(),
-            )
-            .map_err(compaction_io)?;
-
-        Ok(CompactionOutcome {
-            shadowed: range.shadowed.len(),
-            summary,
+        let mut commit = model_checkpoint_commit(
+            self.session,
+            range,
             compaction_id,
-            shadowed_seqs: range.shadowed,
-        })
+            summary,
+            &target.route.id,
+            &target.profile.id,
+            spec.headroom_tokens,
+        );
+        commit.turn = self.turn;
+        commit.step = self.step;
+        apply_checkpoint(self.session, &commit)
     }
 
     /// Replay the logged system head, the shadowed span, and the summarization

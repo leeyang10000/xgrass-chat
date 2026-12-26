@@ -35,7 +35,12 @@ pub type SummaryRouteResolver = Arc<dyn Fn(&str, &str) -> Option<SummaryRoute> +
 /// model. Requests rejected by a provider never log an assistant message, so an
 /// overflowed new model does not replace this route.
 pub fn answered_route(session: &Session) -> Option<AnsweredRoute> {
-    for event in session.events().iter().rev() {
+    answered_route_parts(session.events())
+}
+
+/// Event-slice counterpart of [`answered_route`] for read-only snapshots.
+pub fn answered_route_parts(events: &[crate::session::SessionEvent]) -> Option<AnsweredRoute> {
+    for event in events.iter().rev() {
         if event.kind != "assistant/message" {
             continue;
         }

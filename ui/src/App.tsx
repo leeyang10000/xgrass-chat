@@ -55,6 +55,8 @@ import type {
   AssistantEntry,
   AttachmentRef,
   ChatEvent,
+  CompactEntry,
+  CompactionJobView,
   Entry,
   PlanModeState,
   PlanReviewAsk,
@@ -286,6 +288,52 @@ function compactErrorEntry(message: string): Entry {
   };
 }
 
+/** Upsert one background compaction job row by job id (dedupe on reconnect). */
+function applyCompactJob(
+  previous: Entry[],
+  job: CompactionJobView,
+  error?: string,
+): Entry[] {
+  const isManual = job.source === "manual" || job.trigger === "manual";
+  const work = (job.shadowed ?? 0) + (job.pruned ?? 0);
+  const existingIndex = previous.findIndex(
+    (entry) => entry.kind === "compact" && entry.jobId === job.id,
+  );
+  // Automatic passes are shown lightly: only a completed fold/prune, or an
+  // already-visible row being updated. Manual jobs show every state.
+  if (existingIndex === -1 && !isManual && !(job.status === "applied" && work > 0)) {
+    return previous;
+  }
+  const live = job.status === "queued" || job.status === "running" || job.status === "ready";
+  const count = job.status === "applied" ? work : 0;
+  if (existingIndex !== -1) {
+    const next = [...previous];
+    const current = next[existingIndex] as CompactEntry;
+    next[existingIndex] = {
+      ...current,
+      count,
+      live,
+      error,
+    };
+    return next;
+  }
+  const entry: CompactEntry = {
+    kind: "compact",
+    id: `compact-job-${job.id}`,
+    jobId: job.id,
+    timestamp: job.updatedAt ?? job.createdAt ?? Date.now(),
+    count,
+    summary: "",
+    live,
+    error,
+  };
+  const liveIndex = liveAssistantIndex(previous);
+  if (liveIndex === -1) return [...previous, entry];
+  const next = [...previous];
+  next.splice(liveIndex, 0, entry);
+  return next;
+}
+
 const SUGGESTION_KEYS = [
   "suggestion.reminder",
   "suggestion.workspace",
@@ -383,7 +431,6 @@ export default function App() {
     );
   }, [entries]);
   const [running, setRunning] = useState(false);
-  const [compacting, setCompacting] = useState(false);
   const [historyState, setHistoryState] = useState<PageResourceState>(
     EMPTY_RESOURCE_LOAD_STATE,
   );
@@ -1365,6 +1412,26 @@ export default function App() {
     })();
   }, [commitQueue, running, scheduleTranscriptFollow]);
 
+  const compactionJobError = useCallback(
+    (job: CompactionJobView): string | undefined => {
+      switch (job.status) {
+        case "no-history":
+          return t("composer.compactNoHistory");
+        case "failed":
+          return t("composer.compactFailed", {
+            message: job.error || "unknown",
+          });
+        case "cancelled":
+          return t("composer.compactCancelled");
+        case "superseded":
+          return t("composer.compactSuperseded");
+        default:
+          return undefined;
+      }
+    },
+    [t],
+  );
+
   const handleEvent = useCallback(
     (event: ChatEvent) => {
       controller.noteTranscriptMutation();
@@ -1441,6 +1508,11 @@ export default function App() {
             setApprovalQueue([]);
             setQuestionQueue([]);
             setPlanReviewQueue([]);
+          }
+          for (const job of event.compaction_jobs ?? []) {
+            setEntries((previous) =>
+              applyCompactJob(previous, job, compactionJobError(job)),
+            );
           }
           break;
         }
@@ -1530,6 +1602,14 @@ export default function App() {
             return next;
           });
           break;
+
+        case "compaction-job": {
+          const job = event.job;
+          setEntries((previous) =>
+            applyCompactJob(previous, job, compactionJobError(job)),
+          );
+          break;
+        }
 
         case "thinking-start":
           setEntries((previous) =>
@@ -2088,6 +2168,7 @@ export default function App() {
       launch,
       flushQueued,
       attachAppProxy,
+      compactionJobError,
     ],
   );
   handleEventRef.current = handleEvent;
@@ -2127,7 +2208,6 @@ export default function App() {
     setQuotes([]);
     commitQueue([]);
     setRunning(false);
-    setCompacting(false);
     setApprovalQueue([]);
     setQuestionQueue([]);
     setPlanReviewQueue([]);
@@ -2321,12 +2401,6 @@ export default function App() {
       });
       return;
     }
-    if (running && compacting) {
-      // A manual compaction is not a model turn: queue instead of steering
-      // into a run that will never read the message.
-      enqueue(text, picked, refs, plan);
-      return;
-    }
     if (running && alternate && queueRef.current.length > 0) {
       // Cmd/Ctrl+Enter interjects the whole queue (plus the current draft)
       // instead of waiting for the live run to finish.
@@ -2409,11 +2483,12 @@ export default function App() {
     const picked = files;
     const compact = parseCompactCommand(text);
     if (compact) {
-      // `/compact` is a composer command, never a user message. It only makes
-      // sense while idle; a busy agent is never interrupted by it.
+      // `/compact` is a background composer command, never a user message. It
+      // never changes running/sending/stopping or queues the next chat message.
       setDraft("");
       setMentions([]);
       setQuotes([]);
+      setFocusSignal((value) => value + 1);
       if (compact.usage) {
         controller.noteTranscriptMutation();
         setEntries((previous) => [
@@ -2422,36 +2497,31 @@ export default function App() {
         ]);
         return;
       }
-      if (running || compacting) {
-        controller.noteTranscriptMutation();
-        setEntries((previous) => [
-          ...previous,
-          compactErrorEntry(t("composer.compactBusy")),
-        ]);
-        return;
-      }
-      setRunning(true);
-      setCompacting(true);
-      setFocusSignal((value) => value + 1);
-      transport
+      void transport
         .compact()
+        .then((result) => {
+          if (!result.jobId) return;
+          const job: CompactionJobView = {
+            id: result.jobId,
+            source: "manual",
+            trigger: "manual",
+            status: result.status,
+          };
+          controller.noteTranscriptMutation();
+          setEntries((previous) =>
+            applyCompactJob(previous, job, compactionJobError(job)),
+          );
+        })
         .catch((error) => {
           const raw = (error as Error).message || String(error);
           const message =
-            raw === "busy"
-              ? t("composer.compactBusy")
-              : raw === "no-history"
-                ? t("composer.compactNoHistory")
-                : raw === "cancelled"
-                  ? t("composer.compactCancelled")
-                  : t("composer.compactFailed", { message: raw });
+            raw === "no-history"
+              ? t("composer.compactNoHistory")
+              : raw === "cancelled"
+                ? t("composer.compactCancelled")
+                : t("composer.compactFailed", { message: raw });
           controller.noteTranscriptMutation();
           setEntries((previous) => [...previous, compactErrorEntry(message)]);
-        })
-        .finally(() => {
-          setCompacting(false);
-          setRunning(false);
-          if (!abortedRef.current && queueRef.current.length > 0) flushQueued();
         });
       return;
     }
