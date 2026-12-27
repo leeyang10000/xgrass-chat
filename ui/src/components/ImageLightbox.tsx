@@ -1,11 +1,14 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+import { fittedImageSize, stageContentSize } from "../lib/imageLightbox";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 
@@ -47,9 +50,10 @@ function clampZoom(value: number): number {
 /**
  * Full-screen image preview matching the harness chat lightbox — a dimmed
  * backdrop with a contained, rounded image and a circular close button.
- * Wheel zooms between 0.5× and 4×; dragging (or holding ~350ms) pans the
- * image, applied as a translate/scale transform. Esc, the backdrop, and the
- * close button all dismiss it, and focus returns to the opener on unmount.
+ * Wheel zooms between 0.5× and 4× by changing the image's layout size so
+ * the engine resamples from the source pixels; dragging (or holding ~350ms)
+ * pans with a translate. Esc, the backdrop, and the close button all dismiss
+ * it, and focus returns to the opener on unmount.
  */
 export function ImageLightbox({
   src,
@@ -64,6 +68,8 @@ export function ImageLightbox({
   useDialogChrome(true);
   const [view, setView] = useState<View>({ zoom: 1, x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
+  const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
+  const [stage, setStage] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const viewRef = useRef(view);
   viewRef.current = view;
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -75,10 +81,49 @@ export function ImageLightbox({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  // A new image starts fitted and centred.
-  useEffect(() => {
+  const size = useMemo(
+    () =>
+      natural
+        ? fittedImageSize(natural.w, natural.h, stage.w, stage.h, view.zoom)
+        : null,
+    [natural, stage, view.zoom],
+  );
+
+  const readNatural = () => {
+    const img = imageRef.current;
+    if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+    setNatural({ w: img.naturalWidth, h: img.naturalHeight });
+  };
+
+  // A new image starts fitted and centred. Cached images already have
+  // naturalWidth, so read it in the same layout pass instead of clearing
+  // then waiting for onLoad.
+  useLayoutEffect(() => {
     setView({ zoom: 1, x: 0, y: 0 });
+    const img = imageRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setNatural({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setNatural(null);
+    }
   }, [src]);
+
+  useLayoutEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const measure = () => {
+      const next = stageContentSize(stageEl);
+      setStage((current) =>
+        current.w === next.width && current.h === next.height
+          ? current
+          : { w: next.width, h: next.height },
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(stageEl);
+    return () => observer.disconnect();
+  }, []);
 
   // Drop a pending hold when the preview closes before the timer fires.
   useEffect(
@@ -255,8 +300,12 @@ export function ImageLightbox({
           alt={alt}
           draggable={false}
           style={{
-            transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.zoom})`,
+            width: size ? `${size.width}px` : undefined,
+            height: size ? `${size.height}px` : undefined,
+            visibility: size ? "visible" : "hidden",
+            transform: `translate3d(${view.x}px, ${view.y}px, 0)`,
           }}
+          onLoad={readNatural}
           onDragStart={(event) => event.preventDefault()}
         />
       </div>

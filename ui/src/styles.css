@@ -5683,14 +5683,17 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .image-lightbox-image {
   display: block;
-  max-width: min(100%, 1600px);
-  max-height: 100%;
-  object-fit: contain;
+  /* Width/height come from the source bitmap × zoom so WebKit resamples the
+     original pixels. `transform: scale` + `will-change` would freeze a
+     already-fitted compositor layer and look soft at every resolution. */
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
   border-radius: 12px;
   background: var(--bg-soft);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
   transform-origin: center center;
-  will-change: transform;
+  image-rendering: auto;
   user-select: none;
   -webkit-user-select: none;
   cursor: grab;
