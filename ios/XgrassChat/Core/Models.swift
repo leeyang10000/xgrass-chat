@@ -472,7 +472,9 @@ struct TaskPreviewPayload: Equatable {
     var status: String = ""
     var createdAt: String = ""
     var updatedAt: String = ""
+    var subAgentId: Int = 0
     var subAgentName: String = ""
+    var subAgentStatus: String = ""
     var classId: Int = 0
     var className: String = ""
     var classDescription: String = ""
@@ -491,7 +493,9 @@ struct TaskPreviewPayload: Equatable {
         return TaskPreviewPayload(
             taskId: task.int("id"), taskText: task.str("task"), status: task.str("status"),
             createdAt: task.str("createdAt"), updatedAt: task.str("updatedAt"),
-            subAgentName: subAgent.str("name"), classId: task.int("classId"),
+            subAgentId: subAgent.int("id", task.int("subAgentId")),
+            subAgentName: subAgent.str("name"), subAgentStatus: subAgent.str("status"),
+            classId: clazz.int("id", task.int("classId")),
             className: clazz.str("name"), classDescription: clazz.str("description"),
             messages: o.objects("messages"),
             summary: summary?.strOrNull("summary"), summaryTitle: summary?.strOrNull("title"),

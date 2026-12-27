@@ -481,16 +481,36 @@ final class UiMetricsAndThemeTests: XCTestCase {
         chat.entries = [
             .assistant(AssistantEntry(
                 id: "a1", timestamp: 1,
-                taskCards: [TaskCard(taskId: 7, subAgentName: "worker", className: "code", task: "fix bug", status: "running")],
+                taskCards: [TaskCard(taskId: 7, subAgentId: 2, subAgentName: "worker", classId: 1, className: "code", task: "fix bug", status: "running")],
                 taskReports: [TaskReportCard(taskId: 7, title: "done", summary: "ok", status: "completed")]
             ))
         ]
-        let hint = TaskDetailController.hintToPayload(taskId: 7, chat: chat)
+        let hint = TaskPreview.hintToPayload(taskId: 7, chat: chat)
         XCTAssertEqual(hint?.taskId, 7)
         XCTAssertEqual(hint?.taskText, "fix bug")
         XCTAssertEqual(hint?.status, "running")
-        XCTAssertEqual(hint?.summary, "ok")
-        XCTAssertNil(TaskDetailController.hintToPayload(taskId: 99, chat: chat))
+        XCTAssertEqual(hint?.subAgentId, 2)
+        XCTAssertEqual(hint?.classId, 1)
+        XCTAssertNil(hint?.summary, "hint must not carry the report summary; result waits for outline")
+        XCTAssertNil(TaskPreview.hintToPayload(taskId: 99, chat: chat))
+
+        let meta = TaskPreviewPayload(taskId: 5, taskText: "from meta", status: "running")
+        var full = TaskPreviewPayload(taskId: 5, taskText: "from full", status: "running")
+        full.messages = [.object(["role": .string("user"), "text": .string("hi")])]
+        let afterMeta = TaskPreview.applyPreviewResponse(PreviewLoadState(), incoming: meta, incomingFull: false)
+        XCTAssertEqual(afterMeta.full, false)
+        XCTAssertEqual(afterMeta.payload?.taskText, "from meta")
+        let afterFull = TaskPreview.applyPreviewResponse(afterMeta, incoming: full, incomingFull: true)
+        XCTAssertEqual(afterFull.full, true)
+        XCTAssertEqual(afterFull.payload?.messages.count, 1)
+        let lateMeta = TaskPreview.applyPreviewResponse(afterFull, incoming: TaskPreviewPayload(taskId: 5, taskText: "late meta"), incomingFull: false)
+        XCTAssertEqual(lateMeta.payload?.taskText, "from full")
+        XCTAssertEqual(lateMeta.payload?.messages.count, 1)
+
+        let withSummary = TaskPreviewPayload(taskId: 5, summary: "## 交付", summaryTitle: "done")
+        let attached = TaskPreview.attachTrailingSummary([], payload: withSummary)
+        XCTAssertEqual(attached.first?.assistant?.workerSummary?.summary, "## 交付")
+        XCTAssertEqual(TaskPreview.attachTrailingSummary(attached, payload: withSummary).count, 1)
 
         let settled = [
             ChatEntry.user(UserEntry(id: "u", text: "fix bug", timestamp: 1)),

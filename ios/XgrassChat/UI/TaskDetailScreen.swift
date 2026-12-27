@@ -93,9 +93,8 @@ struct TaskDetailScreen: View {
         XCard {
             VStack(alignment: .leading, spacing: 6) {
                 metaRow(en ? "ID" : "编号", "#\(payload.taskId == 0 ? taskId : payload.taskId)")
-                metaRow(en ? "Sub-agent" : "子智能体", payload.subAgentName.isEmpty ? (en ? "Sub-agent" : "子智能体") : payload.subAgentName)
-                let classValue = payload.className.isEmpty ? "—" : "\(payload.className)\(payload.classDescription.isEmpty ? "" : " · \(payload.classDescription)")"
-                metaRow(en ? "Class" : "类型", classValue)
+                metaRow(en ? "Sub-agent" : "子智能体", metaAgent(payload))
+                metaRow(en ? "Class" : "类型", metaClass(payload))
                 metaRow(en ? "Status" : "状态", statusLabel(state.status.isEmpty ? payload.status : state.status, locale: locale))
                 if !payload.createdAt.isEmpty || !payload.updatedAt.isEmpty {
                     metaRow(en ? "Time" : "时间", formatTime(payload.createdAt) + " → " + formatTime(payload.updatedAt))
@@ -117,11 +116,24 @@ struct TaskDetailScreen: View {
     }
 
     private var waitingBanner: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(en ? "Waiting for you" : "需要你回复")
                 .font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.amber)
-            Text(en ? "This task is waiting for an answer in the main chat." : "任务正在等待你在主对话中回答提问。")
-                .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+            if let pending = state.pendingQuestion, !pending.questions.isEmpty {
+                ForEach(pending.questions) { question in
+                    HStack(alignment: .top, spacing: 4) {
+                        if let header = question.header, !header.isEmpty {
+                            Text("\(header):")
+                                .font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.text)
+                        }
+                        Text(question.question)
+                            .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                    }
+                }
+            } else {
+                Text(en ? "This task is waiting for an answer in the main chat." : "任务正在等待你在主对话中回答提问。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+            }
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 14))
@@ -173,35 +185,26 @@ struct TaskDetailScreen: View {
 
     @ViewBuilder
     private var resultSection: some View {
-        let summary = state.summary ?? state.latestWorkerSummary?.summary ?? ""
-        let title = state.summaryTitle ?? state.latestWorkerSummary?.title
-        let files = state.summaryFiles.isEmpty ? (state.latestWorkerSummary?.files ?? []) : state.summaryFiles
+        let worker = state.latestWorkerSummary
         let settled = ["completed", "failed", "interrupted", "waiting_user"].contains(state.status)
-        if settled && (!summary.isEmpty || !files.isEmpty) {
+        if settled, let worker, !worker.summary.isEmpty || !worker.files.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text(en ? "Result" : "总结")
                     .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                if let title, !title.isEmpty {
+                if let title = worker.title, !title.isEmpty {
                     Text(title).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
                 }
-                if !summary.isEmpty {
-                    CollapsibleMarkdownView(text: summary, defaultCollapseCode: settings.codeBlockCollapsed,
+                if !worker.summary.isEmpty {
+                    CollapsibleMarkdownView(text: worker.summary, defaultCollapseCode: settings.codeBlockCollapsed,
                                             onPreviewFence: onPreviewFence)
                 }
-                if !files.isEmpty {
-                    PresentedFilesRow(files: files, onOpenPreview: onOpenPreview)
+                if !worker.files.isEmpty {
+                    PresentedFilesRow(files: worker.files, onOpenPreview: onOpenPreview)
                 }
             }
             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
-        } else if !state.live && ["completed", "failed", "interrupted"].contains(state.status) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(en ? "Result" : "总结")
-                    .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Text(en ? "This task has no recorded summary or files." : "该任务没有记录总结或交付文件。")
-                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
-            }
         }
     }
 
@@ -230,12 +233,18 @@ struct TaskDetailScreen: View {
             if let retry = state.retryText {
                 Text(retry).font(.system(size: 12 * scale)).foregroundStyle(c.amber)
             }
-            if transcript.isEmpty && !state.loading {
+            if !state.full {
+                if state.error == nil {
+                    Text(en ? "Loading transcript…" : "正在加载执行记录…")
+                        .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                }
+            } else if transcript.isEmpty {
                 Text(en ? "No transcript yet" : "暂无执行记录")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
-            }
-            ForEach(transcript, id: \.id) { entry in
-                taskEntry(entry)
+            } else {
+                ForEach(transcript, id: \.id) { entry in
+                    taskEntry(entry)
+                }
             }
             if let pending = state.pendingQuestion {
                 pendingQuestionCard(pending)
@@ -301,6 +310,23 @@ struct TaskDetailScreen: View {
                     .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
             }
         }
+    }
+
+    private func metaAgent(_ payload: TaskPreviewPayload) -> String {
+        let name = payload.subAgentName.isEmpty ? (en ? "Sub-agent" : "子智能体") : payload.subAgentName
+        var parts: [String] = []
+        if payload.subAgentId > 0 { parts.append("#\(payload.subAgentId)") }
+        parts.append(name)
+        if !payload.subAgentStatus.isEmpty { parts.append(payload.subAgentStatus) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func metaClass(_ payload: TaskPreviewPayload) -> String {
+        var parts: [String] = []
+        if payload.classId > 0 { parts.append("#\(payload.classId)") }
+        parts.append(payload.className.isEmpty ? "—" : payload.className)
+        if !payload.classDescription.isEmpty { parts.append(payload.classDescription) }
+        return parts.joined(separator: " · ")
     }
 
     private func metaRow(_ label: String, _ value: String) -> some View {

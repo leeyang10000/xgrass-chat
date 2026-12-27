@@ -19,6 +19,9 @@ final class TaskDetailController: ObservableObject {
         var summaryFiles: [PresentedFile] = []
         var retryText: String? = nil
         var live = false
+        /// Outline (`view=outline`) has been accepted. Execution waits on this,
+        /// matching Tauri `full` — hint/meta must not look like an empty transcript.
+        var full = false
         var loadingProcess: Set<Int> = []
         var processErrors: [Int: String] = [:]
 
@@ -46,7 +49,6 @@ final class TaskDetailController: ObservableObject {
     private var listenerId: UUID?
     private var loadingInitial = true
     private var buffered: [ChatEvent] = []
-    private var outlineAccepted = false
     private var pendingRefetch = false
     private var started = false
     private var counter = 0
@@ -67,13 +69,11 @@ final class TaskDetailController: ObservableObject {
         guard !started else { return }
         started = true
         let gen = nodeManager.currentGeneration()
-        let hint = Self.hintToPayload(taskId: taskId, chat: chat.state)
+        let hint = TaskPreview.hintToPayload(taskId: taskId, chat: chat.state)
         state.generation = gen
         state.payload = hint
         state.status = hint?.status ?? state.status
-        state.summary = hint?.summary ?? state.summary
-        state.summaryTitle = hint?.summaryTitle ?? state.summaryTitle
-        state.summaryFiles = hint?.summaryFiles ?? state.summaryFiles
+        state.full = false
         state.loading = hint == nil
         listenerId = chat.addEventListener { [weak self] eventGen, event in
             guard let self, eventGen == self.nodeManager.currentGeneration() else { return }
@@ -94,7 +94,8 @@ final class TaskDetailController: ObservableObject {
     }
 
     func retry() {
-        state.loading = true
+        state.loading = state.payload == nil
+        state.full = false
         state.error = nil
         state.notFound = false
         state.forbidden = false
@@ -162,20 +163,7 @@ final class TaskDetailController: ObservableObject {
     }
 
     nonisolated static func hintToPayload(taskId: Int, chat: ChatState) -> TaskPreviewPayload? {
-        let card = chat.allTasks.first { $0.taskId == taskId }
-        let report = chat.entries.compactMap(\.assistant).flatMap(\.taskReports).first { $0.taskId == taskId }
-        guard card != nil || report != nil else { return nil }
-        return TaskPreviewPayload(
-            taskId: taskId,
-            taskText: card?.task ?? report?.task ?? "",
-            status: card?.status ?? report?.status ?? "",
-            subAgentName: card?.subAgentName ?? report?.subAgentName ?? "",
-            classId: card?.classId ?? 0,
-            className: card?.className ?? "",
-            summary: report?.summary.isEmpty == false ? report?.summary : nil,
-            summaryTitle: report?.title,
-            summaryFiles: []
-        )
+        TaskPreview.hintToPayload(taskId: taskId, chat: chat)
     }
 
     nonisolated static func resumeIfRunning(_ entries: [ChatEntry], status: String) -> [ChatEntry] {
@@ -212,6 +200,7 @@ final class TaskDetailController: ObservableObject {
             state.notFound = false
             state.forbidden = false
         }
+        // Layer 2: meta in parallel only when the chat card did not seed a hint.
         let wantsMeta = state.payload == nil
         if wantsMeta {
             metaTask?.cancel()
@@ -219,30 +208,39 @@ final class TaskDetailController: ObservableObject {
                 guard let self else { return }
                 do {
                     let meta = try await self.repository.loadMeta(taskId: self.taskId)
-                    guard gen == self.nodeManager.currentGeneration(), !self.outlineAccepted, meta.taskId > 0 else { return }
-                    self.state.payload = meta
+                    guard gen == self.nodeManager.currentGeneration(), meta.taskId > 0 else { return }
+                    let next = TaskPreview.applyPreviewResponse(
+                        PreviewLoadState(payload: self.state.payload, full: self.state.full),
+                        incoming: meta, incomingFull: false)
+                    guard next.payload != nil else { return }
+                    self.state.payload = next.payload
+                    self.state.full = next.full
                     self.state.generation = gen
-                    if !meta.status.isEmpty { self.state.status = meta.status }
-                    if let summary = meta.summary { self.state.summary = summary }
-                    if let title = meta.summaryTitle { self.state.summaryTitle = title }
-                    if !meta.summaryFiles.isEmpty { self.state.summaryFiles = meta.summaryFiles }
+                    if let status = next.payload?.status, !status.isEmpty { self.state.status = status }
                 } catch { }
             }
         }
         do {
+            // Layer 3: outline transcript (no tool bodies).
             let payload = try await repository.loadOutline(taskId: taskId)
             metaTask?.cancel()
             guard gen == nodeManager.currentGeneration() else { return }
-            outlineAccepted = true
-            let entries = applyCachedTurns(Self.resumeIfRunning(
-                ChatReducer.fromHistory(
-                    HistoryPayload(messages: payload.messages, schedules: [], hasMore: false, beforeSeq: nil, raw: .object([:])),
-                    generation: gen
-                ).entries,
-                status: payload.status
-            ), gen: gen)
+            let accepted = TaskPreview.applyPreviewResponse(
+                PreviewLoadState(payload: state.payload, full: state.full),
+                incoming: payload, incomingFull: true)
+            let entries = TaskPreview.attachTrailingSummary(
+                applyCachedTurns(Self.resumeIfRunning(
+                    ChatReducer.fromHistory(
+                        HistoryPayload(messages: payload.messages, schedules: [], hasMore: false, beforeSeq: nil, raw: .object([:])),
+                        generation: gen
+                    ).entries,
+                    status: payload.status
+                ), gen: gen),
+                payload: payload
+            )
             state.generation = gen
-            state.payload = payload
+            state.payload = accepted.payload
+            state.full = accepted.full
             state.entries = entries
             state.loading = false
             state.error = nil
@@ -303,6 +301,10 @@ final class TaskDetailController: ObservableObject {
                 return path.isEmpty ? nil : PresentedFile(path: path, description: file.strOrNull("description"))
             }
             if !files.isEmpty { state.summaryFiles = files }
+            state.entries = TaskPreview.applyWorkerSummary(
+                state.entries,
+                summary: WorkerSummaryCard(title: agent.strOrNull("title"), summary: text, files: files)
+            )
         case "subagent-settled":
             guard let agent = event.agent else { return }
             let reason = agent.str("stopReason")
