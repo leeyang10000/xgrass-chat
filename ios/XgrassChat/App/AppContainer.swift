@@ -15,6 +15,8 @@ final class AppContainer: ObservableObject {
     let appsController: AppsController
     let appWebHost: AppWebHost
     let pushManager: PushManager
+    let appLogoLoader: AppLogoLoader
+    private var cancellables = Set<AnyCancellable>()
 
     init(store: SecureStore = KeychainSecureStore()) {
         self.store = store
@@ -33,6 +35,16 @@ final class AppContainer: ObservableObject {
         self.appsRepository = AppsRepository()
         let apps = AppsController(nodeManager: manager, repository: appsRepository)
         self.appsController = apps
+        // Logos are fetched lazily through the current session's authenticated HarnessAPI.
+        let logos = AppLogoLoader(sessionProvider: { [weak manager] in
+            guard let session = manager?.current else { return nil }
+            return AppLogoSession(generation: session.generation, source: HarnessAppLogoSource(api: session.api))
+        })
+        logos.onNeedRevisions = { [weak apps] in
+            guard let apps, !apps.listState.loaded, !apps.listState.loading else { return }
+            apps.refreshList()
+        }
+        self.appLogoLoader = logos
         let host = AppWebHost()
         self.appWebHost = host
         apps.host = host
@@ -40,12 +52,17 @@ final class AppContainer: ObservableObject {
         self.pushManager = push
         push.configure()
         AppDelegate.pushManager = push
+        // Revisions for chat messages (which only carry an app key) come from the loaded app list.
+        apps.$listState
+            .sink { [weak logos] state in logos?.updateRevisions(state.apps, loaded: state.loaded) }
+            .store(in: &cancellables)
 
         manager.onSessionReset = { [weak self] generation in
             guard let self else { return }
             self.previewRepository.onSessionReset()
             self.chatController.handleSessionReset(generation: generation)
             self.appsController.onSessionReset(generation: generation)
+            self.appLogoLoader.reset()
             self.settingsRepository.onSessionReset()
             if self.nodeManager.current != nil {
                 Task { _ = try? await self.settingsRepository.getSettings() }

@@ -24,8 +24,9 @@ pub use limits::*;
 pub use policy::{
     allows_browser_access_header, allows_host_access_header, allows_knowledge_access_header,
     allows_library_access_header, allows_tasks_access_header, classify_target,
-    host_access_capability, is_allowed_api_request, is_allowed_app_request, path_allows_head,
-    path_allows_options, validate_target, RouteClass, TargetError,
+    host_access_capability, is_allowed_api_request, is_allowed_app_request, parse_logo_query,
+    path_allows_head, path_allows_options, validate_target, LogoQuery, RouteClass, TargetError,
+    LOGO_QUERY_KEY_MAX_BYTES, LOGO_QUERY_REV_MAX_BYTES,
 };
 
 /// Advertised protocol identifier (control `hello`, sync `relay`, keys meta).

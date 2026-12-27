@@ -504,7 +504,12 @@ export function AppsLaunchpad({
                       aria-label={t("apps.openApp", { name })}
                       title={t("apps.openApp", { name })}
                     >
-                      <BuiltInAppIcon app={app} variant="launcher" />
+                      <BuiltInAppIcon
+                        app={app}
+                        appKey={app.key}
+                        logo={app.logo}
+                        variant="launcher"
+                      />
                     </button>
                     <div className="app-card-main">
                       <div className="app-card-title-row">

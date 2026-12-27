@@ -142,6 +142,7 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/providers", get(list_providers))
         .route("/api/sub-agents/{id}/interrupt", post(interrupt_subagent))
         .route("/api/apps", get(apps_list))
+        .route("/api/apps/logo", get(apps_logo))
         .route("/api/apps/get", post(apps_get))
         .route("/api/apps/start", post(apps_start))
         .route("/api/apps/stop", post(apps_stop))
@@ -450,6 +451,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/models/list", post(list_remote_models))
         .route("/api/appearance", post(apply_appearance))
         .route("/api/apps", get(apps_list))
+        .route("/api/apps/logo", get(apps_logo))
         .route("/api/apps/get", post(apps_get))
         .route("/api/apps/start", post(apps_start))
         .route("/api/apps/stop", post(apps_stop))
@@ -1000,6 +1002,100 @@ fn app_error(error: impl ToString) -> Response {
 
 async fn apps_list(State(state): State<HostState>) -> Response {
     app_ok(&state.service.apps_list())
+}
+
+/// `GET /api/apps/logo?key=<app key>&rev=<optional>`: the validated PNG logo of
+/// one app. Auth and relay reachability are identical to `GET /api/apps` (the
+/// route lives in the same guarded routers). A `rev` equal to the current one
+/// makes the response immutable; anything else must revalidate. Errors:
+/// malformed query or key -> 400 `invalid_input`; unknown app, no logo or an
+/// invalid logo file -> 404 `not_found` (messages never contain paths).
+async fn apps_logo(
+    State(state): State<HostState>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let Some(parsed) = xgrass_relay_protocol::parse_logo_query(query.as_deref()) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "expected query parameters key (release:{id} or dev:{taskId}:{id}) and optional rev",
+        );
+    };
+    let service = state.service.clone();
+    let key = parsed.key.clone();
+    // File read + hashing are bounded (<= 256 KiB) but still blocking IO.
+    let lookup = tokio::task::spawn_blocking(move || service.apps_logo(&key)).await;
+    let logo = match lookup {
+        Ok(Ok(logo)) => logo,
+        Ok(Err(error)) => {
+            return match error.code.as_str() {
+                "invalid_arguments" | "invalid_id" => json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "invalid app key; expected release:{id} or dev:{taskId}:{id}",
+                ),
+                "not_found" => json_error(StatusCode::NOT_FOUND, "not_found", &error.message),
+                _ => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "app logo is temporarily unavailable",
+                ),
+            };
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "app logo is temporarily unavailable",
+            );
+        }
+    };
+
+    let etag = format!("\"{}\"", logo.rev);
+    let immutable = parsed.rev.as_deref() == Some(logo.rev.as_str());
+    let cache_control = if immutable {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, no-cache"
+    };
+    let not_modified = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| if_none_match_hits(value, &etag));
+    let mut response = if not_modified {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+    } else {
+        let mut response = Response::new(Body::from(logo.bytes));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+        response
+    };
+    let response_headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        response_headers.insert(header::ETAG, value);
+    }
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    response_headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// `If-None-Match` evaluation: `*` or any listed entity tag (weak prefix
+/// ignored) equal to the current strong `etag`.
+fn if_none_match_hits(value: &str, etag: &str) -> bool {
+    value.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2131,5 +2227,17 @@ mod tests {
     #[test]
     fn sse_keep_alive_is_short_enough_to_flush_the_last_frame() {
         assert!(SSE_KEEP_ALIVE <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn if_none_match_matches_current_etag_lists_weak_tags_and_star() {
+        let etag = "\"0123456789ab\"";
+        assert!(if_none_match_hits("\"0123456789ab\"", etag));
+        assert!(if_none_match_hits("W/\"0123456789ab\"", etag));
+        assert!(if_none_match_hits("\"other\", \"0123456789ab\"", etag));
+        assert!(if_none_match_hits("*", etag));
+        assert!(!if_none_match_hits("\"other\"", etag));
+        assert!(!if_none_match_hits("0123456789ab", etag));
+        assert!(!if_none_match_hits("", etag));
     }
 }

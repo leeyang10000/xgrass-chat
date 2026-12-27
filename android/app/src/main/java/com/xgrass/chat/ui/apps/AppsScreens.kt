@@ -390,7 +390,13 @@ private fun AppCard(
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AppIcon(icon = app.icon, size = 42.dp, modifier = Modifier.padding(end = 10.dp))
+            AppIcon(
+                icon = app.icon,
+                size = 42.dp,
+                modifier = Modifier.padding(end = 10.dp),
+                appKey = app.key,
+                logo = app.logo,
+            )
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))

@@ -20,6 +20,9 @@ import com.xgrass.chat.data.TaskRepository
 import com.xgrass.chat.notify.EventForegroundService
 import com.xgrass.chat.notify.LocalNotificationManager
 import com.xgrass.chat.ui.apps.AndroidAppViewHost
+import com.xgrass.chat.ui.apps.createAppLogoLoader
+import androidx.compose.ui.graphics.ImageBitmap
+import com.xgrass.chat.data.AppLogoLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +52,7 @@ class AppContainer(private val application: Application) {
     val appsViewHost: AndroidAppViewHost
     val appsRepository: AppsRepository
     val appsController: AppsController
+    val appLogoLoader: AppLogoLoader<ImageBitmap>
 
     val pendingNotification = MutableStateFlow<NotificationTarget?>(null)
 
@@ -58,11 +62,13 @@ class AppContainer(private val application: Application) {
             previewRepository.onSessionReset()
             chatController.handleSessionReset(generation)
             appsController.onSessionReset(generation)
+            appLogoLoader.reset()
             settingsRepository.onSessionReset()
             if (nodeManager.current() != null) {
                 scope.launch { runCatching { settingsRepository.getSettings() } }
             }
         }
+        appLogoLoader = createAppLogoLoader(nodeManager)
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)
         lanDiscovery = LanDiscoveryManager(application)

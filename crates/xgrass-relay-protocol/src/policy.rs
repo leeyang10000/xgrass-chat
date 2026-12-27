@@ -215,6 +215,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/settings"
         | "/api/providers"
         | "/api/apps"
+        | "/api/apps/logo"
         | "/api/events" => Some(GET),
         _ if dynamic_api_route(path, "/api/tasks/", "/preview", true) => Some(GET),
         _ if dynamic_api_route(path, "/api/sub-agents/", "/interrupt", false) => Some(POST),
@@ -240,6 +241,74 @@ fn dynamic_api_route(path: &str, prefix: &str, suffix: &str, numeric: bool) -> b
     }
 }
 
+/// Longest accepted percent-decoded `key` of `GET /api/apps/logo`.
+pub const LOGO_QUERY_KEY_MAX_BYTES: usize = 160;
+/// Longest accepted `rev` of `GET /api/apps/logo`.
+pub const LOGO_QUERY_REV_MAX_BYTES: usize = 64;
+const LOGO_QUERY_MAX_BYTES: usize = 512;
+
+/// Parsed query of `GET /api/apps/logo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogoQuery {
+    /// Percent-decoded app key candidate (`[A-Za-z0-9:_-]{1,160}`). Only the
+    /// character set is checked here; the Harness validates the key shape and
+    /// answers a malformed key with `400 invalid_input`.
+    pub key: String,
+    /// Optional opaque revision (`[A-Za-z0-9._-]{1,64}`); an empty `rev=` is
+    /// treated as absent.
+    pub rev: Option<String>,
+}
+
+/// Strict parser shared by the relay policy and the Harness handler: exactly
+/// one `key` and at most one `rev`, no other parameter, no duplicates, no
+/// separators or traversal characters after one percent-decoding pass.
+pub fn parse_logo_query(query: Option<&str>) -> Option<LogoQuery> {
+    let query = query?;
+    if query.is_empty() || query.len() > LOGO_QUERY_MAX_BYTES {
+        return None;
+    }
+    let mut key: Option<String> = None;
+    let mut rev: Option<String> = None;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=')?;
+        match name {
+            "key" => {
+                if key.is_some() {
+                    return None;
+                }
+                let decoded = decode_hex(value, false).ok()?;
+                let valid = !decoded.is_empty()
+                    && decoded.len() <= LOGO_QUERY_KEY_MAX_BYTES
+                    && decoded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'));
+                if !valid {
+                    return None;
+                }
+                key = Some(decoded);
+            }
+            "rev" => {
+                if rev.is_some() {
+                    return None;
+                }
+                let valid = value.len() <= LOGO_QUERY_REV_MAX_BYTES
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid {
+                    return None;
+                }
+                rev = Some(value.to_string());
+            }
+            _ => return None,
+        }
+    }
+    Some(LogoQuery {
+        key: key?,
+        rev: rev.filter(|value| !value.is_empty()),
+    })
+}
+
 /// Check method + target against the strict allow-list.
 pub fn is_allowed_api_request(method: &str, raw_target: &str) -> bool {
     let Ok((RouteClass::Api, path)) = classify_target(raw_target) else {
@@ -248,6 +317,13 @@ pub fn is_allowed_api_request(method: &str, raw_target: &str) -> bool {
     let Some(methods) = api_route_methods(path) else {
         return false;
     };
+    // The logo route carries its whole input in the query; refuse anything but
+    // the exact `key` / optional `rev` shape before it reaches the Harness.
+    if path == "/api/apps/logo"
+        && parse_logo_query(raw_target.split_once('?').map(|(_, query)| query)).is_none()
+    {
+        return false;
+    }
     match method {
         "GET" => methods.contains(&ApiMethod::Get),
         "HEAD" => methods.contains(&ApiMethod::Get),
@@ -769,5 +845,103 @@ mod tests {
             "PUT",
             "/apps/release/knowledge/ui/ui/app.js"
         ));
+    }
+
+    #[test]
+    fn app_logo_route_allows_only_get_with_a_strict_query() {
+        let ok_rev64 = format!("/api/apps/logo?key=release%3Ax&rev={}", "a".repeat(64));
+        for target in [
+            "/api/apps/logo?key=release%3Aterminal",
+            "/api/apps/logo?key=release:terminal",
+            "/api/apps/logo?key=release%3Aterminal&rev=0123456789ab",
+            "/api/apps/logo?rev=a.B_c-9&key=dev%3A7%3Ademo_app",
+            "/api/apps/logo?key=release%3Aterminal&rev=",
+            // A malformed key shape is the Harness's `400 invalid_input`, not a relay deny.
+            "/api/apps/logo?key=nonsense",
+            ok_rev64.as_str(),
+        ] {
+            assert!(is_allowed_api_request("GET", target), "{target}");
+            assert!(is_allowed_api_request("HEAD", target), "HEAD {target}");
+            assert!(
+                is_allowed_api_request("OPTIONS", target),
+                "OPTIONS {target}"
+            );
+            assert!(path_allows_head(target), "{target}");
+            assert!(path_allows_options(target), "{target}");
+        }
+        assert_eq!(
+            classify_target("/api/apps/logo?key=release%3Aterminal").unwrap(),
+            (RouteClass::Api, "/api/apps/logo")
+        );
+        assert!(matches!(
+            api_route_methods("/api/apps/logo"),
+            Some([ApiMethod::Get])
+        ));
+
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(
+                !is_allowed_api_request(method, "/api/apps/logo?key=release%3Aterminal"),
+                "{method}"
+            );
+        }
+
+        let long_rev = format!("/api/apps/logo?key=release%3Ax&rev={}", "a".repeat(65));
+        let long_key = format!("/api/apps/logo?key=release%3A{}", "a".repeat(160));
+        let long_query = format!("/api/apps/logo?key=release%3Ax&rev={}", "a".repeat(600));
+        for target in [
+            // Missing or empty required input.
+            "/api/apps/logo",
+            "/api/apps/logo?",
+            "/api/apps/logo?key=",
+            "/api/apps/logo?key",
+            "/api/apps/logo?rev=0123456789ab",
+            "/api/apps/logo?key=release%3Ax&",
+            // Unknown, differently-cased or duplicated parameters.
+            "/api/apps/logo?key=release%3Ax&foo=1",
+            "/api/apps/logo?key=release%3Ax&path=assets%2Flogo.png",
+            "/api/apps/logo?Key=release%3Ax",
+            "/api/apps/logo?key=release%3Ax&key=release%3Ay",
+            "/api/apps/logo?key=release%3Ax&rev=a&rev=b",
+            // Over-long values.
+            long_rev.as_str(),
+            long_key.as_str(),
+            long_query.as_str(),
+            // Traversal, separators, controls, double or space encoding.
+            "/api/apps/logo?key=release%3A..%2F..%2Fx",
+            "/api/apps/logo?key=..%2F..%2Fetc%2Fpasswd",
+            "/api/apps/logo?key=release%3Ax%5C..",
+            "/api/apps/logo?key=release%3Ax%00",
+            "/api/apps/logo?key=release%253Ax",
+            "/api/apps/logo?key=release%3Ax%20",
+            "/api/apps/logo?key=release%3Ax+",
+            "/api/apps/logo?key=release%3Ax#frag",
+            "/api/apps/logo?key=release%3Ax&rev=a%2Fb",
+            "/api/apps/logo?key=release%3Ax&rev=%2e%2e",
+            "/api/apps/logo?key=release%3Ax&rev=a+b",
+            "/api/apps/logo?key=release%3Ax&rev=..%2F..",
+            // Only the exact path is routed.
+            "/api/apps/logo/?key=release%3Ax",
+            "/api/apps/logo/x?key=release%3Ax",
+            "/api/apps/logos?key=release%3Ax",
+        ] {
+            assert!(!is_allowed_api_request("GET", target), "{target}");
+            assert!(
+                !is_allowed_api_request("OPTIONS", target),
+                "OPTIONS {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_logo_query_decodes_the_key_once_and_normalizes_rev() {
+        let parsed = parse_logo_query(Some("key=release%3Aterminal&rev=abc")).unwrap();
+        assert_eq!(parsed.key, "release:terminal");
+        assert_eq!(parsed.rev.as_deref(), Some("abc"));
+        let parsed = parse_logo_query(Some("rev=&key=dev%3A7%3Ademo")).unwrap();
+        assert_eq!(parsed.key, "dev:7:demo");
+        assert_eq!(parsed.rev, None);
+        assert!(parse_logo_query(None).is_none());
+        assert!(parse_logo_query(Some("key=a%3")).is_none());
+        assert!(parse_logo_query(Some("key=a%zz")).is_none());
     }
 }

@@ -11,10 +11,15 @@ current workspace, newest first, with type, purpose note, source task and
 delivery time. It never scans workspaces or includes attachments, temporary
 files or code changes.
 
-Search matches file names, descriptions and task text; filters cover type,
-time and source task. Selecting a file shows path, size, source task,
-delivery batch, current-file preview and delivery history for the same path.
-Text/Markdown and images preview inline; other formats offer open/download.
+The UI is a delivered-file gallery. Search matches file names, descriptions
+and task text; type facet chips (with counts) sit on top, while time and
+source task live in a "More filters" popover. Files show as a grid or a
+compact table, grouped by today / yesterday / this week / earlier, and load
+incrementally as you scroll. Space opens Quick Look (left/right switch files,
+Esc closes); Enter opens the right-hand inspector with path, size, source
+task, delivery batch, current-file preview and the delivery timeline of the
+same path. Ctrl/Cmd+K opens a command palette and `?` lists every shortcut.
+Text/Markdown and images preview inline; other formats offer download.
 "View source task" opens the task detail; "Save to knowledge" sends the
 artifact id to the Knowledge app, where it is revalidated and copied.
 

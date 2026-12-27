@@ -1,6 +1,6 @@
 ---
 name: app-development
-description: When the user wants to develop, modify, package, debug, or operate an xgrass-chat app, or to connect chat-driven worker actions to a live app UI with MCP tools, shared state, and SSE feedback, read this skill first. Use the app tool for lifecycle actions; never write $XGRASS_HOME/apps or the release root by hand.
+description: When the user wants to develop, modify, package, debug, or operate an xgrass-chat app, or to connect chat-driven worker actions to a live app UI with MCP tools, shared state, and SSE feedback, read this skill first. For visual UI work (layout, restyle, theme, interaction), also load the built-in ui-ux-pro-max skill and follow its xgrass.md overlay. Use the app tool for lifecycle actions; never write $XGRASS_HOME/apps or the release root by hand.
 ---
 
 # xgrass-chat app development handbook
@@ -9,6 +9,39 @@ This skill explains how to develop, install, run, debug, and persist an
 xgrass-chat app, and how conversation-driven app control works end to end.
 Read it before you start. Use the `app` tool for every lifecycle action. Do not
 write `$XGRASS_HOME/apps` or a release root from the shell.
+
+When the work changes how an app **looks, feels, or is interacted with**, also
+load the built-in `ui-ux-pro-max` skill and **read `xgrass.md` in that skill
+directory first**. Host tokens, live `/host/settings`, and the visual language
+in that overlay override catalog palettes, Google Fonts, CDNs, and generated
+design tokens. `ui-ux-pro-max` still applies for hierarchy, density, motion,
+accessibility, icons, and anti-patterns.
+
+When the work is to **design, redesign, critique, or export an app's logo, mark,
+wordmark, app icon, or favicon**, also load the built-in `logo-design` skill and
+follow its `SKILL.md` workflow (brief, concepts, audit, checkpoint, kit). Pair it
+with `ui-ux-pro-max` and its `xgrass.md` overlay when the logo is shown inside
+the app UI:
+
+- Keep deliverables inside the app's `app/` tree (for example `app/ui/assets/`),
+  never in `data/` and never inside the `logo-design` skill directory. The skill
+  directory is read-only host content.
+- `app.json` `icon` stays a short emoji or glyph. Use the SVG/PNG/favicon output
+  for the app's own UI assets only.
+- For in-UI marks, prefer a one-colour SVG using `currentColor` or host tokens
+  (`var(--text)`, `var(--blue)`) so it follows theme and palette. Keep brand
+  colours only for the standalone icon and brand-kit files.
+- Only the upstream lite layout is bundled: `assets/library/` holds catalog
+  metadata (`catalog.json`, `classifications.json`, `stats.json`) and no logo SVG
+  files. Catalog search (`search_library.py`), `svg_audit.py` and plain
+  `preview_sheet.py` work, but `search_library.py --format paths`, the listed
+  file paths, and `preview_sheet.py --refs-industry` point at library SVGs that
+  do not exist (the latter fails with FileNotFoundError); for a shelf test pass
+  your own competitor SVGs with `--refs` instead. The catalog describes trademarked brand marks;
+  use it to study category conventions, never to copy, trace, or imitate a mark.
+- Its Python tools (`scripts/*.py`) are standard-library only and write to paths
+  you choose, so point their output at the task workspace or the app's `app/`
+  tree, not at the skill directory.
 
 ## 1. What the platform is
 
@@ -111,6 +144,18 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   `icon`. `category` is a host category key: the UI translates known keys via
   `apps.category.{key}` (for example, `system` displays as `System` in English)
   and displays an unknown key verbatim.
+- `logo`: optional. A `/`-separated PNG path relative to `app/` (for example
+  `assets/logo.png`): no leading `/`, empty, `.` or `..` segment, backslash or
+  `:`; at most 8 segments and 128 bytes; must end in `.png`. The file must be
+  a regular file inside `app/` (symlinks are rejected), at most 256 KiB, a real
+  PNG, square, 128-1024 px per side (256 or 512 recommended). The host serves
+  it to every client through `GET /api/apps/logo` and exposes only an opaque
+  revision in `AppSummary.logo` (never a path). A missing or invalid logo never
+  blocks install or start: the host records a catalog diagnostic and clients
+  fall back to `icon`, so keep a short emoji `icon` as the fallback. Built-in,
+  third-party and dev apps may all declare one. It lives inside `app/`, so zip
+  export/import and built-in seeding carry `assets/logo.png` automatically.
+  See `contracts/v1/README.md` (App logos).
 - `i18n`: optional per-locale display overrides. For example, replace the
   placeholders in `{ "zh": { "name": "<Chinese name>", "description": "<Chinese description>" } }`
   with the localized text. Top-level
@@ -466,6 +511,10 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
 
 ### Follow the host theme (required for every app)
 
+Visual UI work also loads `ui-ux-pro-max` (see that skill's `xgrass.md`). The
+rules below are the xgrass contract; catalog palettes and fonts never replace
+them.
+
 Every app UI **must** follow the host appearance and keep following it while it
 is open. This applies to bundled built-ins and to third-party apps alike. An app
 that only reads `prefers-color-scheme`, or reads the settings once on load, is
@@ -492,11 +541,16 @@ Requirements:
    for dark and `html[data-palette="warm|forest|ocean|dusk|graphite"]` for the
    palette (`neutral` is the default and has no attribute block). Style with
    `var(--token)`; no hard-coded hex colours in component styles.
-4. **Match the xgrass look.** Canvas `--bg` with `--surface` cards, 1px
-   `--border` outlines, 10-14px radii, pill chips, `--card-shadow` only on
-   hover, host font stack (`--sans`/`--mono`), body size derived from the host
-   `fontSize` (host 14px renders as 13px body text), and a visible
-   `:focus-visible` ring.
+4. **Match the xgrass look.** Quiet desktop chrome, not a marketing landing
+   page: canvas `--bg` with `--surface` cards, hairline `0.5px` `--border`
+   outlines, 7–10px radii on controls and 10–12px on cards, pill chips,
+   `--card-shadow` only on hover, host font stack (`--sans`/`--mono`), body
+   size derived from the host `fontSize` (host 14px renders as 13px body text),
+   compact 28px controls (44px on coarse/narrow), 110ms ease transitions,
+   `cursor: pointer` on clickable controls, inline SVG icons (not emoji) for
+   chrome, centred empty states (icon + title + hint, no dashed boxes), and a
+   visible `:focus-visible` ring via `--focus-ring`. Load `ui-ux-pro-max` and
+   follow `xgrass.md` when designing or restyling.
 5. **Re-render localized copy** when `locale` changes; do not freeze the
    language at startup.
 
@@ -772,7 +826,9 @@ window.addEventListener("beforeunload", () => source.close());
   `palette`, and `fontSize`, live and without reload. This is required for every
   app, built-in or third-party; see "Follow the host theme (required for every
   app)". When `theme` is `system`, the host pushes resolved `colorScheme`
-  changes.
+  changes. Visual design and restyles also load `ui-ux-pro-max` and apply
+  `xgrass.md` so hierarchy and a11y come from that skill while colours/type
+  stay on host tokens.
 - Static pages must not load public CDNs, webfonts, remote scripts, or remote
   images. Keep assets under `app/ui/` and use relative URLs.
 - Switching AppPane tabs hides the iframe; it is not torn down (keep-alive). Do

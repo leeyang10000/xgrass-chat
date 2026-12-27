@@ -24,6 +24,7 @@ semver = "1"
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

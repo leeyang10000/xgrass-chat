@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ExternalLink, Puzzle } from "lucide-react";
 import type { AppMessageRecord } from "../types";
-import { appErrorMessage, isDevApp } from "../apps";
+import { appErrorMessage, findAppLogoRev, isDevApp } from "../apps";
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
 import { Markdown } from "./Markdown";
@@ -10,15 +10,21 @@ import { Markdown } from "./Markdown";
  * One app-to-lead message attached to an assistant turn. The app icon and name
  * identify the sender; the markdown body is the message itself, never a raw
  * token or local path. "Open" uses the same App-level flow as the Launchpad.
+ *
+ * Messages carry no logo revision, only `appKey`: the logo is looked up in the
+ * loaded app list (`apps`). An app missing from the list keeps its emoji.
  */
 export function AppMessageCard({
   message,
   onOpenApp,
+  apps,
 }: {
   message: AppMessageRecord;
   onOpenApp?: (key: string) => Promise<void>;
+  apps?: readonly { key: string; logo?: string | null }[];
 }) {
   const { t } = useLocale();
+  const logoRev = findAppLogoRev(apps, message.appKey);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dev = message.appChannel === "dev" || isDevApp({ channel: message.appChannel });
@@ -45,7 +51,9 @@ export function AppMessageCard({
         <span className="app-message-icon" aria-hidden="true">
           <BuiltInAppIcon
             app={{ icon: message.appIcon }}
-            variant="tab"
+            appKey={message.appKey}
+            logo={logoRev}
+            variant="card"
             size={16}
             fallback={<Puzzle size={16} strokeWidth={1.75} />}
           />

@@ -213,6 +213,7 @@ export const AssistantView = memo(function AssistantView({
   history,
   sessionCitations,
   onOpenApp,
+  apps,
   onRevealProcess,
 }: {
   entry: AssistantEntry;
@@ -223,6 +224,8 @@ export const AssistantView = memo(function AssistantView({
   sessionCitations?: readonly Citation[];
   /** App-level open flow used by app message cards. */
   onOpenApp?: (key: string) => Promise<void>;
+  /** Loaded app list; app message cards read logo revisions from it. */
+  apps?: readonly { key: string; logo?: string | null }[];
   /** Overlay: load tool bodies for this row when the process header expands. */
   onRevealProcess?: (entry: AssistantEntry) => Promise<void>;
 }) {
@@ -542,6 +545,7 @@ export const AssistantView = memo(function AssistantView({
               key={message.id}
               message={message}
               onOpenApp={onOpenApp}
+              apps={apps}
             />
           ))}
         </div>

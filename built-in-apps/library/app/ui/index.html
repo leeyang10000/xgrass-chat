@@ -9,38 +9,61 @@
     <script src="theme.js"></script>
   </head>
   <body>
-    <div class="library-shell">
-      <header class="library-head">
-        <div id="library-title" class="library-title">Library</div>
-        <div class="library-head-spacer"></div>
-        <button id="refresh-btn" class="library-btn" type="button"></button>
-      </header>
-      <div class="library-toolbar">
-        <input id="search-input" class="library-input" type="search" spellcheck="false" autocomplete="off" />
-        <select id="kind-filter" class="library-select"></select>
-        <select id="since-filter" class="library-select"></select>
-        <select id="source-filter" class="library-select"></select>
-      </div>
-      <div id="library-error" class="library-error" hidden></div>
-      <main class="library-main">
-        <div id="library-columns" class="library-columns">
-          <div id="list-col" class="library-col library-col-list">
-            <div id="artifact-list" class="library-list"></div>
-            <div class="library-pager">
-              <button id="prev-btn" class="library-btn" type="button"></button>
-              <span id="page-label" class="library-muted"></span>
-              <button id="next-btn" class="library-btn" type="button"></button>
-            </div>
-          </div>
-          <div id="detail-col" class="library-col library-col-detail">
-            <button id="back-btn" class="library-btn library-back-btn" type="button"></button>
-            <div id="detail-box" class="library-detail"></div>
-          </div>
+    <div id="app" class="lib" data-view="grid" data-stacked="false" data-inspector="closed">
+      <!-- Command bar: view switch, search, filters, overflow. No app title: the host tab already has it. -->
+      <div class="bar" id="bar">
+        <div class="seg" id="view-seg" role="group">
+          <button id="view-grid" class="seg-btn" type="button" aria-pressed="true"></button>
+          <button id="view-table" class="seg-btn" type="button" aria-pressed="false"></button>
         </div>
-      </main>
-      <div id="library-status" class="library-status" hidden></div>
+        <div class="search" id="search-wrap">
+          <span class="search-ic" id="search-ic"></span>
+          <input id="search-input" class="search-input" type="search" spellcheck="false" autocomplete="off" enterkeyhint="search" />
+          <kbd class="kbd search-kbd" aria-hidden="true">/</kbd>
+        </div>
+        <div class="bar-end">
+          <button id="filters-btn" class="btn" type="button" aria-haspopup="dialog" aria-expanded="false">
+            <span class="btn-ic" id="filters-ic"></span>
+            <span class="btn-label" id="filters-label"></span>
+            <span class="badge" id="filters-badge" hidden></span>
+          </button>
+          <button id="menu-btn" class="btn btn-icon" type="button" aria-haspopup="menu" aria-expanded="false"></button>
+        </div>
+      </div>
+
+      <!-- Type facets and the active time / task filters -->
+      <div class="facet-row">
+        <div id="facets" class="facets" role="group"></div>
+        <div id="filter-chips" class="chips" role="group" hidden></div>
+      </div>
+
+      <div id="banner" class="banner" role="status" hidden></div>
+
+      <div class="body" id="body">
+        <section class="pane-list" id="list-pane">
+          <div id="table-head" class="thead" aria-hidden="true" hidden></div>
+          <div id="scroller" class="scroller" tabindex="-1">
+            <div id="content" class="content"></div>
+            <div id="more" class="more"></div>
+          </div>
+        </section>
+        <aside id="inspector" class="inspector" hidden></aside>
+        <div id="toast-host" class="toast-host"></div>
+      </div>
+
+      <footer class="foot" id="foot">
+        <span class="foot-conn"><span id="conn-dot" class="dot" data-state="live"></span><span id="conn-text"></span></span>
+        <span id="foot-count" class="foot-count"></span>
+        <span id="foot-updated" class="foot-updated"></span>
+      </footer>
     </div>
+
+    <div id="overlay-root"></div>
+    <div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
     <script src="lib.js"></script>
+    <script src="i18n.js"></script>
+    <script src="icons.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

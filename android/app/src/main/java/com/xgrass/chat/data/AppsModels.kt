@@ -18,6 +18,11 @@ data class AppSummary(
     val category: String? = null,
     /** Logo glyph published by the Harness manifest (`icon`). */
     val icon: String? = null,
+    /**
+     * Opaque logo revision (`[A-Za-z0-9._-]`, <=64) published by the Harness only when it verified a
+     * valid logo; fetch the image with `GET /api/apps/logo?key=&rev=`. Null = no logo (emoji fallback).
+     */
+    val logo: String? = null,
     val channel: String = "release",
     val taskId: Long? = null,
     val status: String = "stopped",
@@ -336,6 +341,7 @@ object AppsParser {
             version = o.str("version"),
             category = o.strOrNull("category")?.trim()?.takeIf { it.isNotEmpty() },
             icon = o.strOrNull("icon")?.trim()?.takeIf { it.isNotEmpty() },
+            logo = AppLogoRev.sanitize(o.strOrNull("logo")),
             channel = channel,
             taskId = o.longOrNull("taskId"),
             status = o.str("status", "stopped"),

@@ -1,16 +1,17 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "0.3.0",
-  "description": "Built-in read-only Tasks: task list, board and mind map with live status, current step, checklists and delivery counts. Workers can only ask the host to focus a task.",
+  "version": "0.5.1",
+  "description": "Built-in read-only Tasks: an attention-first inbox with smart groups (needs you, running, retry/interrupted, failed, done today), a time-sectioned task stream, a task inspector, filter chips and a command palette (Ctrl/Cmd+K). List, board and a local mind map centred on the selected task share the same filters. Workers can only ask the host to focus a task.",
   "i18n": {
     "zh": {
       "name": "任务",
-      "description": "内置只读任务视图：任务列表、看板与脑图，展示状态、当前步骤、待办清单与交付数量。Worker 只能请求宿主聚焦任务。"
+      "description": "内置只读任务视图：注意力优先的收件箱——智能分组（需要你、运行中、重试/中断、失败、今日完成）、按时间分段的任务流、右侧检视器、筛选标签与命令面板（Ctrl/Cmd+K）；列表、看板与以所选任务为中心的局部脑图共用同一套筛选。Worker 只能请求宿主聚焦任务。"
     }
   },
   "channel": "release",
   "icon": "✅",
+  "logo": "assets/logo.png",
   "category": "system",
   "multiInstance": false,
   "ui": {

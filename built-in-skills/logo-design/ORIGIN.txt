@@ -1,0 +1,7 @@
+Vendored from https://github.com/kaankiziltug/logo-design-skill
+Commit: 9e92d677c1c4b971c13f492d62d81a3de7d27442
+Path: skills/logo-design, upstream "lite" layout (see tools/package_skill.py upstream)
+Omitted from upstream: assets/library/svg/ (1,432 reference logo SVGs) and assets/library/gallery.html.
+Kept: SKILL.md, references/, scripts/, templates/, assets/library/{catalog,classifications,stats}.json.
+License: MIT for skill text, scripts, templates and catalog data (see LICENSE).
+Upstream TRADEMARKS.md is kept for the brand names that appear in the catalog data.

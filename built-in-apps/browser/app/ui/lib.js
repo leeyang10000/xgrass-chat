@@ -477,6 +477,99 @@
     return Array.isArray(capabilities) && capabilities.indexOf("webrtc-v1") !== -1;
   }
 
+  /**
+   * Validate what the omnibox may open. Only http(s) targets that the URL
+   * parser accepts are allowed; everything else gets a reason so the shell can
+   * explain it next to the field instead of through a global error.
+   */
+  function validateAddress(raw) {
+    var value = String(raw === undefined || raw === null ? "" : raw).trim();
+    if (!value) return { ok: false, reason: "empty", url: "" };
+    var normalized = normalizeAddress(value);
+    if (!/^https?:\/\//i.test(normalized)) return { ok: false, reason: "scheme", url: normalized };
+    var parsed;
+    try {
+      parsed = new URL(normalized);
+    } catch (error) {
+      return { ok: false, reason: "invalid", url: normalized };
+    }
+    if (!parsed.hostname) return { ok: false, reason: "invalid", url: normalized };
+    return { ok: true, reason: "", url: normalized };
+  }
+
+  /** Which strip group a tab belongs to: the person's own, or an Agent task's. */
+  function tabGroup(tab) {
+    return tab && tab.owner === "worker" ? "agent" : "user";
+  }
+
+  /**
+   * Stable grouping for the tab strip: the person's tabs (and pending
+   * placeholders) first, then each Agent task's tabs in first-seen order.
+   * Relative order inside a group is preserved.
+   */
+  function orderTabEntries(entries) {
+    var list = Array.isArray(entries) ? entries : [];
+    var users = [];
+    var taskOrder = [];
+    var byTask = {};
+    list.forEach(function (entry) {
+      var tab = entry && entry.tab;
+      if (tab && tab.owner === "worker") {
+        var key = "t:" + String(tab.taskId === null || tab.taskId === undefined ? "" : tab.taskId);
+        if (!byTask[key]) {
+          byTask[key] = [];
+          taskOrder.push(key);
+        }
+        byTask[key].push(entry);
+      } else {
+        users.push(entry);
+      }
+    });
+    var out = users.slice();
+    taskOrder.forEach(function (key) {
+      out = out.concat(byTask[key]);
+    });
+    return out;
+  }
+
+  /** Next/previous id in a ring; an unknown current id starts at either end. */
+  function cycleTabId(ids, currentId, step) {
+    var list = Array.isArray(ids) ? ids : [];
+    var count = list.length;
+    if (!count) return "";
+    var index = list.indexOf(currentId);
+    var direction = Number(step) < 0 ? -1 : 1;
+    if (index === -1) return direction > 0 ? list[0] : list[count - 1];
+    return list[(index + direction + count) % count];
+  }
+
+  /** Roving-tabindex target for tablist keys; -1 when the key is not a movement. */
+  function rovingIndex(count, current, key) {
+    var total = Number(count) || 0;
+    if (total <= 0) return -1;
+    var index = Number(current);
+    if (!(index >= 0 && index < total)) index = 0;
+    if (key === "ArrowRight" || key === "ArrowDown") return (index + 1) % total;
+    if (key === "ArrowLeft" || key === "ArrowUp") return (index - 1 + total) % total;
+    if (key === "Home") return 0;
+    if (key === "End") return total - 1;
+    return -1;
+  }
+
+  /** Map a keydown to a shell action (Ctrl or Cmd); "" means "not ours". */
+  function shortcutAction(event) {
+    if (!event || event.altKey) return "";
+    if (!(event.ctrlKey || event.metaKey)) return "";
+    var key = String(event.key || "");
+    if (key === "Tab") return event.shiftKey ? "prevTab" : "nextTab";
+    if (event.shiftKey) return "";
+    var lower = key.toLowerCase();
+    if (lower === "t") return "newTab";
+    if (lower === "w") return "closeTab";
+    if (lower === "l") return "focusAddress";
+    return "";
+  }
+
   return {
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,
@@ -503,5 +596,11 @@
     base64ToBytes: base64ToBytes,
     createFrameScheduler: createFrameScheduler,
     hasWebRtcCapability: hasWebRtcCapability,
+    validateAddress: validateAddress,
+    tabGroup: tabGroup,
+    orderTabEntries: orderTabEntries,
+    cycleTabId: cycleTabId,
+    rovingIndex: rovingIndex,
+    shortcutAction: shortcutAction,
   };
 });

@@ -1707,3 +1707,312 @@ test("pending create cap keeps the UI responsive without queuing extra POST requ
   assert.equal(harness.elements["tab-list"].children.length, 8);
   assert.equal(harness.elements["new-tab"].disabled, false);
 });
+
+// ---------------------------------------------------------------------------
+// Redesigned shell: pure helpers
+// ---------------------------------------------------------------------------
+
+test("omnibox validation accepts only http(s) targets the URL parser accepts", () => {
+  assert.deepEqual(Lib.validateAddress("  example.com/a  "), { ok: true, reason: "", url: "https://example.com/a" });
+  assert.equal(Lib.validateAddress("localhost:3000").url, "http://localhost:3000");
+  assert.equal(Lib.validateAddress("").reason, "empty");
+  assert.equal(Lib.validateAddress("javascript:alert(1)").ok, false);
+  assert.equal(Lib.validateAddress("javascript:alert(1)").reason, "scheme");
+  assert.equal(Lib.validateAddress("file:///etc/passwd").reason, "scheme");
+  assert.equal(Lib.validateAddress("data:text/html,hi").reason, "scheme");
+  assert.equal(Lib.validateAddress("hello world").ok, false);
+  assert.equal(Lib.validateAddress("hello world").reason, "invalid");
+  assert.equal(Lib.validateAddress("https://").ok, false);
+});
+
+test("tab grouping keeps the person's tabs first and each Agent task together without mutating input", () => {
+  const entries = [
+    { id: "a1", tab: { owner: "worker", taskId: 7 } },
+    { id: "u1", tab: { owner: "user" } },
+    { id: "p1", pending: true },
+    { id: "b1", tab: { owner: "worker", taskId: 9 } },
+    { id: "a2", tab: { owner: "worker", taskId: 7 } },
+    { id: "u2", tab: { owner: "user" } },
+  ];
+  assert.deepEqual(Lib.orderTabEntries(entries).map((entry) => entry.id), ["u1", "p1", "u2", "a1", "a2", "b1"]);
+  assert.deepEqual(entries.map((entry) => entry.id), ["a1", "u1", "p1", "b1", "a2", "u2"]);
+  assert.deepEqual(Lib.orderTabEntries(null), []);
+  assert.equal(Lib.tabGroup({ owner: "worker" }), "agent");
+  assert.equal(Lib.tabGroup({ owner: "user" }), "user");
+  assert.equal(Lib.tabGroup(null), "user");
+});
+
+test("tab cycling wraps and roving index handles arrows, Home and End", () => {
+  assert.equal(Lib.cycleTabId(["a", "b", "c"], "c", 1), "a");
+  assert.equal(Lib.cycleTabId(["a", "b", "c"], "a", -1), "c");
+  assert.equal(Lib.cycleTabId(["a", "b", "c"], "b", 1), "c");
+  assert.equal(Lib.cycleTabId(["a", "b", "c"], "zzz", 1), "a");
+  assert.equal(Lib.cycleTabId(["a", "b", "c"], "", -1), "c");
+  assert.equal(Lib.cycleTabId([], "a", 1), "");
+  assert.equal(Lib.rovingIndex(3, 0, "ArrowLeft"), 2);
+  assert.equal(Lib.rovingIndex(3, 2, "ArrowRight"), 0);
+  assert.equal(Lib.rovingIndex(3, 1, "Home"), 0);
+  assert.equal(Lib.rovingIndex(3, 1, "End"), 2);
+  assert.equal(Lib.rovingIndex(3, -1, "ArrowRight"), 1);
+  assert.equal(Lib.rovingIndex(3, 1, "x"), -1);
+  assert.equal(Lib.rovingIndex(0, 0, "ArrowRight"), -1);
+});
+
+test("shell shortcuts map Ctrl/Cmd combinations and leave everything else to the page", () => {
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, key: "t" }), "newTab");
+  assert.equal(Lib.shortcutAction({ metaKey: true, key: "W" }), "closeTab");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, key: "l" }), "focusAddress");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, key: "Tab" }), "nextTab");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, shiftKey: true, key: "Tab" }), "prevTab");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, shiftKey: true, key: "T" }), "");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, altKey: true, key: "t" }), "");
+  assert.equal(Lib.shortcutAction({ key: "t" }), "");
+  assert.equal(Lib.shortcutAction({ ctrlKey: true, key: "c" }), "");
+  assert.equal(Lib.shortcutAction(null), "");
+});
+
+test("shell markup and styles follow the redesign contract", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
+  assert.ok(html.includes('role="tablist"'), "tab strip is a tablist");
+  assert.ok(html.includes('role="radiogroup"'), "quality is a radio group");
+  assert.ok(html.includes('id="connection-pop"') && html.includes('aria-haspopup="dialog"'), "connection popover");
+  assert.ok(html.includes('id="control-shield"'), "input shield for Agent-held tabs");
+  assert.ok(/aria-live="polite"/.test(html), "status rail is a polite live region");
+  assert.ok(html.indexOf('href="theme.css"') < html.indexOf('href="style.css"'), "theme before style");
+  assert.ok(css.includes(":focus-visible") && css.includes("var(--focus-ring)"), "visible focus ring");
+  assert.ok(css.includes("prefers-reduced-motion"), "reduced motion is honoured");
+  assert.ok(css.includes("(pointer: coarse)") && css.includes("--ctl: 44px"), "coarse pointers get 44px controls");
+  assert.ok(css.includes("(max-width: 719px)"), "tabs collapse below 720px");
+  assert.ok(css.includes("0.5px solid"), "hairline borders");
+  assert.ok(!/[×⟳←→]/.test(app), "no glyph characters used as icons in app.js");
+  assert.ok(app.includes("在 Agent 标签里输入的内容可能被该任务读取"), "zh privacy note");
+  assert.ok(app.includes("What you type in an Agent tab may be read by that task"), "en privacy note");
+});
+
+// ---------------------------------------------------------------------------
+// Redesigned shell: behaviour through the fake DOM
+// ---------------------------------------------------------------------------
+
+async function bootShellHarness(tabs) {
+  const harness = createBrowserUiHarness(tabs);
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  return harness;
+}
+
+function authenticateShell(harness) {
+  const socket = harness.sockets[0];
+  socket.readyState = 1;
+  socket.onopen();
+  socket.onmessage({ data: JSON.stringify({ type: "auth_ok", capabilities: ["binary-jpeg-v1"], relay: false }) });
+  return socket;
+}
+
+function confirmShellSubscription(socket, tabId) {
+  socket.onmessage({
+    data: JSON.stringify({
+      type: "subscribed", tabId, seq: 1, width: 800, height: 600, dpr: 1, quality: "balanced", binary: true,
+    }),
+  });
+}
+
+function pressShellKey(harness, init) {
+  const event = Object.assign({
+    type: "keydown",
+    target: harness.elements.ime,
+    prevented: false,
+    stopped: false,
+    preventDefault() { this.prevented = true; },
+    stopPropagation() { this.stopped = true; },
+  }, init);
+  (harness.documentListeners.keydown || []).slice().forEach((fn) => fn(event));
+  return event;
+}
+
+const SHELL_TABS = [
+  { id: "tab-a", owner: "user", controller: "user", title: "A", url: "https://a.test/", openerTabId: null, active: false },
+  { id: "agent-1", owner: "worker", controller: "agent", taskId: 7, title: "Research", url: "https://r.test/", openerTabId: null, active: false },
+  { id: "tab-b", owner: "user", controller: "user", title: "B", url: "https://b.test/", openerTabId: null, active: false },
+];
+
+test("tab strip groups visually, keeps the host DOM order, and uses a roving tabindex", async () => {
+  const harness = await bootShellHarness(SHELL_TABS);
+  const { elements } = harness;
+  const nodes = () => elements["tab-list"].children;
+  assert.deepEqual(nodes().map((node) => node.getAttribute("data-tab-id")), ["tab-a", "agent-1", "tab-b"], "DOM order is the host order");
+  assert.deepEqual(nodes().map((node) => node.style.order), ["0", "2", "1"], "visual order: yours, yours, Agent");
+  assert.deepEqual(nodes().map((node) => node.getAttribute("data-group-start")), ["true", "true", "false"]);
+  assert.ok(nodes().every((node) => node.getAttribute("role") === "tab"));
+  assert.deepEqual(nodes().map((node) => node.getAttribute("tabindex")), ["0", "-1", "-1"], "only the selected tab is a Tab stop");
+  const select = elements["tab-select"];
+  assert.deepEqual(select.children.map((group) => group.getAttribute("label")), ["Your tabs", "Agent · task 7"]);
+  assert.deepEqual(select.children.map((group) => group.children.length), [2, 1]);
+  assert.equal(select.value, "tab-a");
+
+  // ArrowRight moves along the visual order (A -> B), not the DOM order.
+  nodes()[0].dispatch("keydown", { key: "ArrowRight" });
+  assert.equal(harness.document.activeElement.getAttribute("data-tab-id"), "tab-b");
+  assert.deepEqual(nodes().map((node) => node.getAttribute("tabindex")), ["-1", "-1", "0"]);
+  // Enter selects the focused tab and focus survives the re-render.
+  harness.document.activeElement.dispatch("keydown", { key: "Enter" });
+  assert.equal(nodes()[2].getAttribute("aria-selected"), "true");
+  assert.equal(harness.document.activeElement.getAttribute("data-tab-id"), "tab-b");
+  // End jumps to the last visual tab (the Agent group).
+  harness.document.activeElement.dispatch("keydown", { key: "End" });
+  assert.equal(harness.document.activeElement.getAttribute("data-tab-id"), "agent-1");
+});
+
+test("Agent tabs get a driver bar with take/return control and a shield that blocks page input", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0], SHELL_TABS[1]]);
+  const { elements } = harness;
+  const socket = authenticateShell(harness);
+  assert.equal(elements["control-overlay"].hidden, true, "no driver bar on your own tab");
+  assert.equal(elements["control-shield"].hidden, true);
+
+  elements["tab-list"].children[1].dispatch("click");
+  assert.equal(elements["control-overlay"].hidden, false);
+  assert.equal(elements["control-overlay"].getAttribute("data-state"), "agent");
+  assert.equal(elements["control-overlay-text"].textContent, "The Agent is operating this tab");
+  assert.equal(elements["control-overlay-label"].textContent, "Take control");
+  assert.equal(elements["control-shield"].hidden, false, "page input is blocked while the Agent holds the tab");
+  assert.equal(elements.stage.getAttribute("data-locked"), "true");
+  assert.ok(elements["tab-hint"].textContent.includes("What you type in an Agent tab may be read by that task"));
+  assert.equal(elements.address.disabled, true, "address bar is locked while the Agent holds the tab");
+
+  elements["control-shield"].dispatch("pointerdown");
+  assert.equal(elements.toast.hidden, false);
+  assert.ok(elements.toast.textContent.includes("Take control"));
+
+  elements["control-overlay-btn"].dispatch("click");
+  const takes = harness.sentOfTypes(["takeControl"]);
+  assert.equal(takes.length, 1);
+  assert.equal(takes[0].tabId, "agent-1");
+
+  socket.onmessage({ data: JSON.stringify({ type: "control", tabId: "agent-1", controller: "user" }) });
+  assert.equal(elements["control-overlay"].getAttribute("data-state"), "user");
+  assert.equal(elements["control-overlay-text"].textContent, "You are controlling this tab");
+  assert.equal(elements["control-overlay-label"].textContent, "Return control");
+  assert.equal(elements["control-shield"].hidden, true);
+  assert.equal(elements.stage.getAttribute("data-locked"), "false");
+  assert.ok(elements["tab-hint"].textContent.includes("may be read by that task"), "the privacy note stays while you drive");
+
+  elements["control-overlay-btn"].dispatch("click");
+  const releases = harness.sentOfTypes(["releaseControl"]);
+  assert.equal(releases.length, 1);
+  assert.equal(releases[0].tabId, "agent-1");
+});
+
+test("invalid omnibox input is explained beside the field and never raises the page error bar", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]]);
+  const { elements } = harness;
+  const socket = authenticateShell(harness);
+  confirmShellSubscription(socket, "tab-a");
+
+  elements.address.value = "javascript:alert(1)";
+  elements["address-form"].dispatch("submit");
+  assert.equal(elements["address-hint"].hidden, false);
+  assert.ok(elements["address-hint-text"].textContent.includes("http(s)"));
+  assert.equal(elements.address.getAttribute("aria-invalid"), "true");
+  assert.equal(elements["address-form"].getAttribute("data-invalid"), "true");
+  assert.equal(elements["error-bar"].hidden, true, "no layout-level error for a typo");
+  assert.equal(harness.sentOfTypes(["navigate"]).length, 0);
+
+  elements.address.dispatch("input");
+  assert.equal(elements["address-hint"].hidden, true, "typing clears the hint");
+  assert.equal(elements.address.getAttribute("aria-invalid"), "false");
+
+  elements.address.value = "example.com";
+  elements["address-form"].dispatch("submit");
+  const navigations = harness.sentOfTypes(["navigate"]);
+  assert.equal(navigations.length, 1);
+  assert.equal(navigations[0].url, "https://example.com");
+  assert.equal(elements["address-hint"].hidden, true);
+});
+
+test("connection popover opens from the address bar, closes with Esc and restores focus, and quality persists", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]]);
+  const { elements } = harness;
+  authenticateShell(harness);
+  const button = elements["connection-btn"];
+  const pop = elements["connection-pop"];
+  assert.equal(button.getAttribute("aria-label"), "Connection: Local");
+  assert.equal(elements["connection-status"].getAttribute("data-state"), "connected");
+
+  button.dispatch("click");
+  assert.equal(pop.hidden, false);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.equal(elements["conn-state-text"].textContent, "Connected");
+  assert.equal(elements["conn-route-text"].textContent, "Local");
+  assert.equal(harness.document.activeElement, elements["quality-balanced"], "focus moves into the popover");
+
+  const esc = pressShellKey(harness, { key: "Escape" });
+  assert.equal(esc.prevented, true);
+  assert.equal(pop.hidden, true);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.equal(harness.document.activeElement, button, "focus returns to the opener");
+
+  button.dispatch("click");
+  elements.quality.value = "sharp";
+  elements.quality.dispatch("change");
+  assert.equal(harness.window.localStorage.getItem("xgrass.browser.quality"), "sharp");
+  assert.equal(elements["quality-sharp"].checked, true);
+  assert.equal(elements["quality-balanced"].checked, false);
+
+  // Reconnect from the popover reuses the existing socket-close path.
+  const before = harness.sockets.length;
+  elements["reconnect-btn"].dispatch("click");
+  assert.equal(harness.sockets[0].readyState, 3, "the live socket is closed so the existing reconnect loop takes over");
+  assert.ok(harness.sockets.length >= before);
+});
+
+test("Ctrl+L, Ctrl+Tab, Ctrl+W and Ctrl+T drive the shell and are not forwarded to the page", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0], SHELL_TABS[2]]);
+  const { elements } = harness;
+  const socket = authenticateShell(harness);
+  confirmShellSubscription(socket, "tab-a");
+  const selectedOrder = () => elements["tab-list"].children.map((node) => node.getAttribute("aria-selected"));
+
+  const focus = pressShellKey(harness, { key: "l", ctrlKey: true });
+  assert.equal(focus.prevented && focus.stopped, true, "not forwarded to the hidden text layer");
+  assert.equal(harness.document.activeElement, elements.address);
+
+  const next = pressShellKey(harness, { key: "Tab", ctrlKey: true });
+  assert.equal(next.prevented, true);
+  assert.deepEqual(selectedOrder(), ["false", "true"]);
+  const prev = pressShellKey(harness, { key: "Tab", ctrlKey: true, shiftKey: true });
+  assert.equal(prev.prevented, true);
+  assert.deepEqual(selectedOrder(), ["true", "false"]);
+
+  const copy = pressShellKey(harness, { key: "c", ctrlKey: true });
+  assert.equal(copy.prevented, false, "other combinations still reach the page");
+
+  const created = pressShellKey(harness, { key: "t", ctrlKey: true });
+  assert.equal(created.prevented, true);
+  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 1);
+  assert.equal(elements["tab-list"].children.length, 3, "a placeholder appears immediately");
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+  const closed = pressShellKey(harness, { key: "w", ctrlKey: true });
+  assert.equal(closed.prevented, true);
+  assert.equal(elements["tab-list"].children.length, 2, "the selected tab closes immediately");
+});
+
+test("empty state explains itself, keeps the address bar usable, and a typed URL opens a tab", async () => {
+  const harness = await bootShellHarness([]);
+  const { elements } = harness;
+  assert.equal(elements["tab-list"].children.length, 0);
+  assert.equal(elements.empty.hidden, false);
+  assert.equal(elements["canvas-wrap"].hidden, true);
+  assert.equal(elements["empty-title"].textContent, "No tabs open");
+  assert.ok(elements["empty-text"].textContent.includes("blank"));
+  assert.equal(elements["empty-new"].hidden, false);
+  assert.equal(elements.address.disabled, false, "you can type an address with no tab open");
+  assert.equal(elements["control-overlay"].hidden, true);
+
+  elements.address.value = "example.com";
+  elements["address-form"].dispatch("submit");
+  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 1);
+  assert.equal(elements["empty-title"].textContent, "Creating tab…");
+  assert.equal(elements["empty-new"].hidden, true);
+});

@@ -217,6 +217,11 @@ pub struct AppManifest {
     pub i18n: BTreeMap<String, AppI18nText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Optional logo: a `/`-separated PNG path relative to `app/` (for example
+    /// `assets/logo.png`). Syntax is checked by `validate_logo_path`; the file
+    /// is validated when summaries are built, and `icon` stays the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     /// Filled in by validation; `None` before parsing means legacy inference.
@@ -370,6 +375,9 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
                 ),
             ));
         }
+    }
+    if let Some(logo) = &manifest.logo {
+        validate_logo_path(logo)?;
     }
     match manifest.ui.kind {
         UiKind::Static => {
@@ -692,6 +700,65 @@ pub fn validate_relative(raw: &str, field: &str) -> Result<PathBuf, AppError> {
     Ok(normalized)
 }
 
+/// Maximum number of `/`-separated segments in the manifest `logo` path.
+pub const LOGO_MAX_SEGMENTS: usize = 8;
+/// Maximum byte length of the manifest `logo` path.
+pub const LOGO_MAX_PATH_BYTES: usize = 128;
+
+/// Lexical validation of the manifest `logo` value: a non-empty `/`-separated
+/// relative path (no leading `/`, empty or `.`/`..` segments, backslashes,
+/// `:` (drive letters or schemes), NUL or other control characters) of at most
+/// [`LOGO_MAX_SEGMENTS`] segments and [`LOGO_MAX_PATH_BYTES`] bytes that ends in
+/// `.png` (case-insensitive). Filesystem checks happen in `logo.rs`.
+pub fn validate_logo_path(raw: &str) -> Result<(), AppError> {
+    let shown = if raw.len() <= LOGO_MAX_PATH_BYTES {
+        format!("{raw:?}")
+    } else {
+        "(too long)".to_string()
+    };
+    let bad = |reason: &str| AppError::invalid_manifest(format!("logo {shown} {reason}"));
+    if raw.trim().is_empty() {
+        return Err(bad("must not be empty"));
+    }
+    if raw.len() > LOGO_MAX_PATH_BYTES {
+        return Err(bad(&format!("must be at most {LOGO_MAX_PATH_BYTES} bytes")));
+    }
+    if raw != raw.trim() {
+        return Err(bad("must not have leading or trailing whitespace"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(bad("must not contain control characters"));
+    }
+    if raw.contains('\\') {
+        return Err(bad("must use forward slashes"));
+    }
+    if raw.contains(':') {
+        return Err(bad("must not contain ':' (no drive letters or URLs)"));
+    }
+    if raw.starts_with('/') {
+        return Err(bad("must be relative to the app directory"));
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments.len() > LOGO_MAX_SEGMENTS {
+        return Err(bad(&format!(
+            "must have at most {LOGO_MAX_SEGMENTS} segments"
+        )));
+    }
+    for segment in &segments {
+        match *segment {
+            "" => return Err(bad("must not contain empty segments")),
+            "." => return Err(bad("must not contain '.' segments")),
+            ".." => return Err(bad("must not contain '..'")),
+            _ => {}
+        }
+    }
+    let last = segments.last().copied().unwrap_or_default();
+    if last.len() <= 4 || !last.as_bytes()[last.len() - 4..].eq_ignore_ascii_case(b".png") {
+        return Err(bad("must name a .png file"));
+    }
+    Ok(())
+}
+
 /// Validate a UI/url target: only an explicit `http://127.0.0.1[:port]/...`
 /// address is allowed, so an app can never implicitly reach the public web.
 pub fn validate_loopback_url(raw: &str, field: &str) -> Result<(), AppError> {
@@ -892,6 +959,7 @@ mod tests {
             xgrass_chat_version_requirement: None,
             platforms: vec![],
             hardware: None,
+            logo: None,
         };
         let json = serde_json::to_value(&summary).unwrap();
         assert_eq!(json["i18n"]["zh"]["name"], "演示");
@@ -1277,6 +1345,81 @@ mod tests {
         value["host"] = json!({ "pty": true });
         value["mcp"] = json!([{ "name": "pty", "command": "host", "args": [] }]);
         assert!(parse_manifest_str(&value.to_string(), None).is_ok());
+    }
+
+    #[test]
+    fn logo_field_is_optional_and_syntax_checked() {
+        let parsed = parse_manifest_str(&base().to_string(), Some(AppChannel::Dev)).unwrap();
+        assert!(parsed.manifest.logo.is_none());
+        // Unset logos are not serialized.
+        let serialized = serde_json::to_value(&parsed.manifest).unwrap();
+        assert!(serialized.get("logo").is_none());
+
+        for good in [
+            "assets/logo.png",
+            "logo.png",
+            "assets/brand/Logo.PNG",
+            "a/b/c/d/e/f/g/logo.Png",
+            "资源/标志.png",
+        ] {
+            let mut value = base();
+            value["logo"] = json!(good);
+            let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev))
+                .unwrap_or_else(|error| panic!("{good}: {error}"));
+            assert_eq!(parsed.manifest.logo.as_deref(), Some(good));
+        }
+
+        let long = format!("{}/logo.png", "a".repeat(200));
+        let mut bad_values: Vec<String> = [
+            "",
+            "   ",
+            "/abs/logo.png",
+            "\\abs\\logo.png",
+            "assets\\logo.png",
+            "../logo.png",
+            "assets/../logo.png",
+            "assets/./logo.png",
+            "./logo.png",
+            "assets//logo.png",
+            "assets/",
+            "C:/logo.png",
+            "C:logo.png",
+            "assets/lo:go.png",
+            "https://example.com/logo.png",
+            "assets/logo.png\u{0}",
+            "assets/lo\u{7}go.png",
+            "assets/logo.png ",
+            " assets/logo.png",
+            "assets/logo.jpg",
+            "assets/logo.svg",
+            "assets/logo",
+            "assets/logo.png.exe",
+            "assets/.png",
+            "a/b/c/d/e/f/g/h/logo.png",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        bad_values.push(long);
+        for bad in bad_values {
+            let mut value = base();
+            value["logo"] = json!(bad);
+            let error = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev))
+                .expect_err(&format!("{bad:?} must be rejected"));
+            assert_eq!(error.code, codes::INVALID_MANIFEST, "{bad:?}");
+            assert!(error.message.contains("logo"), "{bad:?}: {}", error.message);
+        }
+
+        // Non-string logos fail parsing; the field is camelCase-neutral.
+        let mut value = base();
+        value["logo"] = json!(42);
+        assert!(parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).is_err());
+        // `icon` keeps working next to `logo`.
+        let mut value = base();
+        value["icon"] = json!("👋");
+        value["logo"] = json!("assets/logo.png");
+        let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
+        assert_eq!(parsed.manifest.icon.as_deref(), Some("👋"));
     }
 
     #[test]

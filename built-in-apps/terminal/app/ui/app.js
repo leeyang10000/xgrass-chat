@@ -3,147 +3,246 @@
 
   var TerminalPaths = window.XgrassTerminalPaths;
   var TerminalGeometry = window.XgrassTerminalGeometry || null;
+  var Activity = window.XgrassTerminalActivity;
+  var Interaction = window.XgrassTerminalInteraction;
+  var Messages = window.XgrassTerminalMessages;
   var Theme = window.XgrassTheme || null;
   var appRoot =
     TerminalPaths && typeof TerminalPaths.appBasePath === "function"
       ? TerminalPaths.appBasePath(window.location.pathname)
       : null;
+  var isMac = Interaction.isMacPlatform(
+    (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      ""
+  );
 
-  var tabList = document.getElementById("tab-list");
-  var newTabButton = document.getElementById("new-tab");
-  var panesEl = document.getElementById("terminal-panes");
-  var status = document.getElementById("status");
-  var statusText = document.getElementById("status-text");
-  var reconnectButton = document.getElementById("reconnect");
-
-  var MESSAGES = {
-    zh: {
-      title: "终端",
-      tabTitle: "终端 {n}",
-      agentTab: "Agent · {name}",
-      agentTabFallback: "Agent {n}",
-      newTab: "新建终端",
-      closeTab: "关闭 {title}",
-      closeTabNumber: "关闭终端 {n}",
-      reconnect: "重新连接",
-      sessionExited: "会话已退出（退出码未知）",
-      sessionAlive: "会话存活",
-      exitedBanner: "[会话已退出]",
-      disconnected: "已断开",
-      connectionError: "连接错误",
-      connectionFailed: "终端连接失败",
-      sharedHint: "共享标签：此标签的输入与输出对 worker 可见",
-      activityWriteStarted: "worker 正在写入…",
-      activityWriteSubmitted: "worker 已写入并提交",
-      activityWriteUnsubmitted: "worker 已写入（未提交）",
-      activityRead: "worker 已读取第 {begin}–{end} 行，共 {total} 行",
-      activityReadTruncated:
-        "worker 已读取第 {begin}–{end} 行，共 {total} 行（已截断）",
-      activityCreateStarted: "worker 正在创建 Agent 会话…",
-      activityCreateSucceeded: "worker 已创建 Agent 会话",
-      activityCloseStarted: "worker 正在关闭 Agent 会话…",
-      activityCloseSucceeded: "worker 已关闭 Agent 会话",
-      activityListStarted: "worker 正在查询会话列表…",
-      activityListSucceeded: "worker 已查询会话列表",
-      activityRunning: "worker 正在执行 {tool}…",
-      activityFailed: "操作失败：{tool}（{code}）",
-      activityCancelled: "操作已取消：{tool}",
-      activityFailedUnknownCode: "未知错误",
-      sizeTooSmall: "空间不足，无法显示终端。请扩大终端区域以恢复显示。",
-    },
-    en: {
-      title: "Terminal",
-      tabTitle: "Terminal {n}",
-      agentTab: "Agent · {name}",
-      agentTabFallback: "Agent {n}",
-      newTab: "New terminal",
-      closeTab: "Close {title}",
-      closeTabNumber: "Close terminal {n}",
-      reconnect: "Reconnect",
-      sessionExited: "Session exited (exit code unknown)",
-      sessionAlive: "Session alive",
-      exitedBanner: "[session exited]",
-      disconnected: "Disconnected",
-      connectionError: "Connection error",
-      connectionFailed: "Terminal connection failed",
-      sharedHint:
-        "Shared tab: input and output in this tab are visible to workers",
-      activityWriteStarted: "Worker is writing…",
-      activityWriteSubmitted: "Worker wrote and submitted input",
-      activityWriteUnsubmitted: "Worker wrote input (not submitted)",
-      activityRead: "Worker read lines {begin}–{end} of {total}",
-      activityReadTruncated:
-        "Worker read lines {begin}–{end} of {total} (truncated)",
-      activityCreateStarted: "Worker is creating an Agent session…",
-      activityCreateSucceeded: "Worker created an Agent session",
-      activityCloseStarted: "Worker is closing an Agent session…",
-      activityCloseSucceeded: "Worker closed an Agent session",
-      activityListStarted: "Worker is listing sessions…",
-      activityListSucceeded: "Worker listed sessions",
-      activityRunning: "Worker is running {tool}…",
-      activityFailed: "Operation failed: {tool} ({code})",
-      activityCancelled: "Operation cancelled: {tool}",
-      activityFailedUnknownCode: "unknown error",
-      sizeTooSmall:
-        "Not enough space. Enlarge the terminal area to resume.",
-    },
-  };
-
-  var LIGHT_ANSI = {
-    black: "#5c6670",
-    red: "#c73a3a",
-    green: "#2f8a46",
-    yellow: "#a66a00",
-    blue: "#2f6fb0",
-    magenta: "#9b4a9f",
-    cyan: "#1d7f8f",
-    white: "#7a828c",
-    brightBlack: "#7c8794",
-    brightRed: "#e05a5a",
-    brightGreen: "#47a862",
-    brightYellow: "#c58a1a",
-    brightBlue: "#4b8bd0",
-    brightMagenta: "#b968bd",
-    brightCyan: "#36a0b1",
-    brightWhite: "#a3abb5",
-  };
-
-  var DARK_ANSI = {
-    black: "#484f58",
-    red: "#ff7b72",
-    green: "#3fb950",
-    yellow: "#d29922",
-    blue: "#58a6ff",
-    magenta: "#bc8cff",
-    cyan: "#39c5cf",
-    white: "#b1bac4",
-    brightBlack: "#6e7681",
-    brightRed: "#ffa198",
-    brightGreen: "#56d364",
-    brightYellow: "#e3b341",
-    brightBlue: "#79c0ff",
-    brightMagenta: "#d2a8ff",
-    brightCyan: "#56d4dd",
-    brightWhite: "#ffffff",
-  };
-
-  function skin(bg, fg, cursor, selection, ansi) {
-    var out = {
-      background: bg,
-      foreground: fg,
-      cursor: cursor,
-      cursorAccent: bg,
-      selectionBackground: selection,
-      statusBg: bg,
-      border: fg,
-    };
-    for (var key in ansi) out[key] = ansi[key];
-    return out;
+  function byId(id) {
+    return document.getElementById(id);
   }
 
-  // xterm cannot take CSS variables, so read the resolved xgrass tokens (theme.css)
-  // off the root element. Palette, light/dark and the host canvas stay the single
-  // source of truth; only the ANSI colours are terminal-specific.
+  var el = {
+    app: byId("app"),
+    sidebar: byId("sidebar"),
+    scrim: byId("scrim"),
+    btnNew: byId("btn-new"),
+    btnPalette: byId("btn-palette"),
+    nav: byId("session-nav"),
+    listUser: byId("list-user"),
+    listWorker: byId("list-worker"),
+    countUser: byId("count-user"),
+    countWorker: byId("count-worker"),
+    btnSwitch: byId("btn-switch"),
+    switchName: byId("switch-name"),
+    infoMeta: byId("info-meta"),
+    btnFind: byId("btn-find"),
+    btnFontDown: byId("btn-font-down"),
+    btnFontUp: byId("btn-font-up"),
+    btnReconnectTop: byId("btn-reconnect-top"),
+    btnHelp: byId("btn-help"),
+    sharedNote: byId("shared-note"),
+    banner: byId("banner"),
+    bannerText: byId("banner-text"),
+    btnReconnect: byId("btn-reconnect"),
+    panes: byId("panes"),
+    findbar: byId("findbar"),
+    findInput: byId("find-input"),
+    findCount: byId("find-count"),
+    findPrev: byId("find-prev"),
+    findNext: byId("find-next"),
+    findClose: byId("find-close"),
+    empty: byId("empty"),
+    emptyTitle: byId("empty-title"),
+    emptyHint: byId("empty-hint"),
+    timeline: byId("timeline"),
+    timelineToggle: byId("timeline-toggle"),
+    timelineTitle: byId("timeline-title"),
+    timelineCount: byId("timeline-count"),
+    timelineList: byId("timeline-list"),
+    timelineEmpty: byId("timeline-empty"),
+    conn: byId("conn"),
+    connText: byId("conn-text"),
+    statusCount: byId("status-count"),
+    statusTime: byId("status-time"),
+    live: byId("live"),
+    palette: byId("palette"),
+    paletteTitle: byId("palette-title"),
+    paletteInput: byId("palette-input"),
+    paletteList: byId("palette-list"),
+    help: byId("help"),
+    helpTitle: byId("help-title"),
+    helpClose: byId("help-close"),
+    helpKeys: byId("help-keys")
+  };
+
+  // ------------------------------------------------------------------ state
+  var STORE_ALIAS = "xgrass.terminal.aliases";
+  var STORE_FONT = "xgrass.terminal.fontSize";
+  var STORE_TIMELINE = "xgrass.terminal.timelineOpen";
+
+  var hostSettings = null;
+  var ptyAccess = "";
+  try {
+    ptyAccess =
+      new URLSearchParams(window.location.search).get("ptyAccess") || "";
+  } catch (error) {
+    ptyAccess = "";
+  }
+
+  var sessions = [];
+  var activeKey = null;
+  var listState = "loading"; // loading | ready | failed
+  var lastUpdate = 0;
+  var activityState = "connecting"; // connecting | live | reconnecting
+  var userInteracted = false;
+  var initialLoadDone = false;
+
+  var listRequestSeq = 0;
+  var appliedListSeq = 0;
+  var listEpoch = 0;
+  var refreshTimer = null;
+
+  var creatingUser = false;
+  var pendingUserPostSettled = false;
+  var pendingSelectSessionId = null;
+  var activeBeforePendingKey = null;
+
+  var pendingLiveSelectKey = null;
+  var pendingInitialTargetKey = null;
+  var activitySource = null;
+  var activityConnectedAt = 0;
+  var activityGeneration = null;
+
+  var timeline = Activity.createTimeline({ limit: 200 });
+  var highlightedId = "";
+  var highlightTimer = null;
+  var timelineOpen = storeGet(STORE_TIMELINE) !== "0";
+  var focusedRowKey = null;
+  var confirmingKey = null;
+  var renamingKey = null;
+  var fontOverride = null;
+  var aliases = {};
+  var lastFocusBeforeOverlay = null;
+
+  function storeGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function storeSet(key, value) {
+    try {
+      if (value === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, String(value));
+    } catch (error) {
+      // storage unavailable; the preference simply is not remembered
+    }
+  }
+
+  (function loadPrefs() {
+    var size = parseInt(storeGet(STORE_FONT) || "", 10);
+    if (size >= Interaction.FONT_MIN && size <= Interaction.FONT_MAX) {
+      fontOverride = size;
+    }
+    try {
+      var raw = JSON.parse(storeGet(STORE_ALIAS) || "{}");
+      if (raw && typeof raw === "object") {
+        for (var key in raw) {
+          if (
+            Object.prototype.hasOwnProperty.call(raw, key) &&
+            typeof raw[key] === "string"
+          ) {
+            aliases[key] = raw[key];
+          }
+        }
+      }
+    } catch (error) {
+      aliases = {};
+    }
+  })();
+
+  // ------------------------------------------------------------------- i18n
+  function locale() {
+    var view = hostSettings || (Theme ? Theme.get() : null);
+    return view && view.locale === "en" ? "en" : "zh";
+  }
+
+  function t(key, values) {
+    var dict = Messages[locale()] || Messages.zh;
+    var text = typeof dict[key] === "string" ? dict[key] : key;
+    if (values && typeof values === "object") {
+      for (var name in values) {
+        if (Object.prototype.hasOwnProperty.call(values, name)) {
+          text = text.split("{" + name + "}").join(String(values[name]));
+        }
+      }
+    }
+    return text;
+  }
+
+  function eachNode(selector, fn) {
+    var nodes = document.querySelectorAll(selector);
+    for (var i = 0; i < nodes.length; i += 1) fn(nodes[i]);
+  }
+
+  function applyStaticCopy() {
+    eachNode("[data-i18n]", function (node) {
+      node.textContent = t(node.getAttribute("data-i18n"));
+    });
+    eachNode("[data-i18n-label]", function (node) {
+      var text = t(node.getAttribute("data-i18n-label"));
+      node.setAttribute("aria-label", text);
+      node.setAttribute("title", text);
+    });
+    eachNode("[data-i18n-aria]", function (node) {
+      node.setAttribute("aria-label", t(node.getAttribute("data-i18n-aria")));
+    });
+    document.title = t('title');
+    el.findInput.setAttribute("placeholder", t('findPlaceholder'));
+    el.paletteTitle.textContent = t('paletteTitle');
+    el.paletteInput.setAttribute("placeholder", t('palettePlaceholder'));
+    el.paletteInput.setAttribute("aria-label", t('paletteTitle'));
+    el.helpTitle.textContent = t('helpTitle');
+    el.timelineTitle.textContent = t('timelineTitle');
+    el.btnReconnect.textContent = t('reconnect');
+    el.sharedNote.textContent = t('sharedNote');
+  }
+
+  function modKey() {
+    return isMac ? "\u2318" : "Ctrl+";
+  }
+
+  function newSessionKeyLabel() {
+    return isMac ? "\u21e7\u2318T" : "Ctrl+Shift+T";
+  }
+
+  // ----------------------------------------------------------- live region
+  var liveTimer = null;
+  function announce(text) {
+    if (!text) return;
+    el.live.textContent = "";
+    if (liveTimer) window.clearTimeout(liveTimer);
+    liveTimer = window.setTimeout(function () {
+      liveTimer = null;
+      el.live.textContent = text;
+    }, 30);
+  }
+
+  function timeText(ms) {
+    if (!(ms > 0)) return "";
+    var d = new Date(ms);
+    function two(n) {
+      return n < 10 ? "0" + n : String(n);
+    }
+    return two(d.getHours()) + ":" + two(d.getMinutes()) + ":" + two(d.getSeconds());
+  }
+
+  // ------------------------------------------------------- xterm skin/theme
+  // xterm cannot read CSS variables, so the terminal palette is derived from
+  // the resolved host tokens (theme.css) and nudged to >= 4.5:1 contrast on
+  // the live surface colour, for light/dark and every host palette.
   function cssToken(name, fallback) {
     var value = "";
     try {
@@ -157,122 +256,48 @@
     return value || fallback;
   }
 
-  function withAlpha(color, alpha) {
-    var hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color);
-    if (!hex) return color;
-    var digits = hex[1];
-    if (digits.length === 3) {
-      digits = digits.charAt(0) + digits.charAt(0) + digits.charAt(1) +
-        digits.charAt(1) + digits.charAt(2) + digits.charAt(2);
-    }
-    var r = parseInt(digits.slice(0, 2), 16);
-    var g = parseInt(digits.slice(2, 4), 16);
-    var b = parseInt(digits.slice(4, 6), 16);
-    return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
-  }
-
-  function skinFromTheme(view) {
-    var dark = !view || view.colorScheme !== "light";
+  function buildXtermTheme() {
+    var view = Theme ? Theme.get() : null;
+    var dark = !!view && view.colorScheme === "dark";
     var bg = cssToken("--surface", dark ? "#202124" : "#ffffff");
-    var fg = cssToken("--text", dark ? "#f4f5f7" : "#0f1115");
-    var accent = cssToken("--blue", dark ? "#7aaaff" : "#4176e6");
-    var out = skin(
+    if (!Interaction.parseColor(bg)) bg = dark ? "#202124" : "#ffffff";
+    var fg = Interaction.ensureContrast(
+      cssToken("--text", dark ? "#f4f5f7" : "#0f1115"),
       bg,
-      fg,
-      accent,
-      withAlpha(accent, dark ? 0.35 : 0.24),
-      dark ? DARK_ANSI : LIGHT_ANSI
+      4.5
     );
-    out.border = cssToken("--border", fg);
-    return out;
-  }
-
-  var currentSkin = skinFromTheme(Theme ? Theme.get() : null);
-  var hostSettings = null;
-  var ptyAccess = "";
-  try {
-    ptyAccess =
-      new URLSearchParams(window.location.search).get("ptyAccess") || "";
-  } catch (error) {
-    ptyAccess = "";
-  }
-  var activitySource = null;
-  var activityConnectedAt = 0;
-  var activitySeen = {};
-  var activitySeenCount = 0;
-  var activityGeneration = null;
-  var pendingInitialTargetKey = null;
-  var pendingLiveSelectKey = null;
-  var pendingWorkerActivity = {};
-  var globalActivity = null;
-
-  var sessions = [];
-  var activeSessionId = null;
-  var userInteracted = false;
-  var listRequestSeq = 0;
-  var appliedListSeq = 0;
-  var listEpoch = 0;
-  var refreshTimer = null;
-  var creatingUser = false;
-  // True once POST /pty/sessions returned a sessionId and we are waiting for
-  // the authoritative list refresh to replace the pending tab.
-  var pendingUserPostSettled = false;
-  var pendingSelectSessionId = null;
-  var pendingPaneEl = null;
-  var activeBeforePendingKey = null;
-  var initialLoadDone = false;
-
-  function xtermTheme(skinValue) {
-    var out = {
-      background: skinValue.background,
-      foreground: skinValue.foreground,
-      cursor: skinValue.cursor,
-      cursorAccent: skinValue.cursorAccent,
-      selectionBackground: skinValue.selectionBackground,
+    var accentRaw = cssToken("--blue", dark ? "#7aaaff" : "#4176e6");
+    var cursor = Interaction.ensureContrast(accentRaw, bg, 3);
+    var rgb = Interaction.parseColor(accentRaw) || { r: 65, g: 118, b: 230 };
+    var theme = {
+      background: bg,
+      foreground: fg,
+      cursor: cursor,
+      cursorAccent: bg,
+      selectionBackground:
+        "rgba(" + rgb.r + ", " + rgb.g + ", " + rgb.b + ", 0.32)"
     };
-    var ansiKeys = [
-      "black",
-      "red",
-      "green",
-      "yellow",
-      "blue",
-      "magenta",
-      "cyan",
-      "white",
-      "brightBlack",
-      "brightRed",
-      "brightGreen",
-      "brightYellow",
-      "brightBlue",
-      "brightMagenta",
-      "brightCyan",
-      "brightWhite",
-    ];
-    for (var i = 0; i < ansiKeys.length; i += 1) {
-      out[ansiKeys[i]] = skinValue[ansiKeys[i]];
+    var ansi = Interaction.buildAnsiPalette(dark, bg, 4.5);
+    for (var i = 0; i < Interaction.ANSI_KEYS.length; i += 1) {
+      theme[Interaction.ANSI_KEYS[i]] = ansi[Interaction.ANSI_KEYS[i]];
     }
-    return out;
+    return theme;
   }
 
-  function messages() {
-    var locale = hostSettings && hostSettings.locale === "en" ? "en" : "zh";
-    return MESSAGES[locale] || MESSAGES.zh;
+  function termFontFamily() {
+    return cssToken(
+      "--mono",
+      '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace'
+    );
   }
 
-  function formatMessage(template, values) {
-    var text = template;
-    if (typeof values === "object" && values !== null) {
-      for (var key in values) {
-        text = text.replace(
-          new RegExp("\\{" + key + "\\}", "g"),
-          String(values[key])
-        );
-      }
-      return text;
-    }
-    return text.replace("{n}", String(values));
+  function termFontSize() {
+    if (typeof fontOverride === "number") return fontOverride;
+    var view = hostSettings || (Theme ? Theme.get() : null);
+    return view && typeof view.fontSize === "number" ? view.fontSize : 13;
   }
 
+  // ------------------------------------------------------------ app paths
   function appBasePath() {
     return appRoot;
   }
@@ -301,11 +326,12 @@
       basePath: appRoot,
       owner: session.owner,
       sessionId: session.id,
-      ptyAccess: ptyAccess,
+      ptyAccess: ptyAccess
     });
   }
 
-  function sessionById(key) {
+  // --------------------------------------------------------- session lookup
+  function sessionByKey(key) {
     for (var i = 0; i < sessions.length; i += 1) {
       if (sessions[i].key === key) return sessions[i];
     }
@@ -313,8 +339,7 @@
   }
 
   function activeSession() {
-    if (!activeSessionId) return null;
-    return sessionById(activeSessionId);
+    return activeKey ? sessionByKey(activeKey) : null;
   }
 
   function workerSessionById(id) {
@@ -326,227 +351,668 @@
     return null;
   }
 
-  function setConnectionStatus(session, key) {
-    session.statusKey = key;
-    if (activeSessionId === session.key) renderStatus();
+  function sessionsOf(owner) {
+    var out = [];
+    for (var i = 0; i < sessions.length; i += 1) {
+      if (sessions[i].owner === owner) out.push(sessions[i]);
+    }
+    return out;
   }
 
-  function setSessionActivity(session, event) {
-    if (!session) {
-      globalActivity = event;
-      if (activeSessionId) renderStatus();
-      return;
-    }
-    session.activity = event;
-    if (activeSessionId === session.key) renderStatus();
-  }
-
-  function activityText(session) {
-    var copy = messages();
-    var event = session ? session.activity : globalActivity;
-    if (!event) return "";
-    var detail = event.detail || {};
-    var tool = event.tool || "tool";
-    if (event.phase === "started") {
-      if (tool === "write") return copy.activityWriteStarted;
-      if (tool === "read") return copy.activityRunning.replace("{tool}", "read");
-      if (tool === "create") return copy.activityCreateStarted;
-      if (tool === "close") return copy.activityCloseStarted;
-      if (tool === "list") return copy.activityListStarted;
-      return copy.activityRunning.replace("{tool}", tool);
-    }
-    if (event.phase === "failed") {
-      return copy.activityFailed
-        .replace("{tool}", tool)
-        .replace(
-          "{code}",
-          typeof detail.code === "string" && detail.code
-            ? detail.code
-            : copy.activityFailedUnknownCode
-        );
-    }
-    if (event.phase === "cancelled") {
-      return copy.activityCancelled.replace("{tool}", tool);
-    }
-    if (tool === "write") {
-      return detail.submitted === false
-        ? copy.activityWriteUnsubmitted
-        : copy.activityWriteSubmitted;
-    }
-    if (tool === "read") {
-      var template =
-        detail.truncated === true
-          ? copy.activityReadTruncated
-          : copy.activityRead;
-      return template
-        .replace("{begin}", String((detail.lineBegin || 0) + 1))
-        .replace("{end}", String(detail.lineEnd || 0))
-        .replace("{total}", String(detail.totalLines || 0));
-    }
-    if (tool === "create") return copy.activityCreateSucceeded;
-    if (tool === "close") return copy.activityCloseSucceeded;
-    if (tool === "list") return copy.activityListSucceeded;
-    return "";
-  }
-
-  function renderStatus() {
-    var session = activeSession();
-    if (!session) {
-      status.hidden = true;
-      return;
-    }
-    var copy = messages();
-    var parts = [];
-    var statusKey = session.statusKey;
-    var hasConnectionFailure =
-      statusKey === "disconnected" ||
-      statusKey === "connectionError" ||
-      statusKey === "connectionFailed";
-    // Connection failures and the reconnect action take priority over activity
-    // details; the detail remains reachable by scrolling the focused status.
-    if (hasConnectionFailure) {
-      parts.push(copy[statusKey] || statusKey);
-    }
-    var text = activityText(session);
-    if (!text && !session.activity) text = activityText(null);
-    if (text) parts.push(text);
-    parts.push(session.alive ? copy.sessionAlive : copy.sessionExited);
-    if (statusKey && !hasConnectionFailure) {
-      parts.push(copy[statusKey] || statusKey);
-    }
-    var fullText = parts.join(" · ");
-    statusText.textContent = fullText;
-    statusText.title = fullText;
-    statusText.scrollLeft = 0;
-    var canReconnect =
-      !!statusKey &&
-      session.alive &&
-      (statusKey === "disconnected" ||
-        statusKey === "connectionError" ||
-        statusKey === "connectionFailed");
-    reconnectButton.hidden = !canReconnect;
-    reconnectButton.textContent = copy.reconnect;
-    status.hidden = false;
-  }
-
-  function safeAgentName(session) {
-    var name = (session.name || "").trim();
-    if (!name || name === "shell" || name === "user") return "";
-    return name;
-  }
-
-  function sessionTitle(session, index) {
-    var copy = messages();
+  function defaultName(session) {
+    var group = sessionsOf(session.owner);
+    var index = group.indexOf(session) + 1 || 1;
     if (session.owner === "worker") {
-      var agentName = safeAgentName(session);
-      if (agentName) return copy.agentTab.replace("{name}", agentName);
-      var workerIndex = 0;
-      for (var i = 0; i <= index && i < sessions.length; i += 1) {
-        if (sessions[i].owner === "worker") workerIndex += 1;
+      var name = (session.name || "").trim();
+      if (name && name !== "shell" && name !== "user") return name;
+      return t('agentFallback', { n: index });
+    }
+    return t('termFallback', { n: index });
+  }
+
+  function displayName(session) {
+    var alias = aliases[session.key];
+    return alias ? alias : defaultName(session);
+  }
+
+  function setAlias(session, value) {
+    var alias = Interaction.normalizeAlias(value);
+    if (alias) aliases[session.key] = alias;
+    else delete aliases[session.key];
+    storeSet(STORE_ALIAS, JSON.stringify(aliases));
+  }
+
+  // Returns one of: running | reconnecting | exited.  `alive` only proves the
+  // shell process exists; it never means a command finished.
+  function sessionState(session) {
+    if (!session.alive || session.exited) return "exited";
+    if (
+      session.statusKey === "disconnected" ||
+      session.statusKey === "connectionError" ||
+      session.statusKey === "connectionFailed"
+    ) {
+      return "reconnecting";
+    }
+    return "running";
+  }
+
+  // ---------------------------------------------------------------- icons
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var PATH = {
+    dot: "M8 3.5a4.5 4.5 0 100 9 4.5 4.5 0 000-9z",
+    retry: "M13 8a5 5 0 11-1.5-3.5M13 3v3h-3",
+    stop: "M4 4h8v8H4z",
+    pencil: "M10.5 3.5l2 2L6 12l-2.8.8L4 10l6.5-6.5z",
+    x: "M4 4l8 8M12 4l-8 8",
+    lock: "M4.5 7.5h7v5.5h-7zM6 7.5V5.5a2 2 0 014 0v2",
+    eye: "M1.5 8s2.3-4 6.5-4 6.5 4 6.5 4-2.3 4-6.5 4-6.5-4-6.5-4zM8 9.8a1.8 1.8 0 100-3.6 1.8 1.8 0 000 3.6z",
+    spin: "M8 2.5a5.5 5.5 0 105.5 5.5",
+    check: "M3.5 8.5l3 3 6-6.5",
+    dash: "M3.5 8h9"
+  };
+
+  function icon(d, cls) {
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    if (cls) svg.setAttribute("class", cls);
+    var path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function node(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function iconButton(act, pathKey, label) {
+    var b = node("button", "btn btn-icon btn-ghost act-" + act);
+    b.type = "button";
+    b.tabIndex = -1;
+    b.dataset.act = act;
+    b.setAttribute("aria-label", label);
+    b.title = label;
+    b.appendChild(icon(PATH[pathKey], "ic"));
+    return b;
+  }
+
+  function ownerBadge(owner) {
+    var shared = owner === "worker";
+    var b = node("span", "badge");
+    b.dataset.kind = shared ? "shared" : "private";
+    b.title = shared ? t('sharedNote') : t('privateTitle');
+    b.appendChild(icon(shared ? PATH.eye : PATH.lock, "ic-sm"));
+    b.appendChild(document.createTextNode(shared ? t('sharedBadge') : t('privateBadge')));
+    return b;
+  }
+
+  function exitText(session) {
+    return typeof session.exitCode === "number"
+      ? t('exitCode', { code: session.exitCode })
+      : t('exitUnknown');
+  }
+
+  function stateLabel(session) {
+    var state = sessionState(session);
+    if (state === "running") return t('stateRunning');
+    if (state === "reconnecting") return t('stateReconnecting');
+    return t('stateExited') + " \u00b7 " + exitText(session);
+  }
+
+  function stateNode(session) {
+    var state = sessionState(session);
+    var s = node("span", "state");
+    s.dataset.state = state;
+    if (state === "running") s.title = t('stateRunningTitle');
+    s.appendChild(icon(state === "running" ? PATH.dot : state === "reconnecting" ? PATH.retry : PATH.stop));
+    s.appendChild(document.createTextNode(stateLabel(session)));
+    return s;
+  }
+
+  // -------------------------------------------------------------- sidebar
+  function rowEl(key) {
+    var rows = el.nav.querySelectorAll(".session");
+    for (var i = 0; i < rows.length; i += 1) {
+      if (rows[i].dataset.key === key) return rows[i];
+    }
+    return null;
+  }
+
+  function focusRow(key, role) {
+    var row = rowEl(key);
+    if (!row) return false;
+    var sel = {
+      main: ".row-main",
+      rename: ".rename-input",
+      close: ".act-close",
+      yes: ".confirm-yes",
+      no: ".confirm-no"
+    }[role || "main"];
+    var target = row.querySelector(sel) || row.querySelector(".row-main");
+    if (!target) return false;
+    target.focus();
+    return true;
+  }
+
+  function setRoving(key) {
+    var mains = el.nav.querySelectorAll(".row-main");
+    for (var i = 0; i < mains.length; i += 1) {
+      var li = mains[i].closest(".session");
+      mains[i].tabIndex = li && li.dataset.key === key ? 0 : -1;
+    }
+  }
+
+  function buildRow(session) {
+    var li = node("li", "session");
+    li.dataset.key = session.key;
+    li.dataset.owner = session.owner;
+    li.dataset.selected = session.key === activeKey ? "true" : "false";
+    if (session.owner === "worker" && highlightedId && session.id === highlightedId) {
+      li.dataset.highlight = "true";
+    }
+    var name = displayName(session);
+
+    if (renamingKey === session.key) {
+      var input = node("input", "input rename-input");
+      input.type = "text";
+      input.value = name;
+      input.maxLength = 80;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", t('renameSession', { name: name }));
+      input.title = t('renameHint');
+      li.appendChild(input);
+      return li;
+    }
+
+    var main = node("button", "row-main");
+    main.type = "button";
+    main.dataset.act = "open";
+    main.setAttribute(
+      "aria-label",
+      name + ", " + (session.owner === "worker" ? t('sharedBadge') : t('privateBadge')) + ", " + stateLabel(session)
+    );
+    if (session.key === activeKey) main.setAttribute("aria-current", "true");
+    var line = node("span", "row-line");
+    line.appendChild(node("span", "row-name", name));
+    line.appendChild(ownerBadge(session.owner));
+    var sub = node("span", "row-sub");
+    sub.appendChild(stateNode(session));
+    var tail = Interaction.cwdTail(session.cwd);
+    if (tail) {
+      var cwd = node("span", "row-cwd", tail);
+      cwd.title = tail;
+      sub.appendChild(cwd);
+    }
+    main.appendChild(line);
+    main.appendChild(sub);
+    li.appendChild(main);
+
+    if (confirmingKey === session.key) {
+      li.dataset.confirming = "true";
+      var box = node("div", "confirm");
+      box.setAttribute("role", "group");
+      box.appendChild(
+        node("span", "", session.owner === "worker" ? t('closeConfirmShared', { name: name }) : t('closeConfirm', { name: name }))
+      );
+      var yes = node("button", "btn btn-danger confirm-yes", t('confirmYes'));
+      yes.type = "button";
+      yes.dataset.act = "yes";
+      var no = node("button", "btn confirm-no", t('confirmNo'));
+      no.type = "button";
+      no.dataset.act = "no";
+      box.appendChild(yes);
+      box.appendChild(no);
+      li.appendChild(box);
+    } else {
+      var actions = node("div", "row-actions");
+      actions.appendChild(iconButton("rename", "pencil", t('renameSession', { name: name })));
+      actions.appendChild(iconButton("close", "x", t('closeSession', { name: name })));
+      li.appendChild(actions);
+    }
+    return li;
+  }
+
+  function renderGroup(owner, listEl, countEl) {
+    var group = sessionsOf(owner);
+    var pending = owner === "user" && creatingUser;
+    countEl.textContent = String(group.length + (pending ? 1 : 0));
+    listEl.textContent = "";
+    if (listState === "loading" && sessions.length === 0) {
+      for (var s = 0; s < 2; s += 1) {
+        var sk = node("li", "skel");
+        sk.setAttribute("aria-hidden", "true");
+        listEl.appendChild(sk);
       }
-      return copy.agentTabFallback.replace("{n}", String(workerIndex || 1));
+      return;
     }
-    var userIndex = 0;
-    for (var j = 0; j <= index && j < sessions.length; j += 1) {
-      if (sessions[j].owner === "user") userIndex += 1;
+    if (!group.length && !pending) {
+      listEl.appendChild(node("li", "group-empty", owner === "user" ? t('groupEmptyUser') : t('groupEmptyWorker')));
+      return;
     }
-    return copy.tabTitle.replace("{n}", String(userIndex || 1));
+    for (var i = 0; i < group.length; i += 1) listEl.appendChild(buildRow(group[i]));
+    if (pending) {
+      var wait = node("li", "group-empty", t('creatingTitle'));
+      wait.setAttribute("role", "status");
+      listEl.appendChild(wait);
+    }
   }
 
-  function pendingUserTabTitle() {
-    var userCount = 0;
-    for (var i = 0; i < sessions.length; i += 1) {
-      if (sessions[i].owner === "user") userCount += 1;
+  function renderSidebar() {
+    if (renamingKey && el.nav.querySelector(".rename-input")) return;
+    var active = document.activeElement;
+    var keepKey = null;
+    var keepRole = "main";
+    if (active && el.nav.contains(active)) {
+      var host = active.closest(".session");
+      if (host) {
+        keepKey = host.dataset.key;
+        if (active.classList.contains("rename-input")) keepRole = "rename";
+        else if (active.classList.contains("act-close")) keepRole = "close";
+        else if (active.classList.contains("confirm-yes")) keepRole = "yes";
+        else if (active.classList.contains("confirm-no")) keepRole = "no";
+      }
     }
-    return messages().tabTitle.replace("{n}", String(userCount + 1));
+    renderGroup("user", el.listUser, el.countUser);
+    renderGroup("worker", el.listWorker, el.countWorker);
+    var tabKey = focusedRowKey && sessionByKey(focusedRowKey) ? focusedRowKey : activeKey;
+    if (!tabKey && sessions.length) tabKey = sessions[0].key;
+    setRoving(tabKey);
+    if (keepKey && sessionByKey(keepKey)) focusRow(keepKey, keepRole);
   }
 
-  function renderTabs() {
-    tabList.textContent = "";
-    var copy = messages();
-    for (var i = 0; i < sessions.length; i += 1) {
-      (function (session, index) {
-        var wrapper = document.createElement("div");
-        wrapper.className = "terminal-tab";
-        wrapper.dataset.sessionId = session.id;
-        wrapper.dataset.owner = session.owner;
-        var selected = session.key === activeSessionId;
-        if (selected) wrapper.dataset.selected = "true";
-
-        var main = document.createElement("button");
-        main.type = "button";
-        main.className = "terminal-tab-main";
-        main.setAttribute("role", "tab");
-        main.setAttribute("aria-selected", selected ? "true" : "false");
-        var title = sessionTitle(session, index);
-        var label = document.createElement("span");
-        label.className = "terminal-tab-label";
-        label.textContent = title;
-        main.appendChild(label);
-        main.title = title;
-        if (session.owner === "worker") {
-          main.dataset.shared = "true";
-        }
-        main.addEventListener("click", function () {
-          userInteracted = true;
-          selectSession(session.key);
-        });
-
-        var close = document.createElement("button");
-        close.type = "button";
-        close.className = "terminal-tab-close";
-        var closeLabel = formatMessage(copy.closeTab, { title: title });
-        close.setAttribute("aria-label", closeLabel);
-        close.title = closeLabel;
-        close.textContent = "\u00d7";
-        close.addEventListener("click", function (event) {
-          event.stopPropagation();
-          closeSessionByUser(session.key);
-        });
-
-        wrapper.appendChild(main);
-        wrapper.appendChild(close);
-        tabList.appendChild(wrapper);
-      })(sessions[i], i);
+  function moveRow(key, step, absolute) {
+    var mains = el.nav.querySelectorAll(".row-main");
+    if (!mains.length) return;
+    var index = 0;
+    for (var i = 0; i < mains.length; i += 1) {
+      var li = mains[i].closest(".session");
+      if (li && li.dataset.key === key) index = i;
     }
-    if (creatingUser) {
-      var pendingWrap = document.createElement("div");
-      pendingWrap.className = "terminal-tab terminal-tab-pending";
-      pendingWrap.dataset.pending = "true";
-      pendingWrap.dataset.selected = "true";
-      var pendingMain = document.createElement("button");
-      pendingMain.type = "button";
-      pendingMain.className = "terminal-tab-main";
-      pendingMain.setAttribute("role", "tab");
-      pendingMain.setAttribute("aria-selected", "true");
-      var pendingTitle = pendingUserTabTitle();
-      var pendingLabel = document.createElement("span");
-      pendingLabel.className = "terminal-tab-label";
-      pendingLabel.textContent = pendingTitle;
-      pendingMain.appendChild(pendingLabel);
-      pendingMain.title = pendingTitle;
-      pendingMain.disabled = true;
-      pendingWrap.appendChild(pendingMain);
-      tabList.appendChild(pendingWrap);
+    var next = absolute === "first" ? 0 : absolute === "last" ? mains.length - 1 : Math.max(0, Math.min(mains.length - 1, index + step));
+    mains[next].focus();
+  }
+
+  function startRename(key) {
+    var session = sessionByKey(key);
+    if (!session) return;
+    if (confirmingKey) confirmingKey = null;
+    renamingKey = key;
+    renderSidebar();
+    var input = rowEl(key) && rowEl(key).querySelector(".rename-input");
+    if (input) {
+      input.focus();
+      input.select();
     }
-    newTabButton.textContent = "+";
-    newTabButton.title = copy.newTab;
-    newTabButton.setAttribute("aria-label", copy.newTab);
-    newTabButton.disabled = creatingUser;
-    var selectedTab = tabList.querySelector('.terminal-tab[data-selected="true"]');
-    if (selectedTab) {
-      var listRect = tabList.getBoundingClientRect();
-      var tabRect = selectedTab.getBoundingClientRect();
-      if (listRect.width > 0 && tabRect.width > 0) {
-        if (tabRect.left < listRect.left) {
-          tabList.scrollLeft -= listRect.left - tabRect.left;
-        } else if (tabRect.right > listRect.right) {
-          tabList.scrollLeft += tabRect.right - listRect.right;
-        }
+  }
+
+  function finishRename(commit, value) {
+    var key = renamingKey;
+    if (!key) return;
+    renamingKey = null;
+    var session = sessionByKey(key);
+    if (commit && session) {
+      var text = typeof value === "string" ? value.trim() : "";
+      setAlias(session, text === defaultName(session) ? "" : text);
+    }
+    render();
+    focusRow(key, "main");
+  }
+
+  function askClose(key) {
+    if (!sessionByKey(key)) return;
+    if (isNarrow() && el.app.dataset.sidebar !== "open") setSidebarOpen(true);
+    confirmingKey = key;
+    renderSidebar();
+    focusRow(key, "no");
+  }
+
+  function cancelClose(key) {
+    confirmingKey = null;
+    renderSidebar();
+    focusRow(key, "main");
+  }
+
+  function confirmClose(key) {
+    var session = sessionByKey(key);
+    confirmingKey = null;
+    if (!session) {
+      render();
+      return;
+    }
+    var name = displayName(session);
+    closeSessionByUser(key);
+    announce(t('liveClosed', { name: name }));
+    var next = activeKey && rowEl(activeKey) ? activeKey : sessions.length ? sessions[0].key : null;
+    if (next) focusRow(next, "main");
+    else el.btnNew.focus();
+  }
+
+  function isNarrow() {
+    return window.matchMedia && window.matchMedia("(max-width: 719px)").matches;
+  }
+
+  function setSidebarOpen(open) {
+    el.app.dataset.sidebar = open ? "open" : "closed";
+    el.btnSwitch.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      var key = activeKey && rowEl(activeKey) ? activeKey : null;
+      if (key) focusRow(key, "main");
+      else {
+        var first = el.nav.querySelector(".row-main");
+        if (first) first.focus();
       }
     }
   }
 
+  el.nav.addEventListener("click", function (event) {
+    var btn = event.target.closest ? event.target.closest("[data-act]") : null;
+    var li = btn ? btn.closest(".session") : null;
+    if (!btn || !li) return;
+    var key = li.dataset.key;
+    var act = btn.dataset.act;
+    userInteracted = true;
+    if (act === "open") openSession(key);
+    else if (act === "rename") startRename(key);
+    else if (act === "close") askClose(key);
+    else if (act === "yes") confirmClose(key);
+    else if (act === "no") cancelClose(key);
+  });
+
+  el.nav.addEventListener("focusin", function (event) {
+    var target = event.target;
+    if (target.classList && target.classList.contains("row-main")) {
+      var li = target.closest(".session");
+      if (li) {
+        focusedRowKey = li.dataset.key;
+        setRoving(focusedRowKey);
+      }
+    }
+  });
+
+  el.nav.addEventListener("keydown", function (event) {
+    var target = event.target;
+    var li = target.closest ? target.closest(".session") : null;
+    if (!li) return;
+    var key = li.dataset.key;
+    if (target.classList.contains("rename-input")) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finishRename(true, target.value);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finishRename(false);
+      }
+      return;
+    }
+    if (confirmingKey === key) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        cancelClose(key);
+      }
+      return;
+    }
+    if (!target.classList.contains("row-main")) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveRow(key, 1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveRow(key, -1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveRow(key, 0, "first");
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveRow(key, 0, "last");
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      userInteracted = true;
+      openSession(key);
+    } else if (event.key === "F2") {
+      event.preventDefault();
+      startRename(key);
+    } else if (event.key === "Delete") {
+      event.preventDefault();
+      askClose(key);
+    } else if (event.key === "Escape") {
+      if (isNarrow() && el.app.dataset.sidebar === "open") {
+        event.preventDefault();
+        setSidebarOpen(false);
+        el.btnSwitch.focus();
+      } else {
+        focusTerminal();
+      }
+    }
+  });
+
+  el.nav.addEventListener("focusout", function (event) {
+    var target = event.target;
+    if (target.classList && target.classList.contains("rename-input") && renamingKey) {
+      finishRename(true, target.value);
+    }
+  });
+
+  // ------------------------------------------------------- info bar & banner
+  function renderInfobar() {
+    var session = activeSession();
+    el.switchName.textContent = session ? displayName(session) : t('noSession');
+    el.infoMeta.textContent = "";
+    el.sharedNote.hidden = !(session && session.owner === "worker");
+    el.btnReconnectTop.disabled = !(session && session.alive && !session.exited);
+    el.btnFind.disabled = !session;
+    if (!session) return;
+    el.infoMeta.appendChild(node("span", "info-title", displayName(session)));
+    el.infoMeta.appendChild(ownerBadge(session.owner));
+    el.infoMeta.appendChild(stateNode(session));
+  }
+
+  function renderBanner() {
+    var session = activeSession();
+    var text = "";
+    var canReconnect = false;
+    if (session) {
+      var key = session.statusKey;
+      if (key === "disconnected") text = t('disconnected');
+      else if (key === "connectionError") text = t('connectionError');
+      else if (key === "connectionFailed") text = t('connectionFailed');
+      canReconnect = !!text && session.alive && !session.exited;
+    }
+    if (!text && listState === "failed" && sessions.length) text = t('connStale');
+    el.banner.hidden = !text;
+    el.bannerText.textContent = text;
+    el.btnReconnect.hidden = !canReconnect;
+  }
+
+  function renderEmpty() {
+    var visible = !activeSession();
+    el.empty.hidden = !visible;
+    if (!visible) return;
+    if (listState === "loading") {
+      el.emptyTitle.textContent = t('loadingTitle');
+      el.emptyHint.textContent = "";
+    } else if (creatingUser) {
+      el.emptyTitle.textContent = t('creatingTitle');
+      el.emptyHint.textContent = "";
+    } else if (listState === "failed") {
+      el.emptyTitle.textContent = t('failedTitle');
+      el.emptyHint.textContent = t('failedHint');
+    } else {
+      el.emptyTitle.textContent = t('emptyTitle');
+      el.emptyHint.textContent = t('emptyHint', { key: newSessionKeyLabel() });
+    }
+  }
+
+  // ------------------------------------------------------------- timeline
+  function setTimelineOpen(open) {
+    timelineOpen = !!open;
+    el.timeline.dataset.open = timelineOpen ? "true" : "false";
+    el.timelineToggle.setAttribute("aria-expanded", timelineOpen ? "true" : "false");
+    storeSet(STORE_TIMELINE, timelineOpen ? "1" : "0");
+    scheduleActiveFit();
+  }
+
+  function statusIcon(status) {
+    if (status === "running") return PATH.spin;
+    if (status === "ok") return PATH.check;
+    if (status === "failed") return PATH.x;
+    return PATH.dash;
+  }
+
+  function statusLabel(status) {
+    if (status === "running") return t('tlRunning');
+    if (status === "ok") return t('tlOk');
+    if (status === "failed") return t('tlFailed');
+    return t('tlCancelled');
+  }
+
+  // Failed and cancelled rows already carry the status word in their own
+  // column, so the text column only names the tool and the error code.
+  function timelineText(entry, info) {
+    if (info.status === "failed" || info.status === "cancelled") {
+      return Activity.toolLabel(entry.tool, locale() !== "en") + (info.detail ? " \u00b7 " + info.detail : "");
+    }
+    return info.text;
+  }
+
+  function renderTimeline() {
+    var counts = timeline.counts();
+    el.timelineCount.textContent = counts.active > 0 ? t('timelineActive', { n: counts.active }) : String(counts.total);
+    el.timelineEmpty.textContent = counts.total === 0 ? t('timelineEmpty') : "";
+    var active = document.activeElement;
+    var keepKey = active && el.timelineList.contains(active) ? active.dataset.key : null;
+    el.timelineList.textContent = "";
+    var entries = timeline.entries().reverse();
+    for (var i = 0; i < entries.length; i += 1) {
+      var entry = entries[i];
+      var info = Activity.describe(entry, locale());
+      var gone = entry.sessionId && !workerSessionById(entry.sessionId);
+      var li = node("li");
+      var row = node("button", "tl-row");
+      row.type = "button";
+      row.dataset.key = entry.key;
+      row.dataset.sessionId = entry.sessionId || "";
+      row.dataset.status = info.status;
+      row.tabIndex = i === 0 ? 0 : -1;
+      if (entry.sessionId && entry.sessionId === highlightedId) row.dataset.highlight = "true";
+      var st = node("span", "tl-status");
+      st.appendChild(icon(statusIcon(info.status)));
+      st.appendChild(document.createTextNode(statusLabel(info.status)));
+      var who = "";
+      if (entry.sessionId) {
+        var target = workerSessionById(entry.sessionId);
+        who = target ? displayName(target) : t('sessionGone');
+      }
+      row.appendChild(node("span", "tl-time", timeText(entry.ts)));
+      row.appendChild(st);
+      row.appendChild(node("span", "tl-text", timelineText(entry, info)));
+      row.appendChild(node("span", "tl-session", who));
+      row.title = info.text + (who ? " \u00b7 " + who : "");
+      if (gone) row.dataset.gone = "true";
+      li.appendChild(row);
+      el.timelineList.appendChild(li);
+    }
+    if (keepKey) {
+      var again = el.timelineList.querySelectorAll(".tl-row");
+      for (var j = 0; j < again.length; j += 1) {
+        if (again[j].dataset.key === keepKey) again[j].focus();
+      }
+    }
+  }
+
+  function highlightSession(sessionId) {
+    if (!sessionId) return;
+    var session = workerSessionById(sessionId);
+    if (!session) {
+      announce(t('sessionGone'));
+      return;
+    }
+    highlightedId = sessionId;
+    if (highlightTimer) window.clearTimeout(highlightTimer);
+    highlightTimer = window.setTimeout(function () {
+      highlightTimer = null;
+      highlightedId = "";
+      renderSidebar();
+      renderTimeline();
+    }, 4000);
+    renderSidebar();
+    renderTimeline();
+    var row = rowEl(session.key);
+    if (row && row.scrollIntoView) row.scrollIntoView({ block: "nearest" });
+    announce(t('liveHighlight', { name: displayName(session) }));
+    if (isNarrow()) openSession(session.key);
+  }
+
+  el.timelineToggle.addEventListener("click", function () {
+    setTimelineOpen(!timelineOpen);
+  });
+
+  el.timelineList.addEventListener("click", function (event) {
+    var row = event.target.closest ? event.target.closest(".tl-row") : null;
+    if (row) highlightSession(row.dataset.sessionId);
+  });
+
+  el.timelineList.addEventListener("keydown", function (event) {
+    var rows = el.timelineList.querySelectorAll(".tl-row");
+    var current = event.target.closest ? event.target.closest(".tl-row") : null;
+    if (!current || !rows.length) return;
+    var index = Array.prototype.indexOf.call(rows, current);
+    var next = -1;
+    if (event.key === "ArrowDown") next = Math.min(rows.length - 1, index + 1);
+    else if (event.key === "ArrowUp") next = Math.max(0, index - 1);
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = rows.length - 1;
+    else if (event.key === "Escape") {
+      event.preventDefault();
+      focusTerminal();
+      return;
+    }
+    if (next < 0) return;
+    event.preventDefault();
+    for (var i = 0; i < rows.length; i += 1) rows[i].tabIndex = i === next ? 0 : -1;
+    rows[next].focus();
+  });
+
+  // ------------------------------------------------------------ status bar
+  function connState() {
+    if (listState === "failed") return "stale";
+    if (listState === "loading") return "connecting";
+    var session = activeSession();
+    if (session && sessionState(session) === "reconnecting") return "reconnecting";
+    if (activityState === "reconnecting") return "reconnecting";
+    return activityState === "live" ? "live" : "connecting";
+  }
+
+  var CONN_KEYS = {
+    live: "connLive",
+    reconnecting: "connReconnecting",
+    stale: "connStale",
+    connecting: "connConnecting"
+  };
+
+  function renderStatusbar() {
+    var state = connState();
+    el.conn.dataset.state = state;
+    el.connText.textContent = t(CONN_KEYS[state]);
+    el.statusCount.textContent = t('counts', { n: sessions.length, m: sessionsOf("worker").length });
+    el.statusTime.textContent = lastUpdate ? t('updatedAt', { time: timeText(lastUpdate) }) : t('noUpdate');
+  }
+
+  function render() {
+    renderSidebar();
+    renderInfobar();
+    renderBanner();
+    renderEmpty();
+    renderTimeline();
+    renderStatusbar();
+  }
+
+  // ----------------------------------------------------- PTY session engine
   function sendJson(session, payload) {
     if (!session.socket || session.socket.readyState !== WebSocket.OPEN) {
       return false;
@@ -561,14 +1027,14 @@
     return sendJson(session, {
       type: "resize",
       cols: session.lastSize.cols,
-      rows: session.lastSize.rows,
+      rows: session.lastSize.rows
     });
   }
 
   function setSizeNotice(session, visible) {
     var notice = session.sizeNoticeEl;
     if (!notice) return;
-    notice.textContent = visible ? messages().sizeTooSmall : "";
+    notice.textContent = visible ? t('sizeTooSmall') : "";
     notice.hidden = !visible;
   }
 
@@ -578,36 +1044,30 @@
     if (!screen) return null;
     var rect = screen.getBoundingClientRect();
     if (TerminalGeometry && typeof TerminalGeometry.cellSizeFromScreen === "function") {
-      var size = TerminalGeometry.cellSizeFromScreen(
+      return TerminalGeometry.cellSizeFromScreen(
         rect.width,
         rect.height,
         session.term.cols,
         session.term.rows
       );
-      return size;
     }
     if (rect.width <= 0 || rect.height <= 0) return null;
     if (!(session.term.cols > 0) || !(session.term.rows > 0)) return null;
     return {
       width: rect.width / session.term.cols,
-      height: rect.height / session.term.rows,
+      height: rect.height / session.term.rows
     };
   }
 
   function isFollowingBottom(session) {
     try {
       var buffer =
-        session.term &&
-        session.term.buffer &&
-        session.term.buffer.active;
+        session.term && session.term.buffer && session.term.buffer.active;
       if (!buffer) return true;
       if (TerminalGeometry && typeof TerminalGeometry.isViewportFollowingBottom === "function") {
         return TerminalGeometry.isViewportFollowingBottom(buffer);
       }
-      if (
-        typeof buffer.viewportY !== "number" ||
-        typeof buffer.baseY !== "number"
-      ) {
+      if (typeof buffer.viewportY !== "number" || typeof buffer.baseY !== "number") {
         return true;
       }
       return buffer.viewportY >= buffer.baseY;
@@ -618,21 +1078,18 @@
 
   function fitSession(session) {
     if (!session || session.disposed) return false;
-    if (session.key !== activeSessionId) return false;
+    if (session.key !== activeKey) return false;
     var fitEl = session.fitEl;
     if (!fitEl || !session.paneEl || session.paneEl.style.display === "none") {
       return false;
     }
     if (document.visibilityState === "hidden") return false;
-    // Hidden host containers (for example a keep-alive iframe in a closed
-    // AppPane tab) report a zero box; leave the session untouched until both
-    // axes are measurable so FitAddon cannot propose a one-sided grid.
+    // A hidden host container reports a zero box; leave the session untouched
+    // until both axes are measurable so FitAddon cannot propose a one-sided grid.
     if (fitEl.clientWidth <= 0 || fitEl.clientHeight <= 0) return false;
     var cell = measureCellSize(session);
     var fits =
-      !cell ||
-      !TerminalGeometry ||
-      typeof TerminalGeometry.canFitGrid !== "function"
+      !cell || !TerminalGeometry || typeof TerminalGeometry.canFitGrid !== "function"
         ? true
         : TerminalGeometry.canFitGrid(
             fitEl.clientWidth,
@@ -653,7 +1110,6 @@
     try {
       session.fitAddon.fit();
     } catch (error) {
-      // The iframe may be hidden; fit again once it becomes visible.
       return false;
     }
     if (
@@ -698,20 +1154,39 @@
     });
   }
 
-  function selectSession(key) {
-    var target = sessionById(key);
+  function scheduleActiveFit() {
+    var session = activeSession();
+    if (session) scheduleFit(session);
+  }
+
+  function focusTerminal() {
+    var session = activeSession();
+    if (session && session.term && session.alive) session.term.focus();
+  }
+
+  function selectSession(key, focusIt) {
+    var target = sessionByKey(key);
     if (!target) return;
-    activeSessionId = key;
+    var changed = activeKey !== key;
+    activeKey = key;
     for (var i = 0; i < sessions.length; i += 1) {
-      sessions[i].paneEl.style.display =
-        sessions[i].key === key ? "flex" : "none";
+      sessions[i].paneEl.style.display = sessions[i].key === key ? "flex" : "none";
     }
-    renderTabs();
-    renderStatus();
+    if (changed) closeFind();
+    render();
     scheduleFit(target, function () {
-      if (activeSessionId !== key || target.disposed) return;
-      if (target.term && target.alive) target.term.focus();
+      if (activeKey !== key || target.disposed) return;
+      if (focusIt !== false && target.term && target.alive && !overlayOpen()) {
+        target.term.focus();
+      }
     });
+  }
+
+  function openSession(key) {
+    userInteracted = true;
+    selectSession(key, true);
+    if (isNarrow() && el.app.dataset.sidebar === "open") setSidebarOpen(false);
+    focusTerminal();
   }
 
   function scheduleReconnect(session) {
@@ -730,6 +1205,22 @@
     }, 800);
   }
 
+  function setConnectionStatus(session, key) {
+    var before = session.statusKey;
+    session.statusKey = key;
+    if (before !== key) {
+      var bad = function (k) {
+        return k === "disconnected" || k === "connectionError" || k === "connectionFailed";
+      };
+      if (bad(key) && !bad(before)) {
+        announce(t('liveDisconnected', { name: displayName(session) }));
+      } else if (!key && bad(before)) {
+        announce(t('liveReconnected', { name: displayName(session) }));
+      }
+    }
+    render();
+  }
+
   function markExited(session, writeBanner) {
     if (session.exited) return;
     session.exited = true;
@@ -739,13 +1230,11 @@
       session.reconnectTimer = null;
     }
     if (writeBanner && session.term) {
-      session.term.write(
-        "\r\n\x1b[90m" + messages().exitedBanner + "\x1b[0m\r\n"
-      );
+      session.term.write("\r\n\x1b[90m" + t('exitedBanner') + "\x1b[0m\r\n");
     }
-    setConnectionStatus(session, null);
-    if (activeSessionId === session.key) renderStatus();
-    renderTabs();
+    session.statusKey = null;
+    announce(t('liveExited', { name: displayName(session) }));
+    render();
   }
 
   function connectSession(session) {
@@ -779,10 +1268,12 @@
       session.needsSizeSync = true;
       scheduleFit(session, function () {
         if (
-          activeSessionId === session.key &&
+          activeKey === session.key &&
           session.term &&
           session.alive &&
-          session.paneEl.style.display !== "none"
+          session.paneEl.style.display !== "none" &&
+          !overlayOpen() &&
+          !isTypingElsewhere()
         ) {
           session.term.focus();
         }
@@ -800,8 +1291,8 @@
       if (!message || typeof message.type !== "string") return;
       if (message.type === "raw_snapshot") {
         if (session.firstSnapshot) {
-          // The snapshot replays the full retained raw buffer; clear any
-          // previous connection's screen so reconnect never duplicates it.
+          // The snapshot replays the full retained raw buffer; clear any previous
+          // connection's screen so a reconnect never duplicates it.
           session.term.reset();
           session.firstSnapshot = false;
         }
@@ -832,8 +1323,8 @@
       session.connectFailures = (session.connectFailures || 0) + 1;
       setConnectionStatus(session, "disconnected");
       if (session.connectFailures >= 2) {
-        // The target may have been closed by the user or a worker; refresh
-        // the authoritative list instead of reconnecting forever.
+        // The target may have been closed by the user or a worker; refresh the
+        // authoritative list instead of reconnecting forever.
         scheduleRefresh();
       }
       scheduleReconnect(session);
@@ -847,45 +1338,62 @@
     };
   }
 
+  function reconnectSession(session) {
+    if (!session || !session.alive || session.exited) return;
+    if (session.reconnectTimer) {
+      window.clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+    var old = session.socket;
+    session.socket = null;
+    if (old) {
+      try {
+        old.close();
+      } catch (error) {
+        // ignore
+      }
+    }
+    connectSession(session);
+  }
+
+  function reconnectActive() {
+    reconnectSession(activeSession());
+  }
+
+  function applyTermOptions(session) {
+    if (!session.term) return;
+    session.term.options.theme = buildXtermTheme();
+    session.term.options.fontFamily = termFontFamily();
+    var size = termFontSize();
+    if (session.term.options.fontSize !== size) session.term.options.fontSize = size;
+  }
+
   function createSession(info, activate) {
     var key = sessionKey(info.owner, info.id);
-    if (sessionById(key)) return sessionById(key);
-    var pane = document.createElement("div");
-    pane.className = "terminal-pane";
+    if (sessionByKey(key)) return sessionByKey(key);
+    var pane = node("div", "pane");
     pane.dataset.sessionId = info.id;
     pane.dataset.owner = info.owner;
-    pane.setAttribute("role", "tabpanel");
+    pane.setAttribute("role", "region");
     pane.style.display = "none";
-    if (info.owner === "worker") {
-      var hint = document.createElement("div");
-      hint.className = "terminal-shared-hint";
-      hint.textContent = messages().sharedHint;
-      pane.appendChild(hint);
-    }
-    var hostEl = document.createElement("div");
-    hostEl.className = "terminal-host";
-    var fitEl = document.createElement("div");
-    fitEl.className = "terminal-fit";
-    var sizeNoticeEl = document.createElement("div");
-    sizeNoticeEl.className = "terminal-size-notice";
+    var hostEl = node("div", "host");
+    var fitEl = node("div", "fit");
+    var sizeNoticeEl = node("div", "size-notice");
     sizeNoticeEl.setAttribute("role", "status");
     sizeNoticeEl.hidden = true;
     hostEl.appendChild(fitEl);
     hostEl.appendChild(sizeNoticeEl);
     pane.appendChild(hostEl);
-    panesEl.appendChild(pane);
+    el.panes.appendChild(pane);
 
-    var initialFontSize =
-      hostSettings && hostSettings.fontSize ? hostSettings.fontSize : 13;
     var term = new Terminal({
       cursorBlink: true,
       convertEol: false,
-      fontFamily:
-        '"Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", monospace',
-      fontSize: initialFontSize,
+      fontFamily: termFontFamily(),
+      fontSize: termFontSize(),
       lineHeight: 1.15,
       scrollback: 5000,
-      theme: xtermTheme(currentSkin),
+      theme: buildXtermTheme()
     });
     var fitAddon = new FitAddon.FitAddon();
     term.loadAddon(fitAddon);
@@ -895,6 +1403,8 @@
       id: info.id,
       owner: info.owner,
       name: info.name || "shell",
+      cwd: info.cwd || "",
+      exitCode: typeof info.exitCode === "number" ? info.exitCode : null,
       alive: info.alive !== false,
       totalLines: info.totalLines || 0,
       paneEl: pane,
@@ -905,7 +1415,6 @@
       socket: null,
       reconnectTimer: null,
       statusKey: null,
-      activity: null,
       lastSize: { cols: term.cols, rows: term.rows },
       needsSizeSync: false,
       firstSnapshot: true,
@@ -916,12 +1425,9 @@
       disposed: false,
       resizeFrame: null,
       fitCallbacks: [],
-      resizeObserver: null,
+      resizeObserver: null
     };
-    if (pendingWorkerActivity[info.id]) {
-      session.activity = pendingWorkerActivity[info.id];
-      delete pendingWorkerActivity[info.id];
-    }
+    pane.setAttribute("aria-label", displayName(session));
     sessions.push(session);
 
     term.open(fitEl);
@@ -932,23 +1438,29 @@
       session.resizeObserver.observe(fitEl);
     }
 
+    term.attachCustomKeyEventHandler(function (event) {
+      if (event.type !== "keydown") return true;
+      var action = Interaction.matchShortcut(event, isMac);
+      if (!action) return true;
+      // The document-level capture listener already ran the action; this hook
+      // only keeps the listed combinations away from the PTY.
+      return false;
+    });
+
     term.onData(function (data) {
       if (!session.alive) return;
       sendJson(session, { type: "input", data: data });
     });
 
     term.onResize(function (size) {
-      if (
-        size.cols === session.lastSize.cols &&
-        size.rows === session.lastSize.rows
-      ) {
+      if (size.cols === session.lastSize.cols && size.rows === session.lastSize.rows) {
         return;
       }
       if (sendResize(session)) session.needsSizeSync = false;
     });
 
-    renderTabs();
     if (activate !== false) selectSession(key);
+    else render();
     connectSession(session);
     return session;
   }
@@ -963,16 +1475,13 @@
           "?owner=" +
           encodeURIComponent(session.owner) +
           ptyAccessQuery(),
-        {
-          method: "DELETE",
-          keepalive: true,
-        }
+        { method: "DELETE", keepalive: true }
       )
         .then(function () {
           scheduleRefresh(0);
         })
         .catch(function () {
-          // The app may already be stopping; refresh shows real state.
+          // The app may already be stopping; the refresh shows the real state.
           scheduleRefresh(0);
         });
     } catch (error) {
@@ -1021,88 +1530,49 @@
   function removeSession(session, deleteRemote) {
     var index = sessions.indexOf(session);
     if (index === -1) return;
-    var wasActive = activeSessionId === session.key;
+    var wasActive = activeKey === session.key;
     var neighbor = sessions[index - 1] || sessions[index + 1] || null;
     sessions.splice(index, 1);
     disposeSession(session);
     if (deleteRemote) deletePtySession(session);
     if (wasActive) {
-      activeSessionId = null;
-      if (neighbor && !neighbor.disposed) {
-        selectSession(neighbor.key);
-      } else {
-        renderTabs();
-        renderStatus();
-      }
+      activeKey = null;
+      if (neighbor && !neighbor.disposed) selectSession(neighbor.key, false);
+      else render();
     } else {
-      renderTabs();
-      renderStatus();
+      render();
     }
   }
 
   function closeSessionByUser(key) {
-    var session = sessionById(key);
+    var session = sessionByKey(key);
     if (!session) return;
-    // Invalidate any in-flight list response so it cannot resurrect this tab.
+    // Invalidate any in-flight list response so it cannot resurrect this session.
     listEpoch += 1;
     removeSession(session, true);
-    if (sessions.length === 0) {
-      ensureUserTab();
-    }
+    if (sessions.length === 0) ensureUserTab();
   }
 
-  function removePendingUserPane() {
-    if (pendingPaneEl && pendingPaneEl.parentNode) {
-      pendingPaneEl.parentNode.removeChild(pendingPaneEl);
-    }
-    pendingPaneEl = null;
-  }
-
-  function showPendingUserTab() {
-    if (!activeSessionId) {
-      activeBeforePendingKey = null;
-    } else if (sessionById(activeSessionId)) {
-      activeBeforePendingKey = activeSessionId;
-    }
-    if (!pendingPaneEl) {
-      pendingPaneEl = document.createElement("div");
-      pendingPaneEl.className = "terminal-pane terminal-pane-pending";
-      pendingPaneEl.dataset.pending = "true";
-      panesEl.appendChild(pendingPaneEl);
-    }
-    pendingPaneEl.style.display = "flex";
-    for (var i = 0; i < sessions.length; i += 1) {
-      sessions[i].paneEl.style.display = "none";
-    }
-    activeSessionId = null;
-    renderTabs();
-    renderStatus();
-  }
-
+  // ----------------------------------------------- creating private sessions
   function failPendingUser(requestFailed) {
     creatingUser = false;
     pendingUserPostSettled = false;
     pendingSelectSessionId = null;
-    removePendingUserPane();
     var restoreKey = null;
-    if (activeBeforePendingKey && sessionById(activeBeforePendingKey)) {
+    if (activeBeforePendingKey && sessionByKey(activeBeforePendingKey)) {
       restoreKey = activeBeforePendingKey;
     } else if (sessions.length > 0) {
       restoreKey = sessions[sessions.length - 1].key;
     }
     activeBeforePendingKey = null;
-    if (restoreKey) {
-      selectSession(restoreKey);
-    } else {
-      renderTabs();
-      renderStatus();
-    }
+    if (restoreKey) selectSession(restoreKey, false);
+    else render();
     if (requestFailed) {
-      statusText.textContent = messages().connectionFailed;
-      statusText.title = messages().connectionFailed;
-      statusText.scrollLeft = 0;
-      status.hidden = false;
-      reconnectButton.hidden = true;
+      listState = sessions.length ? listState : "failed";
+      announce(t('connectionFailed'));
+      el.bannerText.textContent = t('connectionFailed');
+      el.banner.hidden = false;
+      el.btnReconnect.hidden = true;
     }
   }
 
@@ -1115,15 +1585,13 @@
     creatingUser = true;
     pendingUserPostSettled = false;
     pendingSelectSessionId = null;
-    showPendingUserTab();
+    activeBeforePendingKey = activeKey && sessionByKey(activeKey) ? activeKey : null;
+    render();
     fetch(
       appBasePath() +
         "/pty/sessions" +
         (ptyAccess ? "?ptyAccess=" + encodeURIComponent(ptyAccess) : ""),
-      {
-        method: "POST",
-        cache: "no-store",
-      }
+      { method: "POST", cache: "no-store" }
     )
       .then(function (response) {
         return response.ok ? response.json() : null;
@@ -1135,7 +1603,7 @@
           // Merge the optimistic slot only after the server confirms it.
           scheduleRefresh(0);
         } else {
-          failPendingUser(false);
+          failPendingUser(true);
         }
       })
       .catch(function () {
@@ -1154,6 +1622,7 @@
     createUserSessionRequest();
   }
 
+  // ------------------------------------------------------ authoritative list
   function scheduleRefresh(delay) {
     if (refreshTimer) return;
     var wait = typeof delay === "number" ? delay : 30;
@@ -1167,42 +1636,38 @@
     if (!appRoot) return Promise.resolve();
     var seq = ++listRequestSeq;
     var epoch = listEpoch;
-    return fetch(
-      appBasePath() + "/pty/sessions?view=all" + ptyAccessQuery(),
-      {
-        cache: "no-store",
-      }
-    )
+    return fetch(appBasePath() + "/pty/sessions?view=all" + ptyAccessQuery(), {
+      cache: "no-store"
+    })
       .then(function (response) {
         return response.ok ? response.json() : null;
       })
       .then(function (payload) {
-        if (!payload || !Array.isArray(payload.sessions)) return;
+        if (!payload || !Array.isArray(payload.sessions)) {
+          listState = sessions.length || listState === "ready" ? (listState === "ready" ? "failed" : listState) : "failed";
+          render();
+          return;
+        }
         if (epoch !== listEpoch || seq < appliedListSeq) return;
         appliedListSeq = seq;
+        listState = "ready";
+        lastUpdate = Date.now();
         if (creatingUser && pendingUserPostSettled) {
-          var listedCreatedSession = false;
-          if (pendingSelectSessionId) {
-            for (var i = 0; i < payload.sessions.length; i += 1) {
-              var raw = payload.sessions[i];
-              if (
-                raw &&
-                raw.owner === "user" &&
-                raw.id === pendingSelectSessionId
-              ) {
-                listedCreatedSession = true;
-                break;
-              }
+          var listed = false;
+          for (var i = 0; i < payload.sessions.length; i += 1) {
+            var raw = payload.sessions[i];
+            if (raw && raw.owner === "user" && raw.id === pendingSelectSessionId) {
+              listed = true;
+              break;
             }
           }
-          if (listedCreatedSession) {
+          if (listed) {
             creatingUser = false;
             pendingUserPostSettled = false;
             activeBeforePendingKey = null;
-            removePendingUserPane();
           } else {
             // A refresh started before the POST may race it; keep the pending
-            // tab and poll again instead of spawning a duplicate session.
+            // slot and poll again instead of spawning a duplicate session.
             applySessionList(payload.sessions);
             scheduleRefresh(0);
             initialLoadDone = true;
@@ -1214,16 +1679,16 @@
         initialLoadDone = true;
       })
       .catch(function () {
-        if (creatingUser && pendingUserPostSettled) {
-          failPendingUser(false);
-        }
+        if (creatingUser && pendingUserPostSettled) failPendingUser(false);
+        if (listState !== "loading") listState = "failed";
+        else if (!sessions.length) listState = "failed";
+        render();
       });
   }
 
   function applySessionList(incoming) {
-    var seenKeys = {};
     var orderedKeys = [];
-    var infos = [];
+    var seenKeys = {};
     var incomingByKey = {};
     for (var i = 0; i < incoming.length; i += 1) {
       var raw = incoming[i];
@@ -1234,40 +1699,37 @@
       if (seenKeys[key]) continue;
       seenKeys[key] = true;
       orderedKeys.push(key);
-      var info = {
+      incomingByKey[key] = {
         id: raw.id,
         owner: owner,
         name: typeof raw.name === "string" && raw.name ? raw.name : "shell",
+        cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+        exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null,
         alive: raw.alive !== false,
-        totalLines: typeof raw.totalLines === "number" ? raw.totalLines : 0,
+        totalLines: typeof raw.totalLines === "number" ? raw.totalLines : 0
       };
-      infos.push(info);
-      incomingByKey[key] = info;
     }
 
     // Update existing sessions in place (keeping xterm + WS alive) and remove
     // ones the authoritative list no longer contains.
     var existingByKey = {};
-    for (var j = 0; j < sessions.length; j += 1) {
-      existingByKey[sessions[j].key] = sessions[j];
-    }
-    var nextSessions = [];
+    for (var j = 0; j < sessions.length; j += 1) existingByKey[sessions[j].key] = sessions[j];
+    var next = [];
     for (var k = 0; k < orderedKeys.length; k += 1) {
       var nextKey = orderedKeys[k];
       var found = existingByKey[nextKey];
-      var incomingInfo = incomingByKey[nextKey];
+      var info = incomingByKey[nextKey];
       if (found) {
-        found.name = incomingInfo.name;
-        found.totalLines = incomingInfo.totalLines;
-        if (incomingInfo.alive === false && found.alive) {
-          markExited(found, !found.exited);
-        }
-        found.alive = incomingInfo.alive && !found.exited;
-        nextSessions.push(found);
+        found.name = info.name;
+        if (info.cwd) found.cwd = info.cwd;
+        if (info.exitCode !== null) found.exitCode = info.exitCode;
+        found.totalLines = info.totalLines;
+        if (info.alive === false && found.alive) markExited(found, !found.exited);
+        found.alive = info.alive && !found.exited;
+        next.push(found);
         delete existingByKey[nextKey];
       } else {
-        var created = createSession(incomingInfo, false);
-        nextSessions.push(created);
+        next.push(createSession(info, false));
       }
     }
     for (var orphanKey in existingByKey) {
@@ -1277,153 +1739,99 @@
     }
     // Preserve server creation order while keeping existing session objects.
     sessions.length = 0;
-    for (var s = 0; s < nextSessions.length; s += 1) {
-      if (!nextSessions[s].disposed) sessions.push(nextSessions[s]);
+    for (var s = 0; s < next.length; s += 1) {
+      if (!next[s].disposed) sessions.push(next[s]);
     }
-
-    if (creatingUser) {
-      // A pending user tab owns the selection while its POST is in flight.
-      activeSessionId = null;
-      for (var p = 0; p < sessions.length; p += 1) {
-        sessions[p].paneEl.style.display = "none";
-      }
-      if (pendingPaneEl) pendingPaneEl.style.display = "flex";
-      renderTabs();
-      renderStatus();
-      return;
+    for (var p = 0; p < sessions.length; p += 1) {
+      sessions[p].paneEl.setAttribute("aria-label", displayName(sessions[p]));
     }
 
     if (sessions.length === 0) {
-      activeSessionId = null;
-      renderTabs();
-      renderStatus();
+      activeKey = null;
+      render();
       return;
     }
 
-    // Drop pending live selection if the target disappeared.
-    if (pendingLiveSelectKey && !sessionById(pendingLiveSelectKey)) {
-      pendingLiveSelectKey = null;
-    }
-    if (pendingInitialTargetKey && !sessionById(pendingInitialTargetKey)) {
-      pendingInitialTargetKey = null;
-    }
+    if (pendingLiveSelectKey && !sessionByKey(pendingLiveSelectKey)) pendingLiveSelectKey = null;
+    if (pendingInitialTargetKey && !sessionByKey(pendingInitialTargetKey)) pendingInitialTargetKey = null;
 
     var desiredKey = null;
     if (pendingSelectSessionId) {
       var createdKey = sessionKey("user", pendingSelectSessionId);
       pendingSelectSessionId = null;
-      if (sessionById(createdKey)) desiredKey = createdKey;
+      if (sessionByKey(createdKey)) desiredKey = createdKey;
     }
-    if (!desiredKey && pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
+    if (!desiredKey && pendingLiveSelectKey && sessionByKey(pendingLiveSelectKey)) {
       desiredKey = pendingLiveSelectKey;
       pendingLiveSelectKey = null;
     } else if (
       !desiredKey &&
       !userInteracted &&
       pendingInitialTargetKey &&
-      sessionById(pendingInitialTargetKey)
+      sessionByKey(pendingInitialTargetKey)
     ) {
       desiredKey = pendingInitialTargetKey;
-    } else if (
-      !desiredKey &&
-      (!activeSessionId || !sessionById(activeSessionId))
-    ) {
+    } else if (!desiredKey && (!activeKey || !sessionByKey(activeKey))) {
       desiredKey = sessions[0].key;
     }
     if (desiredKey) {
-      selectSession(desiredKey);
+      selectSession(desiredKey, desiredKey !== pendingLiveSelectKey);
     } else {
-      renderTabs();
-      renderStatus();
+      render();
       var active = activeSession();
       if (active) scheduleFit(active);
     }
   }
 
-  function recordActivitySeen(id) {
-    if (!id) return false;
-    if (activitySeen[id]) return true;
-    activitySeen[id] = true;
-    activitySeenCount += 1;
-    if (activitySeenCount > 512) {
-      activitySeen = {};
-      activitySeen[id] = true;
-      activitySeenCount = 1;
+  // ---------------------------------------------------------- activity feed
+  // Worker activity arrives over the app's activity SSE. Only whitelisted
+  // metadata is kept (see activity.js); terminal text and private sessions
+  // never reach this path.
+  function ingestActivity(event, eventId, isReplay) {
+    var result = timeline.ingest(event, eventId);
+    if (result.duplicate || !result.entry) return;
+    var entry = result.entry;
+    var sid = entry.sessionId;
+    if (
+      (entry.phase === "started" || entry.phase === "succeeded") &&
+      (entry.tool === "create" || entry.tool === "write") &&
+      sid
+    ) {
+      var targetKey = sessionKey("worker", sid);
+      if (!isReplay) pendingLiveSelectKey = targetKey;
+      else if (!pendingInitialTargetKey) pendingInitialTargetKey = targetKey;
     }
-    return false;
-  }
-
-  function handleActivityEvent(event, isReplay) {
-    if (!event || typeof event !== "object") return;
-    var phase = event.phase;
-    var tool = event.tool || "";
-    var detail = event.detail || {};
-    var workerSessionId =
-      typeof detail.sessionId === "string" && detail.sessionId
-        ? detail.sessionId
-        : null;
-    var targetKey = workerSessionId
-      ? sessionKey("worker", workerSessionId)
-      : null;
-
-    if (phase === "started" || phase === "succeeded" || phase === "failed" || phase === "cancelled") {
-      if (
-        (phase === "started" || phase === "succeeded") &&
-        (tool === "create" || tool === "write") &&
-        targetKey
-      ) {
-        if (!isReplay) {
-          pendingLiveSelectKey = targetKey;
-        } else if (!pendingInitialTargetKey) {
-          pendingInitialTargetKey = targetKey;
-        }
-      }
-      if (phase === "started") {
-        var target = workerSessionById(workerSessionId);
-        if (target) {
-          setSessionActivity(target, event);
-        } else if (workerSessionId) {
-          pendingWorkerActivity[workerSessionId] = event;
-          scheduleRefresh();
-        } else if (tool === "create" || tool === "list") {
-          setSessionActivity(null, event);
-        }
-      } else {
-        var session = workerSessionById(workerSessionId);
-        if (session) {
-          setSessionActivity(session, event);
-        } else if (workerSessionId) {
-          pendingWorkerActivity[workerSessionId] = event;
-        } else {
-          setSessionActivity(null, event);
-        }
-        scheduleRefresh();
-      }
-      if (tool === "read" || tool === "write") {
-        var readSession = workerSessionById(workerSessionId);
-        if (readSession) renderStatus();
-      }
+    if (entry.phase !== "started") scheduleRefresh();
+    else if (sid && !workerSessionById(sid)) scheduleRefresh();
+    if (result.changed && !isReplay) {
+      announce(t('liveWorker', { text: Activity.describe(entry, locale()).text }));
     }
-
-    if (!isReplay && pendingLiveSelectKey && sessionById(pendingLiveSelectKey)) {
+    renderTimeline();
+    renderStatusbar();
+    if (!isReplay && pendingLiveSelectKey && sessionByKey(pendingLiveSelectKey)) {
       userInteracted = true;
-      selectSession(pendingLiveSelectKey);
+      var live = pendingLiveSelectKey;
       pendingLiveSelectKey = null;
+      // Switch to the worker's session without pulling keyboard focus into it.
+      selectSession(live, false);
     }
     if (
       isReplay &&
       !userInteracted &&
       initialLoadDone &&
       pendingInitialTargetKey &&
-      sessionById(pendingInitialTargetKey)
+      sessionByKey(pendingInitialTargetKey)
     ) {
-      selectSession(pendingInitialTargetKey);
+      selectSession(pendingInitialTargetKey, false);
     }
   }
 
   function handleSnapshot(data) {
     if (!data || typeof data !== "object") return;
     if (typeof data.generation === "number") {
+      if (activityGeneration !== null && activityGeneration !== data.generation) {
+        timeline.clear();
+      }
       activityGeneration = data.generation;
     }
     var events = Array.isArray(data.events) ? data.events : [];
@@ -1436,21 +1844,20 @@
         typeof data.generation === "number" && seq !== null
           ? data.generation + ":" + seq
           : null;
-      if (recordActivitySeen(id)) continue;
-      handleActivityEvent(item, true);
+      ingestActivity(item, id, true);
+      var sid = item.detail && typeof item.detail.sessionId === "string" ? item.detail.sessionId : "";
       if (
         (item.phase === "succeeded" || item.phase === "started") &&
         (item.tool === "create" || item.tool === "write") &&
-        item.detail &&
-        typeof item.detail.sessionId === "string"
+        sid
       ) {
-        snapshotTarget = sessionKey("worker", item.detail.sessionId);
+        snapshotTarget = sessionKey("worker", sid);
       }
     }
     if (snapshotTarget) {
       pendingInitialTargetKey = snapshotTarget;
-      if (!userInteracted && initialLoadDone && sessionById(snapshotTarget)) {
-        selectSession(snapshotTarget);
+      if (!userInteracted && initialLoadDone && sessionByKey(snapshotTarget)) {
+        selectSession(snapshotTarget, false);
       }
     }
   }
@@ -1460,6 +1867,14 @@
     activitySource = new EventSource(appBasePath() + "/host/activity/events");
     activitySource.onopen = function () {
       activityConnectedAt = Date.now();
+      if (activityState === "reconnecting") announce(t('liveActivityUp'));
+      activityState = "live";
+      renderStatusbar();
+    };
+    activitySource.onerror = function () {
+      if (activityState !== "reconnecting") announce(t('liveActivityDown'));
+      activityState = "reconnecting";
+      renderStatusbar();
     };
     activitySource.addEventListener("snapshot", function (event) {
       try {
@@ -1476,51 +1891,418 @@
         return;
       }
       if (!data || typeof data !== "object") return;
-      var id = event.lastEventId || "";
-      if (recordActivitySeen(id)) return;
       var connectedAt = activityConnectedAt || 0;
       var isReplay =
-        connectedAt > 0 &&
-        typeof data.ts === "number" &&
-        data.ts < connectedAt - 250;
-      handleActivityEvent(data, isReplay);
+        connectedAt > 0 && typeof data.ts === "number" && data.ts < connectedAt - 250;
+      ingestActivity(data, event.lastEventId || "", isReplay);
     });
   }
 
-  // `view` is the validated XgrassTheme snapshot (locale, theme, palette, fontSize,
-  // colorScheme). theme.js has already updated <html> (dark class, data-palette, tokens);
-  // this re-themes xterm and re-renders localized chrome.
+  // ------------------------------------------------------------- overlays
+  function overlayOpen() {
+    return !el.palette.hidden || !el.help.hidden;
+  }
+
+  function isTypingElsewhere() {
+    var a = document.activeElement;
+    if (!a) return false;
+    if (a.tagName === "INPUT" || a.tagName === "SELECT") return true;
+    if (a.tagName === "TEXTAREA") return !a.classList.contains("xterm-helper-textarea");
+    return !!a.isContentEditable;
+  }
+
+  function typingTarget(event) {
+    var a = event.target;
+    if (!a || !a.tagName) return false;
+    return a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || !!a.isContentEditable;
+  }
+
+  function restoreFocus() {
+    var back = lastFocusBeforeOverlay;
+    lastFocusBeforeOverlay = null;
+    if (back && document.contains(back) && typeof back.focus === "function") back.focus();
+    else focusTerminal();
+  }
+
+  // --------------------------------------------------------- command palette
+  var paletteAll = [];
+  var paletteItems = [];
+  var paletteIndex = 0;
+
+  function showSidebar() {
+    if (isNarrow()) {
+      el.app.dataset.sidebar = "open";
+      el.btnSwitch.setAttribute("aria-expanded", "true");
+    }
+  }
+
+  function buildCommands() {
+    var list = [];
+    var order = visualOrder();
+    for (var i = 0; i < order.length; i += 1) {
+      (function (s) {
+        list.push({
+          label: t('cmdSwitch', { name: displayName(s) }),
+          hint: s.owner === "worker" ? t('sharedBadge') : t('privateBadge'),
+          run: function () {
+            openSession(s.key);
+          }
+        });
+      })(order[i]);
+    }
+    var current = activeSession();
+    list.push({ label: t('cmdNew'), hint: newSessionKeyLabel(), run: createUserTab });
+    if (current) {
+      list.push({
+        label: t('cmdClose'),
+        hint: "Delete",
+        run: function () {
+          showSidebar();
+          askClose(current.key);
+        }
+      });
+      list.push({
+        label: t('cmdRename'),
+        hint: "F2",
+        run: function () {
+          showSidebar();
+          startRename(current.key);
+        }
+      });
+      if (current.alive && !current.exited) {
+        list.push({ label: t('cmdReconnect'), hint: "", run: reconnectActive });
+      }
+      list.push({ label: t('cmdFind'), hint: modKey() + "F", run: openFind });
+    }
+    list.push({
+      label: t('cmdTimeline'),
+      hint: "",
+      run: function () {
+        setTimelineOpen(!timelineOpen);
+        el.timelineToggle.focus();
+      }
+    });
+    list.push({ label: t('cmdFontUp'), hint: modKey() + "+", run: function () { changeFont(1); } });
+    list.push({ label: t('cmdFontDown'), hint: modKey() + "\u2212", run: function () { changeFont(-1); } });
+    list.push({ label: t('cmdFontReset'), hint: modKey() + "0", run: function () { changeFont(0, true); } });
+    list.push({ label: t('cmdHelp'), hint: "?", run: openHelp });
+    return list;
+  }
+
+  function renderPalette() {
+    el.paletteList.textContent = "";
+    if (!paletteItems.length) {
+      el.paletteList.appendChild(node("li", "cmd-empty", t('paletteEmpty')));
+      el.paletteInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    for (var i = 0; i < paletteItems.length; i += 1) {
+      var li = node("li", "cmd");
+      li.id = "cmd-" + i;
+      li.dataset.index = String(i);
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", i === paletteIndex ? "true" : "false");
+      li.appendChild(node("span", "cmd-label", paletteItems[i].label));
+      if (paletteItems[i].hint) li.appendChild(node("kbd", "", paletteItems[i].hint));
+      el.paletteList.appendChild(li);
+    }
+    el.paletteInput.setAttribute("aria-activedescendant", "cmd-" + paletteIndex);
+    var selected = document.getElementById("cmd-" + paletteIndex);
+    if (selected && selected.scrollIntoView) selected.scrollIntoView({ block: "nearest" });
+  }
+
+  function filterPalette() {
+    paletteItems = Interaction.fuzzyFilter(paletteAll, el.paletteInput.value, function (c) {
+      return c.label;
+    });
+    paletteIndex = 0;
+    renderPalette();
+  }
+
+  function openPalette() {
+    if (!el.help.hidden) closeHelp(false);
+    if (el.palette.hidden) lastFocusBeforeOverlay = document.activeElement;
+    paletteAll = buildCommands();
+    el.palette.hidden = false;
+    el.paletteInput.value = "";
+    filterPalette();
+    el.paletteInput.focus();
+  }
+
+  function closePalette(restore) {
+    if (el.palette.hidden) return;
+    el.palette.hidden = true;
+    if (restore !== false) restoreFocus();
+  }
+
+  function runPaletteItem(index) {
+    var item = paletteItems[index];
+    if (!item) return;
+    closePalette(true);
+    item.run();
+  }
+
+  el.paletteInput.addEventListener("input", filterPalette);
+  el.paletteInput.addEventListener("keydown", function (event) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      paletteIndex = Interaction.nextMatchIndex(paletteIndex, paletteItems.length, event.key === "ArrowDown" ? 1 : -1);
+      if (paletteIndex < 0) paletteIndex = 0;
+      renderPalette();
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      runPaletteItem(paletteIndex);
+    }
+  });
+  el.paletteList.addEventListener("click", function (event) {
+    var li = event.target.closest ? event.target.closest(".cmd") : null;
+    if (li) runPaletteItem(parseInt(li.dataset.index, 10));
+  });
+  el.palette.addEventListener("mousedown", function (event) {
+    if (event.target === el.palette) closePalette(true);
+  });
+
+  // ------------------------------------------------------------ shortcut sheet
+  var HELP_LABEL = {
+    palette: "kPalette",
+    find: "kFind",
+    newSession: "kNew",
+    nextSession: "kNext",
+    prevSession: "kPrev",
+    fontUp: "kFontUp",
+    fontDown: "kFontDown",
+    fontReset: "kFontReset",
+    help: "kHelp"
+  };
+
+  function buildHelp() {
+    el.helpKeys.textContent = "";
+    for (var i = 0; i < Interaction.SHORTCUTS.length; i += 1) {
+      var item = Interaction.SHORTCUTS[i];
+      var dt = node("dt", "", t(HELP_LABEL[item.action]));
+      var dd = node("dd");
+      dd.appendChild(node("kbd", "", isMac ? item.mac : item.other));
+      el.helpKeys.appendChild(dt);
+      el.helpKeys.appendChild(dd);
+    }
+    el.helpKeys.appendChild(node("dt", "", t('kRowsLabel')));
+    el.helpKeys.appendChild(node("dd", "", t('kRows')));
+  }
+
+  function openHelp() {
+    if (!el.palette.hidden) closePalette(false);
+    if (el.help.hidden) lastFocusBeforeOverlay = document.activeElement;
+    buildHelp();
+    el.help.hidden = false;
+    el.helpClose.focus();
+  }
+
+  function closeHelp(restore) {
+    if (el.help.hidden) return;
+    el.help.hidden = true;
+    if (restore !== false) restoreFocus();
+  }
+
+  el.helpClose.addEventListener("click", function () {
+    closeHelp(true);
+  });
+  el.help.addEventListener("mousedown", function (event) {
+    if (event.target === el.help) closeHelp(true);
+  });
+
+  // --------------------------------------------------------- find in terminal
+  var findMatches = [];
+  var findIndex = -1;
+
+  function bufferLines(term) {
+    var lines = [];
+    var buffer = term.buffer && term.buffer.active;
+    if (!buffer) return lines;
+    for (var i = 0; i < buffer.length; i += 1) {
+      var line = buffer.getLine(i);
+      lines.push(line ? line.translateToString(true) : "");
+    }
+    return lines;
+  }
+
+  function showMatch(session) {
+    var term = session.term;
+    if (!term) return;
+    if (findIndex < 0 || !findMatches.length) {
+      term.clearSelection();
+      el.findCount.textContent = el.findInput.value ? t('findNone') : "";
+      return;
+    }
+    var m = findMatches[findIndex];
+    term.select(m.col, m.line, m.length);
+    term.scrollToLine(Math.max(0, m.line - Math.floor(term.rows / 2)));
+    el.findCount.textContent = findIndex + 1 + "/" + findMatches.length;
+  }
+
+  function runFind(direction) {
+    var session = activeSession();
+    if (!session || !session.term) return;
+    if (!el.findInput.value) {
+      findMatches = [];
+      findIndex = -1;
+      session.term.clearSelection();
+      el.findCount.textContent = "";
+      return;
+    }
+    findMatches = Interaction.findInLines(bufferLines(session.term), el.findInput.value);
+    if (direction === 0) findIndex = findMatches.length ? 0 : -1;
+    else findIndex = Interaction.nextMatchIndex(findIndex, findMatches.length, direction);
+    showMatch(session);
+  }
+
+  function openFind() {
+    var session = activeSession();
+    if (!session || !session.term) return;
+    var selected = session.term.hasSelection() ? session.term.getSelection() : "";
+    if (selected && selected.length <= 80 && selected.indexOf("\n") === -1) {
+      el.findInput.value = selected;
+    }
+    el.findbar.hidden = false;
+    el.findInput.focus();
+    el.findInput.select();
+    runFind(0);
+  }
+
+  function closeFind(refocus) {
+    if (el.findbar.hidden) return;
+    el.findbar.hidden = true;
+    var session = activeSession();
+    if (session && session.term) session.term.clearSelection();
+    el.findCount.textContent = "";
+    findMatches = [];
+    findIndex = -1;
+    if (refocus) focusTerminal();
+  }
+
+  el.findInput.addEventListener("input", function () {
+    runFind(0);
+  });
+  el.findInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      runFind(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeFind(true);
+    }
+  });
+  el.findNext.addEventListener("click", function () {
+    runFind(1);
+  });
+  el.findPrev.addEventListener("click", function () {
+    runFind(-1);
+  });
+  el.findClose.addEventListener("click", function () {
+    closeFind(true);
+  });
+
+  // --------------------------------------------------------------- font size
+  function changeFont(delta, reset) {
+    if (reset) {
+      fontOverride = null;
+      storeSet(STORE_FONT, null);
+    } else {
+      fontOverride = Interaction.clampFontSize(termFontSize(), delta);
+      storeSet(STORE_FONT, fontOverride);
+    }
+    for (var i = 0; i < sessions.length; i += 1) {
+      applyTermOptions(sessions[i]);
+      scheduleFit(sessions[i]);
+    }
+    announce(t('liveFont', { size: termFontSize() }));
+  }
+
+  // ---------------------------------------------------------------- shortcuts
+  function visualOrder() {
+    return sessionsOf("user").concat(sessionsOf("worker"));
+  }
+
+  function runShortcut(action) {
+    if (action === "palette") {
+      openPalette();
+    } else if (action === "find") {
+      openFind();
+    } else if (action === "newSession") {
+      createUserTab();
+    } else if (action === "nextSession" || action === "prevSession") {
+      var order = visualOrder();
+      if (!order.length) return;
+      var index = order.indexOf(activeSession());
+      var next = Interaction.nextMatchIndex(index, order.length, action === "nextSession" ? 1 : -1);
+      userInteracted = true;
+      openSession(order[next].key);
+    } else if (action === "fontUp") {
+      changeFont(1);
+    } else if (action === "fontDown") {
+      changeFont(-1);
+    } else if (action === "fontReset") {
+      changeFont(0, true);
+    }
+  }
+
+  // Only the combinations listed in interaction.js are ever intercepted; every
+  // other key, including Ctrl+C/D/R/W and Alt combinations, reaches the PTY.
+  document.addEventListener(
+    "keydown",
+    function (event) {
+      if (overlayOpen()) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!el.palette.hidden) closePalette(true);
+          else closeHelp(true);
+        } else if (event.key === "Tab") {
+          event.preventDefault();
+          if (!el.palette.hidden) el.paletteInput.focus();
+          else el.helpClose.focus();
+        } else if (Interaction.matchShortcut(event, isMac) === "palette" && !el.palette.hidden) {
+          event.preventDefault();
+          closePalette(true);
+        }
+        return;
+      }
+      var action = Interaction.matchShortcut(event, isMac);
+      if (action) {
+        event.preventDefault();
+        runShortcut(action);
+        return;
+      }
+      if (Interaction.isHelpKey(event, typingTarget(event))) {
+        event.preventDefault();
+        openHelp();
+      }
+    },
+    true
+  );
+
+  // ----------------------------------------------------------- host settings
+  // `view` is the validated XgrassTheme snapshot (locale, theme, palette,
+  // fontSize, colorScheme). theme.js already updated <html>; this re-themes
+  // xterm and re-renders every localized string.
   function applyHostSettings(view) {
     if (!view || typeof view !== "object") return;
     hostSettings = view;
-    var current = skinFromTheme(view);
-    currentSkin = current;
-    var fontSize = view.fontSize;
-
-    document.title = messages().title;
-    reconnectButton.textContent = messages().reconnect;
-    for (var h = 0; h < sessions.length; h += 1) {
-      if (sessions[h].owner !== "worker") continue;
-      var paneHint = sessions[h].paneEl.querySelector(".terminal-shared-hint");
-      if (paneHint) paneHint.textContent = messages().sharedHint;
-    }
-    for (var n = 0; n < sessions.length; n += 1) {
-      if (sessions[n].sizeNoticeEl && !sessions[n].sizeNoticeEl.hidden) {
-        sessions[n].sizeNoticeEl.textContent = messages().sizeTooSmall;
-      }
-    }
-    renderTabs();
-    renderStatus();
-
+    applyStaticCopy();
     for (var i = 0; i < sessions.length; i += 1) {
       var session = sessions[i];
-      if (!session.term) continue;
-      session.term.options.theme = xtermTheme(current);
-      if (session.term.options.fontSize !== fontSize) {
-        session.term.options.fontSize = fontSize;
+      applyTermOptions(session);
+      session.paneEl.setAttribute("aria-label", displayName(session));
+      if (session.sizeNoticeEl && !session.sizeNoticeEl.hidden) {
+        session.sizeNoticeEl.textContent = t('sizeTooSmall');
       }
       scheduleFit(session);
     }
+    if (!el.palette.hidden) {
+      paletteAll = buildCommands();
+      filterPalette();
+    }
+    if (!el.help.hidden) buildHelp();
+    render();
   }
 
   function connectHostSettings() {
@@ -1535,48 +2317,36 @@
     if (appRoot) Theme.start({ base: appRoot });
   }
 
-  newTabButton.addEventListener("click", function () {
-    createUserTab();
+  // ------------------------------------------------------------ chrome wiring
+  el.btnNew.addEventListener("click", createUserTab);
+  el.btnPalette.addEventListener("click", openPalette);
+  el.btnFind.addEventListener("click", openFind);
+  el.btnHelp.addEventListener("click", openHelp);
+  el.btnFontUp.addEventListener("click", function () {
+    changeFont(1);
   });
-
-  reconnectButton.addEventListener("click", function () {
-    var session = activeSession();
-    if (!session || !session.alive) return;
-    if (session.reconnectTimer) {
-      window.clearTimeout(session.reconnectTimer);
-      session.reconnectTimer = null;
-    }
-    var old = session.socket;
-    session.socket = null;
-    if (old) {
-      try {
-        old.close();
-      } catch (error) {
-        // ignore
-      }
-    }
-    connectSession(session);
+  el.btnFontDown.addEventListener("click", function () {
+    changeFont(-1);
   });
-
-  panesEl.addEventListener("mousedown", function () {
-    window.setTimeout(function () {
-      var session = activeSession();
-      if (session && session.term && session.alive) session.term.focus();
-    }, 0);
+  el.btnReconnectTop.addEventListener("click", reconnectActive);
+  el.btnReconnect.addEventListener("click", reconnectActive);
+  el.btnSwitch.addEventListener("click", function () {
+    setSidebarOpen(el.app.dataset.sidebar !== "open");
+  });
+  el.scrim.addEventListener("click", function () {
+    setSidebarOpen(false);
+  });
+  el.panes.addEventListener("mousedown", function () {
+    window.setTimeout(focusTerminal, 0);
   });
 
   var visualViewport = window.visualViewport || null;
 
-  function scheduleActiveFit() {
-    var session = activeSession();
-    if (session) scheduleFit(session);
-  }
-
   function onViewportResize() {
-    scheduleActiveFit();
-  }
-
-  function onVisualViewportChange() {
+    if (!isNarrow()) {
+      el.app.dataset.sidebar = "closed";
+      el.btnSwitch.setAttribute("aria-expanded", "false");
+    }
     scheduleActiveFit();
   }
 
@@ -1590,8 +2360,8 @@
     window.removeEventListener("resize", onViewportResize);
     window.removeEventListener("orientationchange", onViewportResize);
     if (visualViewport) {
-      visualViewport.removeEventListener("resize", onVisualViewportChange);
-      visualViewport.removeEventListener("scroll", onVisualViewportChange);
+      visualViewport.removeEventListener("resize", scheduleActiveFit);
+      visualViewport.removeEventListener("scroll", scheduleActiveFit);
     }
     document.removeEventListener("visibilitychange", onVisibilityChange);
   }
@@ -1599,8 +2369,8 @@
   window.addEventListener("resize", onViewportResize);
   window.addEventListener("orientationchange", onViewportResize);
   if (visualViewport) {
-    visualViewport.addEventListener("resize", onVisualViewportChange);
-    visualViewport.addEventListener("scroll", onVisualViewportChange);
+    visualViewport.addEventListener("resize", scheduleActiveFit);
+    visualViewport.addEventListener("scroll", scheduleActiveFit);
   }
   document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("pagehide", removeViewportListeners);
@@ -1611,6 +2381,7 @@
       window.clearTimeout(refreshTimer);
       refreshTimer = null;
     }
+    if (highlightTimer) window.clearTimeout(highlightTimer);
     for (var i = 0; i < sessions.length; i += 1) {
       var session = sessions[i];
       session.disposed = true;
@@ -1654,14 +2425,17 @@
     }
   });
 
+  // --------------------------------------------------------------------- init
+  el.timeline.dataset.open = timelineOpen ? "true" : "false";
+  el.timelineToggle.setAttribute("aria-expanded", timelineOpen ? "true" : "false");
+  applyStaticCopy();
+  render();
   if (appRoot) {
     connectActivity();
     connectHostSettings();
     refreshSessions();
   } else {
-    status.hidden = false;
-    statusText.textContent = messages().connectionFailed;
-    statusText.title = messages().connectionFailed;
-    reconnectButton.hidden = true;
+    listState = "failed";
+    render();
   }
 })();

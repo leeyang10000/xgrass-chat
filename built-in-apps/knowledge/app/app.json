@@ -1,16 +1,17 @@
 {
   "id": "knowledge",
   "name": "Knowledge",
-  "version": "0.2.0",
-  "description": "Built-in personal knowledge base: manage multiple collections, upload and replace files into managed copies, search pages and locate original passages.",
+  "version": "0.4.1",
+  "description": "Built-in personal knowledge base workbench: a collection tree, a document list with bulk actions, a page reader with highlighted search hits, global search, drag-and-drop uploads and import from task deliverables.",
   "i18n": {
     "zh": {
       "name": "知识库",
-      "description": "内置个人知识库：管理多个资料库，上传或替换受管副本，按库检索并定位原文页。"
+      "description": "内置个人知识库工作台：资料库树、可批量操作的文档列表、带命中高亮的页阅读器、全局搜索、拖放上传，以及从任务交付物导入。"
     }
   },
   "channel": "release",
   "icon": "📖",
+  "logo": "assets/logo.png",
   "category": "system",
   "multiInstance": false,
   "ui": {

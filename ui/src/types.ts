@@ -93,6 +93,11 @@ export interface AppSummary {
     { name?: string | null; description?: string | null }
   > | null;
   icon?: string | null;
+  /**
+   * Opaque logo revision (`[A-Za-z0-9._-]`, <= 64). Present only when the host
+   * verified a package logo; the PNG is served by `GET /api/apps/logo`.
+   */
+  logo?: string | null;
   category?: string | null;
   channel: AppChannel;
   taskId?: number | null;

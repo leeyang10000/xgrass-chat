@@ -9,58 +9,121 @@
     <script src="theme.js"></script>
   </head>
   <body>
-    <div class="tasks-shell">
-      <header class="tasks-head">
-        <div id="tasks-title" class="tasks-title">Tasks</div>
-        <nav class="tasks-views" role="tablist" aria-label="Views">
-          <button id="view-list-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="true" data-view="list"></button>
-          <button id="view-board-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="false" data-view="board"></button>
-          <button id="view-map-btn" class="tasks-view-btn" type="button" role="tab" aria-selected="false" data-view="map"></button>
-        </nav>
-        <label class="tasks-search">
-          <input id="task-search" type="search" spellcheck="false" autocomplete="off" />
+    <div id="app" class="tk-app" data-pane="list" data-inspector="closed">
+      <header class="tk-bar">
+        <button id="back-btn" class="tk-icon-btn" type="button" data-icon="back" data-i18n-aria="back" data-i18n-title="back" hidden></button>
+        <button id="groups-btn" class="tk-btn tk-narrow-only" type="button">
+          <span data-icon="inbox"></span>
+          <span id="groups-btn-label"></span>
+        </button>
+        <div id="lens" class="tk-seg" role="tablist" data-i18n-aria="lensLabel">
+          <button id="lens-list" class="tk-seg-btn" type="button" role="tab" data-lens="list" aria-selected="true" aria-controls="stage">
+            <span data-icon="list"></span><span data-i18n="lensList"></span>
+          </button>
+          <button id="lens-board" class="tk-seg-btn" type="button" role="tab" data-lens="board" aria-selected="false" aria-controls="stage" tabindex="-1">
+            <span data-icon="board"></span><span data-i18n="lensBoard"></span>
+          </button>
+          <button id="lens-map" class="tk-seg-btn" type="button" role="tab" data-lens="map" aria-selected="false" aria-controls="stage" tabindex="-1">
+            <span data-icon="map"></span><span data-i18n="lensMap"></span>
+          </button>
+        </div>
+        <label class="tk-search">
+          <span data-icon="search"></span>
+          <input id="q" type="search" spellcheck="false" autocomplete="off" enterkeyhint="search" data-i18n-ph="searchPlaceholder" data-i18n-aria="searchLabel" />
+          <kbd class="tk-kbd" id="q-kbd" aria-hidden="true">/</kbd>
         </label>
-        <button id="refresh-btn" class="tasks-btn" type="button"></button>
+        <div class="tk-bar-right">
+          <span id="live-dot" class="tk-live" role="img" data-state="connecting"></span>
+          <button id="more-btn" class="tk-icon-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu" data-icon="more" data-i18n-aria="more" data-i18n-title="more"></button>
+        </div>
+        <div id="more-menu" class="tk-menu" role="menu" hidden>
+          <button class="tk-menu-item" type="button" role="menuitem" data-action="palette">
+            <span data-icon="command"></span><span data-i18n="menuPalette"></span><kbd class="tk-kbd">Ctrl K</kbd>
+          </button>
+          <button class="tk-menu-item" type="button" role="menuitem" data-action="help">
+            <span data-icon="keyboard"></span><span data-i18n="menuHelp"></span><kbd class="tk-kbd">?</kbd>
+          </button>
+          <button class="tk-menu-item" type="button" role="menuitem" data-action="refresh">
+            <span data-icon="refresh"></span><span data-i18n="menuRefresh"></span><kbd class="tk-kbd">R</kbd>
+          </button>
+        </div>
       </header>
-      <div class="tasks-filters" role="group">
-        <label class="tasks-filter">
-          <span id="status-filter-label" class="tasks-muted"></span>
-          <select id="status-filter" class="tasks-select"></select>
-        </label>
-        <label class="tasks-filter">
-          <span id="executor-filter-label" class="tasks-muted"></span>
-          <select id="executor-filter" class="tasks-select"></select>
-        </label>
-        <label class="tasks-check">
-          <input id="has-deliveries" type="checkbox" />
-          <span id="has-deliveries-label"></span>
-        </label>
+
+      <div class="tk-filterbar">
+        <div id="chips" class="tk-chips" role="list" data-i18n-aria="chipsLabel"></div>
+        <button id="add-filter" class="tk-btn tk-btn-ghost" type="button">
+          <span data-icon="plus"></span><span data-i18n="addFilter"></span>
+        </button>
+        <button id="clear-filters" class="tk-linkbtn" type="button" hidden data-i18n="clearFilters"></button>
       </div>
-      <div id="tasks-banner" class="tasks-banner" role="status" hidden></div>
-      <main class="tasks-main">
-        <section id="list-view" class="tasks-view tasks-list-view" role="tabpanel">
-          <div id="task-list" class="tasks-list"></div>
-        </section>
-        <section id="board-view" class="tasks-view" role="tabpanel" hidden>
-          <div id="board" class="tasks-board"></div>
-        </section>
-        <section id="map-view" class="tasks-view tasks-map-view" role="tabpanel" hidden>
-          <div class="tasks-map-toolbar">
-            <button id="zoom-out-btn" class="tasks-btn tasks-btn-small" type="button">−</button>
-            <span id="zoom-label" class="tasks-muted">100%</span>
-            <button id="zoom-in-btn" class="tasks-btn tasks-btn-small" type="button">+</button>
-            <button id="fit-btn" class="tasks-btn tasks-btn-small" type="button"></button>
-            <button id="reset-btn" class="tasks-btn tasks-btn-small" type="button"></button>
-            <span id="map-hint" class="tasks-muted tasks-map-hint"></span>
+
+      <div class="tk-body">
+        <nav id="groups" class="tk-groups" data-i18n-aria="groupsLabel"></nav>
+        <main id="main" class="tk-main">
+          <div id="banner" class="tk-banner" role="status" hidden></div>
+          <div id="stage" class="tk-stage" role="tabpanel">
+            <section id="view-list" class="tk-view" data-i18n-aria="listLabel">
+              <div id="list-scroll" class="tk-scroll"></div>
+            </section>
+            <section id="view-board" class="tk-view" data-i18n-aria="boardLabel" hidden>
+              <div id="board" class="tk-board"></div>
+            </section>
+            <section id="view-map" class="tk-view" hidden>
+              <div id="map-wrap" class="tk-map-wrap" tabindex="0" role="group" aria-roledescription="map" data-i18n-aria="mapLabel">
+                <svg id="map-svg" class="tk-map-svg" aria-hidden="true"></svg>
+                <div id="map-tools" class="tk-map-tools">
+                  <button id="map-zoom-out" class="tk-icon-btn" type="button" data-icon="minus" data-i18n-aria="zoomOut" data-i18n-title="zoomOut"></button>
+                  <span id="map-zoom-label" class="tk-map-zoom" aria-hidden="true">100%</span>
+                  <button id="map-zoom-in" class="tk-icon-btn" type="button" data-icon="plus" data-i18n-aria="zoomIn" data-i18n-title="zoomIn"></button>
+                  <button id="map-fit" class="tk-icon-btn" type="button" data-icon="fit" data-i18n-aria="fit" data-i18n-title="fit"></button>
+                </div>
+                <div id="map-hint" class="tk-map-hint"></div>
+              </div>
+            </section>
+            <div id="state" class="tk-state" hidden></div>
           </div>
-          <div id="map-wrap" class="tasks-map-wrap">
-            <svg id="map-svg" class="tasks-map-svg" xmlns="http://www.w3.org/2000/svg" role="img"></svg>
+        </main>
+        <aside id="inspector" class="tk-inspector" aria-labelledby="insp-title" hidden>
+          <div class="tk-insp-head">
+            <button id="insp-close" class="tk-icon-btn" type="button" data-icon="close" data-i18n-aria="closeInspector" data-i18n-title="closeInspector"></button>
+            <span class="tk-insp-kicker" data-i18n="inspector"></span>
           </div>
-        </section>
-        <div id="state-view" class="tasks-state" hidden></div>
-      </main>
-      <div id="tasks-status" class="tasks-statusbar" hidden></div>
+          <div id="insp-body" class="tk-insp-body"></div>
+        </aside>
+      </div>
+
+      <footer id="foot" class="tk-foot">
+        <span id="foot-conn" class="tk-foot-conn"></span>
+        <span id="foot-count" class="tk-foot-count"></span>
+        <span id="foot-time" class="tk-foot-time"></span>
+      </footer>
+
+      <div id="live" class="tk-sr" aria-live="polite" aria-atomic="true"></div>
     </div>
+
+    <dialog id="palette" class="tk-dialog tk-dialog-palette" aria-labelledby="palette-title">
+      <div class="tk-palette">
+        <h2 id="palette-title" class="tk-sr" data-i18n="paletteTitle"></h2>
+        <div class="tk-palette-input">
+          <span data-icon="command"></span>
+          <input id="palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" aria-activedescendant="" autocomplete="off" spellcheck="false" data-i18n-ph="palettePlaceholder" data-i18n-aria="paletteTitle" />
+          <kbd class="tk-kbd" aria-hidden="true">Esc</kbd>
+        </div>
+        <ul id="palette-list" class="tk-palette-list" role="listbox" data-i18n-aria="paletteTitle"></ul>
+        <div class="tk-palette-foot" data-i18n="paletteHint"></div>
+      </div>
+    </dialog>
+
+    <dialog id="help" class="tk-dialog tk-dialog-help" aria-labelledby="help-title">
+      <div class="tk-help">
+        <div class="tk-help-head">
+          <h2 id="help-title" class="tk-help-title" data-i18n="helpTitle"></h2>
+          <button id="help-close" class="tk-icon-btn" type="button" data-icon="close" data-i18n-aria="close" data-i18n-title="close"></button>
+        </div>
+        <div id="help-body" class="tk-help-body"></div>
+      </div>
+    </dialog>
+
     <script src="lib.js"></script>
     <script src="app.js"></script>
   </body>

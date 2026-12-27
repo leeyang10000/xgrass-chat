@@ -9,6 +9,8 @@ import type {
   SkillInfo,
 } from "./types";
 
+import { normalizeLogoRev } from "./lib/appLogoCore.ts";
+
 export const MIN_APP_SPLIT_RATIO = 0.25;
 export const MAX_APP_SPLIT_RATIO = 0.75;
 export const DEFAULT_APP_SPLIT_RATIO = 0.5;
@@ -94,6 +96,26 @@ export function isAppSourcedSkill(
 /** Host-bundled skills are read-only and always injected for workers. */
 export function isBuiltinSkill(skill: Pick<SkillInfo, "source">): boolean {
   return skill.source === "builtin";
+}
+
+/** Valid opaque logo revision, or null when the host has no verified logo. */
+export function appLogoRev(
+  app: { logo?: string | null } | null | undefined,
+): string | null {
+  return normalizeLogoRev(app?.logo);
+}
+
+/**
+ * App messages carry only `appKey`: take the logo revision from the loaded app
+ * list. An app that is not in the list yields null, so the card keeps its emoji
+ * instead of requesting a logo that may not exist.
+ */
+export function findAppLogoRev(
+  apps: readonly { key: string; logo?: string | null }[] | null | undefined,
+  appKey: string,
+): string | null {
+  if (!apps) return null;
+  return appLogoRev(apps.find((app) => app.key === appKey));
 }
 
 /** Short emoji/glyph from a manifest `icon`; paths and URLs are rejected. */

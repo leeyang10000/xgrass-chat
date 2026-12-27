@@ -53,6 +53,7 @@ client (`ios/`, SwiftUI, `com.xgrass.chat.ios`). The React Native client
 | `error_unauthorized.json` / `error_forbidden.json` | Any API | New `{code,message}` error envelope |
 | `sse.json` | `GET /api/events` | Byte chunks split inside UTF-8 code points, CRLF, heartbeat, multi-line data |
 | `app_open_request.json` / `app_open.json` | `POST /api/apps/open` | Relative controlled app URL plus one-time launch ticket |
+| `apps_list_logo.json` | `GET /api/apps` | `AppListPayload` sample: a built-in app with an optional `logo` revision next to its `icon` emoji fallback, an app without `logo`, and a catalog diagnostic for an ignored invalid logo file. Picture bytes come from `GET /api/apps/logo` (see "App logos") |
 | `relay/README.md` and `relay/*.json` | Native relay (`xgrass_relay_v1`) | Control/data WSS message shapes, error codes, allow-list negatives, access-session/admin notes; owned and asserted by `crates/xgrass-relay-protocol` |
 
 ## Native relay (`xgrass_relay_v1`) contract
@@ -99,6 +100,54 @@ and `relay/*.json`, with Rust types in `crates/xgrass-relay-protocol`.
   logs keys, cookies, tickets, full URLs/query strings or raw messages. Traffic
   accounting records only low-cardinality dimension keys and byte/request
   counters.
+
+## App logos
+
+Apps ship their logo inside the app package; the Harness validates it and serves
+it to every client (desktop, iOS, Android). Clients only load it on demand.
+
+- **Manifest**: optional `app.json` field `logo`, a `/`-separated PNG path
+  relative to `app/` (for example `"assets/logo.png"`; no leading `/`, empty,
+  `.` or `..` segment, `\\`, `:` or NUL; at most 8 segments and 128 bytes; must end
+  in `.png`, case-insensitive). A syntactically invalid value makes the manifest
+  `invalid_manifest`. `icon` (one emoji) is unchanged and remains the fallback.
+- **File checks** (when summaries are built and again on every request): regular
+  file, no symlink anywhere on the path, canonical path inside `app/`, at most
+  256 KiB, valid PNG signature and `IHDR`, width == height, 128-1024 px. A
+  failing logo never blocks install or start: `AppSummary.logo` is omitted and
+  one catalog diagnostic (`AppListPayload.diagnostics[]`, e.g. `logo ignored:
+  logo must be square (got 256x128); the app keeps its icon`) is recorded.
+  Built-in, third-party and dev apps may all declare a logo.
+- **Summary**: `AppSummary.logo` (JSON field `logo`, optional; absent or empty
+  means no logo) is an opaque revision `[A-Za-z0-9._-]{1,64}` (currently the first
+  12 hex digits of the file's SHA-256). It is never a path. Treat it only as a
+  cache key; it can be stale until the Harness rescans its catalog.
+- **Endpoint**: `GET /api/apps/logo?key=<url-encoded app key>&rev=<optional>`
+  with exactly the same credentials, origin rules and relay reachability as
+  `GET /api/apps` (`401` invalid/missing credential, `403` insufficient
+  permission, unknown API routes stay JSON `404`). `key` is `release:{id}` or
+  `dev:{taskId}:{id}` (percent-encode the `:`). Only `key` and `rev` are accepted;
+  unknown or duplicated parameters, `rev` longer than 64 characters or outside
+  `[A-Za-z0-9._-]` are rejected (`400` on the Harness; the relay policy refuses
+  such targets earlier as an unknown route).
+- **Success**: `200`, `Content-Type: image/png`, `X-Content-Type-Options:
+  nosniff`, `ETag: "<rev>"`. When the request `rev` equals the current revision:
+  `Cache-Control: private, max-age=31536000, immutable`; otherwise (absent or
+  stale `rev`): `Cache-Control: private, no-cache`. `If-None-Match` matching the
+  current ETag (or `*`) answers `304` with the same ETag/Cache-Control headers
+  and no body.
+- **Errors** (`{ "code", "message" }`, never a filesystem path): `400
+  invalid_input` for a malformed query or an app key that is not `release:{id}` /
+  `dev:{taskId}:{id}`; `404 not_found` for an unknown app, an app without `logo`,
+  or a logo that fails validation.
+- **Client rules**: render the `icon` emoji whenever `logo` is absent, not yet
+  loaded or failed to load (any non-2xx, decode error, offline); never show a
+  broken-image placeholder; never block or delay the app list on logo loading
+  (load lazily/asynchronously after the list renders). Request `?key=...&rev=<summary.logo>`
+  so the response is immutable, and send the node credential like any other API
+  call (an unauthenticated `<img src>` will receive `401`, so fetch with the
+  `Authorization` header and render the bytes).
+- Sample: [`apps_list_logo.json`](apps_list_logo.json).
 
 ## Mobile notification protocol
 

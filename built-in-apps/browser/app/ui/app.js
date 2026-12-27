@@ -8,30 +8,49 @@
     zh: {
       title: "浏览器",
       newTab: "新建标签",
-      empty: "没有打开的标签。新建标签只会在浏览器中打开空白页，不会访问外站。",
-      newTabBtn: "新建用户标签",
-      user: "用户",
+      emptyTitle: "还没有打开的标签",
+      empty: "新建标签只会打开空白页，不会访问外站。也可以直接在地址栏输入网址。",
+      newTabBtn: "新建标签",
+      user: "你的",
       agent: "Agent",
       task: "任务",
-      addressPlaceholder: "输入 http(s) 地址后回车",
+      tabsLabel: "标签",
+      tabSelect: "切换标签",
+      groupUser: "你的标签",
+      groupAgent: "Agent · 任务 {id}",
+      navGroup: "页面导航",
+      addressLabel: "地址栏",
+      addressPlaceholder: "输入 http(s) 网址，回车打开",
       back: "后退",
       forward: "前进",
       reload: "刷新",
+      connection: "连接",
+      connIdle: "未连接",
+      connState: "状态",
+      connRoute: "通道",
+      connRouteNone: "—",
+      reconnect: "重新连接",
       connected: "已连接",
       connecting: "正在连接…",
       disconnected: "已断开",
       error: "错误",
-      webrtcDirect: "WebRTC 直连",
+      webrtcDirect: "直连",
       relayPreview: "中继",
-      localPreview: "本地预览",
+      localPreview: "本地",
+      noAccessTitle: "无法连接浏览器",
       noAccess: "缺少 Browser 访问凭据，请从启动台重新打开 Browser。",
       appStopped: "Browser 应用已停止或重启；旧连接和工具已失效，请重新从启动台打开。",
-      userHint: "用户标签仅本机用户可见；Agent 标签对本任务可见且可被任务读取。",
-      agentHint: "Agent 标签：在此输入的内容可能被该任务读取。",
+      userHint: "你的标签只有你能看到。",
+      agentHint: "在 Agent 标签里输入的内容可能被该任务读取。",
       closeTab: "关闭标签",
+      dismiss: "关闭提示",
       takeControl: "获取控制",
       releaseControl: "交还控制",
-      agentControllingHint: "智能体正在控制此页面。获取控制后可操作，操作内容可能被该任务读取。",
+      controlRegion: "控制权",
+      driverAgent: "Agent 正在操作此标签",
+      driverUser: "你正在控制此标签",
+      agentControllingHint: "Agent 正在控制此页面。获取控制后才能操作，你的输入可能被该任务读取。",
+      lockedToast: "Agent 正在操作此标签，点击“获取控制”后才能输入。",
       quality: "画质",
       qualitySmooth: "流畅",
       qualityBalanced: "均衡",
@@ -42,37 +61,67 @@
       syncFailed: "预览同步失败，点击重新连接。",
       inputTimeout: "浏览器输入未及时完成，已取消切换并丢弃未执行输入，请重试。",
       busy: "输入过快，浏览器尚未处理完上一批操作，请稍候再试。",
-      unsupportedUrl: "只允许打开 http(s) 地址。",
+      unsupportedUrl: "请输入 http(s) 网址，例如 example.com。",
       canvasAria: "网页画面",
+      imeAria: "网页文字输入",
       creating: "正在新建标签…",
+      creatingText: "请稍候。",
+      help: "键盘快捷键",
+      helpNewTab: "新建标签",
+      helpCloseTab: "关闭当前标签",
+      helpNextTab: "下一个标签",
+      helpPrevTab: "上一个标签",
+      helpAddress: "聚焦地址栏",
+      helpTabs: "标签条内移动 / 切换 / 关闭",
+      helpPopover: "关闭弹层",
+      helpOpen: "显示快捷键",
     },
     en: {
       title: "Browser",
       newTab: "New tab",
-      empty: "No open tabs. A new tab starts on a blank internal page and does not visit the web.",
-      newTabBtn: "New user tab",
-      user: "User",
+      emptyTitle: "No tabs open",
+      empty: "A new tab starts on a blank internal page and does not visit the web. You can also type an address above.",
+      newTabBtn: "New tab",
+      user: "You",
       agent: "Agent",
       task: "Task",
+      tabsLabel: "Tabs",
+      tabSelect: "Switch tab",
+      groupUser: "Your tabs",
+      groupAgent: "Agent · task {id}",
+      navGroup: "Page navigation",
+      addressLabel: "Address bar",
       addressPlaceholder: "Enter an http(s) address and press Enter",
       back: "Back",
       forward: "Forward",
       reload: "Reload",
+      connection: "Connection",
+      connIdle: "Not connected",
+      connState: "Status",
+      connRoute: "Route",
+      connRouteNone: "—",
+      reconnect: "Reconnect",
       connected: "Connected",
       connecting: "Connecting…",
       disconnected: "Disconnected",
       error: "Error",
-      webrtcDirect: "WebRTC direct",
+      webrtcDirect: "Direct",
       relayPreview: "Relay",
-      localPreview: "Local preview",
+      localPreview: "Local",
+      noAccessTitle: "Can't reach the browser",
       noAccess: "Missing Browser access capability. Reopen Browser from the Launchpad.",
       appStopped: "The Browser app stopped or restarted; old connections and tools are invalid. Reopen it from the Launchpad.",
-      userHint: "User tabs are private to you; Agent tabs are visible to and readable by their task.",
-      agentHint: "Agent tab: what you type here may be read by that task.",
+      userHint: "Your tabs are visible only to you.",
+      agentHint: "What you type in an Agent tab may be read by that task.",
       closeTab: "Close tab",
+      dismiss: "Dismiss",
       takeControl: "Take control",
       releaseControl: "Return control",
-      agentControllingHint: "The agent is controlling this page. Take control to interact; what you do may be read by this task.",
+      controlRegion: "Control",
+      driverAgent: "The Agent is operating this tab",
+      driverUser: "You are controlling this tab",
+      agentControllingHint: "The Agent is controlling this page. Take control to interact; what you do may be read by this task.",
+      lockedToast: "The Agent is operating this tab. Take control to type or click.",
       quality: "Quality",
       qualitySmooth: "Smooth",
       qualityBalanced: "Balanced",
@@ -83,11 +132,23 @@
       syncFailed: "Preview sync failed. Click to reconnect.",
       inputTimeout: "Browser input did not finish in time; the pending switch was cancelled and pending input was discarded. Try again.",
       busy: "Input is arriving too fast for the browser to process; please wait a moment.",
-      unsupportedUrl: "Only http(s) addresses can be opened.",
+      unsupportedUrl: "Enter an http(s) address, for example example.com.",
       canvasAria: "Page canvas",
+      imeAria: "Page text input",
       creating: "Creating tab…",
+      creatingText: "One moment.",
+      help: "Keyboard shortcuts",
+      helpNewTab: "New tab",
+      helpCloseTab: "Close current tab",
+      helpNextTab: "Next tab",
+      helpPrevTab: "Previous tab",
+      helpAddress: "Focus address bar",
+      helpTabs: "Move / switch / close in the tab strip",
+      helpPopover: "Close a popover",
+      helpOpen: "Show shortcuts",
     },
   };
+
   function t(key, params) {
     var text = (TEXT[lang] && TEXT[lang][key]) || TEXT.en[key] || key;
     if (params) {
@@ -193,6 +254,8 @@
     lastFramePerfSeq: 0,
     lastInputReadySeq: 0,
     perf: {},
+    emptyKind: "none",
+    openPopover: "",
   };
   var MAX_PENDING_CREATES = 8;
   var MAX_TRACKED_IDS = 128;
@@ -240,11 +303,12 @@
     var node = document.createElement(tag);
     if (attrs) {
       Object.keys(attrs).forEach(function (key) {
-        if (key === "text") node.textContent = attrs[key];
-        else if (key === "className") node.className = attrs[key];
-        else if (key === "onClick") node.addEventListener("click", attrs[key]);
-        else if (key === "disabled") node.disabled = Boolean(attrs[key]);
-        else if (attrs[key] !== undefined && attrs[key] !== null) node.setAttribute(key, String(attrs[key]));
+        var value = attrs[key];
+        if (key === "text") node.textContent = value;
+        else if (key === "className") node.className = value;
+        else if (/^on[A-Z]/.test(key)) node.addEventListener(key.slice(2).toLowerCase(), value);
+        else if (key === "disabled") node.disabled = Boolean(value);
+        else if (value !== undefined && value !== null) node.setAttribute(key, String(value));
       });
     }
     (children || []).forEach(function (child) {
@@ -254,17 +318,40 @@
     return node;
   }
 
+  // Inline SVG icon backed by the sprite in index.html. Returns null when the
+  // document cannot create SVG nodes (static test doubles).
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  function icon(name) {
+    if (typeof document.createElementNS !== "function") return null;
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "ico");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    var use = document.createElementNS(SVG_NS, "use");
+    use.setAttribute("href", "#i-" + name);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  function containsNode(container, node) {
+    return Boolean(container && node && typeof container.contains === "function" && container.contains(node));
+  }
+
   function showError(message) {
     var bar = byId("error-bar");
     bar.textContent = message || "";
     bar.hidden = !message;
+    var item = byId("error-item");
+    if (item) item.hidden = !message;
   }
 
   function showToast(message) {
     var toast = byId("toast");
     if (!toast) return;
+    var item = byId("toast-item");
     toast.textContent = message || "";
     toast.hidden = !message;
+    if (item) item.hidden = !message;
     if (state.toastTimer) {
       window.clearTimeout(state.toastTimer);
       state.toastTimer = null;
@@ -274,6 +361,7 @@
         state.toastTimer = null;
         toast.hidden = true;
         toast.textContent = "";
+        if (item) item.hidden = true;
       }, 2200);
     }
   }
@@ -349,10 +437,9 @@
   function updateReadinessUI() {
     var indicator = byId("sync-indicator");
     if (indicator) {
+      var syncState = "";
       if (state.manualReconnect && state.activeTabId) {
-        indicator.hidden = false;
-        indicator.setAttribute("data-state", "error");
-        indicator.textContent = t("syncFailed");
+        syncState = "error";
       } else if (
         state.activeTabId &&
         (state.subPending ||
@@ -362,20 +449,40 @@
               state.confirmed.connId !== state.connId ||
               state.confirmed.key !== (state.subTarget && state.subTarget.key))))
       ) {
+        syncState = "syncing";
+      }
+      var syncItem = byId("sync-item");
+      var syncUse = byId("sync-use");
+      if (syncState) {
         indicator.hidden = false;
-        indicator.setAttribute("data-state", "syncing");
-        indicator.textContent = t("syncing");
+        indicator.setAttribute("data-state", syncState);
+        indicator.textContent = syncState === "error" ? t("syncFailed") : t("syncing");
+        indicator.disabled = syncState !== "error";
       } else {
         indicator.hidden = true;
         indicator.textContent = "";
+        indicator.disabled = true;
       }
+      if (syncItem) {
+        syncItem.hidden = !syncState;
+        syncItem.setAttribute("data-state", syncState || "idle");
+      }
+      if (syncUse) syncUse.setAttribute("href", syncState === "error" ? "#i-alert" : "#i-sync");
     }
     var locked = isControlLocked();
     var ready = canSendInput(false, false);
-    ["address", "back-btn", "forward-btn", "reload-btn"].forEach(function (id) {
+    ["back-btn", "forward-btn", "reload-btn"].forEach(function (id) {
       var node = byId(id);
       if (node) node.disabled = locked || !ready;
     });
+    // With no tab open the address bar stays usable: submitting opens a new tab.
+    var address = byId("address");
+    if (address) {
+      var emptyAndOpen = !state.activeTabId && !state.activePendingId && Boolean(access) && !state.closedByApp;
+      address.disabled = locked || !(ready || emptyAndOpen);
+    }
+    var reconnect = byId("reconnect-btn");
+    if (reconnect) reconnect.disabled = state.closedByApp || !access;
     if (
       state.activeTabId &&
       state.subSeq > 0 &&
@@ -400,10 +507,29 @@
 
   function setStatus(status, key) {
     lastStatusArgs = [status, key];
+    renderConnection();
+  }
+
+  // The connection pill (address bar, right) and its popover rows.
+  function renderConnection() {
+    var status = lastStatusArgs ? lastStatusArgs[0] : "idle";
+    var key = lastStatusArgs ? lastStatusArgs[1] : "";
+    var connected = status === "connected";
+    var route = connectionLabelKey();
+    var stateLabel = status === "idle" ? t("connIdle") : t(connected ? "connected" : (key || status));
+    var pill = connected ? t(key || route) : stateLabel;
     var node = byId("connection-status");
     node.setAttribute("data-state", status);
-    if (status === "connected" && !key) key = connectionLabelKey();
-    node.textContent = t(key || status);
+    node.textContent = pill;
+    var button = byId("connection-btn");
+    button.setAttribute("data-state", status);
+    button.setAttribute("aria-label", t("connection") + ": " + pill);
+    var glyph = status === "connecting" ? "#i-sync" : (status === "disconnected" || status === "error") ? "#i-alert" : "#i-signal";
+    byId("connection-use").setAttribute("href", glyph);
+    byId("conn-state-text").textContent = stateLabel;
+    byId("conn-route-text").textContent = connected ? t(route) : t("connRouteNone");
+    var reconnect = byId("reconnect-btn");
+    if (reconnect) reconnect.disabled = state.closedByApp || !access;
   }
 
   function api(method, path, body, query) {
@@ -434,27 +560,69 @@
     });
   }
 
+  function setLabel(id, key, params) {
+    var node = byId(id);
+    if (node) node.textContent = t(key, params);
+  }
+
+  function setNamed(id, key) {
+    var node = byId(id);
+    if (!node) return;
+    var text = t(key);
+    node.setAttribute("aria-label", text);
+    node.title = text;
+  }
+
+  var HELP_ROWS = [
+    ["help-new", "helpNewTab"],
+    ["help-close-tab", "helpCloseTab"],
+    ["help-next", "helpNextTab"],
+    ["help-prev", "helpPrevTab"],
+    ["help-address", "helpAddress"],
+    ["help-tabs", "helpTabs"],
+    ["help-popover", "helpPopover"],
+    ["help-open", "helpOpen"],
+  ];
+
+  function syncQualityRadios() {
+    ["smooth", "balanced", "sharp"].forEach(function (name) {
+      var radio = byId("quality-" + name);
+      if (radio) radio.checked = state.quality === name;
+    });
+  }
+
   function applyLabels() {
     document.title = t("title");
-    byId("new-tab").title = t("newTab");
-    byId("new-tab").setAttribute("aria-label", t("newTab"));
-    byId("empty-text").textContent = t("empty");
-    byId("empty-new").textContent = t("newTabBtn");
-    byId("address").placeholder = t("addressPlaceholder");
-    byId("back-btn").title = t("back");
-    byId("back-btn").setAttribute("aria-label", t("back"));
-    byId("forward-btn").title = t("forward");
-    byId("forward-btn").setAttribute("aria-label", t("forward"));
-    byId("reload-btn").title = t("reload");
-    byId("reload-btn").setAttribute("aria-label", t("reload"));
+    setNamed("new-tab", "newTab");
+    setNamed("back-btn", "back");
+    setNamed("forward-btn", "forward");
+    setNamed("reload-btn", "reload");
+    setNamed("tab-close-current", "closeTab");
+    setNamed("help-btn", "help");
+    setNamed("help-close", "dismiss");
+    setNamed("error-dismiss", "dismiss");
+    byId("tab-list").setAttribute("aria-label", t("tabsLabel"));
+    byId("tab-select").setAttribute("aria-label", t("tabSelect"));
+    byId("nav-group").setAttribute("aria-label", t("navGroup"));
+    byId("control-overlay").setAttribute("aria-label", t("controlRegion"));
+    var address = byId("address");
+    address.placeholder = t("addressPlaceholder");
+    address.setAttribute("aria-label", t("addressLabel"));
     byId("canvas").setAttribute("aria-label", t("canvasAria"));
-    byId("ime").setAttribute("aria-label", t("addressPlaceholder"));
-    var quality = byId("quality");
-    quality.setAttribute("aria-label", t("quality"));
-    quality.querySelector('option[value="smooth"]').textContent = t("qualitySmooth");
-    quality.querySelector('option[value="balanced"]').textContent = t("qualityBalanced");
-    quality.querySelector('option[value="sharp"]').textContent = t("qualitySharp");
-    quality.value = state.quality;
+    byId("ime").setAttribute("aria-label", t("imeAria"));
+    setLabel("connection-title", "connection");
+    setLabel("conn-state-label", "connState");
+    setLabel("conn-route-label", "connRoute");
+    setLabel("quality-label", "quality");
+    setLabel("quality-smooth-label", "qualitySmooth");
+    setLabel("quality-balanced-label", "qualityBalanced");
+    setLabel("quality-sharp-label", "qualitySharp");
+    setLabel("reconnect-label", "reconnect");
+    setLabel("empty-new-label", "newTabBtn");
+    setLabel("help-title", "help");
+    HELP_ROWS.forEach(function (row) { setLabel(row[0], row[1]); });
+    syncQualityRadios();
+    renderConnection();
   }
 
   // -------------------------------------------------------------- Tabs UI
@@ -525,124 +693,226 @@
     wsSend({ type: type, tabId: tabId });
   }
 
+  // The driver bar: shown above the canvas whenever the active tab belongs to
+  // an Agent. While the Agent holds it, a transparent shield keeps the page
+  // from receiving input; once the person takes control the bar flips to
+  // "return control" and keeps the privacy note in view.
   function renderControlOverlay() {
-    var held = tabHeldByAgent(activeTab());
-    var overlay = byId("control-overlay");
-    overlay.hidden = !held;
-    byId("control-overlay-text").textContent = t("agentControllingHint");
-    byId("control-overlay-btn").textContent = t("takeControl");
+    var tab = activeTab();
+    var isAgentTab = Boolean(tab) && tab.owner === "worker";
+    var held = tabHeldByAgent(tab);
+    var bar = byId("control-overlay");
+    bar.hidden = !isAgentTab;
+    bar.setAttribute("data-state", held ? "agent" : "user");
+    byId("control-overlay-text").textContent = held ? t("driverAgent") : t("driverUser");
+    byId("tab-hint").textContent = t("agentHint");
+    byId("driver-use").setAttribute("href", held ? "#i-agent" : "#i-user");
+    var button = byId("control-overlay-btn");
+    button.setAttribute("data-variant", held ? "primary" : "secondary");
+    byId("control-overlay-label").textContent = held ? t("takeControl") : t("releaseControl");
+    byId("control-overlay-use").setAttribute("href", held ? "#i-pointer" : "#i-return");
+    var shield = byId("control-shield");
+    if (shield) shield.hidden = !held;
+    byId("stage").setAttribute("data-locked", held ? "true" : "false");
     updateReadinessUI();
+  }
+
+  var lastScrolledTabId = "";
+
+  function tabEntryTitle(entry) {
+    if (entry.pending) return entry.record.url || t("creating");
+    var tab = entry.tab;
+    var isAgent = tab.owner === "worker";
+    return tab.title || (tab.url && tab.url !== "about:blank" ? tab.url : (isAgent ? t("agent") + " " + String(tab.taskId || "") : t("newTab")));
+  }
+
+  function tabEntryOwner(entry) {
+    if (entry.pending || entry.tab.owner !== "worker") return t("user");
+    var taskId = entry.tab.taskId;
+    return t("agent") + (taskId !== null && taskId !== undefined ? " · " + String(taskId) : "");
+  }
+
+  function tabEntryGroupKey(entry) {
+    if (entry.pending || entry.tab.owner !== "worker") return "user";
+    var taskId = entry.tab.taskId;
+    return "agent:" + String(taskId === null || taskId === undefined ? "" : taskId);
+  }
+
+  function tabNodes() {
+    var list = byId("tab-list");
+    var out = [];
+    for (var i = 0; i < list.children.length; i += 1) out.push(list.children[i]);
+    return out;
+  }
+
+  // Roving tabindex: exactly one tab is a Tab stop; arrows move focus within the strip.
+  // The strip is grouped visually with CSS order while the DOM keeps the host's
+  // tab order, so keyboard movement follows the visual order, not the DOM order.
+  function visualTabNodes() {
+    return tabNodes()
+      .map(function (node, index) {
+        return { node: node, index: index, order: Number(node.style && node.style.order) || 0 };
+      })
+      .sort(function (a, b) { return a.order - b.order || a.index - b.index; })
+      .map(function (item) { return item.node; });
+  }
+
+  // Roving tabindex: exactly one tab is a Tab stop; arrows move focus within the strip.
+  function setRovingNode(target, moveFocus) {
+    tabNodes().forEach(function (node) {
+      node.setAttribute("tabindex", node === target ? "0" : "-1");
+    });
+    if (moveFocus && target) target.focus();
+  }
+
+  function focusSelectedTab() {
+    var nodes = visualTabNodes();
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute("aria-selected") === "true") {
+        setRovingNode(nodes[i], true);
+        return;
+      }
+    }
+    if (nodes.length) setRovingNode(nodes[0], true);
+  }
+
+  function onTabKeydown(event, id) {
+    var key = event.key;
+    if (key === "Enter" || key === " ") {
+      event.preventDefault();
+      selectTab(id);
+      return;
+    }
+    if (key === "Delete") {
+      event.preventDefault();
+      void closeTab(id);
+      focusSelectedTab();
+      return;
+    }
+    var nodes = visualTabNodes();
+    var current = -1;
+    nodes.forEach(function (node, index) {
+      if (node.getAttribute("data-tab-id") === id) current = index;
+    });
+    var next = Lib.rovingIndex(nodes.length, current, key);
+    if (next < 0) return;
+    event.preventDefault();
+    setRovingNode(nodes[next], true);
   }
 
   function renderTabs() {
     var list = byId("tab-list");
+    var focusedId = "";
+    var focused = document.activeElement;
+    if (focused && focused.parentNode === list && typeof focused.getAttribute === "function") {
+      focusedId = focused.getAttribute("data-tab-id") || "";
+    }
     list.textContent = "";
-    displayTabs().forEach(function (entry) {
-      if (entry.pending) {
-        var pending = entry.record;
-        var pendingSelected = pending.clientId === state.activePendingId;
-        var pendingTitle = pending.url || t("creating");
-        var pendingClose = el("button", {
-          type: "button",
-          className: "browser-tab-close",
-          "aria-label": t("closeTab") + ": " + pendingTitle,
-          title: t("closeTab"),
-          text: "×",
-          onClick: function (event) {
-            event.stopPropagation();
-            cancelPendingCreate(pending.clientId);
-          },
-        });
-        list.appendChild(el("div", {
-          className: "browser-tab browser-tab-pending",
-          role: "tab",
-          "data-pending": "true",
-          "aria-selected": pendingSelected ? "true" : "false",
-          tabindex: "0",
-          onClick: function () { selectPendingTab(pending.clientId); },
-          onKeydown: function (event) {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              selectPendingTab(pending.clientId);
-            }
-          },
-        }, [
-          el("span", {
-            className: "browser-tab-badge",
-            "data-owner": "user",
-            text: t("user"),
-          }),
-          el("span", { className: "browser-tab-title", text: pendingTitle, title: pendingTitle }),
-          pendingClose,
-        ]));
-        return;
-      }
-      var tab = entry.tab;
-      var selected = tab.id === state.activeTabId;
-      var isAgent = tab.owner === "worker";
-      var titleText = tab.title || (tab.url && tab.url !== "about:blank" ? tab.url : (isAgent ? t("agent") + " " + String(tab.taskId || "") : t("newTab")));
+    // DOM order stays the host's tab order; grouping is visual (CSS order) so the
+    // person's tabs sit first and each Agent task's tabs follow.
+    var domEntries = displayTabs();
+    var visual = Lib.orderTabEntries(domEntries);
+    var visualIndex = {};
+    visual.forEach(function (entry, index) { visualIndex[entry.id] = index; });
+    var currentId = state.activePendingId || state.activeTabId || "";
+    var selectedNode = null;
+    var focusNode = null;
+    domEntries.forEach(function (entry) {
+      var id = entry.id;
+      var position = visualIndex[id];
+      var isAgent = !entry.pending && entry.tab.owner === "worker";
+      var selected = entry.pending ? id === state.activePendingId : id === state.activeTabId;
+      var title = tabEntryTitle(entry);
+      var owner = tabEntryOwner(entry);
+      var groupKey = tabEntryGroupKey(entry);
+      var groupStart = position === 0 || tabEntryGroupKey(visual[position - 1]) !== groupKey;
+      var tooltip = [entry.pending ? "" : (entry.tab.url || ""), isAgent ? t("agentHint") : t("userHint")]
+        .filter(Boolean)
+        .join("\n");
+      var badge = el("span", {
+        className: "tab-badge",
+        "data-owner": isAgent ? "worker" : "user",
+      }, [icon(isAgent ? "agent" : "user"), el("span", { text: owner })]);
       var close = el("button", {
         type: "button",
-        className: "browser-tab-close",
-        "aria-label": t("closeTab") + ": " + titleText,
+        className: "tab-close",
+        tabindex: "-1",
+        "aria-label": t("closeTab") + ": " + title,
         title: t("closeTab"),
-        text: "×",
         onClick: function (event) {
           event.stopPropagation();
-          void closeTab(tab.id);
+          void closeTab(id);
         },
-      });
-      var children = [
-        el("span", {
-          className: "browser-tab-badge",
-          "data-owner": tab.owner,
-          text: isAgent ? t("agent") + (tab.taskId !== null && tab.taskId !== undefined ? " · " + String(tab.taskId) : "") : t("user"),
-        }),
-        el("span", { className: "browser-tab-title", text: titleText, title: tab.url || "" }),
-      ];
-      if (isAgent) {
-        var held = tabHeldByAgent(tab);
-        var controlType = held ? "takeControl" : "releaseControl";
-        children.push(el("button", {
-          type: "button",
-          className: "browser-tab-control",
-          text: t(controlType),
-          onClick: function (event) {
-            event.stopPropagation();
-            sendControl(controlType, tab.id);
-          },
-        }));
-      }
-      children.push(close);
-      var tabButton = el("div", {
-        className: "browser-tab",
+      }, [icon("x")]);
+      var node = el("div", {
+        className: "tab",
         role: "tab",
+        tabindex: "-1",
+        title: tooltip,
         "aria-selected": selected ? "true" : "false",
-        tabindex: "0",
-        onClick: function () { selectTab(tab.id); },
-        onKeydown: function (event) {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            selectTab(tab.id);
-          }
-        },
-      }, children);
-      list.appendChild(tabButton);
+        "aria-label": owner + ": " + title,
+        "data-tab-id": id,
+        "data-group": isAgent ? "agent" : "user",
+        "data-group-start": groupStart ? "true" : "false",
+        "data-lead": position === 0 ? "true" : "false",
+        "data-pending": entry.pending ? "true" : "false",
+        onClick: function () { selectTab(id); },
+        onKeydown: function (event) { onTabKeydown(event, id); },
+      }, [
+        badge,
+        el("span", { className: "tab-title", text: title }),
+        close,
+      ]);
+      node.style.order = String(position);
+      list.appendChild(node);
+      if (selected) selectedNode = node;
+      if (id === focusedId) focusNode = node;
     });
+    if (focusNode) setRovingNode(focusNode, true);
+    else setRovingNode(selectedNode || visualTabNodes()[0] || null, false);
+    if (selectedNode && currentId !== lastScrolledTabId) {
+      lastScrolledTabId = currentId;
+      if (typeof selectedNode.scrollIntoView === "function") {
+        try { selectedNode.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (error) { /* ignore */ }
+      }
+    }
+
+    // Narrow screens swap the strip for a grouped dropdown (same entries, visual order).
+    var select = byId("tab-select");
+    select.textContent = "";
+    var optionKey = "";
+    var groupNode = null;
+    visual.forEach(function (entry) {
+      var key = tabEntryGroupKey(entry);
+      if (key !== optionKey) {
+        optionKey = key;
+        var taskId = entry.pending ? "" : entry.tab.taskId;
+        var label = key === "user"
+          ? t("groupUser")
+          : t("groupAgent", { id: String(taskId === null || taskId === undefined ? "" : taskId) });
+        groupNode = el("optgroup", { label: label });
+        select.appendChild(groupNode);
+      }
+      groupNode.appendChild(el("option", { value: entry.id, text: tabEntryTitle(entry) }));
+    });
+    select.value = currentId;
+    select.disabled = visual.length === 0;
+    byId("tab-close-current").disabled = !currentId;
+
     var atCreateCap = visiblePendingRecords().length >= MAX_PENDING_CREATES;
     byId("new-tab").disabled = atCreateCap;
     byId("empty-new").disabled = atCreateCap;
-    var current = activeTab();
-    var hint = byId("tab-hint");
-    if (current) {
-      hint.textContent = tabHeldByAgent(current)
-        ? t("agentControllingHint")
-        : current.owner === "worker" ? t("agentHint") : t("userHint");
-      hint.hidden = false;
-    } else {
-      hint.hidden = true;
-    }
     renderControlOverlay();
+  }
+
+  // Inline validation for the omnibox: the message sits under the field, the
+  // field is marked invalid, and no page-level error is raised.
+  function setAddressHint(message) {
+    var hint = byId("address-hint");
+    byId("address-hint-text").textContent = message || "";
+    hint.hidden = !message;
+    byId("address").setAttribute("aria-invalid", message ? "true" : "false");
+    byId("address-form").setAttribute("data-invalid", message ? "true" : "false");
   }
 
   function updateAddress() {
@@ -657,6 +927,27 @@
       } else {
         input.value = "";
       }
+      setAddressHint("");
+    }
+  }
+
+  function renderEmpty() {
+    var kind = state.emptyKind || "none";
+    var title = byId("empty-title");
+    var text = byId("empty-text");
+    var button = byId("empty-new");
+    if (kind === "creating") {
+      title.textContent = t("creating");
+      text.textContent = t("creatingText");
+      button.hidden = true;
+    } else if (kind === "noaccess") {
+      title.textContent = t("noAccessTitle");
+      text.textContent = t("noAccess");
+      button.hidden = true;
+    } else {
+      title.textContent = t("emptyTitle");
+      text.textContent = t("empty");
+      button.hidden = false;
     }
   }
 
@@ -664,23 +955,21 @@
     var current = activeTab();
     var pending = activePendingCreate();
     var empty = byId("empty");
-    var emptyText = byId("empty-text");
-    var emptyNew = byId("empty-new");
     var canvasWrap = byId("canvas-wrap");
     if (current) {
       empty.hidden = true;
       canvasWrap.hidden = false;
       layoutCanvas();
     } else if (pending) {
+      state.emptyKind = "creating";
+      renderEmpty();
       empty.hidden = false;
       canvasWrap.hidden = true;
-      emptyText.textContent = t("creating");
-      emptyNew.hidden = true;
     } else {
+      state.emptyKind = access ? "none" : "noaccess";
+      renderEmpty();
       empty.hidden = false;
       canvasWrap.hidden = true;
-      emptyText.textContent = t("empty");
-      emptyNew.hidden = false;
     }
   }
 
@@ -2928,12 +3217,17 @@
     }
     var input = byId("address");
     var raw = input.value.trim();
-    if (!raw) return;
-    var normalized = Lib.normalizeAddress(raw);
-    if (!/^https?:\/\//i.test(normalized)) {
-      showError(t("unsupportedUrl"));
+    if (!raw) {
+      setAddressHint("");
       return;
     }
+    var checked = Lib.validateAddress(raw);
+    if (!checked.ok) {
+      setAddressHint(t("unsupportedUrl"));
+      return;
+    }
+    setAddressHint("");
+    var normalized = checked.url;
     showError("");
     if (!state.activeTabId) {
       input.blur();
@@ -2954,13 +3248,171 @@
     input.blur();
   }
 
+  // ------------------------------------------------ Shell: popovers & keys
+
+  var POPOVERS = {
+    connection: { button: "connection-btn", pop: "connection-pop" },
+    help: { button: "help-btn", pop: "help-pop" },
+  };
+
+  function closePopover(restoreFocus) {
+    var name = state.openPopover;
+    if (!name) return;
+    var cfg = POPOVERS[name];
+    var button = byId(cfg.button);
+    byId(cfg.pop).hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    state.openPopover = "";
+    if (restoreFocus) {
+      try { button.focus(); } catch (error) { /* ignore */ }
+    }
+  }
+
+  function openPopover(name) {
+    if (!POPOVERS[name]) return;
+    closePopover(false);
+    var cfg = POPOVERS[name];
+    byId(cfg.pop).hidden = false;
+    byId(cfg.button).setAttribute("aria-expanded", "true");
+    state.openPopover = name;
+    if (name === "connection") {
+      renderConnection();
+      syncQualityRadios();
+    }
+    var first = name === "connection" ? byId("quality-" + state.quality) : byId("help-close");
+    try { first.focus(); } catch (error) { /* ignore */ }
+  }
+
+  function togglePopover(name) {
+    if (state.openPopover === name) closePopover(true);
+    else openPopover(name);
+  }
+
+  // A non-modal popover: leaving it with Tab (focus moves to something outside) closes it.
+  function wirePopoverDismiss(name) {
+    var cfg = POPOVERS[name];
+    var pop = byId(cfg.pop);
+    pop.addEventListener("focusout", function (event) {
+      if (state.openPopover !== name) return;
+      var next = event.relatedTarget;
+      if (!next) return;
+      if (containsNode(pop, next) || next === byId(cfg.button)) return;
+      closePopover(false);
+    });
+  }
+
+  function onGlobalPointerDown(event) {
+    if (!state.openPopover) return;
+    var cfg = POPOVERS[state.openPopover];
+    if (containsNode(byId(cfg.pop), event.target) || containsNode(byId(cfg.button), event.target)) return;
+    closePopover(false);
+  }
+
+  function isTypingTarget(target) {
+    if (!target) return false;
+    var tag = String(target.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+  }
+
+  function focusAddress() {
+    var input = byId("address");
+    if (input.disabled) {
+      if (isControlLocked()) showToast(t("lockedToast"));
+      return;
+    }
+    try { input.focus(); } catch (error) { /* ignore */ }
+    if (typeof input.select === "function") input.select();
+  }
+
+  function runShortcut(action) {
+    if (action === "newTab") {
+      void createTab(null);
+    } else if (action === "closeTab") {
+      var id = state.activePendingId || state.activeTabId;
+      if (id) void closeTab(id);
+    } else if (action === "focusAddress") {
+      focusAddress();
+    } else if (action === "nextTab" || action === "prevTab") {
+      var ids = Lib.orderTabEntries(displayTabs()).map(function (entry) { return entry.id; });
+      var target = Lib.cycleTabId(ids, state.activePendingId || state.activeTabId || "", action === "nextTab" ? 1 : -1);
+      if (target) selectTab(target);
+    }
+  }
+
+  // Capture phase on the document so the shell shortcuts win over the hidden
+  // text-input layer that otherwise forwards every Ctrl/Cmd combination to the page.
+  function onGlobalKeydown(event) {
+    if (event.key === "Escape" && state.openPopover) {
+      event.preventDefault();
+      event.stopPropagation();
+      closePopover(true);
+      return;
+    }
+    if (event.isComposing || state.composing) return;
+    var action = Lib.shortcutAction(event);
+    if (action) {
+      event.preventDefault();
+      event.stopPropagation();
+      runShortcut(action);
+      return;
+    }
+    if (event.key === "?" && !event.ctrlKey && !event.metaKey && !event.altKey && !isTypingTarget(event.target)) {
+      event.preventDefault();
+      openPopover("help");
+    }
+  }
+
+  // Same path the old sync-failed chip used, but available any time from the connection popover.
+  function manualReconnectNow() {
+    if (!access) return;
+    state.manualReconnect = false;
+    state.recoveryUsed = false;
+    updateReadinessUI();
+    if (state.ws) {
+      try { state.ws.close(); } catch (error) { /* ignore */ }
+    } else {
+      connectWs();
+    }
+  }
+
+  function wireShell() {
+    byId("tab-select").addEventListener("change", function (event) {
+      var value = event.target && event.target.value;
+      if (value) selectTab(value);
+    });
+    byId("tab-close-current").addEventListener("click", function () {
+      var id = state.activePendingId || state.activeTabId;
+      if (id) void closeTab(id);
+    });
+    byId("connection-btn").addEventListener("click", function () { togglePopover("connection"); });
+    byId("help-btn").addEventListener("click", function () { togglePopover("help"); });
+    byId("help-close").addEventListener("click", function () { closePopover(true); });
+    byId("reconnect-btn").addEventListener("click", function () { manualReconnectNow(); });
+    byId("error-dismiss").addEventListener("click", function () { showError(""); });
+    byId("control-shield").addEventListener("pointerdown", function (event) {
+      event.preventDefault();
+      showToast(t("lockedToast"));
+    });
+    var address = byId("address");
+    address.addEventListener("input", function () { setAddressHint(""); });
+    address.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") return;
+      address.blur();
+      setAddressHint("");
+      updateAddress();
+    });
+    wirePopoverDismiss("connection");
+    wirePopoverDismiss("help");
+    document.addEventListener("keydown", onGlobalKeydown, true);
+    document.addEventListener("pointerdown", onGlobalPointerDown, true);
+  }
+
   // Re-render every visible string after the host locale changes (live, no reload).
   function relocalize() {
     applyLabels();
     renderTabs();
     renderControlOverlay();
-    if (lastStatusArgs) setStatus(lastStatusArgs[0], lastStatusArgs[1]);
-    if (!access) byId("empty-text").textContent = t("noAccess");
+    renderEmpty();
   }
 
   // Follow host locale / theme / palette / font size live (read-only). Only the
@@ -3004,13 +3456,15 @@
     });
     byId("control-overlay-btn").addEventListener("click", function () {
       var current = activeTab();
-      if (current) sendControl("takeControl", current.id);
+      if (!current) return;
+      sendControl(tabHeldByAgent(current) ? "takeControl" : "releaseControl", current.id);
     });
+    // The radios live in the connection popover; their change events bubble to this group.
     byId("quality").addEventListener("change", function (event) {
       var next = Lib.normalizeQuality(event.target.value);
       state.quality = next;
-      event.target.value = next;
       saveQuality(next);
+      syncQualityRadios();
       if (state.activeTabId) updateSubscriptionTarget();
     });
     var syncIndicator = byId("sync-indicator");
@@ -3027,13 +3481,15 @@
         }
       });
     }
+    wireShell();
     wireInputs();
+    renderControlOverlay();
     if (!access) {
       showError(t("noAccess"));
       setStatus("error", "error");
+      state.emptyKind = "noaccess";
+      renderEmpty();
       byId("empty").hidden = false;
-      byId("empty-text").textContent = t("noAccess");
-      byId("empty-new").hidden = true;
       return;
     }
     void refreshTabs().then(function () {

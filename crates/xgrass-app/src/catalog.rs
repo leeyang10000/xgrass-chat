@@ -116,6 +116,9 @@ pub(crate) struct InstalledApp {
     pub diagnostics: Vec<String>,
     pub tokens: AppTokens,
     pub builtin: bool,
+    /// Revision of the validated manifest logo at scan time (`None` when the
+    /// manifest declares none or the file failed validation).
+    pub logo_rev: Option<String>,
 }
 
 impl fmt::Debug for InstalledApp {
@@ -141,6 +144,7 @@ impl InstalledApp {
             description: self.manifest.description.clone(),
             i18n: self.manifest.i18n.clone(),
             icon: self.manifest.icon.clone(),
+            logo: self.logo_rev.clone(),
             category: self.manifest.category.clone(),
             channel: self.channel,
             task_id: self.task_id,
@@ -570,6 +574,28 @@ impl AppManager {
     pub fn get_by_key_str(&self, key: &str) -> Result<AppSummary, AppError> {
         let key = AppKey::parse(key)?;
         self.get(&key)
+    }
+
+    /// Re-validate and read the manifest logo of one app from disk. Used by
+    /// `GET /api/apps/logo`, so the response always matches the file served
+    /// (the `rev` in a summary can be stale until the next rescan).
+    ///
+    /// Errors: `invalid_arguments` for a malformed app id, `not_found` for an
+    /// unknown app, an app without a logo or a logo that fails validation. The
+    /// messages never contain absolute paths.
+    pub fn logo(&self, key: &AppKey) -> Result<crate::logo::AppLogo, AppError> {
+        manifest::validate_id(key.id())
+            .map_err(|error| AppError::new(codes::INVALID_ARGUMENTS, error.message))?;
+        let app = self.app(key)?;
+        let Some(relative) = app.manifest.logo.as_deref() else {
+            return Err(AppError::new(codes::NOT_FOUND, "app has no logo"));
+        };
+        crate::logo::load_logo(&app.app_dir, relative).map_err(|reason| {
+            AppError::new(
+                codes::NOT_FOUND,
+                format!("app logo is unavailable: {reason}"),
+            )
+        })
     }
 
     pub fn diagnostics(&self) -> Vec<AppDiagnostic> {
@@ -1567,6 +1593,19 @@ fn scan_one(
     };
     let builtin =
         channel == AppChannel::Release && builtin_marker_valid(&root_canon, &parsed.manifest.id);
+    // A broken logo never blocks the install or start: record a diagnostic and
+    // leave `logo` empty so clients fall back to the `icon` emoji.
+    let mut logo_rev = None;
+    if let Some(logo_path) = parsed.manifest.logo.as_deref() {
+        match crate::logo::load_logo(&app_canon, logo_path) {
+            Ok(asset) => logo_rev = Some(asset.rev),
+            Err(reason) => diagnostics.push(AppDiagnostic {
+                path: format!("{relative}/app/{logo_path}"),
+                key: Some(key.as_string()),
+                message: format!("logo ignored: {reason}; the app keeps its icon"),
+            }),
+        }
+    }
     let app = Arc::new(InstalledApp {
         key: key.clone(),
         manifest: parsed.manifest,
@@ -1579,6 +1618,7 @@ fn scan_one(
         diagnostics: parsed.diagnostics,
         tokens,
         builtin,
+        logo_rev,
     });
     scanned.insert(key, app);
 }

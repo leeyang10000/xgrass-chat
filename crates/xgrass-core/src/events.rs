@@ -817,6 +817,7 @@ mod tests {
             description: "fixture".into(),
             i18n: Default::default(),
             icon: Some("🧪".into()),
+            logo: None,
             category: Some("tools".into()),
             channel: AppChannel::Dev,
             task_id: Some(7),

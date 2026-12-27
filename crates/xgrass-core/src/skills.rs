@@ -324,6 +324,92 @@ mod tests {
         assert!(skill
             .content
             .contains("Lead initiates, workers execute and verify"));
+        assert!(
+            skill.content.contains("ui-ux-pro-max"),
+            "app-development must point at the built-in ui-ux-pro-max skill"
+        );
+        assert!(
+            skill.description.contains("ui-ux-pro-max"),
+            "frontmatter must mention ui-ux-pro-max for UI work"
+        );
+    }
+
+    #[test]
+    fn bundled_ui_ux_pro_max_skill_is_english_and_has_xgrass_overlay() {
+        let catalog = load_builtin();
+        assert!(
+            catalog.get("app-development").is_some() && catalog.get("ui-ux-pro-max").is_some(),
+            "both built-in skills must load"
+        );
+        let skill = catalog
+            .get("ui-ux-pro-max")
+            .expect("bundled ui-ux-pro-max skill");
+        assert!(
+            !skill
+                .description
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "frontmatter description must be English: {}",
+            skill.description
+        );
+        assert!(
+            !skill
+                .content
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "skill body must be English"
+        );
+        assert!(skill.description.contains("xgrass.md"));
+        assert!(skill.content.contains("xgrass.md"));
+        let overlay = skill.file_path.parent().unwrap().join("xgrass.md");
+        let overlay_text = std::fs::read_to_string(&overlay).expect("xgrass.md overlay");
+        assert!(
+            !overlay_text
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "xgrass.md must be English"
+        );
+        assert!(overlay_text.contains("Host tokens"));
+        assert!(overlay_text.contains("--bg"));
+        assert!(overlay_text.contains("No raw hex"));
+    }
+
+    #[test]
+    fn bundled_logo_design_skill_is_english_and_referenced_by_app_development() {
+        let catalog = load_builtin();
+        let skill = catalog
+            .get("logo-design")
+            .expect("bundled logo-design skill");
+        assert!(
+            !skill
+                .description
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "frontmatter description must be English: {}",
+            skill.description
+        );
+        assert!(
+            !skill
+                .content
+                .chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)),
+            "skill body must be English"
+        );
+        let dir = skill.file_path.parent().unwrap();
+        assert!(dir.join("scripts/svg_audit.py").is_file());
+        assert!(dir.join("LICENSE").is_file());
+        assert!(dir.join("TRADEMARKS.md").is_file());
+        // Upstream lite layout: catalog metadata only, no third-party logo SVGs.
+        assert!(dir.join("assets/library/catalog.json").is_file());
+        assert!(!dir.join("assets/library/svg").exists());
+        assert!(!dir.join("assets/library/gallery.html").exists());
+        let guide = catalog
+            .get("app-development")
+            .expect("bundled app-development skill");
+        assert!(
+            guide.content.contains("`logo-design`"),
+            "app-development must point at the built-in logo-design skill"
+        );
     }
 
     #[test]

@@ -1,0 +1,58 @@
+{
+  "apps": [
+    {
+      "key": "release:terminal",
+      "id": "terminal",
+      "name": "Terminal",
+      "version": "0.2.3",
+      "description": "Interactive terminal sessions on this node.",
+      "i18n": {
+        "zh": {
+          "name": "终端",
+          "description": "在此节点上运行交互式终端会话。"
+        }
+      },
+      "icon": "⌨️",
+      "logo": "3f9a1c2d7b4e",
+      "category": "system",
+      "channel": "release",
+      "status": "running",
+      "diagnostics": [],
+      "uiType": "static",
+      "services": [],
+      "mcpServers": ["pty"],
+      "skills": ["skills/terminal/SKILL.md"],
+      "path": "apps/terminal",
+      "builtin": true,
+      "multiInstance": false,
+      "platforms": []
+    },
+    {
+      "key": "release:legacy",
+      "id": "legacy",
+      "name": "Legacy Notes",
+      "version": "1.0.0",
+      "description": "An app whose declared logo failed validation.",
+      "icon": "📓",
+      "category": "tools",
+      "channel": "release",
+      "status": "stopped",
+      "diagnostics": [],
+      "uiType": "static",
+      "services": [],
+      "mcpServers": [],
+      "skills": [],
+      "path": "apps/legacy",
+      "builtin": false,
+      "multiInstance": true,
+      "platforms": []
+    }
+  ],
+  "diagnostics": [
+    {
+      "path": "apps/legacy/app/assets/logo.png",
+      "key": "release:legacy",
+      "message": "logo ignored: logo must be square (got 256x128); the app keeps its icon"
+    }
+  ]
+}

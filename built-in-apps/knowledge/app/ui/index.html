@@ -9,51 +9,102 @@
     <script src="theme.js"></script>
   </head>
   <body>
-    <div class="kb-shell">
-      <header class="kb-head">
-        <div id="kb-title" class="kb-title">Knowledge</div>
-        <div id="kb-breadcrumb" class="kb-breadcrumb"></div>
-        <div class="kb-head-spacer"></div>
-        <button id="kb-refresh" class="kb-btn" type="button"></button>
+    <div id="kb-app" class="kb-app" data-layout="full" data-pane="list">
+      <header class="kb-command">
+        <div class="kb-cmd-left">
+          <button id="kb-back" class="kb-icon-btn" type="button" data-icon="back" data-i18n-label="back" hidden></button>
+          <button id="kb-nav-toggle" class="kb-icon-btn" type="button" data-icon="sidebar" data-i18n-label="toggleTree" aria-controls="kb-tree-pane" aria-expanded="false"></button>
+          <div class="kb-seg" role="group" data-i18n-label="scopeGroup">
+            <button id="kb-scope-here" class="kb-seg-btn" type="button" aria-pressed="true" data-i18n="scopeHere"></button>
+            <button id="kb-scope-all" class="kb-seg-btn" type="button" aria-pressed="false" data-i18n="scopeAll"></button>
+          </div>
+        </div>
+        <form id="kb-search-form" class="kb-omni" role="search" autocomplete="off">
+          <span class="kb-omni-icon" data-icon="search" aria-hidden="true"></span>
+          <input id="kb-search" class="kb-omni-input" type="search" spellcheck="false" enterkeyhint="search" data-i18n-label="searchLabel" data-i18n-placeholder="searchPlaceholder" />
+          <kbd class="kb-kbd kb-omni-hint" aria-hidden="true">/</kbd>
+          <button id="kb-search-clear" class="kb-icon-btn kb-omni-clear" type="button" data-icon="close" data-i18n-label="clearSearch" hidden></button>
+        </form>
+        <div class="kb-cmd-right">
+          <span id="kb-live" class="kb-live" data-state="live" role="img"><span class="kb-live-dot" aria-hidden="true"></span></span>
+          <button id="kb-import" class="kb-btn kb-btn-primary" type="button"><span data-icon="upload" aria-hidden="true"></span><span class="kb-btn-text" data-i18n="import"></span></button>
+          <button id="kb-palette-btn" class="kb-icon-btn" type="button" data-icon="command" data-i18n-label="commandPalette" aria-haspopup="dialog"></button>
+          <button id="kb-help-btn" class="kb-icon-btn" type="button" data-icon="help" data-i18n-label="shortcuts" aria-haspopup="dialog"></button>
+        </div>
       </header>
-      <div id="kb-banner" class="kb-banner" role="status" hidden></div>
-      <main class="kb-main">
-        <div id="kb-upload-panel" class="kb-upload-panel" hidden></div>
-        <section id="home-view" class="kb-view"></section>
-        <section id="collection-view" class="kb-view" hidden>
-          <div class="kb-toolbar">
-            <input id="kb-search" class="kb-input" type="search" spellcheck="false" />
-            <label class="kb-scope"><input id="kb-all-scope" type="checkbox" /><span id="kb-all-scope-label"></span></label>
-            <button id="kb-search-btn" class="kb-btn" type="button"></button>
-            <button id="kb-import-btn" class="kb-btn kb-btn-primary" type="button"></button>
-            <button id="kb-artifact-btn" class="kb-btn" type="button"></button>
+
+      <div id="kb-offline" class="kb-offline" role="status" hidden></div>
+
+      <div class="kb-body">
+        <nav id="kb-tree-pane" class="kb-pane kb-tree-pane" data-i18n-label="treeLabel">
+          <div id="kb-tree" class="kb-tree" role="tree" data-i18n-label="treeLabel"></div>
+          <div id="kb-new-collection-slot" class="kb-new-slot"></div>
+        </nav>
+
+        <section id="kb-list-pane" class="kb-pane kb-list-pane" data-i18n-label="listLabel">
+          <div class="kb-list-head">
+            <h1 id="kb-list-title" class="kb-list-title"></h1>
+            <span id="kb-list-count" class="kb-muted"></span>
+            <span class="kb-grow"></span>
+            <label class="kb-sort">
+              <span class="kb-sr" data-i18n="sortBy"></span>
+              <select id="kb-sort" class="kb-select"></select>
+            </label>
           </div>
-          <input id="kb-file-input" type="file" multiple accept=".pdf,.docx,.pptx,.md,.markdown,.txt" hidden />
-          <div id="kb-search-results" class="kb-search-results" hidden></div>
-          <div id="kb-list" class="kb-list"></div>
-          <div class="kb-pager">
-            <button id="kb-prev" class="kb-btn" type="button"></button>
-            <span id="kb-page" class="kb-muted"></span>
-            <button id="kb-next" class="kb-btn" type="button"></button>
-          </div>
-          <div id="kb-dropzone" class="kb-dropzone" hidden></div>
-          <div id="kb-artifact-panel" class="kb-panel" hidden></div>
+          <div id="kb-bulk" class="kb-bulk" hidden></div>
+          <div id="kb-list-body" class="kb-list-body"></div>
         </section>
-        <section id="detail-view" class="kb-view kb-detail-view" hidden>
-          <div class="kb-detail-head">
-            <button id="kb-detail-back" class="kb-btn" type="button"></button>
-            <h2 id="kb-detail-title" class="kb-detail-title"></h2>
-          </div>
-          <div id="kb-detail-actions" class="kb-detail-actions"></div>
-          <form id="kb-edit-form" class="kb-edit-form" hidden></form>
-          <div id="kb-detail-info" class="kb-detail-info"></div>
-          <div id="kb-pages-controls" class="kb-row"></div>
-          <div id="kb-pages" class="kb-pages"></div>
+
+        <section id="kb-reader-pane" class="kb-pane kb-reader-pane" data-i18n-label="readerLabel">
+          <div id="kb-reader" class="kb-reader"></div>
         </section>
-      </main>
-      <div id="kb-status" class="kb-status" hidden></div>
+      </div>
+
+      <div id="kb-tray" class="kb-tray" role="region" data-i18n-label="trayLabel" hidden></div>
+
+      <footer class="kb-foot">
+        <span id="kb-foot-conn" class="kb-foot-conn"></span>
+        <span id="kb-foot-count" class="kb-foot-count"></span>
+        <span id="kb-foot-time" class="kb-foot-time"></span>
+      </footer>
+
+      <div id="kb-drawer-scrim" class="kb-scrim" hidden></div>
+      <aside id="kb-drawer" class="kb-drawer" role="dialog" aria-modal="true" aria-labelledby="kb-drawer-title" hidden></aside>
+
+      <div id="kb-palette" class="kb-overlay" hidden>
+        <div class="kb-dialog kb-palette-dialog" role="dialog" aria-modal="true" data-i18n-label="commandPalette">
+          <div class="kb-palette-field">
+            <span data-icon="command" aria-hidden="true"></span>
+            <input id="kb-palette-input" class="kb-palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="kb-palette-list" aria-autocomplete="list" spellcheck="false" autocomplete="off" data-i18n-label="commandPalette" data-i18n-placeholder="palettePlaceholder" />
+          </div>
+          <div id="kb-palette-list" class="kb-palette-list" role="listbox"></div>
+        </div>
+      </div>
+
+      <div id="kb-help" class="kb-overlay" hidden>
+        <div class="kb-dialog kb-help-dialog" role="dialog" aria-modal="true" aria-labelledby="kb-help-title">
+          <div class="kb-dialog-head">
+            <h2 id="kb-help-title" class="kb-dialog-title" data-i18n="shortcuts"></h2>
+            <button id="kb-help-close" class="kb-icon-btn" type="button" data-icon="close" data-i18n-label="close"></button>
+          </div>
+          <div id="kb-help-body" class="kb-help-body"></div>
+        </div>
+      </div>
+
+      <div id="kb-drop" class="kb-drop" aria-hidden="true" hidden>
+        <div class="kb-drop-card">
+          <span class="kb-drop-mark" data-icon="upload"></span>
+          <div id="kb-drop-title" class="kb-drop-title"></div>
+          <div id="kb-drop-hint" class="kb-muted"></div>
+        </div>
+      </div>
+
+      <div id="kb-announce" class="kb-sr" role="status" aria-live="polite" aria-atomic="true"></div>
+      <input id="kb-file-input" type="file" multiple accept=".pdf,.docx,.pptx,.md,.markdown,.txt" hidden tabindex="-1" />
     </div>
     <script src="lib.js"></script>
+    <script src="text.js"></script>
+    <script src="icons.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -469,6 +469,7 @@ async fn install_locked(
         diagnostics: parsed.diagnostics.clone(),
         tokens: tokens.clone(),
         builtin: false,
+        logo_rev: None,
     };
     if let Some(script) = manifest.scripts.install.as_deref() {
         let gateway_port = *inner.gateway_port.read().expect("gateway port lock");
@@ -1186,7 +1187,7 @@ const SCAFFOLD_INDEX_HTML: &str = r#"<!doctype html>
 
 fn scaffold_readme(id: &str) -> String {
     format!(
-        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n\nBefore editing or managing this app, load the built-in `app-development` skill (`skill` tool, name `app-development`) and use the `app` tool for lifecycle actions (`install` with `replace: true`, `start`, `stop`, `export`, `uninstall`). Never hand-write `$XGRASS_HOME/apps` or release roots.\n"
+        "# {id}\n\nDev app scaffolded under `tasks/{{taskId}}/apps/{id}`.\n\n- Manifest: `app/app.json`\n- UI: `app/ui/index.html`\n- Data directory (never exported): `data/`\n\nBefore editing or managing this app, load the built-in `app-development` skill (`skill` tool, name `app-development`) and use the `app` tool for lifecycle actions (`install` with `replace: true`, `start`, `stop`, `export`, `uninstall`). Never hand-write `$XGRASS_HOME/apps` or release roots. When changing the app UI, also load the built-in `ui-ux-pro-max` skill and follow `xgrass.md` in that skill directory so the look stays on host tokens.\n"
     )
 }
 

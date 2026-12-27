@@ -2,129 +2,24 @@
   "use strict";
 
   var Lib = window.LibraryLib;
+  var Icons = window.LibraryIcons;
+  var I18N = window.LibraryI18n;
   var Theme = window.XgrassTheme || null;
-  var lang = Theme ? Theme.initialLocale() : ((navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
-  var TEXT = {
-    zh: {
-      title: "资料库",
-      refresh: "刷新",
-      searchPlaceholder: "搜索文件名、用途说明或任务…",
-      kindAll: "全部类型",
-      kindText: "文本",
-      kindImage: "图片",
-      kindPdf: "PDF",
-      kindDocument: "文档",
-      kindSheet: "表格",
-      kindSlide: "演示文稿",
-      kindOther: "其他",
-      sinceAll: "全部时间",
-      since24h: "最近 24 小时",
-      since7d: "最近 7 天",
-      since30d: "最近 30 天",
-      sourceAll: "全部来源任务",
-      sourceTask: "任务 #{id}",
-      prev: "上一页",
-      next: "下一页",
-      loading: "加载中…",
-      loadingPreview: "正在加载预览…",
-      empty: "当前工作区还没有已登记的交付文件。任务成功交付文件后会出现在这里。",
-      emptySearch: "没有符合筛选条件的文件。",
-      indexFailed: "读取失败：{message}",
-      retry: "重试",
-      back: "返回",
-      delivered: "交付时间",
-      path: "路径",
-      size: "大小",
-      type: "类型",
-      description: "用途说明",
-      fallbackNote: "未填写用途说明，以下为任务摘要：{summary}",
-      titleField: "标题",
-      actor: "执行者",
-      batch: "交付批次",
-      task: "来源任务",
-      openTask: "查看来源任务",
-      saveKnowledge: "存入知识库",
-      savedRequest: "已请求打开知识库导入：{name}",
-      preview: "预览",
-      currentFileNote: "预览的是当前文件，并非历史快照。",
-      missing: "文件已从工作区移除或路径已变更。",
-      tooLarge: "文件超过预览上限，可下载后查看。",
-      unsupported: "该格式不支持内嵌预览。",
-      metadataOnly: "该类型仅提供打开或下载。",
-      truncated: "内容已截断。",
-      imagePreview: "图片预览",
-      deliveries: "同路径交付记录（{count}）",
-      current: "当前查看",
-      download: "下载",
-      noteCurrent: "历史交付只记录来源信息，预览始终读取当前文件。",
-      noAccess: "缺少 Library 访问凭据，请从启动台重新打开资料库。",
-      previewTitle: "交付文件",
-      open: "打开",
-      minutesRefresh: "刷新失败：{message}（保留上次数据）",
-      taskFiltered: "已筛选来源任务 #{id}",
-    },
-    en: {
-      title: "Library",
-      refresh: "Refresh",
-      searchPlaceholder: "Search file name, purpose note or task…",
-      kindAll: "All types",
-      kindText: "Text",
-      kindImage: "Image",
-      kindPdf: "PDF",
-      kindDocument: "Document",
-      kindSheet: "Spreadsheet",
-      kindSlide: "Presentation",
-      kindOther: "Other",
-      sinceAll: "All time",
-      since24h: "Last 24 hours",
-      since7d: "Last 7 days",
-      since30d: "Last 30 days",
-      sourceAll: "All source tasks",
-      sourceTask: "Task #{id}",
-      prev: "Previous",
-      next: "Next",
-      loading: "Loading…",
-      loadingPreview: "Loading preview…",
-      empty: "No delivered files recorded for this workspace yet. Files appear here after a task completes with deliverables.",
-      emptySearch: "No files match the current filters.",
-      indexFailed: "Could not read the library: {message}",
-      retry: "Retry",
-      back: "Back",
-      delivered: "Delivered",
-      path: "Path",
-      size: "Size",
-      type: "Type",
-      description: "Purpose note",
-      fallbackNote: "No purpose note was provided. Task summary: {summary}",
-      titleField: "Title",
-      actor: "Worker",
-      batch: "Delivery batch",
-      task: "Source task",
-      openTask: "View source task",
-      saveKnowledge: "Save to Knowledge",
-      savedRequest: "Requested Knowledge import for {name}",
-      preview: "Preview",
-      currentFileNote: "Previewing the current file, not a historical snapshot.",
-      missing: "The file was removed from the workspace or its path changed.",
-      tooLarge: "The file exceeds the preview limit; download it to view.",
-      unsupported: "This format does not support inline preview.",
-      metadataOnly: "Metadata only for this type; open or download it instead.",
-      truncated: "Content was truncated.",
-      imagePreview: "Image preview",
-      deliveries: "Deliveries of this path ({count})",
-      current: "Current view",
-      download: "Download",
-      noteCurrent: "Historical deliveries keep source info only; preview always reads the current file.",
-      noAccess: "Missing Library access capability. Reopen Library from the Launchpad.",
-      previewTitle: "Delivered file",
-      open: "Open",
-      minutesRefresh: "Refresh failed: {message} (keeping last data)",
-      taskFiltered: "Filtered to source task #{id}",
-    },
-  };
+  var lang = Theme ? Theme.initialLocale() : (String(navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
+
+  var STALE = { stale: true };
+  var VIEW_KEY = "xgrass.library.view";
+  var FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  var KIND_KEYS = { text: "kindText", image: "kindImage", pdf: "kindPdf", document: "kindDocument", sheet: "kindSheet", slide: "kindSlide", other: "kindOther" };
+  var GROUP_KEYS = { today: "groupToday", yesterday: "groupYesterday", week: "groupWeek", earlier: "groupEarlier" };
+  var SINCE_KEYS = { "": "sinceAll", "24h": "since24h", "7d": "since7d", "30d": "since30d" };
+  var SINCE_VALUES = ["", "24h", "7d", "30d"];
+  var BASE64_RE = /^[A-Za-z0-9+\/=\s]*$/;
+
+  /* ------------------------------------------------------------ helpers -- */
 
   function t(key, params) {
-    var text = (TEXT[lang] && TEXT[lang][key]) || TEXT.en[key] || key;
+    var text = (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
     if (params) {
       Object.keys(params).forEach(function (name) {
         text = text.split("{" + name + "}").join(String(params[name]));
@@ -133,27 +28,33 @@
     return text;
   }
 
+  function locale() {
+    return lang === "zh" ? "zh-CN" : "en";
+  }
+
   function byId(id) {
     return document.getElementById(id);
   }
 
+  /** Build a node. Text always goes through textContent / text nodes. */
   function el(tag, attrs, children) {
     var node = document.createElement(tag);
     if (attrs) {
       Object.keys(attrs).forEach(function (key) {
         var value = attrs[key];
-        if (key === "text") node.textContent = value == null ? "" : String(value);
-        else if (key === "className") node.className = value;
-        else if (key === "onClick") node.addEventListener("click", value);
-        else if (key === "disabled") node.disabled = Boolean(value);
+        if (value === undefined || value === null || value === false) return;
+        if (key === "text") node.textContent = String(value);
+        else if (key === "className") node.className = String(value);
         else if (key === "hidden") node.hidden = Boolean(value);
-        else if (key === "selected") node.selected = Boolean(value);
-        else if (key === "value") node.value = value == null ? "" : String(value);
-        else if (value !== undefined && value !== null) node.setAttribute(key, String(value));
+        else if (key === "disabled") node.disabled = Boolean(value);
+        else if (key === "checked") node.checked = Boolean(value);
+        else if (key === "value") node.value = String(value);
+        else if (key.indexOf("on") === 0 && typeof value === "function") node.addEventListener(key.slice(2).toLowerCase(), value);
+        else node.setAttribute(key, value === true ? "" : String(value));
       });
     }
     (children || []).forEach(function (child) {
-      if (child === null || child === undefined) return;
+      if (child === null || child === undefined || child === false) return;
       node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
     });
     return node;
@@ -164,32 +65,107 @@
     return node;
   }
 
+  function ic(name) {
+    return Icons.icon(name);
+  }
+
+  function isTyping(target) {
+    if (!target || !target.tagName) return false;
+    var tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+  }
+
+  function reducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function isMac() {
+    return /Mac|iPhone|iPad/i.test(String(navigator.platform || navigator.userAgent || ""));
+  }
+
+  function whenText(value) {
+    return Lib.formatWhen(value, Date.now(), locale());
+  }
+
+  function kindName(kind) {
+    return KIND_KEYS[kind] ? t(KIND_KEYS[kind]) : t("kindOther");
+  }
+
+  function sinceName(value) {
+    return t(SINCE_KEYS[value] || "sinceAll");
+  }
+
+  /* -------------------------------------------------------------- state -- */
+
   var access = Lib.parseAccessHash(window.location.hash, "libraryAccess");
   var apiBase = Lib.hostCapabilityBase(window.location.pathname, "library");
   var focusUrl = Lib.hostFocusPath(window.location.pathname);
+
+  function loadViewPref() {
+    try {
+      var value = window.localStorage.getItem(VIEW_KEY);
+      return value === "table" ? "table" : "grid";
+    } catch (error) {
+      return "grid";
+    }
+  }
+
   var state = {
     items: [],
-    sources: [],
+    consumed: 0,
     total: 0,
-    offset: 0,
-    limit: 30,
     hasMore: false,
-    search: "",
-    kind: "",
-    since: "",
-    taskId: "",
-    selectedId: null,
+    filters: { search: "", kind: "", since: "", taskId: "" },
+    sources: [],
+    counts: null,
+    phase: "loading",
+    errorMessage: "",
+    noAccess: false,
+    moreLoading: false,
+    moreError: "",
+    updatedAt: 0,
+    view: loadViewPref(),
+    stacked: false,
+    layout: Lib.createLibraryViewState(),
+    activeId: null,
+    inspectedId: null,
+    inspectorOpen: false,
     preview: null,
+    previewState: "idle",
     previewError: "",
-    view: Lib.createLibraryViewState(),
+    frameFromList: false,
+    conn: "live",
     focusSeq: 0,
+    focusFailures: 0,
     focusStopped: false,
     parentOrigin: "",
     active: false,
     pendingTask: null,
     pendingKnowledge: null,
-    loading: false,
   };
+
+  var optMap = new Map();
+  var generation = 0;
+  var facetSeq = 0;
+  var previewSeq = 0;
+  var refreshing = false;
+  var searchTimer = 0;
+  var inspectTimer = 0;
+  var toastTimer = 0;
+  var scrollFrame = 0;
+  var overlay = null;
+  var popover = null;
+  var look = null;
+  var lookUi = null;
+  var lookSeq = 0;
+  var lastStacked = null;
+  var downloading = false;
+
+  /* ---------------------------------------------------------- transport -- */
 
   function api(method, path, query) {
     if (!access) return Promise.reject({ code: "UNAUTHORIZED", message: t("noAccess") });
@@ -218,173 +194,1022 @@
     });
   }
 
-  function showError(message) {
-    var node = byId("library-error");
-    node.textContent = message || "";
-    node.hidden = !message;
+  function fetchQuery(query) {
+    return api("GET", "/artifacts", query);
   }
 
-  function status(message) {
-    var node = byId("library-status");
-    node.textContent = message || "";
-    node.hidden = !message;
+  function fetchPage(offset, limit) {
+    return fetchQuery(Lib.filterParams({
+      offset: offset,
+      limit: limit,
+      search: state.filters.search,
+      kind: state.filters.kind,
+      since: state.filters.since,
+      taskId: state.filters.taskId,
+    }));
   }
 
-  function applyLabels() {
-    document.title = t("title");
-    byId("library-title").textContent = t("title");
-    byId("refresh-btn").textContent = t("refresh");
-    byId("search-input").placeholder = t("searchPlaceholder");
-    byId("prev-btn").textContent = t("prev");
-    byId("next-btn").textContent = t("next");
-    byId("back-btn").textContent = t("back");
-    fillSelect(byId("kind-filter"), [
-      ["", "kindAll"], ["text", "kindText"], ["image", "kindImage"], ["pdf", "kindPdf"],
-      ["document", "kindDocument"], ["sheet", "kindSheet"], ["slide", "kindSlide"], ["other", "kindOther"],
-    ], state.kind);
-    fillSelect(byId("since-filter"), [
-      ["", "sinceAll"], ["24h", "since24h"], ["7d", "since7d"], ["30d", "since30d"],
-    ], state.since);
-    renderSourceFilter();
+  var previewCache = new Map();
+  var previewInflight = new Map();
+
+  function cachePut(id, data) {
+    previewCache.delete(id);
+    previewCache.set(id, data);
+    while (previewCache.size > 20) previewCache.delete(previewCache.keys().next().value);
   }
 
-  function fillSelect(node, entries, selected) {
+  function getPreview(id) {
+    if (previewCache.has(id)) {
+      var hit = previewCache.get(id);
+      cachePut(id, hit);
+      return Promise.resolve(hit);
+    }
+    if (previewInflight.has(id)) return previewInflight.get(id);
+    var pending = api("GET", "/artifacts/" + encodeURIComponent(id) + "/preview").then(function (data) {
+      previewInflight.delete(id);
+      if (data) cachePut(id, data);
+      return data;
+    }, function (error) {
+      previewInflight.delete(id);
+      throw error;
+    });
+    previewInflight.set(id, pending);
+    return pending;
+  }
+
+  /* ----------------------------------------------------- announcements -- */
+
+  function announce(message) {
+    var live = byId("live");
+    live.textContent = "";
+    window.setTimeout(function () { live.textContent = message || ""; }, 30);
+  }
+
+  function dismissToast() {
+    window.clearTimeout(toastTimer);
+    var host = byId("toast-host");
+    var node = host.firstElementChild;
+    if (!node) return;
+    if (reducedMotion()) {
+      clear(host);
+      return;
+    }
+    node.setAttribute("data-leaving", "true");
+    window.setTimeout(function () { if (node.parentNode === host) host.removeChild(node); }, 100);
+  }
+
+  /** Inline toast at the bottom of the gallery; `onAction` is a front-end-only undo/retry. */
+  function toast(message, options) {
+    var opts = options || {};
+    var host = byId("toast-host");
+    window.clearTimeout(toastTimer);
+    clear(host);
+    var node = el("div", {
+      className: "toast",
+      role: opts.tone === "error" ? "alert" : "status",
+      "data-tone": opts.tone || "info",
+    }, [
+      el("span", { className: "toast-text", text: message }),
+      opts.actionLabel ? el("button", {
+        type: "button",
+        className: "btn",
+        text: opts.actionLabel,
+        onClick: function () {
+          dismissToast();
+          if (opts.onAction) opts.onAction();
+        },
+      }) : null,
+      el("button", { type: "button", className: "btn btn-icon", "aria-label": t("dismiss"), onClick: dismissToast }, [ic("close")]),
+    ]);
+    host.appendChild(node);
+    if (opts.tone !== "error") announce(message);
+    toastTimer = window.setTimeout(dismissToast, opts.actionLabel || opts.tone === "error" ? 8000 : 4500);
+  }
+
+  /* ----------------------------------------------------- static chrome -- */
+
+  function setSegButton(id, iconName, label) {
+    var button = byId(id);
+    clear(button);
+    button.appendChild(ic(iconName));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+  }
+
+  function applyStatic() {
+    document.title = t("appTitle");
+    byId("view-seg").setAttribute("aria-label", t("viewLabel"));
+    setSegButton("view-grid", "grid", t("viewGrid"));
+    setSegButton("view-table", "rows", t("viewTable"));
+    var searchIcon = byId("search-ic");
+    if (!searchIcon.firstChild) searchIcon.appendChild(ic("search"));
+    var input = byId("search-input");
+    input.setAttribute("aria-label", t("searchLabel"));
+    input.placeholder = t("searchPlaceholder");
+    var filterIcon = byId("filters-ic");
+    if (!filterIcon.firstChild) filterIcon.appendChild(ic("filter"));
+    byId("filters-label").textContent = t("moreFilters");
+    var menu = byId("menu-btn");
+    clear(menu);
+    menu.appendChild(ic("more"));
+    menu.setAttribute("aria-label", t("menuLabel"));
+    menu.title = t("menuLabel");
+    byId("facets").setAttribute("aria-label", t("facetsLabel"));
+    byId("filter-chips").setAttribute("aria-label", t("activeFilters"));
+    byId("inspector").setAttribute("aria-label", t("inspectorLabel"));
+    var listRegion = byId("content");
+    listRegion.setAttribute("role", "region");
+    listRegion.setAttribute("aria-label", t("listLabel"));
+    syncViewButtons();
+    syncFilterBadge();
+  }
+
+  function syncViewButtons() {
+    byId("view-grid").setAttribute("aria-pressed", state.view === "grid" ? "true" : "false");
+    byId("view-table").setAttribute("aria-pressed", state.view === "table" ? "true" : "false");
+    byId("app").dataset.view = state.view;
+  }
+
+  function syncFilterBadge() {
+    var count = Lib.moreFilterCount(state.filters);
+    var badge = byId("filters-badge");
+    badge.hidden = count === 0;
+    badge.textContent = String(count);
+    byId("filters-btn").setAttribute("aria-label", t("moreFilters") + (count ? " (" + count + ")" : ""));
+  }
+
+  /* ------------------------------------------------------------- facets -- */
+
+  function renderFacets() {
+    var node = byId("facets");
+    var focused = node.contains(document.activeElement) ? document.activeElement.getAttribute("data-kind") : null;
     clear(node);
-    entries.forEach(function (entry) {
-      var option = el("option", { value: entry[0], text: t(entry[1]) });
-      if (entry[0] === selected) option.selected = true;
-      node.appendChild(option);
+    Lib.buildFacets(state.counts, state.filters.kind).forEach(function (facet) {
+      var name = facet.kind ? kindName(facet.kind) : t("kindAll");
+      var button = el("button", {
+        type: "button",
+        className: "chip",
+        "aria-pressed": facet.active ? "true" : "false",
+        "data-kind": facet.kind,
+        "data-empty": facet.count === 0 ? "true" : "false",
+        "aria-label": facet.count === null ? name : t("facetCount", { name: name, count: facet.count }),
+        onClick: function () { updateFilters({ kind: facet.kind }); },
+        onKeydown: facetKeydown,
+      }, [
+        el("span", { text: name }),
+        facet.count === null ? null : el("span", { className: "chip-n", text: String(facet.count) }),
+      ]);
+      node.appendChild(button);
+      if (focused !== null && focused === facet.kind) button.focus({ preventScroll: true });
+    });
+    node.setAttribute("aria-busy", state.counts ? "false" : "true");
+  }
+
+  function facetKeydown(event) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    var chips = Array.prototype.slice.call(byId("facets").querySelectorAll(".chip"));
+    var index = chips.indexOf(event.currentTarget);
+    if (index < 0) return;
+    event.preventDefault();
+    var next = Lib.stepIndex(index, event.key === "ArrowRight" ? 1 : -1, chips.length);
+    if (next >= 0) chips[next].focus();
+  }
+
+  function loadFacets() {
+    if (!access) return;
+    facetSeq += 1;
+    var seq = facetSeq;
+    var requests = Lib.facetRequests(state.filters);
+    Promise.all(requests.kinds.map(function (entry) {
+      return fetchQuery(entry.query).then(function (data) { return [entry.kind, Number(data && data.total) || 0]; });
+    })).then(function (pairs) {
+      if (seq !== facetSeq) return;
+      var counts = {};
+      pairs.forEach(function (pair) { counts[pair[0]] = pair[1]; });
+      state.counts = counts;
+      renderFacets();
+    }).catch(function () { /* keep the previous counts */ });
+    fetchQuery(requests.sources).then(function (data) {
+      if (seq !== facetSeq) return;
+      state.sources = Lib.mergeSources((data && data.sources) || [], state.filters.taskId);
+      if (popover && popover.kind === "filters") refreshSourceList();
+    }).catch(function () { /* keep the previous sources */ });
+  }
+
+  /* ------------------------------------------------------------ filters -- */
+
+  function sameFilters(a, b) {
+    return a.search === b.search && a.kind === b.kind && a.since === b.since && String(a.taskId) === String(b.taskId);
+  }
+
+  function syncFilterUi() {
+    renderFacets();
+    renderChips();
+    syncFilterBadge();
+    var input = byId("search-input");
+    if (input.value.trim() !== state.filters.search) input.value = state.filters.search;
+  }
+
+  /** Apply a filter patch, reload from offset 0, optionally offer an undo toast. */
+  function updateFilters(patch, options) {
+    var previous = Object.assign({}, state.filters);
+    var next = Object.assign({}, previous, patch);
+    if (sameFilters(previous, next)) return false;
+    state.filters = next;
+    syncFilterUi();
+    reload();
+    if (options && options.toast) {
+      toast(options.toast, {
+        actionLabel: t("undo"),
+        onAction: function () {
+          state.filters = previous;
+          syncFilterUi();
+          reload();
+        },
+      });
+    }
+    return true;
+  }
+
+  function clearFilters() {
+    if (!Lib.hasActiveFilters(state.filters)) return;
+    window.clearTimeout(searchTimer);
+    updateFilters({ search: "", kind: "", since: "", taskId: "" }, { toast: t("toastCleared") });
+  }
+
+  function renderChips() {
+    var node = byId("filter-chips");
+    clear(node);
+    var f = state.filters;
+    var any = Boolean(f.since || f.taskId);
+    node.hidden = !any;
+    if (!any) return;
+    function chip(label, patch) {
+      return el("button", {
+        type: "button",
+        className: "chip chip-x",
+        "aria-label": t("removeFilter", { name: label }),
+        onClick: function () { updateFilters(patch); },
+      }, [el("span", { text: label }), ic("close")]);
+    }
+    if (f.since) node.appendChild(chip(t("chipSince", { value: sinceName(f.since) }), { since: "" }));
+    if (f.taskId) node.appendChild(chip(t("chipTask", { id: f.taskId }), { taskId: "" }));
+    node.appendChild(el("button", { type: "button", className: "chip chip-link", text: t("chipClearAll"), onClick: clearFilters }));
+  }
+
+  function focusTask(taskId) {
+    var id = String(taskId);
+    if (state.filters.taskId === id) return;
+    updateFilters({ taskId: id }, { toast: t("toastFiltered", { id: id }) });
+  }
+
+  /* ---------------------------------------------------------- list data -- */
+
+  function findItem(id) {
+    for (var i = 0; i < state.items.length; i += 1) {
+      if (state.items[i].id === id) return state.items[i];
+    }
+    return null;
+  }
+
+  function orderedItems() {
+    var out = [];
+    Lib.groupByTime(state.items, Date.now()).forEach(function (group) {
+      group.items.forEach(function (item) { out.push(item); });
+    });
+    return out;
+  }
+
+  function reload() {
+    generation += 1;
+    var gen = generation;
+    window.clearTimeout(inspectTimer);
+    state.items = [];
+    state.consumed = 0;
+    state.total = 0;
+    state.hasMore = false;
+    state.phase = "loading";
+    state.errorMessage = "";
+    state.moreLoading = false;
+    state.moreError = "";
+    state.activeId = null;
+    previewCache.clear();
+    byId("scroller").scrollTop = 0;
+    renderList();
+    updateFooter();
+    announce(t("liveLoading"));
+    if (!access) {
+      state.phase = "error";
+      state.noAccess = true;
+      state.errorMessage = t("noAccess");
+      renderList();
+      updateFooter();
+      return;
+    }
+    loadFacets();
+    fetchPage(0, Lib.PAGE_SIZE).then(function (page) {
+      if (gen !== generation) return;
+      var merged = Lib.mergePage({ items: [], consumed: 0 }, page);
+      state.items = merged.items;
+      state.consumed = merged.consumed;
+      state.total = merged.total;
+      state.hasMore = merged.hasMore;
+      state.phase = "ready";
+      state.updatedAt = Date.now();
+      var order = orderedItems();
+      state.activeId = state.inspectedId && findItem(state.inspectedId) ? state.inspectedId : (order.length ? order[0].id : null);
+      renderList();
+      updateFooter();
+      announce(t("liveLoaded", { loaded: state.items.length, total: state.total }));
+      maybeFill();
+    }).catch(function (error) {
+      if (gen !== generation) return;
+      state.phase = "error";
+      state.errorMessage = Lib.errorMessage(error);
+      renderList();
+      updateFooter();
+      announce(t("liveFailed", { message: state.errorMessage }));
     });
   }
 
-  function renderSourceFilter() {
-    var node = byId("source-filter");
-    clear(node);
-    var all = el("option", { value: "", text: t("sourceAll") });
-    if (!state.taskId) all.selected = true;
-    node.appendChild(all);
-    state.sources.forEach(function (source) {
-      var label = t("sourceTask", { id: source.taskId });
-      if (source.title) label += " · " + source.title;
-      var option = el("option", { value: String(source.taskId), text: label });
-      if (String(source.taskId) === String(state.taskId)) option.selected = true;
-      node.appendChild(option);
+  function loadMore() {
+    if (state.phase !== "ready" || !state.hasMore || state.moreLoading) return Promise.resolve();
+    var gen = generation;
+    state.moreLoading = true;
+    state.moreError = "";
+    renderMore();
+    return fetchPage(state.consumed, Lib.PAGE_SIZE).then(function (page) {
+      if (gen !== generation) return;
+      state.moreLoading = false;
+      var merged = Lib.mergePage({ items: state.items, consumed: state.consumed, total: state.total, hasMore: state.hasMore }, page);
+      if (merged.stale) {
+        renderMore();
+        return;
+      }
+      state.items = merged.items;
+      state.consumed = merged.consumed;
+      state.total = merged.total;
+      state.hasMore = merged.hasMore;
+      state.updatedAt = Date.now();
+      appendItems(merged.added);
+      renderMore();
+      updateFooter();
+      announce(t("liveLoaded", { loaded: state.items.length, total: state.total }));
+      maybeFill();
+    }).catch(function (error) {
+      if (gen !== generation) return;
+      state.moreLoading = false;
+      state.moreError = Lib.errorMessage(error);
+      renderMore();
     });
-    if (state.taskId && !state.sources.some(function (source) { return String(source.taskId) === String(state.taskId); })) {
-      var extra = el("option", { value: String(state.taskId), text: t("sourceTask", { id: state.taskId }) });
-      extra.selected = true;
-      node.appendChild(extra);
+  }
+
+  /** Re-read everything already loaded, keeping scroll position and focus. */
+  function refresh(manual) {
+    if (!access) return;
+    if (state.phase !== "ready") {
+      reload();
+      return;
+    }
+    if (refreshing) return;
+    refreshing = true;
+    setRefreshBusy(true);
+    var gen = generation;
+    var target = Math.max(Lib.PAGE_SIZE, state.consumed);
+    var acc = { items: [], consumed: 0, total: 0, hasMore: false };
+    function step() {
+      return fetchPage(acc.consumed, Lib.refreshLimit(target, acc.consumed)).then(function (page) {
+        if (gen !== generation) throw STALE;
+        acc = Lib.mergePage(acc, page);
+        if (acc.stale) throw STALE;
+        if (acc.hasMore && acc.consumed < target) return step();
+        return null;
+      });
+    }
+    step().then(function () {
+      state.items = acc.items;
+      state.consumed = acc.consumed;
+      state.total = acc.total;
+      state.hasMore = acc.hasMore;
+      state.updatedAt = Date.now();
+      state.moreError = "";
+      previewCache.clear();
+      if (!state.activeId || !findItem(state.activeId)) {
+        var order = orderedItems();
+        state.activeId = order.length ? order[0].id : null;
+      }
+      renderList({ keepScroll: true });
+      updateFooter();
+      loadFacets();
+      if (state.inspectorOpen && state.inspectedId) loadInspector(state.inspectedId, { quiet: true });
+      if (manual) toast(t("toastRefreshed"));
+      maybeFill();
+    }).catch(function (error) {
+      if (error === STALE) return;
+      if (manual) toast(t("toastRefreshFailed", { message: Lib.errorMessage(error) }), { tone: "error" });
+    }).then(function () {
+      refreshing = false;
+      setRefreshBusy(false);
+    });
+  }
+
+  function setRefreshBusy(busy) {
+    var button = byId("menu-btn");
+    button.setAttribute("aria-busy", busy ? "true" : "false");
+  }
+
+  /** Infinite scroll: load the next page when the bottom is near. */
+  function maybeFill() {
+    window.requestAnimationFrame(function () {
+      var scroller = byId("scroller");
+      if (!state.hasMore || state.moreLoading || state.moreError || state.phase !== "ready") return;
+      if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 480) void loadMore();
+    });
+  }
+
+  /* ------------------------------------------------------------ rendering -- */
+
+  function groupLabel(key) {
+    return t(GROUP_KEYS[key] || "groupEarlier");
+  }
+
+  function optionLabel(item) {
+    var label = t("optionLabel", {
+      name: item.filename || item.path || "",
+      type: item.type || "",
+      task: item.taskId,
+      time: Lib.formatTime(item.deliveredAt),
+    });
+    if (item.deliveryCount > 1) label += t("optionRepeat", { count: item.deliveryCount });
+    return label;
+  }
+
+  function buildOption(item) {
+    var kind = item.kind || "other";
+    var name = item.filename || item.path || "";
+    var count = Number(item.deliveryCount) || 1;
+    var pill = count > 1 ? el("span", { className: "pill", text: "\u00d7" + count, title: t("deliveriesPill", { count: count }) }) : null;
+    var node;
+    if (state.view === "table") {
+      node = el("div", {}, [
+        el("div", { className: "row-name" }, [
+          el("span", { className: "row-ic" }, [Icons.kindIcon(kind)]),
+          el("span", { className: "row-file", text: name }),
+          pill,
+        ]),
+        el("span", { className: "row-cell row-type", text: item.type || "" }),
+        el("span", { className: "row-cell row-task", text: t("sourceTask", { id: item.taskId }) }),
+        el("span", { className: "row-cell row-time", text: whenText(item.deliveredAt) }),
+      ]);
+    } else {
+      var thumb = el("div", { className: "thumb" }, [
+        Icons.kindIcon(kind),
+        el("span", { className: "ext", text: item.type || "" }),
+      ]);
+      node = el("div", {}, [
+        thumb,
+        el("div", { className: "cell-name", text: name }),
+        el("div", { className: "cell-meta" }, [el("span", { className: "t", text: whenText(item.deliveredAt) }), pill]),
+      ]);
+    }
+    node.className = "opt";
+    node.setAttribute("role", "option");
+    node.setAttribute("tabindex", "-1");
+    node.setAttribute("data-id", item.id);
+    node.setAttribute("data-kind", kind);
+    node.setAttribute("aria-selected", item.id === state.inspectedId ? "true" : "false");
+    node.setAttribute("aria-label", optionLabel(item));
+    optMap.set(item.id, node);
+    if (state.view === "grid" && kind === "image") watchThumb(node, item.id);
+    return node;
+  }
+
+  function buildGroup(group) {
+    var gid = "grp-" + group.key;
+    var body = el("div", { className: "grp-body", role: "listbox", "aria-labelledby": gid, "data-group": group.key });
+    group.items.forEach(function (item) { body.appendChild(buildOption(item)); });
+    return el("section", { className: "grp", "data-key": group.key }, [
+      el("h3", { className: "grp-h", id: gid }, [
+        el("span", { text: groupLabel(group.key) }),
+        el("span", { className: "grp-n", text: String(group.items.length) }),
+      ]),
+      body,
+    ]);
+  }
+
+  function renderSkeleton(container) {
+    container.appendChild(el("span", { className: "sr-only", role: "status", text: t("loadingList") }));
+    var body = el("div", { className: "grp-body" });
+    for (var i = 0; i < 12; i += 1) body.appendChild(el("div", { className: "sk sk-cell" }));
+    container.appendChild(el("div", { className: "grp", "aria-hidden": "true" }, [el("div", { className: "sk sk-title" }), body]));
+  }
+
+  function stateBlock(tone, iconName, title, hint, action) {
+    return el("div", { className: "state", "data-tone": tone, role: tone === "error" ? "alert" : null }, [
+      el("div", { className: "state-mark" }, [ic(iconName)]),
+      el("h3", { className: "state-title", text: title }),
+      el("p", { className: "state-hint", text: hint }),
+      action,
+    ]);
+  }
+
+  function renderTableHead() {
+    var head = byId("table-head");
+    clear(head);
+    var show = state.view === "table" && state.phase === "ready" && state.items.length > 0;
+    head.hidden = !show;
+    if (!show) return;
+    ["colName", "colType", "colTask", "colTime"].forEach(function (key) {
+      head.appendChild(el("span", { text: t(key) }));
+    });
+  }
+
+  function renderList(options) {
+    var opts = options || {};
+    var scroller = byId("scroller");
+    var content = byId("content");
+    var top = scroller.scrollTop;
+    var hadFocus = content.contains(document.activeElement);
+    disconnectThumbs();
+    clear(content);
+    optMap.clear();
+    scroller.setAttribute("aria-busy", state.phase === "loading" ? "true" : "false");
+    if (state.phase === "loading") {
+      renderSkeleton(content);
+    } else if (state.phase === "error") {
+      var retry = state.noAccess ? null : el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { reload(); } });
+      content.appendChild(stateBlock("error", "alert", t("emptyErrorTitle"), t("emptyErrorHint", { message: state.errorMessage }), retry));
+    } else if (state.items.length === 0) {
+      if (Lib.hasActiveFilters(state.filters)) {
+        content.appendChild(stateBlock("empty", "searchx", t("emptyFilteredTitle"), t("emptyFilteredHint"),
+          el("button", { type: "button", className: "btn", text: t("emptyClear"), onClick: clearFilters })));
+      } else {
+        content.appendChild(stateBlock("empty", "inbox", t("emptyNeverTitle"), t("emptyNeverHint"), null));
+      }
+    } else {
+      Lib.groupByTime(state.items, Date.now()).forEach(function (group) { content.appendChild(buildGroup(group)); });
+    }
+    renderTableHead();
+    renderMore();
+    applyActive();
+    if (opts.keepScroll) scroller.scrollTop = top;
+    if (hadFocus) focusActive();
+  }
+
+  function appendItems(added) {
+    if (!added || !added.length) return;
+    var content = byId("content");
+    var order = Lib.TIME_BUCKETS;
+    var groups = Lib.groupByTime(added, Date.now());
+    for (var i = 0; i < groups.length; i += 1) {
+      var group = groups[i];
+      var last = content.lastElementChild;
+      if (last && last.getAttribute("data-key") === group.key) {
+        var body = last.querySelector(".grp-body");
+        group.items.forEach(function (item) { body.appendChild(buildOption(item)); });
+        last.querySelector(".grp-n").textContent = String(body.children.length);
+      } else if (!last || !last.getAttribute("data-key") || order.indexOf(group.key) > order.indexOf(last.getAttribute("data-key"))) {
+        content.appendChild(buildGroup(group));
+      } else {
+        renderList({ keepScroll: true });
+        return;
+      }
+    }
+    renderTableHead();
+  }
+
+  function renderMore() {
+    var more = byId("more");
+    clear(more);
+    more.removeAttribute("data-tone");
+    if (state.phase !== "ready" || state.items.length === 0) return;
+    if (state.moreLoading) {
+      more.appendChild(el("span", { className: "sk" }));
+      more.appendChild(el("span", { text: t("moreLoading") }));
+    } else if (state.moreError) {
+      more.setAttribute("data-tone", "error");
+      more.appendChild(el("span", { text: t("moreFailed", { message: state.moreError }) }));
+      more.appendChild(el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { state.moreError = ""; void loadMore(); } }));
+    } else if (!state.hasMore && state.total > Lib.PAGE_SIZE) {
+      more.appendChild(el("span", { text: t("moreEnd", { total: state.total }) }));
+    }
+  }
+
+  function updateFooter() {
+    byId("conn-dot").setAttribute("data-state", state.conn);
+    byId("conn-text").textContent = t(state.conn === "live" ? "connLive" : state.conn === "reconnecting" ? "connReconnecting" : "connStale");
+    var count = "";
+    if (state.phase === "ready") {
+      if (state.total === 0) count = t("countNone");
+      else if (state.items.length < state.total) count = t("countLoaded", { loaded: state.items.length, total: state.total });
+      else count = t("countTotal", { total: state.total });
+    }
+    byId("foot-count").textContent = count;
+    byId("foot-updated").textContent = state.updatedAt
+      ? t("updatedAt", { time: Lib.formatWhen(state.updatedAt, state.updatedAt, locale()) })
+      : t("updatedNever");
+    renderBanner();
+  }
+
+  function renderBanner() {
+    var banner = byId("banner");
+    clear(banner);
+    banner.hidden = state.conn === "live";
+    if (state.conn === "live") return;
+    banner.setAttribute("data-tone", state.conn);
+    banner.appendChild(ic("alert"));
+    banner.appendChild(el("span", { className: "banner-text", text: t(state.conn === "stale" ? "bannerStale" : "bannerReconnecting") }));
+    banner.appendChild(el("button", { type: "button", className: "btn", text: t("bannerRefresh"), onClick: function () { refresh(true); } }));
+  }
+
+  function setConn(value) {
+    if (state.conn === value) return;
+    state.conn = value;
+    updateFooter();
+  }
+
+  /* --------------------------------------------------- active / selection -- */
+
+  function optionNodes() {
+    return Array.prototype.slice.call(byId("content").querySelectorAll(".opt"));
+  }
+
+  function applyActive() {
+    var nodes = optionNodes();
+    if (nodes.length === 0) return;
+    if (!state.activeId || !optMap.has(state.activeId)) state.activeId = nodes[0].getAttribute("data-id");
+    nodes.forEach(function (node) {
+      node.setAttribute("tabindex", node.getAttribute("data-id") === state.activeId ? "0" : "-1");
+    });
+  }
+
+  function scrollIntoNearest(node) {
+    var scroller = byId("scroller");
+    var box = node.getBoundingClientRect();
+    var area = scroller.getBoundingClientRect();
+    var headroom = 36;
+    if (box.top < area.top + headroom) scroller.scrollTop -= area.top + headroom - box.top;
+    else if (box.bottom > area.bottom - 8) scroller.scrollTop += box.bottom - area.bottom + 8;
+  }
+
+  function setActive(id, options) {
+    var opts = options || {};
+    var previous = optMap.get(state.activeId);
+    if (previous) previous.setAttribute("tabindex", "-1");
+    state.activeId = id;
+    var node = optMap.get(id);
+    if (!node) return;
+    node.setAttribute("tabindex", "0");
+    if (opts.focus) node.focus({ preventScroll: true });
+    if (opts.scroll !== false) scrollIntoNearest(node);
+  }
+
+  function focusActive() {
+    var node = optMap.get(state.activeId);
+    if (node) node.focus({ preventScroll: true });
+  }
+
+  function markSelected() {
+    optMap.forEach(function (node, id) {
+      node.setAttribute("aria-selected", id === state.inspectedId ? "true" : "false");
+    });
+  }
+
+  function scheduleInspect(id) {
+    window.clearTimeout(inspectTimer);
+    inspectTimer = window.setTimeout(function () { selectItem(id, { scroll: false }); }, 140);
+  }
+
+  function currentTarget() {
+    var id = state.inspectedId || state.activeId;
+    if (!id) return null;
+    if (state.preview && state.preview.id === id) return state.preview;
+    return findItem(id);
+  }
+
+  /* ------------------------------------------------------------ inspector -- */
+
+  function selectItem(id, options) {
+    var opts = options || {};
+    if (!id) return;
+    window.clearTimeout(inspectTimer);
+    var changed = state.inspectedId !== id;
+    var wasOpen = state.inspectorOpen;
+    state.inspectedId = id;
+    if (optMap.has(id)) setActive(id, { scroll: opts.scroll !== false });
+    if (!wasOpen && state.stacked) {
+      state.layout = Lib.libraryWithScroll(state.layout, byId("scroller").scrollTop, 0);
+    }
+    state.inspectorOpen = true;
+    markSelected();
+    applyLayout();
+    if (changed || !wasOpen || opts.force) loadInspector(id);
+    if (opts.focusInspector || (state.stacked && !wasOpen)) focusInspectorHeading();
+  }
+
+  function closeInspector(restoreFocus) {
+    if (!state.inspectorOpen) return;
+    window.clearTimeout(inspectTimer);
+    previewSeq += 1;
+    state.inspectorOpen = false;
+    state.inspectedId = null;
+    state.preview = null;
+    state.previewState = "idle";
+    markSelected();
+    applyLayout();
+    if (state.stacked) byId("scroller").scrollTop = state.layout.listScroll;
+    if (restoreFocus) focusActive();
+  }
+
+  function focusInspectorHeading() {
+    var heading = byId("inspector").querySelector(".insp-name");
+    if (heading) heading.focus({ preventScroll: true });
+  }
+
+  function loadInspector(id, options) {
+    previewSeq += 1;
+    var seq = previewSeq;
+    if (!(options && options.quiet)) {
+      state.preview = null;
+      state.previewState = "loading";
+      state.previewError = "";
+      renderInspectorFrame();
+    }
+    getPreview(id).then(function (data) {
+      if (seq !== previewSeq) return;
+      state.preview = data;
+      state.previewState = "ready";
+      if (state.frameFromList) renderInspectorBody();
+      else renderInspectorFrame();
+    }).catch(function (error) {
+      if (seq !== previewSeq) return;
+      state.previewState = "error";
+      state.previewError = Lib.errorMessage(error);
+      renderInspectorBody();
+    });
+  }
+
+  function inspectorMeta() {
+    var id = state.inspectedId;
+    if (!id) return null;
+    if (state.preview && state.preview.id === id) return state.preview;
+    return findItem(id);
+  }
+
+  function actionButtons(getTarget, withHints) {
+    var target = getTarget();
+    function act(handler) {
+      return function () {
+        var current = getTarget();
+        if (current) handler(current);
+      };
+    }
+    var disabled = !target;
+    return [
+      el("button", { type: "button", className: "btn btn-primary", disabled: disabled, onClick: act(openSourceTask) }, [ic("task"), el("span", { text: t("actOpenTask") })]),
+      el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(requestSaveToKnowledge) }, [ic("book"), el("span", { text: t("actSave") })]),
+      withHints ? el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(function (item) { openQuickLook(item.id); }) }, [ic("eye"), el("span", { text: t("actQuickLook") })]) : null,
+      el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(downloadArtifact) }, [ic("download"), el("span", { text: t("actDownload") })]),
+    ];
+  }
+
+  function renderInspectorFrame() {
+    var node = byId("inspector");
+    var hadFocus = node.contains(document.activeElement);
+    var meta = inspectorMeta();
+    state.frameFromList = Boolean(meta) && !(state.preview && state.preview.id === state.inspectedId);
+    clear(node);
+    node.setAttribute("aria-label", t("inspectorLabel"));
+    var kind = meta ? (meta.kind === "metadata" ? "other" : meta.kind) : "other";
+    var name = meta ? (meta.filename || meta.path || "") : "";
+    var sub = meta ? [meta.type, whenText(meta.deliveredAt)].filter(Boolean).join(" \u00b7 ") : "";
+    var top = el("div", { className: "insp-top" }, [
+      state.stacked ? el("button", { type: "button", className: "btn btn-icon", "aria-label": t("inspectorBack"), title: t("inspectorBack"), onClick: function () { closeInspector(true); } }, [ic("back")]) : null,
+      el("div", { className: "insp-title" }, [
+        el("span", { className: "tile" }, [Icons.kindIcon(kind)]),
+        el("div", { className: "insp-text" }, [
+          el("h2", { className: "insp-name", tabindex: "-1", text: name }),
+          el("div", { className: "insp-sub", text: sub }),
+        ]),
+      ]),
+      state.stacked ? null : el("button", { type: "button", className: "btn btn-icon", "aria-label": t("inspectorClose"), title: t("inspectorClose"), onClick: function () { closeInspector(true); } }, [ic("close")]),
+    ]);
+    node.appendChild(top);
+    node.appendChild(el("div", { className: "insp-actions" }, actionButtons(inspectorMeta, true)));
+    node.appendChild(el("div", { className: "insp-scroll", id: "insp-scroll" }));
+    renderInspectorBody();
+    if (hadFocus) focusInspectorHeading();
+  }
+
+  function kvRow(list, label, value, mono) {
+    if (value === undefined || value === null || value === "") return;
+    list.appendChild(el("dt", { text: label }));
+    list.appendChild(el("dd", { className: mono ? "mono" : null, text: String(value) }));
+  }
+
+  function previewBlock(data) {
+    var block = el("div", { className: "pv" });
+    function note(key) {
+      block.appendChild(el("p", { className: "note", text: t(key) }));
+    }
+    if (data.status === "missing" || data.status === "too_large" || data.status === "unsupported") {
+      note(Lib.previewStatusTextKey(data.status));
+    } else if (data.kind === "text") {
+      if (data.truncated) note("truncated");
+      block.appendChild(el("pre", { className: "pv-text", tabindex: "0", "aria-label": t("previewTitle"), text: data.text || "" }));
+    } else if (data.kind === "image" && Lib.isAllowedImageMime(data.mime) && typeof data.base64 === "string" && BASE64_RE.test(data.base64)) {
+      block.appendChild(el("img", { className: "pv-image", alt: data.filename || t("imagePreview"), src: "data:" + data.mime + ";base64," + data.base64 }));
+      if (data.width && data.height) block.appendChild(el("div", { className: "pv-meta", text: data.width + " \u00d7 " + data.height }));
+    } else {
+      note("metadataOnly");
+    }
+    return block;
+  }
+
+  function renderInspectorBody() {
+    var scroll = byId("insp-scroll");
+    if (!scroll) return;
+    clear(scroll);
+    var meta = inspectorMeta();
+    var data = state.preview && state.preview.id === state.inspectedId ? state.preview : null;
+    if (!meta) {
+      scroll.appendChild(el("div", { className: "sk sk-block" }));
+      return;
+    }
+
+    var summary = meta.description || "";
+    var fallback = !summary && (meta.source || meta.title) ? t("fallbackNote", { summary: meta.source || meta.title }) : "";
+    if (summary || fallback) {
+      scroll.appendChild(el("div", {}, [
+        el("h3", { className: "sec-title", text: t("descriptionLabel") }),
+        el("p", { className: "note", text: summary || fallback }),
+      ]));
+    }
+
+    var list = el("dl", { className: "kv" });
+    kvRow(list, t("fieldPath"), meta.path, true);
+    kvRow(list, t("fieldType"), meta.type);
+    kvRow(list, t("fieldSize"), data && data.size !== undefined ? Lib.formatBytes(data.size) : (data ? "\u2014" : ""));
+    kvRow(list, t("fieldTask"), "#" + meta.taskId + (meta.title ? " \u00b7 " + meta.title : ""));
+    kvRow(list, t("fieldBatch"), meta.deliveryId, true);
+    kvRow(list, t("fieldDelivered"), Lib.formatTime(meta.deliveredAt));
+    scroll.appendChild(list);
+
+    var section = el("div", {}, [el("h3", { className: "sec-title", text: t("previewTitle") })]);
+    if (state.previewState === "error") {
+      section.appendChild(el("p", { className: "note", "data-tone": "error", role: "alert", text: t("previewFailed", { message: state.previewError }) }));
+      section.appendChild(el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { loadInspector(state.inspectedId); } }));
+    } else if (!data) {
+      section.appendChild(el("div", { className: "sk sk-block", role: "status", "aria-label": t("loadingPreview") }));
+    } else {
+      section.appendChild(previewBlock(data));
+    }
+    scroll.appendChild(section);
+
+    var deliveries = data && Array.isArray(data.deliveries) ? data.deliveries : [];
+    if (deliveries.length > 0) {
+      var history = el("div", {}, [
+        el("h3", { className: "sec-title", text: t("historyTitle", { count: deliveries.length }) }),
+        el("p", { className: "pv-meta", text: t("historyHint") }),
+      ]);
+      var timeline = el("ul", { className: "tl" });
+      deliveries.forEach(function (entry) {
+        var current = Boolean(entry.current);
+        timeline.appendChild(el("li", {}, [
+          el("button", {
+            type: "button",
+            className: "tl-item",
+            "aria-current": current ? "true" : null,
+            title: t("historyOpen"),
+            onClick: function () {
+              if (!current && entry.id) selectItem(entry.id, { force: true, scroll: false });
+            },
+          }, [
+            el("div", { className: "tl-top" }, [
+              el("span", { text: t("sourceTask", { id: entry.taskId }) }),
+              current ? el("span", { className: "pill", text: t("historyCurrent") }) : null,
+            ]),
+            el("div", { className: "tl-sub", text: Lib.formatTime(entry.deliveredAt) }),
+            entry.title ? el("div", { className: "tl-sub", text: entry.title }) : null,
+            entry.description ? el("div", { className: "tl-sub", text: entry.description }) : null,
+          ]),
+        ]));
+      });
+      history.appendChild(timeline);
+      scroll.appendChild(history);
     }
   }
 
   function applyLayout() {
     var width = window.innerWidth || document.documentElement.clientWidth || 0;
-    state.view = Lib.updateLibraryLayout(state.view, width);
-    var columns = byId("library-columns");
-    columns.dataset.mobile = state.view.mobile ? "true" : "false";
-    columns.dataset.pane = state.view.pane;
-    var listCol = byId("list-col");
-    if (listCol && Math.abs(listCol.scrollTop - state.view.listScroll) > 1) {
-      listCol.scrollTop = state.view.listScroll;
-    }
-    var detailCol = byId("detail-col");
-    if (detailCol && Math.abs(detailCol.scrollTop - state.view.detailScroll) > 1) {
-      detailCol.scrollTop = state.view.detailScroll;
-    }
+    var layout = Lib.inspectorLayout(width, state.inspectorOpen);
+    state.stacked = layout.stacked;
+    var app = byId("app");
+    app.dataset.stacked = layout.stacked ? "true" : "false";
+    app.dataset.inspector = layout.showInspector ? "open" : "closed";
+    byId("inspector").hidden = !layout.showInspector;
+    if (lastStacked !== null && lastStacked !== layout.stacked && state.inspectorOpen) renderInspectorFrame();
+    lastStacked = layout.stacked;
   }
 
-  function loadList() {
-    state.loading = true;
-    showError("");
-    var list = clear(byId("artifact-list"));
-    list.appendChild(el("div", { className: "library-muted", text: t("loading") }));
-    return api("GET", "/artifacts", Lib.filterParams({
-      offset: state.offset,
-      limit: state.limit,
-      search: state.search,
-      kind: state.kind,
-      since: state.since,
-      taskId: state.taskId,
-    })).then(function (data) {
-      state.loading = false;
-      state.items = (data && data.items) || [];
-      state.total = Number((data && data.total) || 0);
-      state.hasMore = Boolean(data && data.hasMore);
-      state.sources = (data && data.sources) || [];
-      renderSourceFilter();
-      renderList();
-    }).catch(function (error) {
-      state.loading = false;
-      var message = t("indexFailed", { message: Lib.errorMessage(error) });
-      showError(message);
-      list.textContent = "";
-      list.appendChild(el("div", { className: "library-row" }, [
-        el("span", { className: "library-muted", text: message }),
-        el("button", { className: "library-btn", type: "button", text: t("retry"), onClick: function () { void loadList(); } }),
-      ]));
+  /* ------------------------------------------------------------ thumbnails -- */
+
+  var thumbObserver = null;
+  var thumbCache = new Map();
+  var thumbQueue = [];
+  var thumbQueued = new Set();
+  var thumbActive = 0;
+
+  function disconnectThumbs() {
+    if (thumbObserver) thumbObserver.disconnect();
+  }
+
+  function attachThumb(id, url) {
+    var node = optMap.get(id);
+    if (!node || !url) return;
+    var thumb = node.querySelector(".thumb");
+    if (!thumb || thumb.querySelector("img")) return;
+    var image = el("img", { alt: "", src: url, draggable: "false" });
+    thumb.insertBefore(image, thumb.querySelector(".ext"));
+    window.requestAnimationFrame(function () { image.setAttribute("data-ready", "true"); });
+  }
+
+  function watchThumb(node, id) {
+    if (thumbCache.has(id)) {
+      attachThumb(id, thumbCache.get(id));
+      return;
+    }
+    if (typeof IntersectionObserver !== "function") return;
+    if (!thumbObserver) {
+      thumbObserver = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (!entry.isIntersecting) return;
+          thumbObserver.unobserve(entry.target);
+          var thumbId = entry.target.getAttribute("data-id");
+          if (thumbId && !thumbQueued.has(thumbId)) {
+            thumbQueued.add(thumbId);
+            thumbQueue.push(thumbId);
+            pumpThumbs();
+          }
+        });
+      }, { root: byId("scroller"), rootMargin: "200px" });
+    }
+    thumbObserver.observe(node);
+  }
+
+  function makeThumb(data) {
+    return new Promise(function (resolve) {
+      if (!data || data.kind !== "image" || !Lib.isAllowedImageMime(data.mime) || typeof data.base64 !== "string" || !BASE64_RE.test(data.base64)) {
+        resolve("");
+        return;
+      }
+      var image = new Image();
+      image.onload = function () {
+        try {
+          var width = 240;
+          var height = 180;
+          var canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          var scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+          var dw = image.naturalWidth * scale;
+          var dh = image.naturalHeight * scale;
+          canvas.getContext("2d").drawImage(image, (width - dw) / 2, (height - dh) / 2, dw, dh);
+          resolve(canvas.toDataURL("image/webp", 0.8));
+        } catch (error) {
+          resolve("");
+        }
+      };
+      image.onerror = function () { resolve(""); };
+      image.src = "data:" + data.mime + ";base64," + data.base64;
     });
   }
 
-  function renderList() {
-    var list = clear(byId("artifact-list"));
-    if (state.items.length === 0) {
-      var text = state.search || state.kind || state.since || state.taskId ? t("emptySearch") : t("empty");
-      list.appendChild(el("div", { className: "library-muted", text: text }));
+  function pumpThumbs() {
+    while (thumbActive < 2 && thumbQueue.length > 0) {
+      var id = thumbQueue.shift();
+      thumbActive += 1;
+      (function (thumbId) {
+        api("GET", "/artifacts/" + encodeURIComponent(thumbId) + "/preview")
+          .then(makeThumb)
+          .then(function (url) {
+            if (url) {
+              thumbCache.set(thumbId, url);
+              if (thumbCache.size > 300) thumbCache.delete(thumbCache.keys().next().value);
+              attachThumb(thumbId, url);
+            }
+          })
+          .catch(function () { /* the type icon stays */ })
+          .then(function () {
+            thumbQueued.delete(thumbId);
+            thumbActive -= 1;
+            pumpThumbs();
+          });
+      })(id);
     }
-    state.items.forEach(function (item) {
-      var desc = item.description || "";
-      var fallback = !desc && item.source ? t("fallbackNote", { summary: item.source }) : "";
-      var pills = el("div", { className: "library-pills" }, [
-        el("span", { className: "library-pill", text: item.type || "" }),
-        el("span", { className: "library-pill", text: t("sourceTask", { id: item.taskId }) }),
-        item.deliveryCount > 1 ? el("span", { className: "library-pill", text: "×" + item.deliveryCount }) : null,
-      ]);
-      var button = el("button", {
-        type: "button",
-        className: "library-item",
-        "aria-selected": item.id === state.view.selectedId ? "true" : "false",
-        onClick: function () { void selectItem(item.id); },
-      }, [
-        el("span", { className: "library-item-name", text: item.filename || item.path || "" }),
-        desc ? el("span", { className: "library-muted", text: desc }) : null,
-        fallback ? el("span", { className: "library-muted", text: fallback }) : null,
-        pills,
-        el("span", { className: "library-muted", text: Lib.formatTime(item.deliveredAt) }),
-      ]);
-      list.appendChild(button);
-    });
-    byId("page-label").textContent = state.total === 0
-      ? "0 / 0"
-      : (state.offset + 1) + "–" + (state.offset + state.items.length) + " / " + state.total;
-    byId("prev-btn").disabled = state.offset <= 0;
-    byId("next-btn").disabled = !state.hasMore;
-    applyLayout();
   }
 
-  function selectItem(id) {
-    state.view = Lib.selectLibraryItem(state.view, id);
-    state.selectedId = id;
-    state.preview = null;
-    state.previewError = "";
-    renderList();
-    applyLayout();
-    showError("");
-    var box = clear(byId("detail-box"));
-    box.appendChild(el("div", { className: "library-muted", text: t("loadingPreview") }));
-    return api("GET", "/artifacts/" + encodeURIComponent(id) + "/preview")
-      .then(function (data) {
-        state.preview = data;
-        renderPreview();
-      })
-      .catch(function (error) {
-        state.previewError = Lib.errorMessage(error);
-        box.textContent = "";
-        box.appendChild(el("div", { className: "library-row" }, [
-          el("span", { className: "library-muted", text: t("indexFailed", { message: state.previewError }) }),
-          el("button", { className: "library-btn", type: "button", text: t("retry"), onClick: function () { void selectItem(id); } }),
-        ]));
-      });
-  }
+  /* --------------------------------------------------------------- actions -- */
 
   function postOpenTask(taskId) {
     var message = { type: "xgrass.openTaskPreview", taskId: taskId };
@@ -399,6 +1224,11 @@
     if (native && typeof native.postMessage === "function") {
       try { native.postMessage(JSON.stringify(message)); } catch (error) { /* ignore */ }
     }
+  }
+
+  function openSourceTask(artifact) {
+    postOpenTask(artifact.taskId);
+    toast(t("toastTaskRequested", { id: artifact.taskId }));
   }
 
   function requestSaveToKnowledge(artifact) {
@@ -422,143 +1252,749 @@
     if (native && typeof native.postMessage === "function") {
       try { native.postMessage(JSON.stringify(payload)); } catch (error) { /* ignore */ }
     }
-    status(t("savedRequest", { name: artifact.filename || artifact.path || "" }));
+    toast(t("toastSaved", { name: payload.filename }));
   }
 
   function downloadArtifact(artifact) {
-    status(t("loading"));
+    if (downloading) return;
+    downloading = true;
+    var name = artifact.filename || artifact.path || "file";
+    toast(t("toastDownloading", { name: name }));
     api("GET", "/artifacts/" + encodeURIComponent(artifact.id) + "/download")
       .then(function (data) {
-        var bytes = Lib.decodeBase64ToBytes(data.base64 || "");
-        var blob = new Blob([bytes], { type: data.mime || "application/octet-stream" });
+        var bytes = Lib.decodeBase64ToBytes((data && data.base64) || "");
+        var blob = new Blob([bytes], { type: (data && data.mime) || "application/octet-stream" });
         var url = URL.createObjectURL(blob);
-        var link = el("a", { href: url, download: data.filename || artifact.filename || "file" });
+        var link = el("a", { href: url, download: (data && data.filename) || name });
         document.body.appendChild(link);
         link.click();
         link.remove();
         window.setTimeout(function () { URL.revokeObjectURL(url); }, 15000);
-        status("");
+        toast(t("toastDownloaded", { name: name }));
       })
       .catch(function (error) {
-        status("");
-        showError(Lib.errorMessage(error));
-      });
+        toast(t("toastDownloadFailed", { message: Lib.errorMessage(error) }), {
+          tone: "error",
+          actionLabel: t("retry"),
+          onAction: function () { downloadArtifact(artifact); },
+        });
+      })
+      .then(function () { downloading = false; });
   }
 
-  function renderPreview() {
-    var data = state.preview;
-    var box = clear(byId("detail-box"));
-    if (!data) return;
-    box.appendChild(el("h3", { text: data.filename || data.path || "" }));
-    if (data.description) {
-      box.appendChild(el("div", { className: "library-muted", text: data.description }));
-    } else if (data.source || data.title) {
-      box.appendChild(el("div", { className: "library-note", text: t("fallbackNote", { summary: data.source || data.title }) }));
-    }
-    var info = el("ul", { className: "library-kv" });
-    info.appendChild(el("li", { text: t("path") + ": " + (data.path || "") }));
-    info.appendChild(el("li", { text: t("type") + ": " + (data.type || "") }));
-    if (data.size !== undefined) info.appendChild(el("li", { text: t("size") + ": " + Lib.formatBytes(data.size) }));
-    info.appendChild(el("li", { text: t("task") + ": #" + String(data.taskId) + (data.title ? " · " + data.title : "") }));
-    info.appendChild(el("li", { text: t("delivered") + ": " + Lib.formatTime(data.deliveredAt) }));
-    if (data.batch || data.deliveryId) info.appendChild(el("li", { text: t("batch") + ": " + (data.deliveryId || data.batch) }));
-    if (data.actor) info.appendChild(el("li", { text: t("actor") + ": " + data.actor }));
-    box.appendChild(info);
+  function setView(view) {
+    if (view === state.view) return;
+    state.view = view;
+    try { window.localStorage.setItem(VIEW_KEY, view); } catch (error) { /* storage unavailable */ }
+    syncViewButtons();
+    renderList({ keepScroll: true });
+    announce(view === "grid" ? t("viewGrid") : t("viewTable"));
+  }
 
-    box.appendChild(el("div", { className: "library-note", text: t("currentFileNote") }));
-    box.appendChild(el("div", { className: "library-row" }, [
-      el("button", {
-        className: "library-btn library-btn-primary",
-        type: "button",
-        text: t("openTask"),
-        onClick: function () { postOpenTask(data.taskId); },
-      }),
-      el("button", {
-        className: "library-btn",
-        type: "button",
-        text: t("saveKnowledge"),
-        onClick: function () { requestSaveToKnowledge(data); },
-      }),
-      el("button", {
-        className: "library-btn",
-        type: "button",
-        text: t("download"),
-        onClick: function () { downloadArtifact(data); },
-      }),
-    ]));
+  function focusSearch() {
+    var input = byId("search-input");
+    input.focus();
+    input.select();
+  }
 
-    var previewBox = el("div", { className: "library-detail" });
-    if (data.status === "missing") {
-      previewBox.appendChild(el("div", { className: "library-note", text: t("missing") }));
-    } else if (data.status === "too_large") {
-      previewBox.appendChild(el("div", { className: "library-note", text: t("tooLarge") }));
-    } else if (data.status === "unsupported") {
-      previewBox.appendChild(el("div", { className: "library-note", text: t("unsupported") }));
-    } else if (data.kind === "text") {
-      if (data.truncated) previewBox.appendChild(el("div", { className: "library-note", text: t("truncated") }));
-      previewBox.appendChild(el("pre", { className: "library-preview-text", text: data.text || "" }));
-    } else if (data.kind === "image" && Lib.isAllowedImageMime(data.mime) && typeof data.base64 === "string") {
-      previewBox.appendChild(el("img", {
-        className: "library-preview-image",
-        alt: data.filename || t("imagePreview"),
-        src: "data:" + data.mime + ";base64," + data.base64,
-      }));
-      previewBox.appendChild(el("div", { className: "library-muted", text: String(data.width) + " × " + String(data.height) }));
+  /* ---------------------------------------------------------------- overlays -- */
+
+  function openOverlay(spec) {
+    if (overlay) closeOverlay({ silent: true, immediate: true });
+    var opener = document.activeElement;
+    var dialog = el("div", { className: "dialog", role: "dialog", "aria-modal": "true", tabindex: "-1" });
+    var scrim = el("div", { className: "scrim", "data-kind": spec.kind }, [dialog]);
+    scrim.addEventListener("mousedown", function (event) {
+      if (event.target === scrim) closeOverlay();
+    });
+    overlay = { kind: spec.kind, scrim: scrim, dialog: dialog, opener: opener, spec: spec };
+    spec.render(dialog);
+    dialog.setAttribute("aria-label", spec.label());
+    byId("overlay-root").appendChild(scrim);
+    var app = byId("app");
+    app.inert = true;
+    app.setAttribute("aria-hidden", "true");
+    if (spec.initialFocus) spec.initialFocus(dialog);
+    else dialog.focus();
+    return overlay;
+  }
+
+  function closeOverlay(options) {
+    var opts = options || {};
+    var current = overlay;
+    if (!current) return;
+    overlay = null;
+    var app = byId("app");
+    app.inert = false;
+    app.removeAttribute("aria-hidden");
+    var scrim = current.scrim;
+    if (opts.immediate || reducedMotion()) {
+      scrim.remove();
     } else {
-      previewBox.appendChild(el("div", { className: "library-note", text: t("metadataOnly") }));
+      scrim.setAttribute("data-leaving", "true");
+      window.setTimeout(function () { scrim.remove(); }, 100);
     }
-    box.appendChild(previewBox);
+    if (current.spec.onClose) current.spec.onClose();
+    if (opts.silent) return;
+    if (current.spec.restoreFocus) current.spec.restoreFocus();
+    else if (current.opener && current.opener !== document.body && current.opener.focus && document.contains(current.opener)) current.opener.focus();
+    else focusActive();
+  }
 
-    var deliveries = Array.isArray(data.deliveries) ? data.deliveries : [];
-    if (deliveries.length > 0) {
-      var section = el("details", { className: "library-deliveries" });
-      section.appendChild(el("summary", { text: t("deliveries", { count: deliveries.length }) }));
-      section.appendChild(el("div", { className: "library-muted", text: t("noteCurrent") }));
-      deliveries.forEach(function (entry) {
-        section.appendChild(el("div", {
-          className: "library-delivery",
-          "data-current": entry.current ? "true" : "false",
-        }, [
-          el("div", { className: "library-row" }, [
-            el("strong", { text: t("sourceTask", { id: entry.taskId }) }),
-            entry.current ? el("span", { className: "library-pill", text: t("current") }) : null,
-          ]),
-          el("div", { className: "library-muted", text: Lib.formatTime(entry.deliveredAt) }),
-          entry.title ? el("div", { text: entry.title }) : null,
-          entry.description ? el("div", { className: "library-muted", text: entry.description }) : null,
-          el("div", { className: "library-muted", text: (entry.deliveryId || "") }),
-        ]));
-      });
-      box.appendChild(section);
+  function trapTab(event) {
+    var nodes = Array.prototype.slice.call(overlay.dialog.querySelectorAll(FOCUSABLE)).filter(function (node) {
+      return node.getClientRects().length > 0;
+    });
+    if (nodes.length === 0) {
+      event.preventDefault();
+      overlay.dialog.focus();
+      return;
+    }
+    var first = nodes[0];
+    var last = nodes[nodes.length - 1];
+    var activeNode = document.activeElement;
+    if (!overlay.dialog.contains(activeNode) || (event.shiftKey && (activeNode === first || activeNode === overlay.dialog))) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (!event.shiftKey && activeNode === last) {
+      event.preventDefault();
+      first.focus();
     }
   }
 
-  function wireScroll() {
-    ["list-col", "detail-col"].forEach(function (id) {
-      var node = byId(id);
-      if (!node) return;
-      node.addEventListener("scroll", function () {
-        state.view = Lib.libraryWithScroll(state.view, byId("list-col").scrollTop, byId("detail-col").scrollTop);
-      }, { passive: true });
+  function relocalizeOverlay() {
+    if (!overlay) return;
+    clear(overlay.dialog);
+    overlay.spec.render(overlay.dialog);
+    overlay.dialog.setAttribute("aria-label", overlay.spec.label());
+    if (overlay.spec.initialFocus) overlay.spec.initialFocus(overlay.dialog);
+  }
+
+  /* ------------------------------------------------------------- Quick Look -- */
+
+  function lookTarget() {
+    if (!look) return null;
+    var data = look.data && look.data.id === look.id ? look.data : null;
+    return data || findItem(look.id);
+  }
+
+  function openQuickLook(id) {
+    var target = id || state.inspectedId || state.activeId;
+    if (!target) return;
+    look = { id: target, data: null, state: "loading", error: "" };
+    openOverlay({
+      kind: "look",
+      label: function () { return t("qlLabel"); },
+      render: renderLookFrame,
+      onKey: lookKeydown,
+      onClose: function () { look = null; lookUi = null; lookSeq += 1; },
+      restoreFocus: function () { focusActive(); },
+      initialFocus: function () { if (lookUi) lookUi.close.focus(); },
+    });
+    updateLook();
+  }
+
+  function renderLookFrame(dialog) {
+    var name = el("h2", { className: "dlg-name" });
+    var tile = el("span", { className: "tile" });
+    var pos = el("span", { className: "dlg-pos" });
+    var prev = el("button", { type: "button", className: "btn btn-icon", "aria-label": t("qlPrev"), title: t("qlPrev"), onClick: function () { stepLook(-1); } }, [ic("chevleft")]);
+    var next = el("button", { type: "button", className: "btn btn-icon", "aria-label": t("qlNext"), title: t("qlNext"), onClick: function () { stepLook(1); } }, [ic("chevright")]);
+    var close = el("button", { type: "button", className: "btn btn-icon", "aria-label": t("qlClose"), title: t("qlClose"), onClick: function () { closeOverlay(); } }, [ic("close")]);
+    var body = el("div", { className: "look-body", "aria-live": "polite" });
+    dialog.appendChild(el("div", { className: "dlg-head" }, [el("div", { className: "dlg-title" }, [tile, name, pos]), prev, next, close]));
+    dialog.appendChild(body);
+    dialog.appendChild(el("div", { className: "dlg-foot" }, [
+      el("span", { text: t("qlHint") }),
+      el("span", { className: "spacer" }),
+    ].concat(actionButtons(lookTarget, false))));
+    lookUi = { name: name, tile: tile, pos: pos, prev: prev, next: next, close: close, body: body };
+    if (look) updateLook();
+  }
+
+  function updateLook() {
+    if (!look || !lookUi) return;
+    var order = orderedItems();
+    var index = -1;
+    for (var i = 0; i < order.length; i += 1) {
+      if (order[i].id === look.id) index = i;
+    }
+    var meta = lookTarget();
+    clear(lookUi.tile);
+    lookUi.tile.appendChild(Icons.kindIcon(meta ? (meta.kind === "metadata" ? "other" : meta.kind) : "other"));
+    lookUi.name.textContent = meta ? (meta.filename || meta.path || "") : "";
+    lookUi.pos.textContent = index >= 0 ? index + 1 + " / " + state.total : "";
+    if (index >= 0) lookUi.pos.setAttribute("aria-label", t("qlPosition", { n: index + 1, total: state.total }));
+    lookUi.prev.disabled = index <= 0;
+    lookUi.next.disabled = index < 0 || (index >= order.length - 1 && !state.hasMore);
+    clear(lookUi.body);
+    if (look.state === "loading") {
+      lookUi.body.appendChild(el("div", { className: "sk sk-block", role: "status", "aria-label": t("loadingPreview") }));
+      var seq = lookSeq + 1;
+      lookSeq = seq;
+      var id = look.id;
+      getPreview(id).then(function (data) {
+        if (seq !== lookSeq || !look || look.id !== id) return;
+        look.data = data;
+        look.state = "ready";
+        updateLook();
+      }).catch(function (error) {
+        if (seq !== lookSeq || !look || look.id !== id) return;
+        look.state = "error";
+        look.error = Lib.errorMessage(error);
+        updateLook();
+      });
+    } else if (look.state === "error") {
+      lookUi.body.appendChild(stateBlock("error", "alert", t("emptyErrorTitle"), t("previewFailed", { message: look.error }),
+        el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { look.state = "loading"; updateLook(); } })));
+    } else if (look.data) {
+      var data = look.data;
+      var inline = data.status !== "missing" && data.status !== "too_large" && data.status !== "unsupported" && (data.kind === "text" || data.kind === "image");
+      if (inline) {
+        lookUi.body.appendChild(previewBlock(data));
+      } else {
+        var key = Lib.previewStatusTextKey(data.status) || "metadataOnly";
+        lookUi.body.appendChild(stateBlock("empty", data.kind === "image" ? "image" : (data.kind === "metadata" ? "other" : data.kind) || "other", data.filename || data.path || "", t(key), null));
+      }
+    }
+    announce(meta ? t("qlPosition", { n: index + 1, total: state.total }) + " " + (meta.filename || "") : "");
+  }
+
+  function setLook(id) {
+    if (!look) return;
+    look = { id: id, data: null, state: "loading", error: "" };
+    setActive(id, { scroll: true });
+    if (state.inspectorOpen) selectItem(id, { scroll: false });
+    updateLook();
+  }
+
+  function stepLook(delta) {
+    if (!look) return;
+    var order = orderedItems();
+    var index = -1;
+    for (var i = 0; i < order.length; i += 1) {
+      if (order[i].id === look.id) index = i;
+    }
+    if (index < 0) return;
+    var next = Lib.stepIndex(index, delta, order.length);
+    if (delta > 0 && next === index && state.hasMore) {
+      void loadMore().then(function () {
+        var more = orderedItems();
+        if (look && more.length > index + 1) setLook(more[index + 1].id);
+      });
+      return;
+    }
+    if (next !== index && next >= 0) setLook(order[next].id);
+  }
+
+  function lookKeydown(event) {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepLook(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepLook(1);
+    } else if ((event.key === " " || event.key === "Spacebar") && !isTyping(event.target) && event.target.tagName !== "BUTTON") {
+      event.preventDefault();
+      closeOverlay();
+    }
+  }
+
+  /* ------------------------------------------------------- command palette -- */
+
+  function paletteItems(query) {
+    var items = [];
+    function add(group, id, title, extra) {
+      items.push(Object.assign({ group: group, id: id, title: title, keywords: "", hint: "", icon: "command" }, extra || {}));
+    }
+    var target = currentTarget();
+    add("actions", "view", state.view === "grid" ? t("cmdViewTable") : t("cmdViewGrid"), {
+      icon: state.view === "grid" ? "rows" : "grid",
+      keywords: "view layout grid table thumbnails 视图 网格 表格 切换",
+      hint: "V",
+      run: function () { setView(state.view === "grid" ? "table" : "grid"); },
+    });
+    add("actions", "refresh", t("cmdRefresh"), { icon: "refresh", keywords: "reload update 刷新", hint: "R", run: function () { refresh(true); } });
+    add("actions", "search", t("cmdFocusSearch"), { icon: "search", keywords: "find 搜索 查找", hint: "/", run: focusSearch });
+    if (Lib.hasActiveFilters(state.filters)) add("actions", "clear", t("cmdClear"), { icon: "close", keywords: "reset filters 清除 重置 筛选", run: clearFilters });
+    add("actions", "keys", t("cmdShortcuts"), { icon: "keyboard", keywords: "help keyboard shortcuts 帮助 快捷键", hint: "?", run: openShortcuts });
+    if (target) {
+      add("actions", "look", t("cmdQuickLook"), { icon: "eye", keywords: "preview quick look 预览", hint: "Space", run: function () { openQuickLook(target.id); } });
+      add("actions", "task", t("cmdOpenTask"), { icon: "task", keywords: "source task 来源 任务", hint: "O", run: function () { openSourceTask(target); } });
+      add("actions", "save", t("cmdSave"), { icon: "book", keywords: "knowledge import 知识库 保存", hint: "S", run: function () { requestSaveToKnowledge(target); } });
+      add("actions", "download", t("cmdDownload"), { icon: "download", keywords: "save file 下载", hint: "D", run: function () { downloadArtifact(target); } });
+    }
+    if (state.filters.kind) add("filters", "kind-all", t("cmdKindAll"), { icon: "filter", keywords: "type all 类型 全部", run: function () { updateFilters({ kind: "" }); } });
+    Lib.KINDS.forEach(function (kind) {
+      if (kind === state.filters.kind) return;
+      add("filters", "kind-" + kind, t("cmdKind", { kind: kindName(kind) }), { icon: kind, keywords: "type filter " + kind + " 类型 筛选", run: function () { updateFilters({ kind: kind }); } });
+    });
+    SINCE_VALUES.forEach(function (value) {
+      if (value === state.filters.since) return;
+      add("filters", "since-" + value, t("cmdSince", { value: sinceName(value) }), { icon: "history", keywords: "time date since 时间 日期", run: function () { updateFilters({ since: value }); } });
+    });
+    state.sources.slice(0, 20).forEach(function (source) {
+      if (String(source.taskId) === String(state.filters.taskId)) return;
+      add("filters", "source-" + source.taskId, t("cmdSource", { id: source.taskId, title: source.title ? " \u00b7 " + source.title : "" }), {
+        icon: "task",
+        keywords: "source task 来源 任务 " + (source.source || ""),
+        run: function () { updateFilters({ taskId: String(source.taskId) }); },
+      });
+    });
+    var trimmed = String(query || "").trim();
+    orderedItems().slice(0, trimmed ? 400 : 5).forEach(function (item) {
+      add("files", "file-" + item.id, item.filename || item.path || "", {
+        icon: item.kind || "other",
+        keywords: (item.path || "") + " " + (item.title || ""),
+        hint: t("cmdFileHint", { id: item.taskId }),
+        run: function () { selectItem(item.id, { focusInspector: true }); },
+      });
+    });
+    var ranked = Lib.rankCommands(items, trimmed).slice(0, 50);
+    if (trimmed) {
+      var searchItem = {
+        group: "actions",
+        id: "server-search",
+        title: t("cmdSearch", { q: trimmed }),
+        hint: "",
+        icon: "search",
+        run: function () { window.clearTimeout(searchTimer); updateFilters({ search: trimmed }); },
+      };
+      ranked.push(searchItem);
+    }
+    // Rendered grouped, so the selection index must follow the displayed order.
+    return Lib.orderByGroup(ranked, ["actions", "filters", "files"]);
+  }
+
+  function openPalette() {
+    var query = "";
+    var selected = 0;
+    var shown = [];
+    var listNode = null;
+    var inputNode = null;
+    var groupTitles = { actions: "palGroupActions", filters: "palGroupFilters", files: "palGroupFiles" };
+
+    function runItem(item) {
+      if (!item) return;
+      closeOverlay();
+      if (item.run) item.run();
+    }
+
+    function paint() {
+      shown = paletteItems(query);
+      if (selected >= shown.length) selected = Math.max(0, shown.length - 1);
+      clear(listNode);
+      if (shown.length === 0) {
+        listNode.appendChild(el("div", { className: "pal-empty", text: t("paletteEmpty") }));
+        inputNode.removeAttribute("aria-activedescendant");
+        return;
+      }
+      var order = ["actions", "filters", "files"];
+      order.forEach(function (group) {
+        var entries = [];
+        shown.forEach(function (item, index) { if (item.group === group) entries.push([item, index]); });
+        if (entries.length === 0) return;
+        var box = el("div", { className: "pal-group", role: "group", "aria-label": t(groupTitles[group]) }, [
+          el("div", { className: "pal-gh", "aria-hidden": "true", text: t(groupTitles[group]) }),
+        ]);
+        entries.forEach(function (entry) {
+          var item = entry[0];
+          var index = entry[1];
+          box.appendChild(el("div", {
+            className: "pal-opt",
+            id: "pal-opt-" + index,
+            role: "option",
+            "aria-selected": index === selected ? "true" : "false",
+            onClick: function () { runItem(item); },
+          }, [
+            ic(item.icon),
+            el("span", { className: "pal-title", text: item.title }),
+            item.hint ? el("span", { className: "pal-hint", text: item.hint }) : null,
+          ]));
+        });
+        listNode.appendChild(box);
+      });
+      inputNode.setAttribute("aria-activedescendant", "pal-opt-" + selected);
+      var active = listNode.querySelector('[aria-selected="true"]');
+      if (active) active.scrollIntoView({ block: "nearest" });
+    }
+
+    openOverlay({
+      kind: "palette",
+      label: function () { return t("paletteLabel"); },
+      render: function (dialog) {
+        inputNode = el("input", {
+          className: "pal-input",
+          type: "text",
+          role: "combobox",
+          "aria-expanded": "true",
+          "aria-controls": "pal-list",
+          "aria-autocomplete": "list",
+          "aria-label": t("paletteLabel"),
+          placeholder: t("palettePlaceholder"),
+          autocomplete: "off",
+          spellcheck: "false",
+          value: query,
+        });
+        listNode = el("div", { className: "pal-list", id: "pal-list", role: "listbox", "aria-label": t("paletteLabel") });
+        inputNode.addEventListener("input", function () {
+          query = inputNode.value;
+          selected = 0;
+          paint();
+        });
+        inputNode.addEventListener("keydown", function (event) {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            selected = Lib.cycleIndex(selected, event.key === "ArrowDown" ? 1 : -1, shown.length);
+            if (selected < 0) selected = 0;
+            paint();
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            runItem(shown[selected]);
+          }
+        });
+        dialog.appendChild(inputNode);
+        dialog.appendChild(listNode);
+        paint();
+      },
+      initialFocus: function () { inputNode.focus(); },
     });
   }
+
+  /* ------------------------------------------------------- shortcuts sheet -- */
+
+  function openShortcuts() {
+    var mod = isMac() ? "\u2318" : "Ctrl";
+    var groups = [
+      [t("scGroupBrowse"), [
+        [["\u2191", "\u2193", "\u2190", "\u2192"], t("scMove")],
+        [["Home", "End"], t("scHomeEnd")],
+        [["Enter"], t("scOpen")],
+        [["Space"], t("scLook")],
+        [["\u2190", "\u2192"], t("scLookNav")],
+        [["Esc"], t("scEsc")],
+      ]],
+      [t("scGroupAct"), [
+        [["O"], t("scTask")],
+        [["S"], t("scSave")],
+        [["D"], t("scDownload")],
+      ]],
+      [t("scGroupGlobal"), [
+        [["/"], t("scSearch")],
+        [[mod, "K"], t("scPalette")],
+        [["1", "\u2013", "8"], t("scFacet")],
+        [["V"], t("scView")],
+        [["R"], t("scRefresh")],
+        [["?"], t("scHelp")],
+      ]],
+    ];
+    var closeButton = null;
+    openOverlay({
+      kind: "shortcuts",
+      label: function () { return t("shortcutsLabel"); },
+      render: function (dialog) {
+        closeButton = el("button", { type: "button", className: "btn btn-icon", "aria-label": t("qlClose"), title: t("qlClose"), onClick: function () { closeOverlay(); } }, [ic("close")]);
+        dialog.appendChild(el("div", { className: "dlg-head" }, [
+          el("div", { className: "dlg-title" }, [el("span", { className: "tile" }, [ic("keyboard")]), el("h2", { className: "dlg-name", text: t("shortcutsLabel") })]),
+          closeButton,
+        ]));
+        var body = el("div", { className: "sc-body" });
+        groups.forEach(function (group) {
+          var box = el("div", { className: "sc-group" }, [el("h3", { text: group[0] })]);
+          group[1].forEach(function (row) {
+            box.appendChild(el("div", { className: "sc-row" }, [
+              el("span", { text: row[1] }),
+              el("span", { className: "sc-keys" }, row[0].map(function (key) { return el("kbd", { text: key }); })),
+            ]));
+          });
+          body.appendChild(box);
+        });
+        dialog.appendChild(body);
+      },
+      initialFocus: function () { closeButton.focus(); },
+    });
+  }
+
+  /* --------------------------------------------------------------- popovers -- */
+
+  function closePopover(restore) {
+    if (!popover) return;
+    var current = popover;
+    popover = null;
+    current.node.remove();
+    current.anchor.setAttribute("aria-expanded", "false");
+    if (restore) current.anchor.focus();
+  }
+
+  function openPopover(kind) {
+    closePopover(false);
+    var anchor = byId(kind === "filters" ? "filters-btn" : "menu-btn");
+    var node = kind === "filters" ? buildFiltersPopover() : buildMenuPopover();
+    byId("bar").appendChild(node);
+    anchor.setAttribute("aria-expanded", "true");
+    popover = { kind: kind, node: node, anchor: anchor };
+    var first = node.querySelector("input:checked, button:not([disabled]), input");
+    if (first) first.focus();
+  }
+
+  function togglePopover(kind) {
+    if (popover && popover.kind === kind) closePopover(true);
+    else openPopover(kind);
+  }
+
+  function radioRow(group, value, label, checked, onChange) {
+    var input = el("input", { type: "radio", name: group, value: value, checked: checked, onChange: onChange });
+    return el("label", { className: "radio" }, [input, el("span", { text: label })]);
+  }
+
+  function fillSourceList(container) {
+    clear(container);
+    container.appendChild(radioRow("source", "", t("sourceAll"), !state.filters.taskId, function () { updateFilters({ taskId: "" }); }));
+    state.sources.forEach(function (source) {
+      var label = t("sourceTask", { id: source.taskId }) + (source.title ? " \u00b7 " + source.title : "");
+      container.appendChild(radioRow("source", String(source.taskId), label, String(source.taskId) === String(state.filters.taskId), function () {
+        updateFilters({ taskId: String(source.taskId) });
+      }));
+    });
+  }
+
+  function refreshSourceList() {
+    var container = popover && popover.node.querySelector("#src-list");
+    if (!container) return;
+    var focused = container.contains(document.activeElement) ? document.activeElement.value : null;
+    fillSourceList(container);
+    if (focused !== null) {
+      var again = container.querySelector('input[value="' + String(focused).replace(/[^0-9]/g, "") + '"]');
+      if (again) again.focus();
+    }
+  }
+
+  function buildFiltersPopover() {
+    var timeSet = el("fieldset", {}, [el("legend", { text: t("filterTime") })]);
+    SINCE_VALUES.forEach(function (value) {
+      timeSet.appendChild(radioRow("since", value, sinceName(value), state.filters.since === value, function () { updateFilters({ since: value }); }));
+    });
+    var sourceList = el("div", { className: "radio-list", id: "src-list" });
+    fillSourceList(sourceList);
+    var sourceSet = el("fieldset", {}, [el("legend", { text: t("filterSource") }), sourceList]);
+    var clearButton = el("button", {
+      type: "button",
+      className: "btn",
+      text: t("filterClear"),
+      onClick: function () {
+        if (Lib.moreFilterCount(state.filters)) updateFilters({ since: "", taskId: "" });
+        closePopover(true);
+      },
+    });
+    return el("div", { className: "pop", role: "dialog", "aria-label": t("filtersTitle") }, [
+      el("div", { className: "pop-body" }, [timeSet, sourceSet]),
+      el("div", { className: "pop-foot" }, [
+        clearButton,
+        el("button", { type: "button", className: "btn btn-primary", text: t("filterDone"), onClick: function () { closePopover(true); } }),
+      ]),
+    ]);
+  }
+
+  function buildMenuPopover() {
+    var mod = isMac() ? "\u2318K" : "Ctrl K";
+    function item(iconName, label, hint, handler, disabled) {
+      return el("button", {
+        type: "button",
+        className: "menu-item",
+        role: "menuitem",
+        disabled: disabled,
+        onClick: function () {
+          closePopover(false);
+          handler();
+        },
+      }, [ic(iconName), el("span", { text: label }), hint ? el("kbd", { text: hint }) : null]);
+    }
+    var node = el("div", { className: "pop menu", role: "menu", "aria-label": t("menuLabel") }, [
+      item("refresh", t("menuRefresh"), "R", function () { refresh(true); }),
+      item("command", t("menuPalette"), mod, openPalette),
+      item("keyboard", t("menuShortcuts"), "?", openShortcuts),
+      item("close", t("menuClear"), "", clearFilters, !Lib.hasActiveFilters(state.filters)),
+    ]);
+    node.addEventListener("keydown", function (event) {
+      var items = Array.prototype.slice.call(node.querySelectorAll(".menu-item:not([disabled])"));
+      var index = items.indexOf(document.activeElement);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        var next = Lib.cycleIndex(index < 0 ? 0 : index, event.key === "ArrowDown" ? 1 : -1, items.length);
+        if (next >= 0) items[next].focus();
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        if (items.length) items[event.key === "Home" ? 0 : items.length - 1].focus();
+      }
+    });
+    return node;
+  }
+
+  /* ------------------------------------------------------------- keyboard -- */
+
+  function onContentKeydown(event) {
+    var node = event.target.closest ? event.target.closest(".opt") : null;
+    if (!node) return;
+    var id = node.getAttribute("data-id");
+    if (event.key === "Enter") {
+      event.preventDefault();
+      selectItem(id, { focusInspector: true });
+      return;
+    }
+    if (event.key === " " || event.key === "Spacebar") {
+      event.preventDefault();
+      openQuickLook(id);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (state.inspectorOpen) {
+        event.preventDefault();
+        closeInspector(true);
+      }
+      return;
+    }
+    if (event.altKey || event.metaKey || (event.ctrlKey && event.key !== "Home" && event.key !== "End")) return;
+    var nodes = optionNodes();
+    var index = nodes.indexOf(node);
+    if (index < 0) return;
+    var rects = nodes.map(function (item) {
+      var box = item.getBoundingClientRect();
+      return { left: box.left, top: box.top, width: box.width, height: box.height };
+    });
+    var scroller = byId("scroller");
+    var rows = Math.max(1, Math.floor(scroller.clientHeight / Math.max(1, rects[index].height + 10)));
+    var next = Lib.navigate(rects, index, event.key, { pageRows: rows });
+    if (next === null || next < 0) return;
+    event.preventDefault();
+    if (next === index) {
+      if (state.hasMore && (event.key === "ArrowDown" || event.key === "End" || event.key === "PageDown")) void loadMore();
+      return;
+    }
+    var target = nodes[next];
+    var targetId = target.getAttribute("data-id");
+    setActive(targetId, { focus: true });
+    if (state.inspectorOpen) scheduleInspect(targetId);
+    if (state.hasMore && next >= nodes.length - 2) void loadMore();
+  }
+
+  function onContentClick(event) {
+    var node = event.target.closest ? event.target.closest(".opt") : null;
+    if (!node) return;
+    selectItem(node.getAttribute("data-id"), {});
+  }
+
+  function onContentDblClick(event) {
+    var node = event.target.closest ? event.target.closest(".opt") : null;
+    if (node) openQuickLook(node.getAttribute("data-id"));
+  }
+
+  function onSearchKeydown(event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      window.clearTimeout(searchTimer);
+      updateFilters({ search: event.target.value.trim() });
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (optMap.size) focusActive();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      if (event.target.value) {
+        event.target.value = "";
+        window.clearTimeout(searchTimer);
+        updateFilters({ search: "" });
+      } else {
+        event.target.blur();
+        focusActive();
+      }
+    }
+  }
+
+  function onDocumentKeydown(event) {
+    if (event.defaultPrevented) return;
+    var mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey && (event.key === "k" || event.key === "K")) {
+      event.preventDefault();
+      if (overlay && overlay.kind === "palette") closeOverlay();
+      else openPalette();
+      return;
+    }
+    if (overlay) return;
+    if (event.key === "Escape") {
+      if (popover) {
+        event.preventDefault();
+        closePopover(true);
+      } else if (state.inspectorOpen) {
+        event.preventDefault();
+        closeInspector(true);
+      }
+      return;
+    }
+    if (mod || event.altKey || isTyping(event.target)) return;
+    var target;
+    switch (event.key) {
+      case "/":
+        event.preventDefault();
+        focusSearch();
+        break;
+      case "?":
+        event.preventDefault();
+        openShortcuts();
+        break;
+      case "v":
+      case "V":
+        setView(state.view === "grid" ? "table" : "grid");
+        break;
+      case "r":
+      case "R":
+        refresh(true);
+        break;
+      case "o":
+      case "O":
+        target = currentTarget();
+        if (target) openSourceTask(target);
+        break;
+      case "s":
+      case "S":
+        target = currentTarget();
+        if (target) requestSaveToKnowledge(target);
+        break;
+      case "d":
+      case "D":
+        target = currentTarget();
+        if (target) downloadArtifact(target);
+        break;
+      default:
+        if (/^[1-8]$/.test(event.key)) {
+          var kinds = [""].concat(Lib.KINDS);
+          updateFilters({ kind: kinds[Number(event.key) - 1] });
+        }
+    }
+  }
+
+  /* ------------------------------------------------------------ host bridge -- */
 
   function handleFocusIntent(intent) {
     if (!intent || typeof intent !== "object") return;
     if (intent.kind === "task") {
       var id = Lib.buildQuery({ taskId: intent.id });
-      if (id) {
-        state.taskId = String(intent.id);
-        state.offset = 0;
-        status(t("taskFiltered", { id: intent.id }));
-        renderSourceFilter();
-        void loadList();
-      }
+      if (id) focusTask(intent.id);
     } else if (intent.kind === "artifact" && intent.id) {
-      void selectItem(intent.id);
-    } else if (intent.kind === "app") {
-      status("");
+      selectItem(String(intent.id), { force: true });
     }
+  }
+
+  function onFocusOk() {
+    state.focusFailures = 0;
+    if (state.conn !== "live") {
+      setConn("live");
+      refresh(false);
+    }
+  }
+
+  function onFocusFail() {
+    state.focusFailures += 1;
+    if (state.focusFailures >= 5) setConn("stale");
+    else if (state.focusFailures >= 2) setConn("reconnecting");
   }
 
   function pollFocus() {
@@ -573,16 +2009,24 @@
         return response.json();
       })
       .then(function (data) {
+        onFocusOk();
         var intent = data && data.intent;
         if (intent && typeof intent.seq === "number" && intent.seq > state.focusSeq) {
           state.focusSeq = intent.seq;
-          handleFocusIntent(intent);
+          try { handleFocusIntent(intent); } catch (error) { /* a bad intent must not stop the poll */ }
         }
       })
-      .catch(function () {})
+      .catch(onFocusFail)
       .finally(function () {
-        if (!state.focusStopped) window.setTimeout(pollFocus, 400);
+        if (state.focusStopped) return;
+        window.setTimeout(pollFocus, Math.min(5000, 400 * Math.pow(2, Math.min(state.focusFailures, 4))));
       });
+  }
+
+  function applyActiveFlag(active) {
+    var was = state.active;
+    state.active = Boolean(active);
+    if (state.active && !was && state.phase === "ready") refresh(false);
   }
 
   function onMessage(event) {
@@ -592,7 +2036,7 @@
     if (!data || typeof data !== "object") return;
     if (data.type === "xgrass.tasksActive" || data.type === "xgrass.libraryActive") {
       if (state.parentOrigin && event.origin !== state.parentOrigin) return;
-      state.active = Boolean(data.active);
+      applyActiveFlag(data.active);
       if (state.active && state.pendingTask) {
         var taskId = state.pendingTask;
         state.pendingTask = null;
@@ -610,13 +2054,7 @@
     if (data.type === "xgrass.openLibraryTask") {
       if (state.parentOrigin && event.origin !== state.parentOrigin) return;
       var id = Number(data.taskId);
-      if (Number.isSafeInteger(id) && id > 0) {
-        state.taskId = String(id);
-        state.offset = 0;
-        status(t("taskFiltered", { id: id }));
-        renderSourceFilter();
-        void loadList();
-      }
+      if (Number.isSafeInteger(id) && id > 0) focusTask(id);
     }
   }
 
@@ -631,32 +2069,31 @@
           try { data = JSON.parse(data); } catch (error) { return; }
         }
         if (!data || typeof data !== "object") return;
-        if (data.type === "xgrass.tasksActive" || data.type === "xgrass.libraryActive") {
-          state.active = Boolean(data.active);
-        }
+        if (data.type === "xgrass.tasksActive" || data.type === "xgrass.libraryActive") applyActiveFlag(data.active);
         if (data.type === "xgrass.openLibraryTask") {
           var nativeTaskId = Number(data.taskId);
-          if (Number.isSafeInteger(nativeTaskId) && nativeTaskId > 0) {
-            state.taskId = String(nativeTaskId);
-            state.offset = 0;
-            status(t("taskFiltered", { id: nativeTaskId }));
-            renderSourceFilter();
-            void loadList();
-          }
+          if (Number.isSafeInteger(nativeTaskId) && nativeTaskId > 0) focusTask(nativeTaskId);
         }
       };
       bridge.postMessage(JSON.stringify({ type: "xgrass.tasksReady" }));
     } catch (error) { /* ignore */ }
   }
 
-  // Re-render every visible string after the host locale changes (live, no reload).
+  /* ----------------------------------------------------------------- theme -- */
+
+  /** Re-render every visible string after the host locale changes (live, no reload). */
   function relocalize() {
-    applyLabels();
-    renderList();
-    if (state.preview) renderPreview();
+    applyStatic();
+    renderFacets();
+    renderChips();
+    renderList({ keepScroll: true });
+    updateFooter();
+    if (state.inspectorOpen) renderInspectorFrame();
+    closePopover(false);
+    relocalizeOverlay();
+    clear(byId("toast-host"));
   }
 
-  // Follow host locale / theme / palette / font size live (read-only).
   function startTheme() {
     if (!Theme) return;
     Theme.onChange(function (view) {
@@ -667,61 +2104,84 @@
     Theme.start();
   }
 
-  function init() {
-    startTheme();
-    applyLabels();
-    setupNativeBridge();
-    wireScroll();
-    window.addEventListener("resize", applyLayout);
+  /* ------------------------------------------------------------------ init -- */
+
+  function bindEvents() {
+    byId("view-grid").addEventListener("click", function () { setView("grid"); });
+    byId("view-table").addEventListener("click", function () { setView("table"); });
+    byId("filters-btn").addEventListener("click", function () { togglePopover("filters"); });
+    byId("menu-btn").addEventListener("click", function () { togglePopover("menu"); });
+    var input = byId("search-input");
+    input.addEventListener("input", function () {
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(function () { updateFilters({ search: input.value.trim() }); }, 220);
+    });
+    input.addEventListener("keydown", onSearchKeydown);
+    var content = byId("content");
+    content.addEventListener("keydown", onContentKeydown);
+    content.addEventListener("click", onContentClick);
+    content.addEventListener("dblclick", onContentDblClick);
+    byId("scroller").addEventListener("scroll", function () {
+      if (scrollFrame) return;
+      scrollFrame = window.requestAnimationFrame(function () {
+        scrollFrame = 0;
+        if (!state.inspectorOpen || !state.stacked) state.layout = Lib.libraryWithScroll(state.layout, byId("scroller").scrollTop, 0);
+        maybeFill();
+      });
+    }, { passive: true });
+    byId("overlay-root").addEventListener("keydown", function (event) {
+      if (!overlay) return;
+      if (event.key === "Tab") {
+        trapTab(event);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeOverlay();
+      } else if (overlay.spec.onKey) {
+        overlay.spec.onKey(event);
+      }
+    });
+    document.addEventListener("keydown", onDocumentKeydown);
+    document.addEventListener("focusin", function (event) {
+      if (overlay && !overlay.dialog.contains(event.target)) {
+        overlay.dialog.focus();
+        return;
+      }
+      if (popover && !popover.node.contains(event.target) && event.target !== popover.anchor) closePopover(false);
+    });
+    document.addEventListener("pointerdown", function (event) {
+      if (popover && !popover.node.contains(event.target) && !popover.anchor.contains(event.target)) closePopover(false);
+    });
+    window.addEventListener("resize", function () {
+      applyLayout();
+      maybeFill();
+    });
     window.addEventListener("orientationchange", applyLayout);
     window.addEventListener("message", onMessage);
-    byId("refresh-btn").addEventListener("click", function () { void loadList(); });
-    byId("search-input").addEventListener("input", function (event) {
-      state.search = event.target.value.trim();
-      state.offset = 0;
-      void loadList();
-    });
-    byId("kind-filter").addEventListener("change", function (event) {
-      state.kind = event.target.value;
-      state.offset = 0;
-      void loadList();
-    });
-    byId("since-filter").addEventListener("change", function (event) {
-      state.since = event.target.value;
-      state.offset = 0;
-      void loadList();
-    });
-    byId("source-filter").addEventListener("change", function (event) {
-      state.taskId = event.target.value;
-      state.offset = 0;
-      void loadList();
-    });
-    byId("prev-btn").addEventListener("click", function () {
-      state.offset = Math.max(0, state.offset - state.limit);
-      void loadList();
-    });
-    byId("next-btn").addEventListener("click", function () {
-      if (!state.hasMore) return;
-      state.offset += state.limit;
-      void loadList();
-    });
-    byId("back-btn").addEventListener("click", function () {
-      state.view = Lib.libraryBack(state.view);
-      applyLayout();
-    });
-    if (!access) {
-      showError(t("noAccess"));
-      return;
+    window.addEventListener("beforeunload", function () { state.focusStopped = true; });
+  }
+
+  function init() {
+    startTheme();
+    applyStatic();
+    bindEvents();
+    setupNativeBridge();
+    applyLayout();
+    renderFacets();
+    renderChips();
+    updateFooter();
+    if (access) {
+      try {
+        var pending = window.localStorage.getItem("xgrass.libraryPendingTask");
+        if (pending && /^[1-9][0-9]*$/.test(pending)) {
+          window.localStorage.removeItem("xgrass.libraryPendingTask");
+          state.filters.taskId = pending;
+          syncFilterUi();
+          announce(t("toastFiltered", { id: pending }));
+        }
+      } catch (error) { /* storage unavailable */ }
     }
-    try {
-      var pending = window.localStorage.getItem("xgrass.libraryPendingTask");
-      if (pending && /^[1-9][0-9]*$/.test(pending)) {
-        window.localStorage.removeItem("xgrass.libraryPendingTask");
-        state.taskId = pending;
-        status(t("taskFiltered", { id: pending }));
-      }
-    } catch (error) { /* storage unavailable */ }
-    void loadList();
+    reload();
     pollFocus();
   }
 

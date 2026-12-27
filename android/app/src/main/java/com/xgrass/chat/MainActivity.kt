@@ -42,6 +42,10 @@ import com.xgrass.chat.ui.KeyboardBackPolicy
 import com.xgrass.chat.ui.XgrassTheme
 import com.xgrass.chat.ui.apps.AppViewerScreen
 import com.xgrass.chat.ui.apps.AppsLaunchpadScreen
+import com.xgrass.chat.ui.apps.LocalAppLogoLoader
+import com.xgrass.chat.ui.apps.LocalAppLogoRevs
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.xgrass.chat.ui.tasks.TaskDetailScreen
 
 class MainActivity : ComponentActivity() {
@@ -76,6 +80,13 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     val session by container.nodeManager.info.collectAsState()
     val pendingNotification by container.pendingNotification.collectAsState()
     val appsViewer by container.appsController.viewerState.collectAsState()
+    // key -> logo rev from the loaded app list; distinct so list busy/refresh churn does not recompose the root.
+    val logoRevsFlow = remember(container) {
+        container.appsController.listState
+            .map { state -> state.apps.mapNotNull { app -> app.logo?.let { app.key to it } }.toMap() }
+            .distinctUntilChanged()
+    }
+    val logoRevs by logoRevsFlow.collectAsState(initial = emptyMap())
 
     var connectPanelOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
@@ -177,7 +188,11 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     XgrassTheme(appearance) {
         val c = LocalXColors.current
         KeyboardBackPolicy()
-        CompositionLocalProvider(LocalOpenPreview provides openPreview) {
+        CompositionLocalProvider(
+            LocalOpenPreview provides openPreview,
+            LocalAppLogoLoader provides container.appLogoLoader,
+            LocalAppLogoRevs provides logoRevs,
+        ) {
         Box(Modifier.fillMaxSize().background(c.bg)) {
             if (session == null) {
                 ConnectionScreen(container, onClose = null)

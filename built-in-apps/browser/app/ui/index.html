@@ -9,44 +9,156 @@
     <script src="theme.js"></script>
   </head>
   <body>
-    <div class="browser-shell">
-      <header class="browser-tabs-bar">
-        <div id="tab-list" class="browser-tab-list" role="tablist"></div>
-        <button id="new-tab" class="browser-icon-btn" type="button" aria-label="New tab" title="New tab">+</button>
+    <svg class="sprite" aria-hidden="true" focusable="false">
+      <symbol id="i-back" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5" /></symbol>
+      <symbol id="i-forward" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5" /></symbol>
+      <symbol id="i-reload" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7" /><path d="M13 2.5v3h-3" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" /></symbol>
+      <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" /></symbol>
+      <symbol id="i-user" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.5" /><path d="M3 13c.6-2.4 2.6-3.6 5-3.6s4.4 1.2 5 3.6" /></symbol>
+      <symbol id="i-agent" viewBox="0 0 16 16"><rect x="3" y="5.5" width="10" height="7.5" rx="2" /><path d="M8 5.5V3" /><circle cx="6" cy="9" r=".7" fill="currentColor" stroke="none" /><circle cx="10" cy="9" r=".7" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" /><path d="M2.5 8h11" /><path d="M8 2.5c1.8 1.6 2.6 3.4 2.6 5.5S9.8 11.9 8 13.5C6.2 11.9 5.4 10.1 5.4 8S6.2 4.1 8 2.5z" /></symbol>
+      <symbol id="i-signal" viewBox="0 0 16 16"><path d="M3 12.5v-2M6.5 12.5V8M10 12.5V5.5M13.5 12.5V3" /></symbol>
+      <symbol id="i-sync" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 5.5 5.5" /></symbol>
+      <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.5 14 13H2z" /><path d="M8 6.5v3" /><circle cx="8" cy="11.2" r=".6" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" /><path d="M8 7.5v3.5" /><circle cx="8" cy="5.2" r=".6" fill="currentColor" stroke="none" /></symbol>
+      <symbol id="i-pointer" viewBox="0 0 16 16"><path d="M3.5 2.5 12.5 7l-3.8 1.2L7 12z" /></symbol>
+      <symbol id="i-return" viewBox="0 0 16 16"><path d="M6 4 3 7l3 3" /><path d="M3 7h6a3.5 3.5 0 0 1 0 7H7" /></symbol>
+      <symbol id="i-window" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2" /><path d="M2 6.5h12" /></symbol>
+      <symbol id="i-keyboard" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8" rx="2" /><path d="M4.5 7h.01M7 7h.01M9.5 7h.01M12 7h.01M5 9.5h6" /></symbol>
+    </svg>
+
+    <div class="shell">
+      <header class="tabbar">
+        <div id="tab-list" class="tab-list" role="tablist" aria-orientation="horizontal"></div>
+        <select id="tab-select" class="tab-select"></select>
+        <button id="tab-close-current" class="icon-btn tab-close-current" type="button">
+          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-x" /></svg>
+        </button>
+        <button id="new-tab" class="icon-btn" type="button">
+          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus" /></svg>
+        </button>
+        <div class="pop-anchor">
+          <button id="help-btn" class="icon-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="help-pop">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-keyboard" /></svg>
+          </button>
+          <div id="help-pop" class="pop pop-help" role="dialog" aria-modal="false" aria-labelledby="help-title" hidden>
+            <div class="pop-head">
+              <h2 id="help-title" class="pop-title"></h2>
+              <button id="help-close" class="icon-btn" type="button">
+                <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-x" /></svg>
+              </button>
+            </div>
+            <ul class="keys-list">
+              <li><span id="help-new"></span><span class="keys"><kbd>Ctrl</kbd><kbd>T</kbd></span></li>
+              <li><span id="help-close-tab"></span><span class="keys"><kbd>Ctrl</kbd><kbd>W</kbd></span></li>
+              <li><span id="help-next"></span><span class="keys"><kbd>Ctrl</kbd><kbd>Tab</kbd></span></li>
+              <li><span id="help-prev"></span><span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Tab</kbd></span></li>
+              <li><span id="help-address"></span><span class="keys"><kbd>Ctrl</kbd><kbd>L</kbd></span></li>
+              <li><span id="help-tabs"></span><span class="keys"><kbd>←</kbd><kbd>→</kbd><kbd>Enter</kbd><kbd>Del</kbd></span></li>
+              <li><span id="help-popover"></span><span class="keys"><kbd>Esc</kbd></span></li>
+              <li><span id="help-open"></span><span class="keys"><kbd>?</kbd></span></li>
+            </ul>
+          </div>
+        </div>
       </header>
-      <div class="browser-toolbar">
-        <button id="back-btn" class="browser-icon-btn" type="button" aria-label="Back" title="Back">←</button>
-        <button id="forward-btn" class="browser-icon-btn" type="button" aria-label="Forward" title="Forward">→</button>
-        <button id="reload-btn" class="browser-icon-btn" type="button" aria-label="Reload" title="Reload">⟳</button>
-        <form id="address-form" class="browser-address-form">
-          <input id="address" class="browser-address" type="text" spellcheck="false" autocomplete="off" />
+
+      <div class="omnibar">
+        <div id="nav-group" class="nav-group" role="group">
+          <button id="back-btn" class="icon-btn" type="button">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-back" /></svg>
+          </button>
+          <button id="forward-btn" class="icon-btn" type="button">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-forward" /></svg>
+          </button>
+          <button id="reload-btn" class="icon-btn" type="button">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-reload" /></svg>
+          </button>
+        </div>
+        <form id="address-form" class="omnibox" data-invalid="false" novalidate>
+          <svg class="ico omnibox-ico" aria-hidden="true" focusable="false"><use href="#i-globe" /></svg>
+          <input id="address" class="omnibox-input" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="address-hint" aria-invalid="false" />
         </form>
-        <span id="connection-status" class="browser-connection" data-state="idle"></span>
-        <select id="quality" class="browser-quality" aria-label="Quality">
-          <option value="smooth">流畅</option>
-          <option value="balanced">均衡</option>
-          <option value="sharp">清晰</option>
-        </select>
+        <div class="pop-anchor">
+          <button id="connection-btn" class="conn-btn" type="button" data-state="idle" aria-haspopup="dialog" aria-expanded="false" aria-controls="connection-pop">
+            <svg class="ico" aria-hidden="true" focusable="false"><use id="connection-use" href="#i-signal" /></svg>
+            <span id="connection-status" class="conn-text" data-state="idle"></span>
+          </button>
+          <div id="connection-pop" class="pop" role="dialog" aria-modal="false" aria-labelledby="connection-title" hidden>
+            <h2 id="connection-title" class="pop-title"></h2>
+            <dl class="kv">
+              <dt id="conn-state-label"></dt>
+              <dd id="conn-state-text"></dd>
+              <dt id="conn-route-label"></dt>
+              <dd id="conn-route-text"></dd>
+            </dl>
+            <div class="field">
+              <span id="quality-label" class="field-label"></span>
+              <div id="quality" class="seg-group" role="radiogroup" aria-labelledby="quality-label">
+                <label class="seg"><input id="quality-smooth" type="radio" name="quality" value="smooth" /><span id="quality-smooth-label"></span></label>
+                <label class="seg"><input id="quality-balanced" type="radio" name="quality" value="balanced" /><span id="quality-balanced-label"></span></label>
+                <label class="seg"><input id="quality-sharp" type="radio" name="quality" value="sharp" /><span id="quality-sharp-label"></span></label>
+              </div>
+            </div>
+            <button id="reconnect-btn" class="btn" type="button">
+              <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-sync" /></svg>
+              <span id="reconnect-label"></span>
+            </button>
+          </div>
+        </div>
+        <div id="address-hint" class="addr-hint" role="status" aria-live="polite" hidden>
+          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-alert" /></svg>
+          <span id="address-hint-text"></span>
+        </div>
       </div>
-      <div id="error-bar" class="browser-error" hidden></div>
-      <div id="stage" class="browser-stage">
-        <div id="empty" class="browser-empty" hidden>
-          <p id="empty-text"></p>
-          <button id="empty-new" class="browser-btn" type="button"></button>
+
+      <section id="control-overlay" class="driver" data-state="agent" hidden>
+        <svg class="ico driver-ico" aria-hidden="true" focusable="false"><use id="driver-use" href="#i-agent" /></svg>
+        <div class="driver-main" aria-live="polite">
+          <span id="control-overlay-text" class="driver-title"></span>
+          <span id="tab-hint" class="driver-hint"></span>
+        </div>
+        <button id="control-overlay-btn" class="btn" type="button" data-variant="primary">
+          <svg class="ico" aria-hidden="true" focusable="false"><use id="control-overlay-use" href="#i-pointer" /></svg>
+          <span id="control-overlay-label"></span>
+        </button>
+      </section>
+
+      <div id="stage" class="stage" data-locked="false">
+        <div id="empty" class="empty" hidden>
+          <span class="empty-mark" aria-hidden="true"><svg class="ico" focusable="false"><use href="#i-window" /></svg></span>
+          <h2 id="empty-title" class="empty-title"></h2>
+          <p id="empty-text" class="empty-text"></p>
+          <button id="empty-new" class="btn btn-primary" type="button">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus" /></svg>
+            <span id="empty-new-label"></span>
+            <kbd class="kbd-on-accent">Ctrl T</kbd>
+          </button>
         </div>
         <div id="canvas-wrap" class="browser-canvas-wrap" hidden>
           <video id="preview-video" class="browser-video" muted playsinline autoplay disablepictureinpicture hidden></video>
           <canvas id="canvas" class="browser-canvas" tabindex="0"></canvas>
           <textarea id="ime" class="browser-ime" aria-label="Browser text input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
-          <div id="control-overlay" class="browser-control-overlay" hidden>
-            <p id="control-overlay-text"></p>
-            <button id="control-overlay-btn" type="button"></button>
+        </div>
+        <div id="control-shield" class="shield" hidden></div>
+        <div class="status-rail" role="status" aria-live="polite">
+          <div id="error-item" class="status-item" data-kind="error" hidden>
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-alert" /></svg>
+            <span id="error-bar" class="status-text" hidden></span>
+            <button id="error-dismiss" class="status-x" type="button">
+              <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-x" /></svg>
+            </button>
+          </div>
+          <div id="sync-item" class="status-item" data-kind="sync" data-state="idle" hidden>
+            <svg class="ico" aria-hidden="true" focusable="false"><use id="sync-use" href="#i-sync" /></svg>
+            <button id="sync-indicator" class="status-btn" type="button" data-state="syncing" disabled hidden></button>
+          </div>
+          <div id="toast-item" class="status-item" data-kind="toast" hidden>
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-info" /></svg>
+            <span id="toast" class="status-text" hidden></span>
           </div>
         </div>
-        <div id="sync-indicator" class="browser-sync" role="status" aria-live="polite" hidden></div>
-        <div id="toast" class="browser-toast" role="status" aria-live="polite" hidden></div>
       </div>
-      <div id="tab-hint" class="browser-hint" hidden></div>
     </div>
     <script src="lib.js"></script>
     <script src="app.js"></script>

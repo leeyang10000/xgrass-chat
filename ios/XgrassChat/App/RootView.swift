@@ -63,6 +63,7 @@ struct RootView: View {
         .environment(\.xColors, colors)
         .environment(\.xFontScale, fontScale)
         .environment(\.xLocale, appearance.state.locale)
+        .environment(\.xAppLogos, container.appLogoLoader)
         .preferredColorScheme(appearance.state.theme == .system ? nil : (dark ? .dark : .light))
         .onChange(of: scenePhase) { _, phase in
             switch phase {

@@ -3079,6 +3079,7 @@ export default function App() {
                 latest={entry.id === latestAssistantId}
                 history={history}
                 onOpenApp={openApp}
+                apps={appPlatform.apps}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}

@@ -217,7 +217,7 @@ struct AppsLaunchpadScreen: View {
         let shape = RoundedRectangle(cornerRadius: UiRadius.md + 4, style: .continuous)
         return Button { apps.openApp(app.key) } label: {
             VStack(alignment: .leading, spacing: 14) {
-                AppIconView(icon: app.icon, size: 52)
+                AppIconView(icon: app.icon, appKey: app.key, logo: app.logo, size: 52)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title)
                         .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text).lineLimit(1)
@@ -271,12 +271,16 @@ extension AppSummary {
     }
 }
 
-/// Single app-logo renderer. The glyph always comes from the Harness manifest
-/// `icon`; paths/URLs are rejected (same rule as desktop `appEmojiIcon`).
+/// Single app-logo renderer. Everything comes from the Harness: the validated PNG logo (`appKey` + `logo`
+/// revision, loaded lazily through `AppLogoLoader`) → the manifest `icon` emoji → `square.grid.2x2`.
+/// Emoji paths/URLs are rejected (same rule as desktop `appEmojiIcon`). Old call sites that pass only
+/// `icon` keep working and never touch the network.
 struct AppIconView: View {
     let icon: String?
+    var appKey: String? = nil
+    var logo: String? = nil
     var size: CGFloat = 44
-    @Environment(\.xColors) private var c
+    @Environment(\.xAppLogos) private var loader
 
     static func glyph(_ raw: String?) -> String? {
         let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -286,11 +290,28 @@ struct AppIconView: View {
     }
 
     var body: some View {
+        if let loader, let appKey, !appKey.isEmpty, let rev = AppLogoPolicy.normalizedRev(logo) {
+            AppLogoBackedIcon(loader: loader, icon: icon, appKey: appKey, rev: rev, size: size)
+                .accessibilityHidden(true)
+        } else {
+            AppIconPlaceholder(icon: icon, size: size)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Emoji → `square.grid.2x2` fallback on the themed plate. Fixed `size` so swapping in a logo never shifts layout.
+struct AppIconPlaceholder: View {
+    let icon: String?
+    var size: CGFloat = 44
+    @Environment(\.xColors) private var c
+
+    var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
         ZStack {
             shape.fill(c.blueSoft)
             shape.stroke(c.blueBorder, lineWidth: 0.5)
-            if let glyph = Self.glyph(icon) {
+            if let glyph = AppIconView.glyph(icon) {
                 Text(glyph).font(.system(size: size * 0.5))
             } else {
                 Image(systemName: "square.grid.2x2")
@@ -298,7 +319,108 @@ struct AppIconView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityHidden(true)
+    }
+}
+
+/// Keeps the placeholder while the logo loads, then cross-fades to it (instant under Reduce Motion).
+/// A cached logo is used immediately so recycled rows never flicker. A failed load just keeps the placeholder.
+/// The full-bleed opaque PNG is clipped to the same continuous rounded rect (radius `size * 0.28`) with a
+/// 0.5pt `blueBorder` hairline; the `blueSoft` plate is not drawn once the logo is showing.
+@MainActor
+private struct AppLogoBackedIcon: View {
+    @ObservedObject var loader: AppLogoLoader
+    let icon: String?
+    let appKey: String
+    let rev: String
+    let size: CGFloat
+    @State private var image: UIImage?
+    @Environment(\.xColors) private var c
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct LoadID: Hashable {
+        let key: String
+        let rev: String
+        let epoch: Int
+    }
+
+    init(loader: AppLogoLoader, icon: String?, appKey: String, rev: String, size: CGFloat) {
+        self._loader = ObservedObject(wrappedValue: loader)
+        self.icon = icon
+        self.appKey = appKey
+        self.rev = rev
+        self.size = size
+        self._image = State(initialValue: loader.cachedImage(key: appKey, rev: rev))
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+        ZStack {
+            AppIconPlaceholder(icon: icon, size: size).opacity(image == nil ? 1 : 0)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .transition(.opacity)
+            }
+            shape.stroke(c.blueBorder, lineWidth: 0.5)
+        }
+        .frame(width: size, height: size)
+        .task(id: LoadID(key: appKey, rev: rev, epoch: loader.epoch)) { await load() }
+    }
+
+    private func load() async {
+        if let cached = loader.cachedImage(key: appKey, rev: rev) {
+            image = cached
+            return
+        }
+        image = nil
+        guard let loaded = await loader.load(key: appKey, rev: rev), !Task.isCancelled else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { image = loaded }
+    }
+}
+
+/// Icon for an app message in the chat timeline. Messages only carry the app key, so the logo revision is
+/// looked up from the already-loaded app list; if it is not known (list not loaded, app has no logo, app
+/// removed) the emoji fallback is shown and no logo request is made. When the list has not been loaded yet,
+/// one list refresh is requested so a later render can pick the revision up.
+struct AppMessageIcon: View {
+    let appKey: String
+    let icon: String?
+    var size: CGFloat = 18
+    @Environment(\.xAppLogos) private var loader
+
+    var body: some View {
+        if let loader {
+            Observed(loader: loader, appKey: appKey, icon: icon, size: size)
+        } else {
+            AppIconView(icon: icon, size: size)
+        }
+    }
+
+    @MainActor
+    private struct Observed: View {
+        @ObservedObject var loader: AppLogoLoader
+        let appKey: String
+        let icon: String?
+        let size: CGFloat
+
+        var body: some View {
+            AppIconView(icon: icon, appKey: appKey, logo: loader.revision(for: appKey), size: size)
+                .task { if !loader.revisionsKnown { loader.requestRevisions() } }
+        }
+    }
+}
+
+private struct AppLogoLoaderKey: EnvironmentKey {
+    static var defaultValue: AppLogoLoader? { nil }
+}
+
+extension EnvironmentValues {
+    var xAppLogos: AppLogoLoader? {
+        get { self[AppLogoLoaderKey.self] }
+        set { self[AppLogoLoaderKey.self] = newValue }
     }
 }
 
@@ -320,7 +442,7 @@ struct AppDetailSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 14) {
-                    AppIconView(icon: app.icon, size: 60)
+                    AppIconView(icon: app.icon, appKey: app.key, logo: app.logo, size: 60)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(title).font(.system(size: 20 * scale, weight: .semibold)).foregroundStyle(c.text)
                         HStack(spacing: 6) {

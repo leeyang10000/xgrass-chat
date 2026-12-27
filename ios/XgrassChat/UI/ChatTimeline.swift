@@ -594,7 +594,7 @@ struct AssistantRow: View {
             ForEach(Array(assistant.appMessages.enumerated()), id: \.offset) { _, message in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        AppIconView(icon: message.appIcon, size: 18)
+                        AppMessageIcon(appKey: message.appKey, icon: message.appIcon, size: 18)
                         Text(message.appName.isEmpty ? "应用消息" : message.appName)
                             .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
                     }

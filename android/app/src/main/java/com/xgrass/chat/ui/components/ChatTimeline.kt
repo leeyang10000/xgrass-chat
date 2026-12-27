@@ -73,6 +73,7 @@ import com.xgrass.chat.domain.deriveTurnFooters
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.apps.AppIcon
+import com.xgrass.chat.ui.apps.LocalAppLogoRevs
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TimelineRowKind
 import com.xgrass.chat.ui.UiMetrics
@@ -646,7 +647,13 @@ private fun AppMessageCardView(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AppIcon(icon = message.appIcon, size = 30.dp)
+            // Messages carry only appKey: take the logo rev from the loaded app list; no rev -> emoji.
+            AppIcon(
+                icon = message.appIcon,
+                size = 30.dp,
+                appKey = message.appKey.ifBlank { null },
+                logo = LocalAppLogoRevs.current[message.appKey],
+            )
             Spacer(Modifier.width(8.dp))
             Text(
                 message.appName.ifBlank { message.appKey.ifBlank { if (en) "App" else "应用" } },

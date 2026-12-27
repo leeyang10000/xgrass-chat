@@ -9,7 +9,7 @@ The built-in Terminal app is installed as `release:terminal` and is normally
 already running (it autostarts with the app). Its manifest declares an
 in-process host MCP server named `pty`, exposed to workers as
 `app-terminal-pty`, and this skill. Its own UI provides the human a terminal
-window with private user tabs and shared Agent tabs.
+window whose session sidebar lists private "My terminals" and shared "Agent sessions", with a worker activity timeline at the bottom.
 
 ## Tools
 
@@ -43,9 +43,9 @@ provided directly to workers; no `load_tools` step is needed:
 
 - **Agent tabs are shared.** Sessions created through Terminal MCP are
   `owner=worker` Agent tabs. The user can view them, type into them, and close
-  them from the Terminal UI, and the UI marks them as shared. Anything written
+  them from the Terminal UI, and the UI lists them under "Agent sessions (shared)" with a shared badge and the note "Shared: input and output are visible to the worker". Anything written
   to a shared Agent tab's input or printed by its shell is visible to workers
-  through `read`, and the UI surfaces write/submit and line-range status.
+  through `read`, and the activity timeline shows each create/write/read/close, whether a write was submitted, and the returned line range and truncation flag (never terminal content).
 - **User tabs are private.** `owner=user` tabs belong to the user only. Their
   ids are never listed and every worker attempt to read, write, or close one
   fails with `TERMINAL_FORBIDDEN`. Never guess or probe user session ids, and

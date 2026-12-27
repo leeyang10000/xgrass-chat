@@ -54,7 +54,7 @@ pub use settings::DEFAULT_SCREENSHOT_SHORTCUT;
 pub use settings::{Provider, ProviderInput, ProviderModel, ProviderView, Settings, WorkerModel};
 pub use xgrass_app::{
     AppCapabilities, AppChannel, AppConfig, AppDiagnostic, AppError, AppEvent, AppExportResult,
-    AppInbox, AppKey, AppListPayload, AppManager, AppManifest, AppMcpCapability, AppMessageInput,
-    AppMessageRecord, AppOpenRecord, AppSkillCapability, AppStatus, AppSummary, InstallRoot,
-    TaskContext,
+    AppInbox, AppKey, AppListPayload, AppLogo, AppManager, AppManifest, AppMcpCapability,
+    AppMessageInput, AppMessageRecord, AppOpenRecord, AppSkillCapability, AppStatus, AppSummary,
+    InstallRoot, TaskContext,
 };

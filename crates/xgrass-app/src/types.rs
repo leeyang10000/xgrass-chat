@@ -199,6 +199,11 @@ pub struct AppSummary {
     pub i18n: BTreeMap<String, AppI18nText>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Opaque logo revision (`[A-Za-z0-9._-]{1,64}`, the first 12 hex digits of
+    /// the logo file's SHA-256). Omitted when the app has no valid logo. It is
+    /// the cache key for `GET /api/apps/logo?key=..&rev=..` and never a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub channel: AppChannel,

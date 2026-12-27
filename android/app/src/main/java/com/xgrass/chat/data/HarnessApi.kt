@@ -362,6 +362,70 @@ class HarnessApi(
         }
     }
 
+    /**
+     * `GET /api/apps/logo?key=&rev=` through the same authenticated read client as `/api/apps`
+     * (bearer + relay ticket + pinned TLS). Accepts only `200 image/png` and at most [maxBytes];
+     * 404/400 surface as [HarnessError] with that status. Cancellation cancels the HTTP call.
+     */
+    suspend fun fetchAppLogo(key: String, rev: String?, maxBytes: Int): ByteArray {
+        val path = AppLogoRequest.path(key, rev)
+            ?: throw HarnessError("应用标识无效", code = "invalid_input", phase = RequestPhase.ATTACHMENT)
+        val ticket = relayTicketFor(path, null)
+        val builder = Request.Builder()
+            .url(urlFor(path))
+            .header("Accept", "image/png")
+            .tag(RequestPhase::class.java, RequestPhase.ATTACHMENT)
+        if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+        val response = try {
+            awaitCall(okHttpClient.newCall(builder.build()))
+        } catch (e: IOException) {
+            throw networkError(e, RequestPhase.ATTACHMENT)
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        val text = runCatching { resp.peekBody(4096).string() }.getOrDefault("")
+                        throw errorFromResponse(resp.code, resp.message, text, RequestPhase.ATTACHMENT)
+                    }
+                    val type = resp.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
+                    if (type != "image/png") {
+                        throw HarnessError("logo 响应类型无效", status = resp.code, code = "invalid_response", phase = RequestPhase.ATTACHMENT)
+                    }
+                    val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body", phase = RequestPhase.ATTACHMENT)
+                    val declared = body.contentLength()
+                    if (declared > maxBytes) {
+                        throw HarnessError("logo 过大", code = "too_large", phase = RequestPhase.ATTACHMENT)
+                    }
+                    val out = java.io.ByteArrayOutputStream(if (declared in 1..maxBytes.toLong()) declared.toInt() else 8192)
+                    val buffer = ByteArray(8 * 1024)
+                    var total = 0
+                    try {
+                        body.byteStream().use { input ->
+                            while (true) {
+                                ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > maxBytes) {
+                                    throw HarnessError("logo 过大", code = "too_large", phase = RequestPhase.ATTACHMENT)
+                                }
+                                out.write(buffer, 0, read)
+                            }
+                        }
+                    } catch (e: IOException) {
+                        throw networkError(e, RequestPhase.ATTACHMENT)
+                    }
+                    out.toByteArray()
+                }
+            }
+        } catch (e: Throwable) {
+            // withContext may throw before `use` runs (cancelled): never leak the connection.
+            runCatching { response.close() }
+            throw e
+        }
+    }
+
     suspend fun downloadToFile(path: String, destination: File, maxBytes: Long = MAX_DOCUMENT_BYTES): Long =
         withContext(Dispatchers.IO) {
             val ticket = relayTicketFor("/api/attachment", null)

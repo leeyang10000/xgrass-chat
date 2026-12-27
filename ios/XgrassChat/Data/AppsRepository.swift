@@ -16,6 +16,9 @@ struct AppSummary: Equatable, Sendable, Identifiable {
     var category: String? = nil
     /// Logo glyph published by the Harness manifest (`icon`); the client never invents its own.
     var icon: String? = nil
+    /// Opaque logo revision (`[A-Za-z0-9._-]`, ≤64) published only when the Harness validated the app's
+    /// PNG logo; fetched via `GET /api/apps/logo?key=&rev=`. nil/invalid means "no logo" (emoji fallback).
+    var logo: String? = nil
     var channel: String = "release"
     var taskId: Int64? = nil
     var status: String = "stopped"
@@ -230,6 +233,7 @@ enum AppsParser {
                           description: o.str("description"), version: o.str("version"),
                           category: (o.strOrNull("category")?.trimmingCharacters(in: .whitespaces) ?? "").nonEmpty,
                           icon: (o.strOrNull("icon") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                          logo: AppLogoPolicy.normalizedRev(o.strOrNull("logo")),
                           channel: channel, taskId: o.longOrNull("taskId"), status: o.str("status", "stopped"),
                           error: o.strOrNull("error"), diagnostics: o.strList("diagnostics"),
                           uiType: o.str("uiType", "static"), builtin: o.bool("builtin"),

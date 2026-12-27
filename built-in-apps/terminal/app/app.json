@@ -1,16 +1,17 @@
 {
   "id": "terminal",
   "name": "Terminal",
-  "version": "0.4.0",
-  "description": "Built-in terminal. The user terminal tab is private; workers use the app-terminal-pty MCP tools for their own sessions.",
+  "version": "0.6.1",
+  "description": "Built-in terminal with a session sidebar: My terminals are private, Agent sessions are shared with workers, and a worker activity timeline records their create/write/read/close operations. Workers use the app-terminal-pty MCP tools for their own sessions.",
   "i18n": {
     "zh": {
       "name": "终端",
-      "description": "内置终端。用户终端标签私有；worker 使用 app-terminal-pty MCP 工具管理自己的会话。"
+      "description": "内置终端，左侧会话栏分为“我的终端（私有）”与“Agent 会话（共享）”，底部活动时间线记录 worker 的创建、写入、读取与关闭。worker 使用 app-terminal-pty MCP 工具管理自己的会话。"
     }
   },
   "channel": "release",
   "icon": "💻",
+  "logo": "assets/logo.png",
   "category": "system",
   "multiInstance": false,
   "ui": {

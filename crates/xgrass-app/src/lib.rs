@@ -11,6 +11,7 @@ mod error;
 mod gateway;
 mod host;
 mod inbox;
+mod logo;
 mod manifest;
 mod package;
 mod pty;
@@ -26,11 +27,12 @@ pub use host::{
     LibraryHostRequest,
 };
 pub use inbox::AppInbox;
+pub use logo::{AppLogo, LOGO_MAX_BYTES, LOGO_MAX_DIMENSION, LOGO_MIN_DIMENSION};
 pub use manifest::{
     parse_manifest_str, read_manifest_file, service_order, validate_host_compatibility,
-    validate_id, validate_loopback_url, validate_manifest, validate_relative, AppManifest,
-    AppPlatform, HardwareSpec, HostSpec, McpSpec, ParsedManifest, ScriptsSpec, ServiceRuntime,
-    ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
+    validate_id, validate_logo_path, validate_loopback_url, validate_manifest, validate_relative,
+    AppManifest, AppPlatform, HardwareSpec, HostSpec, McpSpec, ParsedManifest, ScriptsSpec,
+    ServiceRuntime, ServiceSpec, UiKind, UiSpec, WaitForKind, WaitForSpec,
 };
 pub use pty::{AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession};
 pub use types::{

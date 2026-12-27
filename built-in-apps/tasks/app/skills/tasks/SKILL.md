@@ -1,15 +1,13 @@
 ---
 name: tasks
-description: Use the built-in read-only Tasks app to show the cross-session task list, board and mind map with live status, current step, checklist and delivery counts, and optionally focus one task by id. The Tasks host MCP only asks the host UI to show/focus Tasks; it cannot read or modify tasks.
+description: Use the built-in read-only Tasks app to show the cross-session task inbox (smart groups, list, board and a local mind map) with live status, current step, checklist and delivery counts, and optionally focus one task by id. The Tasks host MCP only asks the host UI to show/focus Tasks; it cannot read or modify tasks.
 ---
 
 # Tasks
 
 The built-in Tasks app is installed as `release:tasks` and normally
-autostarts. It is a **read-only** view across all sessions of the current
-workspace with three views sharing the same status filter, worker filter,
-delivery filter and search: the default **List**, a kanban **Board** and an SVG
-**Mind map** grouped by class, sub-agent, task and todo checklist.
+autostarts. It is a **read-only**, attention-first inbox across all sessions of the current
+workspace, with List, Board and a local Mind map as lenses over the same data.
 
 ## Tasks host MCP: focus only
 
@@ -29,19 +27,25 @@ exposed as `app-tasks-tasks`. It provides exactly one tool:
 
 ## What the app shows
 
-- List (default): rows sorted by latest update then id, showing title, id,
-  status, worker, role, update time, current-workspace delivery count, current
-  step/result/failure content, progress and up to three checklist items with
-  the current item kept visible; "Show all" expands the full checklist in
-  place without opening task detail.
-- Board: columns for pending, running, retrying, waiting user, interrupted,
-  completed and failed, plus other only when unknown/sleeping statuses appear.
-- Mind map: class → sub-agent → task → todo from left to right, searchable,
-  pan/zoomable; task nodes carry checklist progress counts.
-- Clicking a row/card/node opens the host TaskPreview/TaskDetail directly.
-  The delivery count opens the Library filtered to that source task; the
-  Library can navigate back to the same task detail. Clicking the source task
-  inside Library returns to the task detail.
+- Smart groups on the left with live counts: **Needs you** (waiting for the
+  user), **Running**, **Retry / interrupted**, **Failed**, **Done today** and
+  **All**. It opens on *Needs you*, or *Running* when nothing is waiting (and
+  *All* when nothing is running either).
+- The task stream is split into *Just now / Today / Earlier*. Each row shows a
+  status shape (never colour alone), the title, the current step, a checklist
+  progress ring and the delivery count; the checklist expands in place.
+- The right-hand inspector shows the current step, the full checklist
+  (cancelled items listed separately), the result or failure reason, worker and
+  role, **View delivered files** (opens the Library filtered to that task) and
+  **Open task details in host** (host TaskPreview). On narrow screens it becomes
+  a stacked page with a back button.
+- List, Board and Mind map are lenses over the same data and share the search
+  and the filter chips (`status:`, `worker:`, `role:`, `has:`). The mind map is a
+  local graph centred on the selected task (role, worker, recent tasks of that
+  worker, then its checklist) with keyboard pan and zoom.
+- Keyboard: arrow keys, Home/End, Enter (open inspector), Space (quick
+  preview), Esc; `/` focuses search, `Ctrl/Cmd+K` opens the command palette and
+  `?` lists every shortcut.
 - Checklist progress counts only `completed` against pending + in_progress +
   completed; `cancelled` is shown separately and unknown statuses are never
   counted as completed. Task status and checklist progress stay independent.

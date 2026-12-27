@@ -991,7 +991,769 @@
     return appRootFromPath(pathname) + "/focus";
   }
 
+  // ======================================================================
+  // Inbox redesign: pure view logic (smart groups, time sections, filter
+  // syntax, keyboard navigation, local mind map, palette ranking).
+  // Everything below is DOM-free and covered by lib.view.test.mjs.
+  // ======================================================================
+
+  var SMART_GROUPS = ["needs_you", "running", "retry", "failed", "done_today", "all"];
+  var JUST_NOW_MS = 10 * 60 * 1000;
+  var FILTER_KEYS = ["status", "worker", "role", "has"];
+  var STATUS_FILTER_VALUES = [
+    "pending", "running", "retrying", "waiting_user", "interrupted",
+    "completed", "failed", "active", "ended", "other",
+  ];
+  var STATUS_ALIASES = {
+    wait: "waiting_user",
+    waiting: "waiting_user",
+    "waiting-user": "waiting_user",
+    waitinguser: "waiting_user",
+    need: "waiting_user",
+    needs: "waiting_user",
+    user: "waiting_user",
+    run: "running",
+    working: "running",
+    fail: "failed",
+    error: "failed",
+    done: "completed",
+    complete: "completed",
+    retry: "retrying",
+    interrupt: "interrupted",
+    queued: "pending",
+    queue: "pending",
+  };
+  var HAS_ALIASES = {
+    deliveries: "deliveries",
+    delivery: "deliveries",
+    files: "deliveries",
+    todos: "todos",
+    todo: "todos",
+    checklist: "todos",
+    error: "error",
+    errors: "error",
+  };
+  var STATUS_SHAPES = {
+    pending: "pending",
+    running: "running",
+    retrying: "retrying",
+    waiting_user: "waiting",
+    interrupted: "interrupted",
+    completed: "completed",
+    failed: "failed",
+    other: "unknown",
+  };
+
+  function parseTime(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value !== "string" || !value.trim()) return null;
+    var ms = Date.parse(value);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  function isSameLocalDay(left, right) {
+    var a = new Date(left);
+    var b = new Date(right);
+    return a.getFullYear() === b.getFullYear() &&
+      a.getMonth() === b.getMonth() &&
+      a.getDate() === b.getDate();
+  }
+
+  function statusShape(status) {
+    return STATUS_SHAPES[statusBucket(status)] || "unknown";
+  }
+
+  function taskInGroup(task, group, nowMs) {
+    if (!task || typeof task !== "object") return false;
+    var bucket = statusBucket(task.status);
+    if (group === "needs_you") return bucket === "waiting_user";
+    if (group === "running") return bucket === "running";
+    if (group === "retry") return bucket === "retrying" || bucket === "interrupted";
+    if (group === "failed") return bucket === "failed";
+    if (group === "done_today") {
+      if (bucket !== "completed") return false;
+      var updated = parseTime(task.updatedAt);
+      return updated !== null && isSameLocalDay(updated, nowMs);
+    }
+    return group === "all";
+  }
+
+  function normalizeStatusFilter(value) {
+    var key = String(value == null ? "" : value).trim().toLowerCase();
+    if (STATUS_ALIASES[key]) key = STATUS_ALIASES[key];
+    return STATUS_FILTER_VALUES.indexOf(key) === -1 ? "" : key;
+  }
+
+  function normalizeHasFilter(value) {
+    var key = String(value == null ? "" : value).trim().toLowerCase();
+    return HAS_ALIASES[key] || "";
+  }
+
+  function statusMatchesFilter(task, value) {
+    var bucket = statusBucket(task.status);
+    if (value === "active") return bucket === "running" || bucket === "retrying";
+    if (value === "ended") {
+      return bucket === "completed" || bucket === "failed" || bucket === "interrupted";
+    }
+    return value === bucket;
+  }
+
+  function taskHaystack(source, task) {
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    var todoText = todos.map(function (todo) {
+      return todo && typeof todo.content === "string" ? todo.content : "";
+    }).join("\n");
+    return [
+      "#" + String(task.id),
+      String(task.id),
+      taskText(task),
+      typeof task.title === "string" ? task.title : "",
+      typeof task.summary === "string" ? task.summary : "",
+      typeof task.error === "string" ? task.error : "",
+      subAgentName(source, task),
+      className(source, task.classId),
+      todoText,
+    ].join("\n").toLowerCase();
+  }
+
+  function hasMatches(task, value) {
+    if (value === "deliveries") return Number(task.deliveryCount) > 0;
+    if (value === "todos") return Array.isArray(task.todos) && task.todos.length > 0;
+    if (value === "error") return Boolean(taskErrorLine(task));
+    return false;
+  }
+
+  /**
+   * Select tasks for the inbox. spec: { group, text, chips:[{key,value}], now }.
+   * Chips of the same key are OR-ed, different keys AND-ed; text terms are AND-ed.
+   */
+  function selectTasks(snapshot, spec) {
+    var source = normalizeSnapshot(snapshot);
+    var opts = spec && typeof spec === "object" ? spec : {};
+    var now = typeof opts.now === "number" ? opts.now : Date.now();
+    var group = opts.group || "all";
+    var by = { status: [], worker: [], role: [], has: [] };
+    (Array.isArray(opts.chips) ? opts.chips : []).forEach(function (chip) {
+      if (chip && by[chip.key]) by[chip.key].push(String(chip.value == null ? "" : chip.value));
+    });
+    var tokens = String(opts.text == null ? "" : opts.text)
+      .toLowerCase().split(/\s+/).filter(Boolean);
+    var out = source.tasks.filter(function (task) {
+      if (!taskInGroup(task, group, now)) return false;
+      if (by.status.length && !by.status.some(function (v) { return statusMatchesFilter(task, v); })) {
+        return false;
+      }
+      if (by.worker.length) {
+        var worker = subAgentName(source, task).toLowerCase();
+        var workerId = String(task.subAgentId);
+        if (!by.worker.some(function (v) {
+          var needle = v.toLowerCase();
+          return needle === workerId || (needle !== "" && worker.indexOf(needle) !== -1);
+        })) return false;
+      }
+      if (by.role.length) {
+        var role = className(source, task.classId).toLowerCase();
+        if (!by.role.some(function (v) {
+          var needle = v.toLowerCase();
+          return needle !== "" && role.indexOf(needle) !== -1;
+        })) return false;
+      }
+      for (var i = 0; i < by.has.length; i += 1) {
+        if (!hasMatches(task, by.has[i])) return false;
+      }
+      if (tokens.length) {
+        var hay = taskHaystack(source, task);
+        for (var j = 0; j < tokens.length; j += 1) {
+          if (hay.indexOf(tokens[j]) === -1) return false;
+        }
+      }
+      return true;
+    });
+    return sortTasksByUpdated(out);
+  }
+
+  function groupCounts(snapshot, spec) {
+    var base = spec && typeof spec === "object" ? spec : {};
+    var counts = {};
+    SMART_GROUPS.forEach(function (group) {
+      counts[group] = selectTasks(snapshot, {
+        group: group,
+        text: base.text,
+        chips: base.chips,
+        now: base.now,
+      }).length;
+    });
+    return counts;
+  }
+
+  /** Default landing group: needs-you, else running; else all when something exists. */
+  function defaultGroup(counts) {
+    var c = counts || {};
+    if (c.needs_you > 0) return "needs_you";
+    if (c.running > 0) return "running";
+    if (c.all > 0) return "all";
+    return "running";
+  }
+
+  function timeSection(updatedAt, nowMs) {
+    var ms = parseTime(updatedAt);
+    if (ms === null) return "earlier";
+    if (ms >= nowMs - JUST_NOW_MS) return "just";
+    if (isSameLocalDay(ms, nowMs)) return "today";
+    return "earlier";
+  }
+
+  /** Split already-sorted tasks into just now / today / earlier (empty sections dropped). */
+  function sectionize(tasks, nowMs) {
+    var buckets = { just: [], today: [], earlier: [] };
+    (Array.isArray(tasks) ? tasks : []).forEach(function (task) {
+      buckets[timeSection(task && task.updatedAt, nowMs)].push(task);
+    });
+    return ["just", "today", "earlier"]
+      .filter(function (key) { return buckets[key].length > 0; })
+      .map(function (key) { return { key: key, tasks: buckets[key] }; });
+  }
+
+  function tokenizeFilterInput(input) {
+    var text = String(input == null ? "" : input);
+    var re = /[^\s":]+:"[^"]*"|"[^"]*"|\S+/g;
+    return text.match(re) || [];
+  }
+
+  /**
+   * Parse command-bar text such as `status:failed worker:"Code Reader" retry`.
+   * Recognised key:value tokens become chips; everything else stays free text.
+   */
+  function parseFilterInput(input) {
+    var chips = [];
+    var seen = {};
+    var rest = [];
+    tokenizeFilterInput(input).forEach(function (token) {
+      var colon = token.indexOf(":");
+      var key = colon > 0 ? token.slice(0, colon).toLowerCase() : "";
+      var raw = colon > 0 ? token.slice(colon + 1) : token;
+      raw = raw.replace(/^"|"$/g, "").trim();
+      if (colon > 0 && FILTER_KEYS.indexOf(key) !== -1 && raw) {
+        var value = raw;
+        if (key === "status") value = normalizeStatusFilter(raw);
+        else if (key === "has") value = normalizeHasFilter(raw);
+        if (value) {
+          var id = key + ":" + value.toLowerCase();
+          if (!seen[id]) {
+            seen[id] = true;
+            chips.push({ key: key, value: value });
+          }
+          return;
+        }
+      }
+      rest.push(token.replace(/^"|"$/g, ""));
+    });
+    return { chips: chips, text: rest.join(" ").trim() };
+  }
+
+  function chipId(chip) {
+    return String(chip && chip.key) + ":" + String(chip && chip.value).toLowerCase();
+  }
+
+  function addChip(chips, chip) {
+    var list = Array.isArray(chips) ? chips.slice() : [];
+    if (!chip || FILTER_KEYS.indexOf(chip.key) === -1 || !chip.value) return list;
+    var id = chipId(chip);
+    for (var i = 0; i < list.length; i += 1) {
+      if (chipId(list[i]) === id) return list;
+    }
+    list.push({ key: chip.key, value: String(chip.value) });
+    return list;
+  }
+
+  function removeChip(chips, chip) {
+    var id = chipId(chip);
+    return (Array.isArray(chips) ? chips : []).filter(function (item) {
+      return chipId(item) !== id;
+    });
+  }
+
+  function workerOptions(snapshot) {
+    var source = normalizeSnapshot(snapshot);
+    var byId = {};
+    source.tasks.forEach(function (task) {
+      var key = String(task.subAgentId);
+      if (!byId[key]) byId[key] = { id: task.subAgentId, name: subAgentName(source, task), count: 0 };
+      byId[key].count += 1;
+    });
+    return Object.keys(byId).map(function (key) { return byId[key]; }).sort(function (a, b) {
+      if (a.count !== b.count) return b.count - a.count;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+  }
+
+  /** Roving-tabindex index movement for a vertical list. */
+  function moveIndex(current, count, key, pageSize) {
+    if (!(count > 0)) return -1;
+    var cur = typeof current === "number" && current >= 0 && current < count ? current : -1;
+    var page = pageSize > 0 ? pageSize : 8;
+    var base = cur < 0 ? 0 : cur;
+    if (key === "ArrowDown") return cur < 0 ? 0 : Math.min(count - 1, cur + 1);
+    if (key === "ArrowUp") return cur < 0 ? 0 : Math.max(0, cur - 1);
+    if (key === "Home") return 0;
+    if (key === "End") return count - 1;
+    if (key === "PageDown") return Math.min(count - 1, base + page);
+    if (key === "PageUp") return Math.max(0, base - page);
+    return cur;
+  }
+
+  /** Roving movement across board columns. Returns {col,row} or null when empty. */
+  function gridMove(colCounts, col, row, key) {
+    var counts = Array.isArray(colCounts) ? colCounts : [];
+    var firstFilled = -1;
+    for (var i = 0; i < counts.length; i += 1) {
+      if (counts[i] > 0) { firstFilled = i; break; }
+    }
+    if (firstFilled === -1) return null;
+    var c = typeof col === "number" && counts[col] > 0 ? col : -1;
+    if (c === -1) return { col: firstFilled, row: 0 };
+    var r = typeof row === "number" ? Math.max(0, Math.min(counts[c] - 1, row)) : 0;
+    if (key === "ArrowDown") return { col: c, row: Math.min(counts[c] - 1, r + 1) };
+    if (key === "ArrowUp") return { col: c, row: Math.max(0, r - 1) };
+    if (key === "Home") return { col: c, row: 0 };
+    if (key === "End") return { col: c, row: counts[c] - 1 };
+    if (key === "ArrowRight" || key === "ArrowLeft") {
+      var dir = key === "ArrowRight" ? 1 : -1;
+      for (var n = c + dir; n >= 0 && n < counts.length; n += dir) {
+        if (counts[n] > 0) return { col: n, row: Math.min(counts[n] - 1, r) };
+      }
+    }
+    return { col: c, row: r };
+  }
+
+  function lastStepText(todos) {
+    var list = Array.isArray(todos) ? todos : [];
+    var found = null;
+    for (var i = list.length - 1; i >= 0; i -= 1) {
+      var item = list[i];
+      if (!item || typeof item.content !== "string" || !item.content.trim()) continue;
+      if (item.status === "in_progress") return item.content;
+      if (found === null && item.status !== "cancelled" && item.status !== "pending") found = item.content;
+    }
+    return found || "";
+  }
+
+  /** One-line "what is happening now" for a row: {kind, text}. */
+  function stepLine(task) {
+    if (!task || typeof task !== "object") return { kind: "none", text: "" };
+    var bucket = statusBucket(task.status);
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    if (bucket === "waiting_user") return { kind: "needs_reply", text: "" };
+    if (bucket === "running" || bucket === "retrying" || bucket === "pending") {
+      var current = currentTodo(todos);
+      if (current && current.item && typeof current.item.content === "string" && current.item.content.trim()) {
+        return {
+          kind: current.item.status === "in_progress" ? "current" : "next",
+          text: current.item.content.trim(),
+        };
+      }
+      return { kind: "none", text: "" };
+    }
+    if (bucket === "completed") {
+      var summary = typeof task.summary === "string" ? task.summary.trim() : "";
+      return summary ? { kind: "summary", text: truncateText(summary, 160) } : { kind: "none", text: "" };
+    }
+    if (bucket === "failed" || bucket === "interrupted") {
+      var error = taskErrorLine(task);
+      if (error) return { kind: "error", text: error };
+      var last = lastStepText(todos);
+      return last ? { kind: "last", text: truncateText(last, 160) } : { kind: "none", text: "" };
+    }
+    return { kind: "none", text: "" };
+  }
+
+  /** Why the checklist is empty (or doubtful): cleared / invalid / partial / unavailable / empty / "". */
+  function todosNotice(task) {
+    if (!task || typeof task !== "object") return "empty";
+    var state = typeof task.todosState === "string" ? task.todosState : "none";
+    if (state === "cleared" || state === "invalid" || state === "unavailable" || state === "partial") {
+      return state;
+    }
+    var todos = Array.isArray(task.todos) ? task.todos : [];
+    return todos.length === 0 ? "empty" : "";
+  }
+
+  function ringFraction(progress) {
+    if (!progress || !(progress.total > 0)) return 0;
+    return Math.max(0, Math.min(1, progress.completed / progress.total));
+  }
+
+  function ringDash(fraction, radius) {
+    var circumference = 2 * Math.PI * radius;
+    var f = Math.max(0, Math.min(1, Number(fraction) || 0));
+    return { circumference: circumference, offset: circumference * (1 - f) };
+  }
+
+  function relativeParts(thenMs, nowMs) {
+    if (typeof thenMs !== "number" || !Number.isFinite(thenMs)) return null;
+    var diff = Math.max(0, nowMs - thenMs);
+    if (diff < 45 * 1000) return { unit: "now", n: 0 };
+    if (diff < 60 * 60 * 1000) return { unit: "m", n: Math.max(1, Math.floor(diff / 60000)) };
+    if (diff < 24 * 60 * 60 * 1000) return { unit: "h", n: Math.floor(diff / 3600000) };
+    return { unit: "d", n: Math.floor(diff / 86400000) };
+  }
+
+  /** Status transitions between two normalized snapshots (for aria-live). */
+  function diffSnapshots(prev, next) {
+    if (!prev || !next || !Array.isArray(prev.tasks) || !Array.isArray(next.tasks)) return [];
+    var before = {};
+    prev.tasks.forEach(function (task) { before[String(task.id)] = task; });
+    var changes = [];
+    next.tasks.forEach(function (task) {
+      var old = before[String(task.id)];
+      if (!old) {
+        changes.push({ kind: "new", id: task.id, title: taskTitle(task), from: "", status: statusBucket(task.status) });
+      } else if (String(old.status || "") !== String(task.status || "")) {
+        changes.push({
+          kind: "status",
+          id: task.id,
+          title: taskTitle(task),
+          from: statusBucket(old.status),
+          status: statusBucket(task.status),
+        });
+      }
+    });
+    return changes;
+  }
+
+  function fuzzyToken(token, text) {
+    var index = text.indexOf(token);
+    if (index !== -1) {
+      var boundary = index === 0 || /[\s\-_/#:]/.test(text.charAt(index - 1));
+      return 1000 - index * 2 - (text.length - token.length) * 0.1 + (boundary ? 50 : 0);
+    }
+    var pos = 0;
+    var gaps = 0;
+    var last = -1;
+    for (var i = 0; i < token.length; i += 1) {
+      var found = text.indexOf(token.charAt(i), pos);
+      if (found === -1) return -1;
+      if (last !== -1) gaps += found - last - 1;
+      last = found;
+      pos = found + 1;
+    }
+    return Math.max(1, 200 - gaps * 3 - (text.length - token.length) * 0.1);
+  }
+
+  /** Subsequence fuzzy score; -1 means no match, 0 means empty query. */
+  function fuzzyScore(query, text) {
+    var tokens = String(query == null ? "" : query).toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return 0;
+    var hay = String(text == null ? "" : text).toLowerCase();
+    var total = 0;
+    for (var i = 0; i < tokens.length; i += 1) {
+      var score = fuzzyToken(tokens[i], hay);
+      if (score < 0) return -1;
+      total += score;
+    }
+    return total;
+  }
+
+  /** Rank palette items ({label, keywords?}); stable for ties, limited. */
+  function rankItems(items, query, limit) {
+    var list = Array.isArray(items) ? items : [];
+    var max = limit > 0 ? limit : list.length;
+    var scored = [];
+    list.forEach(function (item, index) {
+      var score = fuzzyScore(query, item && item.label);
+      var alt = fuzzyScore(query, item && item.keywords);
+      if (alt >= 0 && alt * 0.8 > score) score = alt * 0.8;
+      if (score < 0) return;
+      scored.push({ item: item, score: score, index: index });
+    });
+    scored.sort(function (a, b) {
+      if (a.score !== b.score) return b.score - a.score;
+      return a.index - b.index;
+    });
+    return scored.slice(0, max).map(function (entry) { return entry.item; });
+  }
+
+  // ------------------------------------------------- local (focus) mind map
+
+  var FOCUS_LAYOUT = {
+    nodeHeight: 30,
+    rowGap: 8,
+    colGap: 56,
+    padding: 20,
+    maxTodos: 12,
+    maxSiblings: 6,
+    widths: { class: 150, worker: 150, task: 240, todo: 220 },
+  };
+
+  /** Truncate to a pixel budget; CJK / wide glyphs count wider than latin ones. */
+  function truncateToWidth(value, maxPx, latinPx, widePx) {
+    var text = String(value == null ? "" : value);
+    var latin = latinPx > 0 ? latinPx : 6.6;
+    var wide = widePx > 0 ? widePx : 12.5;
+    var chars = Array.from(text);
+    var widths = chars.map(function (ch) { return ch.codePointAt(0) >= 0x2e80 ? wide : latin; });
+    var total = widths.reduce(function (sum, w) { return sum + w; }, 0);
+    if (total <= maxPx) return text;
+    var ellipsis = latin * 1.5;
+    var used = 0;
+    var out = "";
+    for (var i = 0; i < chars.length; i += 1) {
+      if (used + widths[i] + ellipsis > maxPx) break;
+      used += widths[i];
+      out += chars[i];
+    }
+    return out + "…";
+  }
+
+  function emptyFocusMap() {
+    return { nodes: [], edges: [], width: 0, height: 0, centerKey: "" };
+  }
+
+  /**
+   * Local graph around one task: role -> worker -> (recent tasks of that worker,
+   * the selected one in the middle) -> its checklist. Never the whole workspace.
+   */
+  function layoutFocusMap(snapshot, taskId, options) {
+    var source = normalizeSnapshot(snapshot);
+    var opts = options || {};
+    var L = FOCUS_LAYOUT;
+    var h = opts.nodeHeight == null ? L.nodeHeight : opts.nodeHeight;
+    var gap = opts.rowGap == null ? L.rowGap : opts.rowGap;
+    var colGap = opts.colGap == null ? L.colGap : opts.colGap;
+    var pad = opts.padding == null ? L.padding : opts.padding;
+    var maxTodos = opts.maxTodos > 1 ? opts.maxTodos : L.maxTodos;
+    var maxSiblings = opts.maxSiblings >= 0 ? opts.maxSiblings : L.maxSiblings;
+    var widths = L.widths;
+
+    var center = null;
+    for (var i = 0; i < source.tasks.length; i += 1) {
+      if (source.tasks[i].id === taskId) { center = source.tasks[i]; break; }
+    }
+    if (!center) return emptyFocusMap();
+
+    var family = sortTasksByUpdated(source.tasks.filter(function (task) {
+      return task.classId === center.classId && task.subAgentId === center.subAgentId;
+    }));
+    var centerIdx = 0;
+    for (var f = 0; f < family.length; f += 1) {
+      if (family[f].id === center.id) { centerIdx = f; break; }
+    }
+    var span = Math.min(family.length, maxSiblings + 1);
+    var start = Math.max(0, centerIdx - Math.floor(maxSiblings / 2));
+    var end = Math.min(family.length, start + span);
+    start = Math.max(0, end - span);
+    var column = family.slice(start, end);
+    var centerRow = centerIdx - start;
+
+    var todos = Array.isArray(center.todos) ? center.todos : [];
+    var shownTodos = todos.length > maxTodos ? visibleTodos(todos, false, maxTodos - 1) : todos.slice();
+    var moreCount = todos.length - shownTodos.length;
+    var todoRows = shownTodos.length + (moreCount > 0 ? 1 : 0);
+
+    function stackHeight(rows) { return rows > 0 ? rows * h + (rows - 1) * gap : 0; }
+    var taskTop = 0;
+    var centerY = centerRow * (h + gap) + h / 2;
+    var todoTop = centerY - stackHeight(todoRows) / 2;
+    var shift = Math.min(taskTop, todoTop) < 0 ? -Math.min(taskTop, todoTop) : 0;
+    taskTop += shift;
+    todoTop += shift;
+    centerY += shift;
+    var bottom = Math.max(taskTop + stackHeight(column.length), todoRows ? todoTop + stackHeight(todoRows) : 0);
+
+    var xClass = pad;
+    var xWorker = xClass + widths.class + colGap;
+    var xTask = xWorker + widths.worker + colGap;
+    var xTodo = xTask + widths.task + colGap;
+    var right = (todoRows ? xTodo + widths.todo : xTask + widths.task) + pad;
+
+    var nodes = [];
+    var edges = [];
+    var byKey = {};
+    function add(node) {
+      node.height = h;
+      node.centerY = node.y + h / 2;
+      nodes.push(node);
+      byKey[node.key] = node;
+      return node;
+    }
+    function link(from, to) {
+      var a = byKey[from];
+      var b = byKey[to];
+      if (!a || !b) return;
+      edges.push({ from: from, to: to, x1: a.x + a.width, y1: a.centerY, x2: b.x, y2: b.centerY });
+    }
+
+    var classKey = "class:" + String(center.classId);
+    var workerKey = "worker:" + String(center.subAgentId);
+    add({ key: classKey, type: "class", id: center.classId, text: className(source, center.classId), x: xClass, y: centerY - h / 2, width: widths.class });
+    add({ key: workerKey, type: "worker", id: center.subAgentId, text: subAgentName(source, center), x: xWorker, y: centerY - h / 2, width: widths.worker });
+    link(classKey, workerKey);
+
+    column.forEach(function (task, index) {
+      var progress = progressFor(task.todos);
+      var key = "task:" + String(task.id);
+      add({
+        key: key,
+        type: "task",
+        id: task.id,
+        taskId: task.id,
+        text: taskTitle(task),
+        status: typeof task.status === "string" ? task.status : "",
+        isCenter: task.id === center.id,
+        progressText: progress.total > 0 ? progress.completed + "/" + progress.total : "",
+        x: xTask,
+        y: taskTop + index * (h + gap),
+        width: widths.task,
+      });
+      link(workerKey, key);
+    });
+
+    var centerKey = "task:" + String(center.id);
+    shownTodos.forEach(function (todo, index) {
+      var key = "todo:" + String(center.id) + ":" + index;
+      add({
+        key: key,
+        type: "todo",
+        id: todo && todo.id != null ? String(todo.id) : String(index),
+        text: todo && typeof todo.content === "string" ? todo.content : "",
+        status: todo && typeof todo.status === "string" ? todo.status : "pending",
+        x: xTodo,
+        y: todoTop + index * (h + gap),
+        width: widths.todo,
+      });
+      link(centerKey, key);
+    });
+    if (moreCount > 0) {
+      var moreKey = "more:" + String(center.id);
+      add({
+        key: moreKey,
+        type: "more",
+        id: center.id,
+        text: "+" + moreCount,
+        count: moreCount,
+        x: xTodo,
+        y: todoTop + shownTodos.length * (h + gap),
+        width: widths.todo,
+      });
+      link(centerKey, moreKey);
+    }
+
+    return {
+      nodes: nodes,
+      edges: edges,
+      width: right,
+      height: bottom + pad * 2,
+      centerKey: centerKey,
+    };
+  }
+
+  // Pan / zoom model for the local map (pure so keyboard handling is testable).
+  var MAP_ZOOM_MIN = 0.3;
+  var MAP_ZOOM_MAX = 2.5;
+
+  function clampZoomValue(value) {
+    return Math.max(MAP_ZOOM_MIN, Math.min(MAP_ZOOM_MAX, value));
+  }
+
+  function zoomAbout(view, factor, cx, cy) {
+    var zoom = clampZoomValue(view.zoom * factor);
+    if (zoom === view.zoom) return { zoom: view.zoom, panX: view.panX, panY: view.panY };
+    var wx = (cx - view.panX) / view.zoom;
+    var wy = (cy - view.panY) / view.zoom;
+    return { zoom: zoom, panX: cx - wx * zoom, panY: cy - wy * zoom };
+  }
+
+  function clampAxis(value, contentSize, viewportSize, margin) {
+    var min = margin - contentSize;
+    var max = viewportSize - margin;
+    if (min > max) {
+      var mid = (min + max) / 2;
+      min = mid;
+      max = mid;
+    }
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function clampView(view, content, viewport, margin) {
+    var m = margin == null ? 80 : margin;
+    return {
+      zoom: view.zoom,
+      panX: clampAxis(view.panX, content.width * view.zoom, viewport.width, m),
+      panY: clampAxis(view.panY, content.height * view.zoom, viewport.height, m),
+    };
+  }
+
+  function fitView(content, viewport, margin, maxZoom) {
+    var m = margin == null ? 24 : margin;
+    var cap = maxZoom == null ? 1.25 : maxZoom;
+    if (!(content.width > 0) || !(content.height > 0)) return { zoom: 1, panX: 0, panY: 0 };
+    var sx = (viewport.width - m * 2) / content.width;
+    var sy = (viewport.height - m * 2) / content.height;
+    var zoom = Math.max(MAP_ZOOM_MIN, Math.min(cap, Math.min(sx, sy)));
+    return {
+      zoom: zoom,
+      panX: (viewport.width - content.width * zoom) / 2,
+      panY: (viewport.height - content.height * zoom) / 2,
+    };
+  }
+
+  /**
+   * Keyboard handling for the map viewport. Returns a new view, {fit:true} for
+   * the reset key, or null when the key is not a map shortcut.
+   */
+  function applyMapKey(view, key, opts) {
+    var o = opts || {};
+    var step = (o.step > 0 ? o.step : 48) * (o.shift ? 3 : 1);
+    var cx = (o.width || 0) / 2;
+    var cy = (o.height || 0) / 2;
+    var next = { zoom: view.zoom, panX: view.panX, panY: view.panY };
+    if (key === "ArrowLeft") next.panX += step;
+    else if (key === "ArrowRight") next.panX -= step;
+    else if (key === "ArrowUp") next.panY += step;
+    else if (key === "ArrowDown") next.panY -= step;
+    else if (key === "+" || key === "=") return zoomAbout(view, 1.2, cx, cy);
+    else if (key === "-" || key === "_") return zoomAbout(view, 1 / 1.2, cx, cy);
+    else if (key === "0") return { fit: true };
+    else return null;
+    return next;
+  }
+
   return {
+    SMART_GROUPS: SMART_GROUPS,
+    FOCUS_LAYOUT: FOCUS_LAYOUT,
+    MAP_ZOOM_MIN: MAP_ZOOM_MIN,
+    MAP_ZOOM_MAX: MAP_ZOOM_MAX,
+    parseTime: parseTime,
+    isSameLocalDay: isSameLocalDay,
+    statusShape: statusShape,
+    taskInGroup: taskInGroup,
+    normalizeStatusFilter: normalizeStatusFilter,
+    selectTasks: selectTasks,
+    groupCounts: groupCounts,
+    defaultGroup: defaultGroup,
+    timeSection: timeSection,
+    sectionize: sectionize,
+    parseFilterInput: parseFilterInput,
+    chipId: chipId,
+    addChip: addChip,
+    removeChip: removeChip,
+    workerOptions: workerOptions,
+    moveIndex: moveIndex,
+    gridMove: gridMove,
+    stepLine: stepLine,
+    todosNotice: todosNotice,
+    ringFraction: ringFraction,
+    ringDash: ringDash,
+    relativeParts: relativeParts,
+    diffSnapshots: diffSnapshots,
+    fuzzyScore: fuzzyScore,
+    rankItems: rankItems,
+    layoutFocusMap: layoutFocusMap,
+    truncateToWidth: truncateToWidth,
+    zoomAbout: zoomAbout,
+    clampView: clampView,
+    fitView: fitView,
+    applyMapKey: applyMapKey,
     BASE_COLUMNS: BASE_COLUMNS,
     parseAccessHash: parseAccessHash,
     buildQuery: buildQuery,

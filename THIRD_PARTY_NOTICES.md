@@ -22,6 +22,30 @@ Browser/CUA policy, ownership rules and tool-result shaping were informed by
 `D:/Projects/deepseek-harness` (MIT, Copyright 2026 DeepSeek). No Cordis plugin
 system, marketplace or `cua_run_code` REPL was copied.
 
+## UI UX Pro Max skill (MIT)
+
+The built-in `ui-ux-pro-max` skill under `built-in-skills/ui-ux-pro-max/` is a
+vendored copy of [nextlevelbuilder/ui-ux-pro-max-skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill)
+(MIT, Copyright 2024 Next Level Builder), pinned to commit
+`6232af2d96dd32274d7fbbac67c3ae3f3fffc71d`. The upstream `LICENSE` is kept
+beside the skill. `scripts/tests` is omitted; `xgrass.md` is an xgrass-specific
+overlay and is not part of upstream.
+
+## Logo Design skill (MIT, with trademark notice)
+
+The built-in `logo-design` skill under `built-in-skills/logo-design/` is a
+vendored copy of the upstream "lite" layout of `skills/logo-design` (without
+`assets/library/svg/` and `gallery.html`; no files are edited) from
+[kaankiziltug/logo-design-skill](https://github.com/kaankiziltug/logo-design-skill)
+(MIT, Copyright (c) 2026 kaankiziltug), pinned to commit
+`9e92d677c1c4b971c13f492d62d81a3de7d27442`. The upstream `LICENSE` and
+`TRADEMARKS.md` are kept beside the skill. The MIT license covers the skill text,
+scripts, templates and catalog data only. The 1,400+ third-party logo SVG files
+of the upstream library (`assets/library/svg/`) are trademarks of their
+respective owners and are deliberately not bundled; the catalog metadata only
+names those brands and describes their marks. xgrass-chat grants no rights to
+any of these trademarks.
+
 ## xterm.js and addon-fit (MIT)
 
 The built-in Terminal app vendors the unmodified `@xterm/xterm@5.5.0` and

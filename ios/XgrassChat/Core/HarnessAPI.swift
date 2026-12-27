@@ -190,6 +190,35 @@ final class HarnessAPI: @unchecked Sendable {
         return CreatedNodeKey(id: id, name: keyName, token: value)
     }
 
+    /// Authenticated GET for small binary payloads (app logos). Same bearer, relay ticket, certificate
+    /// pin, no-redirect and error-phase handling as `requestJSON`; non-2xx statuses are returned, not thrown,
+    /// so callers can map 400/404 themselves. The body is capped after download (the payloads are tiny).
+    func getBinary(_ path: String, accept: String, maxBytes: Int,
+                   phase: RequestPhase = .business) async throws -> HTTPResponseData {
+        let url = try urlFor(path)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty, path.hasPrefix("/api/") {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let ticket = try await relayTicket(for: path, tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        let response: HTTPResponseData
+        do {
+            response = try await http.send(request)
+        } catch let error as XgrassError {
+            var mapped = error
+            if error.network || error.certificate { mapped.phase = phase }
+            throw mapped
+        }
+        if response.body.count > maxBytes {
+            throw XgrassError.node("响应过大", status: response.status, code: "too_large", phase: phase)
+        }
+        return response
+    }
+
     /// Credential-free one-time apps launch exchange (no bearer/relay/cookie/redirect/retry).
     func postLaunchExchange(ticket: String, parentOrigin: String, httpOrigin: String?) async throws -> HTTPResponseData {
         let url = try urlFor("/apps/__launch/exchange")

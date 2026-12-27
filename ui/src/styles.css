@@ -8739,6 +8739,7 @@ html.tauri .attachment-preview-overlay {
 }
 
 .app-pane-tab-icon {
+  position: relative;
   flex: none;
   display: grid;
   place-items: center;
@@ -9377,6 +9378,7 @@ html.tauri .attachment-preview-overlay {
 }
 
 .app-card-icon {
+  position: relative;
   flex: none;
   display: grid;
   place-items: center;
@@ -9395,6 +9397,85 @@ html.tauri .attachment-preview-overlay {
 
 .builtin-app-emoji {
   line-height: 1;
+}
+
+/*
+ * Host logo: opaque full-bleed square PNG, clipped to a rounded square
+ * (28% radius). It is stacked over the emoji/puzzle fallback, which keeps the
+ * slot size while loading. The hairline is an overlay so it also frames the
+ * image on light backgrounds.
+ */
+.builtin-app-logo {
+  position: absolute;
+  display: block;
+  overflow: hidden;
+  border-radius: 28%;
+  pointer-events: none;
+}
+
+.builtin-app-logo[data-variant="launcher"] {
+  inset: -0.5px;
+}
+
+.builtin-app-logo[data-variant="card"] {
+  inset: 0;
+}
+
+.builtin-app-logo[data-variant="tab"] {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.builtin-app-logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  user-select: none;
+}
+
+.builtin-app-logo[data-shown="true"] img {
+  opacity: 1;
+}
+
+.builtin-app-logo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 0.5px solid var(--border);
+  border-radius: inherit;
+  pointer-events: none;
+  transition: border-color 110ms ease;
+}
+
+.app-card-icon:hover .builtin-app-logo::after {
+  border-color: var(--blue-border);
+}
+
+/* The logo brings its own background: drop the tinted host plate behind it. */
+.app-card-icon:has(.builtin-app-logo[data-shown="true"]),
+.app-card-icon:has(.builtin-app-logo[data-shown="true"]):hover {
+  border-color: transparent;
+  background: transparent;
+}
+
+.app-message-icon:has(.builtin-app-logo[data-shown="true"]) {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .builtin-app-logo img {
+    transition: opacity 120ms ease;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .builtin-app-logo img,
+  .builtin-app-logo::after {
+    transition: none;
+  }
 }
 
 .app-card-icon:hover {
@@ -9661,6 +9742,7 @@ html.tauri .attachment-preview-overlay {
 }
 
 .app-message-icon {
+  position: relative;
   flex: none;
   display: grid;
   place-items: center;

@@ -607,6 +607,8 @@ export function AppPane({
                     <span className="app-pane-tab-icon" aria-hidden="true">
                       <BuiltInAppIcon
                         app={record.app}
+                        appKey={record.app.key}
+                        logo={record.app.logo}
                         variant="tab"
                         fallback={<Puzzle size={13} strokeWidth={1.75} />}
                       />
