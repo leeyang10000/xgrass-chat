@@ -66,9 +66,10 @@ jobs:
           echo "admin_ref=${IMAGE_PREFIX}/xgrass-chat-admin:${tag}" >> "$GITHUB_OUTPUT"
           echo "admin_sha_ref=${IMAGE_PREFIX}/xgrass-chat-admin:sha-${sha7}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v3
-        with:
-          driver: ${{ runner.environment == 'self-hosted' && 'docker' || 'docker-container' }}
+      # See publish-server.yml: skip setup-buildx-action; load then `docker push`.
+      - name: Use Docker engine builder
+        shell: bash
+        run: docker buildx inspect --bootstrap
 
       - name: Log in to Aliyun ACR
         uses: docker/login-action@v3
@@ -77,14 +78,14 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push xgrass-chat-web
-        id: build_web
+      - name: Build xgrass-chat-web locally
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.web
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
           tags: |
             ${{ steps.validate.outputs.web_ref }}
             ${{ steps.validate.outputs.web_sha_ref }}
@@ -96,14 +97,35 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Build and push xgrass-chat-admin
-        id: build_admin
+      - name: Push xgrass-chat-web
+        id: build_web
+        shell: bash
+        env:
+          WEB_REF: ${{ steps.validate.outputs.web_ref }}
+          WEB_SHA_REF: ${{ steps.validate.outputs.web_sha_ref }}
+        run: |
+          set -euo pipefail
+          docker push "$WEB_REF"
+          if [ "$WEB_SHA_REF" != "$WEB_REF" ]; then
+            docker push "$WEB_SHA_REF"
+          fi
+          repo="${WEB_REF%:*}"
+          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$WEB_REF" | awk -F@ -v repo="$repo" '$1 == repo { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: xgrass-chat-web digest missing or invalid (${digest:-<empty>})." >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "web digest: $digest"
+
+      - name: Build xgrass-chat-admin locally
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.admin
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
           tags: |
             ${{ steps.validate.outputs.admin_ref }}
             ${{ steps.validate.outputs.admin_sha_ref }}
@@ -115,17 +137,26 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Require pushed digests
+      - name: Push xgrass-chat-admin
+        id: build_admin
         shell: bash
         env:
-          WEB_DIGEST: ${{ steps.build_web.outputs.digest }}
-          ADMIN_DIGEST: ${{ steps.build_admin.outputs.digest }}
+          ADMIN_REF: ${{ steps.validate.outputs.admin_ref }}
+          ADMIN_SHA_REF: ${{ steps.validate.outputs.admin_sha_ref }}
         run: |
           set -euo pipefail
-          [[ "$WEB_DIGEST" == sha256:* ]] || { echo "missing web image digest" >&2; exit 1; }
-          [[ "$ADMIN_DIGEST" == sha256:* ]] || { echo "missing admin image digest" >&2; exit 1; }
-          echo "web digest: $WEB_DIGEST"
-          echo "admin digest: $ADMIN_DIGEST"
+          docker push "$ADMIN_REF"
+          if [ "$ADMIN_SHA_REF" != "$ADMIN_REF" ]; then
+            docker push "$ADMIN_SHA_REF"
+          fi
+          repo="${ADMIN_REF%:*}"
+          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ADMIN_REF" | awk -F@ -v repo="$repo" '$1 == repo { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: xgrass-chat-admin digest missing or invalid (${digest:-<empty>})." >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "admin digest: $digest"
 
   deploy:
     needs: publish

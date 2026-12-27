@@ -256,10 +256,10 @@ jobs:
       - name: Isolated relay-edge workflow
         run: bash scripts/test-relay-edge.sh
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          driver: ${{ runner.environment == 'self-hosted' && 'docker' || 'docker-container' }}
+      # setup-buildx-action + driver: docker crashes on Docker Desktop
+      # (`nodes[0].endpoint` undefined). The engine's default builder can load.
+      - name: Use Docker engine builder
+        run: docker buildx inspect --bootstrap
 
       - name: Build xgrass-server (linux/amd64, loaded locally)
         uses: docker/build-push-action@v6

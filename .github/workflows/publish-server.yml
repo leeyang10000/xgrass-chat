@@ -64,9 +64,12 @@ jobs:
           echo "server_ref=${IMAGE_PREFIX}/xgrass-chat-server:${tag}" >> "$GITHUB_OUTPUT"
           echo "server_sha_ref=${IMAGE_PREFIX}/xgrass-chat-server:sha-${sha7}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v3
-        with:
-          driver: ${{ runner.environment == 'self-hosted' && 'docker' || 'docker-container' }}
+      # Docker Desktop's Buildx `docker` driver inspects without nodes[0].endpoint
+      # (setup-buildx-action crash) and its exporter cannot resolve ACR's Hangzhou
+      # dockerauth CNAME. Use the engine builder, load locally, then `docker push`.
+      - name: Use Docker engine builder
+        shell: bash
+        run: docker buildx inspect --bootstrap
 
       - name: Log in to Aliyun ACR
         uses: docker/login-action@v3
@@ -75,14 +78,14 @@ jobs:
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
 
-      - name: Build and push xgrass-chat-server
-        id: build_server
+      - name: Build xgrass-chat-server locally
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.server
           platforms: linux/amd64
-          push: true
+          load: true
+          push: false
           tags: |
             ${{ steps.validate.outputs.server_ref }}
             ${{ steps.validate.outputs.server_sha_ref }}
@@ -94,14 +97,26 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Require pushed digest
+      - name: Push xgrass-chat-server
+        id: build_server
         shell: bash
         env:
-          DIGEST: ${{ steps.build_server.outputs.digest }}
+          SERVER_REF: ${{ steps.validate.outputs.server_ref }}
+          SERVER_SHA_REF: ${{ steps.validate.outputs.server_sha_ref }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" == sha256:* ]] || { echo "missing server image digest" >&2; exit 1; }
-          echo "server digest: $DIGEST"
+          docker push "$SERVER_REF"
+          if [ "$SERVER_SHA_REF" != "$SERVER_REF" ]; then
+            docker push "$SERVER_SHA_REF"
+          fi
+          repo="${SERVER_REF%:*}"
+          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$SERVER_REF" | awk -F@ -v repo="$repo" '$1 == repo { print $2; exit }')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: xgrass-chat-server digest missing or invalid (${digest:-<empty>})." >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "server digest: $digest"
 
   deploy:
     needs: publish

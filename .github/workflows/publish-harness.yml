@@ -85,10 +85,10 @@ jobs:
             printf 'EOF\n'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          driver: ${{ runner.environment == 'self-hosted' && 'docker' || 'docker-container' }}
+      # See publish-server.yml: skip setup-buildx-action on Docker Desktop.
+      - name: Use Docker engine builder
+        shell: bash
+        run: docker buildx inspect --bootstrap
 
       - name: Log in to Aliyun ACR
         uses: docker/login-action@v3
