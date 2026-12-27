@@ -54,22 +54,15 @@ import com.xgrass.chat.ui.XColors
 import com.xgrass.chat.ui.XType
 import kotlinx.coroutines.delay
 
-/** Chat-scoped code-block expansion/wrap choices survive scrolling and history prepends. */
+/** Chat-scoped code-block expansion choices survive scrolling and history prepends. */
 class ChatCodeBlockState {
     var defaultCollapsed by mutableStateOf(true)
     private val expandedOverrides = mutableStateMapOf<String, Boolean>()
-    private val wrappedOverrides = mutableStateMapOf<String, Boolean>()
 
     fun isExpanded(key: String): Boolean = expandedOverrides[key] ?: !defaultCollapsed
 
     fun toggleExpanded(key: String) {
         expandedOverrides[key] = !isExpanded(key)
-    }
-
-    fun isWrapped(key: String): Boolean = wrappedOverrides[key] ?: true
-
-    fun toggleWrapped(key: String) {
-        wrappedOverrides[key] = !isWrapped(key)
     }
 }
 
@@ -427,7 +420,6 @@ private fun ChatCodeBlockView(
     val language = info.trim().lineSequence().firstOrNull()?.trim().orEmpty()
     val languageLabel = language.ifBlank { "text" }
     val expanded = state.isExpanded(stateKey)
-    val wrapped = state.isWrapped(stateKey)
     var copied by remember(stateKey) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
@@ -498,11 +490,6 @@ private fun ChatCodeBlockView(
                     contentDescription = if (expanded) (if (en) "Collapse code block" else "折叠代码块") else (if (en) "Expand code block" else "展开代码块"),
                     onClick = { state.toggleExpanded(stateKey) },
                 )
-                CodeToolbarAction(
-                    label = if (wrapped) (if (en) "No wrap" else "取消换行") else (if (en) "Wrap" else "自动换行"),
-                    contentDescription = if (wrapped) (if (en) "Disable line wrap" else "取消自动换行") else (if (en) "Enable line wrap" else "启用自动换行"),
-                    onClick = { state.toggleWrapped(stateKey) },
-                )
             }
         }
         Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
@@ -517,11 +504,10 @@ private fun ChatCodeBlockView(
                 Text(
                     highlighted,
                     style = monoStyle,
-                    softWrap = wrapped,
+                    softWrap = true,
                     maxLines = if (expanded) Int.MAX_VALUE else PEEK_LINES,
                     overflow = TextOverflow.Clip,
-                    modifier = Modifier.fillMaxWidth().then(if (!wrapped) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
-                        .then(textModifier),
+                    modifier = Modifier.fillMaxWidth().then(textModifier),
                 )
             }
             if (selectable) SelectionContainer { body() } else body()

@@ -28,8 +28,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ImageView
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -159,7 +157,6 @@ import kotlin.math.sqrt
 
 data class PreviewRequest(
     val source: PreviewSource,
-    val fallbackMarkdown: String? = null,
 ) {
     val lightbox: Boolean get() = source !is PreviewSource.InlineText &&
         PreviewKindClassifier.hasImageExtension(source.displayName) && !PreviewKindClassifier.isSvg(source.displayName)
@@ -179,37 +176,14 @@ fun PreviewScreen(
     var loading by remember(request) { mutableStateOf(true) }
     var error by remember(request) { mutableStateOf<String?>(null) }
     var prepared by remember(request) { mutableStateOf<PreparedPreview?>(null) }
-    var fallbackNotice by remember(request) { mutableStateOf<String?>(null) }
     val en = LocalAppLocale.current == "en"
-    var chromeVisible by remember(request) { mutableStateOf(!request.lightbox) }
     var showSource by remember(request) { mutableStateOf(false) }
     var videoFullscreen by remember(request) { mutableStateOf(false) }
-    var menuOpen by remember(request) { mutableStateOf(false) }
-    var preparedForSave by remember(request, session?.generation) { mutableStateOf<PreparedPreview?>(null) }
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
 
     LaunchedEffect(request.source, session?.generation, attempt) {
-        loading = true; error = null; prepared = null; fallbackNotice = null
+        loading = true; error = null; prepared = null
         try {
-            val result = container.previewRepository.prepare(request.source)
-            prepared = result
-        } catch (e: HarnessError) {
-            if (request.fallbackMarkdown != null && e.status == 404) {
-                try {
-                    prepared = container.previewRepository.prepare(
-                        PreviewSource.InlineText(
-                            request.source.displayName.substringBeforeLast('.').ifBlank { "计划" } + ".md",
-                            request.fallbackMarkdown,
-                            "text/markdown",
-                        ),
-                    )
-                    fallbackNotice = "计划文件已不可用，已回退到内嵌 Markdown 正文。"
-                } catch (fallbackError: Throwable) {
-                    error = describePreviewError(fallbackError)
-                }
-            } else {
-                error = describePreviewError(e)
-            }
+            prepared = container.previewRepository.prepare(request.source)
         } catch (e: Throwable) {
             error = describePreviewError(e)
         } finally {
@@ -217,34 +191,11 @@ fun PreviewScreen(
         }
     }
 
-    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-        val item = preparedForSave
-        preparedForSave = null
-        if (uri != null && item != null) {
-            scope.launch {
-                val ok = runCatching {
-                    withContext(Dispatchers.IO) { copyPreparedToUri(context, item, uri) }
-                }.isSuccess
-                android.widget.Toast.makeText(context, if (ok) "已另存为" else "保存失败", android.widget.Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    fun saveAs() {
-        val item = prepared ?: return
-        val original = (request.source as? PreviewSource.InlineText)?.text ?: request.fallbackMarkdown
-        preparedForSave = if (item.file == null && item.truncatedText && original != null) item.copy(inlineText = original) else item
-        runCatching { saveLauncher.launch(item.displayName.ifBlank { "file" }) }.onFailure {
-            preparedForSave = null
-            android.widget.Toast.makeText(context, "无法打开系统保存界面", android.widget.Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    fun openWithOtherApp(share: Boolean = false) {
+    fun sharePrepared() {
         val item = prepared ?: return
         scope.launch {
             try {
-                val intent = withContext(Dispatchers.IO) { previewFileIntent(context, item, share) }
+                val intent = withContext(Dispatchers.IO) { previewFileIntent(context, item, share = true) }
                 context.startActivity(Intent.createChooser(intent, null))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -278,53 +229,8 @@ fun PreviewScreen(
                         }
                     }
                     if (exportable) {
-                        IconButton(onClick = { openWithOtherApp(share = true) }) {
+                        IconButton(onClick = { sharePrepared() }) {
                             Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = c.text)
-                        }
-                    }
-                    if (prepared != null && (exportable || prepared?.inlineText != null || request.source is PreviewSource.NodeFile)) {
-                        Box {
-                            com.xgrass.chat.ui.components.XInlineIconButton(
-                                icon = Icons.Outlined.MoreVert,
-                                contentDescription = "更多操作",
-                                onClick = { menuOpen = true },
-                                visualSize = 40.dp,
-                                iconSize = 20.dp,
-                                tint = c.secondary,
-                            )
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                if (request.source is PreviewSource.NodeFile) {
-                                    DropdownMenuItem(
-                                        text = { Text("复制节点路径") },
-                                        onClick = {
-                                            menuOpen = false
-                                            clipboard.setText(AnnotatedString((request.source as PreviewSource.NodeFile).path))
-                                            android.widget.Toast.makeText(context, "已复制节点路径（仅文字，不在手机执行）", android.widget.Toast.LENGTH_SHORT).show()
-                                        },
-                                    )
-                                }
-                                prepared?.inlineText?.takeIf { it.isNotEmpty() }?.let { text ->
-                                    DropdownMenuItem(
-                                        text = { Text(if (en) "Copy visible source" else "复制预览源码") },
-                                        onClick = {
-                                            menuOpen = false
-                                            clipboard.setText(AnnotatedString(text.take(PreviewRepository.MAX_TEXT_CHARS)))
-                                        },
-                                    )
-                                }
-                                if (exportable || prepared?.inlineText != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (en) "Save as" else "另存为") },
-                                        onClick = { menuOpen = false; saveAs() },
-                                    )
-                                }
-                                if (exportable) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (en) "Open with" else "用其他应用打开") },
-                                        onClick = { menuOpen = false; openWithOtherApp() },
-                                    )
-                                }
-                            }
                         }
                     }
                 },
@@ -341,15 +247,13 @@ fun PreviewScreen(
     }
     if (isImage && prepared != null) {
         Box(Modifier.fillMaxSize()) {
-            ImagePreview(prepared!!, chromeVisible, { chromeVisible = !chromeVisible }, onBack)
-            if (chromeVisible) header() else {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
-                        .background(c.surface, RoundedCornerShape(24.dp)),
-                ) {
-                    Icon(Icons.Outlined.Close, if (en) "Close" else "关闭", tint = c.text)
-                }
+            ImagePreview(prepared!!, toolsVisible = false, onToggleChrome = {}, onClose = onBack)
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(20.dp)
+                    .background(c.surface, RoundedCornerShape(18.dp)),
+            ) {
+                Icon(Icons.Outlined.Close, if (en) "Close" else "关闭", tint = c.text)
             }
         }
         return
@@ -378,23 +282,14 @@ fun PreviewScreen(
                 }
                 prepared != null -> {
                     val item = prepared!!
-                    Column(Modifier.fillMaxSize()) {
-                        if (fallbackNotice != null) {
-                            NoticeBanner(fallbackNotice, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
-                        }
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            when (item.kind) {
-                                "audio", "video" -> MediaPreview(container, request, item, videoFullscreen) { videoFullscreen = it }
-                                "pdf" -> PdfPreview(prepared = item)
-                                "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
-                                "text" -> TextPreview(item, showSource)
-                                "archive" -> ArchivePreview(prepared = item)
-                                else -> UnsupportedPreview(
-                                    prepared = item,
-                                    onSave = { saveAs() },
-                                    onOpenOther = { openWithOtherApp() },
-                                )
-                            }
+                    Box(Modifier.fillMaxSize()) {
+                        when (item.kind) {
+                            "audio", "video" -> MediaPreview(container, request, item, videoFullscreen) { videoFullscreen = it }
+                            "pdf" -> PdfPreview(prepared = item)
+                            "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
+                            "text" -> TextPreview(item, showSource)
+                            "archive" -> ArchivePreview(prepared = item)
+                            else -> UnsupportedPreview(prepared = item, onShare = { sharePrepared() })
                         }
                     }
                 }
@@ -417,19 +312,6 @@ private fun describePreviewError(e: Throwable): String = when (e) {
         else -> e.message ?: "加载文件失败"
     }
     else -> e.message ?: "加载文件失败"
-}
-
-private fun copyPreparedToUri(context: Context, prepared: PreparedPreview, uri: Uri) {
-    val resolver = context.contentResolver
-    resolver.openOutputStream(uri)?.use { out ->
-        when {
-            prepared.file != null -> prepared.file.inputStream().use { it.copyTo(out) }
-            prepared.contentUri != null -> resolver.openInputStream(Uri.parse(prepared.contentUri))?.use { it.copyTo(out) }
-                ?: throw IllegalStateException("无法读取附件")
-            prepared.inlineText != null -> out.write(prepared.inlineText.toByteArray())
-            else -> throw IllegalStateException("没有可保存的内容")
-        }
-    } ?: throw IllegalStateException("无法写入目标文件")
 }
 
 private fun previewFileIntent(context: Context, prepared: PreparedPreview, share: Boolean): Intent {
@@ -1477,7 +1359,7 @@ private fun ArchivePreview(prepared: PreparedPreview) {
 // ------------------------------------------------------------- unsupported
 
 @Composable
-private fun UnsupportedPreview(prepared: PreparedPreview, onSave: () -> Unit, onOpenOther: () -> Unit) {
+private fun UnsupportedPreview(prepared: PreparedPreview, onShare: () -> Unit) {
     val c = LocalXColors.current
     val ext = PreviewKindClassifier.extensionOf(prepared.displayName).uppercase().ifEmpty { "未知格式" }
     val unsupportedArchive = PreviewKindClassifier.isUnsupportedArchive(prepared.displayName)
@@ -1496,19 +1378,14 @@ private fun UnsupportedPreview(prepared: PreparedPreview, onSave: () -> Unit, on
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            if (unsupportedArchive) "此压缩格式暂不支持列出内容" else "暂不支持应用内预览",
+            if (unsupportedArchive) "此压缩格式暂不支持列出内容" else "该格式不提供内嵌预览。仅在你主动操作时可导出/分享文件。",
             style = MaterialTheme.typography.bodyMedium,
             color = c.muted,
+            textAlign = TextAlign.Center,
         )
         if (prepared.file != null || prepared.contentUri != null) {
             Spacer(Modifier.height(18.dp))
-            Row {
-                XButton("另存为", onClick = onSave, primary = false)
-                Spacer(Modifier.width(10.dp))
-                XButton("用其他应用打开", onClick = onOpenOther, primary = false)
-            }
+            XButton("导出 / 分享", onClick = onShare)
         }
-        Spacer(Modifier.height(12.dp))
-        Text("不会自动打开、安装或执行该文件；仅在你明确操作后通过系统选择器另存或以临时只读副本打开。", color = c.muted, fontSize = 11.sp, textAlign = TextAlign.Center)
     }
 }

@@ -413,7 +413,7 @@ class ChatController(
 
     fun loadOlder() {
         val session = nodeManager.current() ?: return
-        requestOlder(session, session.generation, silent = false)
+        requestOlder(session, session.generation, silent = true)
     }
 
     private fun requestOlder(session: NodeSession, gen: Long, silent: Boolean) {

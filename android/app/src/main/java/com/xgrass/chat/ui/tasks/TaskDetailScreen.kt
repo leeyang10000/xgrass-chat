@@ -74,7 +74,6 @@ import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatMarkdownText
 import com.xgrass.chat.ui.components.CollapsibleMarkdownText
-import com.xgrass.chat.ui.components.UserAttachment
 import com.xgrass.chat.ui.components.processCounts
 import com.xgrass.chat.ui.components.processStatus
 import com.xgrass.chat.ui.components.ErrorBanner
@@ -99,7 +98,6 @@ fun TaskDetailScreen(
     session: SessionInfo?,
     onBack: () -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
-    onOpenLibrary: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -153,7 +151,7 @@ fun TaskDetailScreen(
             return@Column
         }
         CompositionLocalProvider(LocalChatCodeBlockState provides codeState, LocalOpenPreview provides onOpenPreview) {
-            TaskContent(state, payload, controller, onBack, onOpenLibrary)
+            TaskContent(state, payload, controller, onBack)
         }
     }
 }
@@ -164,7 +162,6 @@ private fun TaskContent(
     payload: TaskPreviewPayload,
     controller: TaskDetailController,
     onBack: () -> Unit,
-    onOpenLibrary: () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -285,7 +282,6 @@ private fun TaskContent(
                 SelectionContainer { Text(lastFailure, color = c.red) }
             }
         }
-        item { XButton(if (en) "View deliverables" else "查看交付文件", onOpenLibrary, primary = false) }
     }
 }
 
@@ -318,10 +314,7 @@ private fun TaskEntryView(entry: ChatEntry, state: TaskDetailState, controller: 
         is UserEntry -> Row(Modifier.fillMaxWidth().padding(start = 30.dp), horizontalArrangement = Arrangement.End) {
             Column(Modifier.widthIn(max = 520.dp).background(c.bubble, RoundedCornerShape(UiRadius.lg)).padding(horizontal = 14.dp, vertical = 8.dp)) {
                 for (file in entry.attachments) {
-                    if (file.path.isBlank()) Text(file.name, color = c.secondary)
-                    else UserAttachment(file) {
-                        open(PreviewRequest(PreviewSource.NodeFile(file.path, file.name)))
-                    }
+                    Text(file.name.ifBlank { file.path.substringAfterLast('/') }, color = c.secondary)
                 }
                 if (entry.text.isNotBlank()) SelectionContainer { Text(entry.text, style = MaterialTheme.typography.bodyMedium) }
             }
@@ -335,8 +328,6 @@ private fun TaskEntryView(entry: ChatEntry, state: TaskDetailState, controller: 
             }
             if (entry.text.isNotBlank() && entry.taskReports.none { it.summary == entry.text }) {
                 ChatMarkdownText(entry.text, messageKey = entry.id)
-            } else if (entry.live && entry.tools.isEmpty() && entry.thinking.isBlank() && entry.workerSummary == null) {
-                Text(if (en) "Thinking…" else "正在思考…", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
             }
             entry.notice?.let { NoticeBanner(it) }
             for (card in entry.planCards) {
@@ -344,10 +335,9 @@ private fun TaskEntryView(entry: ChatEntry, state: TaskDetailState, controller: 
                     val name = plan.title.ifBlank { if (en) "Plan" else "计划" } + ".md"
                     val source = if (!plan.path.isNullOrBlank()) PreviewSource.NodeFile(plan.path, name)
                     else PreviewSource.InlineText(name, plan.plan.orEmpty(), "text/markdown")
-                    open(PreviewRequest(source, fallbackMarkdown = plan.plan))
+                    open(PreviewRequest(source))
                 }
             }
-            for (schedule in entry.cards) ReminderCard(schedule, null, schedule.prompt, chatStyle = true)
             for (task in entry.taskCards) {
                 TaskCard {
                     Text("#${task.taskId} · ${task.subAgentName} · ${statusLabel(task.status, en)}", style = MaterialTheme.typography.labelMedium)

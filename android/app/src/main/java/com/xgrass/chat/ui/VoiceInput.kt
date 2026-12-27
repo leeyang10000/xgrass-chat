@@ -49,10 +49,22 @@ internal class VoiceInput(private val context: Context, private val en: Boolean)
         if (granted) start(onText, onError) else onError(denied)
     }
 
+    private fun listenIntent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (en) "en-US" else "zh-CN")
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 30_000)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 30_000)
+    }
+
     private fun start(onText: (String) -> Unit, fail: (String) -> Unit) {
         runCatching {
             val service = SpeechRecognizer.createSpeechRecognizer(context)
             recognizer = service
+            fun restart() {
+                if (recognizer !== service || !recording) return
+                runCatching { service.startListening(listenIntent()) }
+            }
             service.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
                 override fun onBeginningOfSpeech() = Unit
@@ -68,25 +80,28 @@ internal class VoiceInput(private val context: Context, private val en: Boolean)
                 override fun onResults(results: Bundle?) {
                     if (recognizer !== service) return
                     onPartialResults(results)
-                    stop()
+                    restart()
                 }
                 override fun onError(error: Int) {
                     if (recognizer !== service) return
-                    stop()
-                    fail(when (error) {
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> denied
-                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                            if (en) "No speech detected" else "未识别到语音"
-                        else -> unavailable
-                    })
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH,
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                        SpeechRecognizer.ERROR_CLIENT,
+                        -> restart()
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                            stop()
+                            fail(denied)
+                        }
+                        else -> {
+                            stop()
+                            fail(unavailable)
+                        }
+                    }
                 }
             })
             recording = true
-            service.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (en) "en-US" else "zh-CN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            })
+            service.startListening(listenIntent())
         }.onFailure { stop(); fail(unavailable) }
     }
 

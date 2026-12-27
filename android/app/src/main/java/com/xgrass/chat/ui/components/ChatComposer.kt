@@ -28,14 +28,12 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -133,7 +131,7 @@ fun ChatComposer(
             val exitLabel = if (en) "Exit plan mode" else "退出计划模式"
             Row(
                 Modifier.clip(chip).background(c.surface).border(UiRadius.hairline, c.borderStrong, chip)
-                    .clickable(enabled = !chat.planModePending, role = Role.Button) { controller.setMode(false) }
+                    .clickable(role = Role.Button) { controller.setMode(false) }
                     .semantics { contentDescription = exitLabel }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -175,10 +173,7 @@ fun ChatComposer(
                         onPickFiles = onPickFiles,
                         onPickMedia = onPickMedia,
                         canPick = chat.draftAttachments.size < 8,
-                        canPlan = !chat.planModePending && !chat.planModeActive,
                         onPlan = { controller.setMode(true) },
-                        canCompact = !chat.busy,
-                        onCompact = { controller.compact() },
                     )
                 }
                 BasicTextField(
@@ -223,7 +218,6 @@ fun ChatComposer(
                         action = action,
                         recording = recording,
                         enabled = action != ComposerAction.Send || composerSendEnabled(canSend, chat.submitting),
-                        submitting = chat.submitting && action == ComposerAction.Send,
                         sendLabel = when {
                             !chat.busy -> if (en) "Send" else "发送"
                             busyNow -> if (en) "Steer now" else "插话"
@@ -252,10 +246,7 @@ private fun ComposerAddMenu(
     onPickFiles: () -> Unit,
     onPickMedia: () -> Unit,
     canPick: Boolean,
-    canPlan: Boolean,
     onPlan: () -> Unit,
-    canCompact: Boolean,
-    onCompact: () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -286,14 +277,7 @@ private fun ComposerAddMenu(
             DropdownMenuItem(
                 text = { Text(if (en) "Plan" else "计划") },
                 leadingIcon = { Icon(Icons.Outlined.Assignment, null) },
-                enabled = canPlan,
                 onClick = { open = false; onPlan() },
-            )
-            DropdownMenuItem(
-                text = { Text(if (en) "Compact context" else "压缩上下文") },
-                leadingIcon = { Icon(Icons.Outlined.Compress, null) },
-                enabled = canCompact,
-                onClick = { open = false; onCompact() },
             )
         }
     }
@@ -304,7 +288,6 @@ private fun ComposerPrimaryAction(
     action: ComposerAction,
     recording: Boolean,
     enabled: Boolean,
-    submitting: Boolean,
     sendLabel: String,
     onClick: () -> Unit,
 ) {
@@ -327,16 +310,12 @@ private fun ComposerPrimaryAction(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(UiMetrics.composerKey.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
-            if (submitting) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = tint)
-            } else {
-                val icon = when (action) {
-                    ComposerAction.Stop -> Icons.Outlined.Stop
-                    ComposerAction.Voice -> Icons.Outlined.GraphicEq
-                    ComposerAction.Send -> Icons.Outlined.ArrowUpward
-                }
-                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+            val icon = when (action) {
+                ComposerAction.Stop -> Icons.Outlined.Stop
+                ComposerAction.Voice -> Icons.Outlined.GraphicEq
+                ComposerAction.Send -> Icons.Outlined.ArrowUpward
             }
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
         }
     }
 }

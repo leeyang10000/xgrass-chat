@@ -79,18 +79,68 @@ data class AssistantEntry(
     /** Outline task preview rows without tool bodies: seqs to load on expand. */
     val processSeqs: List<Int> = emptyList(),
     val processPending: Boolean = false,
+    val processCounts: ProcessCountBuckets = ProcessCountBuckets(),
     val processSummary: String = "",
     val workerSummary: WorkerSummaryCard? = null,
     val workspaceChanges: List<WorkspaceChangesView> = emptyList(),
     val appMessages: List<AppMessageView> = emptyList(),
-) : ChatEntry
+) : ChatEntry {
+    /** Outline counts, pending seqs, or already-loaded steps — one process bar. */
+    val hasProcessBar: Boolean
+        get() = thinking.isNotBlank() || tools.isNotEmpty() || processPending ||
+            processSeqs.isNotEmpty() || !processCounts.isEmpty
+}
+
+/** Outline `process` buckets. Consecutive assistant rows add these together. */
+data class ProcessCountBuckets(
+    val thoughts: Int = 0,
+    val reads: Int = 0,
+    val edits: Int = 0,
+    val commands: Int = 0,
+    val tools: Int = 0,
+) {
+    val isEmpty: Boolean
+        get() = thoughts == 0 && reads == 0 && edits == 0 && commands == 0 && tools == 0
+
+    fun adding(other: ProcessCountBuckets) = ProcessCountBuckets(
+        thoughts + other.thoughts,
+        reads + other.reads,
+        edits + other.edits,
+        commands + other.commands,
+        tools + other.tools,
+    )
+
+    fun formatted(): String {
+        val parts = ArrayList<String>()
+        if (thoughts > 0) parts.add("$thoughts 次思考")
+        if (reads > 0) parts.add("$reads 次读取")
+        if (edits > 0) parts.add("$edits 次修改")
+        if (commands > 0) parts.add("$commands 条命令")
+        val other = tools - reads - edits - commands
+        if (other > 0) parts.add("$other 个工具")
+        return if (parts.isEmpty()) "" else "+ " + parts.joinToString("，")
+    }
+
+    companion object {
+        fun from(process: JsonObject?): ProcessCountBuckets {
+            if (process == null) return ProcessCountBuckets()
+            return ProcessCountBuckets(
+                thoughts = process.int("thoughts"),
+                reads = process.int("reads"),
+                edits = process.int("edits"),
+                commands = process.int("commands"),
+                tools = process.int("tools"),
+            )
+        }
+    }
+}
 
 private fun AssistantEntry.hasVisibleContent(): Boolean =
     error != null || text.isNotBlank() || thinking.isNotEmpty() || tools.isNotEmpty() ||
         taskCards.isNotEmpty() || taskReports.isNotEmpty() || workerSummary != null ||
         planCards.isNotEmpty() || presented.isNotEmpty() || cards.isNotEmpty() ||
         appMessages.isNotEmpty() || workspaceChanges.isNotEmpty() || processPending ||
-        processSeqs.isNotEmpty() || processSummary.isNotBlank()
+        processSeqs.isNotEmpty() || !processCounts.isEmpty
 
 data class CompactEntry(
     override val id: String,
@@ -280,7 +330,6 @@ object ChatReducer {
                                 timestamp = ts,
                                 attachments = parseAttachments(item),
                                 plan = item.bool("plan"),
-                                serverId = item.strOrNull("id"),
                             ),
                         )
                     }
@@ -333,7 +382,8 @@ object ChatReducer {
                     val seq = item.intOrNull("seq")
                     val processPending = process?.bool("pending") == true && seq != null
                     val processSeqs = if (processPending) listOf(seq!!) else emptyList()
-                    val processSummary = formatProcessSummary(process)
+                    val processCounts = ProcessCountBuckets.from(process)
+                    val processSummary = processCounts.formatted()
                     val workerSummary = item.obj("workerSummary")?.let { ws ->
                         WorkerSummaryCard(
                             title = ws.strOrNull("title"),
@@ -377,15 +427,14 @@ object ChatReducer {
                         metrics = metrics,
                         processSeqs = processSeqs,
                         processPending = processPending,
+                        processCounts = processCounts,
                         processSummary = processSummary,
                         workerSummary = workerSummary,
                         workspaceChanges = workspaceChanges,
                         appMessages = appMessages,
                     )
                     val prev = entries.lastOrNull()
-                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty() &&
-                        prev.processSeqs.isEmpty()
-                    ) {
+                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty()) {
                         // Merge consecutive assistant log rows into one turn row.
                         val groupWall = (ts - prev.timestamp).coerceAtLeast(0)
                         entries[entries.size - 1] = prev.copy(
@@ -407,8 +456,8 @@ object ChatReducer {
                             metrics = TurnMetrics.addMetrics(prev.metrics, metrics),
                             processSeqs = (prev.processSeqs + assistant.processSeqs).distinct(),
                             processPending = prev.processPending || assistant.processPending,
-                            processSummary = listOf(prev.processSummary, assistant.processSummary)
-                                .filter { it.isNotBlank() }.joinToString(" · "),
+                            processCounts = prev.processCounts.adding(assistant.processCounts),
+                            processSummary = prev.processCounts.adding(assistant.processCounts).formatted(),
                             workerSummary = assistant.workerSummary ?: prev.workerSummary,
                             workspaceChanges = (prev.workspaceChanges + assistant.workspaceChanges)
                                 .distinctBy { "${it.turn}|${it.cwd}|${it.added}|${it.deleted}|${it.files.size}" },
@@ -439,35 +488,61 @@ object ChatReducer {
         return state.copy(planModeActive = mode.bool("active"), planModePending = mode.bool("pending"))
     }
 
+    /**
+     * Keep composer, plan mode, and in-flight prompts when the transcript is
+     * rebuilt from `/api/history`. History JSON does not include those fields.
+     */
+    fun adoptLocalSession(fresh: ChatState, preserved: ChatState): ChatState = fresh.copy(
+        draft = preserved.draft,
+        draftAttachments = preserved.draftAttachments,
+        submitting = preserved.submitting,
+        submitError = preserved.submitError,
+        queued = preserved.queued,
+        busy = preserved.busy,
+        streamStatus = preserved.streamStatus,
+        loadingHistory = false,
+        loadingOlder = preserved.loadingOlder,
+        historyError = null,
+        planModeActive = preserved.planModeActive,
+        planModePending = preserved.planModePending,
+        todos = preserved.todos,
+        approvals = preserved.approvals,
+        questions = preserved.questions,
+        planReviews = preserved.planReviews,
+        notice = preserved.notice,
+    )
+
+    /**
+     * Merge a history page into an already-shown transcript so a resume
+     * refresh does not drop older rows or wipe the live assistant.
+     */
     fun reconcileHistory(state: ChatState, payload: HistoryPayload): ChatState {
-        val fresh = fromHistory(payload, state.streamGeneration)
-        val incoming = fresh.entries.mapTo(HashSet()) { it.id }
-        // Live and optimistic rows use transient IDs. Replace the overlapping tail
-        // with authoritative history instead of appending a second copy on resume.
-        val overlap = state.entries.indexOfFirst { it.id in incoming }
-        val older = when {
-            fresh.entries.isEmpty() -> state.entries
-            overlap >= 0 -> state.entries.take(overlap)
-            else -> state.entries.takeWhile { it.id.startsWith("h-") }
+        val live = state.entries.lastOrNull() as? AssistantEntry
+        val keepLive = live?.takeIf { it.live }
+        val incoming = fromHistory(payload, state.streamGeneration, keepLive = keepLive)
+        var next = adoptLocalSession(incoming, state)
+        if (state.entries.isEmpty()) return next
+        val byId = LinkedHashMap<String, ChatEntry>()
+        for (entry in state.entries) byId[entry.id] = entry
+        for (entry in incoming.entries) byId[entry.id] = entry
+        val seen = HashSet<String>()
+        val merged = ArrayList<ChatEntry>(state.entries.size + incoming.entries.size)
+        for (entry in state.entries) {
+            val updated = byId[entry.id] ?: continue
+            merged.add(updated)
+            seen.add(entry.id)
         }
-        val tail = state.entries.drop(older.size)
-        val pending = tail.filter { entry ->
-            when (entry) {
-                is AssistantEntry -> entry.live
-                is UserEntry -> entry.id.startsWith("local-") && entry.serverId == null && state.submitting
-                else -> false
-            }
+        for (entry in incoming.entries) {
+            if (seen.add(entry.id)) merged.add(entry)
         }
-        val keepCursor = older.isNotEmpty()
-        return state.copy(
-            entries = older + fresh.entries + pending,
-            schedules = mergeSchedules(fresh.schedules, state.schedules),
-            hasMore = if (keepCursor) state.hasMore else fresh.hasMore,
-            beforeSeq = if (keepCursor) state.beforeSeq else fresh.beforeSeq,
-            stats = fresh.stats,
-            historyError = null,
-            loadingHistory = false,
+        next = next.copy(
+            entries = merged,
+            schedules = mergeSchedules(incoming.schedules, state.schedules),
         )
+        if (state.entries.size > incoming.entries.size) {
+            next = next.copy(hasMore = state.hasMore, beforeSeq = state.beforeSeq)
+        }
+        return next
     }
 
     fun prependHistory(
@@ -746,7 +821,7 @@ object ChatReducer {
             approvals = approvals,
             questions = questions,
             planReviews = reviews,
-            todos = tools.lastOrNull { it.name == "todo_write" }?.todos ?: state.todos,
+            todos = tools.lastOrNull { it.name == "todo_write" }?.todos?.takeIf { it.isNotEmpty() } ?: state.todos,
         )
     }
 
@@ -867,9 +942,11 @@ object ChatReducer {
                 ),
             )
         }
-        val live = next.lastLive()
         val cleaned = next.entries.filterNot { entry ->
-            entry.id == assistant.id || (entry === live && live != null && !live.hasVisibleContent())
+            if (entry.id == assistant.id) return@filterNot true
+            val live = entry as? AssistantEntry
+            live != null && live.live && live.text.isEmpty() && live.tools.isEmpty() &&
+                live.thinking.isEmpty() && live.taskCards.isEmpty()
         }
         return next.copy(entries = cleaned + assistant)
     }
@@ -943,23 +1020,6 @@ object ChatReducer {
                 deleted = if (raw.has("deleted")) raw.int("deleted") else files.sumOf { it.deleted },
             ),
         )
-    }
-
-    private fun formatProcessSummary(process: JsonObject?): String {
-        if (process == null) return ""
-        val parts = ArrayList<String>()
-        val thoughts = process.int("thoughts")
-        val commands = process.int("commands")
-        val edits = process.int("edits")
-        val reads = process.int("reads")
-        val tools = process.int("tools")
-        if (thoughts > 0) parts.add("思考 $thoughts")
-        if (reads > 0) parts.add("读取 $reads")
-        if (edits > 0) parts.add("编辑 $edits")
-        if (commands > 0) parts.add("命令 $commands")
-        val other = tools - reads - edits - commands
-        if (other > 0) parts.add("工具 $other")
-        return parts.joinToString(" · ")
     }
 
     private fun ChatState.withLive(transform: (AssistantEntry) -> AssistantEntry): ChatState {

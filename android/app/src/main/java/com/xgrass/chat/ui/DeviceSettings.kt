@@ -49,8 +49,6 @@ internal fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
     val system = remember(context) { context.getSystemService(NotificationManager::class.java) }
     fun authorized() = manager.hasPermission() && system?.areNotificationsEnabled() == true
     var hasPermission by remember { mutableStateOf(authorized()) }
-    var master by remember { mutableStateOf(manager.masterEnabled()) }
-    var background by remember { mutableStateOf(manager.backgroundEnabled()) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasPermission = authorized()
         if (!granted) showAppToast(context, "未授予通知权限")
@@ -68,7 +66,7 @@ internal fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
     SettingsSubScaffold("后台提醒", null, onBack) {
         SettingsPageScroll {
             registration.error?.let { XNoticeBanner(it, tone = NoticeTone.Warn) }
-            XNoticeBanner("通知设置保存在本机，登录后同步到 Server 上的本设备偏好。聊天已聚焦时不会弹出通知；同一节点同一事件只提示一次。")
+            XNoticeBanner("通知设置只保存在本机与 Server 设备偏好；聊天已聚焦时不会弹出系统横幅；同一节点同一事件只提示一次。已启用远推的认领节点由远推负责系统横幅，不再用 SSE 补发。")
             if (!hasPermission) {
                 XNoticeBanner("尚未授予系统通知权限；拒绝权限不会阻塞聊天与连接。", tone = NoticeTone.Warn)
                 XButton("请求通知权限", onClick = {
@@ -76,13 +74,6 @@ internal fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
                         permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else openSystemSettings()
                 })
-            }
-            SettingsGroup {
-                SectionSwitchRow("允许后台提醒", "关闭后不显示任何本地通知", master) { next ->
-                    manager.setMasterEnabled(next)
-                    master = next
-                    container.connections.refreshDeviceRegistration()
-                }
             }
             XGroupTitle("三类通知")
             SettingsGroup {
@@ -93,33 +84,31 @@ internal fun NotificationsPage(container: AppContainer, onBack: () -> Unit) {
                 )
                 events.forEachIndexed { index, (kind, title, hint) ->
                     if (index > 0) XCardRowDivider(14.dp)
-                    SectionSwitchRow(title, hint, registration.preferences.getValue(kind), enabled = master && !registration.busy) { next ->
+                    SectionSwitchRow(title, hint, registration.preferences.getValue(kind), enabled = !registration.busy) { next ->
                         container.connections.setDeviceNotification(kind, next)
                     }
-                }
-            }
-            XGroupTitle("后台连接")
-            SettingsGroup {
-                SectionSwitchRow("后台保持通知连接", "仅在主动开启且节点已连接时运行前台服务。Android 回收后台进程或强行停止应用后，提醒可能无法送达。", background) { next ->
-                    background = next
-                    manager.setBackgroundEnabled(next)
-                    container.syncForegroundService()
                 }
             }
             XGroupTitle("系统与推送通道")
             SettingsGroup {
                 SettingsInfoLine("系统通知权限", if (hasPermission) "已授权" else "未授权")
                 SettingsInfoLine("推送提供方", registration.provider)
-                SettingsInfoLine("Firebase", if (registration.provider == "fcm") "已配置" else "未启用")
+                SettingsInfoLine("Firebase", if (registration.provider == "fcm") "已配置" else "未配置（降级为 none）")
+                SettingsInfoLine("远程注册令牌", "仅上传 FCM 注册令牌，不展示令牌内容")
                 registration.rowId?.let { SettingsInfoLine("设备记录", it.take(14)) }
                 SettingsInfoLine("系统通知设置", "", ::openSystemSettings)
             }
+            Text(
+                "未授权或当前构建未链接 Firebase 时注册 push_provider=none；通知数据仅含 kind、harness_id、event_id，不含聊天内容或密钥。跨节点通知只打开连接面板，绝不自动批准。",
+                style = MaterialTheme.typography.bodySmall,
+                color = LocalXColors.current.tertiary,
+            )
             if (account.hasSession) {
                 XButton(if (registration.busy) "正在同步…" else "重新登记推送令牌", primary = false, enabled = !registration.busy,
                     onClick = container.connections::refreshDeviceRegistration)
             }
             if (registration.provider == "none") {
-                Text("当前仅通过活跃的 SSE 连接和前台服务接收提醒。跨节点通知只打开连接面板，不会自动批准操作。",
+                Text("当前未包含 Firebase Messaging，真机远程推送不可用；本地通知需应用在前台/活跃期间由 SSE 触发。",
                     style = MaterialTheme.typography.bodySmall, color = LocalXColors.current.secondary)
             }
             XButton("清除已送达通知", primary = false, onClick = {
@@ -162,7 +151,7 @@ internal fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: (
             SettingsGroup {
                 SettingsInfoLine("当前节点", session?.label ?: "未连接")
                 SettingsInfoLine("节点 ID", session?.harnessId ?: "—")
-                SettingsInfoLine("节点协议版本", session?.let { "v${it.protocolVersion}" } ?: "—")
+                SettingsInfoLine("节点协议版本", session?.let { "v1" } ?: "—")
                 SettingsInfoLine("节点模型", session?.let { listOf(it.provider, it.model).filter(String::isNotBlank).joinToString("/") }.orEmpty().ifBlank { "—" })
                 SettingsInfoLine("节点权限", session?.permission.orEmpty().ifBlank { "—" })
                 SettingsInfoLine("节点工作目录", session?.workdir.orEmpty().ifBlank { "—" })
@@ -173,9 +162,9 @@ internal fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: (
                 AboutNote("工具、浏览器、任务与文件都在远端节点执行，不在手机上运行 Harness、CUA、PTY 或应用运行时。")
                 AboutNote("应用中心只保留一个活动应用视图。关闭应用只释放手机视图并撤销该应用会话；停止应用会停止节点上的运行时。")
                 AboutNote("已认领账号节点优先局域网，不可达时回退原生中继。中继使用可信 Web Origin，直连、手填和局域网连接不附带中继凭据。")
-                AboutNote("系统 WebView 只信任系统 CA。仅会话信任的私有证书无法用于 WebView 的 HTTPS/WSS；请为节点配置系统受信证书。原生聊天不受影响，应用不会跳过证书校验或降级到 HTTP。")
+                AboutNote("应用 WebView 使用与聊天相同的会话证书钉扎；主机不一致或钉扎不匹配会拒绝加载。应用不会跳过主机名校验或降级到 HTTP。")
                 AboutNote("内置任务的原生详情依赖 AndroidX WebKit 的 WebMessageListener，不可用时只禁用原生详情入口并提示。")
-                AboutNote("通知在聊天聚焦时静默，跨节点通知只打开连接面板，不会自动批准操作。")
+                AboutNote("通知由系统显示，应用前台聚焦时抑制横幅；通知数据只含 kind、harness_id、event_id，不含聊天内容或密钥。跨节点通知只打开连接面板，绝不自动批准。")
             }
         }
     }

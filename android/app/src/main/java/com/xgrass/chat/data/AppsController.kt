@@ -631,11 +631,11 @@ class AppsController(
         failShowing(openId, message)
     }
 
-    /** SSL errors are always cancelled; surface the certificate limitation. */
-    fun onWebSslError(openId: Long) {
+    /** SSL errors are cancelled unless the session pin matches; surface a specific reason. */
+    fun onWebSslError(openId: Long, message: String? = null) {
         failShowing(
             openId,
-            "无法在系统 WebView 中安全验证此节点的 HTTPS/WSS 证书。若节点使用仅会话信任的私有 CA，请为节点配置系统受信证书或改用原生聊天。",
+            message ?: "无法验证该应用页面的 TLS 证书。请确认节点证书与当前会话钉扎一致，或为节点配置系统受信证书。",
         )
     }
 

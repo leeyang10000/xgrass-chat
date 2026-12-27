@@ -204,4 +204,24 @@ class ChatReducerTest {
         assertEquals("该喝水了。", reminder.prompt)
         assertEquals(1, state.schedules.size)
     }
+
+    @Test
+    fun consecutiveAssistantsAddProcessBucketsEvenWhenOutlineSeqsExist() {
+        val payload = history(
+            """
+            {"messages":[
+              {"role":"assistant","seq":1,"text":"a","timestamp":1,"process":{"thoughts":1,"reads":1,"pending":true}},
+              {"role":"assistant","seq":2,"text":"b","timestamp":2,"process":{"commands":1,"pending":true}}
+            ]}
+            """.trimIndent(),
+        )
+        val state = ChatReducer.fromHistory(payload, generation = 1)
+        val assistant = state.entries.filterIsInstance<AssistantEntry>().single()
+        assertEquals(listOf(1, 2), assistant.processSeqs)
+        assertEquals(1, assistant.processCounts.thoughts)
+        assertEquals(1, assistant.processCounts.reads)
+        assertEquals(1, assistant.processCounts.commands)
+        assertEquals("+ 1 次思考，1 次读取，1 条命令", assistant.processSummary)
+        assertEquals("a\nb", assistant.text)
+    }
 }

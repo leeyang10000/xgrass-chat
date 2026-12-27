@@ -69,7 +69,7 @@ class ChatPromptUiTest {
         var decision: Pair<Boolean, String?>? = null
         compose.setContent {
             XgrassTheme(AppearanceState(locale = "en")) {
-                PlanReviewCardView(PlanReviewAsk("1", "# Proposal", "Proposal"), {},
+                PlanReviewCardView(PlanReviewAsk("1", "# Proposal", "Proposal"),
                     { approved, feedback -> decision = approved to feedback }, false)
             }
         }

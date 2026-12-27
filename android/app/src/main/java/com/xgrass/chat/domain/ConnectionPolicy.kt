@@ -2,6 +2,7 @@ package com.xgrass.chat.domain
 
 import com.xgrass.chat.data.ErrorSource
 import com.xgrass.chat.data.HarnessError
+import com.xgrass.chat.data.RequestPhase
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.LastConnection
 import com.xgrass.chat.data.ManualNode
@@ -18,6 +19,22 @@ internal fun defaultServerUrl(configured: String, debug: Boolean, emulator: Bool
 
 internal fun HarnessError.isUnreachable(): Boolean =
     network && source == ErrorSource.NETWORK && status == null && !certificate && !aborted && !stale && code == "network_error"
+
+/** LAN → relay fallback. Certificate, identity, protocol and HTTP status stop here. */
+internal fun HarnessError.isFallbackEligible(): Boolean {
+    if (status != null) return false
+    if (certificate) return false
+    val terminal = setOf(
+        "protocol_mismatch",
+        "invalid_meta",
+        "identity_mismatch",
+        "certificate_cancelled",
+        "insecure_origin",
+        "invalid_origin",
+    )
+    if (code in terminal) return false
+    return network || phase == RequestPhase.TLS || phase == RequestPhase.AUTH
+}
 
 internal data class CertificateDetails(val subject: String, val fingerprint: String)
 

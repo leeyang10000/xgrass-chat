@@ -102,6 +102,16 @@ data class CreatedNodeKey(
     val token: String,
 )
 
+/** Metadata for a node-managed API key. The plaintext token is never returned. */
+data class NodeKeyMeta(
+    val id: String,
+    val name: String,
+    val default: Boolean = false,
+    val revokedAt: String? = null,
+) {
+    val revoked: Boolean get() = !revokedAt.isNullOrBlank()
+}
+
 data class RelaySessionCreated(
     val id: String,
     val accessToken: String,

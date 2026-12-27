@@ -146,7 +146,7 @@ class ChatDomainRegressionTest {
         val assistant = state.entries.filterIsInstance<AssistantEntry>().single()
         assertEquals(listOf(42), assistant.processSeqs)
         assertTrue(assistant.processPending)
-        assertEquals("思考 1 · 命令 1", assistant.processSummary)
+        assertEquals("+ 1 次思考，1 条命令", assistant.processSummary)
         assertNotNull(assistant.metrics)
     }
 }

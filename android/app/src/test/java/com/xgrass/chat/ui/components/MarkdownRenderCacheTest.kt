@@ -56,10 +56,7 @@ class MarkdownRenderCacheTest {
         state.toggleExpanded("m1#0")
         assertTrue(state.isExpanded("m1#0"))
         assertFalse(state.isExpanded("m1#1"))
-        assertTrue(state.isWrapped("m1#0"))
-        state.toggleWrapped("m1#0")
-        assertFalse(state.isWrapped("m1#0"))
-        // A new message key keeps its own selection.
-        assertTrue(state.isWrapped("m2#0"))
+        // A new message key keeps its own expansion selection.
+        assertFalse(state.isExpanded("m2#0"))
     }
 }

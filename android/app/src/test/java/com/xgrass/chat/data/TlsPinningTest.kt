@@ -29,6 +29,18 @@ class TlsPinningTest {
     private fun certBody(pem: String): String =
         pem.replace(Regex("[^A-Za-z0-9+/=]"), "")
 
+    /** Same PEM layout HarnessApi persists after a successful TLS pin. */
+    private fun canonicalPem(pem: String): String {
+        val der = Base64.getDecoder().decode(
+            certBody(pem.substringAfter("BEGIN CERTIFICATE").substringBefore("END CERTIFICATE")),
+        )
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(der)) as X509Certificate
+        return "-----BEGIN CERTIFICATE-----\n" +
+            Base64.getEncoder().encodeToString(cert.encoded).chunked(64).joinToString("\n") +
+            "\n-----END CERTIFICATE-----\n"
+    }
+
     private fun httpsServer(): MockWebServer {
         val certPem = resource("tls/test-cert-1.pem")
         val keyPem = resource("tls/test-key-1.pem")
@@ -58,7 +70,7 @@ class TlsPinningTest {
         val store = MemorySecureStore()
         val manager = NodeSessionManager()
         val route = NodeRoute("https", "127.0.0.1", server.port, manual = true)
-        val binding = LanBinding("home", "Home", route.host, route.port, certPem = resource("tls/test-cert-1.pem"),
+        val binding = LanBinding("home", "Home", route.host, route.port, certPem = canonicalPem(resource("tls/test-cert-1.pem")),
             token = "xg_home", routes = listOf(route))
         store.saveLanBinding(binding)
         store.setLastConnection(LastConnection("manual", binding.harnessId, route.key()))

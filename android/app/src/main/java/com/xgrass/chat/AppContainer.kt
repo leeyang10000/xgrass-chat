@@ -85,24 +85,28 @@ class AppContainer(private val application: Application) {
             }
         }
 
-        chatController.onNotification = { kind, harnessId, eventId ->
-            val info = nodeManager.info.value
-            if (info != null && info.harnessId == harnessId) {
-                notifications.notify(kind, harnessId, eventId, info.label)
-            }
-        }
         scope.launch {
             nodeManager.info.collect { info ->
-                if (info != null && notifications.backgroundEnabled()) {
+                if (info != null) {
                     EventForegroundService.start(application)
-                } else if (info == null) {
+                } else {
                     EventForegroundService.stop(application)
                 }
             }
         }
         // ConnectionController may restore a node immediately and invoke the reset callback.
         connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery) {
-            notifications.hasPermission() && notifications.masterEnabled()
+            notifications.hasPermission()
+        }
+        chatController.onNotification = { kind, harnessId, eventId ->
+            val info = nodeManager.info.value
+            if (info != null && info.harnessId == harnessId) {
+                val claimed = info.source == "relay" || info.source.startsWith("account-")
+                // Claimed nodes with remote FCM own the banner; skip the SSE duplicate.
+                if (connections.notificationState.value.provider != "fcm" || !claimed) {
+                    notifications.notify(kind, harnessId, eventId, info.label)
+                }
+            }
         }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
@@ -117,8 +121,7 @@ class AppContainer(private val application: Application) {
     }
 
     fun syncForegroundService() {
-        val hasSession = nodeManager.info.value != null
-        if (hasSession && notifications.backgroundEnabled()) {
+        if (nodeManager.info.value != null) {
             EventForegroundService.start(application)
         } else {
             EventForegroundService.stop(application)

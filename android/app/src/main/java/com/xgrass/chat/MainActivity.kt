@@ -168,14 +168,18 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
         val currentGeneration = session?.generation
         if (lastGeneration != currentGeneration) {
             lastGeneration = currentGeneration
-            connectPanelOpen = false
-            settingsOpen = false
-            drawerOpen = false
-            taskId = null
-            previewStack.value = emptyList()
-            appsLaunchpadOpen = false
-            appReturnTarget = "chat"
-            appReturnGeneration = null
+            if (currentGeneration == null) {
+                connectPanelOpen = false
+                settingsOpen = false
+                drawerOpen = false
+                taskId = null
+                previewStack.value = emptyList()
+                appsLaunchpadOpen = false
+                appReturnTarget = "chat"
+                appReturnGeneration = null
+            } else if (connectPanelOpen) {
+                connectPanelOpen = false
+            }
         }
     }
 
@@ -283,10 +287,6 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                             session = session,
                             onBack = { taskId = null },
                             onOpenPreview = openPreview,
-                            onOpenLibrary = {
-                                taskId = null
-                                container.appsController.openLibraryForTask(id)
-                            },
                         )
                     }
                 }
@@ -305,7 +305,10 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             }
 
             pendingNotification?.let { target ->
-                val sameNode = session?.harnessId == target.harnessId
+                val connected = session
+                val sameNode = connected != null &&
+                    connected.harnessId == target.harnessId &&
+                    connected.generation == container.nodeManager.info.value?.generation
                 if (sameNode) {
                     LaunchedEffect(target) {
                         container.consumeNotificationTarget()
@@ -321,7 +324,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                     }
                 } else {
                     com.xgrass.chat.ui.components.XDialogShell(
-                        title = "通知来自节点「${target.nodeLabel.ifBlank { target.harnessId.takeLast(8) }}」",
+                        title = "通知来自其他节点",
                         onDismiss = { container.consumeNotificationTarget() },
                         actions = {
                             com.xgrass.chat.ui.components.XDialogActionButton(

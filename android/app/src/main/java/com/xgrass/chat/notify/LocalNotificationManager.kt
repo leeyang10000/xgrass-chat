@@ -65,7 +65,6 @@ class LocalNotificationManager(
 
     fun setChatFocused(harnessId: String?, focused: Boolean) {
         focusedHarnessId = if (focused) harnessId else null
-        appFocused = focused
     }
 
     fun setAppFocused(focused: Boolean) {
@@ -78,7 +77,6 @@ class LocalNotificationManager(
     fun setMasterEnabled(enabled: Boolean) = store.setPref(KEY_ENABLED, if (enabled) "1" else "0")
 
     fun enabled(kind: String): Boolean {
-        if (!masterEnabled()) return false
         val key = when (kind) {
             "chat_done" -> KEY_DONE
             "schedule_reminder" -> KEY_REMINDER
@@ -108,7 +106,7 @@ class LocalNotificationManager(
     @SuppressLint("MissingPermission")
     fun notify(kind: String, harnessId: String, eventId: String, nodeLabel: String): Boolean {
         if (!enabled(kind)) return false
-        if (appFocused && focusedHarnessId == harnessId) return false
+        if (appFocused) return false
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return false
@@ -126,7 +124,7 @@ class LocalNotificationManager(
         }
         val body = when (kind) {
             "chat_done" -> "回复已完成"
-            "schedule_reminder" -> "有一条提醒已到期"
+            "schedule_reminder" -> "提醒到期"
             "approval_ask" -> "等待审批"
             else -> "有新的节点消息"
         }
@@ -144,7 +142,7 @@ class LocalNotificationManager(
         )
         val notification = NotificationCompat.Builder(appContext, channel)
             .setSmallIcon(R.drawable.ic_stat_brand)
-            .setContentTitle("芽 Xgrass Chat")
+            .setContentTitle("Xgrass")
             .setContentText(body)
             .setSubText(if (kind == "approval_ask") "等待审批" else nodeLabel)
             .setAutoCancel(true)

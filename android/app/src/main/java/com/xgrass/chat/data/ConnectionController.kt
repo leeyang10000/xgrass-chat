@@ -4,6 +4,7 @@ import android.os.Build
 import com.xgrass.chat.BuildConfig
 import com.xgrass.chat.domain.LocalRestoreTarget
 import com.xgrass.chat.domain.defaultServerUrl
+import com.xgrass.chat.domain.isFallbackEligible
 import com.xgrass.chat.domain.isUnreachable
 import com.xgrass.chat.domain.selectLocalRestore
 import com.xgrass.chat.domain.withoutAssociation
@@ -88,6 +89,7 @@ sealed interface ConnectOutcome {
         val certificatePem: String? = null,
         val status: Int? = null,
         val unreachable: Boolean = false,
+        val fallbackEligible: Boolean = unreachable,
     ) : ConnectOutcome
     data object Cancelled : ConnectOutcome
 }
@@ -939,19 +941,98 @@ class ConnectionController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: HarnessError) {
-                val message = when {
-                    e.code == "invalid_token" -> "API Key 格式无效，须为 xg_ 加 32–128 位字母数字 _-"
-                    e.code == "token_conflict" -> "该 API Key 已存在"
-                    e.status == 401 -> "节点认证已失效，请重新连接"
-                    e.status == 403 -> "当前节点凭据无权创建 API Key"
-                    e.network -> e.message ?: "无法连接到节点"
-                    else -> e.message ?: "创建失败"
-                }
-                Result.failure(IllegalStateException(message))
+                Result.failure(IllegalStateException(describeNodeKeyError(e, "创建失败")))
             } catch (e: Throwable) {
                 Result.failure(IllegalStateException(e.message ?: "创建失败"))
             }
         }
+
+    suspend fun listNodeKeys(): Result<List<NodeKeyMeta>> =
+        withContext(Dispatchers.IO) {
+            val api = nodeManager.currentApi()
+                ?: return@withContext Result.failure(IllegalStateException("请先连接节点"))
+            try {
+                Result.success(withTimeout(15_000) { api.listNodeKeys() })
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("读取超时，请重试"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HarnessError) {
+                Result.failure(IllegalStateException(describeNodeKeyError(e, "无法读取节点 Key")))
+            } catch (e: Throwable) {
+                Result.failure(IllegalStateException(e.message ?: "无法读取节点 Key"))
+            }
+        }
+
+    suspend fun createManagedNodeKey(name: String): Result<CreatedNodeKey> =
+        withContext(Dispatchers.IO) {
+            val api = nodeManager.currentApi()
+                ?: return@withContext Result.failure(IllegalStateException("请先连接节点"))
+            val effectiveName = name.trim()
+            if (effectiveName.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("请输入密钥名称"))
+            }
+            try {
+                Result.success(withTimeout(15_000) { api.createNodeManagedKey(effectiveName) })
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("创建超时，请重试"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HarnessError) {
+                Result.failure(IllegalStateException(describeNodeKeyError(e, "创建失败")))
+            } catch (e: Throwable) {
+                Result.failure(IllegalStateException(e.message ?: "创建失败"))
+            }
+        }
+
+    suspend fun renameNodeKey(id: String, name: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val api = nodeManager.currentApi()
+                ?: return@withContext Result.failure(IllegalStateException("请先连接节点"))
+            val trimmed = name.trim()
+            if (trimmed.isEmpty()) {
+                return@withContext Result.failure(IllegalStateException("请输入新名称"))
+            }
+            try {
+                withTimeout(15_000) { api.renameNodeKey(id, trimmed) }
+                Result.success(Unit)
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("重命名超时，请重试"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HarnessError) {
+                Result.failure(IllegalStateException(describeNodeKeyError(e, "重命名失败")))
+            } catch (e: Throwable) {
+                Result.failure(IllegalStateException(e.message ?: "重命名失败"))
+            }
+        }
+
+    suspend fun revokeNodeKey(id: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val api = nodeManager.currentApi()
+                ?: return@withContext Result.failure(IllegalStateException("请先连接节点"))
+            try {
+                withTimeout(15_000) { api.revokeNodeKey(id) }
+                Result.success(Unit)
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("撤销超时，请重试"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HarnessError) {
+                Result.failure(IllegalStateException(describeNodeKeyError(e, "撤销失败")))
+            } catch (e: Throwable) {
+                Result.failure(IllegalStateException(e.message ?: "撤销失败"))
+            }
+        }
+
+    private fun describeNodeKeyError(e: HarnessError, fallback: String): String = when {
+        e.code == "invalid_token" -> "API Key 格式无效，须为 xg_ 加 32–128 位字母数字 _-"
+        e.code == "token_conflict" -> "该 API Key 已存在"
+        e.status == 401 -> "节点认证已失效，请重新连接"
+        e.status == 403 -> "当前节点凭据无权管理 API Key"
+        e.network -> e.message ?: "无法连接到节点"
+        else -> e.message ?: fallback
+    }
 
     private fun registerDeviceBestEffort(epoch: Long, api: ServerApi) {
         scope.launch {
@@ -1120,7 +1201,7 @@ class ConnectionController(
                     key, candidate.origin, "局域网", attempt, epoch,
                     expectedHarnessId = key.harnessId, pinnedCertPem = trusted,
                 )
-                if (outcome !is ConnectOutcome.Error || !outcome.unreachable) return outcome
+                if (outcome !is ConnectOutcome.Error || !outcome.fallbackEligible) return outcome
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
             if (key.relayStatus != "ready" || key.relayEndpoint.isNullOrBlank()) {
@@ -1183,7 +1264,11 @@ class ConnectionController(
         val verifiedCert = tls.getOrNull()
         tls.exceptionOrNull()?.let { error ->
             val he = error as? HarnessError
-            return ConnectOutcome.Error(he?.message ?: "TLS 验证失败", unreachable = he?.isUnreachable() == true)
+            return ConnectOutcome.Error(
+                he?.message ?: "TLS 验证失败",
+                unreachable = he?.isUnreachable() == true,
+                fallbackEligible = he?.isFallbackEligible() == true,
+            )
         }
         if (label == "局域网" && lanDiscovery?.state?.value?.rows?.any { it.harnessId == key.harnessId && it.conflict } == true) {
             return ConnectOutcome.Error("同一节点 ID 出现在不同主机，已停止连接")
@@ -1202,7 +1287,12 @@ class ConnectionController(
             )
         } catch (e: HarnessError) {
             relayAccess?.disconnect()
-            return ConnectOutcome.Error(e.message ?: "连接失败", status = e.status, unreachable = e.isUnreachable())
+            return ConnectOutcome.Error(
+                e.message ?: "连接失败",
+                status = e.status,
+                unreachable = e.isUnreachable(),
+                fallbackEligible = e.isFallbackEligible(),
+            )
         } catch (e: Throwable) {
             relayAccess?.disconnect()
             throw e

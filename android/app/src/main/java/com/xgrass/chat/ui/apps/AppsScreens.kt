@@ -66,7 +66,6 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -103,6 +102,7 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.AppSummary
 import com.xgrass.chat.data.AppUrlPolicy
 import com.xgrass.chat.data.AppViewerState
+import com.xgrass.chat.domain.AppWebTls
 import androidx.compose.material3.MaterialTheme
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
@@ -606,9 +606,7 @@ fun AppViewerScreen(
                     AppEmptyState(L("应用打开失败", "Could not open app"), state.message, failed = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         XButton(L("关闭", "Close"), onClick = onBack, primary = false)
-                        if (state.retryable && state.appKey != null) {
-                            XButton(L("重试", "Retry"), onClick = controller::retryFailed)
-                        }
+                        XButton(L("重试", "Retry"), onClick = controller::retryFailed)
                     }
                 }
             }
@@ -639,12 +637,6 @@ fun AppViewerScreen(
         }
     }
 }
-
-private data class JsDialogState(
-    val message: String,
-    val isConfirm: Boolean,
-    val result: JsResult,
-)
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -690,8 +682,6 @@ private fun AppWebView(
             },
         )
     }
-    var jsDialog by remember(state.openId) { mutableStateOf<JsDialogState?>(null) }
-
     DisposableEffect(state.openId) {
         onDispose { bridge.detach() }
     }
@@ -791,10 +781,40 @@ private fun AppWebView(
                     }
 
                     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                        // Never proceed() on SSL errors, never disable hostname checks.
-                        handler.cancel()
-                        if (sslNotified.compareAndSet(false, true)) {
-                            controller.onWebSslError(state.openId)
+                        val hostPort = AppWebTls.hostPort(error.url)
+                        val pinnedPem = container.nodeManager.info.value?.trustedCertPem
+                        val decision = if (hostPort == null) {
+                            AppWebTls.Decision.Cancel
+                        } else {
+                            AppWebTls.decision(hostPort.first, hostPort.second, state.origin, pinnedPem)
+                        }
+                        when (decision) {
+                            AppWebTls.Decision.EvaluatePin -> {
+                                val presented = error.certificate?.let(AppWebTls::sslCertificateX509)
+                                if (presented != null && !pinnedPem.isNullOrBlank() && AppWebTls.pinMatches(pinnedPem, presented)) {
+                                    handler.proceed()
+                                } else {
+                                    handler.cancel()
+                                    if (sslNotified.compareAndSet(false, true)) {
+                                        controller.onWebSslError(
+                                            state.openId,
+                                            "节点证书与当前会话钉扎不匹配。请重新连接节点后再打开应用。",
+                                        )
+                                    }
+                                }
+                            }
+                            AppWebTls.Decision.SystemDefault -> {
+                                handler.cancel()
+                                if (sslNotified.compareAndSet(false, true)) {
+                                    controller.onWebSslError(state.openId)
+                                }
+                            }
+                            AppWebTls.Decision.Cancel -> {
+                                handler.cancel()
+                                if (sslNotified.compareAndSet(false, true)) {
+                                    controller.onWebSslError(state.openId, "应用页面证书主机与节点地址不一致。")
+                                }
+                            }
                         }
                     }
 
@@ -809,12 +829,12 @@ private fun AppWebView(
                 }
                 webView.webChromeClient = object : WebChromeClient() {
                     override fun onJsAlert(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
-                        jsDialog = JsDialogState(message.orEmpty(), false, result)
+                        result.confirm()
                         return true
                     }
 
                     override fun onJsConfirm(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
-                        jsDialog = JsDialogState(message.orEmpty(), true, result)
+                        result.cancel()
                         return true
                     }
 
@@ -871,38 +891,5 @@ private fun AppWebView(
             },
         )
 
-        jsDialog?.let { dialog ->
-            AlertDialog(
-                onDismissRequest = {
-                    jsDialog = null
-                    dialog.result.cancel()
-                },
-                title = { Text(state.appName) },
-                text = { Text(dialog.message) },
-                confirmButton = {
-                    Text(
-                        if (locale == "en") "OK" else "确定",
-                        color = c.blue,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.clickable {
-                            jsDialog = null
-                            dialog.result.confirm()
-                        }.padding(12.dp),
-                    )
-                },
-                dismissButton = if (dialog.isConfirm) {
-                    {
-                        Text(
-                            if (locale == "en") "Cancel" else "取消",
-                            color = c.muted,
-                            modifier = Modifier.clickable {
-                                jsDialog = null
-                                dialog.result.cancel()
-                            }.padding(12.dp),
-                        )
-                    }
-                } else null,
-            )
-        }
     }
 }

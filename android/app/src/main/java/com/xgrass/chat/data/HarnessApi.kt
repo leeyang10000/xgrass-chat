@@ -209,6 +209,9 @@ class HarnessApi(
             ?: throw HarnessError("节点地址无效", code = "invalid_node_url")
     }
 
+    private fun encodePathComponent(value: String): String =
+        java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
     suspend fun getJson(path: String): JsonObject? = requestJson("GET", path)
 
     suspend fun postJson(path: String, body: JsonObject = JsonObject()): JsonObject? =
@@ -278,6 +281,39 @@ class HarnessApi(
         val keyName = key.strOrNull("name")?.takeIf { it.isNotEmpty() }
             ?: throw HarnessError("节点返回的创建 API Key 响应缺少 key.name", code = "invalid_response")
         return CreatedNodeKey(id = id, name = keyName, token = value)
+    }
+
+    /** List node-managed keys (`GET /api/node/keys`). Metadata only; tokens are never returned. */
+    suspend fun listNodeKeys(): List<NodeKeyMeta> {
+        val payload = requestJson("GET", "/api/node/keys") ?: JsonObject()
+        return payload.arr("keys").objects().map { key ->
+            NodeKeyMeta(
+                id = key.str("id"),
+                name = key.str("name").ifEmpty { key.str("id") },
+                default = key.bool("default"),
+                revokedAt = key.strOrNull("revoked_at"),
+            )
+        }
+    }
+
+    /** Create a node-managed key (`POST /api/node/keys`). The token is shown once. */
+    suspend fun createNodeManagedKey(name: String): CreatedNodeKey {
+        val payload = requestJson("POST", "/api/node/keys", Json.obj("name" to name))
+            ?: throw HarnessError("节点未返回新 Key 令牌", code = "invalid_response")
+        val token = payload.strOrNull("token")?.takeIf { it.isNotEmpty() }
+            ?: throw HarnessError("节点未返回新 Key 令牌", code = "invalid_response")
+        val key = payload.obj("key")
+        val id = key?.str("id").orEmpty()
+        val keyName = key?.str("name")?.ifEmpty { name } ?: name
+        return CreatedNodeKey(id = id, name = keyName, token = token)
+    }
+
+    suspend fun renameNodeKey(id: String, name: String) {
+        requestJson("PATCH", "/api/node/keys/${encodePathComponent(id)}", Json.obj("name" to name))
+    }
+
+    suspend fun revokeNodeKey(id: String) {
+        requestJson("DELETE", "/api/node/keys/${encodePathComponent(id)}")
     }
 
     /**

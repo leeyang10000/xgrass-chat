@@ -545,7 +545,11 @@ private fun ReminderDetailRow(label: String, value: String) {
 }
 
 private fun formatScheduleTime(at: Long): String =
-    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(at))
+    java.text.DateFormat.getDateTimeInstance(
+        java.text.DateFormat.MEDIUM,
+        java.text.DateFormat.SHORT,
+        java.util.Locale.getDefault(),
+    ).format(java.util.Date(at))
 
 @Composable
 private fun CardOpenPill(label: String, onClick: () -> Unit) {
@@ -1066,14 +1070,10 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
     val en = LocalAppLocale.current == "en"
     val scale = chatFontScale()
     var selections by remember(ask.requestId) { mutableStateOf(emptyMap<String, Set<String>>()) }
-    var otherText by remember(ask.requestId) { mutableStateOf(emptyMap<String, String>()) }
-    val answerFocuses = remember(ask.requestId, ask.questions.size) { List(ask.questions.size) { androidx.compose.ui.focus.FocusRequester() } }
     val submission = rememberPromptSubmission(ask.requestId)
     val enabled = !busy && !submission.pending
     val answers = ask.questions.map { q ->
-        val other = otherText[q.id]?.trim().orEmpty()
-        val selected = selections[q.id].orEmpty()
-        QuestionAnswer(q.id, (if (other.isBlank()) selected else selected + other).toList())
+        QuestionAnswer(q.id, selections[q.id].orEmpty().toList())
     }
     val complete = answers.isNotEmpty() && answers.all { it.selected.isNotEmpty() }
     Column(promptModifier(c.blueBorder, 320.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1081,7 +1081,7 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
             Icon(Icons.Outlined.QuestionAnswer, null, tint = c.blue, modifier = Modifier.size(18.dp))
             Text(if (en) "Waiting for your answer" else "等待回答", color = c.blue, style = XType.title14(scale))
         }
-        for ((index, q) in ask.questions.withIndex()) {
+        for (q in ask.questions) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!q.header.isNullOrBlank()) Text(q.header, color = c.tertiary, style = XType.micro(scale), fontWeight = FontWeight.SemiBold)
                 Text(q.question, style = XType.base(13f * scale, 1.4f, FontWeight.Medium), color = c.text)
@@ -1096,7 +1096,6 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
                             else -> selected + opt.label
                         }
                         selections = selections + (q.id to next)
-                        if (!q.multiSelect) otherText = otherText - q.id
                     }
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(if (checked) c.blueSoft else c.bgSoft)
@@ -1119,20 +1118,6 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
                         }
                     }
                 }
-                val last = index == ask.questions.lastIndex
-                XTextField(
-                    value = otherText[q.id].orEmpty(),
-                    onValueChange = { next ->
-                        otherText = otherText + (q.id to next)
-                        if (!q.multiSelect && next.isNotBlank()) selections = selections - q.id
-                    },
-                    placeholder = if (q.options.isEmpty()) (if (en) "Your answer" else "输入回答") else (if (en) "Other (optional)" else "其他（可选）"),
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = enabled,
-                    imeAction = if (last) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Next,
-                    onImeAction = if (last) null else ({ answerFocuses[index + 1].requestFocus(); Unit }),
-                    focusRequester = answerFocuses[index],
-                )
             }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1147,7 +1132,7 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
 }
 
 @Composable
-fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolean, String?) -> Unit, busy: Boolean) {
+fun PlanReviewCardView(ask: PlanReviewAsk, onAnswer: (Boolean, String?) -> Unit, busy: Boolean) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     var feedback by rememberSaveable(ask.requestId) { mutableStateOf("") }
@@ -1162,8 +1147,6 @@ fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolea
             val title = ask.title.ifBlank { if (en) "Plan" else "计划" }
             Text(if (en) "Plan review · $title" else "计划审核 · $title", color = c.text,
                 style = XType.title14(chatFontScale()), modifier = Modifier.weight(1f))
-            Text(if (en) "Full plan" else "查看全文", color = c.blue, style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.clickable(role = Role.Button, onClick = onOpen).padding(vertical = 8.dp))
         }
         Box(Modifier.fillMaxWidth().heightIn(max = 200.dp).clip(RoundedCornerShape(12.dp)).background(c.bgSoft)
             .verticalScroll(rememberScrollState()).padding(10.dp)) {

@@ -85,10 +85,10 @@ import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
 import com.xgrass.chat.ui.components.EmptyChatState
+import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
 import com.xgrass.chat.ui.components.XInlineIconButton
-import com.xgrass.chat.ui.components.XStatusPane
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -135,7 +135,6 @@ fun ChatScreen(
     var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
     var followBottom by remember(session?.generation) { mutableStateOf(true) }
     var showBackToBottom by remember(session?.generation) { mutableStateOf(false) }
-    var nearTop by remember { mutableStateOf(false) }
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -196,7 +195,6 @@ fun ChatScreen(
                 if (dragging) followBottom = false
                 showBackToBottom = !followBottom
             }
-            nearTop = firstIndex <= 1
         }
     }
 
@@ -316,72 +314,20 @@ fun ChatScreen(
             // ---------------------------------------------------------- transcript
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val historyError = chat.historyError
-                when {
-                    chat.loadingHistory && chat.entries.isEmpty() -> {
-                        Column(
-                            Modifier.fillMaxSize(),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                        ) {
-                            BrandMark(40.dp)
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                L("正在连接节点…", "Connecting to node…"),
-                                color = c.tertiary,
-                                style = XType.body(),
-                            )
-                        }
-                    }
-                    historyError != null && chat.entries.isEmpty() -> {
-                        XStatusPane(
-                            text = historyError,
-                            title = L("加载失败", "Unable to load"),
-                            actionText = L("重试", "Retry"),
-                            onAction = { container.chatController.retryHistory() },
-                            modifier = Modifier.fillMaxSize(),
+                if (chat.entries.isEmpty()) {
+                    EmptyChatState()
+                } else {
+                    CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
+                        ChatTimeline(
+                            entries = chat.entries,
+                            chat = chat,
+                            listState = listState,
+                            onOpenTask = onOpenTask,
+                            onOpenPreview = onOpenPreview,
+                            onOpenApp = { key -> container.appsController.openApp(key) },
                         )
                     }
-                    chat.entries.isEmpty() -> EmptyChatState()
-                    else -> {
-                        CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
-                            ChatTimeline(
-                                entries = chat.entries,
-                                chat = chat,
-                                listState = listState,
-                                onOpenTask = onOpenTask,
-                                onOpenPreview = onOpenPreview,
-                                onOpenApp = { key -> container.appsController.openApp(key) },
-                            )
-                        }
-                        if (chat.loadingOlder && nearTop) {
-                            Box(
-                                Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
-                                    .background(c.surface, RoundedCornerShape(UiRadius.pill))
-                                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    L("正在加载更早消息…", "Loading earlier messages…"),
-                                    color = c.tertiary,
-                                    style = XType.caption(),
-                                )
-                            }
-                        } else if (chat.historyError != null && nearTop && chat.hasMore) {
-                            Box(
-                                Modifier.align(Alignment.TopCenter).padding(top = 8.dp)
-                                    .background(c.surface, RoundedCornerShape(UiRadius.pill))
-                                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
-                                    .clickable { container.chatController.loadOlder() }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                            ) {
-                                Text(
-                                    L("加载失败 · 点击重试", "Load failed · Tap to retry"),
-                                    color = c.blue,
-                                    style = XType.caption(),
-                                )
-                            }
-                        }
-                        if (showBackToBottom) {
+                    if (showBackToBottom) {
                             Box(
                                 Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
                                     .size(44.dp)
@@ -402,7 +348,24 @@ fun ChatScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                    }
+                }
+                if (historyError != null) {
+                    Row(
+                        Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            ErrorBanner(historyError)
                         }
+                        Text(
+                            L("重试", "Retry"),
+                            color = c.blue,
+                            style = XType.caption(),
+                            modifier = Modifier.clickable { container.chatController.retryHistory() }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
                     }
                 }
             }
@@ -447,7 +410,6 @@ fun ChatScreen(
                                     busy = false,
                                 )
                             }
-                            if (chat.approvals.size > 1) PaddingQueueHint(chat.approvals.size - 1)
                         }
                         question != null -> {
                             Box(Modifier.padding(horizontal = 12.dp)) {
@@ -458,30 +420,17 @@ fun ChatScreen(
                                     busy = false,
                                 )
                             }
-                            if (chat.questions.size > 1) PaddingQueueHint(chat.questions.size - 1)
                         }
                         planReview != null -> {
                             Box(Modifier.padding(horizontal = 12.dp)) {
                                 PlanReviewCardView(
                                     ask = planReview,
-                                    onOpen = {
-                                        onOpenPreview(
-                                            PreviewRequest(
-                                                source = PreviewSource.InlineText(
-                                                    planReview.title.ifEmpty { "计划" } + ".md",
-                                                    planReview.plan,
-                                                    "text/markdown",
-                                                ),
-                                            ),
-                                        )
-                                    },
                                     onAnswer = { approved, feedback ->
                                         container.chatController.answerPlanReview(planReview.requestId, approved, feedback)
                                     },
                                     busy = false,
                                 )
                             }
-                            if (chat.planReviews.size > 1) PaddingQueueHint(chat.planReviews.size - 1)
                         }
                         else -> ChatComposer(
                             chat = chat,
@@ -500,18 +449,6 @@ fun ChatScreen(
             }
         }
     }
-}
-
-@Composable
-private fun PaddingQueueHint(count: Int) {
-    val c = LocalXColors.current
-    val en = LocalAppLocale.current == "en"
-    Text(
-        if (en) "$count more pending" else "还有 $count 个待处理",
-        color = c.tertiary,
-        style = XType.caption(),
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp),
-    )
 }
 
 @Composable

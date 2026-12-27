@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,503 +55,291 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xgrass.chat.AppContainer
-import com.xgrass.chat.data.AccountDeviceSelector
-import com.xgrass.chat.data.ClaimedKey
 import com.xgrass.chat.data.CreatedNodeKey
-import com.xgrass.chat.data.LanBinding
-import com.xgrass.chat.data.ManualNode
+import com.xgrass.chat.data.NodeKeyMeta
 import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.XInlineIconButton
-import com.xgrass.chat.ui.components.showAppToast
+import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.NoticeTone
+import com.xgrass.chat.ui.components.XGroupTitle
+import com.xgrass.chat.ui.components.XNoticeBanner
 import kotlinx.coroutines.launch
 
-private fun claimedKeyStatusText(key: ClaimedKey): String = when {
-    !key.relayEndpoint.isNullOrBlank() -> "中继 · ${key.relayEndpoint.removePrefix("https://")}"
-    key.relayStatus == "disabled" || key.relayStatus == "unsupported" -> "仅局域网（远程访问未开启）"
-    key.relayStatus == "connecting" -> "中继连接中"
-    key.relayStatus == "offline" || key.relayStatus == "revoked" -> "中继离线"
-    else -> key.harnessId.takeLast(12)
-}
-
 /**
- * Settings → Auth. Creating a node API key talks to the connected node; Server
- * claim still requires an account session.
+ * Settings → Auth. Matches iOS AuthSettingsPage: account summary plus node
+ * key create/list. Claim lives on the connection panel.
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun AuthContent(
     container: AppContainer,
     modifier: Modifier = Modifier,
-    onRequireLogin: (() -> Unit)? = null,
 ) {
     val c = LocalXColors.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val account by container.connections.account.collectAsState()
-    val bindings by container.connections.lanBindings.collectAsState()
-    val manualNodes by container.connections.manualNodes.collectAsState()
     val session by container.nodeManager.info.collectAsState()
 
-    var claimInput by remember { mutableStateOf("") }
-    var showClaim by remember { mutableStateOf(false) }
-    var claimBusy by remember { mutableStateOf(false) }
-    var forgetLan by remember { mutableStateOf<LanBinding?>(null) }
-    var deleteManual by remember { mutableStateOf<ManualNode?>(null) }
-    var addKeyOpen by remember { mutableStateOf(false) }
-    var addKeyName by remember { mutableStateOf("") }
-    var addKeyToken by remember { mutableStateOf("") }
-    var showAddKeyToken by remember { mutableStateOf(false) }
-    var addKeyBusy by remember { mutableStateOf(false) }
-    var addKeyError by remember { mutableStateOf<String?>(null) }
-    var createdKey by remember { mutableStateOf<CreatedNodeKey?>(null) }
-    var createdKeyCopied by remember { mutableStateOf(false) }
-    var createdKeyClaimBusy by remember { mutableStateOf(false) }
-    var createdKeyClaimed by remember { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
-
-    fun closeAddKeyDialog() {
-        if (addKeyBusy || createdKeyClaimBusy) return
-        addKeyOpen = false
-        addKeyName = ""
-        addKeyToken = ""
-        showAddKeyToken = false
-        addKeyError = null
-        createdKey = null
-        createdKeyCopied = false
-        createdKeyClaimed = false
-    }
-
-    fun openAddKeyDialog() {
-        if (session == null) {
-            showAppToast(context, "请先连接节点")
-            return
-        }
-        addKeyName = ""
-        addKeyToken = ""
-        showAddKeyToken = false
-        addKeyError = null
-        createdKey = null
-        createdKeyCopied = false
-        createdKeyClaimBusy = false
-        createdKeyClaimed = false
-        addKeyOpen = true
-    }
-
-    // Clear sensitive inputs/results on account, Server or node changes.
-    LaunchedEffect(account.user?.id, account.serverUrl, session?.generation) {
-        claimInput = ""
-        showClaim = false
-        claimBusy = false
-        addKeyOpen = false
-        addKeyName = ""
-        addKeyToken = ""
-        showAddKeyToken = false
-        addKeyBusy = false
-        addKeyError = null
-        createdKey = null
-        createdKeyCopied = false
-        createdKeyClaimBusy = false
-        createdKeyClaimed = false
-    }
-
+    val user = account.user
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
-        com.xgrass.chat.ui.components.NoticeBanner("节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。")
+        NoticeBanner("节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。")
         Spacer(Modifier.height(12.dp))
-        Text("账号与节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Text(account.serverUrl, color = c.muted, style = MaterialTheme.typography.bodySmall)
-        session?.let { Text("当前节点：${it.label}", color = c.muted, style = MaterialTheme.typography.bodySmall) }
-        Spacer(Modifier.height(6.dp))
-        if (account.user == null) {
-            Text(
-                "请先登录 Server 账号，再认领节点 Key。",
-                color = c.muted,
-                style = MaterialTheme.typography.bodySmall,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (onRequireLogin != null) {
-                    XButton("前往登录", onClick = onRequireLogin, primary = false)
-                    Spacer(Modifier.width(8.dp))
+        SettingsGroup {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Account", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                if (user != null) {
+                    Text(user.email, color = c.secondary, style = MaterialTheme.typography.bodySmall)
+                    Text(account.serverUrl, color = c.muted, style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("未登录 Server 账号；节点直连仍可管理本机节点 Key。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
                 }
-                XButton("添加 API Key", onClick = { openAddKeyDialog() }, primary = false)
-            }
-        } else {
-            Text(account.user!!.email, color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (account.serverReachable != null) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    if (account.serverReachable == true) "Server 可达" else "无法连接 Server",
-                    color = if (account.serverReachable == true) c.muted else c.danger,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            Text("节点 API Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
-            Spacer(Modifier.height(4.dp))
-            XTextField(
-                value = claimInput,
-                onValueChange = { claimInput = it },
-                placeholder = "xg_…",
-                password = true,
-                showPassword = showClaim,
-                enabled = !claimBusy,
-                modifier = Modifier.fillMaxWidth(),
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done,
-                trailing = {
-                    XInlineIconButton(
-                        icon = if (showClaim) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                        contentDescription = if (showClaim) "隐藏 Key" else "显示 Key",
-                        onClick = { showClaim = !showClaim },
-                        enabled = !claimBusy,
-                        visualSize = 36.dp,
-                        iconSize = 18.dp,
-                        tint = c.tertiary,
-                        touchSize = 48.dp,
-                    )
-                },
-            )
-            Spacer(Modifier.height(8.dp))
-            FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                XButton(
-                    text = if (claimBusy) "认领中…" else "认领",
-                    onClick = {
-                        if (claimBusy || claimInput.trim().isEmpty()) return@XButton
-                        claimBusy = true
-                        scope.launch {
-                            val err = container.connections.claimKey(claimInput)
-                            claimBusy = false
-                            if (err == null) {
-                                claimInput = ""
-                                showAppToast(context, "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。")
-                            } else {
-                                showAppToast(context, err)
-                            }
-                        }
-                    },
-                    enabled = !claimBusy && claimInput.isNotBlank(),
-                )
-                Spacer(Modifier.width(8.dp))
-                XButton(
-                    text = "添加 API Key",
-                    onClick = { openAddKeyDialog() },
-                    primary = false,
-                )
-                Spacer(Modifier.width(8.dp))
-                XButton(
-                    text = if (account.keysLoading) "刷新中…" else "刷新设备",
-                    onClick = { container.connections.refreshKeys() },
-                    primary = false,
-                    enabled = !account.keysLoading,
-                )
-            }
-            if (account.keysError != null) {
-                LaunchedEffect(account.keysError) {
-                    showAppToast(context, "获取节点失败：${account.keysError}")
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "获取节点失败",
-                        color = c.muted,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        "重试",
-                        color = c.blue,
-                        fontSize = 13.sp,
-                        modifier = Modifier.clickable { container.connections.refreshKeys() }.padding(8.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text("已认领节点", style = MaterialTheme.typography.bodySmall, color = c.muted)
-            Spacer(Modifier.height(4.dp))
-            if (account.keysLoading && account.keys.isEmpty()) {
-                Text("正在加载已认领节点…", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            } else if (account.keys.isEmpty()) {
-                Text("暂无已认领节点", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            } else {
-                Column(Modifier.fillMaxWidth()) {
-                    for (key in AccountDeviceSelector.dedupe(account.keys)) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(key.displayName, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(claimedKeyStatusText(key), color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
+                session?.let { Text("当前节点：${it.label}", color = c.muted, style = MaterialTheme.typography.bodySmall) }
             }
         }
-
-        Spacer(Modifier.height(18.dp))
-        Text("已保存直连凭据", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "仅保存在本机（Android Keystore 加密）；这里不展示原始 Key。忘记/删除只清除本机记录，不会撤销远端节点 Key。",
-            color = c.muted,
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Spacer(Modifier.height(8.dp))
-        if (bindings.isEmpty() && manualNodes.isEmpty()) {
-            Text("暂未保存直连设备", color = c.muted, style = MaterialTheme.typography.bodySmall)
-        } else {
-            for (binding in bindings) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                        .background(c.surface, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "${binding.name.ifBlank { binding.harnessId }} · …${binding.harnessId.takeLast(6)}",
-                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            when {
-                                binding.needsReentry -> "需要重新输入 API Key"
-                                binding.token.isNullOrBlank() -> "未保存 Key"
-                                binding.certPem.isNullOrBlank() -> "待确认信任"
-                                else -> "已保存 Key · ${binding.allRoutes().size} 个已验证地址"
-                            },
-                            color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        "忘记",
-                        color = c.danger,
-                        fontSize = 13.sp,
-                        modifier = Modifier.clickable { forgetLan = binding }.padding(8.dp),
-                    )
-                }
-            }
-            for (node in manualNodes) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                        .background(c.surface, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(node.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            node.origin.removePrefix("https://").removePrefix("http://"),
-                            color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        "删除",
-                        color = c.danger,
-                        fontSize = 13.sp,
-                        modifier = Modifier.clickable { deleteManual = node }.padding(8.dp),
-                    )
-                }
-            }
-        }
+        Spacer(Modifier.height(12.dp))
+        NodeKeysSection(container)
         Spacer(Modifier.height(24.dp))
     }
+}
 
-    forgetLan?.let { binding ->
-        ConfirmDialog(
-            title = "忘记「${binding.name.ifBlank { binding.harnessId }}」？",
-            text = "将删除本机保存的该设备局域网与手填直连关联及 API Key；若当前本地会话属于此设备会断开。不会撤销远端节点 Key，也不影响账号设备。",
-            confirmLabel = "忘记此设备",
-            danger = true,
-            onConfirm = {
-                container.connections.forgetLanDevice(binding.harnessId)
-                forgetLan = null
-            },
-            onDismiss = { forgetLan = null },
-        )
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun NodeKeysSection(container: AppContainer) {
+    val c = LocalXColors.current
+    val session by container.nodeManager.info.collectAsState()
+    val account by container.connections.account.collectAsState()
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var keys by remember { mutableStateOf<List<NodeKeyMeta>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var newName by remember { mutableStateOf("") }
+    var created by remember { mutableStateOf<CreatedNodeKey?>(null) }
+    var createdCopied by remember { mutableStateOf(false) }
+    var createBusy by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<NodeKeyMeta?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
+    var revokeTarget by remember { mutableStateOf<NodeKeyMeta?>(null) }
+
+    fun loadKeys() {
+        val connected = session
+        if (connected == null) {
+            keys = emptyList()
+            loading = false
+            return
+        }
+        val generation = connected.generation
+        loading = true
+        error = null
+        scope.launch {
+            val result = container.connections.listNodeKeys()
+            if (container.nodeManager.info.value?.generation != generation) return@launch
+            loading = false
+            result.fold(
+                onSuccess = { keys = it },
+                onFailure = { error = it.message ?: "无法读取节点 Key" },
+            )
+        }
     }
-    deleteManual?.let { node ->
-        ConfirmDialog(
-            title = "删除「${node.name}」？",
-            text = "只删除本机保存的手填节点记录，不会撤销远端节点 Key。",
-            confirmLabel = "删除",
-            danger = true,
-            onConfirm = {
-                scope.launch { container.connections.forgetManualNode(node) }
-                deleteManual = null
-            },
-            onDismiss = { deleteManual = null },
-        )
+
+    LaunchedEffect(session?.generation) {
+        created = null
+        createdCopied = false
+        newName = ""
+        notice = null
+        error = null
+        loadKeys()
     }
-    if (addKeyOpen) {
-        val created = createdKey
-        val addNameFocus = remember { FocusRequester() }
-        val addTokenFocus = remember { FocusRequester() }
-        XDialog(
-            title = if (created != null) "API Key 已创建" else "添加 API Key",
-            onDismiss = { closeAddKeyDialog() },
-        ) {
-            if (created == null) {
-                Text("名称", style = MaterialTheme.typography.bodySmall, color = c.muted)
-                Spacer(Modifier.height(4.dp))
-                XTextField(
-                    value = addKeyName,
-                    onValueChange = { addKeyName = it },
-                    placeholder = "新 key",
-                    enabled = !addKeyBusy,
-                    modifier = Modifier.fillMaxWidth(),
-                    imeAction = ImeAction.Next,
-                    onImeAction = { addTokenFocus.requestFocus() },
-                    focusRequester = addNameFocus,
-                )
-                Spacer(Modifier.height(10.dp))
-                Text("API Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
-                Spacer(Modifier.height(4.dp))
-                XTextField(
-                    value = addKeyToken,
-                    onValueChange = { addKeyToken = it },
-                    placeholder = "xg_… 留空则自动生成",
-                    password = true,
-                    showPassword = showAddKeyToken,
-                    enabled = !addKeyBusy,
-                    modifier = Modifier.fillMaxWidth(),
-                    keyboardType = KeyboardType.Password,
-                    imeAction = ImeAction.Done,
-                    focusRequester = addTokenFocus,
-                    trailing = {
-                        XInlineIconButton(
-                            icon = if (showAddKeyToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = if (showAddKeyToken) "隐藏 API Key" else "显示 API Key",
-                            onClick = { showAddKeyToken = !showAddKeyToken },
-                            enabled = !addKeyBusy,
-                            visualSize = 36.dp,
-                            iconSize = 18.dp,
-                            tint = c.tertiary,
-                            touchSize = 48.dp,
-                        )
-                    },
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "手填须以 xg_ 开头；关闭后原值只显示一次。",
-                    color = c.muted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                ErrorBanner(addKeyError, Modifier.padding(top = 8.dp))
-                Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    XButton(
-                        text = "取消",
-                        onClick = { closeAddKeyDialog() },
-                        primary = false,
-                        enabled = !addKeyBusy,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    XButton(
-                        text = if (addKeyBusy) "创建中…" else "创建",
-                        onClick = {
-                            if (addKeyBusy) return@XButton
-                            addKeyBusy = true
-                            addKeyError = null
-                            val startGeneration = container.nodeManager.currentGeneration()
-                            scope.launch {
-                                val result = container.connections.createNodeKey(addKeyName, addKeyToken)
-                                addKeyBusy = false
-                                if (container.nodeManager.currentGeneration() != startGeneration) return@launch
-                                result.fold(
-                                    onSuccess = { newKey ->
-                                        createdKey = newKey
-                                        addKeyName = ""
-                                        addKeyToken = ""
-                                        showAddKeyToken = false
-                                        createdKeyCopied = false
-                                        createdKeyClaimed = false
-                                        showAppToast(context, "已创建 API Key；原值只显示这一次，请立即复制保存。")
-                                    },
-                                    onFailure = { addKeyError = it.message ?: "创建失败" },
-                                )
-                            }
-                        },
-                        enabled = !addKeyBusy,
-                    )
+
+    if (notice != null) NoticeBanner(notice)
+    if (error != null) ErrorBanner(error)
+    if (session == null) {
+        XNoticeBanner("连接节点后可查看与管理节点 API Key。", tone = NoticeTone.Warn)
+        return
+    }
+    XGroupTitle("创建节点 API Key")
+    SettingsGroup {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val shown = created
+            if (shown != null) {
+                Text("已创建「${shown.name}」，请立即复制保存；关闭后不再显示。", color = c.amber, style = MaterialTheme.typography.bodySmall)
+                SelectionContainer {
+                    Text(shown.token, color = c.text, style = MaterialTheme.typography.bodySmall)
                 }
-            } else {
-                Text(created.name, color = c.muted, style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(6.dp))
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(c.surface, RoundedCornerShape(10.dp))
-                        .padding(10.dp),
-                ) {
-                    SelectionContainer {
-                        Text(created.token, color = c.text, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "请立即复制保存；关闭后无法再次查看原值。",
-                    color = c.muted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                ErrorBanner(addKeyError, Modifier.padding(top = 8.dp))
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     XButton(
-                        text = if (createdKeyCopied) "已复制" else "复制",
+                        text = if (createdCopied) "已复制" else "复制",
                         onClick = {
-                            clipboard.setText(AnnotatedString(created.token))
-                            createdKeyCopied = true
-                            showAppToast(context, "已复制 API Key")
+                            clipboard.setText(AnnotatedString(shown.token))
+                            createdCopied = true
                         },
                         primary = false,
-                        enabled = !addKeyBusy,
                     )
                     if (account.user != null) {
-                        Spacer(Modifier.width(8.dp))
                         XButton(
-                            text = when {
-                                createdKeyClaimed -> "已认领"
-                                createdKeyClaimBusy -> "认领中…"
-                                else -> "认领此 Key"
-                            },
+                            text = "认领到账号",
                             onClick = {
-                                if (createdKeyClaimBusy || createdKeyClaimed) return@XButton
-                                createdKeyClaimBusy = true
-                                addKeyError = null
-                                val startGeneration = container.nodeManager.currentGeneration()
                                 scope.launch {
-                                    val err = container.connections.claimKey(created.token)
-                                    createdKeyClaimBusy = false
-                                    if (container.nodeManager.currentGeneration() != startGeneration) return@launch
+                                    val err = container.connections.claimKey(shown.token)
                                     if (err == null) {
-                                        createdKeyClaimed = true
-                                        showAppToast(context, "认领成功，账号设备列表已刷新；当前聊天连接不会被自动切换。")
+                                        notice = "已认领到账号"
+                                        created = null
                                     } else {
-                                        addKeyError = err
+                                        error = err
                                     }
                                 }
                             },
                             primary = false,
-                            enabled = !createdKeyClaimBusy && !createdKeyClaimed && !addKeyBusy,
                         )
                     }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     XButton(
-                        text = "完成",
-                        onClick = { closeAddKeyDialog() },
-                        enabled = !addKeyBusy && !createdKeyClaimBusy,
+                        text = "我已保存，关闭展示",
+                        onClick = { created = null; createdCopied = false },
+                        primary = false,
                     )
                 }
+            } else {
+                XTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    placeholder = "密钥名称（例如 Android）",
+                    enabled = !createBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    imeAction = ImeAction.Done,
+                )
+                XButton(
+                    text = if (createBusy) "创建中…" else "创建 API Key",
+                    onClick = {
+                        if (createBusy) return@XButton
+                        createBusy = true
+                        error = null
+                        val generation = session?.generation
+                        scope.launch {
+                            val result = container.connections.createManagedNodeKey(newName)
+                            createBusy = false
+                            if (container.nodeManager.info.value?.generation != generation) return@launch
+                            result.fold(
+                                onSuccess = {
+                                    created = it
+                                    createdCopied = false
+                                    newName = ""
+                                    loadKeys()
+                                },
+                                onFailure = { error = it.message ?: "创建失败" },
+                            )
+                        }
+                    },
+                    enabled = !createBusy && newName.trim().isNotEmpty(),
+                )
             }
         }
+    }
+    Spacer(Modifier.height(8.dp))
+    XGroupTitle("节点 Key 列表")
+    if (loading) {
+        Text("读取节点 Key…", color = c.muted, style = MaterialTheme.typography.bodySmall)
+    } else if (keys.isEmpty()) {
+        SettingsGroup {
+            Text(
+                "暂无节点 Key 或无法读取列表。",
+                color = c.muted,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(14.dp),
+            )
+        }
+    } else {
+        SettingsGroup {
+            keys.forEachIndexed { index, key ->
+                if (index > 0) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
+                }
+                SettingsRow(
+                    title = key.name,
+                    subtitle = buildString {
+                        append(key.id)
+                        if (key.default) append(" · 默认")
+                        if (key.revoked) append(" · 已撤销")
+                    },
+                    trailing = if (key.revoked) null else {
+                        {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    "重命名",
+                                    color = c.blue,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.clickable {
+                                        renameTarget = key
+                                        renameDraft = key.name
+                                    }.padding(8.dp),
+                                )
+                                Text(
+                                    "撤销",
+                                    color = c.danger,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.clickable { revokeTarget = key }.padding(8.dp),
+                                )
+                            }
+                        }
+                    },
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Text(
+        "本机只保存连接所用的 Key；列表中的元数据不会返回明文令牌。忘记本机记录不会撤销远端节点 Key。",
+        color = c.muted,
+        style = MaterialTheme.typography.bodySmall,
+    )
+    renameTarget?.let { target ->
+        XDialog(title = "重命名节点 Key", onDismiss = { renameTarget = null }) {
+            XTextField(
+                value = renameDraft,
+                onValueChange = { renameDraft = it },
+                placeholder = "新名称",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                XButton("取消", onClick = { renameTarget = null }, primary = false)
+                Spacer(Modifier.width(8.dp))
+                XButton(
+                    "保存",
+                    onClick = {
+                        val id = target.id
+                        val name = renameDraft
+                        renameTarget = null
+                        scope.launch {
+                            val result = container.connections.renameNodeKey(id, name)
+                            result.fold(
+                                onSuccess = { notice = "已重命名"; loadKeys() },
+                                onFailure = { error = it.message ?: "重命名失败" },
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+    revokeTarget?.let { target ->
+        ConfirmDialog(
+            title = "撤销该节点 Key？",
+            text = "撤销后使用该 Key 的其他客户端会立即失效。",
+            confirmLabel = "撤销 Key",
+            danger = true,
+            onConfirm = {
+                val id = target.id
+                revokeTarget = null
+                scope.launch {
+                    val result = container.connections.revokeNodeKey(id)
+                    result.fold(
+                        onSuccess = { notice = "已撤销节点 Key"; loadKeys() },
+                        onFailure = { error = it.message ?: "撤销失败" },
+                    )
+                }
+            },
+            onDismiss = { revokeTarget = null },
+        )
     }
 }
 

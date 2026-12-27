@@ -2,6 +2,7 @@ package com.xgrass.chat.domain
 
 import com.xgrass.chat.data.ErrorSource
 import com.xgrass.chat.data.HarnessError
+import com.xgrass.chat.data.RequestPhase
 import com.xgrass.chat.data.KEY_LAST_CONNECTION
 import com.xgrass.chat.data.LanBinding
 import com.xgrass.chat.data.LastConnection
@@ -82,5 +83,28 @@ class ConnectionPolicyTest {
         assertFalse(HarnessError("bad pin", network = true, certificate = true, source = ErrorSource.TLS).isUnreachable())
         assertFalse(HarnessError("bad id", code = "identity_mismatch").isUnreachable())
         assertFalse(HarnessError("offline", network = true, status = 401, code = "network_error", source = ErrorSource.NETWORK).isUnreachable())
+    }
+
+    @Test fun relayFallbackAllowsTlsOrAuthPhaseNetworkWithoutHttpStatus() {
+        assertTrue(
+            HarnessError("timeout", network = true, code = "network_error", source = ErrorSource.NETWORK, phase = RequestPhase.TLS)
+                .isFallbackEligible(),
+        )
+        assertTrue(
+            HarnessError("auth timeout", network = true, code = "network_error", source = ErrorSource.NETWORK, phase = RequestPhase.AUTH)
+                .isFallbackEligible(),
+        )
+        assertTrue(
+            HarnessError("tls handshake", phase = RequestPhase.TLS).isFallbackEligible(),
+        )
+        assertFalse(
+            HarnessError("bad pin", network = true, certificate = true, source = ErrorSource.TLS, phase = RequestPhase.TLS)
+                .isFallbackEligible(),
+        )
+        assertFalse(HarnessError("bad id", code = "identity_mismatch", phase = RequestPhase.AUTH).isFallbackEligible())
+        assertFalse(
+            HarnessError("offline", network = true, status = 401, code = "network_error", source = ErrorSource.NETWORK)
+                .isFallbackEligible(),
+        )
     }
 }
