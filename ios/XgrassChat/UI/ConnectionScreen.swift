@@ -31,7 +31,6 @@ struct ConnectionScreen: View {
                     nodeManager: nodeManager,
                     backLabel: connections.account == nil ? "返回登录" : "返回",
                     onBack: { route = .home },
-                    onOpenAuth: { authReturn = .other; route = .auth },
                     onAddManual: { editingManual = nil; showManualForm = true },
                     onEditManual: { editingManual = $0; showManualForm = true },
                     onDeleteManual: { manualToDelete = $0 },
@@ -490,24 +489,13 @@ private struct AccountDevicesView: View {
                 }
 
                 Spacer().frame(height: 14)
-                HStack {
-                    Button(action: onOther) {
-                        Text("其他连接方式")
-                            .font(.system(size: 13 * scale))
-                            .foregroundStyle(c.muted)
-                            .underline()
-                            .padding(.vertical, 8).padding(.horizontal, 4)
-                    }.buttonStyle(.plain)
-                    Spacer()
-                    Button(action: onAuth) {
-                        HStack(spacing: 2) {
-                            Text("设置").font(.system(size: 13 * scale)).foregroundStyle(c.secondary).underline()
-                            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(c.tertiary)
-                            Text("鉴权").font(.system(size: 13 * scale)).foregroundStyle(c.secondary).underline()
-                        }
-                        .padding(.horizontal, 4).frame(minHeight: 48)
-                    }.buttonStyle(.plain)
-                }
+                Button(action: onOther) {
+                    Text("其他连接方式")
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.muted)
+                        .underline()
+                        .padding(.vertical, 8).padding(.horizontal, 4)
+                }.buttonStyle(.plain)
             }
         }
         .onAppear {
@@ -643,7 +631,6 @@ private struct OtherConnectionsView: View {
     @ObservedObject var nodeManager: NodeSessionManager
     var backLabel: String
     var onBack: () -> Void
-    var onOpenAuth: () -> Void
     var onAddManual: () -> Void
     var onEditManual: (ManualNode) -> Void
     var onDeleteManual: (ManualNode) -> Void
@@ -718,18 +705,6 @@ private struct OtherConnectionsView: View {
                     }
                 }
 
-                Spacer().frame(height: 16)
-                Button(action: onOpenAuth) {
-                    HStack(spacing: 2) {
-                        Text("设置").font(.system(size: 14 * scale, weight: .semibold))
-                        Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
-                        Text("鉴权").font(.system(size: 14 * scale, weight: .semibold))
-                    }
-                    .foregroundStyle(c.text)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .overlay(RoundedRectangle(cornerRadius: UiRadius.sm, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
             }
         }
         .onAppear { connections.startLanScan() }

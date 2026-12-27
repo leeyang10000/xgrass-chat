@@ -1689,11 +1689,6 @@ export function ConnectionPanel({
           </ul>
         </section>
       </div>
-      <footer className="connection-other-foot">
-        <button type="button" className="connection-link" onClick={onOpenAuth}>
-          <KeyRound size={14} /> {L("设置 → 鉴权", "Settings → Auth")}
-        </button>
-      </footer>
     </div>
   );
 
@@ -2260,9 +2255,6 @@ export function ConnectionPanel({
         <div className="connection-row connection-account-foot">
           <button type="button" className="connection-link" onClick={() => session.showOtherConnections(true)}>
             {L("其他连接方式", "Other connection ways")}
-          </button>
-          <button type="button" className="connection-link" onClick={onOpenAuth}>
-            <KeyRound size={14} /> {L("设置 → 鉴权", "Settings → Auth")}
           </button>
         </div>
       </div>
