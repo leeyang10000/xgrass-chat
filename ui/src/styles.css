@@ -5681,11 +5681,20 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   touch-action: none;
 }
 
+.image-lightbox-frame {
+  position: relative;
+  flex: none;
+  overflow: visible;
+  pointer-events: none;
+}
+
 .image-lightbox-image {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   display: block;
-  /* Width/height come from the source bitmap × zoom so WebKit resamples the
-     original pixels. `transform: scale` + `will-change` would freeze a
-     already-fitted compositor layer and look soft at every resolution. */
+  /* Painted at source CSS pixels; wheel zoom is a GPU scale of that layer
+     so it follows the gesture instead of reflowing width/height every tick. */
   max-width: none;
   max-height: none;
   object-fit: fill;
@@ -5693,7 +5702,9 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   background: var(--bg-soft);
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.35);
   transform-origin: center center;
+  will-change: transform;
   image-rendering: auto;
+  pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
   cursor: grab;

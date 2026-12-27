@@ -8,14 +8,15 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
-import { fittedImageSize, stageContentSize } from "../lib/imageLightbox";
+import {
+  cssPixelSize,
+  fittedImageSize,
+  stageContentSize,
+  zoomFromWheelDelta,
+} from "../lib/imageLightbox";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 4;
-/** Each wheel notch multiplies the zoom by this factor. */
-const WHEEL_FACTOR = 1.15;
 /** Hold this long and the image arms for panning even without movement. */
 const LONG_PRESS_MS = 350;
 /** Movement beyond this many pixels starts panning immediately. */
@@ -43,17 +44,13 @@ type Pan = {
   baseY: number;
 };
 
-function clampZoom(value: number): number {
-  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(value * 100) / 100));
-}
-
 /**
  * Full-screen image preview matching the harness chat lightbox — a dimmed
  * backdrop with a contained, rounded image and a circular close button.
- * Wheel zooms between 0.5× and 4× by changing the image's layout size so
- * the engine resamples from the source pixels; dragging (or holding ~350ms)
- * pans with a translate. Esc, the backdrop, and the close button all dismiss
- * it, and focus returns to the opener on unmount.
+ * Wheel zooms between 0.5× and 4× with a GPU scale of the source-sized
+ * bitmap so motion follows the trackpad; dragging (or holding ~350ms) pans.
+ * Esc, the backdrop, and the close button all dismiss it, and focus returns
+ * to the opener on unmount.
  */
 export function ImageLightbox({
   src,
@@ -81,13 +78,15 @@ export function ImageLightbox({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const size = useMemo(
-    () =>
-      natural
-        ? fittedImageSize(natural.w, natural.h, stage.w, stage.h, view.zoom)
-        : null,
-    [natural, stage, view.zoom],
-  );
+  const dpr =
+    typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+  const css = natural ? cssPixelSize(natural.w, natural.h, dpr) : null;
+  const frame = useMemo(() => {
+    const size = natural ? cssPixelSize(natural.w, natural.h, dpr) : null;
+    return size ? fittedImageSize(size.width, size.height, stage.w, stage.h, 1) : null;
+  }, [dpr, natural, stage.h, stage.w]);
+  const fitScale = css && frame ? frame.width / css.width : 1;
+  const visualScale = fitScale * view.zoom;
 
   const readNatural = () => {
     const img = imageRef.current;
@@ -171,9 +170,7 @@ export function ImageLightbox({
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       const current = viewRef.current;
-      const next = clampZoom(
-        event.deltaY < 0 ? current.zoom * WHEEL_FACTOR : current.zoom / WHEEL_FACTOR,
-      );
+      const next = zoomFromWheelDelta(current.zoom, event.deltaY, event.deltaMode);
       if (next === current.zoom) return;
       // Keep the point under the cursor still while the scale changes.
       const rect = stage.getBoundingClientRect();
@@ -293,21 +290,34 @@ export function ImageLightbox({
         onPointerUp={endPress}
         onPointerCancel={endPress}
       >
-        <img
-          ref={imageRef}
-          className="image-lightbox-image"
-          src={src}
-          alt={alt}
-          draggable={false}
+        <div
+          className="image-lightbox-frame"
           style={{
-            width: size ? `${size.width}px` : undefined,
-            height: size ? `${size.height}px` : undefined,
-            visibility: size ? "visible" : "hidden",
+            width: frame ? `${frame.width}px` : undefined,
+            height: frame ? `${frame.height}px` : undefined,
+            visibility: frame && css ? "visible" : "hidden",
             transform: `translate3d(${view.x}px, ${view.y}px, 0)`,
           }}
-          onLoad={readNatural}
-          onDragStart={(event) => event.preventDefault()}
-        />
+        >
+          <img
+            ref={imageRef}
+            className="image-lightbox-image"
+            src={src}
+            alt={alt}
+            draggable={false}
+            style={
+              css
+                ? {
+                    width: `${css.width}px`,
+                    height: `${css.height}px`,
+                    transform: `translate(-50%, -50%) scale(${visualScale})`,
+                  }
+                : undefined
+            }
+            onLoad={readNatural}
+            onDragStart={(event) => event.preventDefault()}
+          />
+        </div>
       </div>
       <button
         ref={closeRef}
