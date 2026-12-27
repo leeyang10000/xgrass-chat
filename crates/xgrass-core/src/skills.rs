@@ -41,40 +41,10 @@ pub fn load(config: &Config) -> SkillCatalog {
 
 /// Resolve the bundled `built-in-skills/` directory: `XGRASS_BUILTIN_SKILLS`
 /// → `exe/resources/built-in-skills` → macOS `Contents/Resources/built-in-skills`
-/// → repo `built-in-skills/` in dev builds.
+/// → repo `built-in-skills/` in dev builds. Cargo `target/` snapshots are
+/// ignored when the repo tree exists.
 pub fn builtin_skills_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("XGRASS_BUILTIN_SKILLS") {
-        if !value.is_empty() {
-            let path = PathBuf::from(value);
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("resources").join("built-in-skills"),
-                dir.join("built-in-skills"),
-            ] {
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let candidate = dir.join("..").join("Resources").join("built-in-skills");
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("built-in-skills");
-    dev.is_dir().then_some(dev)
+    crate::config::resolve_bundled_dir("XGRASS_BUILTIN_SKILLS", "built-in-skills")
 }
 
 /// Load bundled host skills directly from disk without copying them into

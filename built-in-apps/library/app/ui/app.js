@@ -2,7 +2,8 @@
   "use strict";
 
   var Lib = window.LibraryLib;
-  var lang = (navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en";
+  var Theme = window.XgrassTheme || null;
+  var lang = Theme ? Theme.initialLocale() : ((navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
   var TEXT = {
     zh: {
       title: "资料库",
@@ -648,7 +649,26 @@
     } catch (error) { /* ignore */ }
   }
 
+  // Re-render every visible string after the host locale changes (live, no reload).
+  function relocalize() {
+    applyLabels();
+    renderList();
+    if (state.preview) renderPreview();
+  }
+
+  // Follow host locale / theme / palette / font size live (read-only).
+  function startTheme() {
+    if (!Theme) return;
+    Theme.onChange(function (view) {
+      if (view.locale === lang) return;
+      lang = view.locale;
+      relocalize();
+    });
+    Theme.start();
+  }
+
   function init() {
+    startTheme();
     applyLabels();
     setupNativeBridge();
     wireScroll();

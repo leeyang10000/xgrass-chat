@@ -405,6 +405,90 @@ fn absolute_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Workspace checkout of a bundled resource (`built-in-apps`, `built-in-skills`).
+fn workspace_bundled_dir(dir_name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join(dir_name)
+}
+
+/// Cargo writes Tauri bundle resources next to the debug/release binary once
+/// and does not refresh them when only those files change. Prefer the live
+/// workspace tree over any such snapshot.
+pub(crate) fn is_cargo_target_output(path: &Path) -> bool {
+    let parts: Vec<String> = path
+        .iter()
+        .map(|component| component.to_string_lossy().into_owned())
+        .collect();
+    for index in 0..parts.len() {
+        if parts[index] != "target" {
+            continue;
+        }
+        let rest = &parts[index + 1..];
+        if rest
+            .first()
+            .is_some_and(|part| matches!(part.as_str(), "debug" | "release"))
+        {
+            return true;
+        }
+        if rest.len() >= 2
+            && rest[0].contains('-')
+            && matches!(rest[1].as_str(), "debug" | "release")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a bundled resource directory:
+/// explicit env → packaged `exe/resources` / macOS `Contents/Resources` →
+/// workspace checkout → leftover `exe/<name>` sibling.
+///
+/// When the workspace tree exists, cargo `target/{debug,release}` snapshots
+/// (including an `XGRASS_BUILTIN_*` override that points at one) are ignored
+/// so a newer checkout version seeds `$XGRASS_HOME` on the next start.
+pub(crate) fn resolve_bundled_dir(env_name: &str, dir_name: &str) -> Option<PathBuf> {
+    let workspace = workspace_bundled_dir(dir_name);
+    let skip_stale = |candidate: &Path| workspace.is_dir() && is_cargo_target_output(candidate);
+    if let Some(value) = std::env::var_os(env_name) {
+        if !value.is_empty() {
+            let path = PathBuf::from(value);
+            if path.is_dir() && !skip_stale(&path) {
+                return Some(path);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let packaged = dir.join("resources").join(dir_name);
+            if packaged.is_dir() && !skip_stale(&packaged) {
+                return Some(packaged);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let candidate = dir.join("..").join("Resources").join(dir_name);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if workspace.is_dir() {
+        return Some(workspace);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(dir_name);
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_thinking(value: &str) -> Option<ThinkingLevel> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "none" | "false" | "0" => Some(ThinkingLevel::Off),
@@ -498,5 +582,35 @@ mod tests {
         assert_eq!(config.uploads_dir(), dir.join(".xgrass-chat/uploads"));
         assert!(config.default_workdir().ends_with("workspace"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_target_output_detects_tauri_resource_snapshots() {
+        assert!(is_cargo_target_output(Path::new(
+            "/repo/target/debug/built-in-apps"
+        )));
+        assert!(is_cargo_target_output(Path::new(
+            "/repo/target/release/built-in-skills"
+        )));
+        assert!(is_cargo_target_output(Path::new(
+            "/repo/target/aarch64-apple-darwin/debug/built-in-apps"
+        )));
+        assert!(is_cargo_target_output(
+            Path::new("C:")
+                .join("repo")
+                .join("target")
+                .join("debug")
+                .join("built-in-apps")
+                .as_path()
+        ));
+        assert!(!is_cargo_target_output(Path::new(
+            "/repo/built-in-apps"
+        )));
+        assert!(!is_cargo_target_output(Path::new(
+            "/app/built-in-apps"
+        )));
+        assert!(!is_cargo_target_output(Path::new(
+            "/Applications/xgrass-chat.app/Contents/Resources/built-in-apps"
+        )));
     }
 }

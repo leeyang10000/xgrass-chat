@@ -1,7 +1,7 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Built-in read-only Tasks: task list, board and mind map with live status, current step, checklists and delivery counts. Workers can only ask the host to focus a task.",
   "i18n": {
     "zh": {

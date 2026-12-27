@@ -1,7 +1,7 @@
 {
   "id": "library",
   "name": "Library",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Built-in Library: read-only delivered files for the current workspace, with source task, delivery history and previews.",
   "i18n": {
     "zh": {

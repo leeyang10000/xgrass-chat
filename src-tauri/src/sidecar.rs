@@ -593,23 +593,42 @@ pub fn resolve_sidecar_binary(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn apply_resource_env(app: &AppHandle, command: &mut Command) {
-    let Ok(resource_dir) = app.path().resource_dir() else {
-        return;
-    };
     for (env_name, dir_name) in [
         ("XGRASS_BUILTIN_APPS", "built-in-apps"),
         ("XGRASS_BUILTIN_SKILLS", "built-in-skills"),
     ] {
-        for candidate in [
-            resource_dir.join(dir_name),
-            resource_dir.join("resources").join(dir_name),
-        ] {
-            if candidate.is_dir() {
-                command.env(env_name, candidate);
-                break;
-            }
+        if std::env::var_os(env_name).is_some_and(|value| !value.is_empty()) {
+            continue;
+        }
+        if let Some(path) = resolve_sidecar_resource_dir(app, dir_name) {
+            command.env(env_name, path);
         }
     }
+}
+
+/// Dev builds read the live workspace trees so a bumped built-in app version
+/// seeds `$XGRASS_HOME` on the next sidecar start. Packaged builds use the
+/// bundled copy next to the binary.
+fn resolve_sidecar_resource_dir(app: &AppHandle, dir_name: &str) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(dir_name);
+        if workspace.is_dir() {
+            return Some(workspace);
+        }
+    }
+    let resource_dir = app.path().resource_dir().ok()?;
+    for candidate in [
+        resource_dir.join(dir_name),
+        resource_dir.join("resources").join(dir_name),
+    ] {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]

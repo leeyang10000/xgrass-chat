@@ -3,6 +3,7 @@
 
   var TerminalPaths = window.XgrassTerminalPaths;
   var TerminalGeometry = window.XgrassTerminalGeometry || null;
+  var Theme = window.XgrassTheme || null;
   var appRoot =
     TerminalPaths && typeof TerminalPaths.appBasePath === "function"
       ? TerminalPaths.appBasePath(window.location.pathname)
@@ -140,78 +141,54 @@
     return out;
   }
 
-  var lightBorder = "rgba(31, 35, 40, 0.16)";
-  var darkBorder = "rgba(241, 242, 244, 0.18)";
-  var lightSelection = "rgba(56, 139, 253, 0.22)";
-  var darkSelection = "rgba(56, 139, 253, 0.35)";
-  // Explicit light/dark skins for each host palette preset.
-  var PALETTES = {
-    neutral: {
-      light: Object.assign(
-        skin("#ffffff", "#1f2328", "#333333", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#1b1d21", "#f1f2f4", "#f1f2f4", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-    warm: {
-      light: Object.assign(
-        skin("#fffcf4", "#3d2f22", "#7a5330", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#221b15", "#eee3d2", "#eee3d2", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-    forest: {
-      light: Object.assign(
-        skin("#fbfdf8", "#1e2b20", "#3f6b47", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#171f18", "#cfe5d1", "#cfe5d1", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-    ocean: {
-      light: Object.assign(
-        skin("#fafdfe", "#17313a", "#2f6473", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#131e23", "#c6e4ef", "#c6e4ef", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-    dusk: {
-      light: Object.assign(
-        skin("#fdf9fb", "#3a2632", "#7c4a62", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#211a20", "#ecd6e9", "#ecd6e9", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-    graphite: {
-      light: Object.assign(
-        skin("#fafbfc", "#222a35", "#3c4658", lightSelection, LIGHT_ANSI),
-        { border: lightBorder }
-      ),
-      dark: Object.assign(
-        skin("#171b20", "#ecf1f5", "#ecf1f5", darkSelection, DARK_ANSI),
-        { border: darkBorder }
-      ),
-    },
-  };
-  var ALLOWED_FONT_SIZES = [12, 13, 14, 15, 16, 18];
+  // xterm cannot take CSS variables, so read the resolved xgrass tokens (theme.css)
+  // off the root element. Palette, light/dark and the host canvas stay the single
+  // source of truth; only the ANSI colours are terminal-specific.
+  function cssToken(name, fallback) {
+    var value = "";
+    try {
+      value = window
+        .getComputedStyle(document.documentElement)
+        .getPropertyValue(name);
+    } catch (error) {
+      value = "";
+    }
+    value = value ? value.trim() : "";
+    return value || fallback;
+  }
 
-  var currentSkin = PALETTES.neutral.dark;
+  function withAlpha(color, alpha) {
+    var hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color);
+    if (!hex) return color;
+    var digits = hex[1];
+    if (digits.length === 3) {
+      digits = digits.charAt(0) + digits.charAt(0) + digits.charAt(1) +
+        digits.charAt(1) + digits.charAt(2) + digits.charAt(2);
+    }
+    var r = parseInt(digits.slice(0, 2), 16);
+    var g = parseInt(digits.slice(2, 4), 16);
+    var b = parseInt(digits.slice(4, 6), 16);
+    return "rgba(" + r + ", " + g + ", " + b + ", " + alpha + ")";
+  }
+
+  function skinFromTheme(view) {
+    var dark = !view || view.colorScheme !== "light";
+    var bg = cssToken("--surface", dark ? "#202124" : "#ffffff");
+    var fg = cssToken("--text", dark ? "#f4f5f7" : "#0f1115");
+    var accent = cssToken("--blue", dark ? "#7aaaff" : "#4176e6");
+    var out = skin(
+      bg,
+      fg,
+      accent,
+      withAlpha(accent, dark ? 0.35 : 0.24),
+      dark ? DARK_ANSI : LIGHT_ANSI
+    );
+    out.border = cssToken("--border", fg);
+    return out;
+  }
+
+  var currentSkin = skinFromTheme(Theme ? Theme.get() : null);
   var hostSettings = null;
-  var settingsSource = null;
   var ptyAccess = "";
   try {
     ptyAccess =
@@ -1510,71 +1487,16 @@
     });
   }
 
-  function applyHostSettings(raw) {
-    if (!raw || typeof raw !== "object") return;
-    var locale = raw.locale === "en" ? "en" : "zh";
-    var theme =
-      raw.theme === "light" || raw.theme === "dark" ? raw.theme : "system";
-    var palette = Object.prototype.hasOwnProperty.call(PALETTES, raw.palette)
-      ? raw.palette
-      : "neutral";
-    var requestedSize = Number(raw.fontSize);
-    var fontSize =
-      ALLOWED_FONT_SIZES.indexOf(requestedSize) !== -1 ? requestedSize : 14;
-    var scheme;
-    if (theme === "system") {
-      if (window.matchMedia) {
-        scheme = window.matchMedia("(prefers-color-scheme: dark)").matches
-          ? "dark"
-          : "light";
-      } else {
-        scheme = raw.colorScheme === "dark" ? "dark" : "light";
-      }
-    } else {
-      scheme = theme;
-    }
-    hostSettings = {
-      locale: locale,
-      theme: theme,
-      palette: palette,
-      fontSize: fontSize,
-      workdir: typeof raw.workdir === "string" ? raw.workdir : "",
-      colorScheme: scheme,
-    };
-
-    var paletteSkins = PALETTES[palette] || PALETTES.neutral;
-    var current = paletteSkins[scheme] || paletteSkins.dark;
+  // `view` is the validated XgrassTheme snapshot (locale, theme, palette, fontSize,
+  // colorScheme). theme.js has already updated <html> (dark class, data-palette, tokens);
+  // this re-themes xterm and re-renders localized chrome.
+  function applyHostSettings(view) {
+    if (!view || typeof view !== "object") return;
+    hostSettings = view;
+    var current = skinFromTheme(view);
     currentSkin = current;
-    var root = document.documentElement;
-    root.dataset.theme = scheme;
-    root.dataset.palette = palette;
-    root.style.colorScheme = scheme;
-    root.style.setProperty("--term-bg", current.background);
-    root.style.setProperty("--term-fg", current.foreground);
-    root.style.setProperty("--term-status-bg", current.background);
-    root.style.setProperty("--term-border", current.border);
-    root.style.setProperty(
-      "--term-button-bg",
-      scheme === "dark" ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)"
-    );
-    root.style.setProperty(
-      "--term-button-hover",
-      scheme === "dark" ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)"
-    );
-    root.style.setProperty(
-      "--term-tabbar-bg",
-      scheme === "dark" ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.02)"
-    );
-    root.style.setProperty(
-      "--term-tab-active",
-      scheme === "dark" ? "rgba(255,255,255,0.10)" : "rgba(0,0,0,0.07)"
-    );
-    root.style.setProperty(
-      "--term-tab-hover",
-      scheme === "dark" ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.04)"
-    );
+    var fontSize = view.fontSize;
 
-    document.documentElement.lang = locale === "en" ? "en" : "zh-CN";
     document.title = messages().title;
     reconnectButton.textContent = messages().reconnect;
     for (var h = 0; h < sessions.length; h += 1) {
@@ -1602,28 +1524,15 @@
   }
 
   function connectHostSettings() {
-    if (!appRoot) return;
-    var base = appBasePath();
-    fetch(base + "/host/settings", { cache: "no-store" })
-      .then(function (response) {
-        return response.ok ? response.json() : null;
-      })
-      .then(function (view) {
-        if (view) applyHostSettings(view);
-      })
-      .catch(function () {
-        // SSE will deliver the current snapshot when available.
-      });
-    if (typeof EventSource !== "undefined") {
-      settingsSource = new EventSource(base + "/host/settings/events");
-      settingsSource.addEventListener("settings", function (event) {
-        try {
-          applyHostSettings(JSON.parse(event.data));
-        } catch (error) {
-          // Ignore malformed frames; keep the last snapshot.
-        }
-      });
-    }
+    if (!Theme) return;
+    applyHostSettings(Theme.get());
+    Theme.onChange(function (view) {
+      applyHostSettings(view);
+    });
+    // The terminal path helper already resolved the app root (including relay
+    // node roots); theme.js fetches /host/settings and subscribes to
+    // /host/settings/events from it, and follows the OS scheme for theme=system.
+    if (appRoot) Theme.start({ base: appRoot });
   }
 
   newTabButton.addEventListener("click", function () {
@@ -1696,20 +1605,6 @@
   document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("pagehide", removeViewportListeners);
 
-  if (window.matchMedia) {
-    var darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    var onSchemeChange = function () {
-      if (hostSettings && hostSettings.theme === "system") {
-        applyHostSettings(hostSettings);
-      }
-    };
-    if (darkQuery.addEventListener) {
-      darkQuery.addEventListener("change", onSchemeChange);
-    } else if (darkQuery.addListener) {
-      darkQuery.addListener(onSchemeChange);
-    }
-  }
-
   window.addEventListener("beforeunload", function () {
     removeViewportListeners();
     if (refreshTimer) {
@@ -1748,13 +1643,6 @@
           // ignore
         }
         session.term = null;
-      }
-    }
-    if (settingsSource) {
-      try {
-        settingsSource.close();
-      } catch (error) {
-        // ignore
       }
     }
     if (activitySource) {

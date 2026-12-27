@@ -111,11 +111,17 @@ test("terminal UI uses the production path helpers for every app-scoped endpoint
   assert.ok(app.includes("TerminalPaths.appBasePath"));
   assert.ok(app.includes("TerminalPaths.ptyAccessQuery"));
   assert.ok(app.includes("TerminalPaths.ptyUrl"));
+  // Host appearance now comes from the shared theme layer, which owns the
+  // settings endpoints; the terminal hands it the already-resolved app root.
+  const theme = readFileSync(new URL("./theme.js", import.meta.url), "utf8");
+  assert.ok(html.indexOf('src="theme.js"') !== -1);
+  assert.ok(html.indexOf('src="theme.js"') < html.indexOf('src="app.js"'));
+  assert.ok(theme.includes('"/host/settings"'));
+  assert.ok(theme.includes('"/host/settings/events"'));
+  assert.ok(app.includes("Theme.start({ base: appRoot })"));
   assert.ok(!app.includes('return "/apps/release/terminal"'));
   assert.ok(!app.includes("window.location.pathname.split"));
   for (const endpoint of [
-    '"/host/settings"',
-    '"/host/settings/events"',
     '"/host/activity/events"',
     '"/pty/sessions?view=all"',
     '"/pty/sessions"',

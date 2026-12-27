@@ -2,7 +2,8 @@
   "use strict";
 
   var Lib = window.KnowledgeLib;
-  var lang = (navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en";
+  var Theme = window.XgrassTheme || null;
+  var lang = Theme ? Theme.initialLocale() : ((navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
   var TEXT = {
     zh: {
       title: "知识库",
@@ -418,8 +419,8 @@
     }
     var grid = el("div", { className: "kb-home-grid" });
     state.collections.forEach(function (collection) {
-      var card = el("button", {
-        className: "kb-card",
+      var main = el("button", {
+        className: "kb-card-main",
         type: "button",
         onClick: function () { enterCollection(collection.id); },
       }, [
@@ -429,14 +430,8 @@
           collection.isDefault ? " · " + t("defaultBadge") : "",
         ]),
       ]);
-      grid.appendChild(card);
-      var row = el("div", { className: "kb-home-actions" }, [
-        el("button", {
-          className: "kb-btn",
-          type: "button",
-          text: t("open"),
-          onClick: function () { enterCollection(collection.id); },
-        }),
+      var card = el("div", { className: "kb-card" }, [main]);
+      var row = el("div", { className: "kb-card-actions" }, [
         el("button", {
           className: "kb-btn",
           type: "button",
@@ -1353,7 +1348,28 @@
 
   // ------------------------------------------------------------------ wiring
 
+  // Re-render every visible string after the host locale changes (live, no reload).
+  function relocalize() {
+    applyLabels();
+    byId("kb-dropzone").textContent = t("dropHint");
+    render();
+    if (state.view === "collection") renderDocuments();
+    if (state.view === "detail") renderPages();
+  }
+
+  // Follow host locale / theme / palette / font size live (read-only).
+  function startTheme() {
+    if (!Theme) return;
+    Theme.onChange(function (view) {
+      if (view.locale === lang) return;
+      lang = view.locale;
+      relocalize();
+    });
+    Theme.start();
+  }
+
   function init() {
+    startTheme();
     applyLabels();
     state.query = "";
     if (!access) {

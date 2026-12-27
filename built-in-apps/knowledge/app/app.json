@@ -1,7 +1,7 @@
 {
   "id": "knowledge",
   "name": "Knowledge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Built-in personal knowledge base: manage multiple collections, upload and replace files into managed copies, search pages and locate original passages.",
   "i18n": {
     "zh": {

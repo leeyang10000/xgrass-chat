@@ -464,6 +464,83 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
 - POST/PUT/PATCH/DELETE on `/host/settings` return 405. Host settings stay
   authoritative. Do not ask the lead (via inbox) to change them.
 
+### Follow the host theme (required for every app)
+
+Every app UI **must** follow the host appearance and keep following it while it
+is open. This applies to bundled built-ins and to third-party apps alike. An app
+that only reads `prefers-color-scheme`, or reads the settings once on load, is
+not acceptable: the user changes theme, palette, font size and language from
+Settings while apps are open, and the app must change with them, without reload.
+
+Requirements:
+
+1. **Subscribe, don't poll.** On load `GET .../host/settings`, then keep an
+   `EventSource` on `.../host/settings/events` and re-apply every `settings`
+   frame. Close it on `pagehide`/`beforeunload`. Static UI: derive the base from
+   the page path (`location.pathname.split("/ui/")[0]`). `url` UI: forward both
+   routes through your own same-origin server route with the fixed gateway
+   upstream (see `examples/tasks-app/app/server.js`).
+2. **Apply all five fields live.** `theme`/`colorScheme` (light or dark),
+   `palette`, `fontSize` and `locale`. When `theme` is `system`, also listen to
+   `prefers-color-scheme` changes and re-resolve. Never write settings back.
+3. **Use the xgrass design tokens, not your own colours.** Use the same token
+   names and values as the host canvas (`ui/src/styles.css`): `--bg`,
+   `--bg-soft`, `--surface`, `--surface-strong`, `--text`, `--secondary`,
+   `--tertiary`, `--caption`, `--border`, `--border-strong`, `--hover`,
+   `--blue` (the accent), `--blue-soft`, `--blue-border`, `--green`, `--red`,
+   `--amber`, `--code-bg`. Switch them with the host convention: `html.dark`
+   for dark and `html[data-palette="warm|forest|ocean|dusk|graphite"]` for the
+   palette (`neutral` is the default and has no attribute block). Style with
+   `var(--token)`; no hard-coded hex colours in component styles.
+4. **Match the xgrass look.** Canvas `--bg` with `--surface` cards, 1px
+   `--border` outlines, 10-14px radii, pill chips, `--card-shadow` only on
+   hover, host font stack (`--sans`/`--mono`), body size derived from the host
+   `fontSize` (host 14px renders as 13px body text), and a visible
+   `:focus-visible` ring.
+5. **Re-render localized copy** when `locale` changes; do not freeze the
+   language at startup.
+
+Reference implementation: all five built-in apps (Knowledge, Library, Tasks,
+Browser, Terminal) ship
+`theme.css` (all tokens for the 6 palettes x light/dark) and `theme.js`
+(settings fetch + SSE + system-scheme listener + cached first paint +
+`XgrassTheme.onChange`) under `built-in-apps/<id>/app/ui/`. All copies
+must stay byte-identical: edit `knowledge`'s and run
+`node scripts/sync-builtin-theme.mjs`; `npm run test:builtin-apps` fails when
+they drift or when an app style uses raw hex colours. Third-party apps may copy
+these two files into their own `app/ui/`, load `theme.css` then `style.css` and
+`theme.js` from `<head>`, and call `XgrassTheme.start()` once. Minimal
+standalone version:
+
+```js
+const base = location.pathname.split("/ui/")[0];
+const dark = matchMedia("(prefers-color-scheme: dark)");
+let last = null;
+function apply(s) {
+  last = s;
+  const isDark = s.theme === "system" ? dark.matches : s.theme === "dark";
+  const html = document.documentElement;
+  html.classList.toggle("dark", isDark);
+  html.dataset.palette = s.palette;
+  html.style.colorScheme = isDark ? "dark" : "light";
+  html.style.setProperty("--app-font-size", s.fontSize + "px");
+  html.lang = s.locale === "en" ? "en" : "zh-CN";
+  renderCopy(s.locale); // re-render zh/en strings
+}
+fetch(base + "/host/settings", { cache: "no-store" })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((s) => s && apply(s));
+const source = new EventSource(base + "/host/settings/events");
+source.addEventListener("settings", (e) => apply(JSON.parse(e.data)));
+dark.addEventListener("change", () => last && last.theme === "system" && apply(last));
+addEventListener("pagehide", () => source.close());
+```
+
+Acceptance: switch light/dark/system, each palette, font size and zh/en in
+Settings while the app is open; every surface, border, chip, chart/SVG stroke
+and empty/error state must change immediately, with no leftover white or black
+panels and body text at least 4.5:1 against its background.
+
 ### Process environment
 
 Every service, optional script, and MCP server process receives:
@@ -692,8 +769,10 @@ window.addEventListener("beforeunload", () => source.close());
   gateway upstream with `XGRASS_AGENT_URL` + `XGRASS_APP_KEY` and preserves
   `Last-Event-ID`; never accept a target URL and never add wildcard CORS.
 - Follow host `locale` (zh/en copy), `theme`/`colorScheme` (light/dark),
-  `palette`, and `fontSize`. When `theme` is `system`, the host pushes resolved
-  `colorScheme` changes.
+  `palette`, and `fontSize`, live and without reload. This is required for every
+  app, built-in or third-party; see "Follow the host theme (required for every
+  app)". When `theme` is `system`, the host pushes resolved `colorScheme`
+  changes.
 - Static pages must not load public CDNs, webfonts, remote scripts, or remote
   images. Keep assets under `app/ui/` and use relative URLs.
 - Switching AppPane tabs hides the iframe; it is not torn down (keep-alive). Do

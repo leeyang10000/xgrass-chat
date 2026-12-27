@@ -2,7 +2,8 @@
   "use strict";
 
   var Lib = window.BrowserLib;
-  var lang = (navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en";
+  var Theme = window.XgrassTheme || null;
+  var lang = Theme ? Theme.initialLocale() : ((navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
   var TEXT = {
     zh: {
       title: "浏览器",
@@ -394,7 +395,11 @@
     return "localPreview";
   }
 
+  // Remembered so the label can be re-rendered when the host locale changes.
+  var lastStatusArgs = null;
+
   function setStatus(status, key) {
+    lastStatusArgs = [status, key];
     var node = byId("connection-status");
     node.setAttribute("data-state", status);
     if (status === "connected" && !key) key = connectionLabelKey();
@@ -2949,7 +2954,29 @@
     input.blur();
   }
 
+  // Re-render every visible string after the host locale changes (live, no reload).
+  function relocalize() {
+    applyLabels();
+    renderTabs();
+    renderControlOverlay();
+    if (lastStatusArgs) setStatus(lastStatusArgs[0], lastStatusArgs[1]);
+    if (!access) byId("empty-text").textContent = t("noAccess");
+  }
+
+  // Follow host locale / theme / palette / font size live (read-only). Only the
+  // browser chrome is themed; the remote page canvas is never touched.
+  function startTheme() {
+    if (!Theme) return;
+    Theme.onChange(function (view) {
+      if (view.locale === lang) return;
+      lang = view.locale;
+      relocalize();
+    });
+    Theme.start();
+  }
+
   function init() {
+    startTheme();
     applyLabels();
     try { window.__xgrassBrowserPerf = state.perf; } catch (error) { /* ignore */ }
     state.frameScheduler = Lib.createFrameScheduler({

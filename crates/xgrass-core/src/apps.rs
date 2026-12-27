@@ -959,49 +959,11 @@ fn remove_loaded_tools(loaded: &Arc<Mutex<BTreeMap<String, Vec<String>>>>, serve
 /// Resolve the bundled `built-in-apps/` directory:
 /// `XGRASS_BUILTIN_APPS` → packaged `exe/resources/built-in-apps` (and macOS
 /// `Contents/Resources`) → the workspace `built-in-apps/` in cargo/dev builds
-/// → a leftover `exe/built-in-apps` sibling last. The sibling copy is not
-/// refreshed by cargo, so preferring the repo tree keeps newly bundled apps
-/// (for example Tasks) visible in `cargo run`.
+/// → a leftover `exe/built-in-apps` sibling last. Cargo `target/` snapshots
+/// are ignored when the repo tree exists, so a newer bundled version seeds
+/// `$XGRASS_HOME/apps` on the next start.
 fn builtin_apps_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("XGRASS_BUILTIN_APPS") {
-        if !value.is_empty() {
-            let path = PathBuf::from(value);
-            if path.is_dir() {
-                return Some(path);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let packaged = dir.join("resources").join("built-in-apps");
-            if packaged.is_dir() {
-                return Some(packaged);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let candidate = dir.join("..").join("Resources").join("built-in-apps");
-                if candidate.is_dir() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("built-in-apps");
-    if dev.is_dir() {
-        return Some(dev);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("built-in-apps");
-            if sibling.is_dir() {
-                return Some(sibling);
-            }
-        }
-    }
-    None
+    crate::config::resolve_bundled_dir("XGRASS_BUILTIN_APPS", "built-in-apps")
 }
 
 struct HarnessPtyHost {

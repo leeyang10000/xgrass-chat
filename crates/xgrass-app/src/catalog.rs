@@ -1696,6 +1696,18 @@ fn sync_builtin_apps(builtin_dir: &Path, release_root: &Path) -> Vec<AppDiagnost
             if !version_is_newer(&bundled_version, &installed_version) {
                 continue;
             }
+            tracing::info!(
+                app = %id,
+                from = %installed_version,
+                to = %bundled_version,
+                "upgrading built-in app"
+            );
+        } else {
+            tracing::info!(
+                app = %id,
+                version = %bundled_version,
+                "seeding built-in app"
+            );
         }
         if let Err(error) = install_bundled_app(&source_app, &target) {
             diagnostics.push(AppDiagnostic {
@@ -1929,5 +1941,8 @@ mod tests {
         assert!(!version_is_newer("0.2.1", "0.2.2"));
         assert!(!version_is_newer("0.2.2", "0.2.2"));
         assert!(version_is_newer("0.2.0", "0.1.9"));
+        assert!(version_is_newer("0.4.0", "0.3.0"));
+        assert!(version_is_newer("0.3.0", "0.2.0"));
+        assert!(version_is_newer("0.2.0", "0.1.0"));
     }
 }
