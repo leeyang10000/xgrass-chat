@@ -313,6 +313,24 @@ pub fn node_origin_for_request(
     node_origin_from_host(&authority, tls, port)
 }
 
+/// Active public listeners that may have received this request: the main bind
+/// plus a distinct dedicated LAN HTTPS port. Desktop typically serves the
+/// WebView on loopback HTTP while phones hit a separate TLS port; Host matching
+/// must try both rather than only `state.port`.
+pub fn ticket_listener_slots(state: &HostState) -> Vec<(bool, Option<u16>)> {
+    let main_port = state.port.lock().ok().and_then(|port| *port);
+    let mut slots = vec![(state.tls, main_port)];
+    let lan = state.lan.status_view();
+    if lan.listening {
+        if let Some(port) = lan.port {
+            if !(state.tls && main_port == Some(port)) {
+                slots.push((true, Some(port)));
+            }
+        }
+    }
+    slots
+}
+
 /// Resolve how the current request should bind a newly issued ticket. Direct
 /// requests with no Origin header record a normalized node-origin candidate;
 /// requests with a valid Origin keep exact binding; relay requests without an
@@ -324,6 +342,17 @@ pub fn resolve_ticket_origin(
     listen_port: Option<u16>,
     relay: bool,
 ) -> TicketOrigin {
+    resolve_ticket_origin_across(headers, uri, relay, std::iter::once((tls, listen_port)))
+}
+
+/// Same as [`resolve_ticket_origin`], trying each listener until Host matches.
+/// Invalid Origin is not rescued by a later listener.
+pub fn resolve_ticket_origin_across(
+    headers: &HeaderMap,
+    uri: &Uri,
+    relay: bool,
+    slots: impl IntoIterator<Item = (bool, Option<u16>)>,
+) -> TicketOrigin {
     match extract_origin_header(headers) {
         OriginHeader::Invalid => TicketOrigin::Invalid,
         OriginHeader::Valid(origin) => TicketOrigin::Bound(origin),
@@ -331,13 +360,43 @@ pub fn resolve_ticket_origin(
             if relay {
                 TicketOrigin::Unbound
             } else {
-                match node_origin_for_request(headers, uri, tls, listen_port) {
-                    Ok(origin) => TicketOrigin::NodeCandidate(origin),
-                    Err(_) => TicketOrigin::Invalid,
+                for (tls, port) in slots {
+                    if let Ok(origin) = node_origin_for_request(headers, uri, tls, port) {
+                        return TicketOrigin::NodeCandidate(origin);
+                    }
                 }
+                TicketOrigin::Invalid
             }
         }
     }
+}
+
+pub fn resolve_ticket_origin_for_state(
+    state: &HostState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    relay: bool,
+) -> TicketOrigin {
+    resolve_ticket_origin_across(headers, uri, relay, ticket_listener_slots(state))
+}
+
+/// Direct exchange Host must normalize against the listener that actually
+/// received the request (main or dedicated LAN HTTPS). Relay leaves this unset.
+pub fn node_origin_for_state(
+    state: &HostState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    relay: bool,
+) -> Option<String> {
+    if relay {
+        return None;
+    }
+    for (tls, port) in ticket_listener_slots(state) {
+        if let Ok(origin) = node_origin_for_request(headers, uri, tls, port) {
+            return Some(origin);
+        }
+    }
+    None
 }
 
 /// Shared by RPC `apps_open` and SSE `app-open` rewrite. `Invalid` is `None`
@@ -925,15 +984,15 @@ async fn launch_exchange(
     Json(request): Json<ExchangeRequest>,
 ) -> Response {
     let relay = relay_ctx.is_some();
-    let secure = state.tls || relay;
-    let listen_port = state.port.lock().ok().and_then(|port| *port);
+    let node_origin = node_origin_for_state(&state, &headers, &uri, relay);
+    let secure = state.tls
+        || relay
+        || node_origin
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("https://"));
     let exchange = ExchangeRequestContext {
         relay,
-        node_origin: if relay {
-            None
-        } else {
-            node_origin_for_request(&headers, &uri, state.tls, listen_port).ok()
-        },
+        node_origin,
     };
     match state.apps.exchange_ticket_secure(
         &state,
@@ -1670,6 +1729,39 @@ mod tests {
         assert_eq!(
             resolve_ticket_origin(&no_host, &h2_uri, true, Some(8443), false),
             TicketOrigin::NodeCandidate("https://node.example:8443".into())
+        );
+    }
+
+    #[test]
+    fn ticket_origin_falls_back_to_lan_https_listener() {
+        let uri: Uri = "https://192.168.1.50:8443/api/apps/open".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("192.168.1.50:8443"));
+        // Desktop loopback HTTP plus dedicated LAN HTTPS — the phone path.
+        assert_eq!(
+            resolve_ticket_origin_across(
+                &headers,
+                &uri,
+                false,
+                [(false, Some(18789)), (true, Some(8443))],
+            ),
+            TicketOrigin::NodeCandidate("https://192.168.1.50:8443".into())
+        );
+        assert_eq!(
+            resolve_ticket_origin_across(&headers, &uri, false, [(false, Some(18789))]),
+            TicketOrigin::Invalid
+        );
+        let mut null_origin = headers.clone();
+        null_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(
+            resolve_ticket_origin_across(
+                &null_origin,
+                &uri,
+                false,
+                [(false, Some(18789)), (true, Some(8443))],
+            ),
+            TicketOrigin::Invalid,
+            "invalid Origin must not be rescued by LAN Host fallback"
         );
     }
 

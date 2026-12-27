@@ -361,7 +361,10 @@ final class AppsRepository {
 
     func openApp(_ session: NodeSession, key: String) async throws -> AppOpenRecord {
         guard AppKeys.parse(key) != nil else { throw AppFailure(message: "应用标识无效", code: "invalid_app_key") }
-        let headers = session.relayAccess != nil ? ["Origin": relayWebOrigin] : [:]
+        // Relay uses the configured Web Origin. Direct/LAN sends the node
+        // base origin so Host-port mismatches on the dedicated LAN HTTPS
+        // listener still bind a valid ticket (URLSession may omit :port).
+        let headers = ["Origin": session.relayAccess != nil ? relayWebOrigin : session.api.baseOrigin]
         guard let payload = try await session.api.postJSON("/api/apps/open", body: ["key": .string(key)], extraHeaders: headers) else {
             throw AppFailure(message: "应用打开响应为空", code: "invalid_response")
         }
@@ -373,8 +376,8 @@ final class AppsRepository {
     func launchFromRecord(_ session: NodeSession, record: AppOpenRecord, expectedKey: String?) async throws -> AppLaunchExchange {
         let prepared = try AppLaunchPolicy.prepare(record, expectedKey: expectedKey)
         let relay = session.relayAccess != nil
-        let parentOrigin = relay ? relayWebOrigin : session.origin.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlash()
-        let httpOrigin = relay ? relayWebOrigin : nil
+        let parentOrigin = relay ? relayWebOrigin : session.api.baseOrigin
+        let httpOrigin = parentOrigin
         let result: HTTPResponseData
         do {
             result = try await session.api.postLaunchExchange(ticket: prepared.ticket, parentOrigin: parentOrigin, httpOrigin: httpOrigin)

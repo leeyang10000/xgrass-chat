@@ -26,7 +26,8 @@ use xgrass_core::{
 };
 
 use crate::apps_proxy::{
-    app_router, relative_gateway_url, resolve_ticket_origin, ticket_origin_bindings, TicketOrigin,
+    app_router, relative_gateway_url, resolve_ticket_origin_for_state, ticket_origin_bindings,
+    TicketOrigin,
 };
 use crate::auth::{api_middleware, json_error, no_store_headers};
 use crate::keys::NodeKeyMeta;
@@ -1051,14 +1052,9 @@ async fn apps_open(
         );
     };
     let relay = relay_ctx.is_some();
-    let listen_port = state.port.lock().ok().and_then(|port| *port);
-    let (parent_origin, candidate_origin) = match ticket_origin_bindings(&resolve_ticket_origin(
-        &headers,
-        &uri,
-        state.tls,
-        listen_port,
-        relay,
-    )) {
+    let (parent_origin, candidate_origin) = match ticket_origin_bindings(
+        &resolve_ticket_origin_for_state(&state, &headers, &uri, relay),
+    ) {
         Some(pair) => pair,
         None => {
             return json_error(
@@ -2022,9 +2018,8 @@ async fn events(
     // is the snapshot, followed by every event broadcast after subscribe.
     let (receiver, snapshot) = state.service.subscribe_with_snapshot();
     let (_, cancel, guard) = state.cancels.register(&key_id);
-    let listen_port = state.port.lock().ok().and_then(|port| *port);
     let ticket_origin =
-        resolve_ticket_origin(&headers, &uri, state.tls, listen_port, relay_ctx.is_some());
+        resolve_ticket_origin_for_state(&state, &headers, &uri, relay_ctx.is_some());
     let stream_state = (
         state.clone(),
         key_id,
