@@ -114,6 +114,51 @@ func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
+/// Window-level tap that resigns the keyboard without eating button or field hits.
+struct WindowKeyboardDismissTap: UIViewRepresentable {
+    func makeUIView(context: Context) -> KeyboardDismissInstaller { KeyboardDismissInstaller() }
+    func updateUIView(_ uiView: KeyboardDismissInstaller, context: Context) {}
+}
+
+final class KeyboardDismissInstaller: UIView, UIGestureRecognizerDelegate {
+    private var tap: UITapGestureRecognizer?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard tap == nil, let window else { return }
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = self
+        window.addGestureRecognizer(recognizer)
+        tap = recognizer
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil {
+            if let tap {
+                tap.view?.removeGestureRecognizer(tap)
+                self.tap = nil
+            }
+        }
+        super.willMove(toWindow: newWindow)
+    }
+
+    @objc private func handleTap() { dismissKeyboard() }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view: UIView? = touch.view
+        while let current = view {
+            if current is UITextField || current is UITextView { return false }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
 enum TimelineRowKind {
     case historyEdge, user, assistantBody, assistantProcess, assistantCard, turnActions, reminder, compact, taskOrReport
 }

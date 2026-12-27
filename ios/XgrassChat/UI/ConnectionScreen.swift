@@ -47,6 +47,7 @@ struct ConnectionScreen: View {
                     .zIndex(21)
             }
         }
+        .background(WindowKeyboardDismissTap())
         .sheet(item: Binding(
             get: { connections.certPrompt },
             set: { if $0 == nil { connections.resolveCertPrompt(trust: false) } }
