@@ -22,64 +22,108 @@ struct ChatScreen: View {
 
     var body: some View {
         GeometryReader { geo in
-            let drawerW = UiMetrics.drawerWidth(windowWidth: geo.size.width)
+            let windowInsets = windowSafeAreaInsets()
+            let insets = resolvedInsets(geo.safeAreaInsets, window: windowInsets)
+            let size = geo.size
+            let drawerW = UiMetrics.drawerWidth(windowWidth: size.width, leftInset: insets.leading)
+            let cardScale = drawerOpen ? UiMetrics.drawerCardScale : 1
+            let cardOffset = UiMetrics.drawerCardOffsetX(drawerWidth: drawerW, open: drawerOpen)
+            let cardRadius = drawerOpen ? UiMetrics.drawerCardRadius : 0
+            let bottomInset = UiMetrics.drawerChatBottomPadding(
+                safeBottom: windowInsets.bottom,
+                heightGap: max(0, windowBounds().height - size.height)
+            )
             ZStack(alignment: .leading) {
-                c.bg.ignoresSafeArea()
-                // Chat sits under the drawer. `.offset` does not move hit-testing,
-                // so the drawer must be later in the ZStack or its buttons never fire.
-                chatColumn
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .background(c.bg)
-                    .clipShape(RoundedRectangle(cornerRadius: drawerOpen ? 28 : 0, style: .continuous))
-                    .shadow(color: Color.black.opacity(drawerOpen ? 0.16 : 0), radius: drawerOpen ? 20 : 0, x: -4, y: 0)
-                    .offset(x: drawerOpen ? drawerW : 0)
-                    .overlay {
-                        if drawerOpen {
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture { closeDrawer() }
-                                .gesture(
-                                    DragGesture(minimumDistance: 20)
-                                        .onEnded { value in
-                                            if value.translation.width < -64 { closeDrawer() }
-                                        }
-                                )
-                        }
-                    }
-                    .overlay(alignment: .leading) {
-                        if !drawerOpen {
-                            Color.clear
-                                .frame(width: 16)
-                                .padding(.top, UiMetrics.headerHeight)
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 16)
-                                        .onEnded { value in
-                                            if value.translation.width > 56 { setDrawer(true) }
-                                        }
-                                )
-                        }
-                    }
+                c.bg
+                // Drawer sits behind the scaled chat card and fills the screen,
+                // including the status-bar and home-indicator regions.
                 DrawerView(connections: connections, session: session,
+                           safeInsets: insets,
                            onClose: { closeDrawer() },
                            onOpenConnection: { closeDrawer(); onOpenConnection() },
                            onOpenSettings: { closeDrawer(); onOpenSettings() },
                            onOpenApps: { closeDrawer(); onOpenApps() })
-                    .frame(width: drawerW, height: geo.size.height)
+                    .frame(width: drawerW, height: size.height)
                     .offset(x: drawerOpen ? 0 : -drawerW)
                     .allowsHitTesting(drawerOpen)
+                chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top, open: drawerOpen),
+                           bottomInset: bottomInset,
+                           leadingInset: insets.leading,
+                           trailingInset: insets.trailing)
+                    .frame(width: size.width, height: size.height)
+                    .background(c.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
+                    .shadow(color: Color.black.opacity(drawerOpen ? 0.18 : 0), radius: drawerOpen ? 24 : 0, x: -8, y: 0)
+                    .scaleEffect(cardScale, anchor: .leading)
+                    .offset(x: cardOffset)
+                    .allowsHitTesting(!drawerOpen)
+                if drawerOpen {
+                    HStack(spacing: 0) {
+                        Color.clear
+                            .frame(width: drawerW)
+                            .allowsHitTesting(false)
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeDrawer() }
+                            .gesture(
+                                DragGesture(minimumDistance: 20)
+                                    .onEnded { value in
+                                        if value.translation.width < -64 { closeDrawer() }
+                                    }
+                            )
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Color.clear
+                        .frame(width: 16)
+                        .padding(.top, insets.top + UiMetrics.headerHeight)
+                        .frame(maxHeight: .infinity, alignment: .topLeading)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 16)
+                                .onEnded { value in
+                                    if value.translation.width > 56 { setDrawer(true) }
+                                }
+                        )
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            .frame(width: size.width, height: size.height)
             .clipped()
             .animation(.spring(response: 0.34, dampingFraction: 0.9), value: drawerOpen)
         }
-        .background(c.bg.ignoresSafeArea())
+        .ignoresSafeArea(.container)
+        .background(c.bg.ignoresSafeArea(.container))
         .onChange(of: session.generation) { _, _ in
             if drawerOpen { drawerOpen = false }
         }
     }
 
-    private var chatColumn: some View {
+    private func resolvedInsets(_ reported: EdgeInsets, window: EdgeInsets) -> EdgeInsets {
+        EdgeInsets(
+            top: max(reported.top, window.top),
+            leading: max(reported.leading, window.leading),
+            bottom: max(reported.bottom, window.bottom),
+            trailing: max(reported.trailing, window.trailing)
+        )
+    }
+
+    private func keyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+    }
+
+    private func windowSafeAreaInsets() -> EdgeInsets {
+        let inset = keyWindow()?.safeAreaInsets ?? .zero
+        return EdgeInsets(top: inset.top, leading: inset.left, bottom: inset.bottom, trailing: inset.right)
+    }
+
+    private func windowBounds() -> CGSize {
+        keyWindow()?.bounds.size ?? .zero
+    }
+
+    private func chatColumn(topInset: CGFloat, bottomInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             header
             ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
@@ -103,6 +147,10 @@ struct ChatScreen: View {
             }
             promptOrComposer
         }
+        .padding(.top, topInset)
+        .padding(.bottom, bottomInset)
+        .padding(.leading, leadingInset)
+        .padding(.trailing, trailingInset)
     }
 
     private func setDrawer(_ open: Bool) {
@@ -348,6 +396,7 @@ struct PlanReviewPromptView: View {
 struct DrawerView: View {
     @ObservedObject var connections: ConnectionController
     let session: SessionInfo
+    var safeInsets: EdgeInsets = EdgeInsets()
     var onClose: () -> Void
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
@@ -367,7 +416,7 @@ struct DrawerView: View {
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 20)
-            .padding(.top, 6)
+            .padding(.top, safeInsets.top + 6)
             .padding(.bottom, 18)
 
             ScrollView {
@@ -401,9 +450,11 @@ struct DrawerView: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
-            .padding(.bottom, 8)
+            .padding(.bottom, safeInsets.bottom + 8)
         }
-        .background(c.bg.ignoresSafeArea())
+        .padding(.leading, safeInsets.leading)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(c.bg)
     }
 
     private var drawerAvatar: some View {

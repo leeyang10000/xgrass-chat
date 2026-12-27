@@ -34,6 +34,11 @@ enum UiMetrics {
     static let readingGutter: CGFloat = 16
     static let drawerWidth: CGFloat = 320
     static let drawerMinResidual: CGFloat = 56
+    /// Chat card scale while the drawer is open (Doubao-style stacked page).
+    static let drawerCardScale: CGFloat = 0.88
+    static let drawerCardRadius: CGFloat = 28
+    /// Inner top inset of the scaled card so the header sits under the status bar overlay.
+    static let drawerCardTopPadding: CGFloat = 12
     static let userBubbleMaxFraction: CGFloat = 0.70
     static let userBubbleRadius: CGFloat = 16
     static let userBubbleTailRadius: CGFloat = 6
@@ -68,6 +73,20 @@ enum UiMetrics {
     static func drawerWidth(windowWidth: CGFloat, leftInset: CGFloat = 0) -> CGFloat {
         guard windowWidth > 0 else { return 0 }
         return min(drawerWidth + max(0, leftInset), max(0, windowWidth - drawerMinResidual))
+    }
+
+    /// After leading-edge scale, shift the card right by the drawer width so the pages stack.
+    static func drawerCardOffsetX(drawerWidth: CGFloat, open: Bool) -> CGFloat {
+        open ? max(0, drawerWidth) : 0
+    }
+
+    static func drawerChatTopPadding(safeTop: CGFloat, open: Bool) -> CGFloat {
+        open ? min(max(0, safeTop), drawerCardTopPadding) : max(0, safeTop)
+    }
+
+    /// Skip the home-indicator pad when the container already shrank for the keyboard.
+    static func drawerChatBottomPadding(safeBottom: CGFloat, heightGap: CGFloat) -> CGFloat {
+        heightGap > max(0, safeBottom) + 20 ? 0 : max(0, safeBottom)
     }
 
     static func composerMaxLines(availableHeight: CGFloat, lineHeight: CGFloat) -> Int {

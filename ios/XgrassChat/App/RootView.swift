@@ -225,6 +225,7 @@ struct RootView: View {
                 previews.append(PreviewRequest(source: .inlineText(displayName: name, text: code, mime: "text/plain")))
             }
         )
+        .ignoresSafeArea(.container)
     }
 
     @ViewBuilder
