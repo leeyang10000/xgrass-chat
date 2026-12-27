@@ -52,12 +52,19 @@ final class PolicyTests: XCTestCase {
         var binding = LanBinding(harnessId: "h1", name: "Office", host: "192.168.1.20", port: 3443,
                                  certPEM: "PEM-A", token: "xg_secret")
         XCTAssertTrue(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))
+        // Ephemeral LAN ports change on every harness restart; the key still applies.
+        XCTAssertTrue(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-A", trustedThisSession: false))
+        binding.port = 41234
+        XCTAssertTrue(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-A", trustedThisSession: false))
         // Different host, changed cert, missing cert or reentry flag never reuses the key.
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.21", certPEM: "PEM-A"))
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-B"))
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: nil))
+        XCTAssertFalse(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-B", trustedThisSession: false))
+        XCTAssertTrue(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-B", trustedThisSession: true))
         binding.needsReentry = true
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))
+        XCTAssertFalse(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-A", trustedThisSession: true))
         binding.needsReentry = false
         binding.token = nil
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))

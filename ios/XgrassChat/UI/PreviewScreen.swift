@@ -97,7 +97,7 @@ struct PreviewScreen: View {
                 Text(text).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.text)
                     .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {
-                ScriptlessWebView(html: HTMLSanitizer.svgDocument(text))
+                PreviewWebView(html: HTMLSanitizer.svgDocument(text), allowScripts: false)
             }
         } else if let url = prepared.fileURL, let image = UIImage(contentsOfFile: url.path) {
             ScrollView([.horizontal, .vertical]) {
@@ -118,9 +118,9 @@ struct PreviewScreen: View {
                     .padding(16)
             }
         } else if !showSource && PreviewKindClassifier.isHTML(prepared.displayName) {
-            ScriptlessWebView(html: HTMLSanitizer.htmlDocument(text))
+            PreviewWebView(html: HTMLSanitizer.htmlDocument(text), allowScripts: true)
         } else if !showSource && PreviewKindClassifier.isSVG(prepared.displayName) {
-            ScriptlessWebView(html: HTMLSanitizer.svgDocument(text))
+            PreviewWebView(html: HTMLSanitizer.svgDocument(text), allowScripts: false)
         } else {
             ScrollView([.horizontal, .vertical]) {
                 Text(text)
@@ -206,14 +206,58 @@ struct PreviewScreen: View {
     }
 }
 
-// MARK: - Scriptless WebView (HTML / SVG)
+// MARK: - Isolated HTML / SVG preview
+
+enum PreviewSandbox {
+    static let baseURL = URL(string: "https://xgrass-html-preview.invalid/")!
+    static let storageShim = #"<style>:where(html,body){margin:0}</style><script>(function(){function make(){var d={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}['localStorage','sessionStorage'].forEach(function(n){try{void window[n].getItem('x')}catch(e){try{Object.defineProperty(window,n,{value:make(),configurable:true})}catch(_){}}})})();</script>"#
+
+    static func isAllowedURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return isAllowedURLString(url.absoluteString)
+    }
+
+    static func isAllowedURLString(_ raw: String?) -> Bool {
+        let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { return false }
+        let lower = value.lowercased()
+        if lower.hasPrefix("about:") || lower.hasPrefix("data:") { return true }
+        let withoutHash = value.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let origin = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return withoutHash.caseInsensitiveCompare(origin) == .orderedSame
+    }
+
+    static var storageShimJavaScript: String {
+        #"(function(){function make(){var d={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}['localStorage','sessionStorage'].forEach(function(n){try{void window[n].getItem('x')}catch(e){try{Object.defineProperty(window,n,{value:make(),configurable:true})}catch(_){}}})})();"#
+    }
+
+    static func withStorageShim(_ html: String) -> String {
+        if let range = html.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var next = html
+            next.insert(contentsOf: storageShim, at: range.upperBound)
+            return next
+        }
+        return storageShim + html
+    }
+
+    static func withCSP(_ html: String, allowingScripts: Bool) -> String {
+        let scripts = allowingScripts
+            ? "script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob: 'unsafe-inline';"
+            : "script-src 'none';"
+        let csp = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; \#(scripts) style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">"#
+        if let range = html.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var next = html
+            next.insert(contentsOf: csp, at: range.upperBound)
+            return next
+        }
+        return "<!doctype html><html><head><meta charset=\"utf-8\">\(csp)</head><body>\(html)</body></html>"
+    }
+}
 
 enum HTMLSanitizer {
     static func stripDangerous(_ input: String) -> String {
         var text = input
-        // Remove scripts/styles can stay but inline CSS is allowed; strip
-        // scripts, iframes, objects, embeds, forms, meta refresh and all event
-        // handler attributes / javascript: URLs.
         let patterns = [
             #"(?is)<script\b[^>]*>.*?</script\s*>"#,
             #"(?is)<script\b[^>]*/>"#,
@@ -239,68 +283,94 @@ enum HTMLSanitizer {
     }
 
     static func htmlDocument(_ source: String) -> String {
-        let body = stripDangerous(source)
-        let csp = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">"#
-        if body.range(of: "<html", options: .caseInsensitive) != nil {
-            if let range = body.range(of: "<head>", options: .caseInsensitive) {
-                var modified = body
-                modified.insert(contentsOf: csp, at: range.upperBound)
-                return modified
-            }
-            return csp + body
+        var html = source
+        if html.range(of: "<html", options: .caseInsensitive) == nil {
+            html = """
+            <!doctype html><html><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body{font-family:-apple-system;font-size:15px;line-height:1.6;margin:16px;}</style>
+            </head><body>\(source)</body></html>
+            """
+        } else if html.range(of: "<head", options: .caseInsensitive) == nil,
+                  let htmlTag = html.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            html.insert(contentsOf: "<head></head>", at: htmlTag.upperBound)
         }
-        return """
-        <!doctype html><html><head><meta charset="utf-8">\(csp)
-        <style>body{font-family:-apple-system;font-size:15px;line-height:1.6;margin:16px;color:#111;background:#fff;}img{max-width:100%;}</style>
-        </head><body>\(body)</body></html>
-        """
+        return PreviewSandbox.withCSP(PreviewSandbox.withStorageShim(html), allowingScripts: true)
     }
 
     static func svgDocument(_ source: String) -> String {
         let svg = stripDangerous(source)
-        let csp = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;">"#
-        return """
-        <!doctype html><html><head><meta charset="utf-8">\(csp)
+        let wrapped = """
+        <!doctype html><html><head><meta charset="utf-8">
         <style>html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:transparent;}svg{max-width:100%;max-height:100%;height:auto;width:auto;}</style>
         </head><body>\(svg)</body></html>
         """
+        return PreviewSandbox.withCSP(wrapped, allowingScripts: false)
     }
 }
 
-struct ScriptlessWebView: UIViewRepresentable {
+struct PreviewWebView: UIViewRepresentable {
     let html: String
+    var allowScripts: Bool = false
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        config.preferences.javaScriptEnabled = false
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = allowScripts
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.suppressesIncrementalRendering = false
+        config.allowsInlineMediaPlayback = true
+        if allowScripts {
+            config.userContentController.addUserScript(
+                WKUserScript(source: PreviewSandbox.storageShimJavaScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
+        }
         let view = WKWebView(frame: .zero, configuration: config)
         view.isOpaque = false
         view.backgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
         view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.allowsLinkPreview = false
         return view
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.allowScripts = allowScripts
         if context.coordinator.lastHTML != html {
             context.coordinator.lastHTML = html
-            webView.loadHTMLString(html, baseURL: nil)
+            webView.loadHTMLString(html, baseURL: PreviewSandbox.baseURL)
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator { Coordinator(allowScripts: allowScripts) }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var lastHTML: String? = nil
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            // Never navigate to external URLs from embedded previews.
-            if let url = navigationAction.request.url, url.scheme?.lowercased() == "about" {
-                decisionHandler(.allow)
-            } else if navigationAction.navigationType == .other && navigationAction.request.url == nil {
-                decisionHandler(.allow)
+        var allowScripts: Bool
+        init(allowScripts: Bool) { self.allowScripts = allowScripts }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     preferences: WKWebpagePreferences,
+                     decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            preferences.allowsContentJavaScript = allowScripts
+            let url = navigationAction.request.url
+            if url == nil || PreviewSandbox.isAllowedURL(url) {
+                decisionHandler(.allow, preferences)
             } else {
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
             }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let url = navigationResponse.response.url
+            decisionHandler(url == nil || PreviewSandbox.isAllowedURL(url) ? .allow : .cancel)
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            nil
         }
     }
 }

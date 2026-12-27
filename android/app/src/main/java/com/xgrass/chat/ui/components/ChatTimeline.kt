@@ -294,7 +294,8 @@ private fun AssistantMessage(
         if (hasProcess) {
             val en = locale == "en"
             val aborted = entry.stopReason == "aborted"
-            val failed = !aborted && (entry.stopReason == "error" || (entry.error != null && entry.text.isBlank()))
+            val interrupted = entry.stopReason == "interrupted"
+            val failed = !aborted && !interrupted && (entry.stopReason == "error" || (entry.error != null && entry.text.isBlank()))
             val liveLabel = when {
                 entry.thinkingRunning && entry.tools.isEmpty() -> if (en) "Thinking" else "正在思考"
                 entry.tools.any { it.running } -> if (en) "Running" else "正在执行"
@@ -302,6 +303,7 @@ private fun AssistantMessage(
             }
             val settledLabel = when {
                 aborted -> if (en) "Stopped" else "已停止"
+                interrupted -> if (en) "Paused" else "已暂停"
                 failed -> if (en) "Failed" else "已失败"
                 entry.durationMs > 0 -> {
                     val duration = com.xgrass.chat.domain.formatTurnDuration(entry.durationMs, locale)
@@ -318,7 +320,7 @@ private fun AssistantMessage(
                 } else ""
             }
             val summaryColor = when {
-                aborted -> c.amber
+                aborted || interrupted -> c.amber
                 failed -> c.red
                 entry.live -> c.secondary
                 else -> c.tertiary

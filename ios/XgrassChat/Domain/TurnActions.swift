@@ -12,37 +12,67 @@ struct TurnFooterTarget: Equatable, Sendable {
     let metrics: AssistantMetrics?
     let stopReason: String
     let error: String?
+    let timestamp: Int64
 }
 
 enum TurnActions {
+    /// Copy payload matching Tauri `AssistantView` `copyText`: reply, then each
+    /// task-report title+summary, then the worker summary.
+    static func copyText(of assistant: AssistantEntry) -> String {
+        var parts: [String] = []
+        let body = assistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty { parts.append(assistant.text) }
+        for report in assistant.taskReports {
+            let chunk = [report.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                         report.summary.trimmingCharacters(in: .whitespacesAndNewlines)]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            if !chunk.isEmpty { parts.append(chunk) }
+        }
+        if let worker = assistant.workerSummary {
+            let chunk = [worker.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                         worker.summary.trimmingCharacters(in: .whitespacesAndNewlines)]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+            if !chunk.isEmpty { parts.append(chunk) }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
     /// One footer per turn, keyed by the assistant entry that owns the actions.
     ///
     /// - A user/reminder/compact entry starts a new turn so later report cards
     ///   never steal the body.
-    /// - The target is the last assistant entry of that turn with non-blank
-    ///   text and no task-report payload. Pure cards/tools/errors/reports never
-    ///   become targets.
-    /// - A turn that still contains a live assistant shows no actions.
+    /// - Prefer the last settled body with non-blank text and no task-report
+    ///   payload. If the turn is only a worker report / summary, attach there
+    ///   so the current turn still gets copy + timestamp (Tauri MessageActions).
+    /// - Live rows themselves never own actions; a leftover live sibling must
+    ///   not hide a settled body's footer.
     static func deriveTurnFooters(_ entries: [ChatEntry]) -> [String: TurnFooterTarget] {
         var targets: [String: TurnFooterTarget] = [:]
         var turn: [AssistantEntry] = []
 
+        func makeTarget(_ candidate: AssistantEntry) -> TurnFooterTarget {
+            TurnFooterTarget(
+                entryId: candidate.id,
+                text: copyText(of: candidate),
+                durationMs: max(0, candidate.durationMs),
+                toolSteps: candidate.tools.filter { !$0.name.isEmpty && $0.name != "job" }.count,
+                hasProcess: !candidate.thinking.isEmpty || !candidate.tools.isEmpty || !candidate.processSeqs.isEmpty,
+                metrics: candidate.metrics,
+                stopReason: candidate.stopReason,
+                error: candidate.error,
+                timestamp: candidate.timestamp
+            )
+        }
+
         func flush() {
             guard !turn.isEmpty else { return }
-            let generating = turn.contains { $0.live }
-            if !generating {
-                if let candidate = turn.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.taskReports.isEmpty }) {
-                    targets[candidate.id] = TurnFooterTarget(
-                        entryId: candidate.id,
-                        text: candidate.text,
-                        durationMs: max(0, candidate.durationMs),
-                        toolSteps: candidate.tools.filter { !$0.name.isEmpty && $0.name != "job" }.count,
-                        hasProcess: !candidate.thinking.isEmpty || !candidate.tools.isEmpty || !candidate.processSeqs.isEmpty,
-                        metrics: candidate.metrics,
-                        stopReason: candidate.stopReason,
-                        error: candidate.error
-                    )
-                }
+            let settled = turn.filter { !$0.live }
+            let body = settled.last(where: {
+                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.taskReports.isEmpty
+            })
+            let fallback = settled.last(where: { !copyText(of: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            if let candidate = body ?? fallback {
+                targets[candidate.id] = makeTarget(candidate)
             }
             turn.removeAll()
         }
@@ -78,5 +108,38 @@ enum TurnActions {
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return en ? "\(minutes)m \(seconds)s" : "\(minutes) 分 \(seconds) 秒"
+    }
+
+    static func processStatus(
+        live: Bool,
+        thinkingRunning: Bool,
+        toolsRunning: Bool,
+        stopReason: String,
+        hasError: Bool,
+        durationMs: Int64,
+        locale: String = "zh"
+    ) -> String {
+        let en = locale == "en"
+        if live {
+            if thinkingRunning && !toolsRunning { return en ? "Thinking" : "正在思考" }
+            if toolsRunning { return en ? "Running" : "正在执行" }
+            return en ? "Working" : "正在处理"
+        }
+        if stopReason == "aborted" { return en ? "Stopped" : "已停止" }
+        if stopReason == "interrupted" { return en ? "Paused" : "已暂停" }
+        if stopReason == "error" || hasError { return en ? "Failed" : "处理失败" }
+        let duration = formatDuration(durationMs, locale: locale)
+        if !duration.isEmpty {
+            return en ? "Completed in \(duration)" : "已完成，用时 \(duration)"
+        }
+        return en ? "Completed" : "已完成"
+    }
+
+    static func processCountsLabel(_ summary: String, locale: String = "zh") -> String {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        if trimmed.hasPrefix("+") { return trimmed }
+        let en = locale == "en"
+        return "+ " + trimmed.replacingOccurrences(of: " · ", with: en ? ", " : "，")
     }
 }

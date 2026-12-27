@@ -1,77 +1,113 @@
 import SwiftUI
 
 struct TaskDetailScreen: View {
-    @ObservedObject var repository: TaskRepository
-    @ObservedObject var chat: ChatController
+    @StateObject private var controller: TaskDetailController
     @ObservedObject var settings: SettingsRepository
     let taskId: Int
     var onBack: () -> Void
     var onOpenPreview: (String, String, String) -> Void
+    var onPreviewFence: (String, String) -> Void
     var onOpenLibrary: (Int) -> Void
 
-    @State private var payload = TaskPreviewPayload()
-    @State private var loading = true
-    @State private var error: String? = nil
-    @State private var expanded: Set<Int> = []
-    @State private var turns: [Int: TaskPreviewTurnPayload] = [:]
-    @State private var loadingSeqs: Set<Int> = []
-    @State private var processErrors: [Int: String] = [:]
-    @State private var listenerId: UUID? = nil
-    @State private var reloadTask: Task<Void, Never>? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
+         settings: SettingsRepository, taskId: Int, onBack: @escaping () -> Void,
+         onOpenPreview: @escaping (String, String, String) -> Void,
+         onPreviewFence: @escaping (String, String) -> Void,
+         onOpenLibrary: @escaping (Int) -> Void) {
+        _controller = StateObject(wrappedValue: TaskDetailController(
+            taskId: taskId, chat: chat, repository: repository, nodeManager: nodeManager))
+        self.settings = settings
+        self.taskId = taskId
+        self.onBack = onBack
+        self.onOpenPreview = onOpenPreview
+        self.onPreviewFence = onPreviewFence
+        self.onOpenLibrary = onOpenLibrary
+    }
+
+    private var state: TaskDetailController.State { controller.state }
+    private var payload: TaskPreviewPayload? { state.payload }
+    private var en: Bool { locale == "en" }
 
     var body: some View {
         VStack(spacing: 0) {
-            XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(payload.status),
+            XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
                           onBack: onBack)
-            if loading && payload.taskId == 0 {
-                LoadingPane(text: "加载任务详情…")
+            if state.loading && payload == nil {
+                LoadingPane(text: en ? "Loading task…" : "加载任务详情…")
                 Spacer()
-            } else if let error {
-                ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: "加载失败", subtitle: error)
-                XButton(text: "重试", kind: .secondary) { Task { await load(silent: false) } }
+            } else if let error = state.error, payload == nil {
+                ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: en ? "Failed to load" : "加载失败",
+                                             subtitle: error)
+                if !state.notFound && !state.forbidden {
+                    XButton(text: en ? "Retry" : "重试", kind: .secondary) { controller.retry() }
+                }
+                XButton(text: en ? "Back" : "返回", kind: .secondary, action: onBack)
                 Spacer()
-            } else {
+            } else if let payload {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        metaCard
-                        taskCard
-                        if !payload.messages.isEmpty { processSection }
-                        if let review = payload.pendingQuestion {
-                            pendingQuestionCard(review)
+                        if let error = state.error {
+                            XBanner(text: error, kind: .error)
+                            if !state.notFound && !state.forbidden {
+                                XButton(text: en ? "Reload outline" : "重试加载大纲", kind: .secondary,
+                                        enabled: !state.loading) { controller.retry() }
+                            }
                         }
-                        summaryCard
+                        metaCard(payload)
+                        taskCard(payload)
+                        if state.status == "waiting_user" { waitingBanner }
+                        currentStep
+                        todoSection
+                        resultSection
+                        libraryButton
+                        if let failure = state.latestFailure,
+                           state.status == "failed" || state.status == "interrupted" {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(en ? "Failure" : "失败原因")
+                                    .font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                                Text(failure).font(.system(size: 13 * scale)).foregroundStyle(c.red)
+                            }
+                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        processSection(payload)
                     }
                     .padding(16).padding(.bottom, 30)
                 }
             }
         }
         .background(c.bg.ignoresSafeArea())
-        .onAppear { startListening(); Task { await load(silent: false) } }
-        .onDisappear {
-            if let listenerId { chat.removeEventListener(listenerId) }
-            listenerId = nil
-            reloadTask?.cancel()
+        .onAppear { controller.start() }
+        .onDisappear { controller.close() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { controller.calibrate() }
         }
     }
 
-    private var metaCard: some View {
+    private func metaCard(_ payload: TaskPreviewPayload) -> some View {
         XCard {
             VStack(alignment: .leading, spacing: 6) {
-                metaRow("状态", statusLabel(payload.status))
-                metaRow("子智能体", payload.subAgentName.isEmpty ? "子智能体" : payload.subAgentName)
-                metaRow("类型", payload.className.isEmpty ? "—" : "\(payload.className)\(payload.classDescription.isEmpty ? "" : " · \(payload.classDescription)")")
-                metaRow("创建", formatTime(payload.createdAt) + "    更新 " + formatTime(payload.updatedAt))
+                metaRow(en ? "ID" : "编号", "#\(payload.taskId == 0 ? taskId : payload.taskId)")
+                metaRow(en ? "Sub-agent" : "子智能体", payload.subAgentName.isEmpty ? (en ? "Sub-agent" : "子智能体") : payload.subAgentName)
+                let classValue = payload.className.isEmpty ? "—" : "\(payload.className)\(payload.classDescription.isEmpty ? "" : " · \(payload.classDescription)")"
+                metaRow(en ? "Class" : "类型", classValue)
+                metaRow(en ? "Status" : "状态", statusLabel(state.status.isEmpty ? payload.status : state.status, locale: locale))
+                if !payload.createdAt.isEmpty || !payload.updatedAt.isEmpty {
+                    metaRow(en ? "Time" : "时间", formatTime(payload.createdAt) + " → " + formatTime(payload.updatedAt))
+                }
             }
         }
     }
 
-    private var taskCard: some View {
+    private func taskCard(_ payload: TaskPreviewPayload) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("任务").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-            Text(payload.taskText.isEmpty ? "（无任务原文）" : payload.taskText)
+            Text(en ? "Task" : "任务").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+            Text(payload.taskText.isEmpty ? (en ? "(No task text)" : "（无任务原文）") : payload.taskText)
                 .font(.system(size: 15 * scale)).foregroundStyle(c.text)
                 .textSelection(.enabled)
         }
@@ -80,144 +116,178 @@ struct TaskDetailScreen: View {
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
     }
 
-    private var processSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("执行流程").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-            ForEach(Array(payload.messages.enumerated()), id: \.offset) { _, msg in
-                messageView(msg)
+    private var waitingBanner: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(en ? "Waiting for you" : "需要你回复")
+                .font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.amber)
+            Text(en ? "This task is waiting for an answer in the main chat." : "任务正在等待你在主对话中回答提问。")
+                .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(c.amber.opacity(0.45), lineWidth: 0.5))
+    }
+
+    @ViewBuilder
+    private var currentStep: some View {
+        let todos = state.latestTodos
+        let current = todos.first { $0.status == "in_progress" }
+        if (state.status == "running" || state.status == "retrying"), let current {
+            HStack(alignment: .top, spacing: 8) {
+                Text(en ? "Current step" : "当前步骤")
+                    .font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.tertiary)
+                Text(current.content).font(.system(size: 13 * scale)).foregroundStyle(c.blue)
             }
         }
     }
 
     @ViewBuilder
-    private func messageView(_ msg: JSONValue) -> some View {
-        let role = msg.str("role")
-        switch role {
-        case "user":
+    private var todoSection: some View {
+        let todos = state.latestTodos
+        if !todos.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                let completed = todos.filter { $0.status == "completed" }.count
+                let valid = todos.filter { ["completed", "pending", "in_progress"].contains($0.status) }.count
+                HStack {
+                    Text(en ? "Checklist" : "任务清单")
+                        .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    Spacer()
+                    if valid > 0 {
+                        Text(en ? "\(completed)/\(valid) done" : "已完成 \(completed)/\(valid)")
+                            .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                    }
+                }
+                ForEach(todos) { todo in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: todo.status == "completed" ? "checkmark.square.fill"
+                              : (todo.status == "in_progress" ? "square.lefthalf.filled" : "square"))
+                            .font(.system(size: 14)).foregroundStyle(todo.status == "completed" ? c.green : c.tertiary)
+                        Text(todo.content)
+                            .font(.system(size: 13 * scale))
+                            .foregroundStyle(todo.status == "completed" ? c.tertiary : c.text)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var resultSection: some View {
+        let summary = state.summary ?? state.latestWorkerSummary?.summary ?? ""
+        let title = state.summaryTitle ?? state.latestWorkerSummary?.title
+        let files = state.summaryFiles.isEmpty ? (state.latestWorkerSummary?.files ?? []) : state.summaryFiles
+        let settled = ["completed", "failed", "interrupted", "waiting_user"].contains(state.status)
+        if settled && (!summary.isEmpty || !files.isEmpty) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(en ? "Result" : "总结")
+                    .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                if let title, !title.isEmpty {
+                    Text(title).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
+                }
+                if !summary.isEmpty {
+                    ChatMarkdownView(text: summary, defaultCollapseCode: settings.codeBlockCollapsed,
+                                     onPreviewFence: onPreviewFence)
+                }
+                if !files.isEmpty {
+                    PresentedFilesRow(files: files, onOpenPreview: onOpenPreview)
+                }
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+        } else if !state.live && ["completed", "failed", "interrupted"].contains(state.status) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(en ? "Result" : "总结")
+                    .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                Text(en ? "This task has no recorded summary or files." : "该任务没有记录总结或交付文件。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+            }
+        }
+    }
+
+    private var libraryButton: some View {
+        Button { onOpenLibrary(taskId) } label: {
+            Text(en ? "View delivered files" : "查看交付文件")
+                .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.blue)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(c.blueSoft).clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func processSection(_ payload: TaskPreviewPayload) -> some View {
+        let transcript = TaskDetailController.skipDuplicateTaskUser(state.entries, taskText: payload.taskText)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(en ? "Execution" : "执行流程")
+                    .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                Spacer()
+                if state.live {
+                    Text(en ? "Live" : "实时更新中")
+                        .font(.system(size: 11 * scale)).foregroundStyle(c.blue)
+                }
+            }
+            if let retry = state.retryText {
+                Text(retry).font(.system(size: 12 * scale)).foregroundStyle(c.amber)
+            }
+            if transcript.isEmpty && !state.loading {
+                Text(en ? "No transcript yet" : "暂无执行记录")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+            }
+            ForEach(transcript, id: \.id) { entry in
+                taskEntry(entry)
+            }
+            if let pending = state.pendingQuestion {
+                pendingQuestionCard(pending)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func taskEntry(_ entry: ChatEntry) -> some View {
+        switch entry {
+        case .user(let user):
             HStack {
                 Spacer(minLength: 30)
                 VStack(alignment: .leading, spacing: 4) {
-                    if msg.arr("attachments").count > 0 {
-                        Text("附件：\(msg.objects("attachments").map { $0.str("name") }.joined(separator: "、"))")
+                    if !user.attachments.isEmpty {
+                        Text(user.attachments.map(\.name).joined(separator: "、"))
                             .font(.system(size: 11 * scale)).foregroundStyle(c.blue)
                     }
-                    if !msg.str("text").isEmpty {
-                        Text(msg.str("text")).font(.system(size: 14 * scale)).foregroundStyle(c.text)
+                    if !user.text.isEmpty {
+                        Text(user.text).font(.system(size: 14 * scale)).foregroundStyle(c.text)
                             .textSelection(.enabled)
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: 18))
             }
-        case "compact":
-            Text("已折叠 \(msg.int("count")) 条历史消息").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+        case .compact(let compact):
+            Text(en ? "Folded \(compact.count) messages" : "已折叠 \(compact.count) 条历史消息")
+                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                 .frame(maxWidth: .infinity)
-        case "assistant":
-            let seq = msg.intOrNull("seq")
-            let process = msg.obj("process")
-            let processPending = process?.bool("pending") == true
-            let thinking = msg.str("thinking")
-            let tools = msg.objects("tools")
-            let hasProcess = !thinking.isEmpty || !tools.isEmpty || processPending || seq != nil
-            VStack(alignment: .leading, spacing: 6) {
-                if hasProcess {
-                    let key = seq ?? -1
-                    let isExpanded = expanded.contains(key)
-                    Button {
-                        guard let seq else { return }
-                        if isExpanded { expanded.remove(seq) } else {
-                            expanded.insert(seq)
-                            if processPending || tools.isEmpty {
-                                Task { await loadTurn(seq) }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 10, weight: .semibold)).foregroundStyle(c.tertiary)
-                            Text(processHeader(msg))
-                                .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
-                            Spacer()
-                        }
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                    if isExpanded, let seq {
-                        let loading = loadingSeqs.contains(seq)
-                        let failure = processErrors[seq]
-                        if loading { Text("正在加载过程…").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary) }
-                        else if let failure {
-                            HStack {
-                                Text("过程加载失败：\(failure)").font(.system(size: 12 * scale)).foregroundStyle(c.red)
-                                Button("重试") { Task { await loadTurn(seq) } }.font(.system(size: 12 * scale)).foregroundStyle(c.blue)
-                            }
-                        } else if let turn = turns[seq] {
-                            if !turn.thinking.isEmpty {
-                                Text(turn.thinking).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 10))
-                            }
-                            ForEach(Array(turn.tools.enumerated()), id: \.offset) { _, tool in
-                                ToolDetailRow(tool: tool)
-                            }
-                        } else if !processPending {
-                            ForEach(Array(tools.enumerated()), id: \.offset) { _, tool in
-                                ToolDetailRow(tool: tool)
-                            }
-                        }
-                    }
-                }
-                if !msg.str("text").isEmpty {
-                    ChatMarkdownView(text: msg.str("text"), defaultCollapseCode: settings.codeBlockCollapsed,
-                                     onPreviewFence: { name, code in onOpenPreview("", name, "inline:" + code) })
-                }
-                if let report = msg.obj("taskReport") {
-                    taskReportCard(report)
-                }
-            }
+        case .assistant(let assistant):
+            AssistantRow(assistant: assistant, footer: nil, isLastEntry: false,
+                         codeCollapsed: settings.codeBlockCollapsed,
+                         onOpenTask: { _ in },
+                         onOpenPreview: onOpenPreview,
+                         onPreviewFence: onPreviewFence,
+                         onUsage: { _ in },
+                         autoExpandProcess: true,
+                         loadingProcess: state.loadingProcess,
+                         processErrors: state.processErrors,
+                         onRevealProcess: { controller.revealProcess(assistant) },
+                         onRetryProcess: { seq in controller.retryProcess(assistant, seq: seq) })
         default:
             EmptyView()
         }
     }
 
-    private func processHeader(_ msg: JSONValue) -> String {
-        var parts: [String] = []
-        if !msg.str("thinking").isEmpty { parts.append("已思考") }
-        let tools = msg.objects("tools").count
-        if tools > 0 { parts.append("已查看 \(tools) 个步骤") }
-        let process = msg.obj("process")
-        if let process {
-            let thoughts = process.int("thoughts"), commands = process.int("commands"), edits = process.int("edits"), reads = process.int("reads")
-            if thoughts > 0 { parts.append("思考 \(thoughts)") }
-            if reads > 0 { parts.append("读取 \(reads)") }
-            if edits > 0 { parts.append("编辑 \(edits)") }
-            if commands > 0 { parts.append("命令 \(commands)") }
-        }
-        if parts.isEmpty { parts.append("工作步骤") }
-        return parts.joined(separator: " · ")
-    }
-
-    private func taskReportCard(_ report: JSONValue) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(report.str("title", report.str("subAgentName", "任务报告"))).font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Spacer()
-                Text(statusLabel(report.str("status", "completed"))).font(.system(size: 11 * scale)).foregroundStyle(statusColor(report.str("status", "completed"), c))
-            }
-            if !report.str("summary").isEmpty {
-                ChatMarkdownView(text: report.str("summary"), defaultCollapseCode: settings.codeBlockCollapsed)
-            }
-        }
-        .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(c.border, lineWidth: 0.5))
-    }
-
     private func pendingQuestionCard(_ question: QuestionAsk) -> some View {
         XCard(padding: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                Label("需要你回复", systemImage: "questionmark.bubble").font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.amber)
-                Text("任务正在等待你在主对话中回答提问。").font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                Label(en ? "Waiting for an answer" : "等待用户回答", systemImage: "questionmark.bubble")
+                    .font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(c.amber)
                 ForEach(question.questions) { q in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(q.question).font(.system(size: 13 * scale)).foregroundStyle(c.text)
@@ -226,43 +296,11 @@ struct TaskDetailScreen: View {
                         }
                     }
                 }
-                XButton(text: "返回对话", kind: .secondary, action: onBack)
-                Text("任务详情为只读；请在主对话中处理等待中的提问。").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                XButton(text: en ? "Back to chat" : "返回对话", kind: .secondary, action: onBack)
+                Text(en ? "Task detail is read-only. Answer in the main chat." : "任务详情为只读；请在主对话中处理等待中的提问。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
             }
         }
-    }
-
-    private var summaryCard: some View {
-        let summary = payload.summary ?? ""
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("总结").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Spacer()
-                Button("查看交付文件") { onOpenLibrary(taskId) }
-                    .font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.blue)
-            }
-            if !summary.isEmpty || !payload.summaryFiles.isEmpty {
-                if let title = payload.summaryTitle, !title.isEmpty {
-                    Text(title).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
-                }
-                if !summary.isEmpty {
-                    ChatMarkdownView(text: summary, defaultCollapseCode: settings.codeBlockCollapsed)
-                }
-                ForEach(payload.summaryFiles) { file in
-                    Button {
-                        onOpenPreview(file.path, (file.path as NSString).lastPathComponent, "")
-                    } label: {
-                        Label((file.path as NSString).lastPathComponent, systemImage: "doc")
-                            .font(.system(size: 13 * scale)).foregroundStyle(c.blue)
-                    }.buttonStyle(.plain)
-                }
-            } else if !["running", "retrying", "pending", "waiting_user"].contains(payload.status) {
-                Text("该任务没有记录总结或交付文件。").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
-            }
-        }
-        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
     }
 
     private func metaRow(_ label: String, _ value: String) -> some View {
@@ -279,94 +317,5 @@ struct TaskDetailScreen: View {
         let date = formatter.date(from: raw) ?? { formatter.formatOptions = [.withInternetDateTime]; return formatter.date(from: raw) }()
         guard let date else { return raw }
         return date.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    private func startListening() {
-        guard listenerId == nil else { return }
-        let generation = chat.state.streamGeneration
-        listenerId = chat.addEventListener { gen, event in
-            guard gen == generation, chat.state.streamGeneration == gen else { return }
-            if matches(event) {
-                reloadTask?.cancel()
-                reloadTask = Task {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    guard !Task.isCancelled else { return }
-                    await load(silent: true)
-                }
-            }
-        }
-    }
-
-    private func matches(_ event: ChatEvent) -> Bool {
-        if event.taskId == taskId { return true }
-        if event.taskReport?.taskId == taskId { return true }
-        if let agent = event.agent {
-            let id = agent.has("taskId") ? agent.intOrNull("taskId") : agent.intOrNull("task_id")
-            if id == taskId { return true }
-        }
-        if let messageTask = event.raw.intOrNull("task_id"), messageTask == taskId { return true }
-        return false
-    }
-
-    private func load(silent: Bool) async {
-        if !silent { loading = true }
-        error = nil
-        defer { loading = false }
-        do {
-            var outline = try await repository.loadOutline(taskId: taskId)
-            if outline.taskId == 0 && outline.taskText.isEmpty && outline.messages.isEmpty {
-                // Servers without outline support may answer with metadata only;
-                // fall back to meta/full before showing an empty task.
-                outline = try await repository.loadMeta(taskId: taskId)
-            }
-            if outline.taskId == 0 { outline.taskId = taskId }
-            payload = outline
-        } catch {
-            if !silent { self.error = friendlyError(error) }
-        }
-    }
-
-    private func loadTurn(_ seq: Int) async {
-        guard !loadingSeqs.contains(seq) else { return }
-        loadingSeqs.insert(seq)
-        processErrors.removeValue(forKey: seq)
-        defer { loadingSeqs.remove(seq) }
-        do {
-            turns[seq] = try await repository.loadTurn(taskId: taskId, seq: seq)
-        } catch {
-            processErrors[seq] = friendlyError(error)
-        }
-    }
-}
-
-struct ToolDetailRow: View {
-    let tool: JSONValue
-    @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: tool.bool("isError") || tool.bool("is_error") ? "xmark.circle" : "wrench.and.screwdriver")
-                    .font(.system(size: 11)).foregroundStyle(tool.bool("isError") || tool.bool("is_error") ? c.red : c.secondary)
-                Text(tool.str("name", "工具")).font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.text)
-                if let id = tool.strOrNull("id"), !id.isEmpty {
-                    Text(id).font(.system(size: 10 * scale, design: .monospaced)).foregroundStyle(c.tertiary).lineLimit(1)
-                }
-                Spacer()
-            }
-            let content = tool.str("content")
-            if !content.isEmpty {
-                ScrollView {
-                    Text(content).font(.system(size: 11 * scale, design: .monospaced))
-                        .foregroundStyle(tool.bool("isError") || tool.bool("is_error") ? c.red : c.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 220)
-                .padding(8).background(c.codeBg).clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-        }
-        .padding(10).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(c.border, lineWidth: 0.5))
     }
 }

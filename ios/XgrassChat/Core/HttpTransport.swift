@@ -203,15 +203,22 @@ final class HttpClient {
     let allowsHTTP: Bool
 
     init(pinnedPEM: String? = nil, timeout: TimeInterval = 20, allowsHTTP: Bool = false,
-         configuration: URLSessionConfiguration? = nil) {
+         streaming: Bool = false, configuration: URLSessionConfiguration? = nil) {
         let config = configuration ?? URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout * 4
+        if streaming {
+            // SSE is unbounded. A request idle timeout still kills a wedged
+            // socket; resource timeout 0 means the stream is not capped.
+            config.timeoutIntervalForRequest = 120
+            config.timeoutIntervalForResource = 0
+        } else {
+            config.timeoutIntervalForRequest = timeout
+            config.timeoutIntervalForResource = timeout * 4
+        }
         config.waitsForConnectivity = false
         config.httpAdditionalHeaders = ["Accept-Language": Locale.preferredLanguages.first ?? "zh-Hans"]
         self.delegate = PinnedSessionDelegate(pinnedPEM: pinnedPEM)

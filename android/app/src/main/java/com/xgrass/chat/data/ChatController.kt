@@ -2,6 +2,7 @@ package com.xgrass.chat.data
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.QueuedMessage
@@ -329,9 +330,28 @@ class ChatController(
         }
     }
 
-    fun abort() = launchSession { session ->
-        session.api.postJson("/api/abort", JsonObject())
-        updateState { it.copy(notice = "已请求停止") }
+    fun abort() {
+        updateState { state ->
+            state.copy(
+                notice = "已请求停止",
+                busy = false,
+                entries = state.entries.map { entry ->
+                    if (entry is AssistantEntry && entry.live) {
+                        entry.copy(
+                            live = false,
+                            finalized = true,
+                            thinkingRunning = false,
+                            stopReason = "aborted",
+                        )
+                    } else {
+                        entry
+                    }
+                },
+            )
+        }
+        launchSession { session ->
+            session.api.postJson("/api/abort", JsonObject())
+        }
     }
 
     fun compact() = launchSession { session ->

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum UiSpace {
     static let xxs: CGFloat = 2
@@ -33,15 +34,24 @@ enum UiMetrics {
     static let readingGutter: CGFloat = 16
     static let drawerWidth: CGFloat = 320
     static let drawerMinResidual: CGFloat = 56
-    static let userBubbleMaxFraction: CGFloat = 0.82
+    static let userBubbleMaxFraction: CGFloat = 0.70
+    static let userBubbleRadius: CGFloat = 16
+    static let userBubbleTailRadius: CGFloat = 6
+    static let userImageThumb: CGFloat = 132
+    static let composerImageThumb: CGFloat = 64
     static let processLead: CGFloat = 24
     static let processGap: CGFloat = 8
     static let processIndent: CGFloat = 32
     static let processMinHeight: CGFloat = 32
     static let composerMaxWidth: CGFloat = 696
-    static let composerInset: CGFloat = 12
-    static let composerRadius: CGFloat = 24
-    static let composerTextSize: CGFloat = 15
+    static let composerInset: CGFloat = readingGutter
+    static let composerRadius: CGFloat = 26
+    static let composerMultilineRadius: CGFloat = 22
+    static let composerActionSize: CGFloat = 34
+    static let composerFieldMinHeight: CGFloat = 48
+    static let composerVerticalInset: CGFloat = 12
+    static let composerExpandAfterLines = 2
+    static let composerTextSize: CGFloat = 16
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
     static let settingsInset: CGFloat = 16
@@ -69,16 +79,41 @@ enum UiMetrics {
 
 enum ComposerAction { case stop, voice, send }
 
-func composerAction(busy: Bool, canSend: Bool, speechAvailable: Bool) -> ComposerAction {
+func composerAction(busy: Bool, canSend: Bool, speechAvailable _: Bool) -> ComposerAction {
     if busy && !canSend { return .stop }
-    if !canSend && speechAvailable { return .voice }
+    if !canSend { return .voice }
     return .send
 }
 
 func composerSendEnabled(canSend: Bool, submitting: Bool) -> Bool { canSend && !submitting }
 
+func composerShowsExpand(lineCount: Int, expanded: Bool) -> Bool {
+    expanded || lineCount > UiMetrics.composerExpandAfterLines
+}
+
+func dismissKeyboard() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
 enum TimelineRowKind {
     case historyEdge, user, assistantBody, assistantProcess, assistantCard, turnActions, reminder, compact, taskOrReport
+}
+
+/// Two viewports of already-rendered history above the fold, matching Tauri
+/// `needsOlderBuffer`: `scrollTop < clientHeight * 2`.
+func needsOlderHistoryBuffer(contentMinY: CGFloat, viewportHeight: CGFloat) -> Bool {
+    guard viewportHeight > 0 else { return false }
+    let scrollTop = max(0, -contentMinY)
+    return scrollTop < viewportHeight * 2
+}
+
+/// Pin a chat ScrollView to the last row using the **already-resized** bounds.
+/// Extra bottom inset (keyboard / home indicator) must not be added: the parent
+/// column already shrank the timeline, so including it overscrolls into empty
+/// space and LazyVStack unloads every row (blank history).
+func timelineBottomOffset(contentHeight: CGFloat, boundsHeight: CGFloat, topInset: CGFloat = 0) -> CGFloat {
+    guard boundsHeight > 1 else { return -topInset }
+    return max(-topInset, contentHeight - boundsHeight)
 }
 
 func timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind) -> CGFloat {

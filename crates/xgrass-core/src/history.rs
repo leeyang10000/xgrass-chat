@@ -530,6 +530,113 @@ fn turn_surface(events: &[xgrass_harness::session::SessionEvent], seq: u64) -> O
     Some(surface)
 }
 
+/// Session logs usually omit `stopReason` on `assistant/message` (the model
+/// finish, not the user action). Replay must still keep aborted / interrupted
+/// turns from looking like they completed after a harness restart.
+fn assistant_stop_reason_from_message(data: &Value) -> String {
+    if data.get("interrupted").and_then(Value::as_bool) == Some(true) {
+        return "aborted".into();
+    }
+    data.get("stopReason")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("stop")
+        .to_string()
+}
+
+fn map_turn_end_to_stop(kind: Option<&str>) -> Option<&'static str> {
+    match kind {
+        Some("aborted") => Some("aborted"),
+        Some("interrupted") => Some("interrupted"),
+        Some("error") | Some("blocked") => Some("error"),
+        _ => None,
+    }
+}
+
+fn stop_reason_rank(reason: &str) -> u8 {
+    match reason {
+        "aborted" => 4,
+        "interrupted" => 3,
+        "error" => 2,
+        "stop" | "tool" | "end_turn" | "" => 0,
+        _ => 1,
+    }
+}
+
+/// Overlay `turn/end` (and crash-orphaned open turns) onto the assistant rows
+/// of that turn so a reload cannot rewrite 已停止 / 已暂停 as 已完成.
+fn overlay_turn_stop_reasons(
+    items: &mut [TranscriptItem],
+    events: &[xgrass_harness::session::SessionEvent],
+) {
+    let mut seq_to_turn: HashMap<u64, u64> = HashMap::new();
+    let mut turn_reason: HashMap<u64, String> = HashMap::new();
+    let mut open_turn: Option<u64> = None;
+    for event in events {
+        match event.kind.as_str() {
+            "turn/start" => {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    if let Some(prev) = open_turn.take() {
+                        turn_reason
+                            .entry(prev)
+                            .or_insert_with(|| "interrupted".into());
+                    }
+                    open_turn = Some(turn);
+                }
+            }
+            "turn/end" => {
+                let turn = event.data.get("turn").and_then(Value::as_u64);
+                let kind = event
+                    .data
+                    .get("reason")
+                    .and_then(|reason| reason.get("kind"))
+                    .and_then(Value::as_str);
+                if let Some(turn) = turn {
+                    if let Some(reason) = map_turn_end_to_stop(kind) {
+                        turn_reason.insert(turn, reason.into());
+                    }
+                    if open_turn == Some(turn) {
+                        open_turn = None;
+                    }
+                }
+            }
+            "assistant/message" => {
+                if let Some(turn) = event
+                    .data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .or(open_turn)
+                {
+                    seq_to_turn.insert(event.seq, turn);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(turn) = open_turn {
+        turn_reason
+            .entry(turn)
+            .or_insert_with(|| "interrupted".into());
+    }
+    for item in items {
+        let TranscriptItem::Assistant {
+            seq, stop_reason, ..
+        } = item
+        else {
+            continue;
+        };
+        let Some(turn) = seq_to_turn.get(seq) else {
+            continue;
+        };
+        let Some(reason) = turn_reason.get(turn) else {
+            continue;
+        };
+        if stop_reason_rank(reason) > stop_reason_rank(stop_reason) {
+            *stop_reason = reason.clone();
+        }
+    }
+}
+
 fn transcript_outline(
     events: &[xgrass_harness::session::SessionEvent],
     surface: &[u64],
@@ -630,12 +737,7 @@ fn transcript_outline(
                 if !process.is_empty() {
                     process.pending = true;
                 }
-                let stop_reason = event
-                    .data
-                    .get("stopReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stop")
-                    .to_string();
+                let stop_reason = assistant_stop_reason_from_message(&event.data);
                 let usage = event
                     .data
                     .get("usage")
@@ -688,6 +790,7 @@ fn transcript_outline(
             _ => {}
         }
     }
+    overlay_turn_stop_reasons(&mut items, events);
     items
 }
 
@@ -1034,12 +1137,7 @@ fn transcript_items(
                         usage.duration_ms = timing.get("durationMs").and_then(Value::as_u64);
                     }
                 }
-                let stop_reason = event
-                    .data
-                    .get("stopReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("stop")
-                    .to_string();
+                let stop_reason = assistant_stop_reason_from_message(&event.data);
                 items.push(TranscriptItem::Assistant {
                     seq: event.seq,
                     text,
@@ -1209,6 +1307,7 @@ fn transcript_items(
         }
     }
 
+    overlay_turn_stop_reasons(&mut items, events);
     items
 }
 
@@ -2184,6 +2283,68 @@ mod tests {
         assert_eq!(citations[0]["url"], "https://new.test");
         assert_eq!(citations[0]["title"], "New");
         assert_eq!(citations[1]["index"], 2);
+    }
+
+    #[test]
+    fn aborted_turn_keeps_stop_reason_after_replay() {
+        let events = vec![
+            event(0, "turn/start", json!({ "turn": 1 })),
+            event(
+                1,
+                "user/message",
+                serde_json::to_value(Message::user("stop this")).unwrap(),
+            ),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "interrupted": true,
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("partial")],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+            event(
+                3,
+                "turn/end",
+                json!({
+                    "turn": 1,
+                    "reason": { "kind": "aborted", "reason": { "kind": "user" } },
+                }),
+            ),
+        ];
+        let built = build(&events, &[1, 2], &[]);
+        assert_eq!(built["messages"][1]["stopReason"], "aborted");
+        let (outline, _) = build_task_preview(&events);
+        assert_eq!(outline[1]["stopReason"], "aborted");
+    }
+
+    #[test]
+    fn open_turn_without_end_is_interrupted_not_completed() {
+        let events = vec![
+            event(0, "turn/start", json!({ "turn": 1 })),
+            event(
+                1,
+                "user/message",
+                serde_json::to_value(Message::user("keep going")).unwrap(),
+            ),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "message": Message::assistant(vec![ContentBlock::text("mid")], "p", "m"),
+                }),
+            ),
+        ];
+        let built = build(&events, &[1, 2], &[]);
+        assert_eq!(built["messages"][1]["stopReason"], "interrupted");
+        let (outline, _) = build_task_preview(&events);
+        assert_eq!(outline[1]["stopReason"], "interrupted");
     }
 
     /// Append one human round: prompt, assistant with a tool call, and the

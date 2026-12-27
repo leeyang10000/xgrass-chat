@@ -14,6 +14,68 @@ private struct TimelineMetricsKey: PreferenceKey {
     }
 }
 
+/// UIKit offset is the only reliable way to cancel an in-flight pan and pin
+/// a LazyVStack chat to the last row. ScrollViewReader.scrollTo often no-ops
+/// while the view is decelerating.
+private final class TimelineScroller {
+    weak var scrollView: UIScrollView?
+
+    func bind(from view: UIView) {
+        var current: UIView? = view
+        while let node = current {
+            if let scroll = node as? UIScrollView {
+                scrollView = scroll
+                // Parent VStack already shrinks for the keyboard. If this
+                // UIScrollView also pads for IME, pinning to bottom overscrolls
+                // and LazyVStack unloads every chat row (blank history).
+                scroll.contentInsetAdjustmentBehavior = .never
+                scroll.automaticallyAdjustsScrollIndicatorInsets = false
+                scroll.keyboardDismissMode = .none
+                return
+            }
+            current = node.superview
+        }
+    }
+
+    func stop() {
+        guard let scroll = scrollView else { return }
+        guard scroll.isDecelerating || scroll.isDragging || scroll.isTracking else { return }
+        scroll.setContentOffset(scroll.contentOffset, animated: false)
+        scroll.panGestureRecognizer.isEnabled = false
+        scroll.panGestureRecognizer.isEnabled = true
+    }
+
+    var userScrolling: Bool {
+        guard let scroll = scrollView else { return false }
+        return scroll.isDragging || scroll.isTracking || scroll.isDecelerating
+    }
+
+    func toBottom(animated: Bool) {
+        guard let scroll = scrollView else { return }
+        scroll.layoutIfNeeded()
+        let boundsH = scroll.bounds.height
+        guard boundsH > 1 else { return }
+        let y = timelineBottomOffset(contentHeight: scroll.contentSize.height,
+                                     boundsHeight: boundsH,
+                                     topInset: scroll.adjustedContentInset.top)
+        if abs(scroll.contentOffset.y - y) < 1 { return }
+        scroll.setContentOffset(CGPoint(x: 0, y: y), animated: animated)
+    }
+}
+
+private struct ScrollViewLocator: UIViewRepresentable {
+    let scroller: TimelineScroller
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async { scroller.bind(from: uiView) }
+    }
+}
+
 struct ChatTimelineView: View {
     let state: ChatState
     let codeCollapsed: Bool
@@ -23,8 +85,11 @@ struct ChatTimelineView: View {
     var onPreviewFence: (String, String) -> Void
     var onRetryHistory: () -> Void
     var onLoadOlder: () -> Void
+    var loadImage: ((String) async -> Data?)? = nil
 
     @State private var following = true
+    @State private var pinningBottom = false
+    @State private var scroller = TimelineScroller()
     @State private var viewportHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
     @State private var contentMinY: CGFloat = 0
@@ -37,6 +102,18 @@ struct ChatTimelineView: View {
     @Environment(\.xFontScale) private var scale
     private let bottomId = "xgrass-timeline-bottom"
     private var turnFooters: [String: TurnFooterTarget] { TurnActions.deriveTurnFooters(state.entries) }
+    private var lastToolFingerprint: Int {
+        guard let tools = state.entries.last?.assistant?.tools else { return 0 }
+        var hasher = Hasher()
+        hasher.combine(tools.count)
+        for tool in tools {
+            hasher.combine(tool.id)
+            hasher.combine(tool.running)
+            hasher.combine(tool.content.count)
+            hasher.combine(tool.todos.count)
+        }
+        return hasher.finalize()
+    }
 
     private var distanceToBottom: CGFloat {
         max(0, contentMinY + contentHeight - viewportHeight)
@@ -45,16 +122,9 @@ struct ChatTimelineView: View {
     var body: some View {
         GeometryReader { outer in
             ScrollViewReader { reader in
+                ZStack(alignment: .bottom) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if state.loadingOlder {
-                            HStack { Spacer(); ProgressView().tint(c.blue); Spacer() }.padding(.vertical, 8)
-                        } else if state.hasMore {
-                            Button { onLoadOlder() } label: {
-                                Text("加载更早的消息").font(.system(size: 12 * scale)).foregroundStyle(c.blue)
-                                    .frame(maxWidth: .infinity, minHeight: 36)
-                            }.buttonStyle(.plain)
-                        }
                         if let error = state.historyError {
                             XBanner(text: error, kind: .error)
                                 .overlay(alignment: .trailing) {
@@ -75,6 +145,8 @@ struct ChatTimelineView: View {
                     }
                     .padding(.top, 8)
                     .padding(.bottom, 12)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
                     .background(
                         GeometryReader { geo in
                             Color.clear.preference(key: TimelineMetricsKey.self,
@@ -82,49 +154,90 @@ struct ChatTimelineView: View {
                                                                           height: geo.size.height))
                         }
                     )
+                    .background(ScrollViewLocator(scroller: scroller).frame(width: 0, height: 0))
                 }
                 .coordinateSpace(name: "timeline")
-                .scrollDismissesKeyboard(.interactively)
+                .scrollDismissesKeyboard(.never)
                 .onPreferenceChange(TimelineMetricsKey.self) { value in
-                    guard value.height > 0 else { return }
+                    guard viewportHeight > 1, value.height > 0 else { return }
+                    let grew = value.height > contentHeight + 1
                     contentHeight = value.height
                     contentMinY = value.minY
+                    maybeLoadOlder()
                     let distance = max(0, value.minY + value.height - viewportHeight)
-                    if distance < 80 {
+                    if scroller.userScrolling {
+                        following = distance < 80
+                        return
+                    }
+                    if following {
+                        // Only pin when content actually grew. Distance jitter
+                        // during keyboard animation is not growth and used to
+                        // overscroll the timeline into a blank frame.
+                        if !pinningBottom, grew {
+                            pinToBottom(reader, animated: false)
+                        }
+                    } else if distance < 80 {
                         following = true
-                    } else if distance > 180 {
-                        following = false
                     }
                 }
-                .onAppear { viewportHeight = outer.size.height }
-                .onChange(of: outer.size.height) { _, newValue in viewportHeight = newValue }
+                .onChange(of: outer.size.height) { _, newValue in
+                    let previous = viewportHeight
+                    viewportHeight = newValue
+                    if following, newValue > 1, abs(newValue - previous) > 1 {
+                        pinToBottom(reader, animated: false, settle: false)
+                    }
+                }
+                .onChange(of: state.loadingHistory) { _, loading in
+                    if !loading {
+                        following = true
+                        pinToBottom(reader, animated: false)
+                        maybeLoadOlder()
+                    }
+                }
                 .onChange(of: state.entries.first?.id) { oldValue, newValue in
-                    if let oldValue, oldValue != newValue, state.entries.contains(where: { $0.id == oldValue }),
-                       state.loadingOlder == false, state.entries.count > lastEntryCount {
-                        // History prepended: keep the previously visible row anchored.
-                        let newCount = state.entries.count
-                        let oldCount = lastEntryCount
-                        if newCount > oldCount, lastFirstId == oldValue {
-                            reader.scrollTo(oldValue, anchor: .top)
-                        }
+                    if !following, let oldValue, oldValue != newValue,
+                       state.entries.contains(where: { $0.id == oldValue }),
+                       state.entries.count > lastEntryCount, lastFirstId == oldValue {
+                        // History prepended while reading older turns: keep
+                        // the previously visible row where it was.
+                        reader.scrollTo(oldValue, anchor: .top)
                     }
                     lastFirstId = newValue
+                    maybeLoadOlder()
+                }
+                .onChange(of: state.loadingOlder) { _, loading in
+                    if !loading { maybeLoadOlder() }
                 }
                 .onChange(of: state.entries.count) { _, newCount in
                     if newCount < lastEntryCount {
                         following = true
                     }
+                    if following, lastEntryCount == 0, newCount > 0 {
+                        pinToBottom(reader, animated: false)
+                    }
                     lastEntryCount = newCount
                 }
                 .onChange(of: state.entries.last?.id) { _, newValue in
                     lastEntryId = newValue
-                    if following { scrollToBottom(reader, animated: false) }
+                    if following { pinToBottom(reader, animated: false) }
+                }
+                .onChange(of: state.busy) { _, busy in
+                    if busy {
+                        following = true
+                        pinToBottom(reader, animated: false)
+                    }
                 }
                 .onChange(of: state.entries.last?.assistant?.text) { _, _ in
-                    if following { scrollToBottom(reader, animated: false) }
+                    if following { pinToBottom(reader, animated: false) }
+                }
+                .onChange(of: state.entries.last?.assistant?.thinking) { _, _ in
+                    if following { pinToBottom(reader, animated: false) }
                 }
                 .onChange(of: state.entries.last?.assistant?.tools.count) { _, _ in
-                    if following { scrollToBottom(reader, animated: false) }
+                    if following { pinToBottom(reader, animated: false) }
+                }
+                .onChange(of: lastToolFingerprint) { _, _ in
+                    if following { pinToBottom(reader, animated: false) }
                 }
                 .onChange(of: state.streamGeneration) { _, _ in
                     following = true
@@ -132,30 +245,19 @@ struct ChatTimelineView: View {
                     lastEntryCount = state.entries.count
                 }
                 .onAppear {
+                    following = true
+                    viewportHeight = outer.size.height
                     lastFirstId = state.entries.first?.id
                     lastEntryId = state.entries.last?.id
                     lastEntryCount = state.entries.count
-                    if following { scrollToBottom(reader, animated: false) }
+                    pinToBottom(reader, animated: false)
+                    maybeLoadOlder()
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    if !following && distanceToBottom > 140 {
-                        Button {
-                            following = true
-                            scrollToBottom(reader, animated: true)
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(c.text)
-                                .frame(width: 44, height: 44)
-                                .background(c.surface)
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
-                                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, 14).padding(.bottom, 10)
-                        .accessibilityLabel("回到底部")
-                    }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    if following { pinToBottom(reader, animated: false, settle: false) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                    if following { pinToBottom(reader, animated: false, settle: false) }
                 }
                 .sheet(item: Binding(
                     get: { usageMetrics.map { UsageBox(metrics: $0) } },
@@ -163,7 +265,38 @@ struct ChatTimelineView: View {
                 )) { box in
                     UsageSheet(metrics: box.metrics)
                 }
+
+                if !following && distanceToBottom > 80 {
+                    Button {
+                        pinToBottom(reader, animated: true)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(c.text)
+                            .frame(width: 44, height: 44)
+                            .background(c.surface)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .contentShape(Circle())
+                    .padding(.bottom, 10)
+                    .zIndex(20)
+                    .accessibilityLabel("回到底部")
+                }
+                }
+                .frame(width: outer.size.width, height: outer.size.height)
+                .clipped()
             }
+        }
+    }
+
+    private func maybeLoadOlder() {
+        guard state.hasMore, !state.loadingOlder, !state.loadingHistory, state.beforeSeq != nil else { return }
+        guard viewportHeight > 1 else { return }
+        if needsOlderHistoryBuffer(contentMinY: contentMinY, viewportHeight: viewportHeight) {
+            onLoadOlder()
         }
     }
 
@@ -179,11 +312,28 @@ struct ChatTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func scrollToBottom(_ reader: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.2)) { reader.scrollTo(bottomId, anchor: .bottom) }
-        } else {
+    private func pinToBottom(_ reader: ScrollViewProxy, animated: Bool, settle: Bool = true) {
+        following = true
+        pinningBottom = true
+        if scroller.userScrolling { scroller.stop() }
+        let lastId = state.entries.last?.id
+        let apply: () -> Void = {
+            if let lastId { reader.scrollTo(lastId, anchor: .bottom) }
             reader.scrollTo(bottomId, anchor: .bottom)
+            scroller.toBottom(animated: animated)
+        }
+        apply()
+        DispatchQueue.main.async {
+            apply()
+            guard settle else {
+                pinningBottom = false
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { apply() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                apply()
+                pinningBottom = false
+            }
         }
     }
 
@@ -234,65 +384,41 @@ struct ChatTimelineView: View {
     }
 
     private func userRow(_ user: UserEntry, width: CGFloat) -> some View {
-        let maxBubble = min(UiMetrics.readingMaxWidth * 0.82, max(120, (min(width, UiMetrics.readingMaxWidth) - UiMetrics.readingGutter * 2) * UiMetrics.userBubbleMaxFraction))
+        let column = min(width, UiMetrics.readingMaxWidth) - UiMetrics.readingGutter * 2
+        let maxBubble = min(525, max(96, column * UiMetrics.userBubbleMaxFraction))
         return HStack {
             Spacer(minLength: 24)
             VStack(alignment: .trailing, spacing: 8) {
                 if !user.attachments.isEmpty {
-                    VStack(alignment: .trailing, spacing: 6) {
-                        ForEach(user.attachments) { attachment in
-                            Button {
-                                let ext = PreviewKindClassifier.extensionOf(attachment.name)
-                                let mime = PreviewKindClassifier.mimeForExtension(attachment.name)
-                                if !attachment.path.isEmpty {
-                                    onOpenPreview(attachment.path, attachment.name, mime)
-                                } else if !extensionOrEmpty(ext).isEmpty {
-                                    // Pending attachment preview handled by composer chip.
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "paperclip").font(.system(size: 12))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(attachment.name.isEmpty ? attachment.path : attachment.name)
-                                            .font(.system(size: 13 * scale, weight: .medium)).lineLimit(1)
-                                        if let size = attachment.size {
-                                            Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                                                .font(.system(size: 10 * scale)).foregroundStyle(c.tertiary)
-                                        }
-                                    }
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(c.tertiary)
-                                }
-                                .foregroundStyle(c.text)
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(c.surface)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(c.border, lineWidth: 0.5))
-                            }.buttonStyle(.plain)
-                        }
-                    }
+                    FlowAttachments(attachments: user.attachments, maxWidth: maxBubble,
+                                    loadImage: loadImage, onOpenPreview: onOpenPreview)
                 }
                 if !user.text.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if user.plan {
-                            Label("计划模式", systemImage: "map").font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.blue)
+                            Label("计划模式", systemImage: "list.bullet.clipboard")
+                                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.blue)
                         }
                         Text(user.text)
                             .font(.system(size: 15 * scale))
                             .foregroundStyle(c.text)
                             .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 9)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(c.bubble)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .clipShape(UnevenRoundedRectangle(
+                        topLeadingRadius: UiMetrics.userBubbleRadius,
+                        bottomLeadingRadius: UiMetrics.userBubbleRadius,
+                        bottomTrailingRadius: UiMetrics.userBubbleTailRadius,
+                        topTrailingRadius: UiMetrics.userBubbleRadius,
+                        style: .continuous))
                     .frame(maxWidth: maxBubble, alignment: .trailing)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
-
-    private func extensionOrEmpty(_ value: String) -> String { value }
 
     private func compactRow(_ compact: CompactEntry) -> some View {
         VStack(spacing: 4) {
@@ -302,8 +428,11 @@ struct ChatTimelineView: View {
             }
             .foregroundStyle(c.tertiary)
             if !compact.summary.isEmpty {
-                Text(compact.summary).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                    .multilineTextAlignment(.center).lineLimit(6)
+                Text(compact.summary)
+                    .font(.system(size: 12 * scale, design: .monospaced))
+                    .foregroundStyle(c.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -344,6 +473,35 @@ struct ChatTimelineView: View {
     }
 }
 
+private struct FlowAttachments: View {
+    let attachments: [AttachmentRef]
+    let maxWidth: CGFloat
+    var loadImage: ((String) async -> Data?)?
+    var onOpenPreview: (String, String, String) -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            ForEach(attachments) { attachment in
+                let name = attachment.name.isEmpty ? attachment.path : attachment.name
+                let mime = PreviewKindClassifier.mimeForExtension(name)
+                let isImage = PreviewKindClassifier.hasImageExtension(name) && !attachment.path.isEmpty
+                if isImage, let loadImage {
+                    NodeImageThumb(path: attachment.path, name: name, load: loadImage) {
+                        onOpenPreview(attachment.path, name, mime)
+                    }
+                } else {
+                    UserFileChip(name: name, size: attachment.size) {
+                        if !attachment.path.isEmpty {
+                            onOpenPreview(attachment.path, name, mime)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: maxWidth, alignment: .trailing)
+    }
+}
+
 private struct UsageBox: Identifiable {
     let id = UUID()
     let metrics: AssistantMetrics
@@ -358,14 +516,23 @@ struct AssistantRow: View {
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onUsage: (AssistantMetrics) -> Void
+    var autoExpandProcess: Bool = false
+    var loadingProcess: Set<Int> = []
+    var processErrors: [Int: String] = [:]
+    var onRevealProcess: (() -> Void)? = nil
+    var onRetryProcess: ((Int) -> Void)? = nil
 
-    @State private var processExpanded = false
+    @State private var processToggled: Bool? = nil
     @State private var copied = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    private var processExpanded: Bool { processToggled ?? (autoExpandProcess && assistant.live) }
 
     private var hasProcess: Bool {
         !assistant.thinking.isEmpty || !assistant.tools.isEmpty
+            || assistant.processPending || !assistant.processSeqs.isEmpty
     }
 
     var body: some View {
@@ -376,9 +543,8 @@ struct AssistantRow: View {
             if let retry = assistant.retryText {
                 Label(retry, systemImage: "arrow.clockwise").font(.system(size: 12 * scale))
                     .foregroundStyle(c.amber)
-                    .padding(.leading, UiMetrics.processLead + UiMetrics.processGap)
             }
-            if !assistant.text.isEmpty {
+            if !assistant.text.isEmpty && assistant.taskReports.isEmpty {
                 ChatMarkdownView(text: assistant.text, defaultCollapseCode: codeCollapsed,
                                  onPreviewFence: onPreviewFence)
             }
@@ -386,103 +552,45 @@ struct AssistantRow: View {
                 XBanner(text: error, kind: .error)
             }
             if !assistant.planCards.isEmpty {
-                ForEach(assistant.planCards) { card in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label(card.title.isEmpty ? "计划" : card.title, systemImage: "map").font(.system(size: 13 * scale, weight: .semibold))
-                            Spacer()
+                VStack(spacing: 8) {
+                    ForEach(assistant.planCards) { card in
+                        ChatFileCardRow(
+                            systemName: "doc.text",
+                            iconTint: c.blue,
+                            iconBackground: c.blueSoft,
+                            title: card.title.isEmpty ? "计划" : card.title,
+                            meta: locale == "en" ? "Plan · Markdown" : "计划 · Markdown"
+                        ) {
                             if let path = card.path, !path.isEmpty {
-                                Text(path).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(1)
+                                onOpenPreview(path, (card.title.isEmpty ? "计划" : card.title) + ".md", "text/markdown")
+                            } else if let plan = card.plan, !plan.isEmpty {
+                                onPreviewFence((card.title.isEmpty ? "计划" : card.title) + ".md", plan)
                             }
                         }
-                        if let plan = card.plan, !plan.isEmpty {
-                            ChatMarkdownView(text: plan, defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
-                                .padding(10)
-                                .background(c.bgSoft)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
                     }
-                    .padding(12)
-                    .background(c.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
-                    .padding(.leading, UiMetrics.processLead + UiMetrics.processGap)
                 }
             }
             if !assistant.taskCards.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(assistant.taskCards) { card in
-                        Button { onOpenTask(card.taskId) } label: {
-                            TaskCardRow(card: card)
-                        }.buttonStyle(.plain)
+                        TaskCardRow(card: card) { onOpenTask(card.taskId) }
                     }
                 }
             }
             if !assistant.taskReports.isEmpty {
-                ForEach(assistant.taskReports, id: \.taskId) { report in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label(report.title?.isEmpty == false ? report.title! : (report.subAgentName.isEmpty ? "任务报告" : report.subAgentName),
-                                  systemImage: "doc.text")
-                                .font(.system(size: 13 * scale, weight: .semibold))
-                            Spacer()
-                            Text(statusLabel(report.status)).font(.system(size: 11 * scale)).foregroundStyle(statusColor(report.status, c))
-                        }
-                        if !report.task.isEmpty { Text(report.task).font(.system(size: 12 * scale)).foregroundStyle(c.tertiary) }
-                        if !report.summary.isEmpty {
-                            ChatMarkdownView(text: report.summary, defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
-                        }
+                VStack(spacing: 8) {
+                    ForEach(assistant.taskReports, id: \.taskId) { report in
+                        TaskReportCardView(report: report, codeCollapsed: codeCollapsed,
+                                           onPreviewFence: onPreviewFence) { onOpenTask(report.taskId) }
                     }
-                    .padding(12)
-                    .background(c.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
-                    .contentShape(Rectangle())
-                    .onTapGesture { onOpenTask(report.taskId) }
                 }
             }
             if !assistant.presented.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(assistant.presented) { file in
-                        Button {
-                            onOpenPreview(file.path, (file.path as NSString).lastPathComponent,
-                                          PreviewKindClassifier.mimeForExtension(file.path))
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "doc")
-
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text((file.path as NSString).lastPathComponent).font(.system(size: 13 * scale, weight: .medium))
-                                        .lineLimit(1)
-                                    if let description = file.description, !description.isEmpty {
-                                        Text(description).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(2)
-                                    }
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(c.tertiary)
-                            }
-                            .foregroundStyle(c.text)
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .background(c.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(c.border, lineWidth: 0.5))
-                        }.buttonStyle(.plain)
-                    }
-                }
+                PresentedFilesRow(files: assistant.presented, onOpenPreview: onOpenPreview)
             }
             if let worker = assistant.workerSummary {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label(worker.title ?? "子任务摘要", systemImage: "square.stack.3d.up")
-                        .font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.secondary)
-                    if !worker.summary.isEmpty { ChatMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence) }
-                    ForEach(worker.files) { file in
-                        Button { onOpenPreview(file.path, (file.path as NSString).lastPathComponent, PreviewKindClassifier.mimeForExtension(file.path)) } label: {
-                            Label((file.path as NSString).lastPathComponent, systemImage: "doc").font(.system(size: 12 * scale)).foregroundStyle(c.blue)
-                        }.buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-                .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
+                WorkerSummaryCardView(worker: worker, codeCollapsed: codeCollapsed,
+                                      onPreviewFence: onPreviewFence, onOpenPreview: onOpenPreview)
             }
             ForEach(Array(assistant.appMessages.enumerated()), id: \.offset) { _, message in
                 VStack(alignment: .leading, spacing: 4) {
@@ -513,19 +621,35 @@ struct AssistantRow: View {
                     .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
                 }
             }
+            if assistant.stopReason == "aborted" || assistant.stopReason == "interrupted" {
+                Text(assistant.stopReason == "interrupted" ? "已暂停" : "已停止")
+                    .font(.system(size: 11 * scale, weight: .medium))
+                    .foregroundStyle(c.amber)
+                    .padding(.horizontal, 8)
+                    .frame(height: 20)
+                    .background(c.amber.opacity(0.12))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(c.amber.opacity(0.3), lineWidth: 0.5))
+            }
             if let footer {
                 HStack(spacing: 4) {
-                    Button {
-                        UIPasteboard.general.string = footer.text
-                        copied = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
-                    } label: {
-                        Label(copied ? "已复制" : "复制回复", systemImage: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12 * scale, weight: .medium))
-                            .foregroundStyle(copyColor)
-                            .frame(minHeight: 36)
-                            .padding(.horizontal, 8)
-                    }.buttonStyle(.plain)
+                    if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            UIPasteboard.general.string = footer.text
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+                        } label: {
+                            Image(systemName: copied ? "checkmark" : "square.on.square")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(copyColor)
+                                .frame(width: 36, height: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(copied ? "已复制" : "复制回复")
+                    }
+                    if footer.timestamp > 0 {
+                        TimestampToggle(milliseconds: footer.timestamp, locale: locale)
+                    }
                     Spacer()
                     if let metrics = footer.metrics ?? assistant.metrics, TurnMetrics.hasMetrics(metrics) {
                         Button { onUsage(metrics) } label: {
@@ -548,149 +672,451 @@ struct AssistantRow: View {
 
     private var processArea: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(.easeInOut(duration: 0.15)) { processExpanded.toggle() } } label: {
-                HStack(spacing: 8) {
-                    ZStack {
-                        Circle().stroke(assistant.live && (assistant.thinkingRunning || assistant.tools.contains { $0.running }) ? c.blue : c.borderStrong, lineWidth: 1.2)
-                            Image(systemName: assistant.error != nil ? "exclamationmark" : "sparkles")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(assistant.runningTint(c))
-                        }
-                    .frame(width: 22, height: 22)
-                    Text(processTitle).font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.secondary)
-                    if !assistant.processSummary.isEmpty {
-                        Text(assistant.processSummary).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(1)
+            Button { withAnimation(.easeInOut(duration: 0.15)) { processToggled = !processExpanded } } label: {
+                HStack(spacing: 4) {
+                    Text(processTitle)
+                        .font(.system(size: 14 * scale))
+                        .foregroundStyle(processStatusColor)
+                        .lineLimit(1)
+                    if !processCounts.isEmpty {
+                        Text(processCounts)
+                            .font(.system(size: 13 * scale))
+                            .foregroundStyle(c.tertiary)
+                            .lineLimit(1)
+                            .padding(.leading, 4)
                     }
-                    Spacer(minLength: 4)
-                    Image(systemName: processExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(c.tertiary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(c.tertiary)
+                        .rotationEffect(.degrees(processExpanded ? 180 : 0))
+                        .padding(.leading, 4)
+                    Spacer(minLength: 0)
                 }
-                .frame(minHeight: UiMetrics.processMinHeight)
+                .frame(height: 33)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(c.border).frame(height: 0.5)
+                }
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
             if processExpanded {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
                     if !assistant.thinking.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("思考").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                            Text(assistant.thinking).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxHeight: 280, alignment: .top)
-                                .clipped()
+                        ProcessDisclosureRow(
+                            symbol: ProcessPresentation.thinkingSymbol(),
+                            title: ProcessPresentation.thinkingTitle(running: assistant.thinkingRunning, locale: locale),
+                            summary: ProcessPresentation.thinkingPreview(assistant.thinking, running: assistant.thinkingRunning),
+                            running: assistant.thinkingRunning,
+                            isError: false
+                        ) {
+                            ChatMarkdownView(text: assistant.thinking, defaultCollapseCode: true,
+                                             compact: true, onPreviewFence: onPreviewFence)
                         }
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                     ForEach(assistant.tools) { tool in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                if tool.running { ProgressView().scaleEffect(0.6).frame(width: 12, height: 12) }
-                                else { Image(systemName: tool.isError ? "xmark.circle" : "checkmark.circle").font(.system(size: 11)).foregroundStyle(tool.isError ? c.red : c.green) }
-                                Text(tool.title?.isEmpty == false ? tool.title! : (tool.name.isEmpty ? "工具" : tool.name))
-                                    .font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.text)
-                                if let title = tool.title, !title.isEmpty, !tool.name.isEmpty {
-                                    Text(tool.name).font(.system(size: 10 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
-                                }
-                                Spacer()
-                            }
-                            if !tool.todos.isEmpty {
-                                ForEach(tool.todos) { todo in
-                                    HStack(alignment: .top, spacing: 5) {
-                                        Image(systemName: todo.status == "completed" ? "checkmark.square.fill" : (todo.status == "in_progress" ? "square.lefthalf.filled" : "square"))
-                                            .font(.system(size: 11)).foregroundStyle(todo.status == "completed" ? c.green : c.tertiary)
-                                        Text(todo.content).font(.system(size: 12 * scale)).foregroundStyle(todo.status == "completed" ? c.tertiary : c.text)
+                        ProcessDisclosureRow(
+                            symbol: ProcessPresentation.toolSymbol(tool.name),
+                            title: ProcessPresentation.toolTitle(tool, locale: locale),
+                            summary: ProcessPresentation.toolSummary(tool),
+                            running: tool.running,
+                            isError: tool.isError,
+                            expandable: !tool.content.isEmpty || !tool.todos.isEmpty
+                        ) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !tool.todos.isEmpty {
+                                    ForEach(tool.todos) { todo in
+                                        HStack(alignment: .top, spacing: 5) {
+                                            Image(systemName: todo.status == "completed" ? "checkmark.square.fill" : (todo.status == "in_progress" ? "square.lefthalf.filled" : "square"))
+                                                .font(.system(size: 11)).foregroundStyle(todo.status == "completed" ? c.green : c.tertiary)
+                                            Text(inlineMarkdown(todo.content))
+                                                .font(.system(size: 12 * scale))
+                                                .foregroundStyle(todo.status == "completed" ? c.tertiary : c.text)
+                                        }
                                     }
                                 }
-                            }
-                            if !tool.content.isEmpty {
-                                ScrollView {
-                                    Text(tool.content).font(.system(size: 11 * scale, design: .monospaced))
+                                if !tool.content.isEmpty {
+                                    Text(tool.content)
+                                        .font(.system(size: 12 * scale, design: .monospaced))
                                         .foregroundStyle(tool.isError ? c.red : c.secondary)
                                         .textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                .frame(maxHeight: 280)
-                                .padding(8).background(c.codeBg).clipShape(RoundedRectangle(cornerRadius: 8))
                             }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(c.codeBg)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .padding(10)
-                        .background(c.surface)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(c.border, lineWidth: 0.5))
+                    }
+                    ForEach(assistant.processSeqs, id: \.self) { seq in
+                        if loadingProcess.contains(seq) {
+                            Text(locale == "en" ? "Loading process…" : "正在加载过程…")
+                                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                                .padding(.leading, 14).padding(.vertical, 4)
+                        } else if let failure = processErrors[seq] {
+                            HStack {
+                                Text((locale == "en" ? "Process failed: " : "过程加载失败：") + failure)
+                                    .font(.system(size: 12 * scale)).foregroundStyle(c.red)
+                                Spacer()
+                                if let onRetryProcess {
+                                    Button(locale == "en" ? "Retry" : "重试") { onRetryProcess(seq) }
+                                        .font(.system(size: 12 * scale)).foregroundStyle(c.blue)
+                                }
+                            }
+                            .padding(.leading, 14).padding(.vertical, 4)
+                        }
                     }
                 }
-                .padding(.leading, UiMetrics.processIndent)
                 .padding(.top, 4)
                 .padding(.bottom, 4)
+            }
+        }
+        .onAppear {
+            if assistant.live { processToggled = true }
+            if processExpanded, assistant.processPending, !assistant.processSeqs.isEmpty {
+                onRevealProcess?()
+            }
+        }
+        .onChange(of: assistant.live) { _, live in
+            if live { processToggled = true }
+        }
+        .onChange(of: processExpanded) { _, expanded in
+            if expanded, assistant.processPending, !assistant.processSeqs.isEmpty {
+                onRevealProcess?()
             }
         }
     }
 
     private var processTitle: String {
-        if assistant.live {
-            if assistant.tools.contains(where: { $0.running }) { return "正在执行工具…" }
-            if assistant.thinkingRunning { return "思考中…" }
-            return "执行过程"
-        }
-        let count = assistant.tools.count
-        if assistant.error != nil { return "执行过程出错" }
-        return count > 0 ? "执行过程 · \(count) 步" : "思考过程"
+        TurnActions.processStatus(
+            live: assistant.live,
+            thinkingRunning: assistant.thinkingRunning,
+            toolsRunning: assistant.tools.contains { $0.running },
+            stopReason: assistant.stopReason,
+            hasError: assistant.error != nil && assistant.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            durationMs: assistant.durationMs,
+            locale: locale
+        )
+    }
+
+    private var processCounts: String {
+        let labeled = TurnActions.processCountsLabel(assistant.processSummary, locale: locale)
+        if !labeled.isEmpty { return labeled }
+        return ProcessPresentation.counts(thinking: assistant.thinking, tools: assistant.tools, locale: locale)
+    }
+
+    private var processStatusColor: Color {
+        if assistant.stopReason == "aborted" || assistant.stopReason == "interrupted" { return c.amber }
+        if assistant.stopReason == "error" || (assistant.error != nil && assistant.text.isEmpty) { return c.red }
+        if assistant.live { return c.secondary }
+        return c.tertiary
     }
 }
 
-private extension AssistantEntry {
-    func runningTint(_ c: XColors) -> Color {
-        if error != nil { return c.red }
-        if live && (thinkingRunning || tools.contains { $0.running }) { return c.blue }
-        return c.secondary
+/// One process step: 16pt leading glyph, title, 2pt dot, one-line summary.
+/// Expanded body is flush with the row — no extra indent.
+private struct ProcessDisclosureRow<Detail: View>: View {
+    let symbol: String
+    let title: String
+    let summary: String
+    let running: Bool
+    let isError: Bool
+    var expandable: Bool = true
+    @ViewBuilder var detail: () -> Detail
+
+    @State private var open = false
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard expandable else { return }
+                withAnimation(.easeInOut(duration: 0.12)) { open.toggle() }
+            } label: {
+                header
+            }
+            .buttonStyle(.plain)
+            if open && expandable {
+                detail()
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 0) {
+            Image(systemName: open && expandable ? "chevron.down" : symbol)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 16, height: 16)
+                .padding(.trailing, 6)
+                .opacity(running && !open ? 0.55 : 1)
+            Text(title)
+                .font(.system(size: 13 * scale))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            if !summary.isEmpty {
+                Circle()
+                    .fill(c.caption)
+                    .frame(width: 2, height: 2)
+                    .padding(.horizontal, 8)
+                Text(inlineMarkdown(summary))
+                    .font(.system(size: 13 * scale))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Spacer(minLength: 0)
+            }
+        }
+        .foregroundStyle(rowColor)
+        .frame(minHeight: 28)
+        .contentShape(Rectangle())
+    }
+
+    private var rowColor: Color {
+        if isError { return c.red }
+        if running { return c.secondary }
+        return c.tertiary
+    }
+}
+
+struct ChatFileCardRow: View {
+    let systemName: String
+    let iconTint: Color
+    let iconBackground: Color
+    let title: String
+    let meta: String
+    var actionLabel: String = "打开"
+    var chrome: Bool = true
+    var onClick: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        Button(action: onClick) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: UiRadius.sm, style: .continuous)
+                        .fill(iconBackground)
+                        .overlay(RoundedRectangle(cornerRadius: UiRadius.sm, style: .continuous)
+                            .stroke(iconTint.opacity(0.16), lineWidth: 0.5))
+                    Image(systemName: systemName)
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(iconTint)
+                }
+                .frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5 * scale, weight: .medium))
+                        .foregroundStyle(c.text)
+                        .lineLimit(1)
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.system(size: 11.5 * scale))
+                            .foregroundStyle(c.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(actionLabel)
+                    .font(.system(size: 11.5 * scale, weight: .medium))
+                    .foregroundStyle(c.secondary)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 27)
+                    .overlay(Capsule().stroke(c.borderStrong, lineWidth: 0.5))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+            .background(chrome ? c.surface : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+            .overlay {
+                if chrome {
+                    RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 
 struct TaskCardRow: View {
     let card: TaskCard
+    var onOpen: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        let tint = taskTint(card.status, c)
+        ChatFileCardRow(
+            systemName: "cpu",
+            iconTint: tint,
+            iconBackground: taskIconBackground(card.status, c),
+            title: card.task.isEmpty ? "#\(card.taskId)" : "#\(card.taskId) \(card.task)",
+            meta: [card.subAgentName.isEmpty ? (locale == "en" ? "Sub-agent" : "子智能体") : card.subAgentName,
+                   statusLabel(card.status, locale: locale)].filter { !$0.isEmpty }.joined(separator: " · "),
+            actionLabel: locale == "en" ? "Open" : "打开",
+            onClick: onOpen
+        )
+    }
+}
+
+struct TaskReportCardView: View {
+    let report: TaskReportCard
+    let codeCollapsed: Bool
+    var onPreviewFence: (String, String) -> Void
+    var onOpen: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: card.status == "completed" ? "checkmark.circle.fill" : (card.status == "failed" ? "xmark.octagon.fill" : "circle.dotted"))
-                .font(.system(size: 18))
-                .foregroundStyle(statusColor(card.status))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(card.task.isEmpty ? "任务 #\(card.taskId)" : card.task)
-                    .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text).lineLimit(2)
-                Text("\(card.subAgentName.isEmpty ? "子智能体" : card.subAgentName) · 任务 #\(card.taskId) · \(statusLabel(card.status))")
-                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(c.caption)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(c.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(c.border, lineWidth: 0.5))
-    }
+    @Environment(\.xLocale) private var locale
 
-    private func statusColor(_ status: String) -> Color {
-        switch status {
-        case "completed": return c.green
-        case "failed": return c.red
-        case "running", "pending": return c.blue
-        case "waiting_user": return c.amber
-        default: return c.tertiary
+    var body: some View {
+        let tint = taskTint(report.status, c)
+        let heading = report.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let summary = report.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showHeading = !heading.isEmpty && !summary.replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression).hasPrefix(heading)
+        VStack(spacing: 0) {
+            ChatFileCardRow(
+                systemName: "cpu",
+                iconTint: tint,
+                iconBackground: taskIconBackground(report.status, c),
+                title: report.task.isEmpty ? "#\(report.taskId)" : "#\(report.taskId) \(report.task)",
+                meta: [report.subAgentName.isEmpty ? (locale == "en" ? "Sub-agent" : "子智能体") : report.subAgentName,
+                       statusLabel(report.status, locale: locale)].filter { !$0.isEmpty }.joined(separator: " · "),
+                actionLabel: locale == "en" ? "Open" : "打开",
+                chrome: false,
+                onClick: onOpen
+            )
+            if showHeading || !summary.isEmpty {
+                Rectangle().fill(c.border).frame(height: 0.5)
+                VStack(alignment: .leading, spacing: 8) {
+                    if showHeading {
+                        Text(heading)
+                            .font(.system(size: 13.5 * scale, weight: .semibold))
+                            .foregroundStyle(c.text)
+                    }
+                    if !summary.isEmpty {
+                        ChatMarkdownView(text: report.summary, defaultCollapseCode: codeCollapsed,
+                                         onPreviewFence: onPreviewFence)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))
+    }
+}
+
+struct PresentedFilesRow: View {
+    let files: [PresentedFile]
+    var onOpenPreview: (String, String, String) -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xLocale) private var locale
+    @State private var expanded = false
+
+    var body: some View {
+        let unique = files.reduce(into: [PresentedFile]()) { result, file in
+            if !result.contains(where: { $0.path == file.path }) { result.append(file) }
+        }
+        let collapsible = unique.count > 4
+        let visible = (collapsible && !expanded) ? Array(unique.prefix(4)) : unique
+        VStack(spacing: 8) {
+            ForEach(visible) { file in
+                let name = (file.path as NSString).lastPathComponent
+                ChatFileCardRow(
+                    systemName: "doc.text",
+                    iconTint: c.blue,
+                    iconBackground: c.blueSoft,
+                    title: name.isEmpty ? file.path : name,
+                    meta: {
+                        let trimmed = file.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if !trimmed.isEmpty { return trimmed }
+                        return locale == "en" ? "File" : "文件"
+                    }(),
+                    actionLabel: locale == "en" ? "Open" : "打开"
+                ) {
+                    onOpenPreview(file.path, name.isEmpty ? file.path : name,
+                                  PreviewKindClassifier.mimeForExtension(file.path))
+                }
+            }
+            if collapsible {
+                Button { expanded.toggle() } label: {
+                    Text(expanded
+                         ? (locale == "en" ? "Collapse" : "收起")
+                         : (locale == "en" ? "All \(unique.count) files" : "全部 \(unique.count) 个文件"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(c.tertiary)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }
 
-func statusLabel(_ status: String) -> String {
+struct WorkerSummaryCardView: View {
+    let worker: WorkerSummaryCard
+    let codeCollapsed: Bool
+    var onPreviewFence: (String, String) -> Void
+    var onOpenPreview: (String, String, String) -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title = worker.title, !title.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu").font(.system(size: 14, weight: .medium)).foregroundStyle(c.green)
+                    Text(title).font(.system(size: 13.5 * scale, weight: .semibold)).foregroundStyle(c.text)
+                }
+            }
+            if !worker.summary.isEmpty {
+                ChatMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
+            }
+            if !worker.files.isEmpty {
+                PresentedFilesRow(files: worker.files, onOpenPreview: onOpenPreview)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))
+    }
+}
+
+func taskTint(_ status: String, _ c: XColors) -> Color {
     switch status {
-    case "completed": return "已完成"
-    case "failed": return "失败"
-    case "interrupted": return "已中断"
-    case "running": return "运行中"
-    case "pending": return "等待中"
-    case "waiting_user": return "等待用户"
-    case "sleeping": return "休眠"
+    case "failed", "interrupted": return c.red
+    case "completed": return c.green
+    default: return c.blue
+    }
+}
+
+func taskIconBackground(_ status: String, _ c: XColors) -> Color {
+    switch status {
+    case "failed", "interrupted": return c.red.opacity(c.dark ? 0.16 : 0.10)
+    case "completed": return c.green.opacity(c.dark ? 0.16 : 0.10)
+    default: return c.blueSoft
+    }
+}
+
+func statusLabel(_ status: String, locale: String = "zh") -> String {
+    let en = locale == "en"
+    switch status {
+    case "completed": return en ? "Completed" : "已完成"
+    case "failed": return en ? "Failed" : "失败"
+    case "interrupted": return en ? "Interrupted" : "已中断"
+    case "running": return en ? "Running" : "运行中"
+    case "pending": return en ? "Pending" : "等待中"
+    case "waiting_user": return en ? "Waiting" : "等待用户"
+    case "sleeping": return en ? "Sleeping" : "休眠"
     default: return status
     }
 }
@@ -713,51 +1139,152 @@ struct UsageSheet: View {
 
     private var billed: Int64 { TurnMetrics.billedInputTokens(metrics) }
     private var total: Int64 { TurnMetrics.totalTokens(metrics) }
-    private var tokensPerSecond: Double {
-        guard let decode = metrics.decodeMs, decode > 0 else { return 0 }
-        return Double(metrics.outputTokens) / (Double(decode) / 1000.0)
-    }
+    @State private var contentHeight: CGFloat = 440
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("本轮性能").font(.system(size: 18 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Spacer()
-                XIconButton(systemName: "xmark", label: "关闭") { dismiss() }
-            }
-            XCard {
-                VStack(spacing: 9) {
-                    metricRow("总 Token", TurnMetrics.exactTokens(total))
-                    metricRow("输入 Token", TurnMetrics.exactTokens(billed))
-                    metricRow("  · 未命中缓存", TurnMetrics.exactTokens(metrics.inputTokens))
-                    metricRow("  · 缓存读取", TurnMetrics.exactTokens(metrics.cacheReadTokens))
-                    metricRow("  · 缓存写入", TurnMetrics.exactTokens(metrics.cacheWriteTokens))
-                    metricRow("输出 Token", TurnMetrics.exactTokens(metrics.outputTokens))
-                    if let provider = metrics.provider, !provider.isEmpty { metricRow("提供商", provider) }
-                    if let model = metrics.model, !model.isEmpty { metricRow("模型", model) }
-                    if let first = metrics.firstTokenMs { metricRow("首字延迟", TurnMetrics.duration(first)) }
-                    if let decode = metrics.decodeMs, decode > 0 {
-                        metricRow("解码耗时", TurnMetrics.duration(decode))
-                        metricRow("速度", "\(TurnMetrics.tokensPerSecond(tokensPerSecond)) tok/s")
-                    }
-                    if let hit = TurnMetrics.cacheHitPercent(cacheRead: metrics.cacheReadTokens, prompt: billed) {
-                        metricRow("缓存命中", "\(hit)%")
-                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                timingSummary
+                if total > 0 { tokenSummary }
+                if let hit = TurnMetrics.cacheHitPercent(cacheRead: metrics.cacheReadTokens, prompt: billed) {
+                    Divider()
+                    inputDetails(hit: hit)
                 }
             }
-            Spacer(minLength: 0)
+            .foregroundStyle(c.text)
+            .padding(.horizontal, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 24)
+            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
         }
-        .padding(18)
-        .background(c.bg)
-        .presentationDetents([.medium, .large])
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationDetents([.height(contentHeight), .large])
+        .presentationDragIndicator(.visible)
         .presentationBackground(c.bg)
     }
 
-    private func metricRow(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label).font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
-            Spacer()
-            Text(value).font(.system(size: 13 * scale, weight: .medium, design: .monospaced)).foregroundStyle(c.text)
+    private var header: some View {
+        let subtitle = [metrics.model, metrics.provider].compactMap { $0 }.filter { !$0.isEmpty }
+        return HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("本轮性能")
+                    .font(.system(size: 20 * scale, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                if !subtitle.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        Text(subtitle.joined(separator: " · ")).fixedSize()
+                        Text(subtitle.joined(separator: "\n")).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(c.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(c.surfaceStrong, in: Circle())
+                    .frame(width: UiMetrics.touchTarget, height: UiMetrics.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭")
+            .padding(.trailing, -7)
         }
+    }
+
+    @ViewBuilder
+    private var timingSummary: some View {
+        let decode = metrics.decodeMs ?? 0
+        if metrics.firstTokenMs != nil || decode > 0 {
+            HStack(spacing: 0) {
+                if let first = metrics.firstTokenMs {
+                    timing("首字延迟", TurnMetrics.duration(first))
+                    if decode > 0 { Divider() }
+                }
+                if decode > 0 {
+                    timing("解码耗时", TurnMetrics.duration(decode))
+                    Divider()
+                    let rate = Double(metrics.outputTokens) * 1000 / Double(decode)
+                    timing("生成速度", "\(TurnMetrics.tokensPerSecond(rate)) tok/s")
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 16)
+            .background(c.bgSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+    }
+
+    private func timing(_ label: String, _ value: String) -> some View {
+        VStack(spacing: 6) {
+            Text(label).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+            Text(value).font(.system(size: 17 * scale, weight: .semibold, design: .rounded)).monospacedDigit()
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.65)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var tokenSummary: some View {
+        let showSplit = billed + metrics.outputTokens == total
+        return VStack(spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Token 用量").font(.system(size: 16 * scale, weight: .semibold))
+                Spacer()
+                Text(TurnMetrics.exactTokens(total))
+                    .font(.system(size: 20 * scale, weight: .semibold, design: .rounded))
+            }
+            .accessibilityElement(children: .combine)
+            if showSplit {
+                GeometryReader { geo in
+                    c.blue.frame(width: geo.size.width * CGFloat(billed) / CGFloat(total))
+                }
+                .frame(height: 7)
+                .background(c.green)
+                .clipShape(Capsule())
+                .accessibilityHidden(true)
+            }
+            if billed > 0 || metrics.outputTokens > 0 {
+                HStack(spacing: 12) {
+                    tokenLabel("输入", billed, color: showSplit ? c.blue : nil)
+                    Spacer(minLength: 0)
+                    tokenLabel("输出", metrics.outputTokens, color: showSplit ? c.green : nil)
+                }
+            }
+        }
+    }
+
+    private func inputDetails(hit: String) -> some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("输入明细").font(.system(size: 16 * scale, weight: .semibold))
+                Spacer()
+                Text("缓存命中 \(hit)%")
+                    .font(.system(size: 12 * scale, weight: .medium))
+                    .foregroundStyle(c.blueStrong)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(c.blueSoft, in: Capsule())
+            }
+            tokenLabel("缓存读取", metrics.cacheReadTokens)
+            tokenLabel("缓存写入", metrics.cacheWriteTokens)
+            tokenLabel("未命中缓存", metrics.inputTokens)
+        }
+    }
+
+    private func tokenLabel(_ label: String, _ count: Int64, color: Color? = nil) -> some View {
+        HStack(spacing: 6) {
+            if let color { Circle().fill(color).frame(width: 8, height: 8) }
+            Text(label).foregroundStyle(c.secondary)
+            if color == nil { Spacer() }
+            Text(TurnMetrics.exactTokens(count)).fontWeight(.medium).monospacedDigit()
+        }
+        .font(.system(size: 14 * scale))
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .accessibilityElement(children: .combine)
     }
 }

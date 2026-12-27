@@ -32,7 +32,46 @@ import { jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
 import { mergeAppMessages, normalizeAppMessages } from "./apps.ts";
 
-type AssistantItem = Extract<HistoryItem, { role: "assistant" }>;
+type AssistantItem = Extract<HistoryItem, { role: "assistant" }> & {
+  interrupted?: boolean;
+};
+
+function historyStopReason(item: AssistantItem): string {
+  if (
+    item.stopReason === "aborted" ||
+    item.stopReason === "interrupted" ||
+    item.stopReason === "error"
+  ) {
+    return item.stopReason;
+  }
+  if (item.interrupted) return "aborted";
+  return item.stopReason || "stop";
+}
+
+function preferStopReason(
+  current: string | undefined,
+  incoming: string,
+): string {
+  const rank = (reason: string | undefined) => {
+    switch (reason) {
+      case "aborted":
+        return 4;
+      case "interrupted":
+        return 3;
+      case "error":
+        return 2;
+      case "stop":
+      case "tool":
+      case "end_turn":
+      case "":
+      case undefined:
+        return 0;
+      default:
+        return 1;
+    }
+  };
+  return rank(current) >= rank(incoming) ? current || incoming : incoming;
+}
 
 function addMetrics(
   first: AssistantMetrics | undefined,
@@ -798,7 +837,10 @@ export function historyToEntries(
         ],
         ...(workerSummary ? { workerSummary } : {}),
         citations: mergeCitations(previous.citations, citations),
-        stopReason: item.stopReason || previous.stopReason,
+        stopReason: preferStopReason(
+          previous.stopReason,
+          historyStopReason(item),
+        ),
         error: item.error || previous.error,
         durationMs: groupWall > 0 ? groupWall : durationMs || previous.durationMs,
         metrics: addMetrics(previous.metrics, metrics),
@@ -833,7 +875,7 @@ export function historyToEntries(
           : wallClock > 0
             ? wallClock
             : durationMs,
-      stopReason: item.stopReason || "stop",
+      stopReason: historyStopReason(item),
       error: item.error || undefined,
       finalized: true,
       metrics,

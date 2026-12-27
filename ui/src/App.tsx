@@ -2029,6 +2029,7 @@ export default function App() {
                   assistantSteps(assistant).some((step) => step.kind === "tool");
                 const aborted =
                   abortedRef.current ||
+                  assistant.stopReason === "aborted" ||
                   Boolean(assistant.error && /abort/i.test(assistant.error));
                 const settled: AssistantEntry = {
                   ...assistant,
@@ -2036,7 +2037,15 @@ export default function App() {
                   finalized: true,
                   durationMs:
                     event.duration_ms ?? Math.max(1, Date.now() - assistant.startedAt),
-                  stopReason: aborted ? "aborted" : produced || !assistant.error ? "stop" : "error",
+                  stopReason:
+                    assistant.stopReason === "aborted" ||
+                    assistant.stopReason === "interrupted"
+                      ? assistant.stopReason
+                      : aborted
+                        ? "aborted"
+                        : produced || !assistant.error
+                          ? "stop"
+                          : "error",
                 };
                 // A backend that puts usage on `done` still gets a metrics row
                 // when the per-call `context` note was skipped.

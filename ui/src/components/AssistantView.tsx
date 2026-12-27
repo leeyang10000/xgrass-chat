@@ -241,6 +241,7 @@ export const AssistantView = memo(function AssistantView({
   const live = entry.live && !entry.finalized;
   const wasLive = useRef(live);
   const aborted = entry.stopReason === "aborted";
+  const interrupted = entry.stopReason === "interrupted";
   const text = assistantText(entry);
   const citations =
     sessionCitations && sessionCitations.length > 0
@@ -259,6 +260,7 @@ export const AssistantView = memo(function AssistantView({
     .join("\n\n");
   const failed =
     !aborted &&
+    !interrupted &&
     (entry.stopReason === "error" ||
       Boolean(entry.error && !text.trim()));
   const summary = formatRunSummary(entry.durationMs, entry.stopReason, t);
@@ -545,9 +547,11 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {aborted ? (
+      {aborted || interrupted ? (
         <div className="stopped-note">
-          <span className="stopped-pill">{t("run.aborted")}</span>
+          <span className="stopped-pill">
+            {aborted ? t("run.aborted") : t("run.paused")}
+          </span>
         </div>
       ) : null}
 
@@ -583,6 +587,7 @@ export const AssistantView = memo(function AssistantView({
           metrics={entry.metrics}
           durationMs={entry.durationMs}
           latest={latest}
+          now={now}
         />
       ) : null}
     </section>

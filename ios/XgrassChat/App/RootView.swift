@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct PreviewRequest: Identifiable, Equatable {
     let id = UUID()
@@ -23,6 +24,8 @@ struct RootView: View {
     @State private var drawerOpen = false
     @State private var taskId: Int? = nil
     @State private var previews: [PreviewRequest] = []
+    @State private var lightbox: ImageLightboxItem? = nil
+    @State private var lightboxLoadingName: String? = nil
     @State private var launchpadOpen = false
     @State private var appReturnTarget = "chat"
     @State private var appReturnGeneration: Int64? = nil
@@ -80,6 +83,8 @@ struct RootView: View {
                 drawerOpen = false
                 taskId = nil
                 previews = []
+                lightbox = nil
+                lightboxLoadingName = nil
                 launchpadOpen = false
                 appReturnTarget = "chat"
                 appReturnGeneration = nil
@@ -148,7 +153,46 @@ struct RootView: View {
         drawerOpen = false
         taskId = nil
         previews = []
+        lightbox = nil
+        lightboxLoadingName = nil
         launchpadOpen = false
+    }
+
+    private func isRasterImage(_ name: String) -> Bool {
+        PreviewKindClassifier.hasImageExtension(name) && !PreviewKindClassifier.isSVG(name)
+    }
+
+    private func openNodePreview(path: String, name: String, mime: String) {
+        if isRasterImage(name) {
+            Task { await presentNodeImage(path: path, name: name, mime: mime) }
+        } else {
+            previews.append(PreviewRequest(source: .nodeFile(path: path, name: name, mime: mime)))
+        }
+    }
+
+    private func openLocalPreview(_ file: PendingAttachment) {
+        if isRasterImage(file.name), let image = UIImage(data: file.data) {
+            lightbox = ImageLightboxItem(name: file.name, image: image)
+        } else {
+            previews.append(PreviewRequest(source: .localFile(file)))
+        }
+    }
+
+    @MainActor
+    private func presentNodeImage(path: String, name: String, mime: String) async {
+        if let cached = AttachmentImageCache.shared.object(forKey: path as NSString) {
+            lightbox = ImageLightboxItem(name: name, image: cached)
+            return
+        }
+        lightboxLoadingName = name
+        if let data = await chat.fetchAttachmentBytes(path: path), let image = UIImage(data: data) {
+            AttachmentImageCache.shared.setObject(image, forKey: path as NSString)
+            lightboxLoadingName = nil
+            lightbox = ImageLightboxItem(name: name, image: image)
+        } else {
+            lightboxLoadingName = nil
+            previews.append(PreviewRequest(source: .nodeFile(path: path, name: name, mime: mime)))
+        }
     }
 
     private func routePendingNotification() {
@@ -172,10 +216,10 @@ struct RootView: View {
             onOpenApps: { launchpadOpen = true; appReturnTarget = "chat"; appReturnGeneration = nil },
             onOpenTask: { taskId = $0 },
             onOpenNodePreview: { path, name, mime in
-                previews.append(PreviewRequest(source: .nodeFile(path: path, name: name, mime: mime)))
+                openNodePreview(path: path, name: name, mime: mime)
             },
             onPreviewLocal: { file in
-                previews.append(PreviewRequest(source: .localFile(file)))
+                openLocalPreview(file)
             },
             onPreviewInline: { name, code in
                 previews.append(PreviewRequest(source: .inlineText(displayName: name, text: code, mime: "text/plain")))
@@ -218,18 +262,17 @@ struct RootView: View {
                 }
                 if let id = taskId {
                     FullScreenOverlay(colors: colors) {
-                        TaskDetailScreen(repository: container.taskRepository, chat: chat, settings: settings,
-                                         taskId: id,
+                        TaskDetailScreen(repository: container.taskRepository, chat: chat, nodeManager: nodeManager,
+                                         settings: settings, taskId: id,
                                          onBack: { taskId = nil },
                                          onOpenPreview: { path, name, mime in
-                            if path.isEmpty {
-                                // Inline fence preview from task report markdown
-                                previews.append(PreviewRequest(source: .inlineText(displayName: name, text: mime.hasPrefix("inline:") ? String(mime.dropFirst(7)) : "", mime: "text/plain")))
-                            } else {
-                                previews.append(PreviewRequest(source: .nodeFile(path: path, name: name, mime: mime)))
-                            }
+                            openNodePreview(path: path, name: name, mime: mime)
+                        },
+                                         onPreviewFence: { name, code in
+                            previews.append(PreviewRequest(source: .inlineText(displayName: name, text: code, mime: "text/plain")))
                         },
                                          onOpenLibrary: { id in taskId = nil; apps.openLibraryForTask(id) })
+                        .id(id)
                     }
                 }
                 ForEach(previews) { request in
@@ -238,6 +281,18 @@ struct RootView: View {
                             if !previews.isEmpty { previews.removeLast() }
                         })
                     }
+                }
+            }
+            if lightboxLoadingName != nil {
+                ZStack {
+                    Color.black.opacity(0.7).ignoresSafeArea()
+                    ProgressView().tint(.white).scaleEffect(1.2)
+                }
+                .onTapGesture { lightboxLoadingName = nil }
+            }
+            if let lightbox {
+                ImageLightboxView(item: lightbox) {
+                    self.lightbox = nil
                 }
             }
         }

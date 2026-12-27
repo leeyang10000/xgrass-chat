@@ -63,6 +63,37 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertFalse(state.hasMore)
     }
 
+    func testHistoryResumeKeepsPlanModeAndOlderRows() {
+        let older: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 1, "text": "old", "timestamp": .number(1)]),
+                .object(["role": "assistant", "seq": 2, "text": "old reply", "timestamp": .number(2)]),
+            ]),
+            "hasMore": false, "beforeSeq": 1,
+        ]
+        let latest: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 3, "text": "new", "timestamp": .number(3)]),
+                .object(["role": "assistant", "seq": 4, "text": "new reply", "timestamp": .number(4)]),
+            ]),
+            "hasMore": true, "beforeSeq": 3,
+        ]
+        var state = ChatReducer.fromHistory(HistoryPayload.from(latest), generation: 1)
+        state = ChatReducer.prependHistory(state, payload: HistoryPayload.from(older), pageBoundary: 3)
+        state.planModeActive = true
+        state.draft = "keep me"
+        let resumed = ChatReducer.reconcileHistory(state, payload: HistoryPayload.from(latest))
+        XCTAssertTrue(resumed.planModeActive)
+        XCTAssertEqual(resumed.draft, "keep me")
+        XCTAssertEqual(resumed.entries.count, 4)
+        XCTAssertEqual(resumed.entries.first?.id, state.entries.first?.id)
+        XCTAssertFalse(resumed.hasMore)
+        XCTAssertEqual(resumed.beforeSeq, 1)
+        let withMode = ChatReducer.applyMode(resumed, raw: ["mode": .object(["active": .bool(false), "pending": .bool(true)])])
+        XCTAssertFalse(withMode.planModeActive)
+        XCTAssertTrue(withMode.planModePending)
+    }
+
     func testStreamingDeltasToolsApprovalAndDone() {
         var state = ChatReducer.reduce(ChatState(), event("turn-start"))
         XCTAssertTrue(state.busy)
@@ -99,6 +130,60 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(a.durationMs, 1234)
         XCTAssertFalse(a.live)
         XCTAssertTrue(a.finalized)
+    }
+
+    func testDoneKeepsTaskCardsAndWorkerSummaryWithoutText() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start"))
+        state = ChatReducer.reduce(state, event("tool-end", [
+            "tool_call_id": .string("t1"), "tool_name": .string("delegate"),
+            "details": .object([
+                "taskCard": .object(["taskId": .number(9), "task": .string("audit"), "status": .string("running")]),
+            ]),
+        ]))
+        state = ChatReducer.reduce(state, event("done", ["duration_ms": .number(800)]))
+        guard case .assistant(let a) = state.entries.last else { return XCTFail("live task row dropped") }
+        XCTAssertFalse(a.live)
+        XCTAssertEqual(a.taskCards.first?.taskId, 9)
+        XCTAssertTrue(a.text.isEmpty)
+    }
+
+    func testSubagentReportOwnsSummaryInsideCardNotAsReplyText() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start"))
+        state = ChatReducer.reduce(state, event("subagent-report", [
+            "task_id": .number(4),
+            "summary": .string("worker wrote this"),
+            "task_report": .object([
+                "taskId": .number(4), "task": .string("write summary"),
+                "title": .string("交付"), "summary": .string("## 凡人修仙传\n\n灵界。"),
+                "status": .string("completed"), "subAgentName": .string("writer"),
+            ]),
+        ]))
+        guard case .assistant(let report) = state.entries.last else { return XCTFail() }
+        XCTAssertTrue(report.text.isEmpty)
+        XCTAssertEqual(report.taskReports.first?.summary, "## 凡人修仙传\n\n灵界。")
+        let footers = TurnActions.deriveTurnFooters(state.entries)
+        XCTAssertEqual(footers[report.id]?.text.contains("凡人修仙传"), true)
+    }
+
+    func testHistoryTaskReportDoesNotRepeatSummaryAsMarkdownBody() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 1, "text": "go", "timestamp": .number(1)]),
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2),
+                    "text": "## 凡人修仙传\n\n灵界。",
+                    "taskReport": .object([
+                        "taskId": .number(4), "task": .string("write"),
+                        "title": .string("交付"), "summary": .string("## 凡人修仙传\n\n灵界。"),
+                    ]),
+                ]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        guard case .assistant(let a) = state.entries.last else { return XCTFail() }
+        XCTAssertTrue(a.text.isEmpty)
+        XCTAssertEqual(a.taskReports.first?.summary.contains("凡人修仙传"), true)
+        XCTAssertFalse(TurnActions.deriveTurnFooters(state.entries).isEmpty)
     }
 
     func testLiveSnapshotHydratesAndTurnStartSettlesPreviousLive() {
@@ -147,6 +232,21 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(state.entries.count, 1)
     }
 
+    func testRemoteUserEventAppendsANewTurn() {
+        var state = ChatState(entries: [
+            .user(UserEntry(id: "u1", text: "old", timestamp: 1, serverId: "u1")),
+            .assistant(AssistantEntry(id: "a1", timestamp: 2, text: "reply", live: false, finalized: true)),
+        ])
+        state = ChatReducer.reduce(state, event("user", ["id": .string("u2"), "text": .string("from desktop")]))
+        XCTAssertEqual(state.entries.count, 3)
+        guard case .user(let u) = state.entries[2] else { return XCTFail() }
+        XCTAssertEqual(u.text, "from desktop")
+        XCTAssertEqual(u.serverId, "u2")
+        state = ChatReducer.reduce(state, event("turn-start"))
+        let live = state.entries.compactMap { $0.assistant }.filter(\.live)
+        XCTAssertEqual(live.count, 1)
+    }
+
     func testCompactionAndScheduleTriggerRows() {
         var state = ChatReducer.reduce(ChatState(), event("compaction-start"))
         state = ChatReducer.reduce(state, event("compaction-end", ["shadowed": .number(12), "summary": .string("sum")]))
@@ -172,6 +272,38 @@ final class ChatDomainTests: XCTestCase {
         busy.contextWindow = 200
         XCTAssertEqual(busy.contextPercent, 25)
     }
+
+    func testHistoryKeepsAbortedAndInterruptedStopReasons() {
+        XCTAssertEqual(historyStopReason(.object(["stopReason": .string("aborted")])), "aborted")
+        XCTAssertEqual(historyStopReason(.object(["interrupted": .bool(true)])), "aborted")
+        XCTAssertEqual(historyStopReason(.object(["stopReason": .string("interrupted")])), "interrupted")
+        XCTAssertEqual(preferStopReason("aborted", "stop"), "aborted")
+        XCTAssertEqual(preferStopReason("stop", "interrupted"), "interrupted")
+        XCTAssertEqual(settleStopReason(current: "aborted", produced: true, error: nil, doneReason: nil), "aborted")
+
+        let raw: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 1, "text": "hi", "timestamp": .number(1000)]),
+                .object(["role": "assistant", "seq": 2, "timestamp": .number(2000), "text": "a",
+                         "stopReason": .string("aborted")]),
+                .object(["role": "assistant", "seq": 3, "timestamp": .number(2600), "text": "b"]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        guard case .assistant(let a) = state.entries.last else { return XCTFail("missing assistant") }
+        XCTAssertEqual(a.stopReason, "aborted")
+        XCTAssertEqual(a.text, "a\nb")
+
+        var live = ChatReducer.reduce(ChatState(), event("turn-start"))
+        live = ChatReducer.reduce(live, event("text-delta", ["delta": .string("partial")]))
+        guard case .assistant(var row) = live.entries.last else { return XCTFail() }
+        row.stopReason = "aborted"
+        live.entries[live.entries.count - 1] = .assistant(row)
+        live = ChatReducer.reduce(live, event("done", ["duration_ms": .number(2000)]))
+        guard case .assistant(let settled) = live.entries.last else { return XCTFail() }
+        XCTAssertEqual(settled.stopReason, "aborted")
+        XCTAssertFalse(settled.live)
+    }
 }
 
 final class TurnActionsTests: XCTestCase {
@@ -191,14 +323,32 @@ final class TurnActionsTests: XCTestCase {
             assistant(id: "a4", text: "", tools: [ToolUI(id: "t", name: "bash")]),
         ]
         let footers = TurnActions.deriveTurnFooters(entries)
-        XCTAssertEqual(Array(footers.keys).sorted(), ["a2"])
+        XCTAssertEqual(Array(footers.keys).sorted(), ["a2", "a3"])
         XCTAssertEqual(footers["a2"]?.text, "world")
+        XCTAssertTrue(footers["a3"]?.text.contains("r") == true)
 
         let streaming: [ChatEntry] = [
             .user(UserEntry(id: "u", text: "q", timestamp: 1)),
             assistant(id: "live", text: "partial", live: true),
         ]
         XCTAssertTrue(TurnActions.deriveTurnFooters(streaming).isEmpty)
+
+        let settledThenLive: [ChatEntry] = [
+            .user(UserEntry(id: "u", text: "q", timestamp: 1)),
+            assistant(id: "body", text: "answer"),
+            assistant(id: "live", text: "partial", live: true),
+        ]
+        XCTAssertEqual(Array(TurnActions.deriveTurnFooters(settledThenLive).keys), ["body"])
+    }
+
+    func testPureTaskReportTurnGetsCopyFooter() {
+        let entries: [ChatEntry] = [
+            .user(UserEntry(id: "u", text: "q", timestamp: 1)),
+            assistant(id: "report", text: "", reports: 1),
+        ]
+        let footers = TurnActions.deriveTurnFooters(entries)
+        XCTAssertEqual(Array(footers.keys), ["report"])
+        XCTAssertFalse(footers["report"]?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     func testDurationFormatting() {
@@ -253,12 +403,58 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 100, lineHeight: 22), 2)
         XCTAssertEqual(composerAction(busy: true, canSend: false, speechAvailable: true), .stop)
         XCTAssertEqual(composerAction(busy: false, canSend: false, speechAvailable: true), .voice)
+        XCTAssertEqual(composerAction(busy: false, canSend: false, speechAvailable: false), .voice)
         XCTAssertEqual(composerAction(busy: false, canSend: true, speechAvailable: false), .send)
         XCTAssertFalse(composerSendEnabled(canSend: true, submitting: true))
+        XCTAssertFalse(composerShowsExpand(lineCount: 1, expanded: false))
+        XCTAssertFalse(composerShowsExpand(lineCount: 2, expanded: false))
+        XCTAssertTrue(composerShowsExpand(lineCount: 3, expanded: false))
+        XCTAssertTrue(composerShowsExpand(lineCount: 1, expanded: true))
+        XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "aborted", hasError: false, durationMs: 0), "已停止")
+        XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "interrupted", hasError: false, durationMs: 2_000), "已暂停")
+        XCTAssertEqual(TurnActions.processStatus(live: true, thinkingRunning: true, toolsRunning: false, stopReason: "stop", hasError: false, durationMs: 0), "正在思考")
+        XCTAssertEqual(TurnActions.processCountsLabel("2 次思考 · 1 次读取"), "+ 2 次思考，1 次读取")
+        let now = Date()
+        XCTAssertEqual(RelativeTimestamp.short(Int64(now.timeIntervalSince1970 * 1000) - 12_000, now: now), "刚刚")
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: now)
+        comps.hour = 1
+        comps.minute = 2
+        comps.second = 0
+        if let morning = Calendar.current.date(from: comps), now.timeIntervalSince(morning) >= 60 {
+            XCTAssertEqual(RelativeTimestamp.short(Int64(morning.timeIntervalSince1970 * 1000), now: now), "今天 01:02")
+        }
+        XCTAssertTrue(RelativeTimestamp.exact(Int64(now.timeIntervalSince1970 * 1000)).contains("年"))
         XCTAssertEqual(timelineGapBefore(previous: nil, current: .user), 8)
         XCTAssertEqual(timelineGapBefore(previous: .user, current: .user), 24)
         XCTAssertEqual(timelineGapBefore(previous: .assistantProcess, current: .assistantProcess), 0)
         XCTAssertEqual(timelineGapBefore(previous: .assistantBody, current: .turnActions), 4)
+        XCTAssertTrue(needsOlderHistoryBuffer(contentMinY: 0, viewportHeight: 400))
+        XCTAssertTrue(needsOlderHistoryBuffer(contentMinY: -100, viewportHeight: 400))
+        XCTAssertFalse(needsOlderHistoryBuffer(contentMinY: -900, viewportHeight: 400))
+        XCTAssertFalse(needsOlderHistoryBuffer(contentMinY: 0, viewportHeight: 0))
+        // Short thread + keyboard-sized bottom inset used to produce a positive
+        // offset that scrolled every row off-screen.
+        XCTAssertEqual(timelineBottomOffset(contentHeight: 400, boundsHeight: 500, topInset: 0), 0)
+        XCTAssertEqual(timelineBottomOffset(contentHeight: 800, boundsHeight: 500, topInset: 0), 300)
+        XCTAssertEqual(timelineBottomOffset(contentHeight: 800, boundsHeight: 200, topInset: 0), 600)
+        XCTAssertEqual(timelineBottomOffset(contentHeight: 100, boundsHeight: 0, topInset: 8), -8)
+        XCTAssertEqual(CodeBlockChrome.lineCount("a"), 1)
+        XCTAssertEqual(CodeBlockChrome.lineCount("a\nb\nc"), 3)
+        XCTAssertFalse(CodeBlockChrome.showsCollapsedFade("a\nb"))
+        XCTAssertTrue(CodeBlockChrome.showsCollapsedFade("a\nb\nc"))
+        XCTAssertEqual(CodeBlockChrome.collapsedVisibleLines, 4)
+        XCTAssertEqual(ProcessPresentation.thinkingTitle(running: false), "思考完成")
+        XCTAssertEqual(ProcessPresentation.thinkingTitle(running: true), "思考中")
+        XCTAssertEqual(ProcessPresentation.thinkingPreview("第一行\n第二行", running: false), "第一行")
+        XCTAssertEqual(ProcessPresentation.thinkingPreview("第一行\n第二行", running: true), "第二行")
+        let image = ToolUI(id: "t1", name: "read_image", args: .object(["path": .string(".xgrass-chat/uploads/a.jpg")]))
+        XCTAssertEqual(ProcessPresentation.toolTitle(image), "读取图片")
+        XCTAssertEqual(ProcessPresentation.toolSummary(image), ".xgrass-chat/uploads/a.jpg")
+        XCTAssertEqual(ProcessPresentation.toolSymbol("read_image"), "photo")
+        XCTAssertEqual(
+            ProcessPresentation.counts(thinking: "ok", tools: [image]),
+            "+ 1 次思考，1 次读取"
+        )
     }
 
     func testAllTwelvePaletteCombinationsResolveNonEmptyTokens() {
@@ -273,5 +469,35 @@ final class UiMetricsAndThemeTests: XCTestCase {
         }
         XCTAssertEqual(seenBg.count, 12, "six palettes × light/dark must resolve distinct token sets")
         XCTAssertEqual(XTheme.colors(dark: false, palette: .neutral).brand, XTheme.color("#07C160"))
+    }
+
+    func testTaskPreviewHintAndTranscriptHelpers() {
+        var chat = ChatState()
+        chat.entries = [
+            .assistant(AssistantEntry(
+                id: "a1", timestamp: 1,
+                taskCards: [TaskCard(taskId: 7, subAgentName: "worker", className: "code", task: "fix bug", status: "running")],
+                taskReports: [TaskReportCard(taskId: 7, title: "done", summary: "ok", status: "completed")]
+            ))
+        ]
+        let hint = TaskDetailController.hintToPayload(taskId: 7, chat: chat)
+        XCTAssertEqual(hint?.taskId, 7)
+        XCTAssertEqual(hint?.taskText, "fix bug")
+        XCTAssertEqual(hint?.status, "running")
+        XCTAssertEqual(hint?.summary, "ok")
+        XCTAssertNil(TaskDetailController.hintToPayload(taskId: 99, chat: chat))
+
+        let settled = [
+            ChatEntry.user(UserEntry(id: "u", text: "fix bug", timestamp: 1)),
+            ChatEntry.assistant(AssistantEntry(id: "a", timestamp: 2, text: "working", live: false, finalized: true)),
+        ]
+        let resumed = TaskDetailController.resumeIfRunning(settled, status: "running")
+        XCTAssertEqual(resumed.last?.assistant?.live, true)
+        XCTAssertEqual(resumed.last?.assistant?.finalized, false)
+        XCTAssertEqual(TaskDetailController.resumeIfRunning(settled, status: "completed").last?.assistant?.live, false)
+
+        let skipped = TaskDetailController.skipDuplicateTaskUser(settled, taskText: "fix bug")
+        XCTAssertEqual(skipped.count, 1)
+        XCTAssertEqual(skipped.first?.assistant?.text, "working")
     }
 }

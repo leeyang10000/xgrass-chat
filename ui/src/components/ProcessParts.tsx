@@ -12,13 +12,13 @@ import type {
 } from "../types";
 import {
   formatDuration,
-  formatTime,
   iconForTool,
   parseJsonResult,
   resultPreview,
   stripAnsi,
   toolPresentation,
 } from "../format";
+import { TimestampToggle } from "./TimestampToggle";
 import { firstLine, lastLine } from "../reasoning";
 import {
   editFilePreview,
@@ -802,12 +802,14 @@ export function MessageActions({
   metrics,
   durationMs,
   latest,
+  now,
 }: {
   text: string;
   timestamp?: number;
   metrics?: AssistantMetrics;
   durationMs?: number;
   latest?: boolean;
+  now?: number;
 }) {
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(text);
@@ -824,8 +826,8 @@ export function MessageActions({
           <Icon name={copied ? "check" : "copy"} size={16} />
         </button>
       ) : null}
+      <TimestampToggle value={timestamp} now={now} />
       <TurnUsagePanel metrics={metrics ?? EMPTY_METRICS} durationMs={durationMs} />
-      {timestamp ? <span className="action-time">{formatTime(timestamp)}</span> : null}
     </div>
   );
 }
@@ -839,6 +841,7 @@ export function formatRunSummary(
   t: Translator,
 ): { prefix: string; duration?: string } {
   if (stopReason === "aborted") return { prefix: t("run.aborted") };
+  if (stopReason === "interrupted") return { prefix: t("run.paused") };
   if (stopReason === "error") return { prefix: t("run.failed") };
   if (durationMs && durationMs > 0) {
     return {

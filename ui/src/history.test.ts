@@ -41,6 +41,27 @@ function askStep(entry: AssistantEntry): ToolStep {
   return step;
 }
 
+test("history keeps aborted and interrupted stop reasons across merge", () => {
+  const aborted = historyToEntries(
+    payload([
+      assistant({ text: "partial", stopReason: "aborted" }),
+      assistant({ text: "later" }),
+    ]),
+  ).entries[0];
+  assert.equal(aborted.kind, "assistant");
+  if (aborted.kind === "assistant") {
+    assert.equal(aborted.stopReason, "aborted");
+  }
+
+  const interrupted = historyToEntries(
+    payload([assistant({ text: "mid", stopReason: "interrupted" })]),
+  ).entries[0];
+  assert.equal(interrupted.kind, "assistant");
+  if (interrupted.kind === "assistant") {
+    assert.equal(interrupted.stopReason, "interrupted");
+  }
+});
+
 test("consecutive stored messages keep their process and reply order", () => {
   const { entries } = historyToEntries(
     payload([

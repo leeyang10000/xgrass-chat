@@ -21,62 +21,101 @@ struct ChatScreen: View {
     @Environment(\.xFontScale) private var scale
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                header
-                ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
-                                 streamStatus: chat.state.streamStatus,
-                                 onOpenTask: onOpenTask,
-                                 onOpenPreview: onOpenNodePreview,
-                                 onPreviewFence: { name, code in onPreviewInline(name, code) },
-                                 onRetryHistory: { chat.retryHistory() },
-                                 onLoadOlder: { chat.loadOlder() })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if let notice = chat.state.notice {
-                    HStack(spacing: 8) {
-                        Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                        Spacer()
-                        Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
-                            .buttonStyle(.plain)
+        GeometryReader { geo in
+            let drawerW = UiMetrics.drawerWidth(windowWidth: geo.size.width)
+            ZStack(alignment: .leading) {
+                c.bg.ignoresSafeArea()
+                // Chat sits under the drawer. `.offset` does not move hit-testing,
+                // so the drawer must be later in the ZStack or its buttons never fire.
+                chatColumn
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .background(c.bg)
+                    .clipShape(RoundedRectangle(cornerRadius: drawerOpen ? 28 : 0, style: .continuous))
+                    .shadow(color: Color.black.opacity(drawerOpen ? 0.16 : 0), radius: drawerOpen ? 20 : 0, x: -4, y: 0)
+                    .offset(x: drawerOpen ? drawerW : 0)
+                    .overlay {
+                        if drawerOpen {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { closeDrawer() }
+                                .gesture(
+                                    DragGesture(minimumDistance: 20)
+                                        .onEnded { value in
+                                            if value.translation.width < -64 { closeDrawer() }
+                                        }
+                                )
+                        }
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(c.bgSoft).padding(.horizontal, 12)
-                }
-                promptOrComposer
-            }
-            .background(c.bg.ignoresSafeArea())
-
-            if drawerOpen {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Color.black.opacity(0.35).ignoresSafeArea()
-                            .onTapGesture { closeDrawer() }
-                            .transition(.opacity)
-                        DrawerView(connections: connections, apps: apps, appearance: appearance, session: session,
-                                   onClose: { closeDrawer() },
-                                   onOpenConnection: { closeDrawer(); onOpenConnection() },
-                                   onOpenSettings: { closeDrawer(); onOpenSettings() },
-                                   onOpenApps: { closeDrawer(); onOpenApps() })
-                            .frame(width: UiMetrics.drawerWidth(windowWidth: geo.size.width))
-                            .transition(.move(edge: .leading))
+                    .overlay(alignment: .leading) {
+                        if !drawerOpen {
+                            Color.clear
+                                .frame(width: 16)
+                                .padding(.top, UiMetrics.headerHeight)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 16)
+                                        .onEnded { value in
+                                            if value.translation.width > 56 { setDrawer(true) }
+                                        }
+                                )
+                        }
                     }
-                }
-                .zIndex(10)
+                DrawerView(connections: connections, session: session,
+                           onClose: { closeDrawer() },
+                           onOpenConnection: { closeDrawer(); onOpenConnection() },
+                           onOpenSettings: { closeDrawer(); onOpenSettings() },
+                           onOpenApps: { closeDrawer(); onOpenApps() })
+                    .frame(width: drawerW, height: geo.size.height)
+                    .offset(x: drawerOpen ? 0 : -drawerW)
+                    .allowsHitTesting(drawerOpen)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+            .animation(.spring(response: 0.34, dampingFraction: 0.9), value: drawerOpen)
         }
+        .background(c.bg.ignoresSafeArea())
         .onChange(of: session.generation) { _, _ in
             if drawerOpen { drawerOpen = false }
         }
     }
 
-    private func closeDrawer() {
-        withAnimation(.easeInOut(duration: 0.2)) { drawerOpen = false }
+    private var chatColumn: some View {
+        VStack(spacing: 0) {
+            header
+            ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
+                             streamStatus: chat.state.streamStatus,
+                             onOpenTask: onOpenTask,
+                             onOpenPreview: onOpenNodePreview,
+                             onPreviewFence: { name, code in onPreviewInline(name, code) },
+                             onRetryHistory: { chat.retryHistory() },
+                             onLoadOlder: { chat.loadOlder() },
+                             loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let notice = chat.state.notice {
+                HStack(spacing: 8) {
+                    Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                    Spacer()
+                    Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(c.bgSoft).padding(.horizontal, 12)
+            }
+            promptOrComposer
+        }
     }
+
+    private func setDrawer(_ open: Bool) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) { drawerOpen = open }
+    }
+
+    private func closeDrawer() { setDrawer(false) }
+
 
     private var header: some View {
         HStack(spacing: 10) {
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { drawerOpen = true }
+                setDrawer(!drawerOpen)
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 19, weight: .medium))
@@ -308,8 +347,6 @@ struct PlanReviewPromptView: View {
 
 struct DrawerView: View {
     @ObservedObject var connections: ConnectionController
-    @ObservedObject var apps: AppsController
-    @ObservedObject var appearance: AppearanceController
     let session: SessionInfo
     var onClose: () -> Void
     var onOpenConnection: () -> Void
@@ -317,99 +354,118 @@ struct DrawerView: View {
     var onOpenApps: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
 
-    private var sourceLabel: String {
-        switch session.source {
-        case "lan": return "局域网"
-        case "manual": return "手填直连"
-        case "claimed": return "账号节点 · 局域网"
-        case "claimed-relay": return "账号节点 · 中继"
-        default: return session.source
-        }
-    }
+    private var en: Bool { locale == "en" }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                BrandMark(size: 34)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Xgrass").font(.system(size: 17 * scale, weight: .semibold)).foregroundStyle(c.text)
-                    Text(session.label).font(.system(size: 12 * scale)).foregroundStyle(c.secondary).lineLimit(1)
-                }
-                Spacer()
-                XIconButton(systemName: "xmark", label: "关闭抽屉", action: onClose)
+            HStack(alignment: .center) {
+                Text("Xgrass")
+                    .font(.system(size: 26 * scale, weight: .semibold))
+                    .foregroundStyle(c.text)
+                Spacer(minLength: 8)
             }
-            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
-            Divider().overlay(c.border)
+            .padding(.horizontal, 20)
+            .padding(.top, 6)
+            .padding(.bottom, 18)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("当前节点").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                        Text(session.label).font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                        Text("\(sourceLabel) · 协议 v\(1)").font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                        if !session.model.isEmpty {
-                            Text("\(session.provider)/\(session.model)").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary).lineLimit(1)
-                        }
-                        if !session.workdir.isEmpty {
-                            Text(session.workdir).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).lineLimit(2)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
-
-                    if let account = connections.account {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("账号").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                            Text(account.user.email).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
-                            Text("已登录 · \(connections.devices.count) 台已登记设备")
-                                .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
-                        }
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    VStack(spacing: 0) {
-                        XSettingRowSimple(title: "连接与设备", icon: "wifi", chevron: true, action: onOpenConnection)
-                        XDivider()
-                        XSettingRowSimple(title: "应用中心", icon: "square.grid.2x2", value: "\(apps.listState.apps.count)", chevron: true, action: onOpenApps)
-                        XDivider()
-                        XSettingRowSimple(title: "设置", icon: "gearshape", chevron: true, action: onOpenSettings)
-                    }
-                    .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+                VStack(alignment: .leading, spacing: 2) {
+                    DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
+                    DrawerNavRow(systemName: "wifi", title: en ? "Connection" : "连接与设备", action: onOpenConnection)
+                    DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
                 }
-                .padding(14)
+                .padding(.horizontal, 10)
             }
-            Spacer(minLength: 0)
-            Divider().overlay(c.border)
-            HStack(spacing: 10) {
+
+            HStack(spacing: 2) {
                 Button(action: onOpenConnection) {
                     HStack(spacing: 8) {
-                        Image(systemName: "server.rack").font(.system(size: 14))
-                        Text(session.label).font(.system(size: 13 * scale, weight: .medium)).lineLimit(1)
+                        drawerAvatar
+                        Text(connections.account?.user.email ?? session.label)
+                            .font(.system(size: 13 * scale, weight: .medium))
+                            .foregroundStyle(c.text)
+                            .lineLimit(1)
                         Spacer(minLength: 0)
                     }
-                    .foregroundStyle(c.text)
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(c.bgSoft)
-                    .clipShape(Capsule())
-                }.buttonStyle(.plain).accessibilityLabel("节点与连接")
-                Button(action: onOpenApps) {
-                    Image(systemName: "square.grid.2x2").font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(c.text).frame(width: 44, height: 44)
-                        .background(c.bgSoft).clipShape(Circle())
-                }.buttonStyle(.plain).accessibilityLabel("应用中心")
-                Button(action: onOpenSettings) {
-                    Image(systemName: "gearshape").font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(c.text).frame(width: 44, height: 44)
-                        .background(c.bgSoft).clipShape(Circle())
-                }.buttonStyle(.plain).accessibilityLabel("设置")
+                    .padding(.leading, 4)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(en ? "Account and node" : "账号与节点")
+
+                drawerIconButton("square.grid.2x2", en ? "Apps" : "应用中心", onOpenApps)
+                drawerIconButton("gearshape", en ? "Settings" : "设置", onOpenSettings)
             }
-            .padding(.horizontal, 10).padding(.top, 9).padding(.bottom, 13)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
         }
         .background(c.bg.ignoresSafeArea())
-        .overlay(alignment: .trailing) { Rectangle().fill(c.border).frame(width: 0.5).ignoresSafeArea() }
+    }
+
+    private var drawerAvatar: some View {
+        ZStack {
+            Circle().fill(c.blueSoft)
+            if connections.account != nil {
+                Text(String((connections.account?.user.email ?? "U").prefix(1)).uppercased())
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(c.blue)
+            } else {
+                BrandMark(size: 22)
+            }
+        }
+        .frame(width: 32, height: 32)
+    }
+
+    private func drawerIconButton(_ systemName: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(c.text)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct DrawerNavRow: View {
+    var systemName: String? = nil
+    var brand: Bool = false
+    let title: String
+    var selected: Bool = false
+    let action: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if brand {
+                    BrandMark(size: 26)
+                        .frame(width: 28, height: 28)
+                } else if let systemName {
+                    Image(systemName: systemName)
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(c.text)
+                        .frame(width: 28, height: 28)
+                }
+                Text(title)
+                    .font(.system(size: 16 * scale, weight: selected ? .medium : .regular))
+                    .foregroundStyle(c.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .background(selected ? c.bgSoft : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }

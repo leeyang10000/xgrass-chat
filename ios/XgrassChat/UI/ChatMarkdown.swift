@@ -127,13 +127,18 @@ func inlineMarkdown(_ text: String) -> AttributedString {
 struct ChatMarkdownView: View {
     let text: String
     var defaultCollapseCode: Bool = true
+    var compact: Bool = false
     var onPreviewFence: ((String, String) -> Void)? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
+    private var bodySize: CGFloat { (compact ? 13 : 16) * scale }
+    private var listSize: CGFloat { (compact ? 13 : 15) * scale }
+    private var bodyColor: Color { compact ? c.secondary : c.text }
+
     var body: some View {
         let blocks = MarkdownBlocks.parse(text)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
@@ -147,36 +152,36 @@ struct ChatMarkdownView: View {
         case .heading(let level, let text):
             Text(inlineMarkdown(text))
                 .font(.system(size: headingSize(level) * scale, weight: .semibold))
-                .foregroundStyle(c.text)
-                .padding(.top, 2)
+                .foregroundStyle(bodyColor)
+                .padding(.top, compact ? 0 : 2)
         case .paragraph(let text):
             Text(inlineMarkdown(text))
-                .font(.system(size: 16 * scale))
-                .foregroundStyle(c.text)
-                .lineSpacing(4)
+                .font(.system(size: bodySize))
+                .foregroundStyle(bodyColor)
+                .lineSpacing(compact ? 2 : 4)
                 .textSelection(.enabled)
         case .code(let lang, let text):
             CodeBlockView(lang: lang, code: text, defaultCollapsed: defaultCollapseCode, onPreview: onPreviewFence)
         case .listItem(let ordered, let number, let text):
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: compact ? 6 : 8) {
                 Text(ordered ? "\(number)." : "•")
-                    .font(.system(size: 15 * scale, weight: ordered ? .medium : .bold))
+                    .font(.system(size: listSize, weight: ordered ? .medium : .bold))
                     .foregroundStyle(c.tertiary)
-                    .frame(minWidth: 18, alignment: .trailing)
+                    .frame(minWidth: compact ? 14 : 18, alignment: .trailing)
                 Text(inlineMarkdown(text))
-                    .font(.system(size: 15 * scale))
-                    .foregroundStyle(c.text)
-                    .lineSpacing(3)
+                    .font(.system(size: listSize))
+                    .foregroundStyle(bodyColor)
+                    .lineSpacing(compact ? 2 : 3)
             }
         case .quote(let text):
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: compact ? 8 : 10) {
                 Rectangle().fill(c.borderStrong).frame(width: 3)
                 Text(inlineMarkdown(text))
-                    .font(.system(size: 14 * scale))
+                    .font(.system(size: (compact ? 13 : 14) * scale))
                     .foregroundStyle(c.secondary)
-                    .lineSpacing(3)
+                    .lineSpacing(compact ? 2 : 3)
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, compact ? 0 : 2)
         case .table(let rows):
             ScrollView(.horizontal, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -186,7 +191,7 @@ struct ChatMarkdownView: View {
                                 Text(inlineMarkdown(cell))
                                     .font(.system(size: 13 * scale, weight: rowIndex == 0 ? .semibold : .regular))
                                     .foregroundStyle(c.text)
-                                    .padding(.horizontal, 10).padding(.vertical, 7)
+                                    .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
                                     .frame(minWidth: 72, alignment: .leading)
                             }
                         }
@@ -201,7 +206,24 @@ struct ChatMarkdownView: View {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
-        switch level { case 1: return 20; case 2: return 18; case 3: return 16; default: return 15 }
+        let size: CGFloat
+        switch level { case 1: size = 20; case 2: size = 18; case 3: size = 16; default: size = 15 }
+        return compact ? max(13, size - 4) : size
+    }
+}
+
+/// Collapsed fences keep a 4-line peek and fade from the third line, matching
+/// Tauri `.block[data-code-collapsed]`.
+enum CodeBlockChrome {
+    static let collapsedVisibleLines = 4
+    static let fadeAfterLines = 2
+
+    static func lineCount(_ code: String) -> Int {
+        max(1, code.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count)
+    }
+
+    static func showsCollapsedFade(_ code: String) -> Bool {
+        lineCount(code) > fadeAfterLines
     }
 }
 
@@ -212,7 +234,6 @@ struct CodeBlockView: View {
     var onPreview: ((String, String) -> Void)?
     @State private var collapsed: Bool
     @State private var copied = false
-    @State private var initialized = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
@@ -236,9 +257,10 @@ struct CodeBlockView: View {
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                 } label: {
-                    Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    Text(copied ? "已复制" : "复制")
                         .font(.system(size: 11 * scale, weight: .medium))
                         .foregroundStyle(captionColor)
+                        .frame(minHeight: 32)
                 }.buttonStyle(.plain)
                 if onPreview != nil {
                     Button {
@@ -249,28 +271,47 @@ struct CodeBlockView: View {
                     }.buttonStyle(.plain)
                 }
                 Button { withAnimation(.easeInOut(duration: 0.15)) { collapsed.toggle() } } label: {
-                    Label(collapsed ? "展开" : "折叠", systemImage: collapsed ? "chevron.down" : "chevron.up")
+                    Text(collapsed ? "展开" : "折叠")
                         .font(.system(size: 11 * scale, weight: .medium)).foregroundStyle(captionColor)
                         .frame(minHeight: 32)
                 }.buttonStyle(.plain)
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             .background(c.codeBg)
-            if !collapsed {
-                Rectangle().fill(c.border).frame(height: 0.5)
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(code)
-                        .font(.system(size: 13 * scale, design: .monospaced))
-                        .foregroundStyle(c.text)
-                        .textSelection(.enabled)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .background(c.codeBg)
-            }
+            Rectangle().fill(c.border).frame(height: 0.5)
+            codeBody
         }
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))
+    }
+
+    private var codeBody: some View {
+        Text(code)
+            .font(.system(size: 13 * scale, design: .monospaced))
+            .foregroundStyle(c.text)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, collapsed ? 8 : 16)
+            .lineLimit(collapsed ? CodeBlockChrome.collapsedVisibleLines : nil)
+            .overlay(alignment: .bottom) {
+                if collapsed && CodeBlockChrome.showsCollapsedFade(code) {
+                    LinearGradient(
+                        stops: [
+                            .init(color: c.codeBg.opacity(0), location: 0),
+                            .init(color: c.codeBg.opacity(0.72), location: 0.45),
+                            .init(color: c.codeBg, location: 1),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 16 + 2 * (13 * scale * 1.58))
+                    .allowsHitTesting(false)
+                }
+            }
+            .background(c.codeBg)
+            .clipped()
     }
 
     // Caption buttons use a blend so code-block chrome stays in the palette

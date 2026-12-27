@@ -4,6 +4,9 @@ import XCTest
 final class PreviewTests: XCTestCase {
     func testPreviewClassificationAndLimits() {
         XCTAssertEqual(PreviewKindClassifier.previewKind("a.PNG"), "image")
+        XCTAssertEqual(PreviewKindClassifier.previewKind("a.heic"), "image")
+        XCTAssertTrue(PreviewKindClassifier.hasImageExtension("IMG.HEIC"))
+        XCTAssertTrue(PreviewKindClassifier.hasVideoExtension("clip.MOV"))
         XCTAssertEqual(PreviewKindClassifier.previewKind("a.svg"), "image")
         XCTAssertEqual(PreviewKindClassifier.previewKind("a.md"), "text")
         XCTAssertEqual(PreviewKindClassifier.previewKind("a.docx"), "docx")
@@ -24,29 +27,60 @@ final class PreviewTests: XCTestCase {
         XCTAssertEqual(OfficeParsers.maxPptxSlides, 300)
     }
 
-    func testHtmlSanitizerStripsScriptsHandlersAndAddsCsp() {
-        let dirty = """
-        <html><head><script>alert(1)</script></head><body onload="evil()">
-        <a href="javascript:alert(2)" onclick='x'>link</a>
-        <img src="https://evil.example/x.png" onerror=boom()>
-        <iframe src="https://evil.example"></iframe>
-        <form><input value="x"></form>
+    func testHtmlPreviewKeepsScriptsAddsCspAndStorageShim() {
+        let source = """
+        <html><head><title>snake</title></head><body onload="start()">
+        <script>start()</script>
+        <canvas id="c"></canvas>
         </body></html>
         """
-        let cleaned = HTMLSanitizer.htmlDocument(dirty)
-        XCTAssertFalse(cleaned.lowercased().contains("<script"))
-        XCTAssertFalse(cleaned.lowercased().contains("javascript:"))
-        XCTAssertFalse(cleaned.lowercased().contains("onclick"))
-        XCTAssertFalse(cleaned.lowercased().contains("onerror"))
-        XCTAssertFalse(cleaned.lowercased().contains("<iframe"))
-        XCTAssertFalse(cleaned.lowercased().contains("<form"))
-        XCTAssertTrue(cleaned.contains("Content-Security-Policy"))
-        XCTAssertTrue(cleaned.contains("default-src 'none'"))
+        let html = HTMLSanitizer.htmlDocument(source)
+        XCTAssertTrue(html.contains("<script>start()</script>"))
+        XCTAssertTrue(html.contains("onload=\"start()\""))
+        XCTAssertTrue(html.contains("localStorage"))
+        XCTAssertTrue(html.contains("Content-Security-Policy"))
+        XCTAssertTrue(html.contains("script-src 'unsafe-inline' 'unsafe-eval' blob:"))
+        XCTAssertTrue(html.contains("connect-src 'none'"))
+        XCTAssertTrue(html.contains("default-src 'none'"))
+        let shimAt = html.range(of: "localStorage")!.lowerBound
+        let gameAt = html.range(of: "<script>start()")!.lowerBound
+        XCTAssertLessThan(shimAt, gameAt)
+        let fragment = HTMLSanitizer.htmlDocument("<script>boot()</script><div>hi</div>")
+        XCTAssertTrue(fragment.contains("<script>boot()</script>"))
+        XCTAssertTrue(fragment.contains("<head"))
+        let noHead = HTMLSanitizer.htmlDocument("<html><body><script>run()</script></body></html>")
+        XCTAssertTrue(noHead.contains("<head"))
+        XCTAssertTrue(noHead.contains("<script>run()</script>"))
+    }
+
+    func testSvgPreviewStripsScriptsAndKeepsMarkup() {
         let svg = HTMLSanitizer.svgDocument("<svg onload='x'><script>bad()</script><circle r='4'/></svg>")
         XCTAssertFalse(svg.lowercased().contains("<script"))
         XCTAssertFalse(svg.lowercased().contains("onload"))
         XCTAssertTrue(svg.contains("<circle"))
         XCTAssertTrue(svg.contains("Content-Security-Policy"))
+        XCTAssertTrue(svg.contains("script-src 'none'"))
+    }
+
+    func testPreviewSandboxAllowsOnlyIsolatedUrls() {
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("about:blank"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("about:srcdoc"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("data:text/html,<h1>Hi</h1>"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("DATA:image/svg+xml,<svg/>"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURL(PreviewSandbox.baseURL))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("https://xgrass-html-preview.invalid"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("https://xgrass-html-preview.invalid/#top"))
+        XCTAssertFalse(PreviewSandbox.isAllowedURLString("https://xgrass-html-preview.invalid/evil.js"))
+        XCTAssertFalse(PreviewSandbox.isAllowedURLString("https://example.com"))
+        XCTAssertFalse(PreviewSandbox.isAllowedURLString("javascript:alert(1)"))
+        XCTAssertFalse(PreviewSandbox.isAllowedURLString("file:///etc/passwd"))
+        XCTAssertFalse(PreviewSandbox.isAllowedURLString(""))
+        XCTAssertFalse(PreviewSandbox.isAllowedURL(nil))
+        let withHead = "<!doctype html><html><head><title>x</title></head><body></body></html>"
+        let shimmed = PreviewSandbox.withStorageShim(withHead)
+        XCTAssertTrue(shimmed.contains("localStorage"))
+        XCTAssertTrue(shimmed.contains("<head><style>"))
+        XCTAssertTrue(shimmed.contains("<title>x</title>"))
     }
 
     func testLocalTextTruncationAndInlineSvgFenceBehavior() async throws {

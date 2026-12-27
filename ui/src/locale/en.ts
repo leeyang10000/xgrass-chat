@@ -91,6 +91,7 @@ export const en: Record<LocaleKey, string> = {
   "run.done": "Completed",
   "run.doneWithDuration": "Completed in ",
   "run.aborted": "Stopped",
+  "run.paused": "Paused",
   "run.failed": "Failed",
 
   "turn.failedTitle": "This turn failed",

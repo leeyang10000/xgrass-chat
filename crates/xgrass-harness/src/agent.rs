@@ -1069,6 +1069,7 @@ impl AgentLoop {
                         "message": message,
                         "stream": records,
                         "interrupted": true,
+                        "stopReason": "aborted",
                     });
                     if saw_usage {
                         data["usage"] = json!(usage);

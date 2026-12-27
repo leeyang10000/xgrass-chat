@@ -37,11 +37,24 @@ struct LanBinding: Codable, Equatable {
     func matchesTarget(host: String, port: Int, certPEM: String?) -> Bool {
         self.host.caseInsensitiveCompare(host) == .orderedSame && self.port == port && self.certPEM == certPEM
     }
+    /// Same host + pinned certificate may reuse the key across ports. The LAN
+    /// listener binds `0.0.0.0:0`, so the advertised port changes every harness
+    /// restart and must not force a new API Key.
     func canReuseKeyOn(host: String, certPEM: String?) -> Bool {
         guard isUsableCredential, !(certPEM ?? "").isEmpty else { return false }
         return self.host.caseInsensitiveCompare(host) == .orderedSame
             && effectiveCertHost.caseInsensitiveCompare(host) == .orderedSame
             && self.certPEM == certPEM
+    }
+
+    /// After the user confirms a rotated cert on the remembered host, the saved
+    /// key is still valid; only host / identity changes require re-entry.
+    func shouldReuseKey(on host: String, certPEM: String, trustedThisSession: Bool) -> Bool {
+        guard isUsableCredential else { return false }
+        guard self.host.caseInsensitiveCompare(host) == .orderedSame else { return false }
+        guard effectiveCertHost.caseInsensitiveCompare(host) == .orderedSame else { return false }
+        if trustedThisSession { return true }
+        return canReuseKeyOn(host: host, certPEM: certPEM)
     }
     func hasTrustedIdentity(for host: String) -> Bool {
         !(certPEM ?? "").isEmpty && effectiveCertHost.caseInsensitiveCompare(host) == .orderedSame

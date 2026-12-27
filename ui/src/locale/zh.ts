@@ -87,6 +87,7 @@ export const zh = {
   "run.done": "已完成",
   "run.doneWithDuration": "已完成，用时 ",
   "run.aborted": "已停止",
+  "run.paused": "已暂停",
   "run.failed": "处理失败",
 
   "turn.failedTitle": "本轮运行失败",

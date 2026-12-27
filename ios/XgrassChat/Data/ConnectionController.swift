@@ -553,9 +553,8 @@ final class ConnectionController: ObservableObject {
                     pin = info.pem
                 }
             }
-            if let binding, let token = binding.token, !binding.needsReentry,
-               binding.port == candidate.port,
-               binding.canReuseKeyOn(host: candidate.host, certPEM: info.pem) {
+            if let binding, let token = binding.token,
+               binding.shouldReuseKey(on: candidate.host, certPEM: info.pem, trustedThisSession: didPromptTrust) {
                 connectingText = "正在验证已记住的设备…"
                 do {
                     let meta = try await verifyNode(origin: candidate.origin, token: token, pinnedPEM: pin,

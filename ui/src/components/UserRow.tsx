@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { FileCode2, FileImage, FileText, ListTodo } from "lucide-react";
 import type { AttachmentRef, CompactEntry, ReminderEntry, UserEntry } from "../types";
-import { formatTime } from "../format";
+import { TimestampToggle } from "./TimestampToggle";
 import { Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
@@ -138,7 +138,6 @@ export function UserRow({
           </div>
         ) : null}
         <div className={`user-meta ${latest ? "is-latest" : ""}`}>
-          <span className="user-meta-time">{formatTime(entry.timestamp)}</span>
           {entry.text.trim() ? (
             <button
               type="button"
@@ -150,6 +149,7 @@ export function UserRow({
               <Icon name={copied ? "check" : "copy"} size={16} />
             </button>
           ) : null}
+          <TimestampToggle value={entry.timestamp} className="action-time user-meta-time" />
         </div>
       </div>
     </div>

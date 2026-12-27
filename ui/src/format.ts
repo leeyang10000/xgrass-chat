@@ -45,6 +45,79 @@ export function formatDateTime(value: number | string | null | undefined): strin
   }
 }
 
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function clockHm(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function clockHms(date: Date): string {
+  return `${clockHm(date)}:${pad2(date.getSeconds())}`;
+}
+
+function startOfLocalDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+const ZH_WEEKDAYS = [
+  "星期日",
+  "星期一",
+  "星期二",
+  "星期三",
+  "星期四",
+  "星期五",
+  "星期六",
+];
+
+/** Relative wall time: 刚刚 / 今天 14:06 / 昨天 14:06 / 星期X / 日期. */
+export function formatRelativeTime(
+  value: number | string | null | undefined,
+  nowInput: number | Date = Date.now(),
+  locale: string = "zh",
+): string {
+  const date = toDate(value);
+  const now = nowInput instanceof Date ? nowInput : new Date(nowInput);
+  const en = locale === "en";
+  const diff = now.getTime() - date.getTime();
+  if (diff < 60_000 && diff >= -15_000) return en ? "Just now" : "刚刚";
+  const hm = clockHm(date);
+  const dayDiff = Math.round(
+    (startOfLocalDay(now).getTime() - startOfLocalDay(date).getTime()) /
+      86_400_000,
+  );
+  if (dayDiff === 0) return en ? `Today ${hm}` : `今天 ${hm}`;
+  if (dayDiff === 1) return en ? `Yesterday ${hm}` : `昨天 ${hm}`;
+  if (dayDiff > 1 && dayDiff < 7) {
+    const weekday = en
+      ? date.toLocaleDateString("en-US", { weekday: "long" })
+      : ZH_WEEKDAYS[date.getDay()] ?? "";
+    return `${weekday} ${hm}`;
+  }
+  if (date.getFullYear() === now.getFullYear()) {
+    return en
+      ? `${date.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${hm}`
+      : `${date.getMonth() + 1}月${date.getDate()}日 ${hm}`;
+  }
+  return en
+    ? `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hm}`
+    : `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hm}`;
+}
+
+/** Full date with seconds: 2026年12月27日 14:06:05 */
+export function formatExactDateTime(
+  value: number | string | null | undefined,
+  locale: string = "zh",
+): string {
+  const date = toDate(value);
+  const hms = clockHms(date);
+  if (locale === "en") {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hms}`;
+  }
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hms}`;
+}
+
 export function formatDuration(
   milliseconds: number,
   t: Translator,

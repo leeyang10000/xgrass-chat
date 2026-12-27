@@ -34,6 +34,7 @@ final class HarnessAPI: @unchecked Sendable {
     let allowsLoopbackHTTP: Bool
     let relayAccess: RelayAccess?
     private let http: HttpClient
+    private let streamHttp: HttpClient
     private let exchangeHttp: HttpClient
     private let apiPrefix: String
 
@@ -50,6 +51,7 @@ final class HarnessAPI: @unchecked Sendable {
         self.apiPrefix = normalized.basePath + "/api/"
         let timeout: TimeInterval = relayAccess != nil ? 30 : 20
         self.http = HttpClient(pinnedPEM: pinnedCertPEM, timeout: timeout, allowsHTTP: allowsLoopbackHTTP)
+        self.streamHttp = HttpClient(pinnedPEM: pinnedCertPEM, timeout: timeout, allowsHTTP: allowsLoopbackHTTP, streaming: true)
         self.exchangeHttp = HttpClient(pinnedPEM: pinnedCertPEM, timeout: 20, allowsHTTP: allowsLoopbackHTTP)
     }
 
@@ -286,27 +288,32 @@ final class HarnessAPI: @unchecked Sendable {
         onReconnected: @escaping @Sendable () async -> Void,
         onEvent: @escaping @Sendable (ChatEvent) async -> Void
     ) -> Task<Void, Never> {
-        Task {
+        Task.detached { [streamHttp] in
             let backoff: [UInt64] = [500, 1000, 2000, 4000, 8000, 10000]
             var attempt = 0
             var everOpened = false
             while !Task.isCancelled {
                 var stop = false
                 do {
-                    let url = try urlFor("/api/events")
+                    let url = try self.urlFor("/api/events")
                     var request = URLRequest(url: url)
+                    request.timeoutInterval = 0
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-                    if let ticket = try await relayTicket(for: "/api/events", tokenOverride: nil) {
+                    if let token = self.token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+                    if let ticket = try await self.relayTicket(for: "/api/events", tokenOverride: nil) {
                         request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
                     }
-                    let (bytes, response) = try await http.bytes(for: request)
+                    let (bytes, response) = try await streamHttp.bytes(for: request)
                     if response.statusCode == 401 { onStatus("unauthorized"); stop = true }
                     else if response.statusCode == 403 { onStatus("forbidden"); stop = true }
                     else if !(200..<300).contains(response.statusCode) {
                         onStatus("reconnecting")
                     } else {
                         attempt = 0
+                        // First open loads history via `onStatus("open")`. Calling
+                        // onReconnected here too raced a second /api/history GET and
+                        // could 401 before the session was marked open (Android skips
+                        // calibration until a reconnect).
                         if everOpened {
                             await onReconnected()
                             if Task.isCancelled { return }

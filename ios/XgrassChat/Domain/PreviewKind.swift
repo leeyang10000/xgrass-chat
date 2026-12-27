@@ -2,7 +2,7 @@ import Foundation
 
 /// Port of ui/src/preview.ts extension and MIME classification.
 enum PreviewKindClassifier {
-    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico"]
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico", "heic", "heif"]
     static let audioExtensions: Set<String> = ["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba", "mid", "midi"]
     static let videoExtensions: Set<String> = ["mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp"]
     static let htmlExtensions: Set<String> = ["html", "htm"]
@@ -21,6 +21,7 @@ enum PreviewKindClassifier {
         "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
         "gif": "image/gif", "webp": "image/webp", "bmp": "image/bmp",
         "svg": "image/svg+xml", "avif": "image/avif", "ico": "image/x-icon",
+        "heic": "image/heic", "heif": "image/heif",
         "mp3": "audio/mpeg", "wav": "audio/wav", "ogg": "audio/ogg",
         "oga": "audio/ogg", "m4a": "audio/mp4", "aac": "audio/aac",
         "flac": "audio/flac", "opus": "audio/ogg", "weba": "audio/webm",
@@ -40,6 +41,7 @@ enum PreviewKindClassifier {
     }
 
     static func hasImageExtension(_ name: String) -> Bool { imageExtensions.contains(extensionOf(name)) }
+    static func hasVideoExtension(_ name: String) -> Bool { videoExtensions.contains(extensionOf(name)) }
     static func mimeForExtension(_ name: String) -> String { mimeTypes[extensionOf(name)] ?? "" }
 
     static func archiveFormat(_ name: String) -> String? {

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatExactDateTime,
+  formatRelativeTime,
   parseJsonResult,
   resultPreview,
   toolPresentation,
@@ -219,5 +221,39 @@ test("a delivered send shows the sent message, not the JSON result", () => {
       t,
     ).summary,
     "true",
+  );
+});
+
+test("relative timestamps use 刚刚 / 今天 / 昨天 and toggle to exact seconds", () => {
+  const now = new Date(2026, 11, 27, 14, 53, 5);
+  assert.equal(formatRelativeTime(now.getTime() - 12_000, now, "zh"), "刚刚");
+  assert.equal(
+    formatRelativeTime(new Date(2026, 11, 27, 9, 8, 0).getTime(), now, "zh"),
+    "今天 09:08",
+  );
+  assert.equal(
+    formatRelativeTime(new Date(2026, 11, 26, 21, 4, 0).getTime(), now, "zh"),
+    "昨天 21:04",
+  );
+  assert.equal(
+    formatRelativeTime(new Date(2026, 11, 24, 8, 0, 0).getTime(), now, "zh"),
+    "星期四 08:00",
+  );
+  assert.equal(
+    formatRelativeTime(new Date(2026, 6, 1, 12, 0, 0).getTime(), now, "zh"),
+    "7月1日 12:00",
+  );
+  assert.equal(
+    formatRelativeTime(new Date(2025, 11, 27, 14, 53, 0).getTime(), now, "zh"),
+    "2025年12月27日 14:53",
+  );
+  assert.equal(
+    formatExactDateTime(new Date(2026, 11, 27, 14, 6, 5).getTime(), "zh"),
+    "2026年12月27日 14:06:05",
+  );
+  assert.equal(formatRelativeTime(now.getTime() - 3_000, now, "en"), "Just now");
+  assert.equal(
+    formatRelativeTime(new Date(2026, 11, 27, 9, 8, 0).getTime(), now, "en"),
+    "Today 09:08",
   );
 });

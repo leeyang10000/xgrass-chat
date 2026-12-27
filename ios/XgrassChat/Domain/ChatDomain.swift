@@ -127,6 +127,9 @@ struct ChatState: Equatable, Sendable {
     var submitting: Bool = false
     var submitError: String? = nil
     var notice: String? = nil
+    /// Bumped when the app returns to the foreground so the timeline can
+    /// re-anchor. Not part of the node protocol.
+    var resumeTick: UInt64 = 0
 
     var contextPercent: Int {
         guard contextWindow > 0, pressureTokens > 0 else { return 0 }
@@ -272,12 +275,14 @@ enum ChatReducer {
                                    appChannel: m.str("appChannel", "release"), text: m.str("text"),
                                    markdown: m.strOrNull("markdown"), timestamp: m.long("timestamp"))
                 }
+                // A worker report owns its summary inside the completion card;
+                // repeating it as this row's reply is how Tauri used to double-render.
                 let assistant = AssistantEntry(
                     id: stableId(item, "assistant"), timestamp: roundStart ?? ts,
-                    thinking: item.str("thinking"), text: item.str("text"), tools: tools,
+                    thinking: item.str("thinking"), text: report == nil ? item.str("text") : "", tools: tools,
                     planCards: planCards, taskCards: taskCards, taskReports: report.map { [$0] } ?? [],
                     presented: presented, cards: schedules, error: item.strOrNull("error"),
-                    stopReason: item.str("stopReason", "stop"),
+                    stopReason: historyStopReason(item),
                     durationMs: usageDuration ?? max(0, ts - (roundStart ?? ts)),
                     finalized: true, metrics: metrics, processSeqs: processSeqs,
                     processPending: processPending, processSummary: processSummary,
@@ -294,7 +299,7 @@ enum ChatReducer {
                     merged.presented = prev.presented + assistant.presented
                     merged.cards = mergeSchedules(prev.cards, assistant.cards)
                     merged.error = assistant.error ?? prev.error
-                    merged.stopReason = assistant.stopReason.isEmpty ? prev.stopReason : assistant.stopReason
+                    merged.stopReason = preferStopReason(prev.stopReason, assistant.stopReason)
                     if groupWall > 0 { merged.durationMs = groupWall }
                     else if usageDuration != nil { merged.durationMs = usageDuration! }
                     merged.metrics = TurnMetrics.addMetrics(prev.metrics, assistant.metrics ?? AssistantMetrics())
@@ -321,6 +326,71 @@ enum ChatReducer {
                          pressureTokens: stats?.long("pressureTokens") ?? 0,
                          contextWindow: stats?.long("contextWindow") ?? 0,
                          hasMore: payload.hasMore, beforeSeq: payload.beforeSeq)
+    }
+
+    /// Keep composer, plan mode, and in-flight prompts when the transcript is
+    /// rebuilt from `/api/history`. History JSON does not include those fields.
+    static func adoptLocalSession(_ fresh: ChatState, preserved: ChatState) -> ChatState {
+        var next = fresh
+        next.draft = preserved.draft
+        next.draftAttachments = preserved.draftAttachments
+        next.submitting = preserved.submitting
+        next.submitError = preserved.submitError
+        next.queued = preserved.queued
+        next.busy = preserved.busy
+        next.streamStatus = preserved.streamStatus
+        next.loadingHistory = false
+        next.loadingOlder = preserved.loadingOlder
+        next.historyError = nil
+        next.resumeTick = preserved.resumeTick
+        next.planModeActive = preserved.planModeActive
+        next.planModePending = preserved.planModePending
+        next.todos = preserved.todos
+        next.approvals = preserved.approvals
+        next.questions = preserved.questions
+        next.planReviews = preserved.planReviews
+        next.notice = preserved.notice
+        return next
+    }
+
+    static func applyMode(_ state: ChatState, raw: JSONValue) -> ChatState {
+        guard let mode = raw.obj("mode") else { return state }
+        var next = state
+        next.planModeActive = mode.bool("active")
+        next.planModePending = mode.bool("pending")
+        return next
+    }
+
+    /// Merge a history page into an already-shown transcript so a resume
+    /// refresh does not drop older rows or wipe the live assistant.
+    static func reconcileHistory(_ state: ChatState, payload: HistoryPayload) -> ChatState {
+        let live = state.entries.last?.assistant.flatMap { $0.live ? $0 : nil }
+        let incoming = fromHistory(payload, generation: state.streamGeneration, keepLive: live)
+        var next = adoptLocalSession(incoming, preserved: state)
+        guard !state.entries.isEmpty else { return next }
+        var byId: [String: ChatEntry] = [:]
+        for entry in state.entries { byId[entry.id] = entry }
+        for entry in incoming.entries { byId[entry.id] = entry }
+        var seen = Set<String>()
+        var merged: [ChatEntry] = []
+        merged.reserveCapacity(state.entries.count + incoming.entries.count)
+        for entry in state.entries {
+            if let updated = byId[entry.id] {
+                merged.append(updated)
+                seen.insert(entry.id)
+            }
+        }
+        for entry in incoming.entries where !seen.contains(entry.id) {
+            merged.append(entry)
+            seen.insert(entry.id)
+        }
+        next.entries = merged
+        if state.entries.count > incoming.entries.count {
+            next.hasMore = state.hasMore
+            next.beforeSeq = state.beforeSeq
+        }
+        next.schedules = mergeSchedules(incoming.schedules, state.schedules)
+        return next
     }
 
     static func prependHistory(_ state: ChatState, payload: HistoryPayload, pageBoundary: Int? = nil) -> ChatState {
@@ -496,13 +566,17 @@ enum ChatReducer {
             for entry in state.entries {
                 guard case .assistant(let e) = entry, e.live else { settledEntries.append(entry); continue }
                 let produced = !e.text.isEmpty || !e.tools.isEmpty
-                let aborted = e.error?.lowercased().contains("abort") == true
                 var result = e
                 result.live = false; result.finalized = true; result.thinkingRunning = false
                 result.durationMs = event.raw.longOrNull("duration_ms") ?? max(1, now - e.timestamp)
-                result.stopReason = aborted ? "aborted" : (produced || e.error == nil ? "stop" : "error")
+                result.stopReason = settleStopReason(
+                    current: e.stopReason,
+                    produced: produced,
+                    error: e.error,
+                    doneReason: event.raw.strOrNull("stop_reason") ?? event.raw.strOrNull("stopReason")
+                )
                 result.metrics = TurnMetrics.applyDone(e.metrics, raw: event.raw)
-                if produced || e.error != nil { settledEntries.append(.assistant(result)) }
+                if assistantHasVisibleContent(result) { settledEntries.append(.assistant(result)) }
             }
             next.entries = settledEntries
             next.busy = false
@@ -724,7 +798,8 @@ enum ChatReducer {
         var next = taskId != nil ? applyTaskStatus(state, taskId, status: status) : state
         let assistant = AssistantEntry(
             id: "report-\(taskId.map(String.init) ?? "\(Int(Date().timeIntervalSince1970 * 1_000_000))")",
-            timestamp: now, text: report?.summary ?? event.summary,
+            timestamp: now,
+            text: report == nil ? event.summary : "",
             taskReports: report.map { [$0] } ?? [], presented: event.files, stopReason: "stop", finalized: true)
         if let taskId, !next.allTasks.contains(where: { $0.taskId == taskId }) {
             next = upsertTaskCard(next, TaskCard(taskId: taskId, subAgentName: report?.subAgentName ?? "",
@@ -842,7 +917,7 @@ enum ChatReducer {
         return input + (raw.longOrNull("cache_read_tokens") ?? 0) + (raw.longOrNull("cache_write_tokens") ?? 0)
     }
 
-    private static func parseTodos(_ details: JSONValue?) -> [TodoItem] {
+    static func parseTodos(_ details: JSONValue?) -> [TodoItem] {
         guard let details else { return [] }
         let items = details.objects("todos").map {
             TodoItem(id: $0.str("id"), content: $0.str("content"), status: $0.str("status", "pending"))
@@ -881,12 +956,53 @@ enum ChatReducer {
         var parts: [String] = []
         let thoughts = process.int("thoughts"), commands = process.int("commands")
         let edits = process.int("edits"), reads = process.int("reads"), tools = process.int("tools")
-        if thoughts > 0 { parts.append("思考 \(thoughts)") }
-        if reads > 0 { parts.append("读取 \(reads)") }
-        if edits > 0 { parts.append("编辑 \(edits)") }
-        if commands > 0 { parts.append("命令 \(commands)") }
+        if thoughts > 0 { parts.append("\(thoughts) 次思考") }
+        if reads > 0 { parts.append("\(reads) 次读取") }
+        if edits > 0 { parts.append("\(edits) 次修改") }
+        if commands > 0 { parts.append("\(commands) 条命令") }
         let other = tools - reads - edits - commands
-        if other > 0 { parts.append("工具 \(other)") }
-        return parts.joined(separator: " · ")
+        if other > 0 { parts.append("\(other) 个工具") }
+        return parts.isEmpty ? "" : "+ " + parts.joined(separator: "，")
     }
+}
+
+func historyStopReason(_ item: JSONValue) -> String {
+    let explicit = item.str("stopReason")
+    if explicit == "aborted" || explicit == "interrupted" || explicit == "error" { return explicit }
+    if item.bool("interrupted") { return "aborted" }
+    return explicit.isEmpty ? "stop" : explicit
+}
+
+func preferStopReason(_ current: String, _ incoming: String) -> String {
+    func rank(_ reason: String) -> Int {
+        switch reason {
+        case "aborted": return 4
+        case "interrupted": return 3
+        case "error": return 2
+        case "stop", "tool", "end_turn", "": return 0
+        default: return 1
+        }
+    }
+    return rank(current) >= rank(incoming) ? current : incoming
+}
+
+/// Visible transcript payload: reply, process, or any card. Used so `done`
+/// does not drop a live row that only dispatched tasks / a worker summary.
+func assistantHasVisibleContent(_ assistant: AssistantEntry) -> Bool {
+    if assistant.error != nil { return true }
+    if !assistant.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+    if !assistant.thinking.isEmpty || !assistant.tools.isEmpty { return true }
+    if !assistant.taskCards.isEmpty || !assistant.taskReports.isEmpty { return true }
+    if assistant.workerSummary != nil { return true }
+    if !assistant.planCards.isEmpty || !assistant.presented.isEmpty || !assistant.cards.isEmpty { return true }
+    if !assistant.appMessages.isEmpty || !assistant.workspaceChanges.isEmpty { return true }
+    return false
+}
+
+func settleStopReason(current: String, produced: Bool, error: String?, doneReason: String?) -> String {
+    if current == "aborted" || current == "interrupted" { return current }
+    if doneReason == "aborted" || error?.lowercased().contains("abort") == true { return "aborted" }
+    if doneReason == "interrupted" { return "interrupted" }
+    if current == "error" { return "error" }
+    return produced || error == nil ? "stop" : "error"
 }

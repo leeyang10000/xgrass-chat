@@ -46,10 +46,20 @@ final class ChatController: ObservableObject {
     func onAppForeground() {
         guard let session = nodeManager.current else { return }
         let gen = session.generation
-        if sseTask == nil || sseTask?.isCancelled == true {
+        let streamOpen = state.streamStatus == "open"
+        let taskAlive = sseTask != nil && sseTask?.isCancelled != true
+        if !streamOpen || !taskAlive {
+            sseTask?.cancel()
+            sseTask = nil
             startStream(session)
         }
-        Task { await reloadHistory(gen: gen) }
+        // iOS can freeze URLSession SSE in the background while still reporting
+        // `open`. Refresh silently: merge new turns, keep plan mode / older
+        // pages, and do not remount the timeline.
+        Task {
+            await self.reloadHistory(gen: gen)
+            await self.syncMode(gen: gen)
+        }
     }
 
     func handleSessionReset(generation: Int64) {
@@ -108,17 +118,10 @@ final class ChatController: ObservableObject {
             let payload = try await session.api.getJSON("/api/history").map { HistoryPayload.from($0) }
             guard isActive(gen) else { return }
             if let payload {
-                let preserved = state
-                var fresh = ChatReducer.fromHistory(payload, generation: gen)
-                fresh.draft = preserved.draft
-                fresh.draftAttachments = preserved.draftAttachments
-                fresh.submitting = preserved.submitting
-                fresh.submitError = nil
-                fresh.queued = preserved.queued
+                var fresh = ChatReducer.adoptLocalSession(
+                    ChatReducer.fromHistory(payload, generation: gen), preserved: state)
                 fresh.busy = false
-                fresh.streamStatus = preserved.streamStatus
-                fresh.loadingHistory = false
-                fresh.historyError = nil
+                fresh.submitError = nil
                 publish(fresh)
             } else {
                 var next = state
@@ -163,23 +166,26 @@ final class ChatController: ObservableObject {
 
     private func reloadHistory(gen: Int64) async {
         guard let session = nodeManager.current, session.generation == gen else { return }
+        if buffering { return }
         do {
             guard let raw = try await session.api.getJSON("/api/history") else { return }
             guard isActive(gen) else { return }
             let payload = HistoryPayload.from(raw)
-            let preserved = state
-            var fresh = ChatReducer.fromHistory(payload, generation: gen)
-            fresh.draft = preserved.draft
-            fresh.draftAttachments = preserved.draftAttachments
-            fresh.submitting = preserved.submitting
-            fresh.queued = preserved.queued
-            fresh.streamStatus = "open"
-            fresh.loadingHistory = false
-            fresh.historyError = nil
-            publish(fresh)
+            let next = ChatReducer.reconcileHistory(state, payload: payload)
+            if next != state { publish(next) }
             historyLoaded = true
         } catch let error as XgrassError {
             if error.isNodeAuthRejected, isActive(gen) { nodeManager.reportAuthFailure(gen, status: 401) }
+        } catch { }
+    }
+
+    private func syncMode(gen: Int64) async {
+        guard let session = nodeManager.current, session.generation == gen else { return }
+        do {
+            guard let raw = try await session.api.getJSON("/api/meta") else { return }
+            guard isActive(gen) else { return }
+            let next = ChatReducer.applyMode(state, raw: raw)
+            if next != state { publish(next) }
         } catch { }
     }
 
@@ -339,7 +345,23 @@ final class ChatController: ObservableObject {
         launchSession { session in
             _ = try await session.api.postJSON("/api/abort")
         }
-        var next = state; next.notice = "已请求停止"; publish(next)
+        var next = state
+        next.notice = "已请求停止"
+        next.busy = false
+        next.entries = next.entries.map { entry in
+            guard case .assistant(var assistant) = entry, assistant.live else { return entry }
+            assistant.live = false
+            assistant.finalized = true
+            assistant.thinkingRunning = false
+            assistant.stopReason = "aborted"
+            return .assistant(assistant)
+        }
+        publish(next)
+    }
+
+    func fetchAttachmentBytes(path: String) async -> Data? {
+        guard let api = nodeManager.current?.api, !path.isEmpty else { return nil }
+        return try? await api.fetchAttachment(path: path, maxBytes: 8 * 1024 * 1024).data
     }
 
     func compact() {
@@ -413,7 +435,7 @@ final class ChatController: ObservableObject {
 
     func loadOlder() {
         guard let session = nodeManager.current else { return }
-        requestOlder(session, gen: session.generation, silent: false)
+        requestOlder(session, gen: session.generation, silent: true)
     }
 
     private func requestOlder(_ session: NodeSession, gen: Int64, silent: Bool) {

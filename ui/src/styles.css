@@ -3235,6 +3235,18 @@ html.dialog-open .topbar {
   white-space: nowrap;
 }
 
+button.action-time {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+
+button.action-time:hover {
+  color: var(--secondary);
+}
+
 .turn-error {
   display: flex;
   flex-wrap: wrap;

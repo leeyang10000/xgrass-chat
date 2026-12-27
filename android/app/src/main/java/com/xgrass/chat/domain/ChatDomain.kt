@@ -345,7 +345,7 @@ object ChatReducer {
                         presented = presented,
                         cards = schedules,
                         error = item.strOrNull("error"),
-                        stopReason = item.str("stopReason", "stop"),
+                        stopReason = historyStopReason(item),
                         durationMs = usageDuration
                             ?: runCatching { ts - (roundStart ?: ts) }.getOrDefault(0).coerceAtLeast(0),
                         finalized = true,
@@ -373,7 +373,7 @@ object ChatReducer {
                             presented = prev.presented + assistant.presented,
                             cards = mergeSchedules(prev.cards, assistant.cards),
                             error = assistant.error ?: prev.error,
-                            stopReason = assistant.stopReason.ifEmpty { prev.stopReason },
+                            stopReason = preferStopReason(prev.stopReason, assistant.stopReason),
                             durationMs = when {
                                 groupWall > 0 -> groupWall
                                 usageDuration != null -> usageDuration
@@ -546,14 +546,18 @@ object ChatReducer {
                 val settled = state.entries.mapNotNull { e ->
                     if (e is AssistantEntry && e.live) {
                         val produced = e.text.isNotBlank() || e.tools.isNotEmpty()
-                        val aborted = e.error?.contains("abort", ignoreCase = true) == true
                         val result = e.copy(
                             live = false,
                             finalized = true,
                             thinkingRunning = false,
                             durationMs = event.raw.get("duration_ms")?.let { runCatching { it.asLong }.getOrNull() }
                                 ?: (now - e.timestamp).coerceAtLeast(1),
-                            stopReason = if (aborted) "aborted" else if (produced || e.error == null) "stop" else "error",
+                            stopReason = settleStopReason(
+                                current = e.stopReason,
+                                produced = produced,
+                                error = e.error,
+                                doneReason = event.raw.strOrNull("stop_reason") ?: event.raw.strOrNull("stopReason"),
+                            ),
                             metrics = TurnMetrics.applyDone(e.metrics, event.raw),
                         )
                         if (produced || e.error != null) result else null
@@ -958,5 +962,36 @@ object ChatReducer {
             if (path.isEmpty() && name.isEmpty()) null
             else AttachmentRef(name, path, it.get("size")?.let { s -> runCatching { s.asLong }.getOrNull() })
         }
+}
+
+internal fun historyStopReason(item: JsonObject): String {
+    val explicit = item.str("stopReason")
+    if (explicit == "aborted" || explicit == "interrupted" || explicit == "error") return explicit
+    if (item.bool("interrupted")) return "aborted"
+    return explicit.ifEmpty { "stop" }
+}
+
+internal fun preferStopReason(current: String, incoming: String): String {
+    fun rank(reason: String) = when (reason) {
+        "aborted" -> 4
+        "interrupted" -> 3
+        "error" -> 2
+        "stop", "tool", "end_turn", "" -> 0
+        else -> 1
+    }
+    return if (rank(current) >= rank(incoming)) current else incoming
+}
+
+internal fun settleStopReason(
+    current: String,
+    produced: Boolean,
+    error: String?,
+    doneReason: String?,
+): String {
+    if (current == "aborted" || current == "interrupted") return current
+    if (doneReason == "aborted" || error?.contains("abort", ignoreCase = true) == true) return "aborted"
+    if (doneReason == "interrupted") return "interrupted"
+    if (current == "error") return "error"
+    return if (produced || error == null) "stop" else "error"
 }
 
