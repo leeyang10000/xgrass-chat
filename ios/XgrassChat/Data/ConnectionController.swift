@@ -54,8 +54,11 @@ final class ConnectionController: ObservableObject {
     @Published var connectingKeyId: String? = nil
     @Published var accountBusy = false
     @Published var claiming = false
+    @Published var restoring = false
 
     var onLogout: (() async -> Void)?
+    private var restoreGeneration: UInt64 = 0
+    private var connectionAttempt: UInt64 = 0
 
     init(store: SecureStore, nodeManager: NodeSessionManager, previewRepository: PreviewRepository) {
         self.store = store
@@ -195,9 +198,12 @@ final class ConnectionController: ObservableObject {
         }
         account = AccountState(user: auth.user, serverURL: serverURL)
         lastError = nil
+        Task { await restoreSession() }
     }
 
     func logout() async {
+        restoreGeneration += 1
+        connectionAttempt += 1
         accountBusy = true
         defer { accountBusy = false }
         await onLogout?()
@@ -216,7 +222,7 @@ final class ConnectionController: ObservableObject {
     }
 
     func refreshKeys() async {
-        guard account != nil, !keysLoading else { return }
+        guard account != nil, !keysLoading, !restoring else { return }
         keysLoading = true
         keysError = nil
         defer { keysLoading = false }
@@ -235,6 +241,210 @@ final class ConnectionController: ObservableObject {
         }
     }
 
+    /// Cold start / login: reconnect the last LAN or claimed harness.
+    func restoreSession() async {
+        if restoring || connectingKeyId != nil { return }
+        if nodeManager.current != nil {
+            if account != nil { await refreshKeys(); await refreshDevices() }
+            return
+        }
+        restoreGeneration += 1
+        let gen = restoreGeneration
+        restoring = true
+        keysError = nil
+        lastError = nil
+        connectingText = "正在连接上次的节点…"
+        startLanScan()
+        defer {
+            if gen == restoreGeneration {
+                restoring = false
+                keysLoading = false
+                if connectingKeyId == nil, lanPrompt == nil { connectingText = nil }
+            }
+        }
+        if await restoreLastLocalConnection(generation: gen) { return }
+        guard account != nil else { return }
+        if store.lastConnection?.source == "lan" { return }
+        keysLoading = true
+        do {
+            let api = try makeServerAPI()
+            let keys = try await api.listKeys()
+            guard gen == restoreGeneration else { return }
+            claimedKeys = keys
+            keysLoading = false
+            await refreshDevices()
+            guard gen == restoreGeneration else { return }
+            await decideAndAutoConnect(generation: gen)
+        } catch let error as ServerError {
+            guard gen == restoreGeneration else { return }
+            keysError = error.message
+            lastError = error.status == 401 ? "登录已过期，请重新登录" : error.message
+            if error.status == 401 {
+                store.clearAccount()
+                account = nil
+                claimedKeys = []
+            }
+        } catch {
+            guard gen == restoreGeneration else { return }
+            keysError = error.localizedDescription
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func restoreLastLocalConnection(generation: UInt64) async -> Bool {
+        guard generation == restoreGeneration, nodeManager.current == nil else { return false }
+        let last = store.lastConnection
+        if last?.source == "manual" {
+            let node = store.manualNodes.first { node in
+                if let id = last?.manualId, node.id == id { return true }
+                return node.harnessId == last?.harnessId
+            }
+            if let node {
+                connectingText = "正在连接 \(node.name)"
+                _ = await connectSavedManual(node)
+                return nodeManager.current != nil
+            }
+            return false
+        }
+        if last?.source == "claimed" { return false }
+        if let binding = lastLanBindingToRestore() {
+            if binding.isUsableCredential {
+                return await reconnectLanBinding(binding, generation: generation)
+            }
+            connectingText = "需要重新输入局域网 API Key"
+            if let candidate = await waitForLanCandidate(harnessId: binding.harnessId, timeoutMs: 4000,
+                                                         generation: generation) {
+                await selectLanCandidate(candidate, fromRestore: true)
+                return nodeManager.current != nil || lanPrompt != nil
+            }
+        }
+        return false
+    }
+
+    private func lastLanBindingToRestore() -> LanBinding? {
+        let last = store.lastConnection
+        if last?.source == "lan", let id = last?.harnessId, let binding = store.lanBinding(id) {
+            return binding
+        }
+        if last != nil { return nil }
+        if let account,
+           let lastDev = store.lastDevice(serverURL: account.serverURL, userId: account.user.id),
+           let binding = store.lanBinding(lastDev) {
+            return binding
+        }
+        guard account == nil else { return nil }
+        let usable = store.allLanBindings().filter(\.isUsableCredential)
+        return usable.count == 1 ? usable[0] : nil
+    }
+
+    private func decideAndAutoConnect(generation: UInt64) async {
+        guard generation == restoreGeneration else { return }
+        guard nodeManager.current == nil else { return }
+        guard let account else { return }
+        let last = store.lastDevice(serverURL: account.serverURL, userId: account.user.id)
+        switch AccountDeviceSelector.decide(keys: claimedKeys, lastDeviceId: last) {
+        case .connect(let key):
+            connectingText = "正在连接 \(key.displayName)"
+            await connectClaimedNode(key, waitForLan: true)
+        case .historyMissing(let harnessId):
+            if await reconnectRememberedHarness(harnessId, generation: generation) { return }
+            let tail = harnessId.count > 6 ? String(harnessId.suffix(6)) : harnessId
+            lastError = "上次连接的设备已不在当前账号的授权设备中，请重新选择设备或前往鉴权。"
+            connectingText = nil
+            notice = "上次设备 · \(tail)"
+        case .zeroDevices:
+            connectingText = nil
+        case .multipleDevices:
+            connectingText = nil
+        }
+    }
+
+    /// Last harness may have been LAN / 手填 rather than a claimed key.
+    private func reconnectRememberedHarness(_ harnessId: String, generation: UInt64) async -> Bool {
+        if let binding = store.lanBinding(harnessId), binding.isUsableCredential {
+            return await reconnectLanBinding(binding, generation: generation)
+        }
+        if let node = store.manualNodes.first(where: { $0.harnessId == harnessId }) {
+            connectingText = "正在连接 \(node.name)"
+            _ = await connectSavedManual(node)
+            return nodeManager.current?.harnessId == harnessId
+        }
+        return false
+    }
+
+    /// Prefer the saved LAN origin (and extra routes) so reconnect does not wait on Bonjour.
+    private func reconnectLanBinding(_ binding: LanBinding, generation: UInt64) async -> Bool {
+        guard generation == restoreGeneration else { return false }
+        guard binding.isUsableCredential, let token = binding.token else { return false }
+        let label = binding.name.isEmpty ? "局域网节点" : binding.name
+        connectingText = "正在连接 \(label)"
+        for origin in binding.reconnectOrigins {
+            guard generation == restoreGeneration else { return false }
+            if await trySilentLanOrigin(origin, binding: binding, token: token, generation: generation) {
+                return true
+            }
+        }
+        if let candidate = await waitForLanCandidate(harnessId: binding.harnessId, timeoutMs: 4000,
+                                                     generation: generation) {
+            await selectLanCandidate(candidate, fromRestore: true)
+            return nodeManager.current?.harnessId == binding.harnessId
+        }
+        if generation == restoreGeneration {
+            lastError = "无法连上上次的局域网节点，请确认与电脑在同一 Wi-Fi"
+        }
+        return false
+    }
+
+    private func trySilentLanOrigin(_ origin: String, binding: LanBinding, token: String,
+                                    generation: UInt64) async -> Bool {
+        do {
+            let pin: String?
+            if origin.hasPrefix("http://") {
+                pin = nil
+            } else {
+                let result = await TlsProbe.probeResult(origin: origin, timeout: 3)
+                guard let info = result.info else { return false }
+                if info.systemTrusted {
+                    pin = nil
+                } else if let saved = binding.certPEM, saved == info.pem {
+                    pin = info.pem
+                } else if let stored = store.trustedCert(origin: origin), stored == info.pem {
+                    pin = info.pem
+                } else {
+                    return false
+                }
+            }
+            let meta = try await verifyNode(origin: origin, token: token, pinnedPEM: pin,
+                                            expectedHarnessId: binding.harnessId)
+            guard generation == restoreGeneration else { return false }
+            var updated = binding
+            if let parts = Self.lanOriginParts(origin) {
+                updated.host = parts.host
+                updated.port = parts.port
+                updated.scheme = parts.scheme
+                updated.addRoute(NodeRoute(scheme: parts.scheme, host: parts.host, port: parts.port))
+            }
+            store.saveLanBinding(updated)
+            nodeManager.switchTo(harnessId: meta.harnessId,
+                                 label: updated.name.isEmpty ? "局域网节点" : updated.name,
+                                 origin: origin, token: token, source: "lan", meta: meta,
+                                 trustedCertPEM: pin, bindingHarnessId: binding.harnessId)
+            rememberLastDevice(meta.harnessId, source: "lan")
+            lastError = nil
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated static func lanOriginParts(_ origin: String) -> (scheme: String, host: String, port: Int)? {
+        guard let components = URLComponents(string: origin),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host, !host.isEmpty else { return nil }
+        let port = components.port ?? (scheme == "https" ? 443 : 80)
+        return (scheme, host, port)
+    }
+
     func claimKey(_ apiKey: String) async -> String? {
         guard !claiming else { return nil }
         claiming = true
@@ -242,7 +452,7 @@ final class ConnectionController: ObservableObject {
         do {
             let api = try makeServerAPI()
             _ = try await api.claimKey(apiKey)
-            await refreshKeys()
+            await restoreSession()
             return nil
         } catch let error as ServerError {
             keysError = error.message
@@ -281,6 +491,9 @@ final class ConnectionController: ObservableObject {
 
     func connectManual(name: String, origin rawOrigin: String, token rawToken: String,
                        remember: Bool, editingId: String? = nil) async -> String? {
+        restoreGeneration += 1
+        connectionAttempt += 1
+        restoring = false
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return "请输入节点 API Key" }
         connectingText = "正在校验节点地址…"
@@ -303,13 +516,17 @@ final class ConnectionController: ObservableObject {
             _ = session
             if remember {
                 var nodes = store.manualNodes
+                let savedId: String
                 if let editingId, let index = nodes.firstIndex(where: { $0.id == editingId }) {
+                    savedId = editingId
                     nodes[index] = ManualNode(id: editingId, name: label, origin: normalized.full, token: token, harnessId: meta.harnessId)
                 } else {
-                    nodes.append(ManualNode(id: UUID().uuidString, name: label, origin: normalized.full, token: token, harnessId: meta.harnessId))
+                    savedId = UUID().uuidString
+                    nodes.append(ManualNode(id: savedId, name: label, origin: normalized.full, token: token, harnessId: meta.harnessId))
                 }
                 store.manualNodes = nodes
                 manualNodes = nodes
+                rememberLastDevice(meta.harnessId, source: "manual", manualId: savedId)
             }
             lastError = nil
             return nil
@@ -353,6 +570,10 @@ final class ConnectionController: ObservableObject {
         let nodes = store.manualNodes.filter { $0.id != node.id }
         store.manualNodes = nodes
         manualNodes = nodes
+        if store.lastConnection?.source == "manual",
+           store.lastConnection?.manualId == node.id || store.lastConnection?.harnessId == node.harnessId {
+            store.lastConnection = nil
+        }
         if let current = nodeManager.current, current.source == "manual",
            current.harnessId == node.harnessId,
            current.origin == node.origin {
@@ -418,16 +639,32 @@ final class ConnectionController: ObservableObject {
         return "https://chat-nodes.example.com/n/\(label)"
     }
 
-    func connectClaimedNode(_ key: ClaimedKey, forceRelay: Bool = false) async {
-        guard account != nil, connectingKeyId == nil else { return }
+    func connectClaimedNode(_ key: ClaimedKey, forceRelay: Bool = false, waitForLan: Bool = false) async {
+        guard account != nil else { return }
+        if !waitForLan {
+            restoreGeneration += 1
+            restoring = false
+        }
+        connectionAttempt += 1
+        let attempt = connectionAttempt
         connectingKeyId = key.id
         lastError = nil
-        defer { connectingKeyId = nil; connectingText = nil }
+        defer {
+            if attempt == connectionAttempt {
+                connectingKeyId = nil
+                connectingText = nil
+            }
+        }
         guard let serverAPI = try? makeServerAPI() else {
             lastError = "尚未登录 Server 账号"
             return
         }
         let relayAPI = key.relayStatus == "ready" ? Self.trustedRelayOrigin(key.relayEndpoint) : nil
+        if waitForLan, !forceRelay {
+            connectingText = "正在发现局域网节点…"
+            _ = await waitForLanCandidate(harnessId: key.harnessId)
+            guard attempt == connectionAttempt else { return }
+        }
         let lanCandidate = !forceRelay ? lanCandidates.first { $0.harnessId == key.harnessId && !lanConflicts.contains($0.harnessId) } : nil
         if let candidate = lanCandidate {
             connectingText = "正在连接局域网节点…"
@@ -435,9 +672,11 @@ final class ConnectionController: ObservableObject {
                 let pin = try await trustedPinnedCert(origin: candidate.origin)
                 let meta = try await verifyNode(origin: candidate.origin, token: key.token, pinnedPEM: pin,
                                                 expectedHarnessId: key.harnessId)
+                guard attempt == connectionAttempt else { return }
                 nodeManager.switchTo(harnessId: meta.harnessId, label: key.displayName, origin: candidate.origin,
                                      token: key.token, source: "claimed", meta: meta, trustedCertPEM: pin,
                                      bindingHarnessId: key.harnessId)
+                rememberLastDevice(meta.harnessId, source: "claimed")
                 return
             } catch let error as XgrassError {
                 // Only network/unreachable failures may fall back to relay.
@@ -469,9 +708,14 @@ final class ConnectionController: ObservableObject {
                 relayAccess.disconnect()
                 throw XgrassError.node("节点身份不匹配：期望 \(key.harnessId)，实际 \(meta.harnessId)", code: "identity_mismatch")
             }
+            guard attempt == connectionAttempt else {
+                relayAccess.disconnect()
+                return
+            }
             nodeManager.switchTo(harnessId: meta.harnessId, label: key.displayName, origin: origin,
                                  token: key.token, source: "claimed-relay", meta: meta, trustedCertPEM: nil,
                                  relayAccess: relayAccess, relayKeyId: key.id, bindingHarnessId: key.harnessId)
+            rememberLastDevice(meta.harnessId, source: "claimed")
         } catch let error as XgrassError {
             relayAccess.disconnect()
             lastError = error.message
@@ -524,7 +768,13 @@ final class ConnectionController: ObservableObject {
         }
     }
 
-    func selectLanCandidate(_ candidate: LanCandidate, didPromptTrust: Bool = false) async {
+    func selectLanCandidate(_ candidate: LanCandidate, didPromptTrust: Bool = false,
+                            fromRestore: Bool = false) async {
+        if !didPromptTrust && !fromRestore {
+            restoreGeneration += 1
+            connectionAttempt += 1
+            restoring = false
+        }
         guard !lanConflicts.contains(candidate.harnessId) else {
             lastError = "身份异常：同一 harness_id 出现在多个不同主机，已禁止连接"
             return
@@ -575,6 +825,7 @@ final class ConnectionController: ObservableObject {
                     nodeManager.switchTo(harnessId: meta.harnessId, label: updated.name, origin: candidate.origin,
                                          token: token, source: "lan", meta: meta, trustedCertPEM: pin,
                                          bindingHarnessId: candidate.harnessId)
+                    rememberLastDevice(meta.harnessId, source: "lan")
                     return
                 } catch let error as XgrassError where error.status == 401 {
                     var invalid = binding
@@ -597,7 +848,7 @@ final class ConnectionController: ObservableObject {
                 let trusted = await requestCertTrust(origin: candidate.origin, info: info)
                 if trusted {
                     store.setTrustedCert(origin: candidate.origin, pem: pem)
-                    await selectLanCandidate(candidate, didPromptTrust: true)
+                    await selectLanCandidate(candidate, didPromptTrust: true, fromRestore: fromRestore)
                     return
                 }
                 return
@@ -644,6 +895,7 @@ final class ConnectionController: ObservableObject {
                                  token: key, source: "lan", meta: meta,
                                  trustedCertPEM: systemTrusted ? nil : certPEM,
                                  bindingHarnessId: candidate.harnessId)
+            if remember { rememberLastDevice(meta.harnessId, source: "lan") }
         } catch let error as XgrassError {
             if error.status == 401 {
                 if var binding = store.lanBinding(candidate.harnessId) {
@@ -685,7 +937,36 @@ final class ConnectionController: ObservableObject {
         ensureNoAutoConnectToForgotten()
     }
 
-    private func ensureNoAutoConnectToForgotten() {}
+    private func ensureNoAutoConnectToForgotten() {
+        restoreGeneration += 1
+        connectionAttempt += 1
+    }
+
+    private func rememberLastDevice(_ harnessId: String, source: String, manualId: String? = nil) {
+        let id = harnessId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return }
+        store.lastConnection = LastConnection(source: source, harnessId: id, manualId: manualId)
+        guard let account else { return }
+        store.setLastDevice(serverURL: account.serverURL, userId: account.user.id, harnessId: id)
+    }
+
+    private func waitForLanCandidate(harnessId: String, timeoutMs: Int = 2600,
+                                     generation: UInt64? = nil) async -> LanCandidate? {
+        startLanScan()
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while Date() < deadline {
+            if let generation, generation != restoreGeneration { return nil }
+            if let match = lanCandidates.first(where: {
+                $0.harnessId == harnessId && !lanConflicts.contains($0.harnessId)
+            }) {
+                return match
+            }
+            if lanConflicts.contains(harnessId) { return nil }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        if let generation, generation != restoreGeneration { return nil }
+        return lanCandidates.first { $0.harnessId == harnessId && !lanConflicts.contains($0.harnessId) }
+    }
 
     // MARK: session auth handling
 

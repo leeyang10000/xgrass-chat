@@ -69,10 +69,9 @@ final class AppContainer: ObservableObject {
         }
         push.onRoutingTarget = { _ in }
 
-        if connection.account != nil {
-            Task { [weak self] in
-                await self?.connections.refreshKeys()
-                await self?.connections.refreshDevices()
+        Task { [weak self] in
+            await self?.connections.restoreSession()
+            if self?.connections.account != nil {
                 await self?.pushManager.refreshRegistration()
             }
         }

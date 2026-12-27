@@ -86,6 +86,102 @@ final class PolicyTests: XCTestCase {
         store.forgetLanBinding("h1")
         XCTAssertNil(store.lanBinding("h1"))
         XCTAssertEqual(store.manualNodes.first?.token, "xg_manual")
+
+        store.setLastDevice(serverURL: "https://a.example", userId: "user-a", harnessId: "h_1")
+        store.setLastDevice(serverURL: "https://a.example", userId: "user-b", harnessId: "h_2")
+        store.setLastDevice(serverURL: "https://b.example", userId: "user-a", harnessId: "h_3")
+        XCTAssertEqual(store.lastDevice(serverURL: "https://a.example", userId: "user-a"), "h_1")
+        XCTAssertEqual(store.lastDevice(serverURL: "https://a.example", userId: "user-b"), "h_2")
+        XCTAssertEqual(store.lastDevice(serverURL: "https://b.example", userId: "user-a"), "h_3")
+        XCTAssertNil(store.lastDevice(serverURL: "https://c.example", userId: "user-a"))
+        XCTAssertEqual(
+            MemorySecureStore.lastDeviceKey(serverURL: "https://a.example", userId: "user-a"),
+            "https%3A%2F%2Fa.example|user-a"
+        )
+    }
+
+    func testLastConnectionPersistsWithoutAccountAndForgetClearsLan() {
+        let store = MemorySecureStore()
+        store.lastConnection = LastConnection(source: "lan", harnessId: "h1")
+        store.saveLanBinding(LanBinding(harnessId: "h1", name: "LAN", host: "10.0.0.3", port: 3443,
+                                        certPEM: "pem", token: "xg_lan"))
+        XCTAssertEqual(store.lastConnection?.source, "lan")
+        XCTAssertEqual(store.lastConnection?.harnessId, "h1")
+        XCTAssertEqual(store.allLanBindings().count, 1)
+        store.forgetLanBinding("h1")
+        XCTAssertNil(store.lanBinding("h1"))
+        XCTAssertNil(store.lastConnection)
+        store.lastConnection = LastConnection(source: "lan", harnessId: "h2")
+        store.forgetLanBinding("h1")
+        XCTAssertEqual(store.lastConnection?.harnessId, "h2")
+    }
+
+    func testLanBindingReconnectOriginsPrefersSavedThenRoutes() {
+        var binding = LanBinding(harnessId: "h1", name: "Office", host: "192.168.1.20", port: 3443,
+                                 certPEM: "PEM-A", token: "xg_secret")
+        binding.addRoute(NodeRoute(host: "192.168.1.20", port: 41234))
+        binding.addRoute(NodeRoute(host: "192.168.1.20", port: 3443))
+        XCTAssertEqual(binding.reconnectOrigins, [
+            "https://192.168.1.20:3443",
+            "https://192.168.1.20:41234",
+        ])
+        XCTAssertEqual(ConnectionController.lanOriginParts("https://192.168.1.20:41234")?.port, 41234)
+        XCTAssertEqual(ConnectionController.lanOriginParts("https://192.168.1.20:41234")?.host, "192.168.1.20")
+    }
+
+    func testStoredStateDecodesWithoutLastConnection() throws {
+        let json = """
+        {"deviceId":"d1","accountServerURL":"","accountUserJSON":"","manualNodes":[],"lanBindings":{},"trustedCerts":{},"prefs":{},"lastDevices":{}}
+        """
+        let state = try JSONDecoder().decode(StoredState.self, from: Data(json.utf8))
+        XCTAssertNil(state.lastConnection)
+        XCTAssertEqual(state.deviceId, "d1")
+    }
+
+    func testAccountDeviceSelectionCoversZeroOneMultipleAndHistoryBranches() {
+        func key(_ id: String, _ harness: String, endpoint: String? = "https://chat-nodes.example.com/n/x") -> ClaimedKey {
+            ClaimedKey(id: id, name: "Default", harnessId: harness, token: "xg_secret", relayEndpoint: endpoint)
+        }
+        XCTAssertEqual(AccountDeviceSelector.decide(keys: [], lastDeviceId: nil), .zeroDevices)
+
+        let one = key("k1", "h_1")
+        if case .connect(let match) = AccountDeviceSelector.decide(keys: [one], lastDeviceId: nil) {
+            XCTAssertEqual(match.harnessId, "h_1")
+        } else {
+            XCTFail("single device must auto-connect")
+        }
+
+        let sameMachine = [key("k2", "h_1", endpoint: nil), key("k1", "h_1")]
+        if case .connect(let match) = AccountDeviceSelector.decide(keys: sameMachine, lastDeviceId: nil) {
+            XCTAssertEqual(match.id, "k1")
+        } else {
+            XCTFail("same harness keys must dedupe to the relay-ready key")
+        }
+
+        let multiple = AccountDeviceSelector.decide(keys: [key("k1", "h_1"), key("k2", "h_2")], lastDeviceId: nil)
+        if case .multipleDevices(let keys) = multiple {
+            XCTAssertEqual(keys.count, 2)
+        } else {
+            XCTFail("two harnesses require a choice when there is no history")
+        }
+
+        if case .connect(let match) = AccountDeviceSelector.decide(keys: [key("k1", "h_1"), key("k2", "h_2")], lastDeviceId: "h_2") {
+            XCTAssertEqual(match.harnessId, "h_2")
+        } else {
+            XCTFail("history must reconnect that harness even when several remain")
+        }
+
+        if case .historyMissing(let id) = AccountDeviceSelector.decide(keys: [key("k1", "h_1")], lastDeviceId: "h_gone") {
+            XCTAssertEqual(id, "h_gone")
+        } else {
+            XCTFail("stale history must not silently switch")
+        }
+
+        if case .historyMissing(let id) = AccountDeviceSelector.decide(keys: [], lastDeviceId: "h_1") {
+            XCTAssertEqual(id, "h_1")
+        } else {
+            XCTFail("empty keys with history is missing history, not zero devices")
+        }
     }
 
     func testNotificationPrefsWireShapeAndDefaults() throws {

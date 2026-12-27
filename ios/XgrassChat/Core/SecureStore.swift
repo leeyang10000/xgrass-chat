@@ -34,6 +34,20 @@ struct LanBinding: Codable, Equatable {
     var effectiveCertHost: String { (certHost?.isEmpty == false ? certHost : host) ?? host }
     var isUsableCredential: Bool { !(token ?? "").isEmpty && !needsReentry }
 
+    /// Saved origin first, then extra routes (LAN port changes on harness restart).
+    var reconnectOrigins: [String] {
+        var seen = Set<String>()
+        var origins: [String] = []
+        func add(_ raw: String) {
+            let origin = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !origin.isEmpty, seen.insert(origin).inserted else { return }
+            origins.append(origin)
+        }
+        add(origin)
+        for route in routes { add(route.origin) }
+        return origins
+    }
+
     func matchesTarget(host: String, port: Int, certPEM: String?) -> Bool {
         self.host.caseInsensitiveCompare(host) == .orderedSame && self.port == port && self.certPEM == certPEM
     }
@@ -68,6 +82,12 @@ struct LanBinding: Codable, Equatable {
     }
 }
 
+struct LastConnection: Codable, Equatable {
+    var source: String
+    var harnessId: String
+    var manualId: String? = nil
+}
+
 struct StoredState: Codable {
     var accountToken: String?
     var accountServerURL: String = ""
@@ -79,6 +99,7 @@ struct StoredState: Codable {
     var trustedCerts: [String: String] = [:]
     var prefs: [String: String] = [:]
     var lastDevices: [String: String] = [:]
+    var lastConnection: LastConnection? = nil
     var notificationKinds: [String: Bool]? = nil
 }
 
@@ -101,6 +122,8 @@ protocol SecureStore: AnyObject {
     func setTrustedCert(origin: String, pem: String?)
     func lastDevice(serverURL: String, userId: String) -> String?
     func setLastDevice(serverURL: String, userId: String, harnessId: String)
+    var lastConnection: LastConnection? { get set }
+    func allLanBindings() -> [LanBinding]
 }
 
 extension SecureStore {
@@ -136,7 +159,19 @@ extension SecureStore {
     }
     func lanBinding(_ harnessId: String) -> LanBinding? { snapshot().lanBindings[harnessId] }
     func saveLanBinding(_ binding: LanBinding) { mutate { $0.lanBindings[binding.harnessId] = binding } }
-    func forgetLanBinding(_ harnessId: String) { mutate { $0.lanBindings.removeValue(forKey: harnessId) } }
+    func forgetLanBinding(_ harnessId: String) {
+        mutate {
+            $0.lanBindings.removeValue(forKey: harnessId)
+            if $0.lastConnection?.harnessId == harnessId, $0.lastConnection?.source == "lan" {
+                $0.lastConnection = nil
+            }
+        }
+    }
+    func allLanBindings() -> [LanBinding] { Array(snapshot().lanBindings.values) }
+    var lastConnection: LastConnection? {
+        get { snapshot().lastConnection }
+        set { mutate { $0.lastConnection = newValue } }
+    }
     func trustedCert(origin: String) -> String? { snapshot().trustedCerts[origin] }
     func setTrustedCert(origin: String, pem: String?) {
         mutate {
@@ -144,10 +179,27 @@ extension SecureStore {
         }
     }
     func lastDevice(serverURL: String, userId: String) -> String? {
-        snapshot().lastDevices["\(serverURL)|\(userId)"]
+        let url = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty, !user.isEmpty else { return nil }
+        return snapshot().lastDevices[Self.lastDeviceKey(serverURL: url, userId: user)]
     }
     func setLastDevice(serverURL: String, userId: String, harnessId: String) {
-        mutate { $0.lastDevices["\(serverURL)|\(userId)"] = harnessId }
+        let url = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = harnessId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty, !user.isEmpty, !id.isEmpty else { return }
+        mutate { $0.lastDevices[Self.lastDeviceKey(serverURL: url, userId: user)] = id }
+    }
+
+    /// Same scoping as Android `lastDeviceKey`: URL-encoded server + user.
+    static func lastDeviceKey(serverURL: String, userId: String) -> String {
+        encodedLastDevicePart(serverURL) + "|" + encodedLastDevicePart(userId)
+    }
+
+    private static func encodedLastDevicePart(_ raw: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 }
 

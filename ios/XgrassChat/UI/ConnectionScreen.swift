@@ -159,6 +159,17 @@ private struct LoginView: View {
                             .accessibilityIdentifier("login-brand-title")
                         Spacer().frame(height: 22)
 
+                        if connections.restoring || connections.connectingText != nil {
+                            HStack(spacing: 8) {
+                                ProgressView().tint(c.blue).controlSize(.small)
+                                Text(connections.connectingText ?? "正在连接上次的节点…")
+                                    .font(.system(size: 12 * scale))
+                                    .foregroundStyle(c.muted)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.bottom, 14)
+                        }
+
                         fieldLabel("邮箱")
                         XTextField(placeholder: "name@example.com", text: $email, keyboard: .emailAddress,
                                    enabled: !busy, submitLabel: .next, onSubmit: { focused = .password },
@@ -378,8 +389,6 @@ private struct LoginView: View {
             if let result { showToast(result) }
             else {
                 password = ""
-                await connections.refreshKeys()
-                await connections.refreshDevices()
             }
         }
     }
@@ -410,7 +419,7 @@ private struct AccountDevicesView: View {
     private var session: SessionInfo? { nodeManager.info }
     private var keys: [ClaimedKey] { connections.claimedKeys }
     private var checking: Bool {
-        connections.keysLoading && keys.isEmpty || connections.connectingKeyId != nil
+        connections.restoring || connections.keysLoading && keys.isEmpty || connections.connectingKeyId != nil
     }
 
     var body: some View {
@@ -453,10 +462,7 @@ private struct AccountDevicesView: View {
                 if connections.lastError != nil || connections.keysError != nil, !checking {
                     VStack(spacing: 8) {
                         XButton(text: "重试", kind: .primary, fullWidth: true) {
-                            Task {
-                                await connections.refreshKeys()
-                                await connections.refreshDevices()
-                            }
+                            Task { await connections.restoreSession() }
                         }
                         XButton(text: "前往鉴权", kind: .secondary, fullWidth: true, action: onAuth)
                         XButton(text: "选择其他连接方式", kind: .secondary, fullWidth: true, action: onOther)
@@ -516,10 +522,7 @@ private struct AccountDevicesView: View {
         }
         .onAppear {
             connections.startLanScan()
-            Task {
-                await connections.refreshKeys()
-                await connections.refreshDevices()
-            }
+            Task { await connections.restoreSession() }
         }
     }
 
