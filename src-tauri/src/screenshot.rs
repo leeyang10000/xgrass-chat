@@ -11,7 +11,10 @@
 //! raw RGBA, and Rust crops the BMP it already holds, so the 33MB frame never
 //! crosses the IPC boundary. Off Windows there is no native surface to paint,
 //! so the page decodes the BMP served through the custom protocol
-//! (`image/bmp`) after the reveal.
+//! (`image/bmp`) after the reveal. macOS uses ScreenCaptureKit: the old
+//! `CGWindowListCreateImage` path (via xcap) is obsolete there and only
+//! returns this process's windows, so the frozen frame would hide the
+//! desktop and every other app.
 //!
 //! The overlay is desktop-only; the browser shell never creates it. The
 //! accelerator is a local desktop preference (`desktop_prefs`), never the
@@ -34,8 +37,7 @@ use image::{
 use serde::Serialize;
 use tauri::{
     ipc::{InvokeBody, Request},
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -114,6 +116,9 @@ struct Captured {
     bmp: Vec<u8>,
     info: FrameInfo,
     origin: (i32, i32),
+    /// Overlay window size in the coordinate space [`stage_overlay`] expects:
+    /// physical pixels on Windows, logical points on macOS.
+    overlay_size: (u32, u32),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,7 +128,7 @@ pub struct FrameInfo {
     pub height: u32,
     pub monitors: Vec<MonitorInfo>,
     /// Visible top-level windows and child controls on the captured monitor,
-    /// used by the overlay's hover-to-select. Empty off Windows.
+    /// used by the overlay's hover-to-select. Empty on Linux.
     pub windows: Vec<WindowRect>,
     /// Cursor on this monitor, in physical pixels relative to its top-left, so
     /// the overlay can highlight a window before the first mousemove.
@@ -220,6 +225,11 @@ pub fn init(app: &AppHandle) {
     {
         let _ = OVERLAY_APP.set(app.clone());
     }
+    // Prompt for Screen Recording on the main thread at launch so the first
+    // hotkey is not racing the system dialog (and so TCC is already decided
+    // before ScreenCaptureKit walks shareable content).
+    #[cfg(target_os = "macos")]
+    request_screen_capture_access();
     match create_window(app) {
         Ok(window) => {
             let _ = window.hide();
@@ -253,6 +263,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
             .skip_taskbar(true)
             .shadow(false)
             .always_on_top(true)
+            .visible_on_all_workspaces(true)
             .visible(false)
             .focused(false)
             .initialization_script(init_script());
@@ -366,6 +377,8 @@ unsafe extern "system" fn overlay_paint_proc(
 /// Capture the desktop, then blit the frame onto the hidden overlay and show it
 /// right away; the webview only adds the mask and tools afterwards.
 pub fn start(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    request_screen_capture_access();
     let state = app.state::<ScreenshotState>();
     if state.active.swap(true, Ordering::SeqCst) {
         eprintln!("screenshot: overlay is already open, ignoring request");
@@ -380,7 +393,8 @@ pub fn start(app: &AppHandle) {
     std::thread::spawn(move || {
         let state = app.state::<ScreenshotState>();
         let started = std::time::Instant::now();
-        let captured = match capture_desktop() {
+        let exclude = overlay_window_id(&app);
+        let captured = match capture_desktop(exclude) {
             Ok(captured) => captured,
             Err(error) => {
                 eprintln!("screenshot: capture failed: {error}");
@@ -428,24 +442,23 @@ fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, gen
     // The protocol URL is cache-busted per capture so the webview can never
     // hand back the previous BMP.
     captured.info.url = frame_url(generation);
-    let width = captured.info.width;
-    let height = captured.info.height;
+    let frame_width = captured.info.width;
+    let frame_height = captured.info.height;
     let origin = captured.origin;
-    let _ = window.hide();
-    // Move and size while hidden: showing the overlay at its previous size and
-    // resizing afterwards is the small-window flash we want to avoid.
-    let _ = window.set_position(PhysicalPosition::new(origin.0, origin.1));
-    let _ = window.set_size(PhysicalSize::new(width, height));
-    let _ = window.set_always_on_top(true);
+    let overlay_size = captured.overlay_size;
     *lock(&state.frame) = Some(captured);
 
     eprintln!(
-        "screenshot: overlay staged {width}x{height} at {},{}",
-        origin.0, origin.1
+        "screenshot: overlay staged {overlay_w}x{overlay_h} at {},{} (frame {frame_width}x{frame_height})",
+        origin.0,
+        origin.1,
+        overlay_w = overlay_size.0,
+        overlay_h = overlay_size.1,
     );
 
-    // Runs on the event loop, so the hide / move / resize above are already
-    // applied when the DIB is drawn and the window is shown.
+    // AppKit rejects window moves from a background thread; hide / size /
+    // show all run on the event loop so the overlay actually covers the
+    // captured monitor (especially on Retina macOS).
     let handle = app.clone();
     let window_for_main = window.clone();
     if let Err(error) = app.run_on_main_thread(move || {
@@ -457,6 +470,9 @@ fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, gen
         {
             return;
         }
+        let _ = window_for_main.hide();
+        stage_overlay(&window_for_main, origin, overlay_size);
+        style_screenshot_overlay(&window_for_main);
         // Re-assert the opaque window right before painting: the frozen DIB has
         // no per-pixel alpha, so a blur-behind surface would swallow it.
         #[cfg(windows)]
@@ -477,6 +493,7 @@ fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, gen
         // tools, and the user can cancel instead of being stuck on a hotkey.
         let _ = window_for_main.show();
         let _ = window_for_main.set_focus();
+        style_screenshot_overlay(&window_for_main);
         // Force a paint through the subclass so DWM composites the DIB after
         // ShowWindow, not the class brush that would otherwise win the first
         // WM_PAINT.
@@ -502,6 +519,8 @@ fn present(app: &AppHandle, state: &ScreenshotState, mut captured: Captured, gen
         let _ = window_for_main.emit(READY_EVENT, ());
     }) {
         eprintln!("screenshot: cannot reach the event loop, showing as is: {error}");
+        stage_overlay(&window, origin, overlay_size);
+        style_screenshot_overlay(&window);
         let _ = window.show();
         let _ = window.set_focus();
         let _ = window.emit(READY_EVENT, ());
@@ -518,26 +537,97 @@ pub fn refit(app: &AppHandle) {
         let frame = lock(&state.frame);
         frame
             .as_ref()
-            .map(|captured| (captured.info.width, captured.info.height, captured.origin))
+            .map(|captured| (captured.overlay_size, captured.origin))
     };
-    let Some((width, height, origin)) = captured else {
+    let Some((overlay_size, origin)) = captured else {
         return;
     };
+    stage_overlay(&window, origin, overlay_size);
+}
 
-    let size_matches = window
-        .inner_size()
-        .map(|size| size.width == width && size.height == height)
-        .unwrap_or(false);
-    if !size_matches {
-        let _ = window.set_size(PhysicalSize::new(width, height));
+/// Place the overlay over the captured monitor. macOS `Monitor::{x,y,width,height}`
+/// are logical points (`CGDisplayBounds`); passing them as [`PhysicalSize`] on
+/// a Retina display covers only a quarter of the screen. Windows GDI sizes are
+/// already physical pixels.
+fn stage_overlay(window: &tauri::WebviewWindow, origin: (i32, i32), size: (u32, u32)) {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::{LogicalPosition, LogicalSize};
+        let _ = window.set_size(LogicalSize::new(size.0 as f64, size.1 as f64));
+        let _ = window.set_position(LogicalPosition::new(origin.0 as f64, origin.1 as f64));
     }
-
-    let position_matches = window
-        .outer_position()
-        .map(|position| position.x == origin.0 && position.y == origin.1)
-        .unwrap_or(true);
-    if !position_matches {
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::{PhysicalPosition, PhysicalSize};
+        let _ = window.set_size(PhysicalSize::new(size.0, size.1));
         let _ = window.set_position(PhysicalPosition::new(origin.0, origin.1));
+    }
+    let _ = window.set_always_on_top(true);
+}
+
+/// macOS: sit above the menu bar / Dock and skip the main window's rounded
+/// chrome. Tauri `always_on_top` is only `NSFloatingWindowLevel` (3), which
+/// stays under the menu bar and does not cover a full-screen space.
+#[cfg(target_os = "macos")]
+fn style_screenshot_overlay(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior};
+
+    let Ok(ptr) = window.ns_window() else { return };
+    let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+    ns_window.setOpaque(true);
+    ns_window.setHasShadow(false);
+    ns_window.setSharingType(objc2_app_kit::NSWindowSharingType::None);
+    ns_window.setLevel(NSScreenSaverWindowLevel);
+    ns_window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::Transient
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    if let Some(view) = ns_window.contentView() {
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(0.0);
+            layer.setMasksToBounds(false);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn style_screenshot_overlay(_window: &tauri::WebviewWindow) {}
+
+/// CGWindowID of the overlay, so ScreenCaptureKit can leave it out of the
+/// frozen frame. `None` if the overlay has not been created yet.
+fn overlay_window_id(app: &AppHandle) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWindow;
+
+        let window = app.get_webview_window(WINDOW_LABEL)?;
+        let ptr = window.ns_window().ok()?;
+        let ns_window: &NSWindow = unsafe { &*ptr.cast() };
+        let number = ns_window.windowNumber();
+        (number > 0).then_some(number as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn request_screen_capture_access() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    unsafe {
+        if !CGPreflightScreenCaptureAccess() {
+            let _ = CGRequestScreenCaptureAccess();
+        }
     }
 }
 
@@ -552,7 +642,7 @@ pub fn cancel(app: &AppHandle) {
     *lock(&state.started) = None;
 }
 
-fn capture_desktop() -> Result<Captured, String> {
+fn capture_desktop(exclude_window_id: Option<u32>) -> Result<Captured, String> {
     let monitor = cursor_monitor()?;
     let x = monitor
         .x()
@@ -575,38 +665,113 @@ fn capture_desktop() -> Result<Captured, String> {
         .map(|(cx, cy)| (cx - x, cy - y))
         .unwrap_or((0, 0));
 
-    // Window enumeration walks every HWND and queries DWM/COM; run it while the
-    // pixels are being copied. The overlay is still hidden for both.
-    let windows_thread = std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let windows = monitor_windows(x, y, width, height);
-        (windows, started.elapsed())
-    });
+    #[cfg(target_os = "macos")]
+    {
+        return capture_desktop_macos(
+            &monitor,
+            x,
+            y,
+            width,
+            height,
+            scale,
+            cursor_x,
+            cursor_y,
+            exclude_window_id,
+        );
+    }
 
-    let gdi_started = std::time::Instant::now();
-    let bmp = capture_bmp(&monitor, x, y, width, height);
-    let gdi_elapsed = gdi_started.elapsed();
-    let bmp_bytes = bmp.as_ref().map(Vec::len).unwrap_or(0);
-    let (windows, windows_elapsed) = windows_thread
-        .join()
-        .unwrap_or_else(|_| (Vec::new(), std::time::Duration::ZERO));
-    let bmp = bmp?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = exclude_window_id;
+        // Window enumeration walks every HWND and queries DWM/COM; run it while
+        // the pixels are being copied. The overlay is still hidden for both.
+        let windows_thread = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let windows = monitor_windows(x, y, width, height);
+            (windows, started.elapsed())
+        });
 
+        let gdi_started = std::time::Instant::now();
+        let bmp = capture_bmp(&monitor, x, y, width, height);
+        let gdi_elapsed = gdi_started.elapsed();
+        let bmp_bytes = bmp.as_ref().map(Vec::len).unwrap_or(0);
+        let (windows, windows_elapsed) = windows_thread
+            .join()
+            .unwrap_or_else(|_| (Vec::new(), std::time::Duration::ZERO));
+        let bmp = bmp?;
+        let (frame_w, frame_h) = bmp_pixel_size(&bmp).unwrap_or((width, height));
+        let (cursor_x, cursor_y) =
+            map_to_frame(cursor_x, cursor_y, width, height, frame_w, frame_h);
+        let overlay_size = overlay_stage_size(width, height, frame_w, frame_h);
+
+        eprintln!(
+            "screenshot: gdi {width}x{height} in {gdi_elapsed:?} (bmp {bmp_bytes} bytes, frame {frame_w}x{frame_h}), windows {} in {windows_elapsed:?}",
+            windows.len()
+        );
+
+        Ok(Captured {
+            bmp,
+            info: FrameInfo {
+                width: frame_w,
+                height: frame_h,
+                monitors: vec![MonitorInfo {
+                    x: 0,
+                    y: 0,
+                    width: frame_w,
+                    height: frame_h,
+                    scale,
+                }],
+                windows,
+                cursor_x,
+                cursor_y,
+                url: String::new(),
+            },
+            origin: (x, y),
+            overlay_size,
+        })
+    }
+}
+
+/// ScreenCaptureKit still of the monitor under the cursor, including the
+/// desktop wallpaper and other apps. The overlay window is excluded so a
+/// second capture cannot freeze our own dimmed frame.
+#[cfg(target_os = "macos")]
+fn capture_desktop_macos(
+    monitor: &xcap::Monitor,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    cursor_x: i32,
+    cursor_y: i32,
+    exclude_window_id: Option<u32>,
+) -> Result<Captured, String> {
+    let display_id = monitor
+        .id()
+        .map_err(|error| format!("无法读取显示器：{error}"))?;
+    let started = std::time::Instant::now();
+    let (bmp, windows) = capture_sck(display_id, x, y, width, height, scale, exclude_window_id)?;
+    let (frame_w, frame_h) = bmp_pixel_size(&bmp).unwrap_or((width, height));
+    let windows = scale_window_rects(windows, width, height, frame_w, frame_h);
+    let (cursor_x, cursor_y) = map_to_frame(cursor_x, cursor_y, width, height, frame_w, frame_h);
+    let overlay_size = overlay_stage_size(width, height, frame_w, frame_h);
     eprintln!(
-        "screenshot: gdi {width}x{height} in {gdi_elapsed:?} (bmp {bmp_bytes} bytes), windows {} in {windows_elapsed:?}",
+        "screenshot: screencapturekit {width}x{height} in {:?} (bmp {} bytes, frame {frame_w}x{frame_h}), windows {}",
+        started.elapsed(),
+        bmp.len(),
         windows.len()
     );
-
     Ok(Captured {
         bmp,
         info: FrameInfo {
-            width,
-            height,
+            width: frame_w,
+            height: frame_h,
             monitors: vec![MonitorInfo {
                 x: 0,
                 y: 0,
-                width,
-                height,
+                width: frame_w,
+                height: frame_h,
                 scale,
             }],
             windows,
@@ -615,7 +780,283 @@ fn capture_desktop() -> Result<Captured, String> {
             url: String::new(),
         },
         origin: (x, y),
+        overlay_size,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn capture_sck(
+    display_id: u32,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    exclude_window_id: Option<u32>,
+) -> Result<(Vec<u8>, Vec<WindowRect>), String> {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+
+    use block2::RcBlock;
+    use objc2::AnyThread;
+    use objc2::runtime::AnyClass;
+    use objc2::rc::Retained;
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_graphics::CGImage;
+    use objc2_foundation::{NSArray, NSError};
+    use objc2_screen_capture_kit::{
+        SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+        SCWindow,
+    };
+
+    if AnyClass::get(c"SCScreenshotManager").is_none() {
+        return Err("当前系统不支持 ScreenCaptureKit 截图".into());
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    let content = {
+        let (tx, rx) = sync_channel::<Result<Retained<SCShareableContent>, String>>(1);
+        let handler = RcBlock::new(
+            move |content: *mut SCShareableContent, error: *mut NSError| {
+                let result = if !error.is_null() {
+                    Err(unsafe { &*error }.localizedDescription().to_string())
+                } else if content.is_null() {
+                    Err("ScreenCaptureKit 没有返回可共享内容".into())
+                } else {
+                    Ok(unsafe { Retained::retain(content) }.expect("shareable content is not null"))
+                };
+                let _ = tx.send(result);
+            },
+        );
+        unsafe {
+            SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+                false,
+                true,
+                &handler,
+            );
+        }
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(Ok(content)) => content,
+            Ok(Err(message)) => {
+                return Err(format!(
+                    "无法读取屏幕内容：{message}。请在系统设置 › 隐私与安全性 › 屏幕录制中允许 Xgrass。"
+                ));
+            }
+            Err(_) => {
+                return Err(
+                    "等待屏幕录制授权超时。请在系统设置 › 隐私与安全性 › 屏幕录制中允许 Xgrass。"
+                        .into(),
+                );
+            }
+        }
+    };
+
+    let display: Retained<SCDisplay> = unsafe {
+        content
+            .displays()
+            .iter()
+            .find(|display| display.displayID() == display_id)
+            .ok_or_else(|| "找不到当前显示器".to_string())?
+    };
+
+    let excluded: Vec<Retained<SCWindow>> = unsafe {
+        content
+            .windows()
+            .iter()
+            .filter(|window| exclude_window_id.is_some_and(|id| window.windowID() == id))
+            .collect()
+    };
+    let excluded = NSArray::from_retained_slice(&excluded);
+
+    let mut windows = Vec::new();
+    unsafe {
+        for (z, window) in content.windows().iter().enumerate() {
+            if !window.isOnScreen() {
+                continue;
+            }
+            if exclude_window_id.is_some_and(|id| window.windowID() == id) {
+                continue;
+            }
+            let frame = window.frame();
+            let left = frame.origin.x.round() as i32;
+            let top = frame.origin.y.round() as i32;
+            let right = (frame.origin.x + frame.size.width).round() as i32;
+            let bottom = (frame.origin.y + frame.size.height).round() as i32;
+            if let Some(rect) = clip_to_monitor(
+                left,
+                top,
+                right,
+                bottom,
+                origin_x,
+                origin_y,
+                width as i32,
+                height as i32,
+                z as u32,
+            ) {
+                windows.push(rect);
+            }
+        }
+    }
+
+    let pixel_width = ((width as f32) * scale.max(1.0)).round() as usize;
+    let pixel_height = ((height as f32) * scale.max(1.0)).round() as usize;
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err("显示器尺寸无效".into());
+    }
+
+    let image = {
+        let (tx, rx) = sync_channel::<Result<CFRetained<CGImage>, String>>(1);
+        let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            let result = if !error.is_null() {
+                Err(unsafe { &*error }.localizedDescription().to_string())
+            } else {
+                match std::ptr::NonNull::new(image) {
+                    Some(ptr) => Ok(unsafe { CFRetained::retain(ptr) }),
+                    None => Err("ScreenCaptureKit 没有返回图像".into()),
+                }
+            };
+            let _ = tx.send(result);
+        });
+        unsafe {
+            let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &excluded,
+            );
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(pixel_width);
+            configuration.setHeight(pixel_height);
+            configuration.setShowsCursor(false);
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &configuration,
+                Some(&handler),
+            );
+        }
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(Ok(image)) => image,
+            Ok(Err(message)) => {
+                return Err(format!(
+                    "截取屏幕失败：{message}。请在系统设置 › 隐私与安全性 › 屏幕录制中允许 Xgrass。"
+                ));
+            }
+            Err(_) => return Err("截取屏幕超时".into()),
+        }
+    };
+
+    let bmp = cgimage_to_bmp(&image)?;
+    Ok((bmp, windows))
+}
+
+#[cfg(target_os = "macos")]
+fn cgimage_to_bmp(image: &objc2_core_graphics::CGImage) -> Result<Vec<u8>, String> {
+    use objc2_core_graphics::{CGDataProvider, CGImage, CGImageAlphaInfo};
+
+    let width = CGImage::width(Some(image));
+    let height = CGImage::height(Some(image));
+    let bits_per_pixel = CGImage::bits_per_pixel(Some(image));
+    let bytes_per_row = CGImage::bytes_per_row(Some(image));
+    if width == 0 || height == 0 {
+        return Err("截到了空画面".into());
+    }
+    if bits_per_pixel != 32 {
+        return Err(format!("不支持的截图像素格式（{bits_per_pixel} bpp）"));
+    }
+    let row_bytes = width * 4;
+    if bytes_per_row < row_bytes {
+        return Err("截图像素行宽不足".into());
+    }
+    let provider = CGImage::data_provider(Some(image)).ok_or_else(|| "无法读取截图像素".to_string())?;
+    let data =
+        CGDataProvider::data(Some(&provider)).ok_or_else(|| "无法复制截图像素".to_string())?;
+    let raw = data.to_vec();
+    let swap_rb = matches!(
+        CGImage::alpha_info(Some(image)),
+        CGImageAlphaInfo::PremultipliedLast | CGImageAlphaInfo::Last | CGImageAlphaInfo::NoneSkipLast
+    );
+    let mut bmp = bmp_skeleton(width as u32, height as u32);
+    bmp.reserve_exact(row_bytes * height);
+    for row in raw.chunks_exact(bytes_per_row).take(height) {
+        let pixels = &row[..row_bytes];
+        if swap_rb {
+            for px in pixels.chunks_exact(4) {
+                bmp.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+            }
+        } else {
+            for px in pixels.chunks_exact(4) {
+                bmp.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
+            }
+        }
+    }
+    Ok(bmp)
+}
+
+/// macOS overlay window uses logical points; the BMP stays at native pixels.
+/// Everywhere else the capture size is already what `set_size(PhysicalSize)` wants.
+fn overlay_stage_size(logical_w: u32, logical_h: u32, frame_w: u32, frame_h: u32) -> (u32, u32) {
+    if cfg!(target_os = "macos") {
+        (logical_w, logical_h)
+    } else {
+        (frame_w, frame_h)
+    }
+}
+
+fn bmp_pixel_size(bmp: &[u8]) -> Option<(u32, u32)> {
+    if bmp.len() < 26 {
+        return None;
+    }
+    let width = i32::from_le_bytes(bmp[18..22].try_into().ok()?);
+    let height = i32::from_le_bytes(bmp[22..26].try_into().ok()?);
+    if width <= 0 {
+        return None;
+    }
+    Some((width as u32, height.unsigned_abs()))
+}
+
+fn map_to_frame(
+    x: i32,
+    y: i32,
+    from_w: u32,
+    from_h: u32,
+    to_w: u32,
+    to_h: u32,
+) -> (i32, i32) {
+    if from_w == 0 || from_h == 0 {
+        return (x, y);
+    }
+    (
+        (x as i64 * to_w as i64 / from_w as i64) as i32,
+        (y as i64 * to_h as i64 / from_h as i64) as i32,
+    )
+}
+
+/// Window hover rects are collected in monitor points; the overlay paints in
+/// native frame pixels. On a 1× display this is a no-op.
+fn scale_window_rects(
+    rects: Vec<WindowRect>,
+    from_w: u32,
+    from_h: u32,
+    to_w: u32,
+    to_h: u32,
+) -> Vec<WindowRect> {
+    if from_w == 0 || from_h == 0 || (from_w == to_w && from_h == to_h) {
+        return rects;
+    }
+    rects
+        .into_iter()
+        .filter_map(|rect| {
+            let (x, y) = map_to_frame(rect.x, rect.y, from_w, from_h, to_w, to_h);
+            let width = (rect.width as u64 * to_w as u64 / from_w as u64) as u32;
+            let height = (rect.height as u64 * to_h as u64 / from_h as u64) as u32;
+            (width >= 8 && height >= 8).then_some(WindowRect {
+                x,
+                y,
+                width,
+                height,
+                z: rect.z,
+            })
+        })
+        .collect()
 }
 
 /// URL of the frozen BMP for the overlay. Windows WebView2 maps the custom
@@ -894,23 +1335,21 @@ fn native_blit(_window: &tauri::WebviewWindow, _bmp: &[u8]) -> Result<std::time:
     Ok(std::time::Duration::ZERO)
 }
 
-/// Non-Windows fallback: capture through xcap and convert RGBA to BMP BGRA.
-#[cfg(not(windows))]
+/// Linux fallback: capture through xcap and convert RGBA to BMP BGRA.
+/// macOS uses ScreenCaptureKit in [`capture_desktop_macos`] instead.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn capture_bmp(
     monitor: &xcap::Monitor,
     _origin_x: i32,
     _origin_y: i32,
-    width: u32,
-    height: u32,
+    _width: u32,
+    _height: u32,
 ) -> Result<Vec<u8>, String> {
     let image = monitor
         .capture_image()
         .map_err(|error| format!("无法截取显示器：{error}"))?;
-    let image = if image.width() != width || image.height() != height {
-        image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
-    } else {
-        image
-    };
+    let width = image.width();
+    let height = image.height();
     let rgba = image.into_raw();
     let mut bmp = bmp_skeleton(width, height);
     bmp.reserve_exact(rgba.len());
@@ -945,7 +1384,20 @@ fn cursor_position() -> Option<(i32, i32)> {
     Some((point.x, point.y))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn cursor_position() -> Option<(i32, i32)> {
+    use objc2_app_kit::NSEvent;
+
+    let loc = NSEvent::mouseLocation();
+    let monitors = xcap::Monitor::all().ok()?;
+    let primary = monitors
+        .iter()
+        .find(|monitor| monitor.is_primary().unwrap_or(false))?;
+    let height = primary.height().ok()? as f64;
+    Some((loc.x.round() as i32, (height - loc.y).round() as i32))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn cursor_position() -> Option<(i32, i32)> {
     None
 }
@@ -1225,7 +1677,7 @@ fn monitor_windows(origin_x: i32, origin_y: i32, width: u32, height: u32) -> Vec
     collector.rects
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn monitor_windows(_origin_x: i32, _origin_y: i32, _width: u32, _height: u32) -> Vec<WindowRect> {
     Vec::new()
 }
@@ -1843,9 +2295,9 @@ fn file_stamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bmp_header, bmp_skeleton, canonical_shortcut, clamp_crop, clip_to_monitor,
-        composite_overlay, crop_bgra, parse_crop_request, CropRect, WindowRect, CROP_HEADER,
-        DEFAULT_SCREENSHOT_SHORTCUT,
+        bmp_header, bmp_pixel_size, bmp_skeleton, canonical_shortcut, clamp_crop, clip_to_monitor,
+        composite_overlay, crop_bgra, map_to_frame, overlay_stage_size, parse_crop_request,
+        scale_window_rects, CropRect, WindowRect, CROP_HEADER, DEFAULT_SCREENSHOT_SHORTCUT,
     };
 
     #[cfg(windows)]
@@ -2110,5 +2562,45 @@ mod tests {
         assert!(parse_crop_request(&request_body(rect(0, 0, 2, 2), &[0u8; 17])).is_err());
         // Exactly w * h * 4 is accepted.
         assert!(parse_crop_request(&request_body(rect(0, 0, 2, 2), &[0u8; 16])).is_ok());
+    }
+
+    #[test]
+    fn scale_window_rects_maps_points_onto_retina_pixels() {
+        let rects = vec![WindowRect {
+            x: 100,
+            y: 50,
+            width: 200,
+            height: 100,
+            z: 0,
+        }];
+        assert_eq!(
+            scale_window_rects(rects.clone(), 1512, 982, 1512, 982),
+            rects
+        );
+        assert_eq!(
+            scale_window_rects(rects, 1512, 982, 3024, 1964),
+            vec![WindowRect {
+                x: 200,
+                y: 100,
+                width: 400,
+                height: 200,
+                z: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn retina_overlay_keeps_logical_points_separate_from_frame_pixels() {
+        // 14" MacBook: 1512×982 points, 3024×1964 native pixels.
+        let size = overlay_stage_size(1512, 982, 3024, 1964);
+        if cfg!(target_os = "macos") {
+            assert_eq!(size, (1512, 982));
+        } else {
+            assert_eq!(size, (3024, 1964));
+        }
+        assert_eq!(map_to_frame(100, 50, 1512, 982, 3024, 1964), (200, 100));
+        assert_eq!(map_to_frame(0, 0, 1920, 1080, 1920, 1080), (0, 0));
+        let bmp = bmp_skeleton(3024, 1964);
+        assert_eq!(bmp_pixel_size(&bmp), Some((3024, 1964)));
     }
 }

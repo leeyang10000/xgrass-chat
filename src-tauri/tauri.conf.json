@@ -46,6 +46,9 @@
         "startMenuFolder": "Xgrass Chat"
       }
     },
+    "macOS": {
+      "infoPlist": "Info.plist"
+    },
     "linux": {
       "deb": {
         "depends": ["libatspi2.0-0 | libatspi2.0-0t64", "libx11-6", "libxtst6"]
