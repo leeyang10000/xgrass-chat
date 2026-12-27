@@ -282,7 +282,7 @@ struct TaskDetailScreen: View {
                          onOpenPreview: onOpenPreview,
                          onPreviewFence: onPreviewFence,
                          onUsage: { _ in },
-                         autoExpandProcess: true,
+                         autoExpandProcess: false,
                          loadingProcess: state.loadingProcess,
                          processErrors: state.processErrors,
                          onRevealProcess: { controller.revealProcess(assistant) },

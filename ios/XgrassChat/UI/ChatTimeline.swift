@@ -354,7 +354,8 @@ struct ChatTimelineView: View {
                              onOpenTask: onOpenTask,
                              onOpenPreview: onOpenPreview,
                              onPreviewFence: onPreviewFence,
-                             onUsage: { usageMetrics = $0 })
+                             onUsage: { usageMetrics = $0 },
+                             autoExpandProcess: true)
             case .compact(let compact):
                 compactRow(compact)
             case .reminder(let reminder):
@@ -771,13 +772,13 @@ struct AssistantRow: View {
             }
         }
         .onAppear {
-            if assistant.live { processToggled = true }
+            if autoExpandProcess, assistant.live { processToggled = true }
             if processExpanded, assistant.processPending, !assistant.processSeqs.isEmpty {
                 onRevealProcess?()
             }
         }
         .onChange(of: assistant.live) { _, live in
-            if live { processToggled = true }
+            if live, autoExpandProcess { processToggled = true }
         }
         .onChange(of: processExpanded) { _, expanded in
             if expanded, assistant.processPending, !assistant.processSeqs.isEmpty {
