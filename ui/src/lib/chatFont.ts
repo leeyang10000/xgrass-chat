@@ -1,4 +1,4 @@
-/** Transcript font size lives only in local storage on this device. */
+/** Transcript font size. The chrome stores it on this device; Appearance also writes it to the node so built-in apps can follow. */
 export const CHAT_FONT_SIZES = [12, 13, 14, 15, 16, 18] as const;
 
 export type ChatFontSize = (typeof CHAT_FONT_SIZES)[number];

@@ -78,6 +78,11 @@ import { AppPane } from "./components/AppPane";
 import { AppsLaunchpad } from "./components/AppsLaunchpad";
 import { Composer } from "./components/Composer";
 import { QuoteSelection } from "./components/QuoteSelection";
+import { persistHostAppearance } from "./lib/hostAppearance";
+import { detectChatFontSize } from "./lib/chatFont";
+import { detectPalette } from "./lib/palettes";
+import { detectTheme } from "./lib/theme";
+import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
 import { isRunningTaskStatus } from "./lib/taskStatus";
 import { takeScreenshotCrop } from "./lib/screenshot";
@@ -776,6 +781,13 @@ export default function App() {
         setBusySend(normalizeBusySend(settings.busySend));
         applyTranscriptSettings(settings);
         dispatchApps({ type: "settings", ratio: settings.appSplitRatio });
+        // Chrome appearance lives in this window; apps read the node snapshot.
+        persistHostAppearance({
+          theme: detectTheme(),
+          palette: detectPalette(),
+          locale: detectLocale(),
+          fontSize: detectChatFontSize(),
+        });
       }
       if (metaResult.status === "fulfilled") {
         const meta = metaResult.value;

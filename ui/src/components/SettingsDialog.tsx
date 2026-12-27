@@ -31,6 +31,7 @@ import { toast } from "../lib/toast";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { PALETTES } from "../lib/palettes";
 import type { PaletteId } from "../lib/palettes";
+import { persistHostAppearance } from "../lib/hostAppearance";
 import { isAppearanceTransitioning, useTheme } from "../lib/theme";
 import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
 import { transport } from "../transport";
@@ -425,6 +426,12 @@ function AppearancePane() {
     const next = normalizeChatFontSize(value);
     setFontSize(next);
     saveChatFontSize(next);
+    persistHostAppearance({
+      theme,
+      palette,
+      locale,
+      fontSize: next,
+    });
   };
 
   return (
@@ -444,9 +451,15 @@ function AppearancePane() {
                 type="button"
                 className="theme-option"
                 aria-pressed={theme === option.id}
-                onClick={(event) =>
-                  runThemeTransition(option.id, originOf(event.currentTarget))
-                }
+                onClick={(event) => {
+                  runThemeTransition(option.id, originOf(event.currentTarget));
+                  persistHostAppearance({
+                    theme: option.id,
+                    palette,
+                    locale,
+                    fontSize,
+                  });
+                }}
               >
                 <Glyph size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{t(option.key)}</span>
@@ -475,12 +488,18 @@ function AppearancePane() {
                 role="radio"
                 aria-checked={selected}
                 className="palette-option"
-                onClick={(event) =>
+                onClick={(event) => {
                   runPaletteTransition(
                     option.id as PaletteId,
                     originOf(event.currentTarget),
-                  )
-                }
+                  );
+                  persistHostAppearance({
+                    theme,
+                    palette: option.id,
+                    locale,
+                    fontSize,
+                  });
+                }}
               >
                 <span
                   className="palette-swatch"
@@ -515,7 +534,15 @@ function AppearancePane() {
             type="button"
             className="theme-option"
             aria-pressed={locale === "zh"}
-            onClick={() => setLocale("zh")}
+            onClick={() => {
+              setLocale("zh");
+              persistHostAppearance({
+                theme,
+                palette,
+                locale: "zh",
+                fontSize,
+              });
+            }}
           >
             <span>{t("appearance.language.zh")}</span>
           </button>
@@ -523,7 +550,15 @@ function AppearancePane() {
             type="button"
             className="theme-option"
             aria-pressed={locale === "en"}
-            onClick={() => setLocale("en")}
+            onClick={() => {
+              setLocale("en");
+              persistHostAppearance({
+                theme,
+                palette,
+                locale: "en",
+                fontSize,
+              });
+            }}
           >
             <span>{t("appearance.language.en")}</span>
           </button>

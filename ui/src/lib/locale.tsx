@@ -23,7 +23,7 @@ interface LocaleContextValue {
 
 const LocaleContext = createContext<LocaleContextValue | null>(null);
 
-/** Lightweight i18n: the chosen locale lives only on this machine. */
+/** Lightweight i18n. The chrome stores locale on this device; Appearance also writes it to the node so built-in apps can follow. */
 export function LocaleProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(detectLocale);
 
