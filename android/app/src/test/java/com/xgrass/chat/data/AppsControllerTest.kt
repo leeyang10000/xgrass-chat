@@ -537,6 +537,51 @@ class AppsControllerTest {
     }
 
     @Test
+    fun navigationTargetsAreOneShotAndCannotSurviveReplacementOrNodeSwitch() = runTest {
+        val h = Harness(this)
+        h.connect()
+        h.controller.openLibraryForTask(17)
+        advanceUntilIdle()
+        assertEquals(17, h.controller.consumePendingLibraryTask())
+        assertNull(h.controller.consumePendingLibraryTask())
+        h.controller.openKnowledgeForArtifact("  file:1  ")
+        advanceUntilIdle()
+        h.controller.refreshActiveApp()
+        advanceUntilIdle()
+        assertEquals("file:1", h.controller.consumePendingKnowledgeArtifact())
+        assertNull(h.controller.consumePendingKnowledgeArtifact())
+        h.controller.openLibraryForTask(18)
+        h.controller.openApp("release:a")
+        advanceUntilIdle()
+        assertNull(h.controller.consumePendingLibraryTask())
+        h.controller.openKnowledgeForArtifact("file:2")
+        h.connect(origin = "https://other.example:8443")
+        assertNull(h.controller.consumePendingKnowledgeArtifact())
+        h.controller.openKnowledgeForArtifact("bad/path")
+        advanceUntilIdle()
+        assertEquals(AppViewerState.Closed, h.controller.viewerState.value)
+    }
+
+    @Test
+    fun toggleUpdatesStatusBeforeBackgroundRefreshFinishes() = runTest {
+        val h = Harness(this)
+        h.connect()
+        h.repo.listHandler = { AppListPayload(listOf(testSummary("release:a"))) }
+        h.controller.refreshList()
+        advanceUntilIdle()
+        val refresh = CompletableDeferred<AppListPayload>()
+        h.repo.listHandler = { refresh.await() }
+        h.controller.toggleApp("release:a")
+        runCurrent()
+        val result = h.controller.listState.value
+        assertNull(result.busyKey)
+        assertEquals("已停止应用", result.notice)
+        assertFalse(result.apps.single().isRunning)
+        refresh.complete(AppListPayload(result.apps))
+        advanceUntilIdle()
+    }
+
+    @Test
     fun stopCurrentAppExitsViewBeforeStopping() = runTest {
         val h = Harness(this)
         h.connect()

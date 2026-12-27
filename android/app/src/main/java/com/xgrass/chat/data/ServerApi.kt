@@ -1,8 +1,6 @@
 package com.xgrass.chat.data
 
-import android.util.Log
 import com.google.gson.JsonObject
-import com.xgrass.chat.BuildConfig
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -185,16 +183,23 @@ class ServerApi(
         }
     }
 
+    suspend fun deviceNotifications(id: String, preferences: Map<String, Boolean>? = null): Map<String, Boolean> {
+        val path = "/v1/devices/${encodeComponent(id)}/notifications"
+        val kinds = listOf("chat_done", "schedule_reminder", "approval_ask")
+        val response = if (preferences == null) request("GET", path) else {
+            val body = JsonObject()
+            for (kind in kinds) body.addProperty(kind, preferences.getValue(kind))
+            request("PUT", path, body)
+        }
+        val prefs = response?.obj("preferences") ?: throw ServerError("通知偏好响应无效", code = "invalid_response")
+        return kinds.associateWith { kind -> prefs.bool(kind, true) }
+    }
+
     suspend fun deleteDevice(id: String) {
         request("DELETE", "/v1/devices/${encodeComponent(id)}")
     }
 
     private fun parseAuth(payload: JsonObject): ServerAuth {
-        if (BuildConfig.DEBUG) {
-            val raw = payload.toString()
-            val truncated = if (raw.length > 500) raw.take(500) + "…" else raw
-            Log.d("XgrassServerApi", "auth response: $truncated")
-        }
         val token = listOf(
             payload.strOrNull("token"),
             payload.strOrNull("access_token"),

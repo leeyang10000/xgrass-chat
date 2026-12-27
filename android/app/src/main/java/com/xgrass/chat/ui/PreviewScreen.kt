@@ -34,8 +34,21 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Size
+import com.xgrass.chat.ui.components.ChatCodeBlockState
+import com.xgrass.chat.ui.components.ChatMarkdownText
+import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -74,9 +87,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -85,12 +96,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
@@ -131,19 +139,9 @@ import com.xgrass.chat.data.PreparedPreview
 import com.xgrass.chat.data.PreviewRepository
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.data.SessionInfo
-import com.xgrass.chat.data.arr
-import com.xgrass.chat.data.objects
-import com.xgrass.chat.data.str
-import com.xgrass.chat.domain.DocxBlock
-import com.xgrass.chat.domain.OfficeParsers
-import com.xgrass.chat.domain.OoxmlException
-import com.xgrass.chat.domain.ParsedDocx
-import com.xgrass.chat.domain.ParsedPptx
-import com.xgrass.chat.domain.ParsedXlsx
 import com.xgrass.chat.domain.PreviewKindClassifier
 import com.xgrass.chat.domain.PreviewSandbox
 import com.xgrass.chat.ui.components.ErrorBanner
-import com.xgrass.chat.ui.components.MarkdownText
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.formatSize
 import kotlinx.coroutines.Dispatchers
@@ -162,7 +160,10 @@ import kotlin.math.sqrt
 data class PreviewRequest(
     val source: PreviewSource,
     val fallbackMarkdown: String? = null,
-)
+) {
+    val lightbox: Boolean get() = source !is PreviewSource.InlineText &&
+        PreviewKindClassifier.hasImageExtension(source.displayName) && !PreviewKindClassifier.isSvg(source.displayName)
+}
 
 @Composable
 fun PreviewScreen(
@@ -179,9 +180,12 @@ fun PreviewScreen(
     var error by remember(request) { mutableStateOf<String?>(null) }
     var prepared by remember(request) { mutableStateOf<PreparedPreview?>(null) }
     var fallbackNotice by remember(request) { mutableStateOf<String?>(null) }
-    var chromeVisible by remember(request) { mutableStateOf(true) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var preparedForSave by remember { mutableStateOf<PreparedPreview?>(null) }
+    val en = LocalAppLocale.current == "en"
+    var chromeVisible by remember(request) { mutableStateOf(!request.lightbox) }
+    var showSource by remember(request) { mutableStateOf(false) }
+    var videoFullscreen by remember(request) { mutableStateOf(false) }
+    var menuOpen by remember(request) { mutableStateOf(false) }
+    var preparedForSave by remember(request, session?.generation) { mutableStateOf<PreparedPreview?>(null) }
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
 
     LaunchedEffect(request.source, session?.generation, attempt) {
@@ -228,36 +232,57 @@ fun PreviewScreen(
 
     fun saveAs() {
         val item = prepared ?: return
-        preparedForSave = item
+        val original = (request.source as? PreviewSource.InlineText)?.text ?: request.fallbackMarkdown
+        preparedForSave = if (item.file == null && item.truncatedText && original != null) item.copy(inlineText = original) else item
         runCatching { saveLauncher.launch(item.displayName.ifBlank { "file" }) }.onFailure {
             preparedForSave = null
             android.widget.Toast.makeText(context, "无法打开系统保存界面", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun openWithOtherApp() {
+    fun openWithOtherApp(share: Boolean = false) {
         val item = prepared ?: return
         scope.launch {
-            val result = withContext(Dispatchers.IO) { openPreparedWithExternalApp(context, item) }
-            if (result != null) {
-                android.widget.Toast.makeText(context, result, android.widget.Toast.LENGTH_SHORT).show()
+            try {
+                val intent = withContext(Dispatchers.IO) { previewFileIntent(context, item, share) }
+                context.startActivity(Intent.createChooser(intent, null))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(context, e.message ?: "无法打开文件", android.widget.Toast.LENGTH_SHORT).show()
             }
         }
     }
 
     val title = prepared?.displayName ?: request.source.displayName
     val isImage = prepared?.kind == "image"
-    BackHandler {
-        if (!chromeVisible) chromeVisible = true else onBack()
-    }
+    val exportable = prepared?.let { it.kind != "archive" && (it.file != null || it.contentUri != null) } == true
+    BackHandler { if (videoFullscreen) videoFullscreen = false else onBack() }
 
-    Column(Modifier.fillMaxSize().background(c.bg)) {
-        if (!isImage || chromeVisible) {
+    val header: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().background(c.bg.copy(alpha = if (isImage) 0.94f else 1f))) {
             TopBar(
-                title = title.ifBlank { "文件预览" },
+                title = title.ifBlank { if (en) "File preview" else "文件预览" },
+                subtitle = prepared?.let { item ->
+                    buildList {
+                        add(item.kind.uppercase())
+                        if (item.size > 0) add(formatSize(item.size))
+                        if (item.truncatedText) add(if (en) "Source limited to 40k" else "源码限 4 万字符")
+                    }.joinToString(" · ")
+                },
                 onBack = onBack,
                 actions = {
-                    if (prepared != null) {
+                    if (prepared?.kind == "text") {
+                        TextButton(onClick = { showSource = !showSource }) {
+                            Text(if (showSource) (if (en) "Preview" else "预览") else (if (en) "Source" else "源码"))
+                        }
+                    }
+                    if (exportable) {
+                        IconButton(onClick = { openWithOtherApp(share = true) }) {
+                            Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = c.text)
+                        }
+                    }
+                    if (prepared != null && (exportable || prepared?.inlineText != null || request.source is PreviewSource.NodeFile)) {
                         Box {
                             com.xgrass.chat.ui.components.XInlineIconButton(
                                 icon = Icons.Outlined.MoreVert,
@@ -278,17 +303,24 @@ fun PreviewScreen(
                                         },
                                     )
                                 }
-                                if (prepared?.kind != "archive" && (
-                                        prepared?.file != null || prepared?.contentUri != null || prepared?.inlineText != null
-                                    )) {
+                                prepared?.inlineText?.takeIf { it.isNotEmpty() }?.let { text ->
                                     DropdownMenuItem(
-                                        text = { Text("另存为") },
+                                        text = { Text(if (en) "Copy visible source" else "复制预览源码") },
+                                        onClick = {
+                                            menuOpen = false
+                                            clipboard.setText(AnnotatedString(text.take(PreviewRepository.MAX_TEXT_CHARS)))
+                                        },
+                                    )
+                                }
+                                if (exportable || prepared?.inlineText != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(if (en) "Save as" else "另存为") },
                                         onClick = { menuOpen = false; saveAs() },
                                     )
                                 }
-                                if (prepared?.kind != "archive" && (prepared?.file != null || prepared?.contentUri != null)) {
+                                if (exportable) {
                                     DropdownMenuItem(
-                                        text = { Text("用其他应用打开") },
+                                        text = { Text(if (en) "Open with" else "用其他应用打开") },
                                         onClick = { menuOpen = false; openWithOtherApp() },
                                     )
                                 }
@@ -299,7 +331,32 @@ fun PreviewScreen(
             )
             DividerLine()
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+    }
+    if (request.lightbox && loading) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)).clickable(onClick = onBack),
+            contentAlignment = Alignment.Center) {
+            androidx.compose.material3.CircularProgressIndicator(color = Color.White)
+        }
+        return
+    }
+    if (isImage && prepared != null) {
+        Box(Modifier.fillMaxSize()) {
+            ImagePreview(prepared!!, chromeVisible, { chromeVisible = !chromeVisible }, onBack)
+            if (chromeVisible) header() else {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
+                        .background(c.surface, RoundedCornerShape(24.dp)),
+                ) {
+                    Icon(Icons.Outlined.Close, if (en) "Close" else "关闭", tint = c.text)
+                }
+            }
+        }
+        return
+    }
+    Column(Modifier.fillMaxSize().background(c.bg)) {
+        if (!videoFullscreen) header()
+        Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
             when {
                 loading -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     Text("正在加载文件…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
@@ -327,18 +384,10 @@ fun PreviewScreen(
                         }
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             when (item.kind) {
-                                "image" -> ImagePreview(
-                                    prepared = item,
-                                    onToggleChrome = { chromeVisible = !chromeVisible },
-                                )
-                                "audio", "video" -> MediaPreview(
-                                    container = container,
-                                    request = request,
-                                    prepared = item,
-                                )
+                                "audio", "video" -> MediaPreview(container, request, item, videoFullscreen) { videoFullscreen = it }
                                 "pdf" -> PdfPreview(prepared = item)
                                 "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
-                                "text" -> TextPreview(prepared = item)
+                                "text" -> TextPreview(item, showSource)
                                 "archive" -> ArchivePreview(prepared = item)
                                 else -> UnsupportedPreview(
                                     prepared = item,
@@ -362,7 +411,7 @@ private fun describePreviewError(e: Throwable): String = when (e) {
         e.code == "unsupported_archive" -> "此压缩格式暂不支持列出内容"
         e.code == "encrypted_archive" -> "压缩包已加密，无法列出目录"
         e.code == "invalid_archive" -> "压缩包已损坏或格式无效"
-        e.code == "too_large" -> "文件过大，超过 64 MiB 预览限制"
+        e.code == "too_large" -> e.message ?: "文件超过预览大小限制"
         e.certificate -> "节点 TLS 证书不受信任"
         e.network -> "无法下载文件：${e.message ?: "网络错误"}"
         else -> e.message ?: "加载文件失败"
@@ -383,43 +432,32 @@ private fun copyPreparedToUri(context: Context, prepared: PreparedPreview, uri: 
     } ?: throw IllegalStateException("无法写入目标文件")
 }
 
-private fun openPreparedWithExternalApp(context: Context, prepared: PreparedPreview): String? {
-    return try {
-        if (prepared.file == null && prepared.contentUri == null) return "没有可交给其他应用的文件"
-        val cacheRoot = File(context.cacheDir, "preview/share").apply { mkdirs() }
+private fun previewFileIntent(context: Context, prepared: PreparedPreview, share: Boolean): Intent {
+    val root = File(context.cacheDir, "preview").canonicalFile
+    val target = prepared.file?.canonicalFile?.takeIf { it.startsWith(root) } ?: run {
         val safeName = prepared.displayName.substringAfterLast('/').substringAfterLast('\\')
-            .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").ifBlank { "file" }
-        val file = File(cacheRoot, safeName)
-        when {
-            prepared.file != null -> {
-                if (prepared.file.canonicalPath.startsWith(File(context.cacheDir, "preview").canonicalPath)) {
-                    // already under FileProvider cache-path
-                } else {
-                    prepared.file.inputStream().use { input -> file.outputStream().use { input.copyTo(it) } }
-                }
-            }
-            prepared.contentUri != null -> {
-                context.contentResolver.openInputStream(Uri.parse(prepared.contentUri))?.use { input ->
-                    file.outputStream().use { input.copyTo(it) }
-                } ?: return "无法读取附件"
-            }
-            else -> return "没有可打开的文件"
+            .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").trim('.', ' ').take(120).ifBlank { "file" }
+        val dir = File(root, "share/${java.util.UUID.randomUUID()}").apply { mkdirs() }
+        val file = File(dir, safeName)
+        try {
+            val input = prepared.file?.inputStream() ?: prepared.contentUri?.let { context.contentResolver.openInputStream(Uri.parse(it)) }
+                ?: error("无法读取附件")
+            input.use { source -> file.outputStream().use { source.copyTo(it) } }
+            file
+        } catch (e: Exception) {
+            dir.deleteRecursively()
+            throw e
         }
-        val target = if (prepared.file != null && prepared.file.canonicalPath.startsWith(File(context.cacheDir, "preview").canonicalPath)) prepared.file else file
-        val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
-        val mime = prepared.mime.ifBlank { PreviewKindClassifier.mimeForExtension(prepared.displayName).ifBlank { "application/octet-stream" } }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        if (intent.resolveActivity(context.packageManager) == null) {
-            "没有可处理此文件的应用"
-        } else {
-            context.startActivity(intent)
-            null
-        }
-    } catch (e: Throwable) {
-        "无法打开：${e.message ?: "未知错误"}"
+    }
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
+    val mime = prepared.mime.substringBefore(';').ifBlank { context.contentResolver.getType(uri) ?: "application/octet-stream" }
+    return Intent(if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW).apply {
+        if (share) {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newRawUri(prepared.displayName, uri)
+        } else setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 }
 
@@ -431,110 +469,57 @@ private sealed interface DecodedImage {
 }
 
 @Composable
-private fun ImagePreview(prepared: PreparedPreview, onToggleChrome: () -> Unit) {
-    val c = LocalXColors.current
+private fun ImagePreview(prepared: PreparedPreview, toolsVisible: Boolean, onToggleChrome: () -> Unit, onClose: () -> Unit) {
     val context = LocalContext.current
+    val en = LocalAppLocale.current == "en"
     var decoded by remember(prepared) { mutableStateOf<DecodedImage?>(null) }
     var decodeError by remember(prepared) { mutableStateOf<String?>(null) }
-    var scale by remember(prepared) { mutableFloatStateOf(1f) }
-    var offset by remember(prepared) { mutableStateOf(Offset.Zero) }
     LaunchedEffect(prepared) {
-        decodeError = null
         runCatching { withContext(Dispatchers.IO) { decodeImage(context, prepared) } }
             .onSuccess { decoded = it }
             .onFailure { decodeError = it.message ?: "无法解码此图片" }
     }
-    Box(Modifier.fillMaxSize().background(Color.Black).clipToBounds(), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)).clipToBounds(), contentAlignment = Alignment.Center) {
         val image = decoded
         if (decodeError != null) {
             Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 ErrorBanner(decodeError)
                 Spacer(Modifier.height(8.dp))
-                Text("图片解析失败：设备可能不支持该编码或文件已损坏。", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                Text(if (en) "Unsupported encoding or damaged file." else "设备可能不支持该编码或文件已损坏。", color = Color.White)
             }
         } else if (image == null) {
-            Text("正在解码图片…", color = Color(0xFFCBD5E1))
+            Text(if (en) "Decoding image…" else "正在解码图片…", color = Color.White)
         } else {
-            val gesture = Modifier
-                .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        scale = (scale * zoom).coerceIn(1f, 6f)
-                        offset = if (scale <= 1f) Offset.Zero else Offset(offset.x + pan.x, offset.y + pan.y)
+            val size = when (image) {
+                is DecodedImage.Static -> Size(image.bitmap.width.toFloat(), image.bitmap.height.toFloat())
+                is DecodedImage.Animated -> Size(image.drawable.intrinsicWidth.toFloat(), image.drawable.intrinsicHeight.toFloat())
+            }
+            PreviewImageStage(size, toolsVisible, onToggleChrome, onClose) { modifier ->
+                when (image) {
+                    is DecodedImage.Static -> Image(
+                        bitmap = image.bitmap.asImageBitmap(),
+                        contentDescription = prepared.displayName,
+                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                        modifier = modifier,
+                    )
+                    is DecodedImage.Animated -> {
+                        AndroidView(modifier = modifier, factory = { ctx ->
+                            ImageView(ctx).apply {
+                                contentDescription = prepared.displayName
+                                scaleType = ImageView.ScaleType.FIT_CENTER
+                                setImageDrawable(image.drawable)
+                            }
+                        })
+                        DisposableEffect(image) {
+                            val animated = image.drawable as android.graphics.drawable.Animatable
+                            if (Build.VERSION.SDK_INT >= 28 && animated is android.graphics.drawable.AnimatedImageDrawable) {
+                                animated.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
+                            }
+                            animated.start()
+                            onDispose { animated.stop() }
+                        }
                     }
                 }
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = { onToggleChrome() },
-                        onDoubleTap = {
-                            if (scale > 1.2f) {
-                                scale = 1f; offset = Offset.Zero; onToggleChrome()
-                            } else {
-                                scale = 2f; offset = Offset.Zero; onToggleChrome()
-                            }
-                        },
-                    )
-                }
-            when (image) {
-                is DecodedImage.Static -> Image(
-                    bitmap = image.bitmap.asImageBitmap(),
-                    contentDescription = prepared.displayName,
-                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
-                    modifier = gesture.graphicsLayer(
-                        scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y,
-                    ),
-                )
-                is DecodedImage.Animated -> AndroidView(
-                    modifier = gesture.graphicsLayer(
-                        scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y,
-                    ),
-                    factory = { ctx ->
-                        ImageView(ctx).apply {
-                            setBackgroundColor(AndroidColor.BLACK)
-                            scaleType = ImageView.ScaleType.FIT_CENTER
-                            setImageDrawable(image.drawable)
-                            if (Build.VERSION.SDK_INT >= 28 && image.drawable is android.graphics.drawable.AnimatedImageDrawable) {
-                                image.drawable.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
-                                image.drawable.start()
-                            }
-                        }
-                    },
-                )
-            }
-            Row(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 18.dp)
-                    .background(Color(0xAA000000), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.Outlined.Remove,
-                    contentDescription = "缩小",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clickable {
-                            scale = (scale - 0.25f).coerceAtLeast(1f)
-                            if (scale <= 1f) offset = Offset.Zero
-                        }
-                        .padding(8.dp),
-                )
-                Text("${(scale * 100).toInt()}%", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(52.dp), textAlign = TextAlign.Center)
-                Icon(
-                    Icons.Outlined.Add,
-                    contentDescription = "放大",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clickable { scale = (scale + 0.25f).coerceAtMost(6f) }
-                        .padding(8.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text("适应屏幕", color = Color.White, fontSize = 13.sp, modifier = Modifier.clickable {
-                    scale = 1f; offset = Offset.Zero
-                }.padding(horizontal = 8.dp, vertical = 6.dp))
             }
         }
     }
@@ -543,7 +528,7 @@ private fun ImagePreview(prepared: PreparedPreview, onToggleChrome: () -> Unit) 
 private fun decodeImage(context: Context, prepared: PreparedPreview): DecodedImage {
     val lowRam = (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
     val maxDim = if (lowRam) 1200 else 2048
-    val isSvg = PreviewKindClassifier.isSvg(prepared.displayName)
+    val isSvg = PreviewKindClassifier.isSvg(prepared.displayName) || prepared.mime.substringBefore(';').equals("image/svg+xml", ignoreCase = true)
     if (isSvg) {
         val stream = prepared.file?.inputStream() ?: prepared.contentUri?.let { context.contentResolver.openInputStream(Uri.parse(it)) }
             ?: throw IllegalStateException("无法读取 SVG 文件")
@@ -617,7 +602,13 @@ private fun decodeImage(context: Context, prepared: PreparedPreview): DecodedIma
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-private fun MediaPreview(container: AppContainer, request: PreviewRequest, prepared: PreparedPreview) {
+private fun MediaPreview(
+    container: AppContainer,
+    request: PreviewRequest,
+    prepared: PreparedPreview,
+    fullscreen: Boolean,
+    setFullscreen: (Boolean) -> Unit,
+) {
     val c = LocalXColors.current
     val context = LocalContext.current
     val isVideo = prepared.kind == "video"
@@ -627,7 +618,7 @@ private fun MediaPreview(container: AppContainer, request: PreviewRequest, prepa
     var duration by remember(prepared) { mutableStateOf(0L) }
     var playing by remember(prepared) { mutableStateOf(false) }
     var ended by remember(prepared) { mutableStateOf(false) }
-    var fullscreen by remember(prepared) { mutableStateOf(false) }
+    val en = LocalAppLocale.current == "en"
 
     if (stream == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -725,7 +716,8 @@ private fun MediaPreview(container: AppContainer, request: PreviewRequest, prepa
                 )
                 if (isVideo) {
                     Spacer(Modifier.width(8.dp))
-                    XButton(if (fullscreen) "退出全屏" else "全屏", onClick = { fullscreen = !fullscreen }, primary = false)
+                    val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
+                    XButton(label, onClick = { setFullscreen(!fullscreen) }, primary = false)
                 }
             }
             if (errorText != null) {
@@ -738,25 +730,25 @@ private fun MediaPreview(container: AppContainer, request: PreviewRequest, prepa
     if (fullscreen && isVideo) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             videoView(Modifier.fillMaxSize())
-            Column(Modifier.align(Alignment.BottomCenter).background(Color(0xAA000000), RoundedCornerShape(16.dp))) {
+            Column(Modifier.align(Alignment.BottomCenter).background(c.surface.copy(alpha = 0.95f), RoundedCornerShape(16.dp))) {
                 controls()
             }
-            Box(
-                Modifier.align(Alignment.TopEnd).padding(16.dp).background(Color(0x99000000), RoundedCornerShape(20.dp))
-                    .clickable { fullscreen = false }.padding(horizontal = 14.dp, vertical = 8.dp),
-            ) { Text("退出全屏", color = Color.White, fontSize = 13.sp) }
+            IconButton(
+                onClick = { setFullscreen(false) },
+                modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
+                    .background(c.surface, RoundedCornerShape(24.dp)),
+            ) { Icon(Icons.Outlined.Close, if (en) "Exit full screen" else "退出全屏", tint = c.text) }
         }
     } else {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             if (isVideo) {
                 videoView(Modifier.fillMaxWidth().height(260.dp).background(Color.Black))
             } else {
-                // Audio previews never show a video surface.
                 Column(
                     Modifier.fillMaxWidth().padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text("♪", fontSize = 44.sp, color = c.blue)
+                    Icon(Icons.Outlined.MusicNote, null, tint = c.blue, modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(8.dp))
                     Text(prepared.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(4.dp))
@@ -765,7 +757,9 @@ private fun MediaPreview(container: AppContainer, request: PreviewRequest, prepa
                         color = c.muted, style = MaterialTheme.typography.bodySmall,
                     )
                     Spacer(Modifier.height(10.dp))
-                    NoticeBanner("音频通过节点鉴权流式播放，不显示画面区；设备不支持的编码会在此处提示。")
+                    if (request.source is PreviewSource.NodeFile) {
+                        NoticeBanner(if (en) "Audio streams from the connected node." else "音频通过节点鉴权流式播放。")
+                    }
                 }
             }
             controls()
@@ -1174,61 +1168,43 @@ private fun renderPdfPage(holder: PdfHolder, index: Int, targetWidth: Int, lowRa
 // -------------------------------------------------------------------- text
 
 @Composable
-private fun TextPreview(prepared: PreparedPreview) {
+private fun TextPreview(prepared: PreparedPreview, showSource: Boolean) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
     val name = prepared.displayName
     val fullContent = prepared.inlineText.orEmpty()
     val markdown = PreviewKindClassifier.isMarkdown(name)
     val html = PreviewKindClassifier.isHtml(name)
     val svg = PreviewKindClassifier.isSvg(name)
-    val dualMode = markdown || html || svg
-    var mode by remember(prepared) { mutableStateOf(if (dualMode) "preview" else "source") }
-    // HTML/SVG previews get the whole document; the source tab stays capped.
-    val sourceContent = if (fullContent.length > PreviewRepository.MAX_TEXT_CHARS) {
-        fullContent.substring(0, PreviewRepository.MAX_TEXT_CHARS)
-    } else {
-        fullContent
-    }
+    val previewScroll = rememberScrollState()
+    val sourceScroll = rememberScrollState()
+    val horizontal = rememberScrollState()
+    val codeState = remember(prepared) { ChatCodeBlockState().apply { defaultCollapsed = false } }
     Column(Modifier.fillMaxSize()) {
-        if (prepared.truncatedText && (mode == "source" || !(html || svg))) {
-            NoticeBanner("内容过长，仅展示前 40,000 个字符；另存会保留原始文件。", Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+        if (prepared.truncatedText && (showSource || !(html || svg))) {
+            NoticeBanner(if (en) "Showing the first 40,000 characters." else "内容过长，仅展示前 40,000 个字符。",
+                Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
         }
-        if (dualMode) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center) {
-                TabLabel("预览", mode == "preview") { mode = "preview" }
-                Spacer(Modifier.width(28.dp))
-                TabLabel("源码", mode == "source") { mode = "source" }
+        when {
+            !showSource && markdown -> CompositionLocalProvider(LocalChatCodeBlockState provides codeState) {
+                ChatMarkdownText(
+                    remember(fullContent) { PreviewSandbox.stripFrontmatter(fullContent) },
+                    messageKey = name,
+                    modifier = Modifier.fillMaxSize().verticalScroll(previewScroll).padding(16.dp),
+                )
             }
-            DividerLine()
-        }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (dualMode && mode == "preview") {
-                when {
-                    markdown -> {
-                        val vScroll = rememberScrollState()
-                        Column(Modifier.fillMaxSize().verticalScroll(vScroll).padding(12.dp)) {
-                            MarkdownText(PreviewSandbox.stripFrontmatter(fullContent))
-                        }
-                    }
-                    html -> SandboxHtmlPreview(fullContent, allowScripts = true)
-                    svg -> SandboxHtmlPreview(fullContent, allowScripts = false)
-                }
-            } else {
-                val hScroll = rememberScrollState()
-                val vScroll = rememberScrollState()
-                val highlighted = remember(sourceContent, name, c.dark) {
-                    highlightCode(sourceContent, PreviewKindClassifier.extensionOf(name), c)
+            !showSource && (html || svg) -> SandboxHtmlPreview(fullContent, allowScripts = html)
+            else -> {
+                val highlighted = remember(fullContent, name, c, showSource) {
+                    val text = fullContent.take(PreviewRepository.MAX_TEXT_CHARS)
+                    if (showSource) AnnotatedString(text) else highlightCode(text, PreviewKindClassifier.extensionOf(name), c)
                 }
                 SelectionContainer {
-                    Box(Modifier.fillMaxSize().verticalScroll(vScroll).horizontalScroll(hScroll).padding(12.dp)) {
-                        Text(
-                            highlighted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            color = c.text,
-                            softWrap = false,
-                        )
+                    val scroll = if (showSource) Modifier.verticalScroll(sourceScroll).horizontalScroll(horizontal)
+                        else Modifier.verticalScroll(previewScroll)
+                    Box(Modifier.fillMaxSize().then(scroll).padding(14.dp)) {
+                        Text(highlighted, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                            color = c.text, softWrap = !showSource)
                     }
                 }
             }
@@ -1245,6 +1221,12 @@ private fun TextPreview(prepared: PreparedPreview) {
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun SandboxHtmlPreview(html: String, allowScripts: Boolean) {
+    val document by produceState<String?>(null, html, allowScripts) {
+        value = withContext(Dispatchers.Default) {
+            if (allowScripts) PreviewSandbox.htmlDocument(html) else PreviewSandbox.svgDocument(html)
+        }
+    }
+    val processed = document ?: return
     val holder = remember { SandboxWebViewHolder() }
     DisposableEffect(holder) {
         onDispose { holder.destroy() }
@@ -1311,10 +1293,8 @@ private fun SandboxHtmlPreview(html: String, allowScripts: Boolean) {
         },
         update = { webView ->
             webView.settings.javaScriptEnabled = allowScripts
-            val processed = if (allowScripts) PreviewSandbox.withStorageShim(html) else html
-            val key = "${if (allowScripts) "html" else "svg"}:$processed"
-            if (webView.loadedKey != key) {
-                webView.loadedKey = key
+            if (webView.loadedKey != processed) {
+                webView.loadedKey = processed
                 webView.loadDataWithBaseURL(
                     PreviewSandbox.BASE_URL,
                     processed,
@@ -1449,73 +1429,47 @@ private fun highlightCode(content: String, ext: String, colors: XColors): Annota
 @Composable
 private fun ArchivePreview(prepared: PreparedPreview) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
     val listing = prepared.archive
     if (listing == null) {
-        Column(
-            Modifier.fillMaxSize().padding(28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text("发送后可查看目录", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+        Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+            Text(if (en) "Send the archive to view its contents" else "发送后可查看目录", color = c.muted)
         }
         return
     }
-    if (listing.entries.isEmpty()) {
-        Column(
-            Modifier.fillMaxSize().padding(28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text("压缩包为空", color = c.muted, style = MaterialTheme.typography.bodyMedium)
+    val count = listing.entries.size
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        item {
+            Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (listing.encrypted) Text(if (en) "Encrypted archive. Listing may be incomplete." else "压缩包已加密，列表可能不完整。", color = c.amber)
+                if (listing.truncated) Text(if (en) "Showing only the first $count entries." else "条目过多，仅显示前 $count 项。", color = c.amber)
+                val info = if (en) "archive · $count entries" else "压缩包 · $count 个条目"
+                Text("${listing.format.uppercase()} $info", color = c.secondary, style = MaterialTheme.typography.labelMedium)
+                if (count == 0 && !listing.encrypted && !listing.truncated) Text(if (en) "Empty archive" else "压缩包为空", color = c.muted)
+            }
         }
-        return
-    }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text("名称", modifier = Modifier.weight(1f), color = c.muted, fontSize = 11.sp)
-            Text(
-                "大小",
-                modifier = Modifier.width(88.dp),
-                color = c.muted,
-                fontSize = 11.sp,
-                textAlign = TextAlign.End,
-            )
-        }
-        DividerLine()
-        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-            itemsIndexed(listing.entries) { _, entry ->
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = (if (entry.directory) "📁 " else if (entry.symlink) "🔗 " else "📄 ") + entry.name,
-                        modifier = Modifier.weight(1f),
-                        color = if (entry.unsafe) c.danger else c.text,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (entry.directory) "—" else formatSize(entry.size),
-                        modifier = Modifier.width(88.dp),
-                        color = c.muted,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.End,
-                        maxLines = 1,
-                    )
+        itemsIndexed(listing.entries) { index, entry ->
+            if (index > 0) DividerLine()
+            Row(Modifier.fillMaxWidth().background(c.surface).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val icon = when {
+                    entry.symlink -> Icons.Outlined.Link
+                    entry.directory -> Icons.Outlined.Folder
+                    else -> Icons.Outlined.Description
                 }
-                DividerLine()
+                Icon(icon, null, tint = c.tertiary, modifier = Modifier.size(18.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(entry.name, color = if (entry.unsafe) c.red else c.text, fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (entry.unsafe) Text(if (en) "Unsafe path" else "不安全路径", color = c.red, style = MaterialTheme.typography.bodySmall)
+                    if (entry.symlink) Text(if (en) "Symbolic link" else "符号链接", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+                }
+                if (!entry.directory) Text(formatSize(entry.size), color = c.secondary, style = MaterialTheme.typography.bodySmall)
             }
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text("共 ${listing.entries.size} 项", color = c.muted, fontSize = 11.sp)
-            if (listing.truncated) {
-                Text("仅显示前 2048 项", color = c.muted, fontSize = 11.sp)
-            }
-            if (listing.encrypted) {
-                Text("部分条目已加密，列表可能不完整", color = c.muted, fontSize = 11.sp)
-            }
+        item {
+            Text(if (en) "Metadata only. Files are not extracted or executed." else "仅列出目录元数据，不会自动解压或执行文件。",
+                color = c.tertiary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 12.dp))
         }
     }
 }
@@ -1532,7 +1486,7 @@ private fun UnsupportedPreview(prepared: PreparedPreview, onSave: () -> Unit, on
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text("📦", fontSize = 42.sp)
+        Icon(Icons.Outlined.Description, null, modifier = Modifier.size(36.dp), tint = c.tertiary)
         Spacer(Modifier.height(10.dp))
         Text(prepared.displayName, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(4.dp))

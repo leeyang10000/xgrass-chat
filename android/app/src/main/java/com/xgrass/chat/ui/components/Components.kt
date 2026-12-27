@@ -24,19 +24,28 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
+import androidx.compose.material.icons.outlined.RadioButtonChecked
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.PanTool
+import androidx.compose.material.icons.outlined.QuestionAnswer
+import androidx.compose.material.icons.outlined.Memory
+import com.xgrass.chat.domain.PreviewKindClassifier
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Schedule
-import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.IndeterminateCheckBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -54,7 +63,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import com.xgrass.chat.ui.LocalAppLocale
@@ -63,7 +71,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.xgrass.chat.XgrassApplication
 import com.xgrass.chat.data.ApprovalAsk
@@ -121,7 +128,9 @@ internal object MarkdownRenderCache {
     @Synchronized
     fun put(key: String, value: CharSequence) {
         val estimate = value.length * 2L + 128L
-        map[key] = Entry(value, estimate.toInt())
+        // Image drawables and action spans bind to one view or renderer, never to the shared cache.
+        if (value is android.text.Spanned && value.getSpans(0, value.length, android.text.style.ClickableSpan::class.java).isNotEmpty()) return
+        bytes -= map.put(key, Entry(value, estimate.toInt()))?.bytes ?: 0
         bytes += estimate
         val iterator = map.entries.iterator()
         while (bytes > MAX_BYTES && iterator.hasNext()) {
@@ -217,10 +226,13 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     selectable: Boolean = true,
     renderer: MarkdownRenderer? = null,
+    compact: Boolean = false,
 ) {
     val activeRenderer = renderer ?: rememberMarkwon()
     val colors = LocalXColors.current
-    val spSize = MaterialTheme.typography.bodyLarge.fontSize.value
+    val textColor = if (compact) colors.secondary else colors.text
+    val spSize = (if (compact) 13f else 16f) * chatFontScale()
+    val lineRatio = if (compact) 1.4f else 1.5f
     val version = activeRenderer.version.intValue
     val initialKey = "${activeRenderer.styleKey}|$spSize|$selectable|$version|$text"
     var rendered by remember(activeRenderer) { mutableStateOf<CharSequence?>(MarkdownRenderCache.get(initialKey)) }
@@ -237,7 +249,7 @@ fun MarkdownText(
                     return@collectLatest
                 }
                 // Debounce a burst of streaming deltas by one frame before parsing.
-                kotlinx.coroutines.delay(8)
+                delay(8)
                 val prepared = withContext(Dispatchers.Default) {
                     synchronized(activeRenderer.renderLock) { activeRenderer.markwon.toMarkdown(currentText) }
                 }
@@ -253,23 +265,22 @@ fun MarkdownText(
                     setTextIsSelectable(selectable)
                     movementMethod = LinkMovementMethod.getInstance()
                     includeFontPadding = false
-                    setTextColor(colors.text.toArgb())
-                    setLinkTextColor(colors.blue.toArgb())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
-                    applyLineHeight(this, 1.65f)
                 }
             },
             update = { tv ->
                 if (tv.isTextSelectable != selectable) tv.setTextIsSelectable(selectable)
-                tv.setTextColor(colors.text.toArgb())
+                tv.setTextColor(textColor.toArgb())
                 tv.setLinkTextColor(colors.blue.toArgb())
-                tv.setLineSpacing(0f, 1f)
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
-                applyLineHeight(tv, 1.65f)
+                applyLineHeight(tv, lineRatio)
                 val value = rendered
-                if (value != null && tv.tag !== value) {
+                if (tv.tag !== value) {
                     tv.tag = value
-                    tv.text = value
+                    if (value is android.text.Spanned) {
+                        activeRenderer.markwon.setParsedMarkdown(tv, value)
+                    } else {
+                        tv.text = value
+                    }
                 }
             },
         )
@@ -379,67 +390,25 @@ fun taskStatusLabel(status: String): String = when (status) {
 }
 
 @Composable
-fun ToolRow(tool: ToolUi) {
-    val c = LocalXColors.current
-    var expanded by remember(tool.id) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = UiMetrics.processMinHeight.dp)
-                .clickable { expanded = !expanded }
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.size(UiMetrics.processLead.dp), contentAlignment = Alignment.Center) {
-                Icon(
-                    Icons.Outlined.ChevronRight,
-                    contentDescription = null,
-                    tint = c.tertiary,
-                    modifier = Modifier.size(15.dp).rotate(if (expanded) 90f else 0f),
-                )
-            }
-            Spacer(Modifier.width(UiMetrics.processGap.dp))
-            Text(
-                toolDisplayName(tool.name),
-                color = if (tool.isError) c.red else c.tertiary,
-                style = XType.micro(),
-                maxLines = 1,
-                modifier = Modifier.widthIn(min = 36.dp, max = 56.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                toolSubtitle(tool).ifEmpty { if (tool.running) "执行中…" else "完成" },
-                color = if (tool.isError) c.red else c.text,
-                style = XType.base(13f, 1.45f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (tool.running) {
-                Spacer(Modifier.width(6.dp))
-                StatusDot(StatusTone.Progress, size = 6)
-            }
-        }
-        if (expanded && (tool.content.isNotBlank() || tool.args.size() > 0 || tool.todos.isNotEmpty())) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 32.dp, top = 2.dp, bottom = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (tool.args.size() > 0) {
-                    MonospaceText(tool.args.toString(), maxLines = 8, maxHeight = 200.dp)
-                }
-                if (tool.todos.isNotEmpty()) {
-                    TodoChecklist(tool.todos)
-                }
-                if (tool.content.isNotBlank()) {
-                    MonospaceText(tool.content, maxHeight = UiMetrics.processDetailMaxHeight.dp)
-                }
-            }
-        }
+private fun localizedTaskStatus(status: String): String {
+    if (LocalAppLocale.current != "en") return taskStatusLabel(status)
+    return when (status) {
+        "pending" -> "Pending"
+        "running", "working" -> "Running"
+        "waiting_user" -> "Waiting"
+        "retrying" -> "Retrying"
+        "completed" -> "Completed"
+        "failed" -> "Failed"
+        "interrupted" -> "Interrupted"
+        "sleeping" -> "Sleeping"
+        "deleted" -> "Deleted"
+        else -> status.ifBlank { "Unknown" }
     }
+}
+
+@Composable
+fun ToolRow(tool: ToolUi) {
+    Column(Modifier.fillMaxWidth()) { ProcessToolRow(tool) }
 }
 
 @Composable
@@ -455,41 +424,28 @@ fun TodoChecklist(todos: List<TodoItem>, modifier: Modifier = Modifier) {
                 Modifier.fillMaxWidth().padding(vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                    when {
-                        done -> Icon(
-                            Icons.Outlined.CheckCircle,
-                            contentDescription = "已完成",
-                            tint = c.green,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        active -> StatusDot(StatusTone.Progress, size = 7)
-                        cancelled -> Icon(
-                            Icons.Outlined.Close,
-                            contentDescription = "已取消",
-                            tint = c.tertiary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        unknown -> Icon(
-                            Icons.Outlined.RadioButtonUnchecked,
-                            contentDescription = "未知状态",
-                            tint = c.amber,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        else -> Icon(
-                            Icons.Outlined.RadioButtonUnchecked,
-                            contentDescription = "待处理",
-                            tint = c.tertiary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                val en = LocalAppLocale.current == "en"
+                val icon = when {
+                    done -> Icons.Outlined.CheckBox
+                    active -> Icons.Outlined.IndeterminateCheckBox
+                    cancelled -> Icons.Outlined.Close
+                    else -> Icons.Outlined.CheckBoxOutlineBlank
                 }
-                Spacer(Modifier.width(6.dp))
+                val label = when {
+                    done -> if (en) "Completed" else "已完成"
+                    active -> if (en) "In progress" else "进行中"
+                    cancelled -> if (en) "Cancelled" else "已取消"
+                    unknown -> if (en) "Unknown status" else "未知状态"
+                    else -> if (en) "Pending" else "待处理"
+                }
+                Icon(icon, label, tint = when { done -> c.green; unknown -> c.amber; else -> c.tertiary },
+                    modifier = Modifier.align(Alignment.Top).padding(top = 2.dp).size(14.dp))
+                Spacer(Modifier.width(5.dp))
                 Text(
                     item.content,
                     color = if (done || cancelled) c.tertiary else c.text,
-                    style = XType.base(14f, 1.55f),
-                    textDecoration = if (done || cancelled) TextDecoration.LineThrough else null,
+                    style = XType.caption(chatFontScale()),
+                    textDecoration = if (cancelled) TextDecoration.LineThrough else null,
                 )
             }
         }
@@ -546,69 +502,33 @@ fun ReminderCard(
         }
         return
     }
-    var expanded by remember { mutableStateOf(false) }
-    val triggered = occurrenceAt != null
-    val shape = RoundedCornerShape(UiRadius.md)
-    Column(
-        modifier
-            .fillMaxWidth()
-            .background(c.surface, shape)
-            .border(UiRadius.hairline, if (triggered) c.blueBorder else c.border, shape),
-    ) {
+    var expanded by rememberSaveable(schedule.id) { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    val scale = chatFontScale()
+    val canExpand = schedule.nextAt != null || schedule.rrule.isNotBlank() || schedule.timeZone.isNotBlank()
+    Column(modifier.fillMaxWidth().clip(shape).background(c.surface).border(UiRadius.hairline, c.border, shape)) {
         Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable { if (onClick != null) onClick() else expanded = !expanded }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            Modifier.fillMaxWidth().then(if (onClick != null || canExpand) Modifier.clickable(role = Role.Button) {
+                if (onClick != null) onClick() else expanded = !expanded
+            } else Modifier).padding(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
-                Modifier
-                    .size(34.dp)
-                    .background(c.blueSoft, RoundedCornerShape(UiRadius.sm))
-                    .border(UiRadius.hairline, c.blueBorder, RoundedCornerShape(UiRadius.sm)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Outlined.Schedule, contentDescription = null, tint = c.blue, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.Schedule, null, tint = c.amber, modifier = Modifier.size(18.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(schedule.title.ifEmpty { if (en) "Reminder" else "自动提醒" }, style = XType.title14(scale), color = c.text)
+                if (prompt.isNotBlank()) Text(prompt, style = XType.base(13f * scale, 1.4f), color = c.secondary)
+                val detail = occurrenceAt?.let(::formatScheduleTime) ?: schedule.frequency
+                if (detail.isNotBlank()) Text(detail, color = c.tertiary, style = XType.micro(scale))
             }
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                if (triggered) {
-                    Text(
-                        if (en) "Reminder · triggered" else "提醒 · 已触发",
-                        color = c.blue,
-                        style = XType.micro(),
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                Text(
-                    schedule.title.ifEmpty { if (en) "Reminder" else "自动提醒" },
-                    style = XType.base(14f, 1.4f, FontWeight.SemiBold),
-                    color = c.text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val detail = listOf(
-                    if (triggered && time.isNotEmpty()) "$time" else schedule.frequency,
-                    schedule.timeZone,
-                ).filter { it.isNotBlank() }.joinToString(" · ")
-                if (detail.isNotBlank()) {
-                    Text(detail, color = c.tertiary, style = XType.caption(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-            if (onClick == null) {
-                CardOpenPill(
-                    label = if (expanded) (if (en) "Close" else "收起") else (if (en) "Details" else "详情"),
-                    onClick = { expanded = !expanded },
-                )
+            if (canExpand && onClick == null) {
+                Icon(Icons.Outlined.ExpandMore, null, tint = c.tertiary, modifier = Modifier.size(18.dp).rotate(if (expanded) 180f else 0f))
             }
         }
         if (expanded && onClick == null) {
             Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
             Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-                ReminderDetailRow(if (en) "Next" else "下次", schedule.nextAt?.let { formatScheduleTime(it) } ?: "—")
+                schedule.nextAt?.let { ReminderDetailRow(if (en) "Next" else "下次", formatScheduleTime(it)) }
                 if (schedule.rrule.isNotBlank()) ReminderDetailRow(if (en) "Rule" else "规则", schedule.rrule)
-                if (prompt.isNotBlank()) ReminderDetailRow(if (en) "Prompt" else "内容", prompt)
                 if (schedule.timeZone.isNotBlank()) ReminderDetailRow(if (en) "Time zone" else "时区", schedule.timeZone)
             }
         }
@@ -640,7 +560,7 @@ private fun CardOpenPill(label: String, onClick: () -> Unit) {
             .padding(horizontal = 11.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = c.secondary, style = XType.base(11.5f, 1.35f, FontWeight.Medium), maxLines = 1)
+        Text(label, color = c.secondary, style = XType.base(11.5f * chatFontScale(), 1.35f, FontWeight.Medium), maxLines = 1)
     }
 }
 
@@ -682,7 +602,7 @@ private fun ChatFileCardRow(
             Text(
                 title,
                 color = c.text,
-                style = XType.base(13.5f, 1.35f, FontWeight.Medium),
+                style = XType.base(13.5f * chatFontScale(), 1.35f, FontWeight.Medium),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -690,7 +610,7 @@ private fun ChatFileCardRow(
             Text(
                 meta,
                 color = c.tertiary,
-                style = XType.base(11.5f, 1.35f),
+                style = XType.base(11.5f * chatFontScale(), 1.35f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -706,7 +626,7 @@ private fun ChatFileCardRow(
                     .padding(horizontal = 11.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(actionLabel, color = cLocal.secondary, style = XType.base(11.5f, 1.35f, FontWeight.Medium), maxLines = 1)
+                Text(actionLabel, color = cLocal.secondary, style = XType.base(11.5f * chatFontScale(), 1.35f, FontWeight.Medium), maxLines = 1)
             }
         }
     }
@@ -715,28 +635,24 @@ private fun ChatFileCardRow(
 @Composable
 fun AttachmentChip(attachment: AttachmentRef, onClick: () -> Unit) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val scale = chatFontScale()
+    val shape = RoundedCornerShape(UiRadius.md)
+    val name = attachment.name.ifBlank { attachment.path.substringAfterLast('/').substringAfterLast('\\') }
+        .ifBlank { if (en) "Attachment" else "附件" }
+    val type = PreviewKindClassifier.extensionOf(name).uppercase().ifBlank { if (en) "File" else "文件" }
     Row(
-        Modifier
-            .heightIn(min = 48.dp)
-            .background(c.bgSoft, RoundedCornerShape(UiRadius.sm))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.sm))
-            .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.widthIn(min = 120.dp, max = 240.dp).heightIn(min = 48.dp).clip(shape).background(c.surface)
+            .border(UiRadius.hairline, c.border, shape)
+            .clickable(enabled = attachment.path.isNotBlank(), role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(Icons.Outlined.Description, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.width(6.dp))
-        Text(
-            attachment.name.ifEmpty { "附件" },
-            style = XType.caption(),
-            color = c.text,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 140.dp),
-        )
-        if (attachment.size != null) {
-            Spacer(Modifier.width(6.dp))
-            Text(formatSize(attachment.size), color = c.tertiary, style = XType.micro())
+        Icon(Icons.Outlined.Description, null, tint = c.text, modifier = Modifier.size(16.dp))
+        Column {
+            Text(name, style = XType.base(13f * scale, 1.35f, FontWeight.Medium), color = c.text,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(listOfNotNull(type, attachment.size?.let(::formatSize)).joinToString(" · "), color = c.tertiary, style = XType.micro(scale))
         }
     }
 }
@@ -765,10 +681,10 @@ fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
     val title = if (card.task.isNotBlank()) "#${card.taskId} ${card.task}" else "#${card.taskId}"
     val meta = listOf(
         card.subAgentName.ifBlank { if (en) "Sub-agent" else "子智能体" },
-        taskStatusLabel(status),
+        localizedTaskStatus(status),
     ).filter { it.isNotBlank() }.joinToString(" · ")
     ChatFileCardRow(
-        icon = Icons.Outlined.SmartToy,
+        icon = Icons.Outlined.Memory,
         iconTint = tint,
         iconBackground = bg,
         title = title,
@@ -785,6 +701,7 @@ fun TaskListPanelView(
     onOpenTask: (Int) -> Unit,
 ) {
     val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
     val runningCount = tasks.count { it.status == "running" || it.status == "pending" || it.status == "waiting_user" }
     Column(
         Modifier
@@ -807,8 +724,8 @@ fun TaskListPanelView(
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("任务列表", style = XType.base(14f, 1.45f, FontWeight.Medium), color = c.text, modifier = Modifier.weight(1f))
-                Text("$runningCount 个运行中", color = c.tertiary, style = XType.caption())
+                Text(if (en) "Tasks" else "任务列表", style = XType.base(14f * chatFontScale(), 1.45f, FontWeight.Medium), color = c.text, modifier = Modifier.weight(1f))
+                Text(if (en) "$runningCount running" else "$runningCount 个运行中", color = c.tertiary, style = XType.caption(chatFontScale()))
                 Spacer(Modifier.width(6.dp))
                 Icon(
                     Icons.Outlined.ExpandMore,
@@ -842,7 +759,7 @@ fun TaskListPanelView(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                listOf(taskStatusLabel(task.status), task.subAgentName).filter { it.isNotBlank() }.joinToString(" · "),
+                                listOf(localizedTaskStatus(task.status), task.subAgentName).filter { it.isNotBlank() }.joinToString(" · "),
                                 color = c.tertiary,
                                 style = XType.micro(),
                             )
@@ -872,7 +789,7 @@ fun TaskStatusPill(status: String) {
         "failed", "interrupted" -> c.red.copy(alpha = if (c.dark) 0.18f else 0.12f)
         else -> c.bubble
     }
-    XStatusTag(taskStatusLabel(status), color, bg)
+    XStatusTag(localizedTaskStatus(status), color, bg)
 }
 
 @Composable
@@ -915,14 +832,14 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
                     .border(UiRadius.hairline, tint.copy(alpha = 0.16f), RoundedCornerShape(UiRadius.sm)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Outlined.SmartToy, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                Icon(Icons.Outlined.Memory, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     title,
                     color = c.text,
-                    style = XType.base(13.5f, 1.35f, FontWeight.Medium),
+                    style = XType.base(13.5f * chatFontScale(), 1.35f, FontWeight.Medium),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -930,10 +847,10 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
                 Text(
                     listOf(
                         report.subAgentName.ifBlank { if (en) "Sub-agent" else "子智能体" },
-                        taskStatusLabel(status),
+                        localizedTaskStatus(status),
                     ).filter { it.isNotBlank() }.joinToString(" · "),
                     color = if (status == "failed") c.red else c.tertiary,
-                    style = XType.base(11.5f, 1.35f),
+                    style = XType.base(11.5f * chatFontScale(), 1.35f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -948,12 +865,12 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
                     Text(
                         heading,
                         color = c.text,
-                        style = XType.base(13.5f, 1.4f, FontWeight.SemiBold),
+                        style = XType.base(13.5f * chatFontScale(), 1.4f, FontWeight.SemiBold),
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
                 }
                 if (summary.isNotBlank()) {
-                    ChatMarkdownText(summary, messageKey = "report-${report.taskId}")
+                    CollapsibleMarkdownText(summary, messageKey = "report-${report.taskId}")
                 }
             }
         }
@@ -1069,26 +986,39 @@ fun PresentedFiles(
     }
 }
 @Composable
-private fun XCheckbox(checked: Boolean, tint: Color = LocalXColors.current.blue) {
+private fun promptModifier(border: Color, height: Dp = 420.dp): Modifier {
     val c = LocalXColors.current
-    Box(
-        Modifier
-            .size(20.dp)
-            .background(if (checked) tint else Color.Transparent, RoundedCornerShape(UiRadius.xs))
-            .border(if (checked) 1.5.dp else 1.dp, if (checked) tint else c.borderStrong, RoundedCornerShape(UiRadius.xs)),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (checked) {
-            Icon(
-                Icons.Outlined.CheckCircle,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(14.dp),
-            )
-        }
-    }
+    val shape = RoundedCornerShape(UiRadius.lg)
+    return Modifier.fillMaxWidth().padding(bottom = 8.dp).heightIn(max = height)
+        .clip(shape).background(c.surface).border(UiRadius.hairline, border, shape)
+        .verticalScroll(rememberScrollState()).padding(14.dp)
 }
 
+private class PromptSubmission(private val clearError: () -> Unit) {
+    var pending by mutableStateOf(false)
+        private set
+
+    fun submit(action: () -> Unit) {
+        if (pending) return
+        clearError()
+        pending = true
+        action()
+    }
+
+    fun failed() { pending = false }
+}
+
+@Composable
+private fun rememberPromptSubmission(requestId: String): PromptSubmission {
+    val controller = (LocalContext.current.applicationContext as? XgrassApplication)?.container?.chatController
+    val submission = remember(requestId, controller) { PromptSubmission { controller?.clearSubmitError() } }
+    LaunchedEffect(submission) {
+        controller?.stateFlow?.collect { if (it.submitError != null) submission.failed() }
+    }
+    return submission
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ApprovalCardView(
     ask: ApprovalAsk,
@@ -1096,59 +1026,36 @@ fun ApprovalCardView(
     busy: Boolean,
 ) {
     val c = LocalXColors.current
-    var always by remember(ask.requestId) { mutableStateOf(false) }
-    var submitted by remember(ask.requestId) { mutableStateOf(false) }
-    val disabled = busy || submitted
-    fun answer(allowed: Boolean) {
-        if (disabled) return
-        submitted = true
-        onAnswer(allowed, always)
+    val en = LocalAppLocale.current == "en"
+    val scale = chatFontScale()
+    val submission = rememberPromptSubmission(ask.requestId)
+    val enabled = !busy && !submission.pending
+    fun answer(allowed: Boolean, always: Boolean = false) {
+        if (!busy) submission.submit { onAnswer(allowed, always) }
     }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.lg))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
-            .padding(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(StatusTone.Warn, size = 6)
-            Spacer(Modifier.width(6.dp))
-            Text("等待审批", color = c.amber, style = XType.micro(), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            XStatusTag(ask.toolName.ifEmpty { "tool" }, c.secondary, c.bubble)
+    Column(promptModifier(c.amber.copy(alpha = 0.4f)), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.PanTool, null, tint = c.amber, modifier = Modifier.size(18.dp))
+            val tool = ask.toolName.ifEmpty { if (en) "Tool" else "工具" }
+            Text(if (en) "Awaiting approval · $tool" else "等待审批 · $tool", style = XType.title14(scale), color = c.text)
         }
-        Spacer(Modifier.height(8.dp))
-        Text("请求权限：${ask.permissions}", style = XType.title14(), color = c.text)
-        if (ask.justification.isNotBlank()) {
-            Spacer(Modifier.height(4.dp))
-            Text(ask.justification, style = XType.body(), color = c.secondary)
+        if (ask.permissions.isNotBlank()) {
+            Text(if (en) "Permissions: ${ask.permissions}" else "权限：${ask.permissions}", style = XType.caption(scale), color = c.secondary)
         }
+        if (ask.justification.isNotBlank()) Text(ask.justification, style = XType.base(13f * scale, 1.4f), color = c.text)
         if (!ask.command.isNullOrBlank()) {
-            Spacer(Modifier.height(10.dp))
-            MonospaceText(ask.command, maxHeight = UiMetrics.processDetailMaxHeight.dp)
-        }
-        if (ask.rememberable) {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable(enabled = !disabled) { always = !always },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                XCheckbox(checked = always)
-                Spacer(Modifier.width(8.dp))
-                Text("总是允许", style = XType.base(14f, 1.55f), color = c.text)
+            SelectionContainer {
+                Text(ask.command, style = XType.mono(12f, scale), color = c.text, modifier = Modifier.fillMaxWidth()
+                    .background(c.codeBg, RoundedCornerShape(8.dp)).horizontalScroll(rememberScrollState()).padding(8.dp))
             }
         }
-        Spacer(Modifier.height(10.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            XButton("拒绝", onClick = { answer(false) }, primary = false, enabled = !disabled)
-            XButton(if (always) "总是允许" else "允许一次", onClick = { answer(true) }, enabled = !disabled)
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            XButton(if (en) "Deny" else "拒绝", onClick = { answer(false) }, primary = false, enabled = enabled)
+            if (ask.rememberable) {
+                XButton(if (en) "Always allow" else "总是允许", onClick = { answer(true, true) }, primary = false, enabled = enabled)
+            }
+            XButton(if (en) "Allow" else "允许", onClick = { answer(true) }, enabled = enabled)
         }
     }
 }
@@ -1156,119 +1063,85 @@ fun ApprovalCardView(
 @Composable
 fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit, onCancel: () -> Unit, busy: Boolean) {
     val c = LocalXColors.current
-    val selections = remember(ask.requestId) {
-        mutableStateOf(ask.questions.associate { q -> q.id to mutableListOf<String>() })
+    val en = LocalAppLocale.current == "en"
+    val scale = chatFontScale()
+    var selections by remember(ask.requestId) { mutableStateOf(emptyMap<String, Set<String>>()) }
+    var otherText by remember(ask.requestId) { mutableStateOf(emptyMap<String, String>()) }
+    val answerFocuses = remember(ask.requestId, ask.questions.size) { List(ask.questions.size) { androidx.compose.ui.focus.FocusRequester() } }
+    val submission = rememberPromptSubmission(ask.requestId)
+    val enabled = !busy && !submission.pending
+    val answers = ask.questions.map { q ->
+        val other = otherText[q.id]?.trim().orEmpty()
+        val selected = selections[q.id].orEmpty()
+        QuestionAnswer(q.id, (if (other.isBlank()) selected else selected + other).toList())
     }
-    val otherText = remember(ask.requestId) { mutableStateOf(ask.questions.associate { q -> q.id to "" }) }
-    val answerFocuses = remember(ask.requestId) { List(ask.questions.size) { androidx.compose.ui.focus.FocusRequester() } }
-    var submitted by remember(ask.requestId) { mutableStateOf(false) }
-    val disabled = busy || submitted
-    val maxBodyHeight = (LocalConfiguration.current.screenHeightDp * 0.42f).dp
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.lg))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
-            .padding(16.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(StatusTone.Progress, size = 6)
-            Spacer(Modifier.width(6.dp))
-            Text("需要你的回答", color = c.blue, style = XType.micro(), fontWeight = FontWeight.SemiBold)
+    val complete = answers.isNotEmpty() && answers.all { it.selected.isNotEmpty() }
+    Column(promptModifier(c.blueBorder, 320.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.QuestionAnswer, null, tint = c.blue, modifier = Modifier.size(18.dp))
+            Text(if (en) "Waiting for your answer" else "等待回答", color = c.blue, style = XType.title14(scale))
         }
-        Spacer(Modifier.height(6.dp))
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxBodyHeight)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            for ((questionIndex, q) in ask.questions.withIndex()) {
-                if (!q.header.isNullOrBlank()) {
-                    Text(q.header, color = c.tertiary, style = XType.caption())
-                    Spacer(Modifier.height(2.dp))
-                }
-                Text(q.question, style = XType.base(16f, 1.45f, FontWeight.SemiBold), color = c.text)
-                Spacer(Modifier.height(6.dp))
-                val selected = selections.value[q.id] ?: mutableListOf()
+        for ((index, q) in ask.questions.withIndex()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!q.header.isNullOrBlank()) Text(q.header, color = c.tertiary, style = XType.micro(scale), fontWeight = FontWeight.SemiBold)
+                Text(q.question, style = XType.base(13f * scale, 1.4f, FontWeight.Medium), color = c.text)
+                val selected = selections[q.id].orEmpty()
                 for (opt in q.options) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 44.dp)
-                            .clickable(enabled = !disabled) {
-                                if (q.multiSelect) {
-                                    if (opt.label in selected) selected.remove(opt.label) else selected.add(opt.label)
-                                } else {
-                                    selected.clear()
-                                    selected.add(opt.label)
-                                }
-                                selections.value = selections.value.toMutableMap()
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (q.multiSelect) {
-                            XCheckbox(checked = opt.label in selected)
-                        } else {
-                            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                                if (opt.label in selected) {
-                                    Box(Modifier.size(10.dp).background(c.blue, CircleShape))
-                                } else {
-                                    Icon(
-                                        Icons.Outlined.RadioButtonUnchecked,
-                                        contentDescription = null,
-                                        tint = c.borderStrong,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
+                    val checked = opt.label in selected
+                    val shape = RoundedCornerShape(UiRadius.sm)
+                    val toggle: () -> Unit = {
+                        val next = when {
+                            !q.multiSelect -> setOf(opt.label)
+                            checked -> selected - opt.label
+                            else -> selected + opt.label
                         }
-                        Spacer(Modifier.width(10.dp))
+                        selections = selections + (q.id to next)
+                        if (!q.multiSelect) otherText = otherText - q.id
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(shape).background(if (checked) c.blueSoft else c.bgSoft)
+                            .then(if (checked) Modifier.border(UiRadius.hairline, c.blueBorder, shape) else Modifier)
+                            .then(if (q.multiSelect) Modifier.toggleable(checked, enabled, Role.Checkbox) { toggle() }
+                                else Modifier.selectable(checked, enabled, Role.RadioButton, onClick = toggle))
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val icon = when {
+                            q.multiSelect && checked -> Icons.Outlined.CheckBox
+                            q.multiSelect -> Icons.Outlined.CheckBoxOutlineBlank
+                            checked -> Icons.Outlined.RadioButtonChecked
+                            else -> Icons.Outlined.RadioButtonUnchecked
+                        }
+                        Icon(icon, null, tint = if (checked) c.blue else c.tertiary, modifier = Modifier.size(18.dp))
                         Column {
-                            Text(opt.label, style = XType.base(14f, 1.55f), color = c.text)
-                            if (!opt.description.isNullOrBlank()) {
-                                Text(opt.description, color = c.tertiary, style = XType.caption())
-                            }
+                            Text(opt.label, style = XType.base(13f * scale, 1.4f), color = c.text)
+                            if (!opt.description.isNullOrBlank()) Text(opt.description, color = c.tertiary, style = XType.micro(scale))
                         }
                     }
                 }
-                val other = otherText.value[q.id].orEmpty()
-                val isLastField = questionIndex == ask.questions.lastIndex
+                val last = index == ask.questions.lastIndex
                 XTextField(
-                    value = other,
-                    onValueChange = { next -> otherText.value = otherText.value + (q.id to next) },
-                    placeholder = if (q.options.isEmpty()) "输入回答" else "其他（可选）",
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                    enabled = !disabled,
-                    imeAction = if (isLastField) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Next,
-                    onImeAction = if (isLastField) null else {
-                        { answerFocuses.getOrNull(questionIndex + 1)?.requestFocus() }
+                    value = otherText[q.id].orEmpty(),
+                    onValueChange = { next ->
+                        otherText = otherText + (q.id to next)
+                        if (!q.multiSelect && next.isNotBlank()) selections = selections - q.id
                     },
-                    focusRequester = answerFocuses.getOrNull(questionIndex),
+                    placeholder = if (q.options.isEmpty()) (if (en) "Your answer" else "输入回答") else (if (en) "Other (optional)" else "其他（可选）"),
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = enabled,
+                    imeAction = if (last) androidx.compose.ui.text.input.ImeAction.Done else androidx.compose.ui.text.input.ImeAction.Next,
+                    onImeAction = if (last) null else ({ answerFocuses[index + 1].requestFocus(); Unit }),
+                    focusRequester = answerFocuses[index],
                 )
-                Spacer(Modifier.height(10.dp))
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-            XButton("取消", onClick = onCancel, primary = false, enabled = !disabled)
-            XButton(
-                "提交",
-                onClick = {
-                    if (!disabled) {
-                        submitted = true
-                        val answers = ask.questions.map { q ->
-                            val list = (selections.value[q.id] ?: mutableListOf()).toMutableList()
-                            val other = otherText.value[q.id]?.trim().orEmpty()
-                            if (other.isNotEmpty()) list.add(other)
-                            QuestionAnswer(q.id, list)
-                        }
-                        onSubmit(answers)
-                    }
-                },
-                enabled = !disabled,
-            )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            XButton(if (en) "Cancel" else "取消", onClick = {
+                if (!busy) submission.submit(onCancel)
+            }, primary = false, enabled = enabled)
+            XButton(if (en) "Submit" else "提交", onClick = {
+                if (!busy && complete) submission.submit { onSubmit(answers) }
+            }, enabled = enabled && complete)
         }
     }
 }
@@ -1276,73 +1149,37 @@ fun QuestionCardView(ask: QuestionAsk, onSubmit: (List<QuestionAnswer>) -> Unit,
 @Composable
 fun PlanReviewCardView(ask: PlanReviewAsk, onOpen: () -> Unit, onAnswer: (Boolean, String?) -> Unit, busy: Boolean) {
     val c = LocalXColors.current
-    var feedbackMode by remember(ask.requestId) { mutableStateOf(false) }
-    var feedback by remember(ask.requestId) { mutableStateOf("") }
-    var submitted by remember(ask.requestId) { mutableStateOf(false) }
-    val disabled = busy || submitted
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.lg))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg))
-            .padding(16.dp),
-    ) {
-        Text("计划 · Markdown", color = c.tertiary, style = XType.caption())
-        Spacer(Modifier.height(4.dp))
-        Text(ask.title.ifEmpty { "计划" }, style = XType.title16(), color = c.text)
-        val preview = ask.plan.lineSequence().filter { it.isNotBlank() }.take(5).joinToString("\n")
-        if (preview.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(preview, style = XType.base(14f, 1.55f), color = c.text, maxLines = 5, overflow = TextOverflow.Ellipsis)
+    val en = LocalAppLocale.current == "en"
+    var feedback by rememberSaveable(ask.requestId) { mutableStateOf("") }
+    val submission = rememberPromptSubmission(ask.requestId)
+    val enabled = !busy && !submission.pending
+    fun answer(approved: Boolean) {
+        if (!busy) submission.submit { onAnswer(approved, feedback.trim().ifEmpty { null }) }
+    }
+    Column(promptModifier(c.borderStrong), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(Icons.Outlined.Map, null, tint = c.text, modifier = Modifier.size(18.dp))
+            val title = ask.title.ifBlank { if (en) "Plan" else "计划" }
+            Text(if (en) "Plan review · $title" else "计划审核 · $title", color = c.text,
+                style = XType.title14(chatFontScale()), modifier = Modifier.weight(1f))
+            Text(if (en) "Full plan" else "查看全文", color = c.blue, style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.clickable(role = Role.Button, onClick = onOpen).padding(vertical = 8.dp))
         }
-        Spacer(Modifier.height(4.dp))
-        Row(
-            Modifier
-                .heightIn(min = 40.dp)
-                .clickable { onOpen() }
-                .padding(horizontal = 4.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("查看全文", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
+        Box(Modifier.fillMaxWidth().heightIn(max = 200.dp).clip(RoundedCornerShape(12.dp)).background(c.bgSoft)
+            .verticalScroll(rememberScrollState()).padding(10.dp)) {
+            ChatMarkdownText(ask.plan, "plan-review-${ask.requestId}")
         }
-        if (feedbackMode) {
-            Spacer(Modifier.height(8.dp))
-            XTextField(
-                value = feedback,
-                onValueChange = { feedback = it },
-                placeholder = "说明需要修改的地方",
-                singleLine = false,
-                enabled = !disabled,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        Spacer(Modifier.height(10.dp))
+        XTextField(
+            value = feedback,
+            onValueChange = { feedback = it },
+            placeholder = if (en) "Feedback (optional)" else "反馈（可选）",
+            singleLine = false,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth().heightIn(max = 96.dp),
+        )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-            if (feedbackMode) {
-                XButton("返回", onClick = { feedbackMode = false }, primary = false, enabled = !disabled)
-                XButton(
-                    "提交修改要求",
-                    onClick = {
-                        if (!disabled) {
-                            submitted = true
-                            onAnswer(false, feedback.ifBlank { null })
-                        }
-                    },
-                    enabled = !disabled,
-                )
-            } else {
-                XButton("要求修改", onClick = { feedbackMode = true }, primary = false, enabled = !disabled)
-                XButton(
-                    "同意执行",
-                    onClick = {
-                        if (!disabled) {
-                            submitted = true
-                            onAnswer(true, null)
-                        }
-                    },
-                    enabled = !disabled,
-                )
-            }
+            XButton(if (en) "Reject" else "拒绝", onClick = { answer(false) }, primary = false, enabled = enabled)
+            XButton(if (en) "Approve" else "批准", onClick = { answer(true) }, enabled = enabled)
         }
     }
 }

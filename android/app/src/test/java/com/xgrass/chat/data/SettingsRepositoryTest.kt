@@ -121,6 +121,19 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun partialAppearanceResponsePreservesCodeBlockPreferenceUntilFullReload() = runBlocking {
+        server.enqueue(json("""{"codeBlockCollapsed":false}"""))
+        server.enqueue(json("""{"busySend":"now"}"""))
+        server.enqueue(json("""{}"""))
+        val repo = connect()
+        repo.getSettings()
+        repo.applyAppearance(Json.obj("busySend" to "now"))
+        assertFalse(repo.codeBlockCollapsed.value)
+        repo.getSettings()
+        assertTrue(repo.codeBlockCollapsed.value)
+    }
+
+    @Test
     fun rejectedCredentialReportsConfirmedNodeAuthFailureOnlyAfterMetaVerification() {
         server.enqueue(
             MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")

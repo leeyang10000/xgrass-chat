@@ -13,6 +13,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -29,7 +30,7 @@ sealed interface PreviewSource {
         val name: String = path.substringAfterLast('/').substringAfterLast('\\'),
         val mime: String = "",
     ) : PreviewSource {
-        override val displayName: String get() = name.ifBlank { path }
+        override val displayName: String get() = name.ifBlank { path.substringAfterLast('/').substringAfterLast('\\').ifBlank { "文件" } }
     }
 
     data class LocalContent(
@@ -48,7 +49,7 @@ sealed interface PreviewSource {
 
     data class ExternalImage(
         val url: String,
-        override val displayName: String = url.substringAfterLast('/').substringBefore('?').ifBlank { "图片" },
+        override val displayName: String = url.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "图片" },
     ) : PreviewSource
 }
 
@@ -128,9 +129,9 @@ class PreviewRepository private constructor(
      * Bearer attached only to the exact node origin, redirects refused by client.
      */
     fun mediaStream(source: PreviewSource): MediaStreamInfo? {
-        val session = nodeManager.current() ?: return null
         return when (source) {
             is PreviewSource.NodeFile -> {
+                val session = nodeManager.current() ?: return null
                 val mime = source.mime.ifBlank { PreviewKindClassifier.mimeForExtension(source.displayName) }
                 MediaStreamInfo(
                     url = session.origin.trimEnd('/') + session.api.mediaUrl(source.path),
@@ -245,7 +246,7 @@ class PreviewRepository private constructor(
         return buildPrepared(name, kind, mime.ifBlank { PreviewKindClassifier.mimeForExtension(name) }, dest, total, null)
     }
 
-    /** Read zip headers straight from a content:// stream; nothing is copied. */
+    /** Read content:// streams without extracting entries to disk or caching the archive. */
     private fun scanLocalZip(uri: Uri): ArchiveList {
         val stream = requireNotNull(appContext).contentResolver.openInputStream(uri)
             ?: throw HarnessError("无法读取所选文件", code = "read_failed")
@@ -253,20 +254,33 @@ class PreviewRepository private constructor(
             java.util.zip.ZipInputStream(raw.buffered()).use { zip ->
                 val entries = ArrayList<ArchiveEntry>()
                 var truncated = false
+                var expandedBytes = 0L
+                val buffer = ByteArray(8192)
                 try {
                     while (true) {
                         val entry = zip.nextEntry ?: break
-                        if (entries.size >= MAX_ARCHIVE_ENTRIES) {
+                        if (entries.size >= MAX_ARCHIVE_ENTRIES || entry.size > HarnessApi.MAX_DOCUMENT_BYTES - expandedBytes) {
                             truncated = true
                             break
                         }
+                        // nextEntry would otherwise inflate the previous entry without a limit.
+                        while (true) {
+                            val read = zip.read(buffer)
+                            if (read < 0) break
+                            expandedBytes += read
+                            if (expandedBytes > HarnessApi.MAX_DOCUMENT_BYTES) {
+                                truncated = true
+                                break
+                            }
+                        }
+                        if (truncated) break
                         val rawName = entry.name ?: ""
                         val directory = entry.isDirectory || rawName.endsWith("/")
                         entries.add(
                             ArchiveEntry(
                                 name = sanitizeArchiveName(rawName),
                                 size = if (directory) 0 else entry.size.coerceAtLeast(0),
-                                compressedSize = null,
+                                compressedSize = entry.compressedSize.takeIf { it >= 0 },
                                 directory = directory,
                                 unsafe = isUnsafeArchiveName(rawName),
                                 symlink = false,
@@ -362,7 +376,8 @@ class PreviewRepository private constructor(
     }
 
     private suspend fun prepareExternalImage(source: PreviewSource.ExternalImage): PreparedPreview {
-        val request = Request.Builder().url(source.url).header("Accept", "image/*").build()
+        val url = source.url.toHttpUrlOrNull() ?: throw HarnessError("外部图片地址无效", code = "invalid_url")
+        val request = Request.Builder().url(url).header("Accept", "image/*").build()
         val response = try {
             externalClient.newCall(request).execute()
         } catch (e: Throwable) {
@@ -371,7 +386,7 @@ class PreviewRepository private constructor(
         response.use { resp ->
             if (!resp.isSuccessful) throw HarnessError("外部图片加载失败（HTTP ${resp.code}）", status = resp.code, code = "http_${resp.code}")
             val body = resp.body ?: throw HarnessError("外部图片响应为空", code = "empty_body")
-            if (body.contentLength() > MAX_EXTERNAL_IMAGE_BYTES) throw HarnessError("图片过大", code = "too_large")
+            if (body.contentLength() > MAX_EXTERNAL_IMAGE_BYTES) throw HarnessError("图片过大，超过 25 MiB 限制", code = "too_large")
             val mime = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
             val name = source.displayName
             val dest = isolatedFile(accountTag(), "external", shortHash(source.url), safeFileName(name))
@@ -385,7 +400,7 @@ class PreviewRepository private constructor(
                             val read = input.read(buffer)
                             if (read < 0) break
                             total += read
-                            if (total > MAX_EXTERNAL_IMAGE_BYTES) throw HarnessError("图片过大", code = "too_large")
+                            if (total > MAX_EXTERNAL_IMAGE_BYTES) throw HarnessError("图片过大，超过 25 MiB 限制", code = "too_large")
                             output.write(buffer, 0, read)
                         }
                     }
@@ -417,7 +432,7 @@ class PreviewRepository private constructor(
                     size = size, truncatedText = raw.length > MAX_TEXT_CHARS, sourcePath = sourcePath,
                 )
             }
-            val raw = readTextLimited(file, MAX_TEXT_CHARS * 4)
+            val raw = readTextLimited(file, MAX_TEXT_CHARS)
             val text = if (raw.length > MAX_TEXT_CHARS) raw.substring(0, MAX_TEXT_CHARS) else raw
             return PreparedPreview(
                 displayName = name, kind = kind, mime = mime, file = file, inlineText = text,
@@ -457,7 +472,7 @@ class PreviewRepository private constructor(
         return if (id.isNullOrBlank()) "anon" else id
     }
 
-    private fun safeSegment(value: String): String = value.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifEmpty { "_" }
+    private fun safeSegment(value: String): String = value.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).trim('.').ifEmpty { "_" }
 
     private fun safeFileName(name: String): String {
         val cleaned = name.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[\\x00-\\x1f<>:\"/\\\\|?*]"), "_").trim().trim('.')

@@ -8,6 +8,23 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import com.xgrass.chat.domain.certificateDetails
+import com.xgrass.chat.domain.manualEntries
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -166,185 +183,114 @@ private fun debugEmulator(): Boolean = BuildConfig.DEBUG && isEmulatorDevice(
 
 @Composable
 fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
-    val c = LocalXColors.current
-    val scope = rememberCoroutineScope()
+    val connections = container.connections
     val session by container.nodeManager.info.collectAsState()
-    val account by container.connections.account.collectAsState()
-    val connection by container.connections.connection.collectAsState()
-
-    // Local route within this full-screen entry: default (login/account),
-    // other connection ways, or Auth. System back always returns upward.
+    val account by connections.account.collectAsState()
+    val reauth by connections.lanReauth.collectAsState()
+    val certificate by connections.certificatePrompt.collectAsState()
     var route by rememberSaveable { mutableStateOf("home") }
-    var authReturn by rememberSaveable { mutableStateOf("home") }
-
-    BackHandler(enabled = onClose != null && route == "home" && session != null) {
-        onClose?.invoke()
+    val close: (() -> Unit)? = if (session != null && onClose != null) ({
+        connections.cancelPendingSelection()
+        onClose()
+    }) else null
+    val other: () -> Unit = {
+        connections.cancelPendingSelection()
+        route = "other"
     }
-
-    when (route) {
-        "auth" -> {
-            AuthScreen(
-                container = container,
-                onBack = { route = authReturn },
-                onRequireLogin = {
-                    route = "home"
-                },
-            )
-            return
+    BackHandler(enabled = close != null && route == "home") { close?.invoke() }
+    if (route != "other") reauth?.let { request ->
+        val scope = rememberCoroutineScope()
+        val discovery by container.lanDiscovery.state.collectAsState()
+        var job by remember(request) { mutableStateOf<Job?>(null) }
+        var dialog by remember(request) {
+            mutableStateOf(LanDialogState(LanConnectTarget(request.harnessId, request.name, request.host, request.port,
+                isChange = request.isChange, scheme = request.scheme), error = request.message))
         }
-        "other" -> {
-            OtherConnectionsScreen(
-                container = container,
-                backLabel = if (account.user == null) "返回登录" else "返回",
-                onBack = { route = "home" },
-                onOpenAuth = {
-                    authReturn = "other"
-                    route = "auth"
-                },
-            )
-            return
-        }
+        LanKeyDialog(dialog, available = discovery.rows.none { it.harnessId == request.harnessId && it.conflict },
+            onChangeKey = { dialog = dialog.copy(apiKey = it, error = null) },
+            onToggleShow = { dialog = dialog.copy(showKey = !dialog.showKey) },
+            onToggleRemember = { dialog = dialog.copy(remember = it) },
+            onCancel = { job?.cancel(); connections.cancelPendingSelection(); connections.clearLanReauth() },
+            onSubmit = {
+                if (!dialog.busy) {
+                    dialog = dialog.copy(busy = true, error = null)
+                    job = scope.launch {
+                        when (val result = connections.connectLanWithKey(dialog.target, dialog.apiKey, dialog.remember)) {
+                            is ConnectOutcome.Success, ConnectOutcome.Cancelled -> connections.clearLanReauth()
+                            is ConnectOutcome.NeedKey -> dialog = dialog.copy(busy = false, error = result.message)
+                            is ConnectOutcome.Error -> dialog = dialog.copy(busy = false, error = if (result.certificatePem == null)
+                                result.message else "节点证书已变化，请在其他连接方式中重新验证")
+                        }
+                    }
+                }
+            })
     }
-
-    if (session == null) {
-        // Root startup/account gating: startup check first, never flash login.
-        when {
-            account.restoring -> StartupCheckingView(onOther = { route = "other" })
-            account.user == null && account.hasSession -> RestoreErrorView(
-                error = account.error,
-                onRetry = { container.connections.retryRestore() },
-                onOther = { route = "other" },
-                onLogout = { scope.launch { container.connections.logout() } },
-            )
-            account.user == null -> LoginView(
-                container = container,
-                embedded = false,
-                onOther = { route = "other" },
-            )
-            else -> AccountDevicesView(
-                container = container,
-                embedded = false,
-                onClose = null,
-                onOther = { route = "other" },
-                onAuth = {
-                    authReturn = "home"
-                    route = "auth"
-                },
-            )
-        }
-        return
-    }
-
-    // In-chat connection panel (full-screen overlay).
-    val user = account.user
-    if (user == null) {
-        if (account.restoring) {
-            StartupCheckingView(onOther = { route = "other" }, onClose = onClose)
-        } else {
-            LoginView(
-                container = container,
-                embedded = true,
-                onOther = { route = "other" },
-                onClose = onClose,
-            )
-        }
-    } else {
-        AccountDevicesView(
-            container = container,
-            embedded = true,
-            onClose = onClose,
-            onOther = { route = "other" },
-            onAuth = {
-                authReturn = "home"
-                route = "auth"
-            },
+    when {
+        route == "auth" -> AuthScreen(container, onBack = { route = "home" }, onRequireLogin = { route = "home" })
+        route == "other" -> OtherConnectionsScreen(
+            container, if (!account.hasSession) "返回登录" else "返回",
+            onBack = { connections.cancelPendingSelection(); route = "home" },
         )
+        account.hasSession -> AccountDevicesView(container, session != null, close, other, onAuth = {
+            connections.cancelPendingSelection()
+            route = "auth"
+        })
+        else -> LoginView(container, session != null, other, close)
+    }
+    certificate?.let { prompt ->
+        CertificateDialog(prompt.origin, prompt.pem, onDecision = { prompt.decision.complete(it) })
     }
 }
 
 @Composable
-private fun StartupCheckingView(onOther: () -> Unit, onClose: (() -> Unit)? = null) {
-    val c = LocalXColors.current
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-        if (onClose != null) {
-            Row(
-                Modifier.align(Alignment.TopEnd).statusBarsPadding().heightIn(min = 56.dp).padding(end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                XInlineIconButton(
-                    icon = Icons.Outlined.Close,
-                    contentDescription = "关闭连接面板",
-                    onClick = onClose,
-                    visualSize = 40.dp,
-                    iconSize = 20.dp,
-                    tint = c.secondary,
-                )
-            }
-        }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = maxHeight)
-                .verticalScroll(rememberScrollState())
-                .statusBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            BrandMark(56.dp)
-            Spacer(Modifier.height(10.dp))
-            Text("Xgrass", style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(28.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                CircularProgressIndicator(Modifier.size(18.dp), color = c.blue, strokeWidth = 2.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("正在检查连接…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
-            }
-            Spacer(Modifier.height(24.dp))
-            XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-        }
-    }
-}
-
-@Composable
-private fun RestoreErrorView(
-    error: String?,
-    onRetry: () -> Unit,
-    onOther: () -> Unit,
-    onLogout: () -> Unit,
+internal fun ConnectionPanelHost(
+    scroll: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalXColors.current
-    val context = LocalContext.current
-    val message = error ?: "无法连接到 Server，请检查网络后重试。"
-    LaunchedEffect(message) {
-        showAppToast(context, message)
-    }
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = maxHeight)
-                .verticalScroll(rememberScrollState())
-                .statusBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
+    val focus = LocalFocusManager.current
+    val shape = RoundedCornerShape(16.dp)
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(c.bg).drawBehind {
+            val step = 28.dp.toPx()
+            val line = c.text.copy(alpha = if (c.dark) .10f else .08f)
+            for (i in 0..(size.width / step).toInt()) drawLine(line, Offset(i * step, 0f), Offset(i * step, size.height), 1.dp.toPx())
+            for (i in 0..(size.height / step).toInt()) drawLine(line, Offset(0f, i * step), Offset(size.width, i * step), 1.dp.toPx())
+        }.pointerInput(focus) { detectTapGestures { focus.clearFocus() } }.safeDrawingPadding().imePadding(),
+    ) {
+        val gutter = if (maxWidth < 360.dp) 12.dp else 24.dp
+        Box(
+            Modifier.fillMaxWidth().verticalScroll(scroll).heightIn(min = maxHeight).padding(gutter),
+            contentAlignment = Alignment.Center,
         ) {
-            BrandMark(56.dp)
-            Spacer(Modifier.height(10.dp))
-            Text("Xgrass", style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(22.dp))
-            XButton("重试", onClick = onRetry, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(10.dp))
-            XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "退出登录",
-                color = c.muted,
-                fontSize = 13.sp,
-                modifier = Modifier.clickable { onLogout() }.padding(12.dp),
+            Column(
+                Modifier.widthIn(max = 420.dp).fillMaxWidth().background(c.surface, shape)
+                    .border(UiRadius.hairline, c.borderStrong, shape)
+                    .padding(start = 22.dp, top = 24.dp, end = 22.dp, bottom = 20.dp),
+                content = content,
             )
         }
+    }
+}
+
+@Composable
+private fun CertificateDialog(origin: String, pem: String, reenterKey: Boolean = false, onDecision: (Boolean) -> Unit) {
+    val c = LocalXColors.current
+    val details = remember(pem) { certificateDetails(pem) }
+    XDialogShell(
+        title = "节点证书不受信任", onDismiss = { onDecision(false) }, dismissOnClickOutside = false,
+        actions = {
+            XDialogActionButton("取消", onClick = { onDecision(false) })
+            XDialogActionButton("信任并继续", primary = true, enabled = details != null, onClick = { onDecision(true) })
+        },
+    ) {
+        Text(origin, color = c.text, style = MaterialTheme.typography.titleSmall)
+        Text("无法验证该节点的 TLS 证书。请核对节点上的 SHA-256 指纹，确认一致后再继续。仍会验证主机名和节点身份。", color = c.secondary)
+        if (details == null) ErrorBanner("无法读取证书指纹，已停止连接") else {
+            Text("主体：${details.subject}", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+            SelectionContainer { Text(details.fingerprint, color = c.text, style = XType.mono(12f)) }
+        }
+        if (reenterKey) Text("信任新证书后需要重新输入 API Key，旧 Key 不会自动发送到新目标。", color = c.secondary)
     }
 }
 
@@ -360,6 +306,7 @@ private fun LoginView(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val en = LocalAppLocale.current == "en"
     val account by container.connections.account.collectAsState()
     var mode by rememberSaveable { mutableStateOf("login") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -391,8 +338,10 @@ private fun LoginView(
     LaunchedEffect(shownError) {
         val message = shownError ?: return@LaunchedEffect
         if (message.isNotBlank()) showAppToast(context, message)
-        if (error == message) error = null
-        if (account.error == message) container.connections.clearAccountError()
+        if (account.error == message) {
+            error = message
+            container.connections.clearAccountError()
+        }
     }
 
     fun switchMode(next: String) {
@@ -451,68 +400,67 @@ private fun LoginView(
             } else {
                 container.connections.login(email, password)
             }
-            if (result != null) error = result
+            if (result != null) error = result else {
+                password = ""
+                invite = ""
+            }
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-        if (embedded && onClose != null) {
-            Row(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .height(52.dp)
-                    .padding(end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                XInlineIconButton(
-                    icon = Icons.Outlined.Close,
-                    contentDescription = "关闭连接面板",
-                    onClick = { onClose() },
-                    visualSize = 40.dp,
-                    iconSize = 20.dp,
-                    tint = c.secondary,
-                )
+    val connection by container.connections.connection.collectAsState()
+    ConnectionPanelHost {
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.fillMaxWidth()) {
+                BrandMark(56.dp, Modifier.align(Alignment.Center))
+                if (embedded && onClose != null) Box(Modifier.align(Alignment.TopEnd)) {
+                    XInlineIconButton(Icons.Outlined.Close, "关闭连接面板", onClick = onClose, tint = c.secondary)
+                }
             }
-        }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(min = maxHeight)
-                .verticalScroll(rememberScrollState())
-                .statusBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            BrandMark(56.dp)
             Spacer(Modifier.height(10.dp))
-            Text("Xgrass", style = MaterialTheme.typography.titleLarge)
+            Text("Xgrass", style = MaterialTheme.typography.titleLarge, modifier = Modifier.testTag("login-brand-title"))
             Spacer(Modifier.height(22.dp))
-            Text("邮箱", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
+            if (account.restoring || connection.connectingLabel != null) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 14.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = c.blue, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(connection.connectingLabel ?: "正在连接上次的节点…", style = MaterialTheme.typography.bodySmall, color = c.muted)
+                }
+            } else if (connection.error != null) {
+                ErrorBanner(connection.error)
+                XButton("重试", onClick = { container.connections.retryRestore() }, primary = false, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+            }
+            Text(if (en) "Email" else "邮箱", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(4.dp))
             XTextField(
                 value = email,
                 onValueChange = { email = it; error = null },
                 placeholder = "name@example.com",
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
+                error = error == "请输入邮箱",
+                modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Username },
                 keyboardType = KeyboardType.Email,
                 imeAction = ImeAction.Next,
                 onImeAction = { passwordFocus.requestFocus() },
                 focusRequester = emailFocus,
             )
             Spacer(Modifier.height(10.dp))
-            Text("密码", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
+            val passwordLabel = if (en) "Password" else "密码"
+            Text(passwordLabel, style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(4.dp))
             XTextField(
                 value = password,
                 onValueChange = { password = it; error = null },
-                placeholder = if (mode == "register") "至少 8 个字符" else "密码",
+                placeholder = if (mode == "register") (if (en) "At least 8 characters" else "至少 8 个字符") else passwordLabel,
                 password = true,
                 showPassword = showPassword,
                 enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
+                error = error == "请输入密码",
+                keyboardType = KeyboardType.Password,
+                modifier = Modifier.fillMaxWidth().semantics {
+                    contentType = if (mode == "register") ContentType.NewPassword else ContentType.Password
+                },
                 imeAction = if (mode == "register") ImeAction.Next else ImeAction.Done,
                 onImeAction = {
                     if (mode == "register") inviteFocus.requestFocus() else submit()
@@ -528,7 +476,7 @@ private fun LoginView(
             )
             if (mode == "register") {
                 Spacer(Modifier.height(10.dp))
-                Text("邀请码（必填）", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
+                Text(if (en) "Invitation code (required)" else "邀请码（必填）", style = MaterialTheme.typography.bodySmall, color = c.muted, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(4.dp))
                 XTextField(
                     value = invite,
@@ -541,12 +489,14 @@ private fun LoginView(
                     focusRequester = inviteFocus,
                 )
             }
+            ErrorBanner(shownError, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
             Spacer(Modifier.height(14.dp))
             XButton(
                 text = when {
-                    busy -> if (mode == "login") "正在登录…" else "正在注册…"
-                    mode == "login" -> "登录"
-                    else -> "注册"
+                    busy && mode == "login" -> if (en) "Signing in…" else "正在登录…"
+                    busy -> if (en) "Registering…" else "正在注册…"
+                    mode == "login" -> if (en) "Sign in" else "登录"
+                    else -> if (en) "Register" else "注册"
                 },
                 onClick = { submit() },
                 enabled = !busy,
@@ -554,7 +504,7 @@ private fun LoginView(
             )
             Spacer(Modifier.height(8.dp))
             XButton(
-                text = if (testBusy) "正在测试…" else "测试连接",
+                text = if (testBusy) (if (en) "Testing…" else "正在测试…") else (if (en) "Test connection" else "测试连接"),
                 onClick = {
                     if (testBusy || busy) return@XButton
                     testBusy = true
@@ -585,10 +535,13 @@ private fun LoginView(
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                if (mode == "register") "已有账号？返回登录" else "没有账号？注册",
+                if (mode == "register") (if (en) "Already have an account? Sign in" else "已有账号？返回登录")
+                else (if (en) "No account? Register" else "没有账号？注册"),
                 color = c.blue,
-                fontSize = 13.sp,
-                modifier = Modifier.clickable(enabled = !busy) { switchMode(if (mode == "login") "register" else "login") }.padding(8.dp),
+                style = XType.base(13f * LocalXFontScale.current, 1.4f),
+                modifier = Modifier.clickable(enabled = !busy, role = Role.Button) {
+                    switchMode(if (mode == "login") "register" else "login")
+                }.padding(horizontal = 8.dp, vertical = 15.dp),
             )
             if (BuildConfig.SERVER_OVERRIDE_ALLOWED) {
                 Spacer(Modifier.height(6.dp))
@@ -602,9 +555,9 @@ private fun LoginView(
                     Column(Modifier.fillMaxWidth()) {
                         XTextField(
                             value = serverDraft,
-                            onValueChange = { serverDraft = it; serverError = null; error = null },
-                            placeholder = BuildConfig.DEFAULT_SERVER_URL,
-                            enabled = !busy,
+                            onValueChange = { serverDraft = it; serverError = null; error = null; draftTestMessage = null },
+                            placeholder = account.serverUrl,
+                            enabled = !busy && !draftTestBusy,
                             modifier = Modifier.fillMaxWidth(),
                             keyboardType = KeyboardType.Uri,
                             imeAction = ImeAction.Done,
@@ -663,8 +616,7 @@ private fun LoginView(
             Spacer(Modifier.height(14.dp))
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
             Spacer(Modifier.height(12.dp))
-            XButton("选择其他连接方式", onClick = onOther, primary = false, enabled = !busy, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(24.dp))
+            XButton(if (en) "Other connection methods" else "选择其他连接方式", onClick = onOther, primary = false, enabled = !busy, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -699,12 +651,14 @@ private fun AccountDevicesView(
         if (message.isNotBlank()) showAppToast(context, "获取节点失败：$message")
     }
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
-        Column(
-            Modifier.fillMaxSize().verticalScroll(scroll).imePadding().navigationBarsPadding().padding(horizontal = 16.dp),
-        ) {
+    val problem = account.error ?: account.keysError ?: connection.error
+    LaunchedEffect(embedded, account.user?.id) {
+        if (embedded && !account.restoring && !account.keysLoading) container.connections.refreshKeys()
+    }
+    ConnectionPanelHost(scroll) {
+        Column(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -713,7 +667,7 @@ private fun AccountDevicesView(
                         Text(user.email, color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (user != null) {
+                if (account.hasSession) {
                     Text(
                         "退出登录",
                         color = c.danger,
@@ -734,7 +688,12 @@ private fun AccountDevicesView(
             }
             if (embedded && session != null) {
                 Text(
-                    "当前设备：${session?.label}${if (session?.source == "relay") " · 中继" else if (session?.source == "account-lan") " · 局域网" else if (session?.source == "account-manual") " · 手填" else ""}",
+                    "当前设备：${session?.label}" + when (session?.source) {
+                        "relay" -> " · 中继"
+                        "lan", "account-lan" -> " · 局域网"
+                        "manual", "account-manual" -> " · 手填"
+                        else -> ""
+                    },
                     color = c.muted, fontSize = 12.sp,
                 )
                 Spacer(Modifier.height(6.dp))
@@ -762,12 +721,13 @@ private fun AccountDevicesView(
                     CircularProgressIndicator(Modifier.size(16.dp), color = c.blue, strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        if (account.restoring) "正在检查连接…" else (connection.connectingLabel ?: "正在连接…"),
+                        connection.connectingLabel ?: if (account.keysLoading) "正在检查连接…" else "正在连接…",
                         color = c.muted, style = MaterialTheme.typography.bodySmall,
                     )
                 }
             }
-            if (account.error != null || account.keysError != null) {
+            if (problem != null && !checking) {
+                ErrorBanner(problem, Modifier.padding(vertical = 8.dp))
                 val canRetry = !checking && !account.keysLoading
                 if (canRetry) {
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -799,7 +759,7 @@ private fun AccountDevicesView(
                     Text("正在加载账号设备…", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                 }
                 keys.isEmpty() -> {
-                    if (account.keysError != null) {
+                    if (problem != null) {
                         Text(
                             "账号设备加载失败，请点击重试。",
                             color = c.muted, style = MaterialTheme.typography.bodySmall,
@@ -914,7 +874,7 @@ private fun AccountDevicesView(
             danger = true,
             onConfirm = {
                 logoutConfirm = false
-                scope.launch { container.connections.logout() }
+                container.scope.launch { container.connections.logout() }
             },
             onDismiss = { logoutConfirm = false },
         )
@@ -926,7 +886,6 @@ private fun OtherConnectionsScreen(
     container: AppContainer,
     backLabel: String,
     onBack: () -> Unit,
-    onOpenAuth: () -> Unit,
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
@@ -934,7 +893,8 @@ private fun OtherConnectionsScreen(
     val discovery by container.lanDiscovery.state.collectAsState()
     val connection by container.connections.connection.collectAsState()
     val bindings by container.connections.lanBindings.collectAsState()
-    val manualNodes by container.connections.manualNodes.collectAsState()
+    val legacyNodes by container.connections.manualNodes.collectAsState()
+    val manualNodes = remember(legacyNodes, bindings) { legacyNodes + bindings.flatMap { it.manualEntries() } }
     val lanReauth by container.connections.lanReauth.collectAsState()
 
     var lanInfo by remember { mutableStateOf(false) }
@@ -982,18 +942,13 @@ private fun OtherConnectionsScreen(
 
     LaunchedEffect(connection.error) {
         val message = connection.error ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
+        actionError = message
         container.connections.clearNotice()
     }
     LaunchedEffect(connection.notice) {
         val message = connection.notice ?: return@LaunchedEffect
         if (message.isNotBlank()) showAppToast(context, message)
         container.connections.clearNotice()
-    }
-    LaunchedEffect(actionError) {
-        val message = actionError ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
-        actionError = null
     }
     LaunchedEffect(actionNotice) {
         val message = actionNotice ?: return@LaunchedEffect
@@ -1224,12 +1179,13 @@ private fun OtherConnectionsScreen(
         val ids = LinkedHashSet<String>()
         session?.takeIf { it.source == "lan" }?.let { ids.add(it.bindingHarnessId ?: it.harnessId) }
         remappedLive.keys.forEach { ids.add(it) }
-        bindings.forEach { ids.add(it.harnessId) }
+        bindings.filter { b -> b.allRoutes().any { it.lan } }.forEach { ids.add(it.harnessId) }
         ids.map { id ->
             val live = remappedLive[id]
             val binding = savedById[id]
-            val host = live?.host?.takeIf { it.isNotBlank() } ?: binding?.host.orEmpty()
-            val port = live?.port?.takeIf { it > 0 } ?: binding?.port ?: 443
+            val savedRoute = binding?.primaryRoute()?.takeIf { it.lan } ?: binding?.allRoutes()?.lastOrNull { it.lan }
+            val host = live?.host?.takeIf { it.isNotBlank() } ?: savedRoute?.host.orEmpty()
+            val port = live?.port?.takeIf { it > 0 } ?: savedRoute?.port ?: 443
             val current = session?.source == "lan" && (session?.bindingHarnessId == id || session?.harnessId == id)
             // Same host + pinned certificate may reuse the key across ports; a
             // different host, missing pin or conflict requires explicit confirmation.
@@ -1249,7 +1205,7 @@ private fun OtherConnectionsScreen(
                 current = current,
                 mismatch = mismatch,
                 version = live?.version.orEmpty(),
-                scheme = live?.scheme ?: "https",
+                scheme = live?.scheme ?: savedRoute?.scheme ?: "https",
                 skipIdentityCheck = live?.skipIdentityCheck == true,
             )
         }
@@ -1264,12 +1220,10 @@ private fun OtherConnectionsScreen(
         hasRememberedRows = hasRememberedRows,
     )
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 16.dp),
-        ) {
+    ConnectionPanelHost {
+        Column(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 56.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
@@ -1344,7 +1298,7 @@ private fun OtherConnectionsScreen(
                             onChangeKey = {
                                 val b = row.binding ?: return@LanDeviceRow
                                 lanDialog = LanDialogState(
-                                    target = LanConnectTarget(row.id, b.name, b.host, b.port, isChange = true),
+                                    target = LanConnectTarget(row.id, b.name, row.host, row.port, isChange = true, scheme = row.scheme),
                                     remember = true,
                                     hint = "输入新的 API Key；验证成功前会保留原有有效记录。",
                                 )
@@ -1397,36 +1351,28 @@ private fun OtherConnectionsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(node.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(node.origin.removePrefix("https://").removePrefix("http://"), color = c.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
+                                Text(node.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(node.origin.substringAfter("://"), color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             when {
                                 connected -> Text("已连接", color = c.brand, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 connecting -> Text(connection.connectingLabel ?: "连接中", color = c.blue, fontSize = 13.sp)
-                                else -> Text("连接", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable { container.connections.connectSavedManual(node) }.padding(8.dp))
+                                else -> Text("连接", color = c.blue, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
                             }
-                            SmallMenu(items = listOf("删除" to { deleteManual = node }))
+                            SmallMenu(items = listOf(
+                                "编辑" to { manualDialog = ManualDialogState(existingId = node.id, name = node.name, origin = node.origin) },
+                                "删除" to { deleteManual = node },
+                            ))
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(16.dp))
-            XButton(onClick = onOpenAuth, primary = false, modifier = Modifier.fillMaxWidth()) { fg ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("设置", color = fg, style = XType.base(14f, 1.4f, FontWeight.SemiBold))
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
-                    Text("鉴权", color = fg, style = XType.base(14f, 1.4f, FontWeight.SemiBold))
-                }
-            }
-            Spacer(Modifier.height(28.dp))
+            ErrorBanner(actionError, Modifier.padding(top = 8.dp))
         }
     }
 
     // --------------------------------------------------------------- Dialogs
-    lanDialog?.let { dialog ->
+    lanDialog?.takeIf { certTrust == null }?.let { dialog ->
         val live = discovery.rows.firstOrNull { it.harnessId == dialog.target.harnessId }
         val saved = bindings.firstOrNull { it.harnessId == dialog.target.harnessId }
         val savedTargetUsable = saved != null && live?.conflict != true && (
@@ -1452,57 +1398,31 @@ private fun OtherConnectionsScreen(
     }
 
     certTrust?.let { trust ->
-        XDialogShell(
-            title = "节点证书不受信任",
-            onDismiss = { certTrust = null },
-            onClose = { certTrust = null },
-            actions = {
-                XDialogActionButton("取消", onClick = { certTrust = null })
-                XDialogActionButton(
-                    "信任此证书",
-                    primary = true,
-                    onClick = {
-                        container.connections.trustCertificate(trust.origin, trust.pem)
-                        val target = trust.target
-                        val manual = trust.manual
-                        certTrust = null
-                        if (target != null) {
-                            lanDialog = LanDialogState(
-                                target = target,
-                                remember = true,
-                                hint = "已信任新证书，请重新输入 API Key",
-                            )
+        CertificateDialog(trust.origin, trust.pem, reenterKey = trust.target != null) { confirmed ->
+            certTrust = null
+            if (!confirmed) return@CertificateDialog
+            container.connections.trustCertificate(trust.origin, trust.pem)
+            trust.target?.let { target ->
+                lanDialog = LanDialogState(target, remember = lanDialog?.remember ?: true, hint = "已信任新证书，请重新输入 API Key")
+            }
+            trust.manual?.let { manual ->
+                val updated = manual.copy(busy = true, error = null)
+                manualDialog = updated
+                manualJob = scope.launch {
+                    val outcome = container.connections.connectManual(updated.name, updated.origin, updated.token, existingId = updated.existingId)
+                    if (manualDialog == updated) {
+                        manualDialog = when (outcome) {
+                            is ConnectOutcome.Success -> null
+                            is ConnectOutcome.Error -> updated.copy(busy = false, error = outcome.message)
+                            else -> updated.copy(busy = false)
                         }
-                        if (manual != null) {
-                            val updated = manual.copy(busy = true, error = null)
-                            manualDialog = updated
-                            manualJob = scope.launch {
-                                val outcome = container.connections.connectManual(updated.name, updated.origin, updated.token, existingId = updated.existingId)
-                                if (manualDialog?.existingId == updated.existingId && manualDialog?.origin == updated.origin) {
-                                    when (outcome) {
-                                        is ConnectOutcome.Success -> manualDialog = null
-                                        is ConnectOutcome.Error -> manualDialog = updated.copy(busy = false, error = outcome.message)
-                                        else -> manualDialog = updated.copy(busy = false)
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )
-            },
-        ) {
-            Text("无法验证 ${trust.origin} 的 TLS 证书。请仅在确认这是你信任的节点时继续。继续后仍会校验证书与主机名，不会跳过校验。", color = c.secondary, style = XType.body())
-            if (trust.target != null) {
-                Text(
-                    "信任新证书后需要重新输入该设备的 API Key，旧 Key 不会自动发送到新目标。",
-                    color = c.tertiary,
-                    style = XType.caption(),
-                )
+                    }
+                }
             }
         }
     }
 
-    manualDialog?.let { dialog ->
+    manualDialog?.takeIf { certTrust == null }?.let { dialog ->
         ManualNodeDialog(
             dialog = dialog,
             onChange = { updated -> manualDialog = updated },
@@ -1553,11 +1473,11 @@ private fun OtherConnectionsScreen(
     forgotTarget?.let { binding ->
         ConfirmDialog(
             title = "忘记「${binding.name}」？",
-            text = "将删除本机保存的该设备局域网与手填直连关联及 API Key。如果正在使用此设备会断开连接；不会撤销节点 Key，不影响账号设备与 Server 账号。",
+            text = "只删除本机保存的局域网绑定；若没有手填直连关联，也会删除保存的 API Key。不会撤销远端 Key，不影响账号设备。",
             confirmLabel = "忘记此设备",
             danger = true,
             onConfirm = {
-                container.connections.forgetLanDevice(binding.harnessId)
+                if (!container.connections.forgetLanAssociation(binding)) actionError = "设备绑定已变化，请重试"
                 forgotTarget = null
             },
             onDismiss = { forgotTarget = null },
@@ -1664,7 +1584,7 @@ private fun LanDeviceRow(
             .heightIn(min = 54.dp)
             .background(if (row.current) c.blueSoft.copy(alpha = 0.45f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
             .border(UiRadius.hairline, if (row.current) c.blue.copy(alpha = 0.35f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
-            .clickable(enabled = connectingLabel == null) { onClick() }
+            .clickable(enabled = connectingLabel == null && !row.conflict, role = Role.Button) { onClick() }
             .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1680,7 +1600,7 @@ private fun LanDeviceRow(
             if (row.current) {
                 Box(Modifier.padding(end = 5.dp).background(c.brand, RoundedCornerShape(4.dp)).padding(4.dp))
             }
-            Text(statusText, color = statusColor, fontSize = 13.sp, maxLines = 1)
+            Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall, modifier = Modifier.widthIn(max = 116.dp))
         }
         if (hasMenu) {
             SmallMenu(items = listOf("更换 API Key" to onChangeKey, "忘记此设备" to onForget))
@@ -1775,7 +1695,9 @@ private fun LanKeyDialog(
         ErrorBanner(dialog.error, Modifier.padding(top = 8.dp))
         Spacer(Modifier.height(8.dp))
         Row(
-            Modifier.fillMaxWidth().clickable(enabled = !dialog.busy) { onToggleRemember(!dialog.remember) },
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                value = dialog.remember, enabled = !dialog.busy, role = Role.Checkbox, onValueChange = onToggleRemember,
+            ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -1813,8 +1735,10 @@ private fun ManualNodeDialog(
     val nameFocus = remember { FocusRequester() }
     val originFocus = remember { FocusRequester() }
     val keyFocus = remember { FocusRequester() }
-    XDialog(title = "手填直连", onDismiss = { if (!dialog.busy) onCancel() }) {
+    XDialog(title = if (dialog.existingId == null) "手填直连" else "编辑手填节点", onDismiss = { if (!dialog.busy) onCancel() }) {
         Column {
+            Text(if (dialog.existingId == null) "仅连接经过证书与身份验证的节点" else "请重新输入节点 Key，验证成功后才会更新本机记录。",
+                color = c.secondary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 12.dp))
             Text("名称", style = MaterialTheme.typography.bodySmall, color = c.muted)
             Spacer(Modifier.height(4.dp))
             XTextField(

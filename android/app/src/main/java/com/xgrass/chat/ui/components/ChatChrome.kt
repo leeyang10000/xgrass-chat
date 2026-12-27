@@ -1,15 +1,13 @@
 package com.xgrass.chat.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,7 +17,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,74 +24,76 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.Menu
-import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.VerticalSplit
+import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.SessionInfo
+import com.xgrass.chat.data.TaskCard
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
+import com.xgrass.chat.ui.LocalXFontScale
 import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
 
 enum class StatusTone { Ok, Progress, Warn, Danger, Idle }
-
-data class StatusUi(val label: String, val tone: StatusTone)
-
-fun connectionStatus(session: SessionInfo?, chat: ChatState, locale: String): StatusUi {
-    val en = locale == "en"
-    if (session == null) return StatusUi(if (en) "Not connected" else "未连接", StatusTone.Idle)
-    return when (chat.streamStatus) {
-        "open" -> StatusUi(if (en) "Connected" else "已连接", StatusTone.Ok)
-        "connecting" -> StatusUi(if (en) "Connecting…" else "正在连接…", StatusTone.Progress)
-        "reconnecting" -> StatusUi(if (en) "Reconnecting…" else "重连中…", StatusTone.Progress)
-        "unauthorized" -> StatusUi(if (en) "Credential expired" else "凭据已失效", StatusTone.Danger)
-        "forbidden" -> StatusUi(if (en) "Permission denied" else "权限不足", StatusTone.Danger)
-        "idle" -> StatusUi(if (en) "Idle" else "等待连接", StatusTone.Warn)
-        else -> StatusUi(chat.streamStatus, StatusTone.Warn)
-    }
-}
 
 @Composable
 fun StatusDot(tone: StatusTone, size: Int = 6) {
@@ -109,404 +108,237 @@ fun StatusDot(tone: StatusTone, size: Int = 6) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
 }
 
-/**
- * Floating chat chrome: 44dp round menu key + flexible title pill that opens
- * the connection panel. Space-tight layouts ellipsize the node name first;
- * the menu key never shrinks.
- */
 @Composable
-fun ChatTopBar(
-    session: SessionInfo?,
-    chat: ChatState,
-    scrolledUnder: Boolean = false,
-    onOpenDrawer: () -> Unit,
-    onOpenConnection: () -> Unit,
-) {
+fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit) {
     val c = LocalXColors.current
-    val locale = LocalAppLocale.current
-    val status = connectionStatus(session, chat, locale)
-    val nodeLabel = session?.label?.ifBlank { null } ?: status.label
-    Column(Modifier.fillMaxWidth().background(c.bg)) {
+    val scale = LocalXFontScale.current
+    val en = LocalAppLocale.current == "en"
+    val title = session?.label?.takeIf { it.isNotBlank() } ?: "Xgrass"
+    val (icon, color, status) = when (chat.streamStatus) {
+        "open" -> Triple(Icons.Outlined.Link, c.green, if (en) "Connected" else "已连接")
+        "connecting" -> Triple(Icons.Outlined.MoreHoriz, c.amber, if (en) "Connecting" else "连接中")
+        "reconnecting" -> Triple(Icons.Outlined.Sync, c.amber, if (en) "Reconnecting" else "重连中")
+        "unauthorized" -> Triple(Icons.Outlined.Lock, c.red, if (en) "Auth expired" else "鉴权失效")
+        "forbidden" -> Triple(Icons.Outlined.Block, c.red, if (en) "Access denied" else "权限不足")
+        else -> Triple(Icons.Outlined.WifiOff, c.secondary, if (en) "Disconnected" else "已断开")
+    }
+    val stats = chat.stats
+    var showUsage by rememberSaveable(session?.generation) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().statusBarsPadding()) {
         Row(
-            Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .heightIn(min = UiMetrics.headerHeight.dp)
-                .padding(start = 10.dp, end = 12.dp),
+            Modifier.fillMaxWidth().heightIn(min = UiMetrics.headerHeight.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            XRoundIconButton(
-                icon = Icons.Outlined.Menu,
-                contentDescription = if (locale == "en") "Open navigation" else "打开导航",
-                onClick = onOpenDrawer,
-                visualSize = UiMetrics.headerKey.dp,
-                iconSize = UiMetrics.headerIcon.dp,
-            )
-            Spacer(Modifier.width(6.dp))
-            Box(
-                Modifier
-                    .weight(1f, fill = false)
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .clickable(role = Role.Button, onClick = onOpenConnection)
-                    .semantics {
-                        contentDescription = if (locale == "en") {
-                            "Xgrass, $nodeLabel, ${status.label}. Open connection panel"
-                        } else {
-                            "Xgrass，$nodeLabel，${status.label}。打开连接面板"
-                        }
-                    },
-                contentAlignment = Alignment.CenterStart,
+            Box(Modifier.width(64.dp)) {
+                XInlineIconButton(Icons.Outlined.VerticalSplit, if (en) "Menu" else "菜单", onOpenDrawer,
+                    visualSize = 44.dp, iconSize = 20.dp, tint = c.text, touchSize = 48.dp)
+            }
+            Row(
+                Modifier.weight(1f).clearAndSetSemantics { heading(); contentDescription = "$title, $status" },
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    Modifier
-                        .heightIn(min = UiMetrics.titlePillMinHeight.dp)
-                        .fillMaxWidth()
-                        .background(c.surface, RoundedCornerShape(24.dp))
-                        .border(UiRadius.hairline, c.border, RoundedCornerShape(24.dp))
-                        .padding(horizontal = UiMetrics.titlePillPaddingHorizontal.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f, fill = false)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            BrandMark(16.dp)
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                "Xgrass",
-                                color = c.text,
-                                fontSize = 15.sp,
-                                lineHeight = 20.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusDot(status.tone, size = 6)
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                nodeLabel,
-                                color = if (status.tone == StatusTone.Danger) c.red else c.tertiary,
-                                fontSize = 11.sp,
-                                lineHeight = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                Icon(icon, null, tint = color, modifier = Modifier.size(21.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(title, color = c.text, style = XType.base(minOf(17 * scale, 28f), 1.3f, FontWeight.Medium),
+                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            }
+            Box(Modifier.width(64.dp), contentAlignment = Alignment.CenterEnd) {
+                if (stats.hasData) {
+                    val percent = stats.contextPercent
+                    val label = if (en) "Session usage" else "会话用量"
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { showUsage = true }
+                            .clearAndSetSemantics { contentDescription = if (percent == null) label else "$label, $percent%" },
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End,
+                    ) {
+                        if (percent != null) {
+                            Canvas(Modifier.size(15.dp)) {
+                                val stroke = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
+                                drawCircle(c.borderStrong, style = stroke)
+                                drawArc(if (percent > 85) c.amber else c.blue, -90f, percent * 3.6f, false, style = stroke)
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("$percent%", color = c.secondary, style = XType.base(minOf(12 * scale, 18f), 1.3f, FontWeight.Medium),
+                                maxLines = 1, softWrap = false)
+                        } else {
+                            Icon(Icons.Outlined.BarChart, null, tint = c.text, modifier = Modifier.padding(horizontal = 12.dp).size(20.dp))
                         }
                     }
                 }
             }
         }
-        if (scrolledUnder) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(10.dp)
-                    .background(Brush.verticalGradient(listOf(c.bg, c.bg.copy(alpha = 0f)))),
-            )
-        }
+        Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
     }
+    if (showUsage && stats.hasData) UsageSheet(stats.metrics, stats) { showUsage = false }
 }
 
-/**
- * Modal lightweight left drawer for a connected chat: real current node,
- * account/session entries and the bottom identity bar. No fabricated history.
- */
 @Composable
 fun ChatDrawer(
+    modifier: Modifier,
     open: Boolean,
     container: AppContainer,
     session: SessionInfo?,
     chat: ChatState,
+    onOpen: () -> Unit,
     onDismiss: () -> Unit,
     onOpenConnection: () -> Unit,
     onOpenApps: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenTask: (Int) -> Unit,
+    content: @Composable () -> Unit,
 ) {
     val c = LocalXColors.current
-    val locale = LocalAppLocale.current
-    val status = connectionStatus(session, chat, locale)
-    val account by container.connections.account.collectAsState()
-    val focusRequester = remember { FocusRequester() }
-
-    BackHandler(enabled = open) { onDismiss() }
-    LaunchedEffect(open) {
-        if (open) runCatching { focusRequester.requestFocus() }
-    }
-
-    Box(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = open,
-            enter = fadeIn(),
-            exit = fadeOut(),
-        ) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(c.overlay)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    ),
-            )
-        }
-        AnimatedVisibility(
-            visible = open,
-            enter = slideInHorizontally { -it },
-            exit = slideOutHorizontally { -it },
-        ) {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val windowWidth = maxWidth.value
-                val leftInset = WindowInsets.safeDrawing
-                    .asPaddingValues()
-                    .calculateLeftPadding(LocalLayoutDirection.current)
-                    .value
-                val width = maxOf(0f, UiMetrics.drawerWidth(windowWidth, leftInset)).dp
-                Column(
-                    Modifier
-                        .fillMaxHeight()
-                        .width(width)
-                        .focusRequester(focusRequester)
-                        .focusable()
-                        .background(c.surface, RoundedCornerShape(topEnd = UiRadius.xl, bottomEnd = UiRadius.xl))
-                        .border(
-                            UiRadius.hairline,
-                            c.border,
-                            RoundedCornerShape(topEnd = UiRadius.xl, bottomEnd = UiRadius.xl),
-                        )
-                        .padding(start = leftInset.dp)
-                        .semantics { paneTitle = if (locale == "en") "Navigation drawer" else "导航抽屉" },
-                ) {
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .statusBarsPadding()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            BrandMark(32.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "Xgrass Chat",
-                                    style = XType.title16(),
-                                    color = c.text,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    if (locale == "en") "Connected node" else "当前节点",
-                                    style = XType.caption(),
-                                    color = c.tertiary,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(16.dp))
-                        // Current node summary (real node name + live stream status).
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .background(c.bgSoft, RoundedCornerShape(UiRadius.md))
-                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-                                .padding(12.dp),
-                        ) {
-                            Text(
-                                session?.label?.ifBlank { session.harnessId?.takeLast(8) ?: "" } ?: "—",
-                                color = c.text,
-                                style = XType.base(14f, 1.45f, FontWeight.SemiBold),
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                StatusDot(status.tone, size = 6)
-                                Spacer(Modifier.width(6.dp))
-                                Text(status.label, style = XType.caption(), color = c.tertiary)
-                            }
-                            if (!session?.model.isNullOrBlank()) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    session?.model.orEmpty(),
-                                    style = XType.caption(),
-                                    color = c.secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(12.dp))
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .background(c.bgSoft, RoundedCornerShape(UiRadius.lg))
-                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.lg)),
-                        ) {
-                            DrawerEntry(
-                                icon = Icons.Outlined.Person,
-                                title = if (locale == "en") "Account & devices" else "账号与设备",
-                                subtitle = account.user?.email?.takeIf { it.isNotBlank() }
-                                    ?: if (locale == "en") "Not signed in" else "未登录账号",
-                                onClick = onOpenConnection,
-                            )
-                            XCardRowDivider()
-                            DrawerEntry(
-                                icon = Icons.Outlined.Computer,
-                                title = if (locale == "en") "Connection & node" else "连接与节点管理",
-                                subtitle = if (locale == "en") "LAN, relay, manual key" else "局域网、中继、手填 Key",
-                                onClick = onOpenConnection,
-                            )
-                        }
-                    }
-                    DrawerIdentityBar(
-                        session = session,
-                        status = status,
-                        locale = locale,
-                        onOpenConnection = onOpenConnection,
-                        onOpenApps = onOpenApps,
-                        onOpenSettings = onOpenSettings,
-                    )
+    val en = LocalAppLocale.current == "en"
+    val focusManager = LocalFocusManager.current
+    val progress = animateFloatAsState(if (open) 1f else 0f, spring(dampingRatio = 0.9f, stiffness = 340f), label = "drawer")
+    BackHandler(enabled = open, onBack = onDismiss)
+    BoxWithConstraints(modifier.fillMaxSize().background(c.bg).clipToBounds()) {
+        val safe = WindowInsets.safeDrawing.asPaddingValues()
+        val left = safe.calculateLeftPadding(LocalLayoutDirection.current)
+        val width = UiMetrics.drawerWidth(maxWidth.value, left.value).dp
+        if (open || progress.value > 0f) {
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(open) {
+                if (open) {
+                    focusManager.clearFocus(force = true)
+                    focus.requestFocus()
                 }
             }
+            Column(
+                Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress.value - 1f) * size.width }
+                    .padding(start = left).statusBarsPadding().navigationBarsPadding()
+                    .focusRequester(focus).focusable().semantics { paneTitle = if (en) "Navigation drawer" else "导航抽屉" },
+            ) {
+                val scale = LocalXFontScale.current
+                Text("Xgrass", color = c.text, style = XType.base(26 * scale, 1.25f, FontWeight.SemiBold),
+                    modifier = Modifier.padding(start = 20.dp, top = 6.dp, bottom = 18.dp))
+                Box(Modifier.weight(1f)) {
+                    val tasks = remember(chat.entries) { chat.recentTasks }
+                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        item { DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss) }
+                        item { DrawerEntry(Icons.Outlined.Wifi, if (en) "Connection" else "连接与设备", onOpenConnection) }
+                        item { DrawerEntry(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps) }
+                        item {
+                            Text(if (en) "Recent tasks" else "最近任务", color = c.secondary,
+                                style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
+                                modifier = Modifier.padding(start = 12.dp, top = 20.dp, bottom = 6.dp).semantics { heading() })
+                        }
+                        items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
+                        item {
+                            val loading = chat.loadingHistory || chat.loadingOlder
+                            val more = chat.hasMore && chat.beforeSeq != null
+                            val load = if (more && !loading) Modifier.clickable(role = Role.Button) { container.chatController.loadOlder() } else Modifier
+                            Box(Modifier.fillMaxWidth().then(load).heightIn(min = 48.dp).padding(horizontal = 12.dp),
+                                contentAlignment = if (more || loading) Alignment.Center else Alignment.CenterStart) {
+                                when {
+                                    loading -> CircularProgressIndicator(Modifier.size(20.dp), color = c.secondary, strokeWidth = 2.dp)
+                                    more -> Text(if (en) "Load earlier history" else "加载更早的记录", color = c.blueStrong, style = XType.body(scale))
+                                    tasks.isEmpty() -> Text(if (en) "No tasks yet" else "暂无任务", color = c.secondary, style = XType.body(scale))
+                                }
+                            }
+                            Spacer(Modifier.height(32.dp))
+                        }
+                    }
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(32.dp)
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, c.bg))))
+                }
+                val account by container.connections.account.collectAsState()
+                val email = account.user?.email?.takeIf { it.isNotBlank() }
+                Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onOpenConnection)
+                        .padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(32.dp).background(c.blueSoft, CircleShape), contentAlignment = Alignment.Center) {
+                            if (email == null) BrandMark(22.dp)
+                            else Text(email.take(1).uppercase(), color = c.blue, style = XType.base(13f, 1.3f, FontWeight.SemiBold))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(email ?: session?.label.orEmpty(), color = c.text, style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    XInlineIconButton(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps, tint = c.text, iconSize = 20.dp)
+                    XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.text, iconSize = 20.dp)
+                }
+            }
+        }
+        // Transform the existing layer only: changing its constraints would reflow the transcript.
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            val t = progress.value
+            transformOrigin = TransformOrigin(0f, 0.5f)
+            scaleX = 1f - (1f - UiMetrics.drawerCardScale) * t
+            scaleY = scaleX
+            translationX = width.toPx() * t
+            shadowElevation = 24.dp.toPx() * t
+            shape = RoundedCornerShape((UiMetrics.drawerCardRadius * t).dp)
+            clip = t > 0f
+        }.background(c.bg).then(if (open) Modifier.clearAndSetSemantics {} else Modifier)) { content() }
+        if (open) {
+            Box(Modifier.fillMaxSize().padding(start = width)
+                .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onDismiss)
+                .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" }
+                .drawerSwipe(false, onDismiss))
+        } else {
+            Box(Modifier.padding(top = safe.calculateTopPadding() + UiMetrics.headerHeight.dp)
+                .width(16.dp).fillMaxHeight().drawerSwipe(true, onOpen))
         }
     }
 }
 
+private fun Modifier.drawerSwipe(opening: Boolean, action: () -> Unit) = pointerInput(opening, action) {
+    var start = 0f
+    var distance = 0f
+    detectHorizontalDragGestures(
+        onDragStart = { start = it.x; distance = 0f },
+        onHorizontalDrag = { change, _ -> distance = change.position.x - start },
+        onDragEnd = {
+            val crossed = if (opening) distance > 56.dp.toPx() else distance < -64.dp.toPx()
+            if (crossed) action()
+        },
+    )
+}
+
 @Composable
-private fun DrawerEntry(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    subtitle: String,
-    onClick: () -> Unit,
-) {
+private fun DrawerEntry(icon: ImageVector?, title: String, onClick: () -> Unit) {
     val c = LocalXColors.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(min = 64.dp)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier.size(32.dp).background(c.blueSoft, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(icon, contentDescription = null, tint = c.blue, modifier = Modifier.size(18.dp))
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
+        .background(if (icon == null) c.bgSoft else Color.Transparent).clickable(role = Role.Button, onClick = onClick)
+        .semantics { selected = icon == null }.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+            if (icon == null) BrandMark(26.dp) else Icon(icon, null, tint = c.text, modifier = Modifier.size(20.dp))
         }
         Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = XType.base(15f, 1.4f), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(1.dp))
-            Text(subtitle, style = XType.caption(), color = c.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Spacer(Modifier.width(4.dp))
-        Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(20.dp))
+        Text(title, color = c.text, style = XType.base(16 * LocalXFontScale.current, 1.3f,
+            if (icon == null) FontWeight.Medium else FontWeight.Normal), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
-/**
- * Bottom identity bar from the reference `IdentityBar`: flexible node pill,
- * then apps, then rightmost settings. Visual geometry 44 tall with 8 gaps;
- * touch targets remain 48x48 (2dp visual margin folded into outer padding).
- */
 @Composable
-fun DrawerIdentityBar(
-    session: SessionInfo?,
-    status: StatusUi,
-    locale: String,
-    onOpenConnection: () -> Unit,
-    onOpenApps: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
+private fun DrawerTask(task: TaskCard, onClick: () -> Unit) {
     val c = LocalXColors.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .background(c.surface),
-    ) {
-        Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(
-                    start = (UiMetrics.identityBarStart - 2f).dp,
-                    end = (UiMetrics.identityBarEnd - 2f).dp,
-                    top = (UiMetrics.identityBarTop - 2f).dp,
-                    bottom = (UiMetrics.identityBarBottom - 2f).dp,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Touch 48, visual 44 (44x48 centered; width fill). Visual left
-            // starts at outer 8 + 2 = 10.
-            Box(
-                Modifier
-                    .weight(1f)
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .clickable(role = Role.Button, onClick = onOpenConnection),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .padding(horizontal = 2.dp)
-                        .background(c.bgSoft, RoundedCornerShape(22.dp))
-                        .border(UiRadius.hairline, c.border, RoundedCornerShape(22.dp))
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        Modifier.size(36.dp).background(c.blueSoft, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Outlined.Computer, contentDescription = null, tint = c.blue, modifier = Modifier.size(19.dp))
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            session?.label?.ifBlank { null } ?: if (locale == "en") "Node" else "节点",
-                            color = c.text,
-                            style = XType.base(13f, 1.3f, FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            StatusDot(status.tone, size = 5)
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                status.label,
-                                color = c.tertiary,
-                                style = XType.micro(),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    Icon(Icons.Outlined.ExpandMore, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(18.dp))
-                }
-            }
-            Spacer(Modifier.width(4.dp))
-            XRoundIconButton(
-                icon = Icons.Outlined.Apps,
-                contentDescription = if (locale == "en") "Apps" else "应用",
-                onClick = onOpenApps,
-                visualSize = UiMetrics.identityBarKey.dp,
-                iconSize = 22.dp,
-            )
-            Spacer(Modifier.width(4.dp))
-            XRoundIconButton(
-                icon = Icons.Outlined.Settings,
-                contentDescription = if (locale == "en") "Settings" else "设置",
-                onClick = onOpenSettings,
-                visualSize = UiMetrics.identityBarKey.dp,
-                iconSize = 22.dp,
-            )
+    val en = LocalAppLocale.current == "en"
+    val scale = LocalXFontScale.current
+    val tone = when (task.status) {
+        "completed" -> StatusTone.Ok
+        "failed" -> StatusTone.Danger
+        "pending", "running" -> StatusTone.Progress
+        "waiting_user" -> StatusTone.Warn
+        else -> StatusTone.Idle
+    }
+    val status = if (!en) taskStatusLabel(task.status) else when (task.status) {
+        "waiting_user" -> "Waiting"
+        else -> task.status.replaceFirstChar { it.uppercase() }
+    }
+    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(task.task.ifEmpty { if (en) "Task #${task.taskId}" else "任务 #${task.taskId}" },
+            color = c.text, style = XType.base(15 * scale, 1.3f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            StatusDot(tone)
+            val agent = task.subAgentName.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+            Text("$status  #${task.taskId}$agent", color = c.secondary, style = XType.caption(scale),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

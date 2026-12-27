@@ -130,6 +130,59 @@ class ConnectionControllerTest {
     }
 
     @Test
+    fun startupDoesNotSendAnOldSessionToADifferentServer() {
+        val store = MemorySecureStore()
+        store.setAccount("xs_old", "https://previous.example", """{"id":"usr_1","email":"old@example.com"}""")
+        val controller = controllerWithStore(store)
+        try {
+            assertFalse(controller.account.value.hasSession)
+            assertFalse(controller.account.value.restoring)
+            assertNull(store.getAccountToken())
+            assertEquals(0, server.requestCount)
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun restoredAccountDisplaysCachedUserAndKeepsAnExplicitLocalChoice() {
+        val store = MemorySecureStore()
+        val url = "http://127.0.0.1:${server.port}"
+        val user = """{"id":"usr_1","email":"cached@example.com"}"""
+        store.setAccount("xs_session", url, user)
+        val pending = java.util.concurrent.CountDownLatch(1)
+        useDispatcher { req ->
+            when (req.path) {
+                "/v1/auth/me" -> {
+                    pending.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    json("""{"user":$user}""")
+                }
+                "/v1/keys" -> json("""{"keys":[{"id":"k_1","harness_id":"other","name":"Office","token":"xg_account"}]}""")
+                "/api/meta" -> json(resourceMeta("home"))
+                else -> json("""{"devices":[],"ok":true}""")
+            }
+        }
+        val controller = controllerWithStore(store)
+        try {
+            assertEquals("cached@example.com", controller.account.value.user?.email)
+            assertTrue(controller.account.value.restoring)
+            val outcome = runBlocking { controller.connectManual("Home", url, "xg_local") }
+            assertTrue(outcome is ConnectOutcome.Success)
+            pending.countDown()
+            waitUntil(3000, "expected account refresh") { !controller.account.value.restoring }
+            assertEquals("home", controller.nodeManager.current()?.harnessId)
+            assertEquals("home", store.lastDevice(url, "usr_1"))
+            assertEquals(LastConnection("manual", "home", routeKeyForOrigin(url)), store.lastConnection())
+            assertNull(controller.connection.value.connectingKey)
+            assertNull(controller.account.value.error)
+        } finally {
+            pending.countDown()
+            controller.shutdownForTest()
+            controller.nodeManager.disconnect()
+        }
+    }
+
+    @Test
     fun sameHostPortChangeReusesSavedKeyAndUpdatesVerifiedRoute() {
         val store = MemorySecureStore()
         val oldPort = server.port + 1000

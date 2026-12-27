@@ -1,7 +1,16 @@
 package com.xgrass.chat.data
 
-import com.google.gson.JsonObject
+import android.os.Build
 import com.xgrass.chat.BuildConfig
+import com.xgrass.chat.domain.LocalRestoreTarget
+import com.xgrass.chat.domain.defaultServerUrl
+import com.xgrass.chat.domain.isUnreachable
+import com.xgrass.chat.domain.selectLocalRestore
+import com.xgrass.chat.domain.withoutAssociation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +65,7 @@ data class LanConnectTarget(
     val scheme: String = "https",
     val skipIdentityCheck: Boolean = false,
 ) {
-    val origin: String get() = lanOrigin(host, port, scheme)
+    val origin: String get() = NodeRoute(scheme, host, port).origin
 }
 
 data class LanReauthRequest(
@@ -78,6 +87,7 @@ sealed interface ConnectOutcome {
         val message: String,
         val certificatePem: String? = null,
         val status: Int? = null,
+        val unreachable: Boolean = false,
     ) : ConnectOutcome
     data object Cancelled : ConnectOutcome
 }
@@ -88,14 +98,22 @@ class ConnectionController(
     internal val nodeManager: NodeSessionManager,
     private val previewRepository: PreviewRepository,
     private val lanDiscovery: LanDiscoveryManager? = null,
+    private val notificationPermission: () -> Boolean = { false },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val deviceNotifications = DeviceNotifications(store)
+    internal val notificationState = deviceNotifications.state
     private val _account = MutableStateFlow(AccountState(serverUrl = effectiveServerUrl(), restoring = true))
     val account: StateFlow<AccountState> = _account
     private val _connection = MutableStateFlow(ConnectionUiState())
     val connection: StateFlow<ConnectionUiState> = _connection
     private val _lanReauth = MutableStateFlow<LanReauthRequest?>(null)
     val lanReauth: StateFlow<LanReauthRequest?> = _lanReauth
+    internal class CertificatePrompt(val origin: String, val pem: String) {
+        val decision = CompletableDeferred<Boolean>()
+    }
+    private val _certificatePrompt = MutableStateFlow<CertificatePrompt?>(null)
+    internal val certificatePrompt: StateFlow<CertificatePrompt?> = _certificatePrompt
     private val _manualNodes = MutableStateFlow(store.manualNodes())
     val manualNodes: StateFlow<List<ManualNode>> = _manualNodes
     private val _lanBindings = MutableStateFlow(store.listLanBindings())
@@ -127,13 +145,26 @@ class ConnectionController(
 
     // ---------------------------------------------------------- Server URL
 
+    private fun defaultServer(): String {
+        val emulator = BuildConfig.DEBUG && runCatching {
+            isEmulatorDevice(Build.FINGERPRINT, Build.MODEL, Build.MANUFACTURER, Build.HARDWARE, Build.PRODUCT)
+        }.getOrDefault(false)
+        return defaultServerUrl(BuildConfig.DEFAULT_SERVER_URL, BuildConfig.DEBUG, emulator)
+    }
+
+    private fun normalizeServer(raw: String): String {
+        val parsed = raw.toHttpUrlOrNull()
+        require(parsed != null && parsed.username.isEmpty() && parsed.password.isEmpty()) { "Server 地址无效" }
+        return ServerApi.normalizeBaseUrl(raw, allowHttp = serverAllowHttp(raw))
+    }
+
     fun effectiveServerUrl(): String {
-        val fallback = BuildConfig.DEFAULT_SERVER_URL
+        val fallback = defaultServer()
         if (!BuildConfig.SERVER_OVERRIDE_ALLOWED) return fallback
         val raw = store.getPref("server_url_debug", "").trim()
         if (raw.isEmpty()) return fallback
         return try {
-            ServerApi.normalizeBaseUrl(raw, allowHttp = serverAllowHttp(raw))
+            normalizeServer(raw)
         } catch (_: Throwable) {
             fallback
         }
@@ -143,7 +174,7 @@ class ConnectionController(
     fun setDebugServerOverride(url: String): String? {
         if (!BuildConfig.SERVER_OVERRIDE_ALLOWED) return "正式版固定 Server 地址"
         val normalized = try {
-            ServerApi.normalizeBaseUrl(url.trim(), allowHttp = serverAllowHttp(url.trim()))
+            if (url.isBlank()) defaultServer() else normalizeServer(url.trim())
         } catch (e: Throwable) {
             return e.message ?: "Server 地址无效"
         }
@@ -154,7 +185,7 @@ class ConnectionController(
         invalidateActiveConnectionAttempts()
         disconnectAccountSession("server_url_changed")
         store.clearAccount()
-        store.setPref("server_url_debug", normalized)
+        store.setPref("server_url_debug", if (url.isBlank()) "" else normalized)
         _connection.value = ConnectionUiState()
         _lanReauth.value = null
         _account.value = AccountState(
@@ -180,6 +211,7 @@ class ConnectionController(
         attemptGate.isCurrent(attempt) && isEpoch(epoch)
 
     private fun cancelScheduledJobs() {
+        deviceNotifications.reset()
         restoreJob?.cancel(); restoreJob = null
         keysJob?.cancel(); keysJob = null
         healthJob?.cancel(); healthJob = null
@@ -204,13 +236,14 @@ class ConnectionController(
         val epoch = sessionEpoch.get()
         val url = _account.value.serverUrl.ifBlank { effectiveServerUrl() }
         startPollers(epoch, url, immediateKeys = true)
+        refreshDeviceRegistration()
     }
 
     /** Probe an explicit draft URL or the effective Server URL. Never uses credentials. */
     suspend fun testServer(rawUrl: String? = null): HealthResult = withContext(Dispatchers.IO) {
-        val target = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: effectiveServerUrl()
+        val target = rawUrl?.trim()?.ifEmpty { defaultServer() } ?: effectiveServerUrl()
         val normalized = try {
-            ServerApi.normalizeBaseUrl(target, allowHttp = serverAllowHttp(target))
+            normalizeServer(target)
         } catch (e: Throwable) {
             return@withContext HealthResult(ok = false, error = e.message ?: "Server 地址无效")
         }
@@ -319,125 +352,40 @@ class ConnectionController(
 
     // ------------------------------------------------------------- restore
 
-    private fun restoreAccount() {
-        sessionEpoch.incrementAndGet()
-        val selection = selectionGeneration.incrementAndGet()
-        cancelScheduledJobs()
-        invalidateActiveConnectionAttempts()
-        val epoch = sessionEpoch.get()
-        val token = store.getAccountToken()
-        val url = effectiveServerUrl()
-        if (token.isNullOrBlank()) {
-            _account.value = AccountState(serverUrl = url, restoring = false, hasSession = false)
-            return
-        }
-        _account.value = AccountState(
-            serverUrl = url,
-            restoring = true,
-            hasSession = true,
-            user = null,
-            keys = emptyList(),
-        )
-        restoreJob = scope.launch {
-            try {
-                val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-                val me = withTimeout(15_000) { api.me() }
-                if (!isEpoch(epoch)) return@launch
-                store.setAccount(token, url, toUserJson(me.user))
-                _account.value = _account.value.copy(
-                    user = me.user,
-                    serverUrl = url,
-                    restoring = true,
-                    hasSession = true,
-                    error = null,
-                    notice = null,
-                    keysLoading = true,
-                    keysError = null,
-                )
-                registerDeviceBestEffort(epoch, api)
-                startPollers(epoch, url)
-                val keys = withTimeout(15_000) { api.listKeys() }
-                if (!isEpoch(epoch)) return@launch
-                _account.value = _account.value.copy(
-                    keys = keys,
-                    keysLoading = false,
-                    keysError = null,
-                    restoring = false,
-                    error = null,
-                    notice = null,
-                )
-                fetchDevicesBestEffort(epoch, api)
-                decideAndAutoConnect(epoch, selection, me.user, keys, url)
-            } catch (e: TimeoutCancellationException) {
-                if (isEpoch(epoch)) {
-                    _account.value = _account.value.copy(
-                        restoring = false,
-                        hasSession = true,
-                        keysLoading = false,
-                        error = "检查账号超时，请重试",
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ServerError) {
-                if (!isEpoch(epoch)) return@launch
-                if (e.status == 401) {
-                    expireAccount("登录已过期，请重新登录", epoch)
-                } else {
-                    _account.value = _account.value.copy(
-                        restoring = false,
-                        hasSession = true,
-                        keysLoading = false,
-                        error = if (e.network) "无法连接 Server：${e.message}" else e.message,
-                    )
-                }
-            } catch (e: Throwable) {
-                if (isEpoch(epoch)) {
-                    _account.value = _account.value.copy(
-                        restoring = false,
-                        hasSession = true,
-                        keysLoading = false,
-                        error = e.message ?: "恢复账号失败",
-                    )
-                }
-            }
-        }
-    }
+    fun retryRestore() = restoreAccount()
 
-    /** Retry the startup/restore check (network errors, keys load failure, offline target). */
-    fun retryRestore() {
-        val token = store.getAccountToken()
-        val url = effectiveServerUrl()
-        if (token.isNullOrBlank()) {
-            _account.value = AccountState(serverUrl = url, restoring = false, hasSession = false)
-            return
-        }
-        sessionEpoch.incrementAndGet()
-        val epoch = sessionEpoch.get()
+    private fun restoreAccount() {
+        val epoch = beginAccountAction()
         val selection = selectionGeneration.incrementAndGet()
-        cancelScheduledJobs()
-        invalidateActiveConnectionAttempts()
-        val cachedUser = _account.value.user
-        _account.value = _account.value.copy(
-            serverUrl = url,
-            restoring = cachedUser == null,
-            hasSession = true,
-            error = null,
-            notice = null,
-            keysError = null,
-            keysLoading = true,
-            targetHarnessId = null,
-            targetLabel = null,
+        val url = effectiveServerUrl()
+        val storedUrl = runCatching { normalizeServer(store.getAccountServerUrl()) }.getOrNull()
+        val token = store.getAccountToken()?.takeIf { it.isNotBlank() && storedUrl == url }
+        if (token == null && !store.getAccountToken().isNullOrBlank()) store.clearAccount()
+        val cached = token?.let { Json.parseObject(store.getAccountUserJson()) }?.let {
+            if (it.str("id").isBlank() || it.str("email").isBlank()) null
+            else ServerUser(it.str("id"), it.str("email"), it.str("created_at"), it.str("role", "user"))
+        }
+        val local = localTarget(url, cached, token != null)
+        _connection.value = ConnectionUiState()
+        _account.value = AccountState(
+            serverUrl = url, restoring = token != null || local != null, hasSession = token != null,
+            user = cached, keysLoading = token != null,
+            keys = if (cached != null && cached.id == _account.value.user?.id) _account.value.keys else emptyList(),
         )
+        if (token == null && local == null) return
         restoreJob = scope.launch {
             try {
-                val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-                val user = cachedUser ?: withTimeout(15_000) { api.me() }.user.also { restored ->
-                    if (!isEpoch(epoch)) return@launch
-                    store.setAccount(token, url, toUserJson(restored))
-                    _account.value = _account.value.copy(user = restored, serverUrl = url)
-                }
+                if (local != null) restoreLocal(local, epoch, selection)
                 if (!isEpoch(epoch)) return@launch
+                if (token == null) {
+                    _account.update { it.copy(restoring = false) }
+                    return@launch
+                }
+                val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
+                val user = withTimeout(15_000) { api.me() }.user
+                if (!isEpoch(epoch)) return@launch
+                store.setAccount(token, url, toUserJson(user))
+                _account.update { it.copy(user = user, serverUrl = url) }
                 registerDeviceBestEffort(epoch, api)
                 startPollers(epoch, url)
                 val keys = withTimeout(15_000) { api.listKeys() }
@@ -486,6 +434,109 @@ class ConnectionController(
         }
     }
 
+    private fun localTarget(url: String, user: ServerUser?, hasAccount: Boolean): LocalRestoreTarget? {
+        if (nodeManager.current() != null) return null
+        return selectLocalRestore(store.lastConnection(), store.listLanBindings(), hasAccount,
+            user?.let { store.lastDevice(url, it.id) })
+    }
+
+    fun cancelPendingSelection() {
+        selectionGeneration.incrementAndGet()
+        invalidateActiveConnectionAttempts()
+        _connection.update { it.copy(connectingKey = null, connectingLabel = null) }
+    }
+
+    private fun rememberConnection(last: LastConnection, attempt: Long, epoch: Long) {
+        synchronized(nodeManager) {
+            if (!isAttemptCurrent(attempt, epoch) || nodeManager.current()?.harnessId != last.harnessId) return
+            store.setLastConnection(last)
+            val account = _account.value
+            account.user?.let { store.setLastDevice(account.serverUrl, it.id, last.harnessId) }
+        }
+    }
+
+    private suspend fun restoreLocal(target: LocalRestoreTarget, epoch: Long, selection: Long) {
+        val binding = target.binding
+        val id = binding.harnessId
+        val attempt = synchronized(nodeManager) {
+            if (!isEpoch(epoch) || nodeManager.current() != null || !selectionGeneration.compareAndSet(selection, selection + 1)) return
+            attemptGate.begin()
+        }
+        val owner = "restore-$attempt"
+        fun current() = isAttemptCurrent(attempt, epoch) && nodeManager.current() == null
+        fun fail(message: String) {
+            if (current()) _connection.value = ConnectionUiState(error = message)
+        }
+        fun conflict() = lanDiscovery?.state?.value?.rows?.any { it.harnessId == id && it.conflict } == true
+        suspend fun tryRoute(route: NodeRoute): Boolean {
+            if (!current()) return true
+            if (conflict()) {
+                fail("同一节点 ID 出现在不同主机，已停止自动连接")
+                return true
+            }
+            val token = binding.token ?: return true
+            val outcome = if (target.manual) {
+                connectManualInternal(binding.name, route.manualOrigin, token, route.key(), true, attempt, epoch,
+                    expectedBinding = binding, saved = true)
+            } else {
+                performLanConnect(LanConnectTarget(id, binding.name, route.host, route.port, scheme = route.scheme),
+                    token, remember = true, saveBinding = true, existingBinding = binding,
+                    attempt = attempt, epoch = epoch, autoReuseSavedKey = true)
+            }
+            when (outcome) {
+                is ConnectOutcome.Error -> {
+                    if (outcome.unreachable) return false
+                    fail(outcome.message)
+                }
+                is ConnectOutcome.NeedKey -> fail(outcome.message ?: "需要重新输入 API Key")
+                is ConnectOutcome.Success -> if (isAttemptCurrent(attempt, epoch)) _connection.value = ConnectionUiState()
+                ConnectOutcome.Cancelled -> Unit
+            }
+            return true
+        }
+        try {
+            val label = binding.name.ifBlank { "上次的节点" }
+            _connection.value = ConnectionUiState(id, "正在连接 $label…")
+            if (!target.manual) lanDiscovery?.start(owner)
+            if (!binding.isUsableCredential) {
+                if (!target.manual && binding.hasTrustedIdentityFor(binding.host) && binding.scheme == "https" && current()) {
+                    _lanReauth.value = LanReauthRequest(id, label, binding.host, binding.port,
+                        "需要重新输入局域网 API Key", false, true, binding.certPem, binding.scheme)
+                }
+                fail("请重新输入「$label」的 API Key")
+                return
+            }
+            val routes = target.routes()
+            for (route in routes) if (tryRoute(route)) return
+            if (!target.manual && lanDiscovery != null) {
+                val deadline = System.nanoTime() + 4_000_000_000L
+                while (current() && System.nanoTime() < deadline) {
+                    val state = lanDiscovery.state.value
+                    if (conflict()) return fail("同一节点 ID 出现在不同主机，已停止自动连接")
+                    if (state.permissionDenied && !state.emulatorNetwork) break
+                    val live = state.rows.firstOrNull { it.harnessId == id && it.present && !it.skipIdentityCheck }
+                    if (live != null) {
+                        if (live.scheme != "https" || !binding.canReuseKeyOn(live.host, binding.certPem)) {
+                            return fail("主机或信任关系已变化，请重新确认并输入 API Key")
+                        }
+                        val route = NodeRoute(live.scheme, live.host, live.port)
+                        if (routes.none { it.sameEndpoint(route) } && tryRoute(route)) return
+                        break
+                    }
+                    delay(150)
+                }
+            }
+            fail(if (routes.isEmpty()) "请在其他连接方式中重新验证「$label」" else "无法连上「$label」，请检查节点地址与网络后重试")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            fail(e.message ?: "恢复节点失败，请重试")
+        } finally {
+            if (!target.manual) lanDiscovery?.stop(owner)
+            if (isAttemptCurrent(attempt, epoch)) _connection.update { it.copy(connectingKey = null, connectingLabel = null) }
+        }
+    }
+
     private fun toUserJson(user: ServerUser): String = Json.obj(
         "id" to user.id, "email" to user.email, "created_at" to user.createdAt, "role" to user.role,
     ).toString()
@@ -522,6 +573,8 @@ class ConnectionController(
         val epoch = sessionEpoch.incrementAndGet()
         cancelScheduledJobs()
         invalidateActiveConnectionAttempts()
+        _connection.value = ConnectionUiState()
+        _account.update { it.copy(restoring = false) }
         return epoch
     }
 
@@ -555,6 +608,7 @@ class ConnectionController(
             message = "登录超时，请重试"
             _account.value = _account.value.copy(busy = false, error = message)
         } catch (e: CancellationException) {
+            if (isEpoch(epoch)) _account.update { it.copy(busy = false, restoring = false) }
             throw e
         } catch (e: Throwable) {
             if (!isEpoch(epoch)) return@withContext null
@@ -594,6 +648,7 @@ class ConnectionController(
             message = "注册超时，请重试"
             _account.value = _account.value.copy(busy = false, error = message)
         } catch (e: CancellationException) {
+            if (isEpoch(epoch)) _account.update { it.copy(busy = false, restoring = false) }
             throw e
         } catch (e: Throwable) {
             if (!isEpoch(epoch)) return@withContext null
@@ -611,6 +666,8 @@ class ConnectionController(
         user: ServerUser,
     ) {
         try {
+            localTarget(url, user, true)?.let { restoreLocal(it, epoch, selection) }
+            if (!isEpoch(epoch)) return
             val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
             val keys = withTimeout(15_000) { api.listKeys() }
             if (!isEpoch(epoch)) return
@@ -654,7 +711,7 @@ class ConnectionController(
         }
     }
 
-    private fun decideAndAutoConnect(
+    private suspend fun decideAndAutoConnect(
         epoch: Long,
         selection: Long,
         user: ServerUser,
@@ -664,9 +721,9 @@ class ConnectionController(
         if (!isEpoch(epoch)) return
         // The user already chose another connection (direct/device) while the
         // keys request was in flight: update keys only, never auto-connect.
-        if (selectionGeneration.get() != selection) return
+        if (selectionGeneration.get() != selection || nodeManager.current() != null) return
         val last = store.lastDevice(url, user.id)
-        when (val decision = AccountDeviceSelector.decide(keys, last)) {
+        when (val decision = AccountDeviceSelector.decide(AccountDeviceSelector.dedupe(keys), last)) {
             is AccountDeviceDecision.Connect -> {
                 _account.value = _account.value.copy(
                     lastDeviceId = last,
@@ -674,9 +731,18 @@ class ConnectionController(
                     targetHarnessId = null,
                     targetLabel = null,
                 )
-                startClaimedConnect(epoch, url, user, decision.key, manualOrigin = null, auto = true)
+                synchronized(nodeManager) {
+                    if (isEpoch(epoch) && selectionGeneration.get() == selection && nodeManager.current() == null) {
+                        startClaimedConnect(epoch, url, user, decision.key, manualOrigin = null, auto = true)
+                    }
+                }
             }
             is AccountDeviceDecision.HistoryMissing -> {
+                val local = selectLocalRestore(null, store.listLanBindings(), true, decision.harnessId)
+                if (local != null && local.routes().isNotEmpty()) {
+                    restoreLocal(local, epoch, selection)
+                    return
+                }
                 val tail = if (decision.harnessId.length > 6) decision.harnessId.takeLast(6) else decision.harnessId
                 _account.value = _account.value.copy(
                     lastDeviceId = last,
@@ -705,10 +771,11 @@ class ConnectionController(
     }
 
     private fun setBusy(busy: Boolean): Boolean {
-        val current = _account.value
-        if (busy && current.busy) return false
-        _account.value = current.copy(busy = busy, error = if (busy) null else current.error)
-        return true
+        while (true) {
+            val current = _account.value
+            if (busy && current.busy) return false
+            if (_account.compareAndSet(current, current.copy(busy = busy, error = if (busy) null else current.error))) return true
+        }
     }
 
     private fun describeServerError(e: Throwable): String = when (e) {
@@ -743,7 +810,8 @@ class ConnectionController(
         _lanReauth.value = null
         _connection.value = ConnectionUiState()
         store.clearAccount()
-        _account.value = AccountState(serverUrl = effectiveServerUrl(), restoring = false, hasSession = false)
+        _account.value = AccountState(serverUrl = effectiveServerUrl(), restoring = false, hasSession = false,
+            notice = "已退出 Server 账号；独立局域网与手填直连不受影响")
         if (!token.isNullOrBlank()) {
             val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
             runCatching {
@@ -833,9 +901,9 @@ class ConnectionController(
         if (apiKey.trim().isEmpty()) return@withContext "请输入节点 API Key"
         try {
             val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-            withTimeout(15_000) { api.claimKey(apiKey) }
+            withTimeout(15_000) { api.claimKey(apiKey.trim()) }
             if (!isEpoch(epoch)) return@withContext "登录状态已变更"
-            refreshKeys()
+            if (nodeManager.current() == null) retryRestore() else refreshKeys()
             null
         } catch (e: TimeoutCancellationException) {
             "认领超时，请重试"
@@ -887,14 +955,26 @@ class ConnectionController(
 
     private fun registerDeviceBestEffort(epoch: Long, api: ServerApi) {
         scope.launch {
-            if (!isEpoch(epoch)) return@launch
-            runCatching {
-                val provider = store.getPref("push_provider", "none").ifEmpty { "none" }
-                val pushToken = store.getPref("push_token", "").ifEmpty { null }
-                val finalProvider = if (provider == "fcm" && pushToken == null) "none" else provider
-                api.registerDevice(store.deviceId(), finalProvider, pushToken)
-            }
+            deviceNotifications.register(api, notificationPermission()) { isEpoch(epoch) }
         }
+    }
+
+    private fun notificationApi(): ServerApi? {
+        val account = _account.value
+        if (!account.hasSession || account.serverUrl != store.getAccountServerUrl()) return null
+        val token = store.getAccountToken()?.takeIf { it.isNotBlank() } ?: return null
+        return serverApi(token, account.serverUrl)
+    }
+
+    fun refreshDeviceRegistration() {
+        val epoch = sessionEpoch.get()
+        if (!notificationState.value.busy) notificationApi()?.let { registerDeviceBestEffort(epoch, it) }
+    }
+
+    fun setDeviceNotification(kind: String, enabled: Boolean) {
+        val epoch = sessionEpoch.get()
+        val api = notificationApi()
+        scope.launch { deviceNotifications.setEnabled(kind, enabled, api) { isEpoch(epoch) } }
     }
 
     private fun fetchDevicesBestEffort(epoch: Long, api: ServerApi) {
@@ -934,7 +1014,8 @@ class ConnectionController(
                     is ConnectOutcome.Success -> {
                         val accepted = nodeManager.current()
                         if (!isAttemptCurrent(attempt, epoch) || accepted == null) return@launch
-                        runCatching { store.setLastDevice(url, user.id, key.harnessId) }
+                        if (_account.value.serverUrl != url || _account.value.user?.id != user.id) return@launch
+                        rememberConnection(LastConnection("claimed", key.harnessId), attempt, epoch)
                         _account.value = _account.value.copy(
                             lastDeviceId = key.harnessId,
                             error = null,
@@ -1005,15 +1086,17 @@ class ConnectionController(
 
     private suspend fun connectClaimedAuto(key: ClaimedKey, attempt: Long, epoch: Long): ConnectOutcome {
         // Account selection shares the same discovery session (LAN priority).
-        lanDiscovery?.start("account", foreground = false)
+        val owner = "account-$attempt"
+        lanDiscovery?.start(owner, foreground = false)
         try {
-            val deadline = System.currentTimeMillis() + 2600
+            updateConnection { it.copy(connectingLabel = "正在发现局域网节点…") }
+            val deadline = System.nanoTime() + 2_600_000_000L
             var candidate: LanRow? = null
-            while (System.currentTimeMillis() < deadline) {
+            while (lanDiscovery != null && System.nanoTime() < deadline) {
                 if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
-                val state = lanDiscovery?.state?.value ?: LanDiscoveryState()
+                val state = lanDiscovery.state.value
                 val rows = state.rows
-                val row = rows.firstOrNull { it.harnessId == key.harnessId && it.present && !it.conflict }
+                val row = rows.firstOrNull { it.harnessId == key.harnessId && it.present && !it.conflict && !it.skipIdentityCheck && it.scheme == "https" }
                 if (row != null) {
                     candidate = row
                     break
@@ -1021,7 +1104,7 @@ class ConnectionController(
                 val hasConflict = rows.any { it.harnessId == key.harnessId && it.conflict }
                 if (hasConflict) break
                 if (state.permissionDenied && !state.emulatorNetwork) break
-                if (!state.networkAvailable) break
+                if (state.started && !state.starting && !state.networkAvailable) break
                 delay(150)
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
@@ -1037,15 +1120,10 @@ class ConnectionController(
                     key, candidate.origin, "局域网", attempt, epoch,
                     expectedHarnessId = key.harnessId, pinnedCertPem = trusted,
                 )
-                if (outcome is ConnectOutcome.Success) return outcome
-                if (outcome is ConnectOutcome.Error && (outcome.status != null || outcome.message.contains("证书") ||
-                        outcome.message.contains("身份") || outcome.message.contains("协议") || outcome.message.contains("HTTPS"))) {
-                    return outcome // terminal: never silently fall back after auth/cert/identity/protocol failure
-                }
-                // Only unreachable/network candidates advance to native relay.
+                if (outcome !is ConnectOutcome.Error || !outcome.unreachable) return outcome
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
-            if (key.relayEndpoint.isNullOrBlank()) {
+            if (key.relayStatus != "ready" || key.relayEndpoint.isNullOrBlank()) {
                 val permissionDenied = lanDiscovery?.state?.value?.permissionDenied == true &&
                     lanDiscovery?.state?.value?.emulatorNetwork != true
                 val reason = when {
@@ -1065,7 +1143,7 @@ class ConnectionController(
                 expectedHarnessId = key.harnessId, pinnedCertPem = null, trustedRelay = true,
             )
         } finally {
-            lanDiscovery?.stop("account")
+            lanDiscovery?.stop(owner)
         }
     }
 
@@ -1091,19 +1169,24 @@ class ConnectionController(
             return ConnectOutcome.Error(e.message ?: "节点地址无效")
         }
         val isHttps = origin.startsWith("https://")
-        val tls = HarnessApi.verifyTls(
-            origin, pinnedCertPem,
-            allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(origin),
-            phase = RequestPhase.TLS,
-        )
+        var tls = HarnessApi.verifyTls(origin, pinnedCertPem, allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(origin))
+        val failure = tls.exceptionOrNull() as? HarnessError
+        if (!trustedRelay && failure?.certificate == true && !failure.certificatePem.isNullOrBlank()) {
+            if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            val prompt = CertificatePrompt(origin, failure.certificatePem)
+            _certificatePrompt.value = prompt
+            val confirmed = try { prompt.decision.await() } finally { _certificatePrompt.compareAndSet(prompt, null) }
+            if (!confirmed || !isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            tls = HarnessApi.verifyTls(origin, prompt.pem)
+            if (tls.isSuccess && isAttemptCurrent(attempt, epoch)) trustCertificate(origin, prompt.pem)
+        }
         val verifiedCert = tls.getOrNull()
-        tls.exceptionOrNull()?.let { failure ->
-            val he = failure as? HarnessError
-            return ConnectOutcome.Error(
-                if (he?.certificate == true) "节点 TLS 证书不受信任：${he.message}" else (he?.message ?: "TLS 验证失败"),
-                certificatePem = he?.certificatePem,
-                status = null,
-            )
+        tls.exceptionOrNull()?.let { error ->
+            val he = error as? HarnessError
+            return ConnectOutcome.Error(he?.message ?: "TLS 验证失败", unreachable = he?.isUnreachable() == true)
+        }
+        if (label == "局域网" && lanDiscovery?.state?.value?.rows?.any { it.harnessId == key.harnessId && it.conflict } == true) {
+            return ConnectOutcome.Error("同一节点 ID 出现在不同主机，已停止连接")
         }
         if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
         if (isHttps && verifiedCert.isNullOrBlank()) {
@@ -1119,7 +1202,10 @@ class ConnectionController(
             )
         } catch (e: HarnessError) {
             relayAccess?.disconnect()
-            return ConnectOutcome.Error(e.message ?: "连接失败", status = e.status)
+            return ConnectOutcome.Error(e.message ?: "连接失败", status = e.status, unreachable = e.isUnreachable())
+        } catch (e: Throwable) {
+            relayAccess?.disconnect()
+            throw e
         }
         val sessionSource = if (trustedRelay) "relay" else if (label == "手填地址") "account-manual" else "account-lan"
         val session = nodeManager.switchToIfCurrent(
@@ -1187,7 +1273,13 @@ class ConnectionController(
         val epoch = sessionEpoch.get()
         selectionGeneration.incrementAndGet()
         val attempt = beginConnectionAttempt()
-        connectManualInternal(name, originRaw, token, existingId, persist, attempt, epoch)
+        val editing = existingId?.let { id -> store.listLanBindings().firstOrNull { binding ->
+            binding.allRoutes().any { it.manual && it.key() == id }
+        } }
+        if (existingId != null && editing == null && store.manualNodes().none { it.id == existingId }) {
+            return@withContext ConnectOutcome.Error("手填节点已删除，请重新添加")
+        }
+        connectManualInternal(name, originRaw, token, existingId, persist, attempt, epoch, expectedBinding = editing)
     }
 
     private suspend fun connectManualInternal(
@@ -1198,9 +1290,11 @@ class ConnectionController(
         persist: Boolean,
         attempt: Long,
         epoch: Long,
+        expectedBinding: LanBinding? = null,
+        saved: Boolean = false,
     ): ConnectOutcome {
         if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
-        NodeDiag.logConnect(attempt, epoch, null, "manual", existingId, "begin", if (persist) "persist" else "once")
+        NodeDiag.logConnect(attempt, epoch, null, "manual", expectedBinding?.harnessId, "begin", if (persist) "persist" else "once")
         val tokenTrim = token.trim()
         if (tokenTrim.isEmpty()) return ConnectOutcome.Error("需要节点 API Key")
         val origin = try {
@@ -1215,14 +1309,25 @@ class ConnectionController(
         val scheme = parsed.scheme
         val isHttps = scheme == "https"
         val legacyManual = existingId?.let { id -> store.manualNodes().firstOrNull { it.id == id } }
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty() || parsed.query != null || parsed.fragment != null) {
+            return ConnectOutcome.Error("节点地址不能包含账号、密码、查询参数或片段")
+        }
         val originKey = routeKeyForOrigin(origin)
+        val manualPath = parsed.encodedPath.trimEnd('/')
         val routeOwner = store.listLanBindings().firstOrNull { binding ->
             binding.allRoutes().any { it.key() == originKey }
         }
-        // Reusing a saved key always prefers the binding's pinned certificate;
-        // a new address cache never overrides it.
+        val expected = expectedBinding ?: routeOwner
+        if (expectedBinding != null && store.lanBinding(expectedBinding.harnessId) != expectedBinding) {
+            return ConnectOutcome.Error("设备绑定已变化，请重试")
+        }
+        if (saved && expectedBinding != null && (!isHttps || !expectedBinding.canReuseKeyOn(host, expectedBinding.certPem) ||
+                expectedBinding.allRoutes().none { it.manual && it.key() == originKey && it.manualPath == manualPath })) {
+            return ConnectOutcome.Error("请编辑手填节点，重新确认地址并输入 API Key")
+        }
         val pinned = when {
-            routeOwner != null && routeOwner.hasTrustedIdentityFor(host) -> routeOwner.certPem
+            !saved && explicitTrust[origin] != null && explicitTrust[origin] == store.trustedCert(origin) -> explicitTrust[origin]
+            expected != null && expected.hasTrustedIdentityFor(host) -> expected.certPem
             else -> store.trustedCert(origin)
         }
         val allowHttp = BuildConfig.DEBUG && isLoopback(origin)
@@ -1231,9 +1336,9 @@ class ConnectionController(
         tls.exceptionOrNull()?.let { failure ->
             val he = failure as? HarnessError
             return ConnectOutcome.Error(
-                he?.message ?: "TLS 验证失败",
-                certificatePem = he?.certificatePem,
-                status = null,
+                if (saved && he?.certificate == true) "节点证书已变化，请编辑手填节点并重新输入 API Key" else he?.message ?: "TLS 验证失败",
+                certificatePem = if (saved) null else he?.certificatePem,
+                unreachable = he?.isUnreachable() == true,
             )
         }
         if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
@@ -1241,17 +1346,27 @@ class ConnectionController(
             return ConnectOutcome.Error("TLS 验证未取得对端证书，已取消连接")
         }
         val certToPin = if (isHttps) verifiedCert else null
+        if (saved && expectedBinding != null && !expectedBinding.canReuseKeyOn(host, certToPin)) {
+            return ConnectOutcome.Error("节点证书已变化，请编辑手填节点并重新输入 API Key")
+        }
         val meta = try {
             HarnessApi.probeNodeMeta(
-                origin, tokenTrim, null, certToPin,
+                origin, tokenTrim, expected?.harnessId ?: legacyManual?.harnessId, certToPin,
                 allowLoopbackHttp = allowHttp,
             )
         } catch (e: HarnessError) {
+            if (e.isNodeAuthRejected && saved && expectedBinding != null && isAttemptCurrent(attempt, epoch)) {
+                store.markLanBindingInvalid(expectedBinding.harnessId, tokenTrim, expectedBinding.credentialVersion)
+                refreshBindings()
+            }
             return manualConnectErrorOutcome(e)
         }
+        currentCoroutineContext().ensureActive()
         if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
         val existing = store.lanBinding(meta.harnessId)
-        if (existing != null && existing.isUsableCredential &&
+        if (expectedBinding != null && existing != expectedBinding) return ConnectOutcome.Cancelled
+        val editing = expectedBinding != null && !saved
+        if (existing != null && existing.isUsableCredential && (!editing || existing.allRoutes().any { it.lan }) &&
             !existing.token.isNullOrBlank() && existing.token != tokenTrim
         ) {
             // Different key for the same harness id: keep the original binding until the
@@ -1259,13 +1374,17 @@ class ConnectionController(
             return ConnectOutcome.Error("该设备已保存其他 API Key，请在设备列表使用「更换 Key」明确替换")
         }
         val label = name.trim().ifEmpty { origin.removePrefix("https://").removePrefix("http://") }
-        val displayName = existing?.name?.takeIf { it.isNotBlank() } ?: label
+        val displayName = if (editing) label else existing?.name?.takeIf { it.isNotBlank() } ?: label
         val merged = if (existing != null) {
-            existing.withVerifiedRoute(
+            val updated = existing.withVerifiedRoute(
                 scheme = scheme, host = host, port = port,
                 verifiedCertPem = certToPin.orEmpty(), displayName = displayName,
-                newToken = tokenTrim, asManualRoute = true,
-            )
+                newToken = tokenTrim, asManualRoute = true, manualPath = manualPath,
+                bumpCredentialVersion = editing,
+            ).copy(name = displayName)
+            if (editing && existingId != null && existingId != originKey) {
+                updated.withoutAssociation(existingId) ?: return ConnectOutcome.Cancelled
+            } else updated
         } else {
             LanBinding(
                 harnessId = meta.harnessId,
@@ -1278,7 +1397,7 @@ class ConnectionController(
                 scheme = scheme,
                 credentialVersion = 1,
                 certHost = host,
-                routes = listOf(NodeRoute(scheme, host, port, manual = true)),
+                routes = listOf(NodeRoute(scheme, host, port, manual = true, manualPath = manualPath)),
             ).normalized()
         }
         val shouldPersist = persist || legacyManual != null
@@ -1292,7 +1411,7 @@ class ConnectionController(
             source = "manual",
             meta = meta,
             trustedCertPem = certToPin,
-            tier = existingId,
+            tier = originKey,
             bindingHarnessId = meta.harnessId,
             credentialVersion = merged.credentialVersion,
             guard = {
@@ -1332,9 +1451,9 @@ class ConnectionController(
                     return ConnectOutcome.Error("保存期间设备绑定已变化，请重试")
                 }
                 notice = "本次已连接，未能记住"
-            } else if (legacyManual != null) {
-                // New record is durable; now remove the legacy manual copy (idempotent).
-                runCatching {
+            } else {
+                rememberConnection(LastConnection("manual", meta.harnessId, originKey), attempt, epoch)
+                if (legacyManual != null) runCatching {
                     store.saveManualNodes(store.manualNodes().filterNot { it.id == legacyManual.id })
                 }
             }
@@ -1354,7 +1473,7 @@ class ConnectionController(
         e.status == 503 || e.code == "auth_unavailable" ->
             ConnectOutcome.Error("节点认证服务暂不可用（${e.status ?: 503}），请稍后重试", status = e.status)
         e.code == "identity_mismatch" -> ConnectOutcome.Error(e.message ?: "节点身份不匹配")
-        else -> ConnectOutcome.Error(e.message ?: "连接失败", status = e.status)
+        else -> ConnectOutcome.Error(e.message ?: "连接失败", status = e.status, unreachable = e.isUnreachable())
     }
 
     private fun bindingPreconditionHolds(
@@ -1377,9 +1496,15 @@ class ConnectionController(
         _connection.value = ConnectionUiState(connectingKey = node.id, connectingLabel = "连接中")
         val job = scope.launch {
             try {
-                val outcome = connectManualInternal(
-                    node.name, node.origin, node.token, existingId = node.id, persist = false, attempt = attempt, epoch = epoch,
-                )
+                val binding = node.harnessId?.let { store.lanBinding(it) }
+                val outcome = when {
+                    binding != null && !binding.isUsableCredential -> ConnectOutcome.Error("请编辑该节点并重新输入 API Key")
+                    binding == null && store.manualNodes().none { it == node } -> ConnectOutcome.Error("手填节点已删除")
+                    else -> connectManualInternal(
+                        node.name, node.origin, binding?.token ?: node.token, existingId = node.id,
+                        persist = true, attempt = attempt, epoch = epoch, expectedBinding = binding, saved = true,
+                    )
+                }
                 if (!isAttemptCurrent(attempt, epoch)) return@launch
                 when (outcome) {
                     is ConnectOutcome.Success -> updateConnection { ConnectionUiState(notice = "已连接 ${node.name}") }
@@ -1389,6 +1514,10 @@ class ConnectionController(
                     is ConnectOutcome.NeedKey -> updateConnection { ConnectionUiState(error = outcome.message ?: "需要节点 Key") }
                     ConnectOutcome.Cancelled -> updateConnection { ConnectionUiState() }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAttemptCurrent(attempt, epoch)) _connection.value = ConnectionUiState(error = e.message ?: "连接失败")
             } finally {
                 val self = coroutineContext[Job]
                 if (self != null) connectJobs.remove(node.id, self)
@@ -1398,13 +1527,43 @@ class ConnectionController(
     }
 
     suspend fun forgetManualNode(node: ManualNode): Boolean = withContext(Dispatchers.IO) {
-        val current = nodeManager.current()
-        if (current != null && current.source == "manual" && current.tier == node.id) {
+        val binding = node.harnessId?.let { store.lanBinding(it) }
+        if (binding != null) return@withContext forgetAssociation(binding, node.id)
+        cancelPendingSelection()
+        val next = store.manualNodes().filterNot { it.id == node.id }
+        val saved = store.saveManualNodes(next)
+        if (saved && nodeManager.current()?.let { it.source == "manual" && it.tier == node.id } == true) {
             nodeManager.disconnect()
             previewRepository.onSessionReset()
         }
-        val next = store.manualNodes().filterNot { it.id == node.id }
-        runCatching { store.saveManualNodes(next) }.isSuccess.also { refreshManualNodes() }
+        refreshManualNodes()
+        saved
+    }
+
+    internal fun forgetLanAssociation(binding: LanBinding) = forgetAssociation(binding, null)
+
+    private fun forgetAssociation(binding: LanBinding, manualId: String?): Boolean {
+        cancelPendingSelection()
+        if (store.lanBinding(binding.harnessId) != binding) return false
+        val next = binding.withoutAssociation(manualId)
+        val saved = if (next == null) store.forgetLanBinding(binding.harnessId)
+            else store.saveLanBindingIfCurrent(next, binding.token, binding.credentialVersion, mustExist = true)
+        if (!saved) return false
+        val source = if (manualId == null) "lan" else "manual"
+        val last = store.lastConnection()
+        if (last?.source == source && last.harnessId == binding.harnessId && last.manualId == manualId) {
+            store.setLastConnection(null)
+        }
+        val current = nodeManager.current()
+        if (current?.source == source && current.harnessId == binding.harnessId &&
+            (manualId == null || routeKeyForOrigin(current.origin) == manualId)) {
+            nodeManager.disconnect()
+            previewRepository.onSessionReset()
+        }
+        if (manualId == null && _lanReauth.value?.harnessId == binding.harnessId) clearLanReauth()
+        refreshBindings()
+        refreshManualNodes()
+        return true
     }
 
     // -------------------------------------------------------------- LAN group
@@ -1496,6 +1655,12 @@ class ConnectionController(
             val port = parsed.port
             val scheme = parsed.scheme
             val isHttps = scheme == "https"
+            if (target.harnessId.isBlank() || (target.skipIdentityCheck &&
+                    !(BuildConfig.DEBUG && allowHttp && target.harnessId == EMULATOR_HOST_HARNESS_ID && !autoReuseSavedKey))) {
+                return ConnectOutcome.Error("节点身份无效")
+            }
+            fun conflict() = lanDiscovery?.state?.value?.rows?.any { it.harnessId == target.harnessId && it.conflict } == true
+            if (conflict()) return ConnectOutcome.Error("节点身份冲突，已停止连接")
             val bindingAtStart = existingBinding
             val sameTrustedHost = bindingAtStart != null && bindingAtStart.hasTrustedIdentityFor(host)
             val confirmedCache = store.trustedCert(origin)
@@ -1504,7 +1669,7 @@ class ConnectionController(
                 autoReuseSavedKey -> {
                     // Automatic reuse only on the bound host with the binding's own
                     // certificate; another origin's cached cert can never override it.
-                    if (!sameTrustedHost) {
+                    if (!sameTrustedHost || !bindingAtStart.host.equals(host, true) || bindingAtStart.scheme != scheme) {
                         return ConnectOutcome.NeedKey("主机或信任关系已变化，请先确认信任并重新输入 API Key")
                     }
                     bindingAtStart.certPem
@@ -1545,9 +1710,14 @@ class ConnectionController(
                 return ConnectOutcome.Error(
                     if (he?.certificate == true) "节点 TLS 证书不受信任：${he.message}" else (he?.message ?: "TLS 验证失败"),
                     certificatePem = he?.certificatePem,
+                    unreachable = he?.isUnreachable() == true,
                 )
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            if (conflict()) return ConnectOutcome.Error("节点身份冲突，已停止连接")
+            if (autoReuseSavedKey && isHttps && bindingAtStart?.canReuseKeyOn(host, verifiedCert) != true) {
+                return ConnectOutcome.NeedKey("节点证书已变化，请重新确认并输入 API Key", verifiedCert)
+            }
             if (isHttps && verifiedCert.isNullOrBlank()) {
                 return ConnectOutcome.Error("TLS 验证未取得对端证书，已取消连接")
             }
@@ -1558,6 +1728,7 @@ class ConnectionController(
                     origin, key, expectedId, certToPin, allowLoopbackHttp = allowHttp,
                 )
             } catch (e: HarnessError) {
+                if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
                 if (e.isNodeAuthRejected) {
                     if (autoReuseSavedKey && bindingAtStart != null && bindingAtStart.token == key) {
                         // Saved credential explicitly rejected: stop auto-retries via
@@ -1602,12 +1773,17 @@ class ConnectionController(
                     return ConnectOutcome.Error(e.message ?: "节点身份不匹配；已保留已保存的 Key")
                 }
                 return ConnectOutcome.Error(
-                    e.message ?: "验证失败", certificatePem = e.certificatePem, status = e.status,
+                    e.message ?: "验证失败", certificatePem = e.certificatePem, status = e.status, unreachable = e.isUnreachable(),
                 )
             }
-            if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            currentCoroutineContext().ensureActive()
             val boundId = if (target.skipIdentityCheck) meta.harnessId else target.harnessId
-            val snapshot = store.lanBinding(boundId) ?: existingBinding?.takeIf { it.harnessId == boundId }
+            val snapshot = store.lanBinding(boundId)
+            if (bindingAtStart != null && bindingAtStart.harnessId == boundId && bindingAtStart != snapshot) {
+                return ConnectOutcome.Error(if (snapshot == null) "设备已被忘记" else "设备绑定已变化，请重试")
+            }
+            if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            if (conflict()) return ConnectOutcome.Error("节点身份冲突，已停止连接")
             if (snapshot != null && !target.isChange && snapshot.isUsableCredential &&
                 !snapshot.token.isNullOrBlank() && snapshot.token != key
             ) {
@@ -1693,6 +1869,7 @@ class ConnectionController(
                     }
                     notice = "本次已连接，未能记住"
                 }
+                if (saved) rememberConnection(LastConnection("lan", boundId), attempt, epoch)
                 if (snapshot?.needsReentry == true) refreshBindings()
             } else if (!remember && saveBinding) {
                 refreshBindings()
@@ -1719,7 +1896,10 @@ class ConnectionController(
     }
 
     fun forgetLanDevice(harnessId: String) {
-        store.forgetLanBinding(harnessId)
+        cancelPendingSelection()
+        if (!store.forgetLanBinding(harnessId)) return
+        val last = store.lastConnection()
+        if (last?.harnessId == harnessId && last.source != "claimed") store.setLastConnection(null)
         val session = nodeManager.current()
         // A local/manual session bound to this device is disconnected; account
         // relay/account-direct sessions are not affected by forgetting a local binding.
@@ -1734,8 +1914,9 @@ class ConnectionController(
     }
 
     fun trustCertificate(origin: String, pem: String) {
-        explicitTrust[origin] = pem
-        store.setTrustedCert(origin, pem)
+        val normalized = origin.toHttpUrlOrNull()?.toString()?.trimEnd('/') ?: return
+        explicitTrust[normalized] = pem
+        store.setTrustedCert(normalized, pem)
     }
 
     fun handleNodeAuthFailure(session: NodeSession, failure: NodeAuthFailure) {

@@ -30,6 +30,27 @@ class PreviewSandboxTest {
     }
 
     @Test
+    fun installsPolicyAndEphemeralStorageBeforeHtmlScripts() {
+        val script = "<script>boot()</script>"
+        for (raw in listOf(script, "<html><body>$script</body></html>", "<!DOCTYPE html><html><head>$script</head></html>")) {
+            val document = PreviewSandbox.htmlDocument(raw)
+            assertTrue(document.contains("connect-src 'none'"))
+            assertTrue(document.contains("script-src 'unsafe-inline'"))
+            assertTrue(document.indexOf("Content-Security-Policy") in 0 until document.indexOf("localStorage"))
+            assertTrue(document.indexOf("localStorage") < document.indexOf(script))
+        }
+    }
+
+    @Test
+    fun svgIsAnInertImageWithScriptsDisabled() {
+        val document = PreviewSandbox.svgDocument("<svg onload='x'><script>bad()</script><circle r='4'/></svg>")
+        assertTrue(document.contains("script-src 'none'"))
+        assertTrue(document.contains("data:image/svg+xml;base64,"))
+        assertFalse(document.contains("<script"))
+        assertFalse(document.contains("onload"))
+    }
+
+    @Test
     fun stripsLeadingYamlFrontmatterFromPlans() {
         val plan = "---\nname: Android preview\noverview: parity\n---\n# Title\n\nBody"
         assertEquals("# Title\n\nBody", stripFrontmatter(plan))

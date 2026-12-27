@@ -1,0 +1,63 @@
+package com.xgrass.chat.ui.tasks
+
+import com.xgrass.chat.data.TaskDetailResponse
+import com.xgrass.chat.data.TaskPreviewPayload
+import com.xgrass.chat.data.WorkerSummaryCard
+import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.ChatEntry
+import com.xgrass.chat.domain.ChatState
+import com.xgrass.chat.domain.UserEntry
+
+internal fun taskHint(taskId: Int, chat: ChatState): TaskDetailResponse? {
+    val assistants = chat.entries.asSequence().filterIsInstance<AssistantEntry>()
+    val card = chat.allTasks.firstOrNull { it.taskId == taskId }
+    val report = assistants.flatMap { it.taskReports.asSequence() }.firstOrNull { it.taskId == taskId }
+    if (card == null && report == null) return null
+    return TaskDetailResponse(
+        TaskPreviewPayload(
+            taskId = taskId,
+            taskText = card?.task ?: report?.task.orEmpty(),
+            status = card?.status ?: report?.status.orEmpty(),
+            createdAt = "",
+            updatedAt = "",
+            subAgentName = card?.subAgentName ?: report?.subAgentName.orEmpty(),
+            classId = card?.classId ?: 0,
+            className = card?.className.orEmpty(),
+            classDescription = "",
+            messages = emptyList(),
+            summary = null,
+            summaryTitle = null,
+            summaryFiles = emptyList(),
+            pendingQuestion = null,
+        ),
+        subAgentId = card?.subAgentId ?: 0,
+    )
+}
+
+internal fun skipDuplicateTaskUser(entries: List<ChatEntry>, taskText: String): List<ChatEntry> {
+    if (taskText.isBlank()) return entries
+    val index = entries.indexOfFirst { it is UserEntry }
+    val user = entries.getOrNull(index) as? UserEntry ?: return entries
+    if (user.text.trim() != taskText.trim()) return entries
+    return entries.toMutableList().apply {
+        if (user.attachments.isEmpty()) removeAt(index) else set(index, user.copy(text = ""))
+    }
+}
+
+internal fun attachTrailingSummary(entries: List<ChatEntry>, payload: TaskPreviewPayload): List<ChatEntry> {
+    if (entries.any { it is AssistantEntry && it.workerSummary != null }) return entries
+    if (payload.summary.isNullOrBlank() && payload.summaryFiles.isEmpty()) return entries
+    return entries + AssistantEntry(
+        id = "task-summary-${payload.taskId}", timestamp = System.currentTimeMillis(), finalized = true,
+        workerSummary = WorkerSummaryCard(payload.summaryTitle, payload.summary.orEmpty(), payload.summaryFiles),
+    )
+}
+
+internal fun applyWorkerSummary(entries: List<ChatEntry>, summary: WorkerSummaryCard): List<ChatEntry> {
+    val index = entries.indexOfLast { it is AssistantEntry }
+    if (index < 0) return entries + AssistantEntry(
+        id = "task-summary-live", timestamp = System.currentTimeMillis(), finalized = true, workerSummary = summary,
+    )
+    val assistant = entries[index] as AssistantEntry
+    return entries.toMutableList().apply { set(index, assistant.copy(workerSummary = summary)) }
+}

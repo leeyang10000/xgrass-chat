@@ -1,0 +1,55 @@
+package com.xgrass.chat.ui.tasks
+
+import com.google.gson.JsonObject
+import com.xgrass.chat.data.PresentedFile
+import com.xgrass.chat.data.TaskCard
+import com.xgrass.chat.data.TaskPreviewPayload
+import com.xgrass.chat.data.TaskReportCard
+import com.xgrass.chat.data.WorkerSummaryCard
+import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.ChatState
+import com.xgrass.chat.domain.UserEntry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class TaskTranscriptTest {
+    private val assistant = AssistantEntry("a1", 1,
+        taskCards = listOf(TaskCard(7, subAgentId = 2, classId = 1, task = "fix bug", status = "running")),
+        taskReports = listOf(TaskReportCard(7, summary = "ok")),
+    )
+
+    @Test
+    fun hintUsesTimelineCardWithoutPrematureSummary() {
+        val chat = ChatState(entries = listOf(assistant))
+        val hint = requireNotNull(taskHint(7, chat))
+        assertEquals(2, hint.subAgentId)
+        assertEquals(1, hint.payload.classId)
+        assertEquals("fix bug", hint.payload.taskText)
+        assertEquals("running", hint.payload.status)
+        assertNull(hint.payload.summary)
+        assertNull(taskHint(99, chat))
+    }
+
+    @Test
+    fun skipsOnlyTheFirstMatchingTaskMessage() {
+        val user = UserEntry("u", "fix bug", 1)
+        val entries = listOf(user, assistant, user.copy(id = "next"))
+        assertEquals(entries.drop(1), skipDuplicateTaskUser(entries, " fix bug\n"))
+        assertEquals(entries, skipDuplicateTaskUser(entries, "other"))
+    }
+
+    @Test
+    fun summaryIsAttachedOnceAndLiveUpdatesReplaceTheLastRound() {
+        val payload = TaskPreviewPayload.fromJson(JsonObject()).copy(summary = "ok")
+        val rows = attachTrailingSummary(emptyList(), payload)
+        assertEquals("ok", (rows.single() as AssistantEntry).workerSummary?.summary)
+        assertEquals(rows, attachTrailingSummary(rows, payload))
+        val summary = WorkerSummaryCard("final", "done", listOf(PresentedFile("a.md")))
+        val updated = applyWorkerSummary(rows + assistant, summary)
+        assertEquals(2, updated.size)
+        assertEquals(summary, (updated.last() as AssistantEntry).workerSummary)
+        assertEquals(rows.first(), updated.first())
+        assertEquals(summary, (applyWorkerSummary(emptyList(), summary).single() as AssistantEntry).workerSummary)
+    }
+}

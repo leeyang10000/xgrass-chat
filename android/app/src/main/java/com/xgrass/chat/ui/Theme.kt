@@ -281,6 +281,7 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
 
 val LocalXColors = staticCompositionLocalOf { buildColors(false, PaletteId.Neutral) }
 val LocalAppLocale = staticCompositionLocalOf { "zh" }
+val LocalXFontScale = staticCompositionLocalOf { 1f }
 
 private fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -331,7 +332,7 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         labelMedium = XType.base(12f * scale, 1.35f, FontWeight.SemiBold).copy(color = colors.text, letterSpacing = 0.2.sp),
         labelSmall = XType.micro(scale).copy(color = colors.tertiary, letterSpacing = 0.2.sp),
     )
-    CompositionLocalProvider(LocalXColors provides colors, LocalAppLocale provides state.locale) {
+    CompositionLocalProvider(LocalXColors provides colors, LocalAppLocale provides state.locale, LocalXFontScale provides scale) {
         MaterialTheme(colorScheme = scheme, typography = typography) {
             Surface(color = colors.bg, modifier = Modifier.fillMaxSize()) {
                 ThemeRevealHost(window, state, systemDark, look) {

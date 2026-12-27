@@ -8,11 +8,11 @@ import org.junit.Test
 
 class UiMetricsTest {
     @Test
-    fun composerActionFollowsOriginalPriorityRules() {
-        assertEquals(ComposerAction.Stop, composerAction(busy = true, canSend = false, speechAvailable = true))
-        assertEquals(ComposerAction.Voice, composerAction(busy = false, canSend = false, speechAvailable = true))
-        assertEquals(ComposerAction.Send, composerAction(busy = false, canSend = false, speechAvailable = false))
-        assertEquals(ComposerAction.Send, composerAction(busy = true, canSend = true, speechAvailable = true))
+    fun recordingKeepsStopVisibleEvenAfterPartialResults() {
+        assertEquals(ComposerAction.Stop, composerAction(busy = true, canSend = false, recording = false))
+        assertEquals(ComposerAction.Voice, composerAction(busy = false, canSend = false, recording = false))
+        assertEquals(ComposerAction.Stop, composerAction(busy = false, canSend = true, recording = true))
+        assertEquals(ComposerAction.Send, composerAction(busy = true, canSend = true, recording = false))
         assertTrue(composerSendEnabled(canSend = true, submitting = false))
         assertFalse(composerSendEnabled(canSend = true, submitting = true))
         assertFalse(composerSendEnabled(canSend = false, submitting = false))
@@ -48,8 +48,8 @@ class UiMetricsTest {
 
     @Test
     fun timelineSpacingClassificationMatchesPlan() {
-        assertEquals(24f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.User))
-        assertEquals(24f, timelineGapBefore(TimelineRowKind.TurnActions, TimelineRowKind.User))
+        assertEquals(32f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.User))
+        assertEquals(32f, timelineGapBefore(TimelineRowKind.TurnActions, TimelineRowKind.User))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.User, TimelineRowKind.AssistantBody))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.User, TimelineRowKind.AssistantProcess))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.AssistantProcess, TimelineRowKind.AssistantBody))
@@ -64,15 +64,15 @@ class UiMetricsTest {
 
     @Test
     fun composerRadiiAndSharedDimensionsAreFrozen() {
-        assertEquals(28f, UiMetrics.composerRadius)
-        assertEquals(20f, UiMetrics.composerRadiusFocusedFooter)
-        assertEquals(24f, UiMetrics.composerPanelRadius)
+        assertEquals(26f, UiMetrics.composerRadius)
+        assertEquals(22f, UiMetrics.composerMultilineRadius)
         assertEquals(696f, UiMetrics.composerMaxWidth)
         assertEquals(48f, UiMetrics.composerInputMinHeight)
-        assertEquals(48f, UiMetrics.composerToolbarHeight)
+        assertEquals(34f, UiMetrics.composerKey)
         assertEquals(720f, UiMetrics.readingMaxWidth)
-        assertEquals(0.82f, UiMetrics.userBubbleMaxFraction)
-        assertEquals(20f, UiMetrics.userBubbleRadius)
+        assertEquals(0.70f, UiMetrics.userBubbleMaxFraction)
+        assertEquals(16f, UiMetrics.userBubbleRadius)
+        assertEquals(6f, UiMetrics.userBubbleTailRadius)
         assertEquals(24f, UiMetrics.processLead)
         assertEquals(8f, UiMetrics.processGap)
         assertEquals(32f, UiMetrics.processIndent)
@@ -86,12 +86,9 @@ class UiMetricsTest {
     }
 
     @Test
-    fun identityBarPaddingMatchesReferenceGeometry() {
-        assertEquals(10f, UiMetrics.identityBarStart)
-        assertEquals(9f, UiMetrics.identityBarTop)
-        assertEquals(10f, UiMetrics.identityBarEnd)
-        assertEquals(13f, UiMetrics.identityBarBottom)
-        assertEquals(44f, UiMetrics.identityBarKey)
+    fun drawerUsesScaledCardAndKeepsAndroidTouchTargets() {
+        assertEquals(0.88f, UiMetrics.drawerCardScale)
+        assertEquals(28f, UiMetrics.drawerCardRadius)
         assertEquals(48f, UiMetrics.touchTarget)
     }
 

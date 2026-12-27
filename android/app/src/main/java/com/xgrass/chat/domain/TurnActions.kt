@@ -19,50 +19,44 @@ data class TurnFooterTarget(
     val hasProcess: Boolean,
     /** Per-turn usage (history `usage`, live `context`, `done` fallback). */
     val metrics: AssistantMetrics? = null,
-    /** Stable key of the assistant entry that owns the turn. */
     val stopReason: String = "stop",
     val error: String? = null,
+    val timestamp: Long = 0L,
 )
 
-/**
- * Derive one footer target per turn, keyed by the assistant entry that owns
- * the actions.
- *
- * Rules:
- * - A user message starts a new turn (also reminder/compaction/history edges
- *   break turns so later report/reminder cards never steal the body).
- * - The target is the last assistant entry of that turn with non-blank text
- *   and no separate task-report payload. Pure cards, pure tools, pure errors
- *   and task report entries never become targets.
- * - A turn that still contains a live assistant entry (streaming) shows no
- *   actions; completed historical turns keep theirs.
- * - Exactly one target per turn: no duplicate rows across splits, merges,
- *   pagination boundaries or appended event cards.
- */
+private fun AssistantEntry.copyText(): String = buildList {
+    if (text.isNotBlank()) add(text)
+    for (report in taskReports) {
+        report.title?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        report.summary.trim().takeIf { it.isNotEmpty() && it != text.trim() }?.let(::add)
+    }
+    workerSummary?.let { worker ->
+        worker.title?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+        worker.summary.trim().takeIf { it.isNotEmpty() }?.let(::add)
+    }
+}.joinToString("\n\n")
+
+/** A settled body takes priority over a trailing report. A live sibling never owns the footer. */
 fun deriveTurnFooters(entries: List<ChatEntry>): Map<String, TurnFooterTarget> {
     val targets = LinkedHashMap<String, TurnFooterTarget>()
     val turn = ArrayList<AssistantEntry>()
 
     fun flush() {
         if (turn.isEmpty()) return
-        val generating = turn.any { it.live }
-        if (!generating) {
-            val candidate = turn.lastOrNull { entry ->
-                entry.text.isNotBlank() && entry.taskReports.isEmpty()
-            }
-            if (candidate != null) {
-                targets[candidate.id] = TurnFooterTarget(
-                    entryId = candidate.id,
-                    text = candidate.text,
-                    durationMs = candidate.durationMs.coerceAtLeast(0L),
-                    toolSteps = candidate.tools.count { it.name.isNotBlank() && it.name != "job" },
-                    hasProcess = candidate.thinking.isNotBlank() || candidate.tools.isNotEmpty() ||
-                        candidate.processSeqs.isNotEmpty(),
-                    metrics = candidate.metrics,
-                    stopReason = candidate.stopReason,
-                    error = candidate.error,
-                )
-            }
+        val candidate = turn.lastOrNull { !it.live && it.text.isNotBlank() && it.taskReports.isEmpty() }
+            ?: turn.lastOrNull { !it.live && it.copyText().isNotBlank() }
+        if (candidate != null) {
+            targets[candidate.id] = TurnFooterTarget(
+                entryId = candidate.id,
+                text = candidate.copyText(),
+                durationMs = candidate.durationMs.coerceAtLeast(0L),
+                toolSteps = candidate.tools.count { it.name.isNotBlank() && it.name != "job" },
+                hasProcess = candidate.thinking.isNotBlank() || candidate.tools.isNotEmpty() || candidate.processSeqs.isNotEmpty(),
+                metrics = candidate.metrics,
+                stopReason = candidate.stopReason,
+                error = candidate.error,
+                timestamp = candidate.timestamp,
+            )
         }
         turn.clear()
     }

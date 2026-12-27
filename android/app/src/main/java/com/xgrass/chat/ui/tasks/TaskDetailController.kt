@@ -23,11 +23,14 @@ import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.data.WorkerSummaryCard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,7 +56,14 @@ data class TaskDetailState(
     val loadingProcess: Set<Int> = emptySet(),
     /** Per-seq process load failures; keep the row retryable. */
     val processErrors: Map<Int, String> = emptyMap(),
+    val full: Boolean = false,
+    val subAgentId: Int = 0,
+    val subAgentStatus: String = "",
 ) {
+    val latestFailure: String?
+        get() = entries.asReversed().asSequence().filterIsInstance<AssistantEntry>()
+            .firstNotNullOfOrNull { it.error?.takeIf(String::isNotBlank) }
+
     val latestTodos: List<TodoItem>
         get() = entries.asSequence()
             .filterIsInstance<AssistantEntry>()
@@ -75,11 +85,9 @@ class TaskDetailController(
 
     private var loadingInitial = true
     private val buffered = ArrayList<ChatEvent>()
-    private var jobs = ArrayList<Job>()
     private var counter = 0
-    private var pendingRefetch = false
+    private var loadJob: Job? = null
     private var started = false
-    private var outlineAccepted = false
     /** Turn bodies loaded in this task-detail version; reused by outline reloads. */
     private val turnCache = HashMap<Int, TaskPreviewTurnPayload>()
     private val turnJobs = HashMap<Int, Job>()
@@ -88,31 +96,26 @@ class TaskDetailController(
         if (started) return
         started = true
         val gen = container.nodeManager.currentGeneration()
-        val hint = hintToPayload()
-        synchronized(lock) {
-            publish(
-                state.copy(
-                    generation = gen,
-                    payload = hint,
-                    status = hint?.status ?: state.status,
-                    summary = hint?.summary ?: state.summary,
-                    summaryTitle = hint?.summaryTitle ?: state.summaryTitle,
-                    summaryFiles = hint?.summaryFiles ?: state.summaryFiles,
-                    loading = hint == null,
-                ),
-            )
-        }
-        jobs += scope.launch { load(silent = false, allowRefetch = true) }
-        jobs += scope.launch {
+        val hint = taskHint(taskId, container.chatController.stateFlow.value)
+        publish(
+            state.copy(
+                generation = gen,
+                payload = hint?.payload,
+                subAgentId = hint?.subAgentId ?: 0,
+                status = hint?.payload?.status.orEmpty(),
+                loading = hint == null,
+            ),
+        )
+        scope.launch {
             container.chatController.events.collect { (eventGen, event) ->
-                if (eventGen != container.nodeManager.currentGeneration()) return@collect
+                if (eventGen != gen || gen != container.nodeManager.currentGeneration()) return@collect
                 if (!matches(event)) return@collect
                 synchronized(lock) {
                     if (loadingInitial) buffered.add(event) else applyLiveLocked(event)
                 }
             }
         }
-        jobs += scope.launch {
+        scope.launch {
             var lastStatus = ""
             container.chatController.stateFlow.collectLatest { chat ->
                 if (chat.streamGeneration != container.nodeManager.currentGeneration()) return@collectLatest
@@ -122,53 +125,31 @@ class TaskDetailController(
                 lastStatus = if (chat.streamStatus == "reconnecting") "reconnecting" else chat.streamStatus
             }
         }
+        reload(silent = false)
     }
 
     fun calibrate() {
-        if (!started) return
-        scope.launch { load(silent = true, allowRefetch = false) }
+        if (loadJob?.isActive != true) reload(silent = true)
     }
 
     fun retry() {
-        synchronized(lock) { publish(state.copy(loading = true, error = null, notFound = false, forbidden = false)) }
-        scope.launch { load(silent = false, allowRefetch = true) }
+        if (!started) return
+        publish(state.copy(loading = true, full = false, error = null, notFound = false, forbidden = false))
+        reload(silent = false)
+    }
+
+    private fun reload(silent: Boolean) {
+        if (!started || state.generation != container.nodeManager.currentGeneration()) return
+        loadJob?.cancel()
+        loadJob = scope.launch { load(silent, allowRefetch = !silent) }
     }
 
     fun close() {
-        jobs.forEach { it.cancel() }
-        jobs.clear()
-        turnJobs.values.forEach { it.cancel() }
+        started = false
+        scope.cancel()
         turnJobs.clear()
         turnCache.clear()
-        scope.cancel()
-    }
-
-    /** Paint task/class/report fields immediately from the chat timeline card. */
-    private fun hintToPayload(): TaskPreviewPayload? {
-        val chat = container.chatController.stateFlow.value
-        val card = chat.allTasks.firstOrNull { it.taskId == taskId }
-        val report = chat.entries.asSequence()
-            .filterIsInstance<AssistantEntry>()
-            .flatMap { it.taskReports.asSequence() }
-            .firstOrNull { it.taskId == taskId }
-        if (card == null && report == null) return null
-        val status = card?.status ?: report?.status ?: ""
-        return TaskPreviewPayload(
-            taskId = taskId,
-            taskText = card?.task ?: report?.task ?: "",
-            status = status,
-            createdAt = "",
-            updatedAt = "",
-            subAgentName = card?.subAgentName ?: report?.subAgentName ?: "",
-            classId = card?.classId ?: 0,
-            className = card?.className ?: "",
-            classDescription = "",
-            messages = emptyList(),
-            summary = report?.summary?.takeIf { it.isNotBlank() },
-            summaryTitle = report?.title,
-            summaryFiles = emptyList(),
-            pendingQuestion = null,
-        )
+        buffered.clear()
     }
 
     /** Explicitly expand one outline process row: fetch only its missing turn bodies. */
@@ -176,7 +157,8 @@ class TaskDetailController(
         if (!started) return
         val seqs = entry.processSeqs
         if (seqs.isEmpty()) return
-        val gen = container.nodeManager.currentGeneration()
+        val gen = state.generation
+        if (gen != container.nodeManager.currentGeneration()) return
         for (seq in seqs) {
             val cached = synchronized(lock) { turnCache[seq] }
             if (cached != null) {
@@ -327,42 +309,42 @@ class TaskDetailController(
         // Without a card/report hint, request metadata in parallel; a late or
         // failed meta never overrides an accepted outline.
         val metaJob = if (state.payload == null) {
-            scope.launch {
+            CoroutineScope(kotlin.coroutines.coroutineContext).launch {
                 try {
-                    val meta = container.taskRepository.loadMeta(taskId)
-                    synchronized(lock) {
-                        if (gen != container.nodeManager.currentGeneration()) return@launch
-                        if (outlineAccepted) return@launch
-                        if (meta.taskId <= 0) return@launch
-                        publish(
-                            state.copy(
-                                payload = meta,
-                                generation = gen,
-                                status = meta.status.ifBlank { state.status },
-                                summary = meta.summary ?: state.summary,
-                                summaryTitle = meta.summaryTitle ?: state.summaryTitle,
-                                summaryFiles = if (meta.summaryFiles.isNotEmpty()) meta.summaryFiles else state.summaryFiles,
-                            ),
-                        )
-                    }
-                } catch (_: Throwable) {
+                    val detail = container.taskRepository.loadDetail(taskId, "meta")
+                    val meta = detail.payload
+                    if (!isActive || gen != container.nodeManager.currentGeneration() || state.full || meta.taskId != taskId) return@launch
+                    publish(state.copy(
+                        payload = meta,
+                        generation = gen,
+                        subAgentId = detail.subAgentId,
+                        subAgentStatus = detail.subAgentStatus,
+                        status = meta.status.ifBlank { state.status },
+                    ))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                     // The outline request reports failure.
                 }
             }
         } else null
         try {
-            val payload = container.taskRepository.loadOutline(taskId)
+            val detail = container.taskRepository.loadDetail(taskId, "outline")
+            val payload = detail.payload
             metaJob?.cancel()
+            kotlin.coroutines.coroutineContext.ensureActive()
             synchronized(lock) {
                 if (gen != container.nodeManager.currentGeneration()) return
-                outlineAccepted = true
                 val entries = buildEntries(payload, gen)
-                var status = payload.status
-                if (status == "waiting_user" && payload.pendingQuestion == null) status = "waiting_user"
+                val status = payload.status
                 publish(
                     state.copy(
                         generation = gen,
                         payload = payload,
+                        full = true,
+                        subAgentId = detail.subAgentId,
+                        subAgentStatus = detail.subAgentStatus,
+                        retryText = state.retryText.takeIf { status == "retrying" },
                         entries = entries,
                         loading = false,
                         error = null,
@@ -380,16 +362,13 @@ class TaskDetailController(
                 val pending = buffered.toList()
                 buffered.clear()
                 for (event in pending) applyLiveLocked(event)
-                if (pending.isNotEmpty() && allowRefetch && !pendingRefetch) {
-                    pendingRefetch = true
-                    scope.launch {
-                        load(silent = true, allowRefetch = false)
-                        pendingRefetch = false
-                    }
+                if (pending.isNotEmpty() && allowRefetch && pending.none { it.type == "subagent-settled" || it.type == "subagent-report" }) {
+                    reload(silent = true)
                 }
             }
         } catch (e: HarnessError) {
             metaJob?.cancel()
+            kotlin.coroutines.coroutineContext.ensureActive()
             if (gen != container.nodeManager.currentGeneration()) return
             synchronized(lock) {
                 loadingInitial = false
@@ -417,6 +396,8 @@ class TaskDetailController(
             throw e
         } catch (e: Throwable) {
             metaJob?.cancel()
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (gen != container.nodeManager.currentGeneration()) return
             synchronized(lock) {
                 loadingInitial = false
                 buffered.clear()
@@ -432,25 +413,32 @@ class TaskDetailController(
         ).entries
         val status = payload.status
         val lastIndex = entries.indexOfLast { it is AssistantEntry }
-        var adjusted = entries.toMutableList()
+        val adjusted = entries.toMutableList()
         if ((status == "running" || status == "waiting_user" || status == "retrying") && lastIndex >= 0) {
             val a = adjusted[lastIndex] as AssistantEntry
             adjusted[lastIndex] = a.copy(live = true, finalized = false)
         }
-        return applyCachedTurns(adjusted, gen)
+        val fallback = if (payload.summary.isNullOrBlank() && payload.summaryFiles.isEmpty()) {
+            payload.copy(summary = state.summary, summaryTitle = state.summaryTitle, summaryFiles = state.summaryFiles)
+        } else payload
+        return attachTrailingSummary(applyCachedTurns(adjusted, gen), fallback)
     }
+
     private fun applyLiveLocked(event: ChatEvent) {
         when (event.type) {
             "subagent-summary" -> {
                 val agent = event.agent ?: return
                 val text = agent.strOrNull("summary")?.takeIf { it.isNotBlank() } ?: return
+                val files = agent.arr("files").objects().mapNotNull { f ->
+                    val path = f.str("path")
+                    if (path.isBlank()) null else PresentedFile(path, f.strOrNull("description"))
+                }
+                val title = agent.strOrNull("title")
                 publish(state.copy(
-                    summaryTitle = agent.strOrNull("title") ?: state.summaryTitle,
+                    entries = applyWorkerSummary(state.entries, WorkerSummaryCard(title, text, files)),
+                    summaryTitle = title,
                     summary = text,
-                    summaryFiles = agent.arr("files").objects().mapNotNull { f ->
-                        val path = f.str("path")
-                        if (path.isBlank()) null else PresentedFile(path, f.strOrNull("description"))
-                    }.ifEmpty { state.summaryFiles },
+                    summaryFiles = files,
                 ))
             }
             "subagent-settled" -> {
@@ -466,7 +454,7 @@ class TaskDetailController(
                     val entries = settleLive(state.entries, if (reason.isNotEmpty()) reason else "stop")
                     publish(state.copy(entries = entries, status = status, retryText = null, live = false, pendingQuestion = null))
                 }
-                scope.launch { load(silent = true, allowRefetch = false) }
+                reload(silent = true)
             }
             "subagent-report" -> {
                 val report = event.taskReport
@@ -475,14 +463,23 @@ class TaskDetailController(
                     "interrupted" -> "interrupted"
                     else -> "completed"
                 }
+                val text = report?.summary?.takeIf { it.isNotBlank() } ?: event.summary.ifBlank { state.summary }
+                val title = report?.title ?: state.summaryTitle
+                val files = event.files.ifEmpty { state.summaryFiles }
+                val settled = settleLive(state.entries, status)
+                val entries = if (text.isNullOrBlank() && files.isEmpty()) settled
+                    else applyWorkerSummary(settled, WorkerSummaryCard(title, text.orEmpty(), files))
                 publish(state.copy(
                     status = status,
-                    summary = report?.summary ?: event.summary.ifBlank { state.summary },
-                    summaryTitle = report?.title ?: state.summaryTitle,
-                    summaryFiles = event.files.ifEmpty { state.summaryFiles },
+                    summary = text,
+                    summaryTitle = title,
+                    summaryFiles = files,
+                    entries = entries,
+                    pendingQuestion = null,
+                    retryText = null,
                     live = false,
                 ))
-                scope.launch { load(silent = true, allowRefetch = false) }
+                reload(silent = true)
             }
             "subagent" -> applyAgentEvent(event)
             else -> Unit
@@ -493,7 +490,6 @@ class TaskDetailController(
         val agent = event.agent ?: return
         val kind = agent.str("event")
         if (kind.isEmpty()) return
-        val turn = agent.int("turn")
         when (kind) {
             "retry" -> {
                 val attempt = agent.int("attempt")
@@ -555,7 +551,7 @@ class TaskDetailController(
                 } ?: emptyList()
                 val entries = updateLive { a ->
                     val tools = a.tools.map {
-                        if (it.id == id) it.copy(content = content.ifEmpty { it.content }, isError = agent.bool("isError"), running = false, todos = if (todos.isNotEmpty()) todos else it.todos) else it
+                        if (it.id == id) it.copy(content = content.ifEmpty { it.content }, isError = agent.bool("isError") || agent.bool("is_error"), running = false, todos = if (todos.isNotEmpty()) todos else it.todos) else it
                     }
                     a.copy(tools = tools, presented = (a.presented + files).distinctBy { it.path })
                 }

@@ -1,16 +1,12 @@
 package com.xgrass.chat.data
 
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.QueuedMessage
 import com.xgrass.chat.domain.UserEntry
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -28,7 +24,6 @@ class ChatController(
     private val nodeManager: NodeSessionManager,
     private val store: SecureStore,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var state = ChatState()
     private val _state = MutableStateFlow(state)
@@ -40,7 +35,8 @@ class ChatController(
     private var buffering = false
     private var activeGeneration = 0L
     private var historyLoaded = false
-    private var approvalNoticeInFlight = false
+    private var streamJob: Job? = null
+    private var refreshJob: Job? = null
     /** Cursor currently being fetched; the same cursor allows only one request. */
     private var olderCursorInFlight: Int? = null
 
@@ -63,17 +59,23 @@ class ChatController(
             buffering = false
             historyLoaded = false
             olderCursorInFlight = null
+            refreshJob = null
+            streamJob = null
             publish(ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting"))
         }
         val session = nodeManager.current()
-        if (session != null && session.generation == generation) startStream(session)
+        if (session != null && session.generation == generation) synchronized(lock) {
+            if (generation != activeGeneration) return
+            publish(ChatReducer.applyMode(state, session.meta.raw))
+            startStream(session)
+        }
     }
 
     private fun isActive(gen: Long): Boolean = synchronized(lock) { gen == activeGeneration } && nodeManager.isCurrent(gen)
 
     private fun startStream(session: NodeSession) {
         val gen = session.generation
-        session.api.subscribeEvents(
+        streamJob = session.api.subscribeEvents(
             scope = session.scope,
             onReconnected = { reloadHistory(gen) },
             onStatus = { status -> handleStatus(session, status) },
@@ -84,11 +86,14 @@ class ChatController(
     private fun handleStatus(session: NodeSession, status: String) {
         val gen = session.generation
         if (!isActive(gen)) return
-        if (status == "unauthorized") {
-            nodeManager.reportAuthFailure(gen, 401, phase = RequestPhase.SSE)
+        if (status == "unauthorized" || status == "forbidden") {
+            synchronized(lock) {
+                if (gen != activeGeneration) return
+                publish(state.copy(streamStatus = status, loadingHistory = false))
+            }
+            if (status == "unauthorized") nodeManager.reportAuthFailure(gen, 401, phase = RequestPhase.SSE)
             return
         }
-        if (status == "forbidden") return
         synchronized(lock) {
             if (gen != activeGeneration) return
             publish(state.copy(streamStatus = status))
@@ -108,19 +113,7 @@ class ChatController(
             synchronized(lock) {
                 if (gen != activeGeneration) return
                 if (payload != null) {
-                    val preserved = state
-                    val fresh = ChatReducer.fromHistory(payload, gen).copy(
-                        draft = preserved.draft,
-                        draftAttachments = preserved.draftAttachments,
-                        submitting = preserved.submitting,
-                        submitError = null,
-                        queued = preserved.queued,
-                        busy = false,
-                        streamStatus = preserved.streamStatus,
-                        loadingHistory = false,
-                        historyError = null,
-                    )
-                    publish(fresh)
+                    publish(ChatReducer.reconcileHistory(state, payload))
                 } else {
                     publish(state.copy(loadingHistory = false, historyError = "历史响应为空"))
                 }
@@ -129,7 +122,7 @@ class ChatController(
                 initialBuffer.clear()
                 buffering = false
                 for (event in buffered) {
-                    applyEventLocked(session, event)
+                    applyEventLocked(event)
                 }
             }
             // First screen is already published; silently prefetch one older
@@ -151,30 +144,43 @@ class ChatController(
                 val buffered = initialBuffer.toList()
                 initialBuffer.clear()
                 buffering = false
-                for (event in buffered) applyEventLocked(session, event)
+                for (event in buffered) applyEventLocked(event)
             }
         }
     }
 
-    /** Reconnect calibration: reload history before the new connection's first live-snapshot. */
+    fun onAppForeground() {
+        val session = nodeManager.current() ?: return
+        val gen = session.generation
+        synchronized(lock) {
+            if (gen != activeGeneration) return
+            if (streamJob?.isActive != true) startStream(session)
+            if (!historyLoaded || buffering || refreshJob?.isActive == true) return
+            refreshJob = session.scope.launch {
+                reloadHistory(gen)
+                val before = stateFlow.value
+                val meta = runCatching { session.api.getJson("/api/meta") }.getOrNull() ?: return@launch
+                synchronized(lock) {
+                    if (gen == activeGeneration && state.planModeActive == before.planModeActive &&
+                        state.planModePending == before.planModePending
+                    ) publish(ChatReducer.applyMode(state, meta))
+                }
+            }
+        }
+    }
+
     private suspend fun reloadHistory(gen: Long) {
         val session = nodeManager.current() ?: return
         if (session.generation != gen) return
+        val before = stateFlow.value
+        if (before.loadingHistory) return
         try {
             val payload = session.api.getJson("/api/history")?.let { HistoryPayload.fromJson(it) } ?: return
             if (!isActive(gen)) return
             synchronized(lock) {
-                if (gen != activeGeneration) return
-                val preserved = state
-                publish(ChatReducer.fromHistory(payload, gen).copy(
-                    draft = preserved.draft,
-                    draftAttachments = preserved.draftAttachments,
-                    submitting = preserved.submitting,
-                    queued = preserved.queued,
-                    streamStatus = "open",
-                    loadingHistory = false,
-                    historyError = null,
-                ))
+                // The foreground SSE may have already advanced past this HTTP snapshot.
+                if (gen != activeGeneration || buffering || state.entries !== before.entries || state.stats != before.stats) return
+                publish(ChatReducer.reconcileHistory(state, payload))
                 historyLoaded = true
             }
         } catch (e: HarnessError) {
@@ -198,14 +204,14 @@ class ChatController(
                 initialBuffer.add(event)
                 return
             }
-            applyEventLocked(session, event)
+            applyEventLocked(event)
             when (event.type) {
                 "done" -> {
                     val key = event.raw.strOrNull("event_id") ?: "done:${event.turn}:${event.raw.str("duration_ms")}"
                     notify = Triple("chat_done", session.harnessId, key)
                     if (state.queued.isNotEmpty() && !state.submitting) {
                         flushNext = state.queued.first()
-                        publish(state.copy(queued = state.queued.drop(1), busy = false))
+                        publish(state.copy(queued = state.queued.drop(1), busy = false, submitting = true, submitError = null))
                     }
                 }
                 "schedule-trigger" -> {
@@ -225,16 +231,19 @@ class ChatController(
         }
     }
 
-    private fun applyEventLocked(session: NodeSession, event: ChatEvent) {
+    private fun applyEventLocked(event: ChatEvent) {
         publish(ChatReducer.reduce(state, event))
     }
 
     // ------------------------------------------------------------ UI actions
 
-    fun updateDraft(text: String) = updateState { it.copy(draft = text, submitError = null) }
+    fun updateDraft(text: String, generation: Long = stateFlow.value.streamGeneration) = updateState {
+        if (generation != activeGeneration) it else it.copy(draft = text, submitError = null)
+    }
 
-    fun addAttachment(attachment: PendingAttachment) = updateState {
-        if (it.draftAttachments.size >= 8) it.copy(submitError = "最多添加 8 个附件")
+    fun addAttachment(attachment: PendingAttachment, generation: Long = stateFlow.value.streamGeneration) = updateState {
+        if (generation != activeGeneration) it
+        else if (it.draftAttachments.size >= 8) it.copy(submitError = "最多添加 8 个附件")
         else it.copy(draftAttachments = it.draftAttachments + attachment, submitError = null)
     }
 
@@ -255,7 +264,7 @@ class ChatController(
         val session = nodeManager.current() ?: return false
         val busySendNow = store.getPref(KEY_BUSY_SEND, AppearanceDefaults.BUSY_SEND) == "now"
         val prepared = synchronized(lock) {
-            if (state.submitting) return false
+            if (session.generation != activeGeneration || state.submitting) return false
             val text = state.draft.trim()
             val files = state.draftAttachments
             val plan = state.planModeActive
@@ -266,7 +275,7 @@ class ChatController(
                 return true
             }
             val steer = state.busy
-            publish(state.copy(draft = "", draftAttachments = emptyList(), submitError = null))
+            publish(state.copy(draft = "", draftAttachments = emptyList(), submitting = true, submitError = null))
             SendPrepared(text, files, plan, steer)
         }
         session.scope.launch {
@@ -293,13 +302,10 @@ class ChatController(
     ) {
         val gen = session.generation
         if (!isActive(gen)) return
-        synchronized(lock) {
-            if (state.submitting) return
-            publish(state.copy(submitting = true, submitError = null))
-        }
         // Optimistic user row; the broadcast `user` event stamps its server id.
         synchronized(lock) {
-            val attachments = files.map { AttachmentRef(it.name, "") }
+            if (gen != activeGeneration) return
+            val attachments = files.map { AttachmentRef(it.name, "", it.bytes.size.toLong()) }
             publish(state.copy(entries = state.entries + UserEntry("local-${UUID.randomUUID()}", text, System.currentTimeMillis(), attachments, plan = plan, serverId = null)))
         }
         try {
@@ -365,7 +371,7 @@ class ChatController(
         val result = session.api.postJson("/api/mode", Json.obj("active" to active))
         if (result != null) {
             updateState {
-                it.copy(
+                if (it.streamGeneration != session.generation) it else it.copy(
                     planModeActive = result.bool("active", active),
                     planModePending = result.bool("pending", false),
                 )
@@ -442,7 +448,10 @@ class ChatController(
             } catch (e: HarnessError) {
                 if (e.isNodeAuthRejected) {
                     synchronized(lock) {
-                        if (gen == activeGeneration) olderCursorInFlight = null
+                        if (gen == activeGeneration) {
+                            olderCursorInFlight = null
+                            publish(state.copy(loadingOlder = false, historyError = friendlyError(e)))
+                        }
                     }
                     if (isActive(gen)) nodeManager.reportAuthFailure(gen, e)
                     return@launch
@@ -467,10 +476,9 @@ class ChatController(
                 }
             } finally {
                 synchronized(lock) {
-                    if (gen == activeGeneration && olderCursorInFlight == before) olderCursorInFlight = null
-                    if (gen == activeGeneration && state.loadingOlder) {
-                        // Cancelled session scope or stale response: never leave the spinner stuck.
-                        publish(state.copy(loadingOlder = false))
+                    if (gen == activeGeneration && olderCursorInFlight == before) {
+                        olderCursorInFlight = null
+                        if (state.loadingOlder) publish(state.copy(loadingOlder = false))
                     }
                 }
             }

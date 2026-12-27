@@ -80,12 +80,19 @@ sealed interface AppViewerState {
     ) : AppViewerState
 }
 
+private val knowledgeArtifactId = Regex("[A-Za-z0-9._:-]{1,160}")
+internal fun validKnowledgeArtifactId(raw: String): Boolean = knowledgeArtifactId.matches(raw.trim())
+
 private enum class OpenSource { Manual, Worker }
 
 private sealed interface OpenMode {
     val key: String
 
-    data class Manual(override val key: String) : OpenMode
+    data class Manual(
+        override val key: String,
+        val libraryTask: Int? = null,
+        val knowledgeArtifact: String? = null,
+    ) : OpenMode
     data class WorkerRecord(override val key: String, val record: AppOpenRecord) : OpenMode
     data class WorkerKey(override val key: String) : OpenMode
 }
@@ -130,8 +137,8 @@ class AppsController(
     private var uiVisible = false
     private var pendingWorker: PendingWorkerOpen? = null
     private val seenWorkerEvents = LinkedHashSet<String>()
-    @Volatile private var pendingLibraryTaskId: Int? = null
-    @Volatile private var pendingKnowledgeArtifactId: String? = null
+    private var pendingLibraryTaskId: Int? = null
+    private var pendingKnowledgeArtifactId: String? = null
 
     fun refreshList() {
         val session = nodeManager.current() ?: return
@@ -209,7 +216,7 @@ class AppsController(
         val stopping = summary?.status == "running"
         scope.launch {
             try {
-                if (stopping) {
+                val updated = if (stopping) {
                     // Stopping the currently displayed app must exit the view first.
                     val showingKey = synchronized(stateLock) {
                         when (val state = _viewerState.value) {
@@ -231,7 +238,12 @@ class AppsController(
                 if (!isCurrentGeneration(generation)) return@launch
                 synchronized(stateLock) {
                     if (_listState.value.busyKey == key) {
-                        _listState.value = _listState.value.copy(busyKey = null)
+                        val current = _listState.value
+                        _listState.value = current.copy(
+                            busyKey = null,
+                            apps = current.apps.map { if (it.key == key && updated.key == key) updated else it },
+                            notice = if (stopping) "已停止应用" else "已启动应用",
+                        )
                     }
                 }
                 refreshList()
@@ -264,27 +276,27 @@ class AppsController(
 
     fun openLibraryForTask(taskId: Int) {
         if (taskId <= 0) return
-        pendingLibraryTaskId = taskId
-        openApp("release:library")
+        val session = nodeManager.current() ?: return
+        beginOpen(session, OpenMode.Manual("release:library", libraryTask = taskId), OpenSource.Manual)
     }
 
-    fun consumePendingLibraryTask(): Int? {
-        val id = pendingLibraryTaskId
-        pendingLibraryTaskId = null
-        return id
+    fun consumePendingLibraryTask(): Int? = synchronized(stateLock) {
+        pendingLibraryTaskId.also { pendingLibraryTaskId = null }
     }
 
     fun openKnowledgeForArtifact(artifactId: String) {
         val id = artifactId.trim()
-        if (id.isEmpty() || id.length > 160) return
-        pendingKnowledgeArtifactId = id
-        openApp("release:knowledge")
+        if (!validKnowledgeArtifactId(id)) return
+        val session = nodeManager.current() ?: return
+        beginOpen(session, OpenMode.Manual("release:knowledge", knowledgeArtifact = id), OpenSource.Manual)
     }
 
-    fun consumePendingKnowledgeArtifact(): String? {
-        val id = pendingKnowledgeArtifactId
-        pendingKnowledgeArtifactId = null
-        return id
+    fun consumePendingKnowledgeArtifact(): String? = synchronized(stateLock) {
+        pendingKnowledgeArtifactId.also { pendingKnowledgeArtifactId = null }
+    }
+
+    private fun reopenMode(key: String) = synchronized(stateLock) {
+        OpenMode.Manual(key, pendingLibraryTaskId, pendingKnowledgeArtifactId)
     }
 
     /** Manual Launchpad open. Multi-instance re-opens replace the current phone view. */
@@ -317,7 +329,7 @@ class AppsController(
         } ?: return
         val session = synchronized(stateLock) { activeSession } ?: return
         if (!nodeManager.isCurrent(session.generation)) return
-        beginOpen(session, OpenMode.Manual(key), activeSource)
+        beginOpen(session, reopenMode(key), activeSource)
     }
 
     fun retryFailed() {
@@ -325,7 +337,7 @@ class AppsController(
         val key = state.appKey ?: return
         val session = synchronized(stateLock) { activeSession } ?: nodeManager.current() ?: return
         if (!nodeManager.isCurrent(session.generation)) return
-        beginOpen(session, OpenMode.Manual(key), activeSource)
+        beginOpen(session, reopenMode(key), activeSource)
     }
 
     /** Close only releases the phone view (never stops the node runtime). */
@@ -342,6 +354,8 @@ class AppsController(
         var closingId = 0L
         val previous = synchronized(stateLock) {
             if (clearPending) pendingWorker = null
+            pendingLibraryTaskId = null
+            pendingKnowledgeArtifactId = null
             openCounter += 1
             closingId = openCounter
             val key = when (state) {
@@ -404,6 +418,8 @@ class AppsController(
         }
         val previous = synchronized(stateLock) {
             val prev = PreviousView(displayedKey, displayedSession)
+            pendingLibraryTaskId = (mode as? OpenMode.Manual)?.libraryTask
+            pendingKnowledgeArtifactId = (mode as? OpenMode.Manual)?.knowledgeArtifact
             openCounter += 1
             val openId = openCounter
             _viewerState.value = AppViewerState.Opening(key, appName, openId)
@@ -723,6 +739,8 @@ class AppsController(
         val oldSession = synchronized(stateLock) {
             val previousSession = activeSession
             pendingWorker = null
+            pendingLibraryTaskId = null
+            pendingKnowledgeArtifactId = null
             listSeq += 1
             openCounter += 1
             operationJob?.cancel()

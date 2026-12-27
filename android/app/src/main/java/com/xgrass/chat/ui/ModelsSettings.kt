@@ -261,27 +261,16 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             LoadingPane("没有模型数据") { scope.launch { load() } }
             return@SettingsSubScaffold
         }
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            NodeImpactHint(session)
-            Spacer(Modifier.height(4.dp))
-            SettingsRow(
-                "当前提供商",
-                value = data.providers.firstOrNull { it.id == data.activeProvider }?.displayName ?: data.activeProvider ?: "未设置",
-                onClick = { showModelPicker = true },
-            )
-            SettingsRow(
-                "推理等级",
-                value = data.thinking.ifEmpty { "自动" },
-                onClick = { showThinkingPicker = true },
-            )
-            val workerCount = data.workerModels.size()
-            SettingsRow(
-                "子任务模型",
-                value = if (workerCount == 0) "仅当前模型" else "$workerCount 条路由",
-                onClick = { showWorkerModels = true },
-            )
-            DividerLine()
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        SettingsPageScroll {
+            SettingsGroup {
+                val active = data.providers.firstOrNull { it.id == data.activeProvider }
+                SettingsInfoLine("当前提供商", active?.displayName ?: data.activeProvider ?: "未设置") { showModelPicker = true }
+                SettingsInfoLine("当前模型", data.activeModel.orEmpty().ifBlank { "—" }) { showModelPicker = true }
+                SettingsInfoLine("推理等级", data.thinking.ifEmpty { "自动" }) { showThinkingPicker = true }
+                val workerCount = data.workerModels.size()
+                SettingsInfoLine("子任务路由", if (workerCount == 0) "仅当前模型" else "$workerCount 条路由") { showWorkerModels = true }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("提供商管理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 Row(
                     Modifier
@@ -295,53 +284,36 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                     Text("添加提供商", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
                 }
             }
-            if (data.providers.isEmpty()) {
-                Text(
-                    "还没有配置提供商。添加一个提供商并配置模型后即可开始对话。",
-                    color = c.muted,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                )
-                XButton("添加提供商", onClick = { openEditor(null) }, modifier = Modifier.padding(horizontal = 16.dp))
-            }
-            for (provider in data.providers) {
-                Row(
-                    Modifier.fillMaxWidth().clickable { openEditor(provider) }.padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(provider.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.width(6.dp))
-                            Pill(
-                                when (provider.source) {
-                                    "builtin" -> "内置"
-                                    "catalog" -> "目录"
-                                    else -> "自定义"
-                                },
-                                c.muted, c.bubble,
-                            )
-                        }
-                        Text(
-                            listOf(
-                                provider.baseUrl.ifEmpty { "使用默认接口地址" },
-                                "${provider.models.size} 个模型",
-                                if (provider.hasApiKey) "密钥已配置" else "未配置密钥",
-                            ).joinToString(" · "),
-                            color = c.muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        )
-                        if (!provider.ready) {
-                            Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, fontSize = 11.sp)
-                        }
-                    }
-                    Text("编辑", color = c.blue, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) { openEditor(provider) }.padding(8.dp))
-                    Text("删除", color = c.danger, fontSize = 13.sp, modifier = Modifier.clickable(enabled = !busy) { deleteTarget = provider }.padding(8.dp))
+            SettingsGroup {
+                if (data.providers.isEmpty()) {
+                    Text("还没有配置提供商。添加一个提供商并配置模型后即可开始对话。", color = c.secondary,
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(14.dp))
                 }
-                DividerLine()
+                data.providers.forEachIndexed { index, provider ->
+                    if (index > 0) DividerLine()
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable(enabled = !busy) { openEditor(provider) }) {
+                            Text(provider.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val source = when (provider.source) {
+                                "builtin" -> "内置"
+                                "catalog" -> "目录"
+                                else -> "自定义"
+                            }
+                            Text(listOf(source, provider.baseUrl.ifEmpty { "使用默认接口地址" }, "${provider.models.size} 个模型",
+                                if (provider.hasApiKey) "密钥已配置" else "未配置密钥").joinToString(" · "),
+                                color = c.secondary, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (!provider.ready) Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, style = MaterialTheme.typography.labelSmall)
+                        }
+                        SettingsAction("编辑", enabled = !busy) { openEditor(provider) }
+                        SettingsAction("删除", enabled = !busy, danger = true) { deleteTarget = provider }
+                    }
+                }
             }
-            DividerLine()
-            SettingsRow("工作目录", value = settings.str("workdir"), onClick = { workdirDraft = settings.str("workdir") })
-            Text("工作目录保存在节点上；更改会影响该节点后续会话与任务的文件根目录。", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
+            SettingsGroup {
+                SettingsInfoLine("工作目录", settings.str("workdir").ifBlank { "未设置" }) { workdirDraft = settings.str("workdir") }
+            }
+            Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。",
+                color = c.tertiary, style = MaterialTheme.typography.labelSmall)
         }
     }
 

@@ -14,6 +14,18 @@ class PreviewKindTest {
     }
 
     @Test
+    fun recognizesCameraMediaAndParameterizedMimeTypes() {
+        for (ext in listOf("heic", "heif")) {
+            val name = "IMG.${ext.uppercase()}?size=2"
+            assertTrue(PreviewKindClassifier.hasImageExtension(name))
+            assertEquals("image", PreviewKindClassifier.previewKind(name))
+            assertEquals("image/$ext", PreviewKindClassifier.mimeForExtension(name))
+        }
+        assertTrue(PreviewKindClassifier.hasVideoExtension("clip.MOV#start"))
+        assertEquals("pdf", PreviewKindClassifier.previewKind("download", "Application/PDF; version=1.7"))
+    }
+
+    @Test
     fun keepsOtherRenderersAndOfficeFormats() {
         assertEquals("pdf", PreviewKindClassifier.previewKind("report.pdf"))
         assertEquals("audio", PreviewKindClassifier.previewKind("track.mp3"))

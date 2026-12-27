@@ -14,8 +14,11 @@ data class NodeRoute(
     val host: String,
     val port: Int,
     val manual: Boolean = false,
+    val lan: Boolean = !manual,
+    val manualPath: String = "",
 ) {
-    val origin: String get() = lanOrigin(host, port, scheme.ifBlank { "https" })
+    val origin: String get() = lanOrigin(if (':' in host && !host.startsWith('[')) "[$host]" else host, port, scheme.ifBlank { "https" })
+    val manualOrigin: String get() = origin + manualPath
 
     fun sameEndpoint(other: NodeRoute): Boolean =
         scheme.equals(other.scheme, ignoreCase = true) &&
@@ -29,6 +32,8 @@ data class NodeRoute(
         "host" to host,
         "port" to port,
         "manual" to manual,
+        "lan" to lan,
+        "manualPath" to manualPath,
     )
 
     companion object {
@@ -41,6 +46,8 @@ data class NodeRoute(
                 host = host,
                 port = port,
                 manual = o.bool("manual"),
+                lan = o.bool("lan", !o.bool("manual")),
+                manualPath = o.str("manualPath"),
             )
         }
 
@@ -92,12 +99,10 @@ data class LanBinding(
     val isUsableCredential: Boolean
         get() = !token.isNullOrBlank() && !needsReentry
 
-    fun primaryRoute(): NodeRoute = NodeRoute(
-        scheme = scheme.ifBlank { "https" },
-        host = host,
-        port = port,
-        manual = routes.any { it.manual && it.sameEndpoint(NodeRoute(scheme.ifBlank { "https" }, host, port)) },
-    )
+    fun primaryRoute(): NodeRoute {
+        val primary = NodeRoute(scheme.ifBlank { "https" }, host, port)
+        return routes.firstOrNull { it.sameEndpoint(primary) } ?: primary
+    }
 
     /** Latest verified address + remembered manual/previous routes, one entry per endpoint. */
     fun allRoutes(): List<NodeRoute> = normalizedRoutes(routes, primaryRoute())
@@ -111,7 +116,7 @@ data class LanBinding(
             this.host.equals(host.trim(), ignoreCase = true) &&
             effectiveCertHost.equals(host.trim(), ignoreCase = true) &&
             !certPem.isNullOrBlank() &&
-            this.certPem == certPem
+            this.certPem?.trim() == certPem.trim()
 
     /** A different host or a missing pinned certificate always requires trust confirmation first. */
     fun hasTrustedIdentityFor(host: String): Boolean =
@@ -119,14 +124,7 @@ data class LanBinding(
 
     fun normalized(): LanBinding {
         val safeScheme = scheme.ifBlank { "https" }.lowercase()
-        val primary = NodeRoute(
-            scheme = safeScheme,
-            host = host,
-            port = port,
-            manual = routes.any {
-                it.manual && it.sameEndpoint(NodeRoute(safeScheme, host, port))
-            },
-        )
+        val primary = primaryRoute().copy(scheme = safeScheme)
         return copy(
             scheme = safeScheme,
             credentialVersion = credentialVersion.coerceAtLeast(1),
@@ -149,16 +147,11 @@ data class LanBinding(
         newToken: String? = null,
         asManualRoute: Boolean = false,
         bumpCredentialVersion: Boolean = false,
+        manualPath: String = "",
     ): LanBinding {
         val safeScheme = scheme.ifBlank { "https" }.lowercase()
-        val oldScheme = this.scheme.ifBlank { "https" }
-        val oldPrimary = NodeRoute(
-            oldScheme, this.host, this.port,
-            manual = routes.any { it.manual && it.sameEndpoint(NodeRoute(oldScheme, this.host, this.port)) },
-        )
-        val targetBase = NodeRoute(safeScheme, host, port)
-        val isManual = asManualRoute || routes.any { it.manual && it.sameEndpoint(targetBase) }
-        val newRoute = targetBase.copy(manual = isManual)
+        val oldPrimary = primaryRoute()
+        val newRoute = NodeRoute(safeScheme, host, port, manual = asManualRoute, manualPath = manualPath)
         val tokenValue = newToken?.trim()?.takeIf { it.isNotEmpty() }
         val nextToken = tokenValue ?: token
         val tokenChanged = tokenValue != null && tokenValue != token
@@ -226,8 +219,13 @@ data class LanBinding(
                 val index = merged.indexOfFirst { it.sameEndpoint(route) }
                 if (index < 0) {
                     merged.add(route)
-                } else if (route.manual && !merged[index].manual) {
-                    merged[index] = merged[index].copy(manual = true)
+                } else {
+                    val previous = merged[index]
+                    merged[index] = previous.copy(
+                        manual = previous.manual || route.manual,
+                        lan = previous.lan || route.lan,
+                        manualPath = if (route.manual) route.manualPath else previous.manualPath,
+                    )
                 }
             }
             extra.forEach(::add)
@@ -242,9 +240,10 @@ data class ManualNode(
     val name: String,
     val origin: String,
     val token: String,
+    val harnessId: String? = null,
 ) {
     fun toJson(): JsonObject = Json.obj(
-        "id" to id, "name" to name, "origin" to origin, "token" to token,
+        "id" to id, "name" to name, "origin" to origin, "token" to token, "harnessId" to harnessId,
     )
 
     companion object {
@@ -253,10 +252,14 @@ data class ManualNode(
             name = o.str("name"),
             origin = o.str("origin"),
             token = o.str("token"),
+            harnessId = o.strOrNull("harnessId"),
         )
     }
 }
 
+data class LastConnection(val source: String, val harnessId: String, val manualId: String? = null)
+
+internal const val KEY_LAST_CONNECTION = "last_connection"
 internal const val KEY_LAST_DEVICES_PREF = "server_last_devices"
 
 internal fun lastDeviceKey(serverUrl: String, userId: String): String =
@@ -287,6 +290,20 @@ internal fun withLastDevice(raw: String?, serverUrl: String, userId: String, har
 interface SecureStore {
     fun getPref(key: String, default: String = ""): String
     fun setPref(key: String, value: String)
+
+    fun lastConnection(): LastConnection? {
+        val obj = Json.parseObject(getPref(KEY_LAST_CONNECTION)) ?: return null
+        val source = obj.str("source")
+        val id = obj.str("harnessId").trim()
+        if (id.isEmpty() || source !in setOf("lan", "manual", "claimed")) return null
+        return LastConnection(source, id, obj.strOrNull("manualId"))
+    }
+
+    fun setLastConnection(last: LastConnection?) {
+        setPref(KEY_LAST_CONNECTION, last?.let {
+            Json.obj("source" to it.source, "harnessId" to it.harnessId, "manualId" to it.manualId).toString()
+        }.orEmpty())
+    }
 
     /** Last successfully connected device harness_id, scoped by Server + account. */
     fun lastDevice(serverUrl: String, userId: String): String? {
@@ -502,8 +519,15 @@ class AndroidSecureStore(context: Context) : SecureStore {
             if (remaining.size != manuals.size) {
                 edit.putString(KEY_MANUAL_NODES, encodeManualNodes(remaining))
             }
-            existing?.allRoutes()?.forEach { edit.remove(TRUSTED_CERT_PREFIX + it.origin) }
+            existing?.allRoutes()?.forEach { route ->
+                for (origin in setOf(route.origin, route.manualOrigin)) {
+                    edit.remove(TRUSTED_CERT_PREFIX + origin)
+                    origin.toHttpUrlOrNull()?.let { edit.remove(TRUSTED_CERT_PREFIX + it.toString().trimEnd('/')) }
+                }
+            }
         }
+        val last = lastConnection()
+        if (last?.harnessId == harnessId && last.source != "claimed") edit.remove(KEY_LAST_CONNECTION)
         edit.commit()
     }
 

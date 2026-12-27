@@ -4,13 +4,21 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material3.Icon
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -65,10 +73,10 @@ private fun claimedKeyStatusText(key: ClaimedKey): String = when {
 }
 
 /**
- * Authentication/credential management shared by the pre-login Auth screen and
  * Settings → Auth. Creating a node API key talks to the connected node; Server
  * claim still requires an account session.
  */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun AuthContent(
     container: AppContainer,
@@ -147,7 +155,11 @@ fun AuthContent(
 
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
-        Text("Server 认领", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        com.xgrass.chat.ui.components.NoticeBanner("节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。")
+        Spacer(Modifier.height(12.dp))
+        Text("账号与节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text(account.serverUrl, color = c.muted, style = MaterialTheme.typography.bodySmall)
+        session?.let { Text("当前节点：${it.label}", color = c.muted, style = MaterialTheme.typography.bodySmall) }
         Spacer(Modifier.height(6.dp))
         if (account.user == null) {
             Text(
@@ -200,7 +212,7 @@ fun AuthContent(
                 },
             )
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 XButton(
                     text = if (claimBusy) "认领中…" else "认领",
                     onClick = {
@@ -545,12 +557,54 @@ fun AuthContent(
 @Composable
 fun AuthScreen(container: AppContainer, onBack: () -> Unit, onRequireLogin: (() -> Unit)? = null) {
     val c = LocalXColors.current
-    BackHandler { onBack() }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-        TopBar(title = "鉴权", onBack = onBack)
-        DividerLine()
-        Box(Modifier.fillMaxSize()) {
-            AuthContent(container, onRequireLogin = onRequireLogin ?: onBack)
+    val account by container.connections.account.collectAsState()
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val en = LocalAppLocale.current == "en"
+    var input by remember(account.user?.id, account.serverUrl) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember(account.user?.id, account.serverUrl) { mutableStateOf<String?>(null) }
+    fun submit() {
+        if (busy || input.isBlank()) return
+        val key = input.trim()
+        busy = true
+        error = null
+        focus.clearFocus()
+        scope.launch {
+            error = container.connections.claimKey(key)
+            busy = false
+            if (error == null) {
+                input = ""
+                onBack()
+            }
+        }
+    }
+    BackHandler { if (!busy) onBack() }
+    ConnectionPanelHost {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(enabled = !busy, onClick = onBack),
+                verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.ChevronLeft, contentDescription = null, tint = c.blue, modifier = Modifier.size(20.dp))
+                Text(if (en) "Back" else "返回", color = c.blue, style = MaterialTheme.typography.bodyMedium)
+            }
+            Text(if (en) "Authorization" else "鉴权", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(12.dp))
+        if (account.user == null) {
+            Text(if (en) "Sign in to your Server account before claiming a node key." else "认领节点 Key 需要先登录 Server 账号。", color = c.secondary)
+            Spacer(Modifier.height(12.dp))
+            XButton(if (en) "Sign in" else "前往登录", onClick = onRequireLogin ?: onBack, modifier = Modifier.fillMaxWidth())
+        } else {
+            Text(if (en) "Enter the node API key to add this device to your account." else "输入节点生成的 API Key，节点会出现在账号认领列表。", color = c.secondary)
+            Spacer(Modifier.height(12.dp))
+            XTextField(input, { input = it; error = null }, placeholder = if (en) "Node API key starting with xg_" else "xg_ 开头的节点 API Key",
+                password = true, enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.Done, onImeAction = { submit() })
+            Spacer(Modifier.height(12.dp))
+            XButton(if (busy) (if (en) "Claiming…" else "认领中…") else (if (en) "Claim key" else "认领到账号"),
+                onClick = { submit() }, enabled = !busy && input.isNotBlank(), modifier = Modifier.fillMaxWidth())
+            ErrorBanner(error, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
 }

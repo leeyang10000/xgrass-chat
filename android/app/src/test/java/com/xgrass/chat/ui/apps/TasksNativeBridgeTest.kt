@@ -70,6 +70,19 @@ class TasksNativeBridgeTest {
     }
 
     @Test
+    fun prefixedNodesUseAnExactListenerOriginAndKeepTheDocumentPrefix() {
+        val base = "https://node.example:8443/relay/node-1/"
+        val prefix = TasksNativeBridge.LIBRARY_PATH_PREFIX
+        assertEquals("https://node.example:8443", TasksNativeBridge.listenerOrigin(base))
+        assertNull(TasksNativeBridge.listenerOrigin("https://name@node.example/relay"))
+        assertTrue(TasksNativeBridge.isAllowedDocumentUrl("${base}apps/release/library/ui/index.html", base, prefix))
+        assertFalse(TasksNativeBridge.isAllowedDocumentUrl("https://node.example:8443/apps/release/library/ui/index.html", base, prefix))
+        assertFalse(TasksNativeBridge.isAllowedDocumentUrl("https://node.example:8443/relay/node-2/apps/release/library/ui/index.html", base, prefix))
+        assertFalse(TasksNativeBridge.isAllowedDocumentUrl("${base}apps/release/tasks/ui/index.html", base, prefix))
+        assertFalse(TasksNativeBridge.isAllowedDocumentUrl("${base}apps/release/library/data/index.html", base, prefix))
+    }
+
+    @Test
     fun artifactIdRejectsPathsAndOversizedValues() {
         assertTrue(TasksNativeBridge.validArtifactId("art-abc_1.2"))
         assertTrue(TasksNativeBridge.validArtifactId("kb:doc-1"))

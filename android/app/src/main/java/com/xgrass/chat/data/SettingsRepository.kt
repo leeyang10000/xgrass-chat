@@ -83,7 +83,9 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
 
     suspend fun applyAppearance(body: JsonObject): JsonObject = call { _, api ->
         api.postJson("/api/appearance", body) ?: throw HarnessError("外观响应为空")
-    }.also(::adoptSettings)
+    }.also { response ->
+        _codeBlockCollapsed.value = response.bool("codeBlockCollapsed", _codeBlockCollapsed.value)
+    }
 
     suspend fun applySettings(body: JsonObject): JsonObject = call { _, api ->
         api.postJson("/api/settings", body) ?: JsonObject()

@@ -5,19 +5,15 @@
 
 package com.xgrass.chat.ui
 
-import android.app.Activity
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -28,14 +24,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
@@ -54,7 +54,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,15 +67,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
-import com.xgrass.chat.data.ChatController
 import com.xgrass.chat.data.PendingAttachment
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.ui.components.ApprovalCardView
@@ -90,23 +87,17 @@ import com.xgrass.chat.ui.components.ChatTopBar
 import com.xgrass.chat.ui.components.EmptyChatState
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
-import com.xgrass.chat.ui.components.TaskListPanelView
 import com.xgrass.chat.ui.components.XInlineIconButton
-import com.xgrass.chat.ui.components.XNoticeBanner
-import com.xgrass.chat.ui.components.NoticeTone
 import com.xgrass.chat.ui.components.XStatusPane
-import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
-
 @Composable
 fun ChatScreen(
     container: AppContainer,
+    modifier: Modifier = Modifier,
     focused: Boolean = true,
     drawerOpen: Boolean = false,
     onOpenDrawer: () -> Unit = {},
@@ -128,9 +119,9 @@ fun ChatScreen(
     val session by container.nodeManager.info.collectAsState()
     val chat by container.chatController.stateFlow.collectAsState()
     // Render cache covers the previous, current and next message viewport (three screens).
-    val listState = rememberLazyListState(
-        cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f),
-    )
+    val listState = androidx.compose.runtime.key(chat.streamGeneration) {
+        rememberLazyListState(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f))
+    }
     val density = LocalDensity.current
     val chatState = rememberUpdatedState(chat)
     val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
@@ -141,33 +132,10 @@ fun ChatScreen(
         onDispose { MarkdownRenderCache.clear() }
     }
 
-    var taskPanelExpanded by remember { mutableStateOf(true) }
-    var attachError by remember { mutableStateOf<String?>(null) }
-    var followBottom by remember { mutableStateOf(true) }
-    var showBackToBottom by remember { mutableStateOf(false) }
+    var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
+    var followBottom by remember(session?.generation) { mutableStateOf(true) }
+    var showBackToBottom by remember(session?.generation) { mutableStateOf(false) }
     var nearTop by remember { mutableStateOf(false) }
-    var olderWarmed by remember(session?.generation) { mutableStateOf(false) }
-
-    LaunchedEffect(chat.notice) {
-        val message = chat.notice ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
-        container.chatController.setNotice(null)
-    }
-    LaunchedEffect(chat.submitError) {
-        val message = chat.submitError ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
-        container.chatController.clearSubmitError()
-    }
-    LaunchedEffect(attachError) {
-        val message = attachError ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
-        attachError = null
-    }
-    LaunchedEffect(chat.historyError) {
-        val message = chat.historyError ?: return@LaunchedEffect
-        if (message.isNotBlank()) showAppToast(context, message)
-    }
-
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -189,12 +157,6 @@ fun ChatScreen(
         }
     }
 
-    val scrolledUnder by remember {
-        derivedStateOf {
-            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
-        }
-    }
-
     suspend fun alignLastEnd() {
         val count = chatState.value.entries.size
         if (count == 0) return
@@ -206,42 +168,49 @@ fun ChatScreen(
         }
         val info = listState.layoutInfo
         val lastVisibleInfo = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
-        val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size - info.viewportEndOffset
+        val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size + info.afterContentPadding - info.viewportEndOffset
         if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
     }
 
     // Observe the real viewport: drag up pauses follow, reaching the bottom resumes it.
     val dragging by listState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(listState, dragging) {
+    LaunchedEffect(listState, dragging, session?.generation) {
         snapshotFlow {
             val info = listState.layoutInfo
             val lastIndex = info.totalItemsCount - 1
             val last = info.visibleItemsInfo.lastOrNull()
             val distance = when {
                 lastIndex < 0 -> 0
-                last == null -> Int.MAX_VALUE
-                else -> (last.offset + last.size - info.viewportEndOffset).coerceAtLeast(0)
+                last == null || last.index != lastIndex -> Int.MAX_VALUE
+                else -> (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
             }
             val firstIndex = info.visibleItemsInfo.firstOrNull()?.index ?: -1
             Triple(distance, firstIndex, info.visibleItemsInfo.size)
         }.collect { (distance, firstIndex, _) ->
-            val thresholdPx = with(density) { 4.dp.toPx() }
-            val arrowPx = with(density) { 140.dp.toPx() }
+            val thresholdPx = with(density) { 80.dp.toPx() }
             val atBottom = distance <= thresholdPx
             if (atBottom) {
                 followBottom = true
                 showBackToBottom = false
             } else if (dragging || !followBottom) {
                 if (dragging) followBottom = false
-                showBackToBottom = !followBottom && distance >= arrowPx
+                showBackToBottom = !followBottom
             }
             nearTop = firstIndex <= 1
         }
     }
 
+    LaunchedEffect(chat.busy, session?.generation) {
+        if (chat.busy) {
+            followBottom = true
+            showBackToBottom = false
+            alignLastEnd()
+        }
+    }
+
     // Frame-coalesced follow: conflate streaming updates and align once per frame.
-    LaunchedEffect(listState, followBottom) {
-        if (!followBottom) return@LaunchedEffect
+    LaunchedEffect(listState, followBottom, dragging, drawerOpen, session?.generation) {
+        if (!followBottom || dragging || drawerOpen) return@LaunchedEffect
         snapshotFlow {
             val entries = chatState.value.entries
             val last = entries.lastOrNull()
@@ -250,36 +219,19 @@ fun ChatScreen(
                     "${last.id}:${last.text.length}:${last.thinking.length}:${last.tools.size}:${last.tools.sumOf { it.content.length }}:${last.taskCards.size}:${last.processPending}"
                 else -> last?.id
             }
-            entries.size to version
+            val layout = listState.layoutInfo
+            Triple(entries.size, version, layout.viewportEndOffset to layout.visibleItemsInfo.lastOrNull()?.size)
         }.conflate().collect {
             withFrameNanos { }
             alignLastEnd()
         }
     }
 
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    LaunchedEffect(imeVisible, followBottom) {
-        if (followBottom && chatState.value.entries.isNotEmpty()) {
-            withFrameNanos { }
-            alignLastEnd()
-        }
-    }
-
-    // Warm one extra history page after the first paint, matching desktop.
-    LaunchedEffect(session?.generation, chat.hasMore, chat.loadingHistory, chat.loadingOlder, chat.historyError, chat.entries.size) {
-        if (olderWarmed) return@LaunchedEffect
-        if (chat.loadingHistory || chat.loadingOlder || chat.historyError != null) return@LaunchedEffect
-        if (chat.hasMore && chat.beforeSeq != null && chat.entries.isNotEmpty()) {
-            olderWarmed = true
-            container.chatController.loadOlder()
-        }
-    }
-
     // Auto-prefetch when the reader is within two message viewports of the
     // loaded top. Stops on no-more/error; retry stays explicit.
-    val measuredHeights = remember { LinkedHashMap<String, Int>() }
-    LaunchedEffect(listState, chat.hasMore, chat.loadingOlder, chat.historyError, chat.beforeSeq, chat.entries.size) {
-        if (!chat.hasMore || chat.loadingOlder || chat.historyError != null || chat.beforeSeq == null) return@LaunchedEffect
+    val measuredHeights = remember(session?.generation) { LinkedHashMap<String, Int>() }
+    LaunchedEffect(listState, chat.hasMore, chat.loadingOlder, chat.historyError, chat.beforeSeq, chat.entries.size, drawerOpen) {
+        if (drawerOpen || !chat.hasMore || chat.loadingOlder || chat.historyError != null || chat.beforeSeq == null) return@LaunchedEffect
         snapshotFlow {
             val info = listState.layoutInfo
             val entries = chatState.value.entries
@@ -297,7 +249,7 @@ fun ChatScreen(
             val average = if (measuredHeights.isNotEmpty()) measuredHeights.values.average().toFloat()
             else if (info.visibleItemsInfo.isNotEmpty()) visibleSum.toFloat() / info.visibleItemsInfo.size
             else viewport / 4f
-            val offsetAbove = if (first != null) (first.offset - info.viewportStartOffset).coerceAtLeast(0) else 0
+            val offsetAbove = if (first != null) (info.viewportStartOffset - first.offset).coerceAtLeast(0) else 0
             val remaining = firstIndex * average + offsetAbove
             remaining < viewport * 2f
         }.distinctUntilChanged().collect { withinBuffer ->
@@ -307,59 +259,59 @@ fun ChatScreen(
         }
     }
 
-    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    var pickingFor by remember(session?.generation) { mutableStateOf<Long?>(null) }
+    fun ingest(uris: List<Uri>) {
+        val generation = pickingFor ?: return
+        pickingFor = null
+        if (uris.isEmpty() || generation != chat.streamGeneration) return
         scope.launch {
             attachError = null
             for (uri in uris) {
+                val current = container.chatController.stateFlow.value
+                if (current.streamGeneration != generation) return@launch
+                if (current.draftAttachments.size >= 8) {
+                    attachError = L("最多添加 8 个附件", "Up to 8 attachments")
+                    break
+                }
                 val result = withContext(Dispatchers.IO) { readAttachment(context, uri) }
-                result.onSuccess { container.chatController.addAttachment(it) }
-                    .onFailure { attachError = it.message ?: "读取附件失败" }
+                result.onSuccess { container.chatController.addAttachment(it, generation) }
+                    .onFailure { attachError = it.message ?: L("读取附件失败", "Unable to read attachment") }
             }
         }
     }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), ::ingest)
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8), ::ingest)
+    val (recording, toggleVoice) = rememberVoiceInput(
+        generation = chat.streamGeneration,
+        enabled = focused && chat.approvals.isEmpty() && chat.questions.isEmpty() && chat.planReviews.isEmpty(),
+        onText = { container.chatController.updateDraft(it, chat.streamGeneration) },
+        onError = { attachError = it },
+    )
 
-    val speechAvailable = remember(context) {
-        runCatching {
-            SpeechRecognizer.isRecognitionAvailable(context) &&
-                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(context.packageManager) != null
-        }.getOrDefault(false)
-    }
-    val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull().orEmpty()
-            if (spoken.isNotBlank()) {
-                val existing = container.chatController.stateFlow.value.draft
-                container.chatController.updateDraft(if (existing.isBlank()) spoken else "$existing $spoken")
-            }
-        }
-    }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(c.bg)
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = {
-                    focusManager.clearFocus()
-                    keyboard?.hide()
-                })
-            },
+    ChatDrawer(
+        modifier = modifier,
+        open = drawerOpen,
+        container = container,
+        session = session,
+        chat = chat,
+        onOpen = onOpenDrawer,
+        onDismiss = onCloseDrawer,
+        onOpenConnection = onOpenConnection,
+        onOpenApps = onOpenApps,
+        onOpenSettings = onOpenSettings,
+        onOpenTask = onOpenTask,
     ) {
         Column(
             Modifier
                 .fillMaxSize()
-                .background(c.bg)
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = { focusManager.clearFocus(); keyboard?.hide() })
+                }
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .imePadding()
                 .navigationBarsPadding(),
         ) {
-            ChatTopBar(
-                session = session,
-                chat = chat,
-                scrolledUnder = scrolledUnder,
-                onOpenDrawer = onOpenDrawer,
-                onOpenConnection = onOpenConnection,
-            )
+            ChatTopBar(session, chat, onOpenDrawer)
 
             // ---------------------------------------------------------- transcript
             Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -389,27 +341,17 @@ fun ChatScreen(
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
-                    chat.entries.isEmpty() -> {
-                        EmptyChatState(
-                            onSuggestion = { text ->
-                                container.chatController.updateDraft(text)
-                                if (container.chatController.sendCurrentDraft()) {
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
-                                }
-                            },
-                        )
-                    }
+                    chat.entries.isEmpty() -> EmptyChatState()
                     else -> {
                         CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
-                        ChatTimeline(
-                            entries = chat.entries,
-                            chat = chat,
-                            listState = listState,
-                            onOpenTask = onOpenTask,
-                            onOpenPreview = onOpenPreview,
-                            onOpenApp = { key -> container.appsController.openApp(key) },
-                        )
+                            ChatTimeline(
+                                entries = chat.entries,
+                                chat = chat,
+                                listState = listState,
+                                onOpenTask = onOpenTask,
+                                onOpenPreview = onOpenPreview,
+                                onOpenApp = { key -> container.appsController.openApp(key) },
+                            )
                         }
                         if (chat.loadingOlder && nearTop) {
                             Box(
@@ -465,38 +407,12 @@ fun ChatScreen(
                 }
             }
 
-            // ------------------------------------------------------ stream banner
-            val streamStatus = chat.streamStatus
-            if (session != null && streamStatus != "open" && streamStatus != "idle") {
-                val text = when (streamStatus) {
-                    "reconnecting" -> L("重新连接中…", "Reconnecting…")
-                    "unauthorized" -> L("节点凭据被拒绝（401），请重新鉴权", "Node rejected the credential (401)")
-                    "forbidden" -> L("权限不足（403）", "Insufficient permission (403)")
-                    else -> L("正在连接节点…", "Connecting to node…")
+            chat.notice?.let { message ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).background(c.bgSoft).padding(start = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption(LocalXFontScale.current))
+                    XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), { container.chatController.setNotice(null) }, iconSize = 16.dp)
                 }
-                val danger = streamStatus == "unauthorized" || streamStatus == "forbidden"
-                Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp), contentAlignment = Alignment.Center) {
-                    Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
-                        XNoticeBanner(text, tone = if (danger) NoticeTone.Danger else NoticeTone.Info)
-                    }
-                }
-            }
-
-            // ------------------------------------------------------ task list/queue
-            if (chat.runningTasks.isNotEmpty()) {
-                TaskListPanelView(
-                    tasks = chat.runningTasks,
-                    expanded = taskPanelExpanded,
-                    onToggle = { taskPanelExpanded = !taskPanelExpanded },
-                    onOpenTask = onOpenTask,
-                )
-            }
-            if (chat.queued.isNotEmpty()) {
-                QueuePanel(
-                    queued = chat.queued,
-                    busySend = container.store.getPref(ChatController.KEY_BUSY_SEND, "queue"),
-                    onRemove = { container.chatController.removeQueued(it) },
-                )
             }
 
             // ----------------------------------------------------- composer/overlay
@@ -505,6 +421,21 @@ fun ChatScreen(
             val planReview = chat.planReviews.firstOrNull()
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
+                    (chat.submitError ?: attachError)?.let { message ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                            .background(c.red.copy(alpha = 0.08f), RoundedCornerShape(UiRadius.sm)).padding(start = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(message, color = c.red, style = XType.caption(LocalXFontScale.current),
+                                maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), {
+                                container.chatController.clearSubmitError()
+                                attachError = null
+                            }, iconSize = 16.dp)
+                        }
+                    }
+                    if (approval == null && question == null && planReview == null && chat.queued.isNotEmpty()) {
+                        QueuePanel(chat.queued, container.chatController::removeQueued)
+                    }
                     when {
                         approval != null -> {
                             Box(Modifier.padding(horizontal = 12.dp)) {
@@ -555,36 +486,19 @@ fun ChatScreen(
                         else -> ChatComposer(
                             chat = chat,
                             container = container,
-                            speechAvailable = speechAvailable,
-                            onPickFiles = { pickFiles.launch(arrayOf("*/*")) },
-                            onSpeech = {
-                                runCatching {
-                                    speechLauncher.launch(
-                                        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (en) "en-US" else "zh-CN")
-                                            putExtra(RecognizerIntent.EXTRA_PROMPT, if (en) "Voice input" else "语音输入")
-                                        },
-                                    )
-                                }
+                            recording = recording,
+                            onPickFiles = { pickingFor = chat.streamGeneration; pickFiles.launch(arrayOf("*/*")) },
+                            onPickMedia = {
+                                pickingFor = chat.streamGeneration
+                                pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             },
+                            onSpeech = { attachError = null; toggleVoice() },
                             onOpenPreview = onOpenPreview,
                         )
                     }
                 }
             }
         }
-
-        ChatDrawer(
-            open = drawerOpen,
-            container = container,
-            session = session,
-            chat = chat,
-            onDismiss = onCloseDrawer,
-            onOpenConnection = onOpenConnection,
-            onOpenApps = onOpenApps,
-            onOpenSettings = onOpenSettings,
-        )
     }
 }
 
@@ -603,51 +517,19 @@ private fun PaddingQueueHint(count: Int) {
 @Composable
 private fun QueuePanel(
     queued: List<com.xgrass.chat.domain.QueuedMessage>,
-    busySend: String,
     onRemove: (String) -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
-    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), contentAlignment = Alignment.Center) {
-        Column(
-            Modifier
-                .widthIn(max = UiMetrics.composerMaxWidth.dp)
-                .fillMaxWidth()
-                .background(c.surface, RoundedCornerShape(UiRadius.md))
-                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            Text(
-                when {
-                    busySend == "now" -> if (en) "Steer · ${queued.size}" else "插话 · ${queued.size} 条"
-                    else -> if (en) "Queued · ${queued.size}" else "排队 · ${queued.size} 条"
-                },
-                color = c.tertiary,
-                style = XType.caption(),
-            )
-            for (item in queued) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        item.text.ifBlank { item.attachments.joinToString("、") { it.name } },
-                        style = XType.base(14f, 1.55f),
-                        color = c.text,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    XInlineIconButton(
-                        icon = Icons.Outlined.Close,
-                        contentDescription = if (en) "Remove queued message" else "移除排队消息",
-                        onClick = { onRemove(item.id) },
-                        visualSize = 32.dp,
-                        iconSize = 16.dp,
-                        tint = c.tertiary,
-                        touchSize = 48.dp,
-                    )
-                }
+    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(queued, key = { it.id }) { item ->
+            Row(Modifier.background(c.surface, CircleShape).border(UiRadius.hairline, c.border, CircleShape)
+                .padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                val label = item.text.ifBlank { if (en) "Attachment" else "附件" }.take(24)
+                Text(if (en) "Queued: $label" else "排队：$label", style = XType.caption(LocalXFontScale.current),
+                    color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 240.dp))
+                XInlineIconButton(Icons.Outlined.Close, if (en) "Remove queued message" else "移除排队消息",
+                    { onRemove(item.id) }, iconSize = 14.dp)
             }
         }
     }

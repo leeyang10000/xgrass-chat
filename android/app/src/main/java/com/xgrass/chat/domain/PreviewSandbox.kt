@@ -40,6 +40,29 @@ object PreviewSandbox {
         return STORAGE_SHIM + html
     }
 
+    private fun policy(scripts: String) =
+        """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src $scripts; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">"""
+
+    fun htmlDocument(source: String): String {
+        val prefix = policy("'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:") + STORAGE_SHIM
+        // Install policy before any supplied markup, even for malformed or headless documents.
+        val header = HTML_HEADER.find(source)
+        if (header != null) {
+            val end = header.range.last + 1
+            val head = if (header.groups[1] == null) "<head>$prefix</head>" else prefix
+            return source.substring(0, end) + head + source.substring(end)
+        }
+        return """<!doctype html><html><head>$prefix<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>$source</body></html>"""
+    }
+
+    fun svgDocument(source: String): String {
+        // SVG is an image resource, never active markup in the preview document.
+        val image = java.util.Base64.getEncoder().encodeToString(source.toByteArray())
+        return """<!doctype html><html><head>${policy("'none'")}<meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0}img{width:100%;height:100vh;object-fit:contain}</style></head><body><img alt="SVG" src="data:image/svg+xml;base64,$image"></body></html>"""
+    }
+
+    private val HTML_HEADER = Regex("""(?i)^\uFEFF?\s*(?:<!doctype\s+html\s*>\s*)?<html\b[^>]*>\s*(<head\b[^>]*>)?""")
+
     /** Hide a leading YAML frontmatter block; plan files store metadata there. */
     fun stripFrontmatter(text: String): String {
         if (!text.startsWith("---")) return text

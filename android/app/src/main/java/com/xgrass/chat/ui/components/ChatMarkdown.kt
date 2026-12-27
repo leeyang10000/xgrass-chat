@@ -8,19 +8,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -31,7 +32,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -39,7 +39,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -96,7 +95,7 @@ private fun fenceOpen(line: String): Pair<Char, Int>? {
 /** Split chat markdown into prose and top-level fenced code blocks (unclosed fences stream at the tail). */
 internal fun splitChatMarkdown(text: String): List<ChatMarkdownSegment> {
     if (text.isEmpty()) return emptyList()
-    val lines = text.split("\n")
+    val lines = text.lines()
     val result = ArrayList<ChatMarkdownSegment>()
     val prose = StringBuilder()
     fun flushProse() {
@@ -117,8 +116,7 @@ internal fun splitChatMarkdown(text: String): List<ChatMarkdownSegment> {
         }
         flushProse()
         val (marker, runLength) = open
-        var infoStart = line.indexOf(marker).let { idx -> if (idx < 0) 0 else idx + runLength }
-        val info = line.substring(infoStart.coerceAtMost(line.length)).trim()
+        val info = line.substring(line.indexOf(marker) + runLength).trim()
         index += 1
         val codeLines = ArrayList<String>()
         var closed = false
@@ -146,20 +144,57 @@ internal fun splitChatMarkdown(text: String): List<ChatMarkdownSegment> {
     return result
 }
 
+internal fun isCollapsibleSummary(text: String): Boolean {
+    val trimmed = text.trim()
+    return trimmed.length > PEEK_CHARS || trimmed.lineSequence().drop(PEEK_LINES).any()
+}
+
+internal fun showsCodeFade(code: String): Boolean = code.lineSequence().drop(2).any()
+
+@Composable
+internal fun CollapsibleMarkdownText(text: String, messageKey: String) {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val collapsible = remember(text) { isCollapsibleSummary(text) }
+    var expanded by rememberSaveable(messageKey) { mutableStateOf(false) }
+    val collapsed = collapsible && !expanded
+    val peek = with(LocalDensity.current) { (24f * chatFontScale() * PEEK_LINES).sp.toDp() }
+    Column(Modifier.fillMaxWidth()) {
+        if (collapsible) {
+            Box(Modifier.align(Alignment.End)) {
+                CodeToolbarAction(
+                    label = if (collapsed) (if (en) "Expand" else "展开") else (if (en) "Collapse" else "折叠"),
+                    contentDescription = if (collapsed) (if (en) "Expand summary" else "展开总结") else (if (en) "Collapse summary" else "折叠总结"),
+                    onClick = { expanded = !expanded },
+                )
+            }
+        }
+        Box(Modifier.fillMaxWidth().then(if (collapsed) Modifier.heightIn(max = peek).clipToBounds() else Modifier)) {
+            ChatMarkdownText(text, messageKey)
+            if (collapsed) {
+                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                    0.3f to c.surface.copy(alpha = 0f), 0.7f to c.surface.copy(alpha = 0.72f), 1f to c.surface,
+                )))
+            }
+        }
+    }
+}
+
 @Composable
 fun ChatMarkdownText(
     text: String,
     messageKey: String,
     modifier: Modifier = Modifier,
     selectable: Boolean = true,
+    compact: Boolean = false,
 ) {
     val segments = remember(text) { splitChatMarkdown(text) }
     val renderer = rememberMarkwon()
-    val localState = remember { ChatCodeBlockState() }
-    val state = LocalChatCodeBlockState.current ?: localState
+    val localState = remember(messageKey) { ChatCodeBlockState() }
+    val state = if (compact) localState else LocalChatCodeBlockState.current ?: localState
     val onOpenPreview = LocalOpenPreview.current
     var codeIndex = 0
-    Column(modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
         for (segment in segments) {
             when (segment) {
                 is ChatMarkdownSegment.Prose -> {
@@ -168,6 +203,7 @@ fun ChatMarkdownText(
                         modifier = Modifier.fillMaxWidth(),
                         selectable = selectable,
                         renderer = renderer,
+                        compact = compact,
                     )
                 }
                 is ChatMarkdownSegment.Code -> {
@@ -179,17 +215,12 @@ fun ChatMarkdownText(
                         stateKey = key,
                         state = state,
                         onOpenPreview = onOpenPreview,
-                        modifier = Modifier.padding(top = 8.dp, bottom = 8.dp),
+                        selectable = selectable,
                     )
                 }
             }
         }
     }
-}
-
-private fun languageKnown(lang: String): Boolean {
-    val family = lang.trim().lowercase().substringBefore(' ').substringBefore('{')
-    return family.isNotEmpty() && family in knownLanguageFamilies
 }
 
 private val knownLanguageFamilies = setOf(
@@ -385,25 +416,26 @@ private fun ChatCodeBlockView(
     stateKey: String,
     state: ChatCodeBlockState,
     onOpenPreview: (PreviewRequest) -> Unit,
+    selectable: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val clipboard = LocalClipboardManager.current
-    val scale = MaterialTheme.typography.bodyMedium.fontSize.value / 14f
+    val scale = chatFontScale()
     val fullCode = if (rawCode.endsWith("\n")) rawCode.dropLast(1) else rawCode
     val language = info.trim().lineSequence().firstOrNull()?.trim().orEmpty()
-    val languageLabel = if (languageKnown(language)) language else if (en) "Code" else "代码"
+    val languageLabel = language.ifBlank { "text" }
     val expanded = state.isExpanded(stateKey)
     val wrapped = state.isWrapped(stateKey)
     var copied by remember(stateKey) { mutableStateOf(false) }
     LaunchedEffect(copied) {
         if (copied) {
-            delay(1000)
+            delay(1400)
             copied = false
         }
     }
-    val styleKey = "${c.dark}|${c.codeBg.value}|${c.blue.value}|${c.green.value}|${c.amber.value}|${c.tertiary.value}|${languageFamily(language)}"
+    val styleKey = "${c.dark}|${c.codeBg.value}|${c.blueStrong.value}|${c.green.value}|${c.amber.value}|${c.red.value}|${c.tertiary.value}|${languageFamily(language)}"
     val highlightCache = remember(stateKey) { StreamingCodeCache() }
     val highlighted = remember(fullCode, styleKey) {
         highlightCache.update(fullCode, language, c, styleKey)
@@ -417,30 +449,33 @@ private fun ChatCodeBlockView(
             .background(c.codeBg)
             .border(UiRadius.hairline, c.border, shape),
     ) {
-        // In-block toolbar: language left; wrap, preview, copy, collapse on the right.
         Row(
-            Modifier
-                .fillMaxWidth()
-                .background(c.bgSoft)
-                .padding(horizontal = 14.dp, vertical = 4.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 languageLabel,
-                color = c.text,
-                style = XType.base(11f, 18f / 11f, FontWeight.Medium),
+                color = c.tertiary,
+                style = XType.micro(scale),
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 CodeToolbarAction(
-                    label = if (wrapped) (if (en) "No wrap" else "取消换行") else (if (en) "Wrap" else "自动换行"),
-                    contentDescription = if (wrapped) (if (en) "Disable line wrap" else "取消自动换行") else (if (en) "Enable line wrap" else "启用自动换行"),
-                    onClick = { state.toggleWrapped(stateKey) },
+                    label = if (copied) (if (en) "Copied" else "已复制") else (if (en) "Copy" else "复制"),
+                    contentDescription = if (copied) (if (en) "Copied" else "已复制") else (if (en) "Copy code" else "复制代码"),
+                    onClick = {
+                        if (!copied) {
+                            clipboard.setText(AnnotatedString(fullCode))
+                            copied = true
+                        }
+                    },
                 )
                 CodeToolbarAction(
                     label = if (en) "Preview" else "预览",
@@ -459,19 +494,14 @@ private fun ChatCodeBlockView(
                     },
                 )
                 CodeToolbarAction(
-                    label = if (copied) (if (en) "Copied" else "已复制") else (if (en) "Copy" else "复制"),
-                    contentDescription = if (copied) (if (en) "Copied" else "已复制") else (if (en) "Copy code" else "复制代码"),
-                    onClick = {
-                        if (!copied) {
-                            clipboard.setText(AnnotatedString(fullCode))
-                            copied = true
-                        }
-                    },
-                )
-                CodeToolbarAction(
                     label = if (expanded) (if (en) "Collapse" else "折叠") else (if (en) "Expand" else "展开"),
                     contentDescription = if (expanded) (if (en) "Collapse code block" else "折叠代码块") else (if (en) "Expand code block" else "展开代码块"),
                     onClick = { state.toggleExpanded(stateKey) },
+                )
+                CodeToolbarAction(
+                    label = if (wrapped) (if (en) "No wrap" else "取消换行") else (if (en) "Wrap" else "自动换行"),
+                    contentDescription = if (wrapped) (if (en) "Disable line wrap" else "取消自动换行") else (if (en) "Enable line wrap" else "启用自动换行"),
+                    onClick = { state.toggleWrapped(stateKey) },
                 )
             }
         }
@@ -480,43 +510,25 @@ private fun ChatCodeBlockView(
             val textModifier = Modifier.padding(
                 start = 16.dp,
                 end = 16.dp,
-                top = 12.dp,
-                bottom = if (!expanded) 8.dp else 14.dp,
+                top = 16.dp,
+                bottom = if (!expanded) 8.dp else 16.dp,
             )
-            if (wrapped) {
+            val body: @Composable () -> Unit = {
                 Text(
                     highlighted,
                     style = monoStyle,
-                    softWrap = true,
-                    maxLines = if (expanded) Int.MAX_VALUE else 4,
+                    softWrap = wrapped,
+                    maxLines = if (expanded) Int.MAX_VALUE else PEEK_LINES,
                     overflow = TextOverflow.Clip,
-                    modifier = textModifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().then(if (!wrapped) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
+                        .then(textModifier),
                 )
-            } else {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).then(textModifier),
-                ) {
-                    Text(
-                        highlighted,
-                        style = monoStyle,
-                        softWrap = false,
-                        maxLines = if (expanded) Int.MAX_VALUE else 4,
-                        overflow = TextOverflow.Clip,
-                    )
-                }
             }
-            if (!expanded) {
-                Box(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .fillMaxHeight(0.55f)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, c.codeBg.copy(alpha = 0.98f), c.codeBg),
-                            ),
-                        ),
-                )
+            if (selectable) SelectionContainer { body() } else body()
+            if (!expanded && showsCodeFade(fullCode)) {
+                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                    0.4f to c.codeBg.copy(alpha = 0f), 0.72f to c.codeBg.copy(alpha = 0.72f), 1f to c.codeBg,
+                )))
             }
         }
     }
@@ -531,7 +543,7 @@ private fun CodeToolbarAction(
     val c = LocalXColors.current
     Box(
         Modifier
-            .heightIn(min = 32.dp)
+            .widthIn(min = 48.dp).heightIn(min = 48.dp)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription }
             .padding(horizontal = 1.dp, vertical = 5.dp),
@@ -540,7 +552,7 @@ private fun CodeToolbarAction(
         Text(
             label,
             color = c.secondary,
-            style = XType.base(11f, 18f / 11f, FontWeight.Medium),
+            style = XType.base(11f * chatFontScale(), 18f / 11f, FontWeight.Medium),
             maxLines = 1,
         )
     }

@@ -45,6 +45,19 @@ class PreviewRepositoryTest {
     }
 
     @Test
+    fun rejectsNonHttpImagesAndUsesNodePathBasename() = runBlocking {
+        val (repository, manager) = repository()
+        try {
+            val failure = runCatching { repository.prepare(PreviewSource.ExternalImage("file:///private.jpg")) }.exceptionOrNull()
+            assertEquals("invalid_url", (failure as HarnessError).code)
+            assertEquals("photo.heic", PreviewSource.NodeFile("C:\\photos\\photo.heic", "").displayName)
+            assertEquals(0, server.requestCount)
+        } finally {
+            manager.disconnect()
+        }
+    }
+
+    @Test
     fun prepareNodeArchiveUsesArchiveListAndNeverDownloadsBytes() = runBlocking {
         server.enqueue(
             MockResponse()

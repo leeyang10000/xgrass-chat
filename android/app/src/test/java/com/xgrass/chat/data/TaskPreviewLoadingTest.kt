@@ -9,6 +9,17 @@ class TaskPreviewLoadingTest {
     private fun obj(json: String) = JsonParser.parseString(json).asJsonObject
 
     @Test
+    fun taskDetailKeepsAgentIdentityAndPrefersClassMetadata() {
+        val detail = TaskDetailResponse.fromJson(obj("""{"task":{"classId":3,"subAgentId":4},"subAgent":{"id":8,"status":"working"},"class":{"id":2}}"""))
+        assertEquals(8, detail.subAgentId)
+        assertEquals("working", detail.subAgentStatus)
+        assertEquals(2, detail.payload.classId)
+        val fallback = TaskDetailResponse.fromJson(obj("""{"task":{"classId":3,"subAgentId":4}}"""))
+        assertEquals(4, fallback.subAgentId)
+        assertEquals(3, fallback.payload.classId)
+    }
+
+    @Test
     fun turnPreviewParsesDirectTurnPayload() {
         val raw = obj("""{"seq":42,"thinking":"plan","tools":[{"id":"t1","name":"bash","content":"secret"}]}""")
         val turn = TaskRepository.normalizePreviewTurn(raw, 42)

@@ -125,9 +125,11 @@ class TurnActionsTest {
     }
 
     @Test
-    fun pureTaskReportTurnIsExcluded() {
-        val entries = listOf(user("u"), assistant("report", "report summary", reports = listOf(report())))
-        assertTrue(deriveTurnFooters(entries).isEmpty())
+    fun reportOnlyTurnHasCopyAndTimestampEvenWithALiveSibling() {
+        val entries = listOf(user("u"), assistant("report", reports = listOf(report())), assistant("live", live = true))
+        val footer = deriveTurnFooters(entries).values.single()
+        assertEquals("Title\n\nreport summary", footer.text)
+        assertEquals(2L, footer.timestamp)
     }
 
     @Test

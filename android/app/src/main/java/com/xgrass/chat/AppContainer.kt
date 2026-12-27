@@ -57,7 +57,6 @@ class AppContainer(private val application: Application) {
     val pendingNotification = MutableStateFlow<NotificationTarget?>(null)
 
     init {
-        // This callback runs only after the constructor completes (on connect/switch/disconnect).
         nodeManager = NodeSessionManager { generation ->
             previewRepository.onSessionReset()
             chatController.handleSessionReset(generation)
@@ -72,7 +71,6 @@ class AppContainer(private val application: Application) {
         previewRepository = PreviewRepository(application, store, nodeManager)
         chatController = ChatController(nodeManager, store)
         lanDiscovery = LanDiscoveryManager(application)
-        connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery)
         settingsRepository = SettingsRepository(nodeManager)
         taskRepository = TaskRepository(nodeManager)
         appearance = AppearanceController(store)
@@ -102,9 +100,14 @@ class AppContainer(private val application: Application) {
                 }
             }
         }
+        // ConnectionController may restore a node immediately and invoke the reset callback.
+        connections = ConnectionController(store, nodeManager, previewRepository, lanDiscovery) {
+            notifications.hasPermission() && notifications.masterEnabled()
+        }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 connections.onAppForeground()
+                chatController.onAppForeground()
             }
 
             override fun onStop(owner: LifecycleOwner) {

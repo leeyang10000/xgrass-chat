@@ -6,7 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -142,6 +143,8 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             if (appReturnTarget == "launchpad" && session != null &&
                 session?.generation == appReturnGeneration
             ) {
+                appReturnTarget = "chat"
+                appReturnGeneration = null
                 appsLaunchpadOpen = true
             }
         }
@@ -197,11 +200,12 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             if (session == null) {
                 ConnectionScreen(container, onClose = null)
             } else {
-                val overlaysActive = connectPanelOpen || settingsOpen || drawerOpen || taskId != null ||
+                val covered = connectPanelOpen || settingsOpen || taskId != null ||
                     previewStack.value.isNotEmpty() || appsLaunchpadOpen || appViewerOpen
                 ChatScreen(
                     container = container,
-                    focused = !overlaysActive,
+                    modifier = if (covered) Modifier.clearAndSetSemantics {} else Modifier,
+                    focused = !covered && !drawerOpen,
                     drawerOpen = drawerOpen,
                     onOpenDrawer = { if (session != null) drawerOpen = true },
                     onCloseDrawer = { drawerOpen = false },
@@ -288,7 +292,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                 }
                 previewStack.value.forEachIndexed { index, request ->
                     key(index) {
-                        FullScreenOverlay {
+                        FullScreenOverlay(transparent = request.lightbox) {
                             PreviewScreen(
                                 container = container,
                                 request = request,
@@ -357,7 +361,8 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 }
 
 @Composable
-private fun FullScreenOverlay(content: @Composable () -> Unit) {
-    val c = LocalXColors.current
-    Box(Modifier.fillMaxSize().background(c.bg)) { content() }
+private fun FullScreenOverlay(transparent: Boolean = false, content: @Composable () -> Unit) {
+    val background = if (transparent) Modifier else Modifier.background(LocalXColors.current.bg)
+    // Keep taps on empty areas of a modal page from hitting the chat behind it.
+    Box(Modifier.fillMaxSize().then(background).pointerInput(Unit) {}) { content() }
 }

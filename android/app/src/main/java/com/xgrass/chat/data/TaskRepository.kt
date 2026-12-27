@@ -1,7 +1,24 @@
 package com.xgrass.chat.data
 
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+
+internal data class TaskDetailResponse(
+    val payload: TaskPreviewPayload,
+    val subAgentId: Int = 0,
+    val subAgentStatus: String = "",
+) {
+    companion object {
+        fun fromJson(raw: JsonObject): TaskDetailResponse {
+            val agent = raw.obj("subAgent")
+            val payload = TaskPreviewPayload.fromJson(raw)
+            return TaskDetailResponse(
+                payload.copy(classId = raw.obj("class")?.intOrNull("id") ?: payload.classId),
+                agent?.intOrNull("id") ?: raw.obj("task")?.int("subAgentId") ?: 0,
+                agent?.str("status").orEmpty(),
+            )
+        }
+    }
+}
 
 /**
  * Read-only task preview loader. Live task deltas arrive through ChatController's
@@ -21,9 +38,11 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
 
     suspend fun loadMeta(taskId: Int): TaskPreviewPayload = loadView(taskId, "meta")
 
-    private suspend fun loadView(taskId: Int, view: String): TaskPreviewPayload {
-        val raw = getTaskJson(taskId, "/api/tasks/$taskId/preview?view=$view")
-        return TaskPreviewPayload.fromJson(raw)
+    private suspend fun loadView(taskId: Int, view: String): TaskPreviewPayload = loadDetail(taskId, view).payload
+
+    internal suspend fun loadDetail(taskId: Int, view: String): TaskDetailResponse {
+        require(view == "meta" || view == "outline" || view == "full")
+        return TaskDetailResponse.fromJson(getTaskJson(taskId, "/api/tasks/$taskId/preview?view=$view"))
     }
 
     suspend fun loadTurn(taskId: Int, seq: Int): TaskPreviewTurnPayload {

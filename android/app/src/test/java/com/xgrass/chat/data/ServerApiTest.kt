@@ -152,6 +152,64 @@ class ServerApiTest {
     }
 
     @Test
+    fun deviceNotificationPrefsLoadThenSaveAndRollbackFailedChanges() {
+        val store = MemorySecureStore()
+        val prefs = DeviceNotifications(store)
+        val api = ServerApi("http://127.0.0.1:${server.port}", bearer = "xs_token", allowHttp = true)
+        server.enqueue(jsonResponse(resource("devices_register_response.json")))
+        server.enqueue(jsonResponse("""{"preferences":{"chat_done":false,"schedule_reminder":true,"approval_ask":true}}"""))
+        server.enqueue(jsonResponse("""{"preferences":{"chat_done":false,"schedule_reminder":true,"approval_ask":false}}"""))
+        server.enqueue(jsonResponse("""{"error":"unavailable"}""", 503))
+        kotlinx.coroutines.runBlocking {
+            prefs.register(api, authorized = false) { true }
+            assertEquals(false, prefs.state.value.preferences["chat_done"])
+            assertEquals("0", store.getPref("notify_done"))
+            prefs.setEnabled("approval_ask", false, api) { true }
+            assertEquals("0", store.getPref("notify_approval"))
+            prefs.setEnabled("chat_done", true, api) { true }
+            assertEquals("0", store.getPref("notify_done"))
+            assertEquals(false, prefs.state.value.preferences["chat_done"])
+            assertFalse(prefs.state.value.busy)
+            assertTrue(prefs.state.value.error != null)
+        }
+        val registration = Json.parseObject(server.takeRequest().body.readUtf8())!!
+        assertEquals("none", registration.str("push_provider"))
+        assertFalse(registration.has("push_token"))
+        val path = "/v1/devices/${prefs.state.value.rowId}/notifications"
+        val get = server.takeRequest()
+        assertEquals("GET", get.method)
+        assertEquals(path, get.path)
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals(path, put.path)
+        assertEquals(Json.obj("chat_done" to false, "schedule_reminder" to true, "approval_ask" to false),
+            Json.parseObject(put.body.readUtf8()))
+    }
+
+    @Test
+    fun offlinePreferencesAreSentOnlyForTheRegisteredDevice() {
+        val prefs = DeviceNotifications(MemorySecureStore())
+        val api = ServerApi("http://127.0.0.1:${server.port}", bearer = "xs_token", allowHttp = true)
+        server.enqueue(jsonResponse("""{"device":{"id":"device-1","push_provider":"none"}}"""))
+        server.enqueue(jsonResponse("""{"preferences":{"schedule_reminder":false}}"""))
+        kotlinx.coroutines.runBlocking {
+            prefs.setEnabled("schedule_reminder", false, null) { true }
+            prefs.register(api, authorized = false) { true }
+            prefs.reset()
+            prefs.setEnabled("chat_done", false, api) { false }
+        }
+        assertNull(prefs.state.value.rowId)
+        assertEquals(false, prefs.state.value.preferences["schedule_reminder"])
+        assertEquals(true, prefs.state.value.preferences["chat_done"])
+        assertEquals(2, server.requestCount)
+        assertEquals("/v1/devices", server.takeRequest().path)
+        val write = server.takeRequest()
+        assertEquals("PUT", write.method)
+        assertEquals("/v1/devices/device-1/notifications", write.path)
+        assertFalse(Json.parseObject(write.body.readUtf8())!!.bool("schedule_reminder", true))
+    }
+
+    @Test
     fun keysClaimAndDevicesMatchContractShapes() {
         server.enqueue(jsonResponse(resource("claim_response.json")))
         server.enqueue(jsonResponse("""{"keys":[]}"""))

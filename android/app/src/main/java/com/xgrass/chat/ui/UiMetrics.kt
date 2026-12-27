@@ -8,13 +8,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Shared visual metrics for the Xgrass Android UI.
- *
- * Values are the Android `dp` equivalents of the reference Flutter logical
- * pixels. Everything is expressed once here so pages do not grow private
- * dimension tables.
- */
+/** Shared mobile dimensions in dp; Android touch targets remain at least 48dp. */
 object UiSpace {
     val xxs: Dp = 2.dp
     val xs: Dp = 4.dp
@@ -35,8 +29,7 @@ object UiSpace {
     /** Same-turn gap between process rows and the answer (8). */
     val inTurn: Dp = 8.dp
 
-    /** Gap between turns (24). */
-    val betweenTurns: Dp = 24.dp
+    val betweenTurns: Dp = 32.dp
 
     /** Card inner padding (14–16). */
     val cardPadding: Dp = 14.dp
@@ -74,28 +67,17 @@ object UiMetrics {
     const val headerKey: Float = 44f
     const val headerKeyVisual: Float = 44f
     const val headerIcon: Float = 22f
-    const val titlePillMinHeight: Float = 44f
-    const val titlePillPaddingHorizontal: Float = 16f
-    const val titlePillTitleSize: Float = 15f
-    const val titlePillTitleLine: Float = 1.3f
-    const val titlePillStatusSize: Float = 11f
-    const val titlePillStatusLine: Float = 1.25f
-
     /** Left drawer. */
     const val drawerWidth: Float = 320f
     const val drawerMinResidual: Float = 56f
-    /** Identity bar padding: start / top / end / bottom = 10 / 9 / 10 / 13. */
-    const val identityBarStart: Float = 10f
-    const val identityBarTop: Float = 9f
-    const val identityBarEnd: Float = 10f
-    const val identityBarBottom: Float = 13f
-    const val identityBarKey: Float = 44f
+    const val drawerCardScale: Float = 0.88f
+    const val drawerCardRadius: Float = 28f
 
     /** Chat timeline. */
     const val readingMaxWidth: Float = 720f
     const val readingGutter: Float = 16f
     const val readingVerticalPadding: Float = 8f
-    const val userBubbleMaxFraction: Float = 0.82f
+    const val userBubbleMaxFraction: Float = 0.70f
     const val processLead: Float = 24f
     const val processGap: Float = 8f
     const val processIndent: Float = 32f
@@ -108,32 +90,19 @@ object UiMetrics {
 
     /** Composer. */
     const val composerMaxWidth: Float = 696f
-    const val composerInset: Float = 12f
-    const val composerRadius: Float = 28f
-    const val composerRadiusFocusedFooter: Float = 20f
+    const val composerInset: Float = readingGutter
+    const val composerRadius: Float = 26f
+    const val composerMultilineRadius: Float = 22f
     const val composerInnerPadding: Float = 6f
     const val composerLeadingInset: Float = 6f
     const val composerNoLeadingInset: Float = 18f
     const val composerInputMinHeight: Float = 48f
-    const val composerKey: Float = 36f
-    const val composerKeyGap: Float = 6f
-    const val composerAddIcon: Float = 22f
-    const val composerTextSize: Float = 15f
-    const val composerTextLine: Float = 1.45f
-    const val composerAttachmentHeight: Float = 56f
+    const val composerKey: Float = 34f
+    const val composerTextSize: Float = 16f
+    const val composerAttachmentHeight: Float = 64f
     const val composerMaxLinesMin: Int = 2
     const val composerMaxLinesMax: Int = 6
     const val composerMaxHeightFraction: Float = 0.4f
-    /** RN-parity chat composer panel (only the chat input references RN). */
-    const val composerPanelRadius: Float = 24f
-    const val composerPanelPaddingH: Float = 8f
-    const val composerPanelPaddingTop: Float = 8f
-    const val composerPanelPaddingBottom: Float = 6f
-    const val composerEditorPaddingH: Float = 10f
-    const val composerEditorPaddingV: Float = 8f
-    const val composerToolbarHeight: Float = 48f
-    const val composerToolbarIcon: Float = 48f
-    const val composerAttachmentChipRadius: Float = 12f
     const val composerAttachmentMaxWidth: Float = 220f
 
     /** Settings. */
@@ -178,19 +147,19 @@ object UiMetrics {
         return lines.coerceIn(composerMaxLinesMin, composerMaxLinesMax)
     }
 
-    /** Bubble horizontal padding 16 / vertical 8, radius 20 on all corners. */
-    const val userBubblePaddingH: Float = 16f
+    const val userBubblePaddingH: Float = 12f
     const val userBubblePaddingV: Float = 8f
-    const val userBubbleRadius: Float = 20f
+    const val userBubbleRadius: Float = 16f
+    const val userBubbleTailRadius: Float = 6f
     const val userBubbleAttachmentGap: Float = 8f
 }
 
 /** Composer primary action resolved from chat state (pure, unit tested). */
 enum class ComposerAction { Stop, Voice, Send }
 
-fun composerAction(busy: Boolean, canSend: Boolean, speechAvailable: Boolean): ComposerAction = when {
-    busy && !canSend -> ComposerAction.Stop
-    !canSend && speechAvailable -> ComposerAction.Voice
+fun composerAction(busy: Boolean, canSend: Boolean, recording: Boolean): ComposerAction = when {
+    recording || (busy && !canSend) -> ComposerAction.Stop
+    !canSend -> ComposerAction.Voice
     else -> ComposerAction.Send
 }
 
@@ -201,7 +170,7 @@ enum class TimelineRowKind { HistoryEdge, User, AssistantBody, AssistantProcess,
 
 /**
  * Vertical gap before [current] given the previous row kind. Returns dp.
- * Gap rules: new turn 24; same-turn body/process 8; consecutive process 0;
+ * Gap rules: new turn 32; same-turn body/process 8; consecutive process 0;
  * card/card-like 12; turn actions 4 after body/card; first row / history edge 8.
  */
 fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Float {
@@ -209,7 +178,7 @@ fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Flo
     return when (current) {
         TimelineRowKind.HistoryEdge -> 8f
         TimelineRowKind.TurnActions -> 4f
-        TimelineRowKind.User -> 24f
+        TimelineRowKind.User -> UiSpace.betweenTurns.value
         TimelineRowKind.Reminder, TimelineRowKind.Compact -> 16f
         TimelineRowKind.TaskOrReport -> if (previous == TimelineRowKind.TaskOrReport) 8f else 12f
         TimelineRowKind.AssistantProcess -> when (previous) {

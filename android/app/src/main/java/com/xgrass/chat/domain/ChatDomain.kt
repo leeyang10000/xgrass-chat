@@ -85,6 +85,13 @@ data class AssistantEntry(
     val appMessages: List<AppMessageView> = emptyList(),
 ) : ChatEntry
 
+private fun AssistantEntry.hasVisibleContent(): Boolean =
+    error != null || text.isNotBlank() || thinking.isNotEmpty() || tools.isNotEmpty() ||
+        taskCards.isNotEmpty() || taskReports.isNotEmpty() || workerSummary != null ||
+        planCards.isNotEmpty() || presented.isNotEmpty() || cards.isNotEmpty() ||
+        appMessages.isNotEmpty() || workspaceChanges.isNotEmpty() || processPending ||
+        processSeqs.isNotEmpty() || processSummary.isNotBlank()
+
 data class CompactEntry(
     override val id: String,
     val timestamp: Long,
@@ -129,8 +136,7 @@ data class ChatState(
     val todos: List<TodoItem> = emptyList(),
     val planModeActive: Boolean = false,
     val planModePending: Boolean = false,
-    val pressureTokens: Long = 0,
-    val contextWindow: Long = 0,
+    val stats: SessionStats = SessionStats(),
     val hasMore: Boolean = false,
     val beforeSeq: Int? = null,
     val loadingHistory: Boolean = false,
@@ -142,9 +148,26 @@ data class ChatState(
     val submitError: String? = null,
     val notice: String? = null,
 ) {
-    val contextPercent: Int
-        get() = if (contextWindow <= 0 || pressureTokens <= 0) 0
-        else ((pressureTokens * 100.0) / contextWindow).toInt().coerceIn(0, 100)
+    val contextPercent: Int? get() = stats.contextPercent
+
+    val recentTasks: List<TaskCard>
+        get() {
+            val tasks = mutableMapOf<Int, TaskCard>()
+            for (entry in entries) {
+                if (entry !is AssistantEntry) continue
+                for (card in entry.taskCards) if (card.taskId > 0) tasks[card.taskId] = card
+                for (report in entry.taskReports) {
+                    if (report.taskId <= 0) continue
+                    val card = tasks[report.taskId] ?: TaskCard(report.taskId)
+                    tasks[report.taskId] = card.copy(
+                        task = card.task.ifEmpty { report.task.ifEmpty { report.title.orEmpty() } },
+                        subAgentName = card.subAgentName.ifEmpty { report.subAgentName },
+                        status = report.status,
+                    )
+                }
+            }
+            return tasks.values.sortedByDescending { it.taskId }
+        }
 
     /** Cards still considered active for the collapsible task list (history cards stay in timeline). */
     val runningTasks: List<TaskCard>
@@ -257,6 +280,7 @@ object ChatReducer {
                                 timestamp = ts,
                                 attachments = parseAttachments(item),
                                 plan = item.bool("plan"),
+                                serverId = item.strOrNull("id"),
                             ),
                         )
                     }
@@ -338,7 +362,7 @@ object ChatReducer {
                         id = stableId(item, "assistant"),
                         timestamp = roundStart ?: ts,
                         thinking = item.str("thinking"),
-                        text = item.str("text"),
+                        text = if (report == null) item.str("text") else "",
                         tools = tools,
                         planCards = planCards,
                         taskCards = taskCards,
@@ -405,9 +429,44 @@ object ChatReducer {
             schedules = payload.schedules,
             hasMore = payload.hasMore,
             beforeSeq = payload.beforeSeq,
-            contextWindow = stats?.long("contextWindow") ?: 0,
-            pressureTokens = stats?.long("pressureTokens") ?: 0,
+            stats = SessionStats.fromHistory(stats),
             streamGeneration = generation,
+        )
+    }
+
+    fun applyMode(state: ChatState, raw: JsonObject): ChatState {
+        val mode = raw.obj("mode") ?: return state
+        return state.copy(planModeActive = mode.bool("active"), planModePending = mode.bool("pending"))
+    }
+
+    fun reconcileHistory(state: ChatState, payload: HistoryPayload): ChatState {
+        val fresh = fromHistory(payload, state.streamGeneration)
+        val incoming = fresh.entries.mapTo(HashSet()) { it.id }
+        // Live and optimistic rows use transient IDs. Replace the overlapping tail
+        // with authoritative history instead of appending a second copy on resume.
+        val overlap = state.entries.indexOfFirst { it.id in incoming }
+        val older = when {
+            fresh.entries.isEmpty() -> state.entries
+            overlap >= 0 -> state.entries.take(overlap)
+            else -> state.entries.takeWhile { it.id.startsWith("h-") }
+        }
+        val tail = state.entries.drop(older.size)
+        val pending = tail.filter { entry ->
+            when (entry) {
+                is AssistantEntry -> entry.live
+                is UserEntry -> entry.id.startsWith("local-") && entry.serverId == null && state.submitting
+                else -> false
+            }
+        }
+        val keepCursor = older.isNotEmpty()
+        return state.copy(
+            entries = older + fresh.entries + pending,
+            schedules = mergeSchedules(fresh.schedules, state.schedules),
+            hasMore = if (keepCursor) state.hasMore else fresh.hasMore,
+            beforeSeq = if (keepCursor) state.beforeSeq else fresh.beforeSeq,
+            stats = fresh.stats,
+            historyError = null,
+            loadingHistory = false,
         )
     }
 
@@ -443,6 +502,7 @@ object ChatReducer {
                 } else state.entries
                 state.copy(
                     entries = nextEntries,
+                    stats = state.stats.start(event),
                     busy = true,
                     approvals = emptyList(),
                     questions = emptyList(),
@@ -450,7 +510,7 @@ object ChatReducer {
                     notice = null,
                 ).withLive { it.copy(live = true, finalized = false, retryText = null) }
             }
-            "step-start" -> state
+            "step-start" -> state.copy(stats = state.stats.start(event))
             "retry" -> state.withLive {
                 it.copy(retryText = "第 ${event.raw.int("attempt")}/${event.raw.int("max_attempts")} 次重试：${event.raw.str("reason")}")
             }
@@ -480,8 +540,7 @@ object ChatReducer {
                     val metrics = TurnMetrics.applyContext(a.metrics, a.live, event.raw)
                     if (metrics == a.metrics) a else a.copy(metrics = metrics)
                 },
-                pressureTokens = computePressure(event.raw) ?: state.pressureTokens,
-                contextWindow = event.raw.get("context_window")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: state.contextWindow,
+                stats = state.stats.record(event),
             )
             "approval-ask" -> state.copy(
                 approvals = state.approvals.filter { it.requestId != event.requestId } + ApprovalAsk(
@@ -561,7 +620,7 @@ object ChatReducer {
                             ),
                             metrics = TurnMetrics.applyDone(e.metrics, event.raw),
                         )
-                        if (produced || e.error != null) result else null
+                        result.takeIf { it.hasVisibleContent() }
                     } else e
                 }
                 state.copy(
@@ -570,8 +629,7 @@ object ChatReducer {
                     approvals = emptyList(),
                     questions = emptyList(),
                     planReviews = emptyList(),
-                    pressureTokens = computePressure(event.raw) ?: state.pressureTokens,
-                    contextWindow = event.raw.get("context_window")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: state.contextWindow,
+                    stats = state.stats.record(event),
                 )
             }
             "compaction-start" -> {
@@ -620,7 +678,7 @@ object ChatReducer {
         if (candidate is UserEntry && candidate.serverId == null && candidate.text == event.text) {
             val updated = candidate.copy(
                 serverId = event.id,
-                attachments = if (candidate.attachments.isNotEmpty()) candidate.attachments else attachments,
+                attachments = attachments.ifEmpty { candidate.attachments },
                 plan = candidate.plan || plan,
             )
             return state.copy(entries = state.entries.toMutableList().also { it[index] = updated })
@@ -791,7 +849,7 @@ object ChatReducer {
         val assistant = AssistantEntry(
             id = "report-${taskId ?: System.nanoTime()}",
             timestamp = System.currentTimeMillis(),
-            text = report?.summary ?: event.summary,
+            text = if (report == null) event.summary else "",
             taskReports = listOfNotNull(report),
             presented = event.files,
             finalized = true,
@@ -803,16 +861,16 @@ object ChatReducer {
                 next,
                 TaskCard(
                     taskId = taskId,
-                    task = report?.task.orEmpty().ifEmpty { "任务 #$taskId" },
-                    subAgentName = report?.subAgentName.orEmpty().ifEmpty { "子智能体" },
+                    task = report?.task.orEmpty().ifEmpty { report?.title.orEmpty() },
+                    subAgentName = report?.subAgentName.orEmpty(),
                     status = status,
                 ),
             )
         }
         val live = next.lastLive()
-        val cleaned = if (live != null && live.text.isEmpty() && live.tools.isEmpty() && live.thinking.isEmpty() && live.taskCards.isEmpty()) {
-            next.entries.filterNot { it.id == live.id }
-        } else next.entries
+        val cleaned = next.entries.filterNot { entry ->
+            entry.id == assistant.id || (entry === live && live != null && !live.hasVisibleContent())
+        }
         return next.copy(entries = cleaned + assistant)
     }
 
@@ -941,15 +999,6 @@ object ChatReducer {
 
     private fun taskIdOf(agent: JsonObject): Int? =
         if (agent.has("taskId")) agent.int("taskId") else if (agent.has("task_id")) agent.int("task_id") else null
-
-    private fun computePressure(raw: JsonObject): Long? {
-        val pressure = raw.get("pressure_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() }
-        if (pressure != null) return pressure
-        val input = raw.get("input_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: return null
-        val cacheRead = raw.get("cache_read_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: 0
-        val cacheWrite = raw.get("cache_write_tokens")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() } ?: 0
-        return input + cacheRead + cacheWrite
-    }
 
     private fun parseTodos(details: JsonObject?): List<TodoItem> =
         details?.arr("todos")?.objects()?.map {

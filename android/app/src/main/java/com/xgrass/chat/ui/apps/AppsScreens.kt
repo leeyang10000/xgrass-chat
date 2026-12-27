@@ -41,15 +41,38 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,7 +85,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,12 +103,13 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.AppSummary
 import com.xgrass.chat.data.AppUrlPolicy
 import com.xgrass.chat.data.AppViewerState
-import com.xgrass.chat.ui.DividerLine
+import androidx.compose.material3.MaterialTheme
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.XButton
-import com.xgrass.chat.ui.XTextField
+import com.xgrass.chat.ui.components.NoticeTone
+import com.xgrass.chat.ui.components.XNoticeBanner
 import com.xgrass.chat.ui.XType
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.components.ErrorBanner
@@ -87,6 +117,10 @@ import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.XInlineIconButton
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
+
+@Composable
+private fun appText(size: Float, lineHeight: Float, weight: FontWeight = FontWeight.Normal) =
+    XType.base(size * MaterialTheme.typography.bodyMedium.fontSize.value / 14f, lineHeight, weight)
 
 private fun appStatusLabel(status: String, locale: String): String {
     val zh = locale != "en"
@@ -116,51 +150,81 @@ private fun appCategoryLabel(category: String?, locale: String): String {
 private fun AppChip(label: String, active: Boolean, onClick: () -> Unit) {
     val c = LocalXColors.current
     Box(
-        Modifier
-            .heightIn(min = 48.dp)
-            .background(if (active) c.blueSoft else c.surface, RoundedCornerShape(UiRadius.sm))
-            .border(if (active) 1.dp else UiRadius.hairline, if (active) c.blue else c.border, RoundedCornerShape(UiRadius.sm))
-            .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+        Modifier.clip(CircleShape).selectable(active, role = Role.RadioButton, onClick = onClick)
+            .heightIn(min = 48.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             label,
-            color = if (active) c.blue else c.text,
-            style = XType.base(13f, 1.4f, if (active) FontWeight.SemiBold else FontWeight.Normal),
+            color = if (active) c.blue else c.secondary,
+            style = appText(12f, 1.4f, if (active) FontWeight.SemiBold else FontWeight.Normal),
+            modifier = Modifier.background(if (active) c.blueSoft else c.bgSoft, CircleShape)
+                .border(UiRadius.hairline, if (active) c.blueBorder else c.border, CircleShape)
+                .padding(horizontal = 12.dp, vertical = 7.dp),
         )
     }
 }
 
 @Composable
-private fun LaunchpadActionButton(
-    label: String,
-    onClick: () -> Unit,
-    enabled: Boolean,
-    primary: Boolean = false,
-) {
+private fun AppSearch(query: String, onChange: (String) -> Unit) {
     val c = LocalXColors.current
-    val shape = RoundedCornerShape(UiRadius.sm)
-    val bg = when {
-        !enabled -> c.surfaceStrong
-        primary -> c.blue
-        else -> Color.Transparent
+    val zh = LocalAppLocale.current != "en"
+    val focus = LocalFocusManager.current
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(UiRadius.md)
+    BasicTextField(
+        value = query,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.text),
+        cursorBrush = SolidColor(c.blue),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+    ) { field ->
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).background(c.bgSoft, shape)
+                .border(UiRadius.hairline, if (focused) c.blue else c.border, shape).padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Outlined.Search, null, Modifier.size(20.dp), tint = c.tertiary)
+            Box(Modifier.weight(1f)) {
+                if (query.isEmpty()) Text(if (zh) "搜索应用" else "Search apps", style = MaterialTheme.typography.bodyMedium, color = c.tertiary)
+                field()
+            }
+            if (query.isNotEmpty()) {
+                XInlineIconButton(Icons.Outlined.Cancel, if (zh) "清空搜索" else "Clear search", { onChange("") })
+            }
+        }
     }
-    val fg = when {
-        !enabled -> c.caption
-        primary -> if (c.dark) c.bg else Color.White
-        else -> c.text
-    }
-    Box(
-        Modifier
-            .heightIn(min = 48.dp)
-            .background(bg, shape)
-            .then(if (!primary) Modifier.border(UiRadius.hairline, c.borderStrong, shape) else Modifier)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
+}
+
+@Composable
+private fun AppProgress(label: String) {
+    val c = LocalXColors.current
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 36.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
     ) {
-        Text(label, color = fg, style = XType.base(14f, 1.4f, FontWeight.SemiBold))
+        CircularProgressIndicator(Modifier.size(18.dp), color = c.blue, strokeWidth = 2.dp)
+        Text(label, color = c.tertiary, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun AppEmptyState(title: String, subtitle: String, failed: Boolean = false) {
+    val c = LocalXColors.current
+    Column(
+        Modifier.fillMaxWidth().padding(vertical = 30.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(if (failed) Icons.Outlined.WarningAmber else Icons.Outlined.GridView, null,
+            Modifier.size(40.dp), tint = if (failed) c.amber else c.tertiary)
+        Text(title, color = c.text, style = MaterialTheme.typography.titleMedium)
+        Text(subtitle, color = c.secondary, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
     }
 }
 
@@ -176,9 +240,10 @@ fun AppsLaunchpadScreen(
     val controller = container.appsController
     val list by controller.listState.collectAsState()
     val session by container.nodeManager.info.collectAsState()
-    var query by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("") }
-    var diagnosticsOpen by remember { mutableStateOf(false) }
+    var query by rememberSaveable(session?.generation) { mutableStateOf("") }
+    var category by rememberSaveable(session?.generation) { mutableStateOf("") }
+    var detailKey by rememberSaveable(session?.generation) { mutableStateOf<String?>(null) }
+    var diagnosticsOpen by rememberSaveable(session?.generation) { mutableStateOf(true) }
 
     BackHandler { onClose() }
     LaunchedEffect(session?.generation) {
@@ -208,53 +273,48 @@ fun AppsLaunchpadScreen(
         }
     }
     val busy = list.busyKey != null
-    val hasActiveFilter = query.trim().isNotEmpty() || category.isNotEmpty()
-
+    val detail = list.apps.firstOrNull { it.key == detailKey }
+    LaunchedEffect(list.loaded, list.apps) {
+        if (list.loaded) {
+            if (category !in categories) category = ""
+            if (detail == null) detailKey = null
+        }
+    }
+    if (detail != null) {
+        AppDetailSheet(
+            app = detail,
+            enabled = session != null && !busy,
+            busy = list.busyKey == detail.key,
+            actionError = list.actionError,
+            onDismiss = { detailKey = null },
+            onOpen = { detailKey = null; onOpenApp(detail.key) },
+            onToggle = { controller.toggleApp(detail.key) },
+        )
+    }
     Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(
             title = L("应用中心", "Apps"),
-            subtitle = session?.label,
+            subtitle = L("${list.apps.size} 个应用", if (list.apps.size == 1) "1 app" else "${list.apps.size} apps"),
             onBack = onClose,
             actions = {
-                    XInlineIconButton(
+                XInlineIconButton(
                     icon = Icons.Outlined.Refresh,
-                    contentDescription = L("刷新应用", "Refresh apps"),
-                    onClick = { if (session != null) controller.refreshList() },
+                    contentDescription = L("刷新列表", "Refresh apps"),
+                    onClick = controller::refreshList,
                     enabled = session != null && !list.loading,
-                    visualSize = 40.dp,
-                    iconSize = 20.dp,
                     tint = c.secondary,
                 )
             },
         )
-        DividerLine()
-        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-            XTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = L("搜索应用…", "Search apps…"),
-                modifier = Modifier.fillMaxWidth(),
-                imeAction = ImeAction.Search,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                AppChip(L("全部", "All"), active = category.isEmpty()) { category = "" }
-                for (entry in categories) {
-                    AppChip(appCategoryLabel(entry, locale), active = category == entry) { category = entry }
-                }
-            }
-        }
-        DividerLine()
-        LazyColumn(
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
             modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 46.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (list.notice != null) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
                         NoticeBanner(list.notice)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -269,7 +329,7 @@ fun AppsLaunchpadScreen(
                 }
             }
             if (list.error != null) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
                         ErrorBanner(list.error)
                         Spacer(Modifier.height(6.dp))
@@ -278,7 +338,7 @@ fun AppsLaunchpadScreen(
                 }
             }
             if (list.actionError != null) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Column {
                         ErrorBanner(list.actionError)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -292,8 +352,46 @@ fun AppsLaunchpadScreen(
                     }
                 }
             }
+            item(key = "search", span = { GridItemSpan(maxLineSpan) }) {
+                AppSearch(query) { query = it }
+            }
+            if (categories.isNotEmpty()) {
+                item(key = "categories", span = { GridItemSpan(maxLineSpan) }) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppChip(L("全部", "All"), active = category.isEmpty()) { category = "" }
+                        for (entry in categories) {
+                            AppChip(appCategoryLabel(entry, locale), active = category == entry) { category = entry }
+                        }
+                    }
+                }
+            }
+            if (list.loading && !list.loaded && list.apps.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) { AppProgress(L("加载应用列表…", "Loading apps…")) }
+            } else if (filtered.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    AppEmptyState(
+                        if (list.loaded) L("没有匹配的应用", "No matching apps") else L("尚未加载", "Not loaded yet"),
+                        if (list.loaded) L("可刷新列表或更换搜索词。", "Refresh the list or try another search.")
+                        else L("点击刷新读取节点应用。", "Refresh to load apps from this node."),
+                    )
+                }
+            }
+            items(filtered, key = { it.key }) { app ->
+                AppCard(
+                    app = app,
+                    locale = locale,
+                    busyThis = list.busyKey == app.key,
+                    enabled = session != null && !busy,
+                    onOpen = { onOpenApp(app.key) },
+                    onDetails = { controller.clearActionError(); detailKey = app.key },
+                    onToggle = { controller.toggleApp(app.key) },
+                )
+            }
             if (list.diagnostics.isNotEmpty()) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -311,7 +409,7 @@ fun AppsLaunchpadScreen(
                         if (diagnosticsOpen) {
                             Spacer(Modifier.height(6.dp))
                             for (item in list.diagnostics) {
-                                Text(item.path, color = c.muted, fontSize = 11.sp)
+                                Text(item.path.ifBlank { item.key.orEmpty() }, color = c.muted, style = MaterialTheme.typography.labelSmall)
                                 Text(item.message, color = c.text, fontSize = 12.sp)
                                 Spacer(Modifier.height(4.dp))
                             }
@@ -319,45 +417,15 @@ fun AppsLaunchpadScreen(
                     }
                 }
             }
-            if (list.loading && list.apps.isEmpty()) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) {
-                        Text(L("正在加载应用…", "Loading apps…"), color = c.muted, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-            }
-            if (!list.loading && list.loaded && list.apps.isEmpty() && list.error == null) {
-                item {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(L("还没有安装应用", "No apps installed yet"), style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            L("请先在节点上通过 worker 的 app 工具创建应用。", "Create apps on the node through worker app tools first."),
-                            color = c.muted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-            if (!list.loading && list.apps.isNotEmpty() && filtered.isEmpty() && hasActiveFilter) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 30.dp), contentAlignment = Alignment.Center) {
-                        Text(L("没有匹配的应用", "No matching apps"), color = c.muted, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-            }
-            items(filtered, key = { it.key }) { app ->
-                AppCard(
-                    app = app,
-                    locale = locale,
-                    busy = busy,
-                    busyThis = list.busyKey == app.key,
-                    enabled = session != null && !busy,
-                    onOpen = { onOpenApp(app.key) },
-                    onToggle = { controller.toggleApp(app.key) },
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    L(
+                        "关闭应用只释放手机视图并撤销该应用会话，不会停止节点应用；停止应用会停止节点上的运行时。",
+                        "Closing releases the phone view and its session. Stopping also stops the app on the node.",
+                    ),
+                    color = c.tertiary, style = MaterialTheme.typography.labelSmall,
                 )
             }
-            item { Spacer(Modifier.height(16.dp)) }
         }
     }
 }
@@ -366,105 +434,128 @@ fun AppsLaunchpadScreen(
 private fun AppCard(
     app: AppSummary,
     locale: String,
-    busy: Boolean,
     busyThis: Boolean,
     enabled: Boolean,
     onOpen: () -> Unit,
+    onDetails: () -> Unit,
     onToggle: () -> Unit,
 ) {
     val c = LocalXColors.current
     val zh = locale != "en"
-    val name = app.localizedName(locale)
-    val description = app.localizedDescription(locale).ifBlank { if (zh) "暂无描述" else "No description" }
-    val running = app.isRunning
+    val name = app.localizedName(locale).ifBlank { app.key }
+    val shape = RoundedCornerShape(UiRadius.md + 4.dp)
+    var menu by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().clip(shape).background(c.surface).border(UiRadius.hairline, c.border, shape)) {
+        Column(Modifier.fillMaxWidth().clickable(enabled = enabled, role = Role.Button, onClick = onOpen).padding(14.dp)) {
+            AppIcon(icon = app.icon, size = 52.dp, appKey = app.key, logo = app.logo)
+            Spacer(Modifier.height(14.dp))
+            Text(name, color = c.text, style = appText(15f, 1.35f, FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(5.dp))
+            AppStatus(app, locale)
+        }
+        Box(Modifier.align(Alignment.TopEnd).size(48.dp), contentAlignment = Alignment.Center) {
+            if (busyThis) {
+                CircularProgressIndicator(Modifier.size(20.dp), color = c.blue, strokeWidth = 2.dp)
+            } else {
+                XInlineIconButton(Icons.Outlined.MoreHoriz, if (zh) "$name，更多操作" else "More actions for $name", { menu = true })
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = c.surface) {
+                    DropdownMenuItem(
+                        text = { Text(if (zh) "详情" else "Details", color = c.text) },
+                        leadingIcon = { Icon(Icons.Outlined.Info, null, tint = c.secondary) },
+                        onClick = { menu = false; onDetails() },
+                    )
+                    val tint = if (!enabled) c.caption else if (app.isRunning) c.red else c.text
+                    DropdownMenuItem(
+                        text = { Text(app.toggleLabel(zh), color = tint) },
+                        leadingIcon = { Icon(if (app.isRunning) Icons.Outlined.StopCircle else Icons.Outlined.PlayCircle, null, tint = tint) },
+                        enabled = enabled,
+                        onClick = { menu = false; onToggle() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun AppSummary.toggleLabel(zh: Boolean): String = when {
+    isRunning -> if (zh) "停止" else "Stop"
+    else -> if (zh) "启动" else "Start"
+}
+
+@Composable
+private fun AppStatus(app: AppSummary, locale: String, detail: Boolean = false) {
+    val c = LocalXColors.current
     val statusColor = when (app.status) {
         "running" -> c.green
         "error" -> c.red
         else -> c.tertiary
     }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(c.surface, RoundedCornerShape(UiRadius.md))
-            .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
-            .padding(14.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AppIcon(
-                icon = app.icon,
-                size = 42.dp,
-                modifier = Modifier.padding(end = 10.dp),
-                appKey = app.key,
-                logo = app.logo,
-            )
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    if (app.isDev) {
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.background(c.blueSoft, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
-                            Text("DEV", color = c.blue, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    if (app.builtin) {
-                        Spacer(Modifier.width(6.dp))
-                        Box(Modifier.background(c.bubble, RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
-                            Text(if (zh) "内置" else "Built-in", color = c.muted, fontSize = 10.sp)
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(7.dp).background(statusColor, RoundedCornerShape(4.dp)))
-                    Spacer(Modifier.width(5.dp))
-                    Text(appStatusLabel(app.status, locale), color = statusColor, fontSize = 12.sp)
-                    if (!app.category.isNullOrBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(appCategoryLabel(app.category, locale), color = c.muted, fontSize = 12.sp)
-                    }
-                    if (app.version.isNotBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text("v${app.version}", color = c.muted, fontSize = 12.sp)
-                    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(Modifier.size(if (detail) 7.dp else 6.dp).background(statusColor, CircleShape))
+        Text(appStatusLabel(app.status, locale), color = if (detail) c.secondary else statusColor,
+            style = if (detail) MaterialTheme.typography.bodySmall else MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false))
+        if (detail && app.builtin) {
+            Text(if (locale == "en") "Built-in" else "内置", color = c.tertiary, style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.background(c.bgSoft, CircleShape).padding(horizontal = 6.dp, vertical = 2.dp))
+        } else if (!detail && app.isDev) {
+            Text("DEV", color = c.amber, style = appText(9f, 1.3f, FontWeight.Bold),
+                modifier = Modifier.background(c.amber.copy(alpha = 0.12f), CircleShape).padding(horizontal = 5.dp, vertical = 1.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppDetailSheet(
+    app: AppSummary,
+    enabled: Boolean,
+    busy: Boolean,
+    actionError: String?,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onToggle: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val locale = LocalAppLocale.current
+    val zh = locale != "en"
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.bg, contentColor = c.text) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                AppIcon(icon = app.icon, size = 60.dp, appKey = app.key, logo = app.logo)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(app.localizedName(locale).ifBlank { app.key }, color = c.text, style = MaterialTheme.typography.headlineSmall)
+                    AppStatus(app, locale, detail = true)
                 }
             }
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(description, color = c.muted, style = MaterialTheme.typography.bodySmall)
-        if (!app.error.isNullOrBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(app.error, color = c.danger, style = MaterialTheme.typography.bodySmall)
-        }
-        if (app.diagnostics.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            Text(app.diagnostics.joinToString("\n"), color = c.warn, fontSize = 11.sp)
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            LaunchpadActionButton(
-                label = if (busyThis) (if (zh) "处理中…" else "Working…") else (if (zh) "打开" else "Open"),
-                onClick = onOpen,
-                enabled = enabled,
-                primary = true,
-            )
-            LaunchpadActionButton(
-                label = when {
-                    busyThis -> if (zh) "处理中…" else "Working…"
-                    running -> if (zh) "停止" else "Stop"
-                    else -> if (zh) "启动" else "Start"
-                },
-                onClick = onToggle,
-                enabled = enabled,
-            )
-            if (running) {
-                Text(
-                    if (zh) "停止会影响节点上的应用运行时" else "Stopping affects the node runtime",
-                    color = c.muted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.weight(1f),
-                )
+            val description = app.localizedDescription(locale)
+            if (description.isNotBlank()) Text(description, color = c.secondary, style = MaterialTheme.typography.bodyMedium)
+            Column(Modifier.fillMaxWidth().background(c.bgSoft, RoundedCornerShape(UiRadius.md))) {
+                if (app.version.isNotBlank()) AppInfoRow(if (zh) "版本" else "Version", "v${app.version}")
+                if (!app.category.isNullOrBlank()) AppInfoRow(if (zh) "分类" else "Category", appCategoryLabel(app.category, locale))
+                AppInfoRow(if (zh) "标识" else "Identifier", app.key)
+            }
+            ErrorBanner(app.error)
+            if (app.diagnostics.isNotEmpty()) XNoticeBanner(app.diagnostics.joinToString(" · "), tone = NoticeTone.Warn)
+            ErrorBanner(actionError)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                XButton(if (zh) "打开" else "Open", onOpen, enabled = enabled)
+                XButton(app.toggleLabel(zh), onToggle, primary = false, danger = app.isRunning, enabled = enabled)
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = c.blue, strokeWidth = 2.dp)
             }
         }
+    }
+}
+
+@Composable
+private fun AppInfoRow(label: String, value: String) {
+    val c = LocalXColors.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, color = c.tertiary, style = appText(13f, 1.4f))
+        Text(value, color = c.text, style = appText(13f, 1.4f), modifier = Modifier.weight(1f), textAlign = TextAlign.End)
     }
 }
 
@@ -483,63 +574,45 @@ fun AppViewerScreen(
     fun L(zh: String, en: String) = if (locale == "en") en else zh
     if (state is AppViewerState.Closed) return
     val controller = container.appsController
-    BackHandler { onBack() }
-    when (state) {
-        is AppViewerState.Opening -> {
-            Column(Modifier.fillMaxSize().background(c.bg)) {
-                TopBar(title = state.appName ?: L("应用", "App"), onBack = onBack)
-                DividerLine()
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(L("正在打开应用…", "Opening app…"), color = c.muted, style = MaterialTheme.typography.bodyMedium)
-                }
+    val title = when (state) {
+        is AppViewerState.Opening -> state.appName ?: state.appKey
+        is AppViewerState.Closing -> state.appName ?: state.appKey
+        is AppViewerState.Failed -> state.appName ?: state.appKey ?: L("应用", "App")
+        is AppViewerState.Showing -> state.appName
+        AppViewerState.Closed -> return
+    }
+    BackHandler { if (state !is AppViewerState.Closing) onBack() }
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().statusBarsPadding().heightIn(min = 52.dp).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            XInlineIconButton(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, L("关闭应用", "Close app"), onBack,
+                enabled = state !is AppViewerState.Closing, tint = c.secondary, iconSize = 24.dp)
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (state is AppViewerState.Showing) {
+                XInlineIconButton(Icons.Outlined.Refresh, L("刷新应用", "Refresh app"), controller::refreshActiveApp, tint = c.secondary)
             }
         }
-        is AppViewerState.Closing -> {
-            Column(Modifier.fillMaxSize().background(c.bg)) {
-                TopBar(title = state.appName ?: L("应用", "App"), onBack = null)
-                DividerLine()
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(L("正在关闭应用…", "Closing app…"), color = c.muted, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-        is AppViewerState.Failed -> {
-            Column(Modifier.fillMaxSize().background(c.bg)) {
-                TopBar(title = state.appName ?: L("应用", "App"), onBack = onBack)
-                DividerLine()
+        when (state) {
+            is AppViewerState.Opening -> AppProgress(L("正在打开应用…", "Opening app…"))
+            is AppViewerState.Closing -> AppProgress(L("正在关闭应用…", "Closing app…"))
+            is AppViewerState.Failed -> {
                 Column(
-                    Modifier.fillMaxSize().padding(24.dp),
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
                 ) {
-                    ErrorBanner(state.message)
-                    Spacer(Modifier.height(14.dp))
+                    AppEmptyState(L("应用打开失败", "Could not open app"), state.message, failed = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        XButton(L("关闭", "Close"), onClick = onBack, primary = false)
                         if (state.retryable && state.appKey != null) {
-                            XButton(L("重新打开", "Reopen"), onClick = { controller.retryFailed() }, primary = true)
+                            XButton(L("重试", "Retry"), onClick = controller::retryFailed)
                         }
-                        XButton(L("返回", "Back"), onClick = onBack, primary = false)
                     }
                 }
             }
-        }
-        is AppViewerState.Showing -> {
-            Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-                TopBar(
-                    title = state.appName,
-                    onBack = onBack,
-                    actions = {
-                            XInlineIconButton(
-                            icon = Icons.Outlined.Refresh,
-                            contentDescription = L("刷新应用", "Refresh app"),
-                            onClick = { controller.refreshActiveApp() },
-                            visualSize = 40.dp,
-                            iconSize = 20.dp,
-                            tint = c.secondary,
-                        )
-                    },
-                )
-                DividerLine()
+            is AppViewerState.Showing -> {
                 if (state.builtin && state.appKey == "release:tasks" && !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                     NoticeBanner(
                         L(
@@ -562,8 +635,8 @@ fun AppViewerScreen(
                     }
                 }
             }
+            AppViewerState.Closed -> Unit
         }
-        AppViewerState.Closed -> Unit
     }
 }
 

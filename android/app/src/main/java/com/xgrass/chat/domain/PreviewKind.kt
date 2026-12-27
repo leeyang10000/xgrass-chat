@@ -2,7 +2,7 @@ package com.xgrass.chat.domain
 
 /** Port of ui/src/preview.ts extension and MIME classification. */
 object PreviewKindClassifier {
-    val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico")
+    val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico", "heic", "heif")
     val AUDIO_EXTENSIONS = setOf("mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba", "mid", "midi")
     val VIDEO_EXTENSIONS = setOf("mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv", "wmv", "flv", "3gp")
     val HTML_PREVIEW_EXTENSIONS = setOf("html", "htm")
@@ -21,6 +21,7 @@ object PreviewKindClassifier {
         "png" to "image/png", "jpg" to "image/jpeg", "jpeg" to "image/jpeg",
         "gif" to "image/gif", "webp" to "image/webp", "bmp" to "image/bmp",
         "svg" to "image/svg+xml", "avif" to "image/avif", "ico" to "image/x-icon",
+        "heic" to "image/heic", "heif" to "image/heif",
         "mp3" to "audio/mpeg", "wav" to "audio/wav", "ogg" to "audio/ogg",
         "oga" to "audio/ogg", "m4a" to "audio/mp4", "aac" to "audio/aac",
         "flac" to "audio/flac", "opus" to "audio/ogg", "weba" to "audio/webm",
@@ -41,6 +42,8 @@ object PreviewKindClassifier {
     }
 
     fun hasImageExtension(name: String): Boolean = IMAGE_EXTENSIONS.contains(extensionOf(name))
+
+    fun hasVideoExtension(name: String): Boolean = VIDEO_EXTENSIONS.contains(extensionOf(name))
 
     fun mimeForExtension(name: String): String = MIME_TYPES[extensionOf(name)] ?: ""
 
@@ -70,7 +73,7 @@ object PreviewKindClassifier {
 
     fun previewKind(name: String, mime: String = ""): String {
         val ext = extensionOf(name)
-        val m = mime.lowercase()
+        val m = mime.substringBefore(';').trim().lowercase()
         if (isSupportedArchive(archiveFormat(name))) return "archive"
         if (IMAGE_EXTENSIONS.contains(ext) || m.startsWith("image/")) return "image"
         if (AUDIO_EXTENSIONS.contains(ext) || m.startsWith("audio/")) return "audio"

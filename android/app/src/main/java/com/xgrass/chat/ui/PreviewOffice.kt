@@ -129,16 +129,27 @@ fun OfficePreview(prepared: PreparedPreview) {
 @Composable
 private fun DocxContentView(doc: ParsedDocx) {
     val c = LocalXColors.current
-    var orderedCount by remember(doc) { mutableStateOf(0) }
+    if (doc.blocks.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(if (LocalAppLocale.current == "en") "Empty document" else "文档为空", color = c.muted)
+        }
+        return
+    }
+    val numbers = remember(doc) {
+        var number = 0
+        doc.blocks.map { block ->
+            number = if (block is DocxBlock.ListItem && block.ordered) number + 1 else 0
+            number
+        }
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        itemsIndexed(doc.blocks) { _, block ->
+        itemsIndexed(doc.blocks) { index, block ->
             when (block) {
                 is DocxBlock.Heading -> {
-                    orderedCount = 0
                     val size = when (block.level) {
                         1 -> 22.sp
                         2 -> 19.sp
@@ -151,11 +162,10 @@ private fun DocxContentView(doc: ParsedDocx) {
                     )
                 }
                 is DocxBlock.Paragraph -> {
-                    orderedCount = 0
                     if (block.text.isNotBlank()) Text(block.text, style = MaterialTheme.typography.bodyMedium)
                 }
                 is DocxBlock.ListItem -> {
-                    if (!block.ordered) orderedCount = 0 else orderedCount += 1
+                    val orderedCount = numbers[index]
                     val indent = (block.level.coerceIn(0, 4) * 16)
                     Row(Modifier.padding(start = indent.dp)) {
                         Text(
@@ -166,7 +176,6 @@ private fun DocxContentView(doc: ParsedDocx) {
                     }
                 }
                 is DocxBlock.Table -> {
-                    orderedCount = 0
                     Column(
                         Modifier
                             .fillMaxWidth()
@@ -190,7 +199,6 @@ private fun DocxContentView(doc: ParsedDocx) {
                     }
                 }
                 is DocxBlock.Image -> {
-                    orderedCount = 0
                     OfficeImage(bytes = block.bytes, modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 360.dp))
                 }
             }

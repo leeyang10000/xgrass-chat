@@ -146,7 +146,7 @@ object TurnMetrics {
             outputTokens = (first?.outputTokens ?: 0L) + second.outputTokens,
             cacheReadTokens = (first?.cacheReadTokens ?: 0L) + second.cacheReadTokens,
             cacheWriteTokens = (first?.cacheWriteTokens ?: 0L) + second.cacheWriteTokens,
-            totalTokens = (first?.totalTokens ?: 0L) + (second.totalTokens ?: 0L),
+            totalTokens = ((first?.let(::totalTokens) ?: 0L) + totalTokens(second)).takeIf { it > 0 },
             provider = first?.provider ?: second.provider,
             model = first?.model ?: second.model,
             firstTokenMs = first?.firstTokenMs ?: second.firstTokenMs,

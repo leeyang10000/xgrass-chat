@@ -14,7 +14,7 @@ import com.xgrass.chat.data.str
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
- * Trusted main-frame message bridge for the built-in Tasks app only. Uses
+ * Trusted main-frame message bridge for built-in Tasks, Library and Knowledge. Uses
  * AndroidX WebKit's addWebMessageListener (never addJavascriptInterface) and
  * validates source origin, main frame, current Tasks UI document, activity
  * state and the per-open generation/openId on every message.
@@ -42,11 +42,12 @@ class TasksNativeBridge(
 
     fun attach(view: WebView): Boolean {
         if (!available) return false
+        val origin = listenerOrigin(expectedOrigin) ?: return false
         return try {
             WebViewCompat.addWebMessageListener(
                 view,
                 LISTENER_NAME,
-                setOf(expectedOrigin),
+                setOf(origin),
                 object : WebViewCompat.WebMessageListener {
                     override fun onPostMessage(
                         webView: WebView,
@@ -178,19 +179,23 @@ class TasksNativeBridge(
         const val KNOWLEDGE_PATH_PREFIX = "/apps/release/knowledge"
         private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
         private val POSITIVE_INT = Regex("^[1-9][0-9]*$")
-        private val ARTIFACT_ID = Regex("^[A-Za-z0-9._:-]+$")
 
-        fun validArtifactId(raw: String): Boolean {
-            val id = raw.trim()
-            return id.isNotEmpty() && id.length <= 160 && ARTIFACT_ID.matches(id)
+        fun validArtifactId(raw: String): Boolean = com.xgrass.chat.data.validKnowledgeArtifactId(raw)
+
+        // AndroidX accepts an origin, not a relay base path. The document check below also enforces the path.
+        internal fun listenerOrigin(expectedOrigin: String): String? {
+            val base = expectedOrigin.toHttpUrlOrNull() ?: return null
+            if (base.username.isNotEmpty() || base.password.isNotEmpty() || base.query != null || base.fragment != null) return null
+            return base.newBuilder().encodedPath("/").build().toString().removeSuffix("/")
         }
 
-        /** Trusted app document check, shared by Tasks and Library bridges. */
+        /** Trusted app document check, shared by Tasks, Library and Knowledge. */
         fun isAllowedDocumentUrl(rawUrl: String?, expectedOrigin: String, pathPrefix: String): Boolean {
             if (rawUrl.isNullOrBlank()) return false
             if (!AppUrlPolicy.isAllowedAbsoluteUrl(rawUrl, expectedOrigin, pathPrefix)) return false
             val url = rawUrl.toHttpUrlOrNull() ?: return false
-            return url.encodedPath.startsWith("$pathPrefix/ui/")
+            val basePath = expectedOrigin.toHttpUrlOrNull()?.encodedPath?.trimEnd('/') ?: return false
+            return url.encodedPath.startsWith("$basePath$pathPrefix/ui/")
         }
 
         /** Strict JSON positive integer: rejects strings, floats, negatives and overflow. */

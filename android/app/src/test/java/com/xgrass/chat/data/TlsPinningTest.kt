@@ -1,5 +1,6 @@
 package com.xgrass.chat.data
 
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -48,6 +49,36 @@ class TlsPinningTest {
         server.useHttps(ssl.socketFactory, false)
         server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         return server
+    }
+
+    @Test
+    fun coldStartRestoresOnlyThePinnedManualRouteWithoutAServerAccount() {
+        val server = httpsServer()
+        val directory = java.nio.file.Files.createTempDirectory("connection-restore").toFile()
+        val store = MemorySecureStore()
+        val manager = NodeSessionManager()
+        val route = NodeRoute("https", "127.0.0.1", server.port, manual = true)
+        val binding = LanBinding("home", "Home", route.host, route.port, certPem = resource("tls/test-cert-1.pem"),
+            token = "xg_home", routes = listOf(route))
+        store.saveLanBinding(binding)
+        store.setLastConnection(LastConnection("manual", binding.harnessId, route.key()))
+        server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(MockResponse().setBody("""{"protocol_version":1,"harness_id":"home"}"""))
+        val controller = ConnectionController(store, manager, PreviewRepository(directory, store, manager))
+        try {
+            runBlocking { kotlinx.coroutines.withTimeout(5000) { controller.account.first { !it.restoring } } }
+            assertEquals("manual", manager.current()?.source)
+            assertEquals("home", manager.current()?.harnessId)
+            assertEquals(2, server.requestCount)
+            assertNull(server.takeRequest().getHeader("Authorization"))
+            assertEquals("Bearer xg_home", server.takeRequest().getHeader("Authorization"))
+            assertNull(store.getAccountToken())
+        } finally {
+            controller.shutdownForTest()
+            manager.disconnect()
+            server.shutdown()
+            directory.deleteRecursively()
+        }
     }
 
     @Test

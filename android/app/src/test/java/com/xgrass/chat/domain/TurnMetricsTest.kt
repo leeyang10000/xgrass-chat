@@ -96,6 +96,14 @@ class TurnMetricsTest {
     }
 
     @Test
+    fun mergingHistoryCountsBucketsWhenATotalIsMissing() {
+        val first = AssistantMetrics(inputTokens = 25, cacheReadTokens = 12, outputTokens = 3)
+        val second = AssistantMetrics(inputTokens = 1, totalTokens = 10)
+        assertEquals(50L, TurnMetrics.totalTokens(TurnMetrics.addMetrics(first, second)))
+        assertNull(TurnMetrics.addMetrics(null, AssistantMetrics(decodeMs = 1)).totalTokens)
+    }
+
+    @Test
     fun formattingMatchesWebMetricsRules() {
         assertEquals("1,234,567", TurnMetrics.formatExactTokens(1_234_567))
         assertEquals("517", TurnMetrics.formatCompactTokens(517))
