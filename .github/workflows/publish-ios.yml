@@ -1,9 +1,11 @@
 # Manual, protected iOS TestFlight publish.
 # Requires a protected GitHub Environment (default name: ios-release) with
-# required reviewers. No push/PR automation. Missing signing, Firebase or
-# App Store Connect configuration fails fast; unsigned packages are never
-# substituted. Signing material is installed only into a temporary keychain
-# and removed in an always() cleanup step. dSYMs are retained as artifacts.
+# required reviewers. No push/PR automation; the job also skips unless the
+# event is workflow_dispatch, so a ruleset or required-check cannot spend a
+# macOS runner on every main push. Missing signing, Firebase or App Store
+# Connect configuration fails fast; unsigned packages are never substituted.
+# Signing material is installed only into a temporary keychain and removed in
+# an always() cleanup step. dSYMs are retained as artifacts.
 
 name: Publish iOS to TestFlight
 
@@ -28,6 +30,7 @@ concurrency:
 
 jobs:
   archive-upload:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     environment: ios-release
     timeout-minutes: 90
