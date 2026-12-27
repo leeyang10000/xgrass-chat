@@ -96,29 +96,6 @@ export function isBuiltinSkill(skill: Pick<SkillInfo, "source">): boolean {
   return skill.source === "builtin";
 }
 
-export type BuiltInAppKind =
-  | "library"
-  | "knowledge"
-  | "tasks"
-  | "browser"
-  | "terminal";
-
-const BUILTIN_APP_IDS: Record<string, BuiltInAppKind> = {
-  library: "library",
-  knowledge: "knowledge",
-  tasks: "tasks",
-  browser: "browser",
-  terminal: "terminal",
-};
-
-/** Vector identity for the five seeded built-in apps; third-party apps return null. */
-export function builtInAppKind(
-  app: Pick<AppSummary, "id" | "builtin"> | null | undefined,
-): BuiltInAppKind | null {
-  if (!app || app.builtin !== true) return null;
-  return BUILTIN_APP_IDS[app.id] ?? null;
-}
-
 /** Short emoji/glyph from a manifest `icon`; paths and URLs are rejected. */
 export function appEmojiIcon(icon: string | null | undefined): string | null {
   const trimmed = icon?.trim();

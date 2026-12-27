@@ -327,6 +327,7 @@ object ChatReducer {
                             appKey = m.str("appKey"),
                             appId = m.str("appId"),
                             appName = m.str("appName"),
+                            appIcon = m.strOrNull("appIcon"),
                             appChannel = m.str("appChannel", "release"),
                             text = m.str("text"),
                             markdown = m.strOrNull("markdown"),

@@ -352,6 +352,7 @@ struct AppMessageView: Equatable, Sendable, Identifiable {
     let appKey: String
     let appId: String
     let appName: String
+    var appIcon: String? = nil
     let appChannel: String
     let text: String
     let markdown: String?

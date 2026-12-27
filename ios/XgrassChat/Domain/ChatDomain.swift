@@ -330,7 +330,7 @@ enum ChatReducer {
                 let workspaceChanges = parseWorkspaceChanges(item.obj("workspaceChanges"))
                 let appMessages = item.objects("appMessages").map { m in
                     AppMessageView(id: m.str("id").isEmpty ? "app-msg-\(m.long("timestamp"))" : m.str("id"),
-                                   appKey: m.str("appKey"), appId: m.str("appId"), appName: m.str("appName"),
+                                   appKey: m.str("appKey"), appId: m.str("appId"), appName: m.str("appName"), appIcon: m.strOrNull("appIcon"),
                                    appChannel: m.str("appChannel", "release"), text: m.str("text"),
                                    markdown: m.strOrNull("markdown"), timestamp: m.long("timestamp"))
                 }

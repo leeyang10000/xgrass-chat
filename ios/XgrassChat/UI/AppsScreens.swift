@@ -98,6 +98,7 @@ struct AppsLaunchpadScreen: View {
     var onClose: () -> Void
     @State private var query = ""
     @State private var category: String? = nil
+    @State private var detailApp: AppSummary? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -140,7 +141,7 @@ struct AppsLaunchpadScreen: View {
                             HStack(spacing: 8) {
                                 categoryChip("全部", selected: category == nil) { category = nil }
                                 ForEach(categories, id: \.self) { item in
-                                    categoryChip(item, selected: category == item) { category = item }
+                                    categoryChip(categoryTitle(item), selected: category == item) { category = item }
                                 }
                             }
                         }
@@ -151,8 +152,8 @@ struct AppsLaunchpadScreen: View {
                         ContentUnavailableViewSimple(icon: "square.grid.2x2", title: apps.listState.loaded ? "没有匹配的应用" : "尚未加载",
                                                      subtitle: apps.listState.loaded ? "可刷新列表或更换搜索词。" : "点击刷新读取节点应用。")
                     } else {
-                        VStack(spacing: 10) {
-                            ForEach(filtered) { app in appRow(app) }
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(filtered) { app in appCard(app) }
                         }
                     }
                     if !apps.listState.diagnostics.isEmpty {
@@ -169,6 +170,14 @@ struct AppsLaunchpadScreen: View {
         }
         .background(c.bg.ignoresSafeArea())
         .onAppear { apps.refreshList() }
+        .sheet(item: $detailApp) { item in
+            let live = apps.listState.apps.first { $0.key == item.key } ?? item
+            AppDetailSheet(app: live, busy: apps.listState.busyKey == live.key,
+                           onOpen: { detailApp = nil; apps.openApp(live.key) },
+                           onToggle: { apps.toggleApp(live.key) })
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private func categoryChip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -181,72 +190,188 @@ struct AppsLaunchpadScreen: View {
         }.buttonStyle(.plain)
     }
 
-    private func appRow(_ app: AppSummary) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: iconFor(app.key))
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(c.blue)
-                    .frame(width: 42, height: 42)
-                    .background(c.blueSoft).clipShape(RoundedRectangle(cornerRadius: 12))
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(app.localizedName(locale).isEmpty ? app.name : app.localizedName(locale))
-                            .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                        if app.channel == "dev" {
-                            Text("DEV").font(.system(size: 9 * scale, weight: .bold)).foregroundStyle(c.amber)
-                                .padding(.horizontal, 5).padding(.vertical, 2).background(c.amber.opacity(0.12)).clipShape(Capsule())
-                        }
-                        if app.builtin {
-                            Text("内置").font(.system(size: 9 * scale, weight: .bold)).foregroundStyle(c.tertiary)
-                                .padding(.horizontal, 5).padding(.vertical, 2).background(c.bgSoft).clipShape(Capsule())
-                        }
-                    }
-                    let description = app.localizedDescription(locale)
-                    if !description.isEmpty {
-                        Text(description).font(.system(size: 12 * scale)).foregroundStyle(c.secondary).lineLimit(3)
-                    }
-                    HStack(spacing: 6) {
-                        Circle().fill(app.isRunning ? c.green : c.caption).frame(width: 6, height: 6)
-                        Text(app.isRunning ? "运行中" : "已停止").font(.system(size: 11 * scale)).foregroundStyle(app.isRunning ? c.green : c.tertiary)
-                        if let category = app.category, !category.isEmpty {
-                            Text("· \(category)").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
-                        }
-                        if !app.version.isEmpty { Text("· v\(app.version)").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary) }
-                    }
-                }
-                Spacer(minLength: 4)
-            }
-            if let error = app.error, !error.isEmpty {
-                Text("错误：\(error)").font(.system(size: 11 * scale)).foregroundStyle(c.red)
-            }
-            if !app.diagnostics.isEmpty {
-                Text(app.diagnostics.joined(separator: " · ")).font(.system(size: 11 * scale)).foregroundStyle(c.amber).lineLimit(3)
-            }
-            HStack(spacing: 8) {
-                XButton(text: "打开", kind: .primary) { apps.openApp(app.key) }
-                XButton(text: app.isRunning ? "停止" : "启动", kind: app.isRunning ? .danger : .secondary,
-                        enabled: apps.listState.busyKey == nil) {
-                    apps.toggleApp(app.key)
-                }
-                if apps.listState.busyKey == app.key { ProgressView().tint(c.blue) }
-                Spacer()
-            }
+    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+
+    private func categoryTitle(_ key: String) -> String {
+        switch key {
+        case "system": return "系统"
+        case "productivity": return "效率"
+        case "tools": return "工具"
+        case "devtools": return "开发"
+        default: return key
         }
-        .padding(14)
-        .background(c.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(c.border, lineWidth: 0.5))
     }
 
-    private func iconFor(_ key: String) -> String {
-        switch key {
-        case "release:tasks": return "checklist"
-        case "release:library": return "books.vertical"
-        case "release:terminal": return "terminal"
-        case "release:browser": return "globe"
-        case "release:knowledge": return "brain"
-        default: return "square.grid.2x2"
+    private func statusColor(_ app: AppSummary) -> Color {
+        switch app.status {
+        case "running": return c.green
+        case "error": return c.red
+        default: return c.tertiary
+        }
+    }
+
+    private func appCard(_ app: AppSummary) -> some View {
+        let localized = app.localizedName(locale)
+        let title = localized.isEmpty ? app.name : localized
+        let busy = apps.listState.busyKey == app.key
+        let shape = RoundedRectangle(cornerRadius: UiRadius.md + 4, style: .continuous)
+        return Button { apps.openApp(app.key) } label: {
+            VStack(alignment: .leading, spacing: 14) {
+                AppIconView(icon: app.icon, size: 52)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title)
+                        .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text).lineLimit(1)
+                    HStack(spacing: 5) {
+                        Circle().fill(statusColor(app)).frame(width: 6, height: 6)
+                        Text(app.statusLabel).font(.system(size: 11 * scale)).foregroundStyle(statusColor(app))
+                        if app.channel == "dev" {
+                            Text("DEV").font(.system(size: 9 * scale, weight: .bold)).foregroundStyle(c.amber)
+                                .padding(.horizontal, 5).padding(.vertical, 1).background(c.amber.opacity(0.12)).clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(c.surface)
+            .clipShape(shape)
+            .overlay(shape.stroke(c.border, lineWidth: 0.5))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            if busy {
+                ProgressView().tint(c.blue).frame(width: 40, height: 40)
+            } else {
+                Menu {
+                    Button { detailApp = app } label: { Label("详情", systemImage: "info.circle") }
+                    Button(role: app.isRunning ? .destructive : nil) { apps.toggleApp(app.key) } label: {
+                        Label(app.isRunning ? "停止" : "启动", systemImage: app.isRunning ? "stop.circle" : "play.circle")
+                    }
+                    .disabled(apps.listState.busyKey != nil)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(c.tertiary)
+                        .frame(width: 40, height: 40).contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多操作")
+            }
+        }
+    }
+}
+
+extension AppSummary {
+    var statusLabel: String {
+        switch status {
+        case "running": return "运行中"
+        case "error": return "出错"
+        case "uninstalled": return "已卸载"
+        default: return "已停止"
+        }
+    }
+}
+
+/// Single app-logo renderer. The glyph always comes from the Harness manifest
+/// `icon`; paths/URLs are rejected (same rule as desktop `appEmojiIcon`).
+struct AppIconView: View {
+    let icon: String?
+    var size: CGFloat = 44
+    @Environment(\.xColors) private var c
+
+    static func glyph(_ raw: String?) -> String? {
+        let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !t.isEmpty, t.count <= 2 else { return nil }
+        if t.contains(where: { "\\/.:".contains($0) }) { return nil }
+        return t
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+        ZStack {
+            shape.fill(c.blueSoft)
+            shape.stroke(c.blueBorder, lineWidth: 0.5)
+            if let glyph = Self.glyph(icon) {
+                Text(glyph).font(.system(size: size * 0.5))
+            } else {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: size * 0.4, weight: .medium)).foregroundStyle(c.blue)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+struct AppDetailSheet: View {
+    let app: AppSummary
+    let busy: Bool
+    let onOpen: () -> Void
+    let onToggle: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    private var title: String {
+        let localized = app.localizedName(locale)
+        return localized.isEmpty ? app.name : localized
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 14) {
+                    AppIconView(icon: app.icon, size: 60)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).font(.system(size: 20 * scale, weight: .semibold)).foregroundStyle(c.text)
+                        HStack(spacing: 6) {
+                            Circle().fill(app.isRunning ? c.green : c.caption).frame(width: 7, height: 7)
+                            Text(app.statusLabel).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                            if app.builtin {
+                                Text("内置").font(.system(size: 10 * scale, weight: .bold)).foregroundStyle(c.tertiary)
+                                    .padding(.horizontal, 6).padding(.vertical, 2).background(c.bgSoft).clipShape(Capsule())
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                let description = app.localizedDescription(locale)
+                if !description.isEmpty {
+                    Text(description).font(.system(size: 14 * scale)).foregroundStyle(c.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                VStack(spacing: 0) {
+                    infoRow("版本", app.version.isEmpty ? "" : "v\(app.version)")
+                    infoRow("分类", app.category ?? "")
+                    infoRow("标识", app.key)
+                }
+                .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+                if let error = app.error, !error.isEmpty {
+                    XBanner(text: "错误：\(error)", kind: .error)
+                }
+                if !app.diagnostics.isEmpty {
+                    XBanner(text: app.diagnostics.joined(separator: " · "), kind: .warn)
+                }
+                HStack(spacing: 10) {
+                    XButton(text: "打开", kind: .primary) { onOpen() }
+                    XButton(text: app.isRunning ? "停止" : "启动", kind: app.isRunning ? .danger : .secondary, enabled: !busy) { onToggle() }
+                    if busy { ProgressView().tint(c.blue) }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(20)
+        }
+        .background(c.bg.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        if !value.isEmpty {
+            HStack {
+                Text(label).font(.system(size: 13 * scale)).foregroundStyle(c.tertiary)
+                Spacer(minLength: 12)
+                Text(value).font(.system(size: 13 * scale)).foregroundStyle(c.text).lineLimit(1).truncationMode(.middle)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 11)
         }
     }
 }

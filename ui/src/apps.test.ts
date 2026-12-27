@@ -12,7 +12,6 @@ import {
   appCategories,
   appCategoryText,
   appEmojiIcon,
-  builtInAppKind,
   appExportable,
   appPlatformReducer,
   appStatusKey,
@@ -178,13 +177,6 @@ test("launchpad fixture lists release and dev apps with DEV badge, search and ca
   assert.equal(appEmojiIcon("📝"), "📝");
   assert.equal(appEmojiIcon("ui/icon.png"), null);
   assert.equal(appEmojiIcon("https://example"), null);
-  assert.equal(builtInAppKind({ id: "library", builtin: true }), "library");
-  assert.equal(builtInAppKind({ id: "knowledge", builtin: true }), "knowledge");
-  assert.equal(builtInAppKind({ id: "tasks", builtin: true }), "tasks");
-  assert.equal(builtInAppKind({ id: "browser", builtin: true }), "browser");
-  assert.equal(builtInAppKind({ id: "terminal", builtin: true }), "terminal");
-  assert.equal(builtInAppKind({ id: "library", builtin: false }), null);
-  assert.equal(builtInAppKind({ id: "custom", builtin: true }), null);
 
   assert.deepEqual(normalizeAppListPayload(null), { apps: [], diagnostics: [] });
   assert.deepEqual(normalizeAppListPayload(undefined), {

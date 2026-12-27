@@ -72,6 +72,7 @@ import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.domain.deriveTurnFooters
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
+import com.xgrass.chat.ui.apps.AppIcon
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TimelineRowKind
 import com.xgrass.chat.ui.UiMetrics
@@ -645,12 +646,7 @@ private fun AppMessageCardView(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier.size(30.dp).background(c.blueSoft, RoundedCornerShape(UiRadius.sm)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Outlined.Extension, contentDescription = null, tint = c.blue, modifier = Modifier.size(16.dp))
-            }
+            AppIcon(icon = message.appIcon, size = 30.dp)
             Spacer(Modifier.width(8.dp))
             Text(
                 message.appName.ifBlank { message.appKey.ifBlank { if (en) "App" else "应用" } },

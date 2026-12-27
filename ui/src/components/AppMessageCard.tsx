@@ -23,9 +23,6 @@ export function AppMessageCard({
   const [error, setError] = useState<string | null>(null);
   const dev = message.appChannel === "dev" || isDevApp({ channel: message.appChannel });
   const body = message.markdown?.trim() ? message.markdown : message.text;
-  const appId = message.appKey.startsWith("release:")
-    ? message.appKey.slice("release:".length)
-    : "";
   const open = async () => {
     if (opening) return;
     if (!onOpenApp) {
@@ -47,11 +44,7 @@ export function AppMessageCard({
       <header className="app-message-head">
         <span className="app-message-icon" aria-hidden="true">
           <BuiltInAppIcon
-            app={{
-              id: appId,
-              icon: message.appIcon,
-              builtin: Boolean(appId) && message.appChannel !== "dev",
-            }}
+            app={{ icon: message.appIcon }}
             variant="tab"
             size={16}
             fallback={<Puzzle size={16} strokeWidth={1.75} />}

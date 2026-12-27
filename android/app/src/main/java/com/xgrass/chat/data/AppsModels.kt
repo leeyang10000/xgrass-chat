@@ -16,6 +16,8 @@ data class AppSummary(
     val description: String = "",
     val version: String = "",
     val category: String? = null,
+    /** Logo glyph published by the Harness manifest (`icon`). */
+    val icon: String? = null,
     val channel: String = "release",
     val taskId: Long? = null,
     val status: String = "stopped",
@@ -333,6 +335,7 @@ object AppsParser {
             description = o.str("description"),
             version = o.str("version"),
             category = o.strOrNull("category")?.trim()?.takeIf { it.isNotEmpty() },
+            icon = o.strOrNull("icon")?.trim()?.takeIf { it.isNotEmpty() },
             channel = channel,
             taskId = o.longOrNull("taskId"),
             status = o.str("status", "stopped"),

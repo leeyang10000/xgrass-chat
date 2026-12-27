@@ -397,3 +397,20 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertEqual(ConnectionPanelMetrics.radius, 16)
     }
 }
+
+final class AppIconTests: XCTestCase {
+    func testGlyphAcceptsHarnessEmojiOnly() {
+        XCTAssertEqual(AppIconView.glyph("🌐"), "🌐")
+        XCTAssertEqual(AppIconView.glyph(" ✅ "), "✅")
+        for bad in [nil, "", "ui/icon.png", "https://x", "abc"] {
+            XCTAssertNil(AppIconView.glyph(bad), bad ?? "nil")
+        }
+    }
+
+    func testSummaryParsesHarnessIcon() {
+        let withIcon = JSONValue.parse(#"{"key":"release:browser","id":"browser","name":"Browser","icon":"🌐"}"#)!
+        XCTAssertEqual(AppsParser.parseSummary(withIcon).icon, "🌐")
+        let blank = JSONValue.parse(#"{"key":"release:x","id":"x","name":"X","icon":"  "}"#)!
+        XCTAssertNil(AppsParser.parseSummary(blank).icon)
+    }
+}

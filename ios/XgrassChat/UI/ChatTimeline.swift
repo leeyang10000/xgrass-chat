@@ -593,8 +593,11 @@ struct AssistantRow: View {
             }
             ForEach(Array(assistant.appMessages.enumerated()), id: \.offset) { _, message in
                 VStack(alignment: .leading, spacing: 4) {
-                    Label(message.appName.isEmpty ? "应用消息" : message.appName, systemImage: "app")
-                        .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                    HStack(spacing: 6) {
+                        AppIconView(icon: message.appIcon, size: 18)
+                        Text(message.appName.isEmpty ? "应用消息" : message.appName)
+                            .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                    }
                     ChatMarkdownView(text: message.markdown?.isEmpty == false ? message.markdown! : message.text,
                                      defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
                 }

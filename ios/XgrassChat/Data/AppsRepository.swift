@@ -14,6 +14,8 @@ struct AppSummary: Equatable, Sendable, Identifiable {
     var description: String = ""
     var version: String = ""
     var category: String? = nil
+    /// Logo glyph published by the Harness manifest (`icon`); the client never invents its own.
+    var icon: String? = nil
     var channel: String = "release"
     var taskId: Int64? = nil
     var status: String = "stopped"
@@ -227,6 +229,7 @@ enum AppsParser {
         return AppSummary(key: key, appId: o.str("id"), name: o.str("name", o.str("id")), i18n: i18n,
                           description: o.str("description"), version: o.str("version"),
                           category: (o.strOrNull("category")?.trimmingCharacters(in: .whitespaces) ?? "").nonEmpty,
+                          icon: (o.strOrNull("icon") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
                           channel: channel, taskId: o.longOrNull("taskId"), status: o.str("status", "stopped"),
                           error: o.strOrNull("error"), diagnostics: o.strList("diagnostics"),
                           uiType: o.str("uiType", "static"), builtin: o.bool("builtin"),

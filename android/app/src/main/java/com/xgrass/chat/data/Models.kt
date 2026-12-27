@@ -324,6 +324,7 @@ data class AppMessageView(
     val appKey: String = "",
     val appId: String = "",
     val appName: String = "",
+    val appIcon: String? = null,
     val appChannel: String = "release",
     val text: String = "",
     val markdown: String? = null,
