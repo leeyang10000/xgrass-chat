@@ -195,24 +195,22 @@ final class PreviewTests: XCTestCase {
         XCTAssertThrowsError(try OfficeParsers.parseDocx(makeStoredZip([("../evil.xml", Data("<x/>".utf8))])))
     }
 
-    func testLightboxPinchAccumulatesOnCommittedScale() {
-        let first = ImageLightboxGestures.commitScale(
-            ImageLightboxGestures.liveScale(base: 1, magnification: 2)
+    func testLightboxPinchFollowsFingerSpanRatio() {
+        // Fingers start 80pt apart and move to 160pt → 2×, not back to 1×.
+        XCTAssertEqual(
+            ImageLightboxGestures.scaleForPinch(base: 1, currentDistance: 160, startDistance: 80),
+            2
         )
-        XCTAssertEqual(first.scale, 2)
-        XCTAssertFalse(first.resetOffset)
-        // A second pinch reports 1.5 relative to its own start, not to 1×.
-        XCTAssertEqual(ImageLightboxGestures.liveScale(base: first.scale, magnification: 1.5), 3)
-        let undersized = ImageLightboxGestures.commitScale(
-            ImageLightboxGestures.liveScale(base: 2, magnification: 0.4)
+        // A new pinch from that 2×, 100pt → 150pt → 3× of the original.
+        XCTAssertEqual(
+            ImageLightboxGestures.scaleForPinch(base: 2, currentDistance: 150, startDistance: 100),
+            3
         )
-        XCTAssertEqual(undersized.scale, 1)
-        XCTAssertTrue(undersized.resetOffset)
-        XCTAssertEqual(ImageLightboxGestures.clampScale(8), 4)
-        XCTAssertEqual(ImageLightboxGestures.clampScale(0.2), 0.5)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(16), 8)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(0.2), 1)
     }
 
-    func testLightboxPanAccumulatesOnCommittedOffset() {
+    func testLightboxPanAddsFingerTravelToCurrentOffset() {
         let first = ImageLightboxGestures.liveOffset(
             base: .zero,
             translation: CGSize(width: 40, height: -10)
@@ -223,6 +221,21 @@ final class PreviewTests: XCTestCase {
         )
         XCTAssertEqual(second.width, 55)
         XCTAssertEqual(second.height, -5)
+    }
+
+    func testLightboxFitUsesTheFullStage() {
+        let fit = ImageLightboxGestures.fittedSize(
+            CGSize(width: 4000, height: 2000),
+            in: CGSize(width: 1600, height: 900)
+        )
+        XCTAssertEqual(fit.width, 1600, accuracy: 0.5)
+        XCTAssertEqual(fit.height, 800, accuracy: 0.5)
+        let small = ImageLightboxGestures.fittedSize(
+            CGSize(width: 800, height: 600),
+            in: CGSize(width: 1600, height: 900)
+        )
+        XCTAssertEqual(small.width, 1200, accuracy: 0.5)
+        XCTAssertEqual(small.height, 900, accuracy: 0.5)
     }
 
     // MARK: - Stored ZIP fixture builder (no compression, no CRC validation by design)

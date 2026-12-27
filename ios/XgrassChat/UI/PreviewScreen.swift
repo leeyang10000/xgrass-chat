@@ -100,10 +100,8 @@ struct PreviewScreen: View {
                 PreviewWebView(html: HTMLSanitizer.svgDocument(text), allowScripts: false)
             }
         } else if let url = prepared.fileURL, let image = UIImage(contentsOfFile: url.path) {
-            ScrollView([.horizontal, .vertical]) {
-                Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: .infinity)
-            }
-            .padding(12)
+            ZoomableLightboxImage(image: image)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             unsupported(prepared)
         }
