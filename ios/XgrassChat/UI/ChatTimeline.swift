@@ -532,10 +532,7 @@ struct AssistantRow: View {
 
     private var processExpanded: Bool { processToggled ?? (autoExpandProcess && assistant.live) }
 
-    private var hasProcess: Bool {
-        !assistant.thinking.isEmpty || !assistant.tools.isEmpty
-            || assistant.processPending || !assistant.processSeqs.isEmpty
-    }
+    private var hasProcess: Bool { assistant.hasProcessBar }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -675,7 +672,7 @@ struct AssistantRow: View {
     private var processArea: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.easeInOut(duration: 0.15)) { processToggled = !processExpanded } } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Text(processTitle)
                         .font(.system(size: 14 * scale))
                         .foregroundStyle(processStatusColor)
@@ -685,21 +682,25 @@ struct AssistantRow: View {
                             .font(.system(size: 13 * scale))
                             .foregroundStyle(c.tertiary)
                             .lineLimit(1)
-                            .padding(.leading, 4)
                     }
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(c.tertiary)
-                        .rotationEffect(.degrees(processExpanded ? 180 : 0))
-                        .padding(.leading, 4)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
+                    Text(processExpanded
+                         ? (locale == "en" ? "Collapse" : "折叠")
+                         : (locale == "en" ? "Expand" : "展开"))
+                        .font(.system(size: 11 * scale, weight: .medium))
+                        .foregroundStyle(c.secondary)
+                        .frame(minHeight: 32)
                 }
-                .frame(height: 33)
+                .frame(minHeight: 33)
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(c.border).frame(height: 0.5)
                 }
                 .contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(processExpanded
+                                ? (locale == "en" ? "Collapse process" : "折叠过程")
+                                : (locale == "en" ? "Expand process" : "展开过程"))
             if processExpanded {
                 VStack(alignment: .leading, spacing: 0) {
                     if !assistant.thinking.isEmpty {
@@ -774,6 +775,7 @@ struct AssistantRow: View {
         }
         .onAppear {
             if autoExpandProcess, assistant.live { processToggled = true }
+            // Task detail keeps the bar collapsed; bodies load only after 展开.
             if processExpanded, assistant.processPending, !assistant.processSeqs.isEmpty {
                 onRevealProcess?()
             }

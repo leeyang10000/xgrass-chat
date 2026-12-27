@@ -35,6 +35,77 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertTrue(a.finalized)
     }
 
+    func testHistoryMergesOutlineProcessBucketsAndSeqs() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2000), "text": "one",
+                    "process": .object(["commands": .number(2), "pending": .bool(true)]),
+                ]),
+                .object([
+                    "role": "assistant", "seq": 5, "timestamp": .number(5000), "text": "two",
+                    "process": .object(["reads": .number(3), "thoughts": .number(1), "pending": .bool(true)]),
+                ]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        XCTAssertEqual(state.entries.count, 1, "outline process rows must merge like Tauri")
+        guard case .assistant(let a) = state.entries[0] else { return XCTFail("missing assistant") }
+        XCTAssertEqual(a.text, "one\ntwo")
+        XCTAssertEqual(a.processSeqs, [2, 5])
+        XCTAssertTrue(a.processPending)
+        XCTAssertEqual(a.processCounts.commands, 2)
+        XCTAssertEqual(a.processCounts.reads, 3)
+        XCTAssertEqual(a.processCounts.thoughts, 1)
+        XCTAssertEqual(a.processSummary, "+ 1 次思考，3 次读取，2 条命令")
+        XCTAssertTrue(a.hasProcessBar)
+    }
+
+    func testHistoryDoesNotDropProcessOnlyOutlineRows() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2000),
+                    "process": .object(["thoughts": .number(1), "pending": .bool(true)]),
+                ]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        guard case .assistant(let a) = state.entries[0] else { return XCTFail() }
+        XCTAssertTrue(a.text.isEmpty)
+        XCTAssertEqual(a.processSeqs, [2])
+        XCTAssertTrue(a.hasProcessBar)
+        XCTAssertTrue(assistantHasVisibleContent(a))
+    }
+
+    func testHistoryReadsOutlinePresentedWithoutTools() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2000), "text": "done",
+                    "process": .object(["tools": .number(1), "pending": .bool(true)]),
+                    "presented": .array([
+                        .object(["path": .string("out/game.html"), "description": .string("贪吃蛇")]),
+                    ]),
+                    "workerSummary": .object([
+                        "title": .string("交付"),
+                        "summary": .string("已完成"),
+                        "files": .array([
+                            .object(["path": .string("out/game.html"), "description": .string("贪吃蛇")]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        guard case .assistant(let a) = state.entries[0] else { return XCTFail() }
+        XCTAssertEqual(a.presented.first?.path, "out/game.html")
+        XCTAssertEqual(a.presented.first?.description, "贪吃蛇")
+        XCTAssertEqual(a.workerSummary?.files.first?.path, "out/game.html")
+        XCTAssertTrue(a.tools.isEmpty, "outline must not load present tool bodies")
+        XCTAssertTrue(a.hasProcessBar)
+    }
+
     func testHistoryStableIdsAcrossPagesDoNotDuplicate() {
         let page1: JSONValue = [
             "messages": .array([

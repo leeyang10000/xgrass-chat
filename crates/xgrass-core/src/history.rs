@@ -223,6 +223,10 @@ enum TranscriptItem {
         /// the overlay can paint “已完成 + N 条命令” before tools load.
         #[serde(skip_serializing_if = "Option::is_none")]
         process: Option<ProcessCounts>,
+        /// `present` deliveries for the outline so task preview can paint file
+        /// cards without loading tool bodies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        presented: Vec<Value>,
     },
 }
 
@@ -695,6 +699,7 @@ fn transcript_outline(
                 worker_summary: Some(summary),
                 app_messages: Vec::new(),
                 process: None,
+                presented: Vec::new(),
             });
             last_round_assistant = Some(items.len() - 1);
             continue;
@@ -731,7 +736,8 @@ fn transcript_outline(
                 });
             }
             "assistant/message" => {
-                let Some((text, mut process)) = outline_from_assistant(&event.data) else {
+                let Some((text, mut process, presented)) = outline_from_assistant(&event.data)
+                else {
                     continue;
                 };
                 if !process.is_empty() {
@@ -784,6 +790,7 @@ fn transcript_outline(
                     } else {
                         Some(process)
                     },
+                    presented,
                 });
                 last_round_assistant = Some(items.len() - 1);
             }
@@ -794,13 +801,14 @@ fn transcript_outline(
     items
 }
 
-fn outline_from_assistant(data: &Value) -> Option<(String, ProcessCounts)> {
+fn outline_from_assistant(data: &Value) -> Option<(String, ProcessCounts, Vec<Value>)> {
     let content = data
         .get("message")
         .and_then(|message| message.get("content"))
         .and_then(Value::as_array)?;
     let mut text = String::new();
     let mut process = ProcessCounts::default();
+    let mut presented = Vec::new();
     for block in content {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -820,12 +828,68 @@ fn outline_from_assistant(data: &Value) -> Option<(String, ProcessCounts)> {
             Some("tool-call") => {
                 if let Some(name) = block.get("name").and_then(Value::as_str) {
                     process.add_tool(name);
+                    if name == "present" {
+                        merge_presented(&mut presented, present_files_from_call(block));
+                    }
                 }
             }
             _ => {}
         }
     }
-    Some((text, process))
+    Some((text, process, presented))
+}
+
+fn present_files_from_call(block: &Value) -> Vec<Value> {
+    let arguments = match block.get("arguments") {
+        Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => return Vec::new(),
+    };
+    if let Some(files) = arguments.get("files").and_then(Value::as_array) {
+        return files
+            .iter()
+            .filter(|file| {
+                file.get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| !path.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+    }
+    let Some(path) = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Vec::new();
+    };
+    let mut file = serde_json::Map::new();
+    file.insert("path".into(), json!(path));
+    if let Some(description) = arguments
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        file.insert("description".into(), json!(description));
+    }
+    vec![Value::Object(file)]
+}
+
+fn merge_presented(current: &mut Vec<Value>, incoming: Vec<Value>) {
+    for file in incoming {
+        let Some(path) = file.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(existing) = current.iter_mut().find(|item| {
+            item.get("path").and_then(Value::as_str) == Some(path)
+        }) {
+            *existing = file;
+            continue;
+        }
+        current.push(file);
+    }
 }
 
 /// One older page rebuilt from the raw log, never from the current surface
@@ -991,6 +1055,7 @@ fn transcript_items(
                 worker_summary: Some(summary),
                 app_messages: Vec::new(),
                 process: None,
+                presented: Vec::new(),
             });
             let index = items.len() - 1;
             last_round_assistant = Some(index);
@@ -1156,6 +1221,7 @@ fn transcript_items(
                     worker_summary: None,
                     app_messages: Vec::new(),
                     process: None,
+                    presented: Vec::new(),
                 });
                 let index = items.len() - 1;
                 if turn > 0 {
@@ -1258,6 +1324,7 @@ fn transcript_items(
                 worker_summary: None,
                 app_messages: Vec::new(),
                 process: None,
+                presented: Vec::new(),
             });
             let index = items.len() - 1;
             if let Some(turn) = turn {
@@ -2499,6 +2566,62 @@ mod tests {
         let (full, _) = build_task_preview_full(&events);
         assert_eq!(full[1]["tools"][0]["content"], "SECRET OUTPUT");
         assert_eq!(full[1]["thinking"], "plan");
+    }
+
+    #[test]
+    fn task_preview_outline_keeps_present_file_cards_without_tool_bodies() {
+        let events = vec![
+            event(
+                1,
+                "user/message",
+                serde_json::to_value(Message::user("go")).unwrap(),
+            ),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![
+                            tool_call(
+                                "c9",
+                                "present",
+                                json!({ "files": [{
+                                    "path": "/tmp/game.html",
+                                    "description": "贪吃蛇"
+                                }] }),
+                            ),
+                            ContentBlock::text("done"),
+                        ],
+                        "p",
+                        "m",
+                    ),
+                }),
+            ),
+            event(
+                3,
+                "tool/result",
+                json!({
+                    "message": Message::tool_result(
+                        "c9",
+                        vec![ContentBlock::text("Presented /tmp/game.html")],
+                        false,
+                    ),
+                    "meta": {
+                        "files": [{
+                            "path": "/tmp/game.html",
+                            "description": "贪吃蛇"
+                        }]
+                    },
+                }),
+            ),
+        ];
+        let (messages, _) = build_task_preview(&events);
+        assert_eq!(messages[1]["tools"], json!([]));
+        assert_eq!(messages[1]["presented"][0]["path"], "/tmp/game.html");
+        assert_eq!(messages[1]["presented"][0]["description"], "贪吃蛇");
+        let payload = serde_json::to_string(&messages).unwrap();
+        assert!(!payload.contains("Presented /tmp/game.html"));
     }
 
     #[test]

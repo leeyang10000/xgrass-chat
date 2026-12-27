@@ -45,10 +45,62 @@ struct AssistantEntry: Equatable, Sendable {
     var metrics: AssistantMetrics? = nil
     var processSeqs: [Int] = []
     var processPending: Bool = false
+    var processCounts: ProcessCountBuckets = ProcessCountBuckets()
     var processSummary: String = ""
     var workerSummary: WorkerSummaryCard? = nil
     var workspaceChanges: [WorkspaceChangesView] = []
     var appMessages: [AppMessageView] = []
+
+    /// Outline counts, pending seqs, or already-loaded steps — one process bar.
+    var hasProcessBar: Bool {
+        !thinking.isEmpty || !tools.isEmpty || processPending || !processSeqs.isEmpty || !processCounts.isEmpty
+    }
+}
+
+/// Outline `process` buckets. Consecutive assistant rows add these together
+/// so task preview shows one collapsed bar, matching Tauri `processCounts`.
+struct ProcessCountBuckets: Equatable, Sendable {
+    var thoughts = 0
+    var reads = 0
+    var edits = 0
+    var commands = 0
+    var tools = 0
+
+    static func from(_ process: JSONValue?) -> ProcessCountBuckets {
+        guard let process else { return ProcessCountBuckets() }
+        return ProcessCountBuckets(
+            thoughts: process.int("thoughts"),
+            reads: process.int("reads"),
+            edits: process.int("edits"),
+            commands: process.int("commands"),
+            tools: process.int("tools")
+        )
+    }
+
+    func adding(_ other: ProcessCountBuckets) -> ProcessCountBuckets {
+        ProcessCountBuckets(
+            thoughts: thoughts + other.thoughts,
+            reads: reads + other.reads,
+            edits: edits + other.edits,
+            commands: commands + other.commands,
+            tools: tools + other.tools
+        )
+    }
+
+    var isEmpty: Bool {
+        thoughts == 0 && reads == 0 && edits == 0 && commands == 0 && tools == 0
+    }
+
+    func formatted() -> String {
+        var parts: [String] = []
+        if thoughts > 0 { parts.append("\(thoughts) 次思考") }
+        if reads > 0 { parts.append("\(reads) 次读取") }
+        if edits > 0 { parts.append("\(edits) 次修改") }
+        if commands > 0 { parts.append("\(commands) 条命令") }
+        let other = tools - reads - edits - commands
+        if other > 0 { parts.append("\(other) 个工具") }
+        return parts.isEmpty ? "" : "+ " + parts.joined(separator: "，")
+    }
 }
 
 struct CompactEntry: Equatable, Sendable {
@@ -252,6 +304,12 @@ enum ChatReducer {
                     }
                     if let schedule = details.obj("schedule") { schedules.append(ScheduleRecord.from(schedule)) }
                 }
+                for file in item.objects("presented") {
+                    let p = file.str("path")
+                    if !p.isEmpty, !presented.contains(where: { $0.path == p }) {
+                        presented.append(PresentedFile(path: p, description: file.strOrNull("description")))
+                    }
+                }
                 let report = item.obj("taskReport").map { TaskReportCard.from($0) }
                 let usageRaw = item.obj("usage")
                 let metrics = TurnMetrics.fromHistory(usageRaw) ?? AssistantMetrics()
@@ -260,7 +318,8 @@ enum ChatReducer {
                 let seq = item.intOrNull("seq")
                 let processPending = process?.bool("pending") == true && seq != nil
                 let processSeqs = processPending ? [seq!] : []
-                let processSummary = formatProcessSummary(process)
+                let processCounts = ProcessCountBuckets.from(process)
+                let processSummary = processCounts.formatted()
                 let workerSummary: WorkerSummaryCard? = item.obj("workerSummary").map { ws in
                     WorkerSummaryCard(title: ws.strOrNull("title"), summary: ws.str("summary"),
                                       files: ws.objects("files").compactMap { f in
@@ -285,9 +344,9 @@ enum ChatReducer {
                     stopReason: historyStopReason(item),
                     durationMs: usageDuration ?? max(0, ts - (roundStart ?? ts)),
                     finalized: true, metrics: metrics, processSeqs: processSeqs,
-                    processPending: processPending, processSummary: processSummary,
+                    processPending: processPending, processCounts: processCounts, processSummary: processSummary,
                     workerSummary: workerSummary, workspaceChanges: workspaceChanges, appMessages: appMessages)
-                if let prev = entries.last?.assistant, report == nil && prev.taskReports.isEmpty && prev.processSeqs.isEmpty {
+                if let prev = entries.last?.assistant, report == nil && prev.taskReports.isEmpty {
                     let groupWall = max(0, ts - prev.timestamp)
                     var merged = prev
                     merged.thinking = [prev.thinking, assistant.thinking].filter { !$0.isEmpty }.joined(separator: "\n")
@@ -303,9 +362,10 @@ enum ChatReducer {
                     if groupWall > 0 { merged.durationMs = groupWall }
                     else if usageDuration != nil { merged.durationMs = usageDuration! }
                     merged.metrics = TurnMetrics.addMetrics(prev.metrics, assistant.metrics ?? AssistantMetrics())
-                    merged.processSeqs = Array(Set(prev.processSeqs + assistant.processSeqs)).sorted()
+                    merged.processSeqs = prev.processSeqs + assistant.processSeqs.filter { !prev.processSeqs.contains($0) }
                     merged.processPending = prev.processPending || assistant.processPending
-                    merged.processSummary = [prev.processSummary, assistant.processSummary].filter { !$0.isEmpty }.joined(separator: " · ")
+                    merged.processCounts = prev.processCounts.adding(assistant.processCounts)
+                    merged.processSummary = merged.processCounts.formatted()
                     merged.workerSummary = assistant.workerSummary ?? prev.workerSummary
                     var seenWorkspace = Set<String>()
                     merged.workspaceChanges = (prev.workspaceChanges + assistant.workspaceChanges).filter {
@@ -951,19 +1011,6 @@ enum ChatReducer {
                                      deleted: raw.has("deleted") ? raw.int("deleted") : files.reduce(0) { $0 + $1.deleted })]
     }
 
-    private static func formatProcessSummary(_ process: JSONValue?) -> String {
-        guard let process else { return "" }
-        var parts: [String] = []
-        let thoughts = process.int("thoughts"), commands = process.int("commands")
-        let edits = process.int("edits"), reads = process.int("reads"), tools = process.int("tools")
-        if thoughts > 0 { parts.append("\(thoughts) 次思考") }
-        if reads > 0 { parts.append("\(reads) 次读取") }
-        if edits > 0 { parts.append("\(edits) 次修改") }
-        if commands > 0 { parts.append("\(commands) 条命令") }
-        let other = tools - reads - edits - commands
-        if other > 0 { parts.append("\(other) 个工具") }
-        return parts.isEmpty ? "" : "+ " + parts.joined(separator: "，")
-    }
 }
 
 func historyStopReason(_ item: JSONValue) -> String {
@@ -996,6 +1043,7 @@ func assistantHasVisibleContent(_ assistant: AssistantEntry) -> Bool {
     if assistant.workerSummary != nil { return true }
     if !assistant.planCards.isEmpty || !assistant.presented.isEmpty || !assistant.cards.isEmpty { return true }
     if !assistant.appMessages.isEmpty || !assistant.workspaceChanges.isEmpty { return true }
+    if assistant.processPending || !assistant.processSeqs.isEmpty || !assistant.processCounts.isEmpty { return true }
     return false
 }
 

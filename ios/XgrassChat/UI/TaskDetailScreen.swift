@@ -7,7 +7,6 @@ struct TaskDetailScreen: View {
     var onBack: () -> Void
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
-    var onOpenLibrary: (Int) -> Void
 
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
@@ -17,8 +16,7 @@ struct TaskDetailScreen: View {
     init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
          settings: SettingsRepository, taskId: Int, onBack: @escaping () -> Void,
          onOpenPreview: @escaping (String, String, String) -> Void,
-         onPreviewFence: @escaping (String, String) -> Void,
-         onOpenLibrary: @escaping (Int) -> Void) {
+         onPreviewFence: @escaping (String, String) -> Void) {
         _controller = StateObject(wrappedValue: TaskDetailController(
             taskId: taskId, chat: chat, repository: repository, nodeManager: nodeManager))
         self.settings = settings
@@ -26,7 +24,6 @@ struct TaskDetailScreen: View {
         self.onBack = onBack
         self.onOpenPreview = onOpenPreview
         self.onPreviewFence = onPreviewFence
-        self.onOpenLibrary = onOpenLibrary
     }
 
     private var state: TaskDetailController.State { controller.state }
@@ -171,41 +168,6 @@ struct TaskDetailScreen: View {
         }
     }
 
-    @ViewBuilder
-    private var resultSection: some View {
-        let worker = state.latestWorkerSummary
-        let settled = ["completed", "failed", "interrupted", "waiting_user"].contains(state.status)
-        if settled, let worker, !worker.summary.isEmpty || !worker.files.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(en ? "Result" : "总结")
-                    .font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                if let title = worker.title, !title.isEmpty {
-                    Text(title).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
-                }
-                if !worker.summary.isEmpty {
-                    CollapsibleMarkdownView(text: worker.summary, defaultCollapseCode: settings.codeBlockCollapsed,
-                                            onPreviewFence: onPreviewFence)
-                }
-                if !worker.files.isEmpty {
-                    PresentedFilesRow(files: worker.files, onOpenPreview: onOpenPreview)
-                }
-            }
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
-        }
-    }
-
-    private var libraryButton: some View {
-        Button { onOpenLibrary(taskId) } label: {
-            Text(en ? "View delivered files" : "查看交付文件")
-                .font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.blue)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .background(c.blueSoft).clipShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-    }
-
     private func processSection(_ payload: TaskPreviewPayload) -> some View {
         let transcript = TaskDetailController.skipDuplicateTaskUser(state.entries, taskText: payload.taskText)
         return VStack(alignment: .leading, spacing: 10) {
@@ -247,10 +209,6 @@ struct TaskDetailScreen: View {
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 14))
             }
-            // Result + library belong at the end of the child transcript, not
-            // above the process rows (Tauri AssistantView workerSummary).
-            resultSection
-            libraryButton
         }
     }
 
@@ -278,36 +236,21 @@ struct TaskDetailScreen: View {
                 .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                 .frame(maxWidth: .infinity)
         case .assistant(let assistant):
-            if isSummaryOnly(assistant) {
-                EmptyView()
-            } else {
-                AssistantRow(assistant: assistant, footer: nil, isLastEntry: false,
-                             codeCollapsed: settings.codeBlockCollapsed,
-                             onOpenTask: { _ in },
-                             onOpenPreview: onOpenPreview,
-                             onPreviewFence: onPreviewFence,
-                             onUsage: { _ in },
-                             autoExpandProcess: false,
-                             showWorkerSummary: false,
-                             loadingProcess: state.loadingProcess,
-                             processErrors: state.processErrors,
-                             onRevealProcess: { controller.revealProcess(assistant) },
-                             onRetryProcess: { seq in controller.retryProcess(assistant, seq: seq) })
-            }
+            AssistantRow(assistant: assistant, footer: nil, isLastEntry: false,
+                         codeCollapsed: settings.codeBlockCollapsed,
+                         onOpenTask: { _ in },
+                         onOpenPreview: onOpenPreview,
+                         onPreviewFence: onPreviewFence,
+                         onUsage: { _ in },
+                         autoExpandProcess: false,
+                         showWorkerSummary: true,
+                         loadingProcess: state.loadingProcess,
+                         processErrors: state.processErrors,
+                         onRevealProcess: { controller.revealProcess(assistant) },
+                         onRetryProcess: { seq in controller.retryProcess(assistant, seq: seq) })
         default:
             EmptyView()
         }
-    }
-
-    private func isSummaryOnly(_ assistant: AssistantEntry) -> Bool {
-        assistant.workerSummary != nil
-            && assistant.text.isEmpty
-            && assistant.thinking.isEmpty
-            && assistant.tools.isEmpty
-            && !assistant.processPending
-            && assistant.processSeqs.isEmpty
-            && assistant.presented.isEmpty
-            && assistant.taskReports.isEmpty
     }
 
     private func pendingQuestionCard(_ question: QuestionAsk) -> some View {

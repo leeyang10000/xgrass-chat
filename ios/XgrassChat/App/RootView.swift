@@ -270,8 +270,7 @@ struct RootView: View {
                         },
                                          onPreviewFence: { name, code in
                             previews.append(PreviewRequest(source: .inlineText(displayName: name, text: code, mime: "text/plain")))
-                        },
-                                         onOpenLibrary: { id in taskId = nil; apps.openLibraryForTask(id) })
+                        })
                         .id(id)
                     }
                 }
