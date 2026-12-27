@@ -94,6 +94,32 @@ struct ImageLightboxItem: Identifiable {
     let image: UIImage
 }
 
+/// Composes the current pinch/pan onto the last committed transform.
+/// Gesture values are always relative to the start of *this* touch, so they
+/// must multiply/add the stored scale and offset — assigning them directly
+/// jumps back to 1× and the origin on every new gesture.
+enum ImageLightboxGestures {
+    static let minScale: CGFloat = 0.5
+    static let maxScale: CGFloat = 4
+
+    static func clampScale(_ value: CGFloat) -> CGFloat {
+        min(maxScale, max(minScale, value))
+    }
+
+    static func liveScale(base: CGFloat, magnification: CGFloat) -> CGFloat {
+        clampScale(base * magnification)
+    }
+
+    static func liveOffset(base: CGSize, translation: CGSize) -> CGSize {
+        CGSize(width: base.width + translation.width, height: base.height + translation.height)
+    }
+
+    static func commitScale(_ scale: CGFloat) -> (scale: CGFloat, resetOffset: Bool) {
+        if scale < 1 { return (1, true) }
+        return (clampScale(scale), false)
+    }
+}
+
 /// Dimmed-mask image preview matching Tauri `ImageLightbox`: tap the mask or
 /// the close control to dismiss. Does not push a page.
 struct ImageLightboxView: View {
@@ -101,7 +127,21 @@ struct ImageLightboxView: View {
     var onClose: () -> Void
     @State private var scale: CGFloat = 1
     @State private var offset: CGSize = .zero
+    @State private var pinch: CGFloat = 1
+    @State private var drag: CGSize = .zero
+    @State private var pinching = false
+    /// The in-flight drag started as part of a pinch; discard it so two-finger
+    /// movement is not committed as a pan from the origin.
+    @State private var dragFromPinch = false
     @Environment(\.xColors) private var c
+
+    private var shownScale: CGFloat {
+        ImageLightboxGestures.liveScale(base: scale, magnification: pinch)
+    }
+
+    private var shownOffset: CGSize {
+        ImageLightboxGestures.liveOffset(base: offset, translation: drag)
+    }
 
     var body: some View {
         ZStack {
@@ -113,23 +153,57 @@ struct ImageLightboxView: View {
                 .scaledToFit()
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .shadow(color: .black.opacity(0.35), radius: 28, y: 10)
-                .scaleEffect(scale)
-                .offset(offset)
+                .scaleEffect(shownScale)
+                .offset(shownOffset)
                 .padding(32)
                 .gesture(
                     SimultaneousGesture(
-                        MagnificationGesture()
-                            .onChanged { scale = min(4, max(0.5, $0)) }
-                            .onEnded { _ in
-                                if scale < 1 {
-                                    withAnimation(.easeOut(duration: 0.18)) { scale = 1; offset = .zero }
+                        MagnifyGesture()
+                            .onChanged { value in
+                                pinching = true
+                                pinch = value.magnification
+                            }
+                            .onEnded { value in
+                                let committed = ImageLightboxGestures.commitScale(
+                                    ImageLightboxGestures.liveScale(base: scale, magnification: value.magnification)
+                                )
+                                scale = committed.scale
+                                pinch = 1
+                                pinching = false
+                                drag = .zero
+                                if committed.resetOffset {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        offset = .zero
+                                    }
                                 }
                             },
                         DragGesture()
-                            .onChanged { offset = $0.translation }
-                            .onEnded { _ in
-                                if scale <= 1 {
-                                    withAnimation(.easeOut(duration: 0.18)) { offset = .zero }
+                            .onChanged { value in
+                                if pinching {
+                                    dragFromPinch = true
+                                    return
+                                }
+                                guard !dragFromPinch else { return }
+                                drag = value.translation
+                            }
+                            .onEnded { value in
+                                if dragFromPinch {
+                                    dragFromPinch = false
+                                    drag = .zero
+                                    return
+                                }
+                                let next = ImageLightboxGestures.liveOffset(
+                                    base: offset,
+                                    translation: value.translation
+                                )
+                                if shownScale <= 1 {
+                                    withAnimation(.easeOut(duration: 0.18)) {
+                                        offset = .zero
+                                        drag = .zero
+                                    }
+                                } else {
+                                    offset = next
+                                    drag = .zero
                                 }
                             }
                     )

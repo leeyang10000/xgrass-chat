@@ -195,6 +195,36 @@ final class PreviewTests: XCTestCase {
         XCTAssertThrowsError(try OfficeParsers.parseDocx(makeStoredZip([("../evil.xml", Data("<x/>".utf8))])))
     }
 
+    func testLightboxPinchAccumulatesOnCommittedScale() {
+        let first = ImageLightboxGestures.commitScale(
+            ImageLightboxGestures.liveScale(base: 1, magnification: 2)
+        )
+        XCTAssertEqual(first.scale, 2)
+        XCTAssertFalse(first.resetOffset)
+        // A second pinch reports 1.5 relative to its own start, not to 1×.
+        XCTAssertEqual(ImageLightboxGestures.liveScale(base: first.scale, magnification: 1.5), 3)
+        let undersized = ImageLightboxGestures.commitScale(
+            ImageLightboxGestures.liveScale(base: 2, magnification: 0.4)
+        )
+        XCTAssertEqual(undersized.scale, 1)
+        XCTAssertTrue(undersized.resetOffset)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(8), 4)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(0.2), 0.5)
+    }
+
+    func testLightboxPanAccumulatesOnCommittedOffset() {
+        let first = ImageLightboxGestures.liveOffset(
+            base: .zero,
+            translation: CGSize(width: 40, height: -10)
+        )
+        let second = ImageLightboxGestures.liveOffset(
+            base: first,
+            translation: CGSize(width: 15, height: 5)
+        )
+        XCTAssertEqual(second.width, 55)
+        XCTAssertEqual(second.height, -5)
+    }
+
     // MARK: - Stored ZIP fixture builder (no compression, no CRC validation by design)
 
     private func makeStoredZip(_ entries: [(String, Data)]) -> Data {
