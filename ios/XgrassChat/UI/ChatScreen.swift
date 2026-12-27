@@ -46,13 +46,15 @@ struct ChatScreen: View {
                     .frame(width: drawerW, height: size.height)
                     .offset(x: drawerOpen ? 0 : -drawerW)
                     .allowsHitTesting(drawerOpen)
-                chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top, open: drawerOpen),
+                chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top),
                            bottomInset: bottomInset,
                            leadingInset: insets.leading,
                            trailingInset: insets.trailing)
                     .frame(width: size.width, height: size.height)
                     .background(c.bg)
                     .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
+                    .geometryGroup()
+                    .compositingGroup()
                     .shadow(color: Color.black.opacity(drawerOpen ? 0.18 : 0), radius: drawerOpen ? 24 : 0, x: -8, y: 0)
                     .scaleEffect(cardScale, anchor: .leading)
                     .offset(x: cardOffset)
@@ -135,6 +137,7 @@ struct ChatScreen: View {
                              onLoadOlder: { chat.loadOlder() },
                              loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transaction { $0.animation = nil }
             if let notice = chat.state.notice {
                 HStack(spacing: 8) {
                     Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)

@@ -13,7 +13,7 @@ enum UiSpace {
     static let huge: CGFloat = 32
     static let gutter: CGFloat = 16
     static let floatInset: CGFloat = 12
-    static let betweenTurns: CGFloat = 24
+    static let betweenTurns: CGFloat = 32
     static let inTurn: CGFloat = 8
     static let cardPadding: CGFloat = 14
 }
@@ -37,8 +37,6 @@ enum UiMetrics {
     /// Chat card scale while the drawer is open (Doubao-style stacked page).
     static let drawerCardScale: CGFloat = 0.88
     static let drawerCardRadius: CGFloat = 28
-    /// Inner top inset of the scaled card so the header sits under the status bar overlay.
-    static let drawerCardTopPadding: CGFloat = 12
     static let userBubbleMaxFraction: CGFloat = 0.70
     static let userBubbleRadius: CGFloat = 16
     static let userBubbleTailRadius: CGFloat = 6
@@ -80,8 +78,9 @@ enum UiMetrics {
         open ? max(0, drawerWidth) : 0
     }
 
-    static func drawerChatTopPadding(safeTop: CGFloat, open: Bool) -> CGFloat {
-        open ? min(max(0, safeTop), drawerCardTopPadding) : max(0, safeTop)
+    /// Chat chrome padding is independent of the drawer so the timeline does not reflow.
+    static func drawerChatTopPadding(safeTop: CGFloat) -> CGFloat {
+        max(0, safeTop)
     }
 
     /// Skip the home-indicator pad when the container already shrank for the keyboard.
@@ -185,7 +184,7 @@ func timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind) -> 
     switch current {
     case .historyEdge: return 8
     case .turnActions: return 4
-    case .user: return 24
+    case .user: return UiSpace.betweenTurns
     case .reminder, .compact: return 16
     case .taskOrReport: return previous == .taskOrReport ? 8 : 12
     case .assistantProcess: return previous == .assistantProcess ? 0 : 8
