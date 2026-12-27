@@ -223,3 +223,38 @@ enum PaletteResolver {
         }
     }
 }
+
+/// Login/connection gate background matching web `.connection-gate`:
+/// harness ink fill plus a 28pt square grid, ignoring canvas palettes.
+struct LoginGridBackground: View {
+    var dark: Bool
+
+    static let cell: CGFloat = 28
+
+    private var fill: Color { dark ? XTheme.color("#151517") : Color.white }
+    private var line: Color { dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08) }
+
+    var body: some View {
+        Canvas { context, size in
+            let step = Self.cell
+            var path = Path()
+            var x: CGFloat = 0
+            while x <= size.width + 0.5 {
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                x += step
+            }
+            var y: CGFloat = 0
+            while y <= size.height + 0.5 {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+                y += step
+            }
+            context.stroke(path, with: .color(line), lineWidth: 1)
+        }
+        .background(fill)
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}

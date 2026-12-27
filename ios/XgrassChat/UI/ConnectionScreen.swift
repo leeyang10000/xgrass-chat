@@ -21,7 +21,7 @@ struct ConnectionScreen: View {
 
     var body: some View {
         ZStack {
-            c.bg.ignoresSafeArea()
+            LoginGridBackground(dark: c.dark)
             switch route {
             case .auth:
                 AuthClaimView(connections: connections, onBack: { route = authReturn }, onRequireLogin: { route = .home })

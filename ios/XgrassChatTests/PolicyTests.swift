@@ -368,4 +368,8 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertEqual(leaf.boundingRect.minX, 16, accuracy: 0.1)
         XCTAssertGreaterThan(leaf.boundingRect.maxX, 24)
     }
+
+    func testLoginGridMatchesWebCellSize() {
+        XCTAssertEqual(LoginGridBackground.cell, 28)
+    }
 }
