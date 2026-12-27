@@ -54,6 +54,7 @@ client (`ios/`, SwiftUI, `com.xgrass.chat.ios`). The React Native client
 | `sse.json` | `GET /api/events` | Byte chunks split inside UTF-8 code points, CRLF, heartbeat, multi-line data |
 | `app_open_request.json` / `app_open.json` | `POST /api/apps/open` | Relative controlled app URL plus one-time launch ticket |
 | `apps_list_logo.json` | `GET /api/apps` | `AppListPayload` sample: a built-in app with an optional `logo` revision next to its `icon` emoji fallback, an app without `logo`, and a catalog diagnostic for an ignored invalid logo file. Picture bytes come from `GET /api/apps/logo` (see "App logos") |
+| `app_ui_state.json` | `GET`/`PUT /apps/release/{id}/host/state`, `/apps/dev/{task_id}/{id}/host/state` | Per-app UI state document kept on the harness host: GET response, PUT request/response, `409 conflict` (carries the current state), empty document, `400`/`413` samples and the limits. See "App UI state" |
 | `relay/README.md` and `relay/*.json` | Native relay (`xgrass_relay_v1`) | Control/data WSS message shapes, error codes, allow-list negatives, access-session/admin notes; owned and asserted by `crates/xgrass-relay-protocol` |
 
 ## Native relay (`xgrass_relay_v1`) contract
@@ -148,6 +149,53 @@ it to every client (desktop, iOS, Android). Clients only load it on demand.
   call (an unauthenticated `<img src>` will receive `401`, so fetch with the
   `Authorization` header and render the bytes).
 - Sample: [`apps_list_logo.json`](apps_list_logo.json).
+
+## App UI state
+
+Preferences and UI state an app produces (list view mode, image quality,
+terminal session aliases and font size, ...) belong to the **harness host**,
+not to the browser or device that happens to display the app. The Harness keeps
+one small JSON document per app at `data/ui-state.json` under the app's install
+root (`XGRASS_APP_DATA`); `data/` is never part of an export zip. Every client
+(desktop, iOS, Android, browser) only loads and displays it.
+
+- **Routes** (loopback gateway, reached through the authenticated apps proxy and
+  the relay like `host/settings`): `GET` and `PUT`
+  `/apps/release/{id}/host/state` and `/apps/dev/{task_id}/{id}/host/state`.
+  The app key in the path is the only thing that selects a document; no file
+  path is ever accepted. An app can only read and write its own document.
+  Unknown apps answer `404 unknown_app`, stopped apps `409 app_stopped` (same as
+  `host/settings`); a non-loopback `Host`/`Origin` answers `401 unauthorized`.
+  Other methods answer `405`; the relay policy allows only `GET`, `HEAD`, `PUT`
+  and `OPTIONS` on the exact path and refuses any query string.
+- **Document**: `{"revision": <u64>, "state": {"<key>": <json>, ...}}`. With no
+  file the document is `{"revision":0,"state":{}}`. A corrupt or unreadable
+  file is treated as empty (and logged on the host); the next successful `PUT`
+  starts a fresh file. Responses carry `Cache-Control: no-store` and
+  `X-Content-Type-Options: nosniff`.
+- **PUT** body `{"expectedRevision": <u64>, "set": {...}, "remove": [...]}`;
+  `set` and `remove` are each optional but not both empty, and a key cannot be in
+  both. Unknown fields are rejected. `Content-Type` must be `application/json`.
+  `expectedRevision` must equal the current revision (**optimistic
+  concurrency**), otherwise `409 {"code":"conflict","message":"...",
+  "revision":<current>,"state":{<whole current state>}}` so the client can merge
+  and retry without another GET. Success is `200` with the new document and
+  `revision + 1` (removing an absent key still counts as a write). `set` values
+  replace whole keys; there is no deep merge.
+- **Limits**: key `^[A-Za-z0-9._-]{1,64}$`; one value at most 4 KiB serialized;
+  the whole `state` at most 32 KiB serialized and 128 keys; request body at most
+  64 KiB. A malformed request, bad key, wrong `Content-Type`, empty request or
+  ambiguous key is `400 invalid_input`; any exceeded limit is `413
+  payload_too_large`. Error bodies are `{ "code", "message" }` and never contain
+  a filesystem path.
+- **Client rules**: treat the host document as the source of truth. Clients
+  **must not** persist durable preferences or UI state in browser storage
+  (`localStorage`, `sessionStorage`, IndexedDB, cookies). Allowed exceptions are
+  a short-lived cache that is refreshed from the host, and the first-paint theme
+  cache already used by `theme.js`. Read once on load (`cache: "no-store"`),
+  write small deltas with the last seen `revision`, and on `409` re-apply your
+  intent on top of the returned `state` and retry.
+- Sample: [`app_ui_state.json`](app_ui_state.json).
 
 ## Mobile notification protocol
 

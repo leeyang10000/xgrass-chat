@@ -64,6 +64,7 @@
     connText: byId("conn-text"),
     statusCount: byId("status-count"),
     statusTime: byId("status-time"),
+    statusSave: byId("status-save"),
     live: byId("live"),
     palette: byId("palette"),
     paletteTitle: byId("palette-title"),
@@ -76,9 +77,11 @@
   };
 
   // ------------------------------------------------------------------ state
-  var STORE_ALIAS = "xgrass.terminal.aliases";
-  var STORE_FONT = "xgrass.terminal.fontSize";
-  var STORE_TIMELINE = "xgrass.terminal.timelineOpen";
+  // Durable preferences (font size, timeline open, session aliases) live in
+  // the host app state; nothing here is persisted in the browser.
+  var HostState = window.XgrassHostState || null;
+  var PREF_FONT = Interaction.PREF_FONT;
+  var PREF_TIMELINE = Interaction.PREF_TIMELINE;
 
   var hostSettings = null;
   var ptyAccess = "";
@@ -116,52 +119,26 @@
   var timeline = Activity.createTimeline({ limit: 200 });
   var highlightedId = "";
   var highlightTimer = null;
-  var timelineOpen = storeGet(STORE_TIMELINE) !== "0";
+  var timelineOpen = true; // default; the host value is applied once ready
   var focusedRowKey = null;
   var confirmingKey = null;
   var renamingKey = null;
   var fontOverride = null;
-  var aliases = {};
+  var memAliases = {}; // aliases of sessions whose key cannot be a host state key
+  var prefsSaveFailed = false;
   var lastFocusBeforeOverlay = null;
 
-  function storeGet(key) {
-    try {
-      return window.localStorage.getItem(key);
-    } catch (error) {
-      return null;
-    }
+  function hostGet(key, fallback) {
+    return HostState ? HostState.get(key, fallback) : fallback;
   }
 
-  function storeSet(key, value) {
-    try {
-      if (value === null) window.localStorage.removeItem(key);
-      else window.localStorage.setItem(key, String(value));
-    } catch (error) {
-      // storage unavailable; the preference simply is not remembered
-    }
+  function hostSet(key, value) {
+    if (HostState) HostState.set(key, value);
   }
 
-  (function loadPrefs() {
-    var size = parseInt(storeGet(STORE_FONT) || "", 10);
-    if (size >= Interaction.FONT_MIN && size <= Interaction.FONT_MAX) {
-      fontOverride = size;
-    }
-    try {
-      var raw = JSON.parse(storeGet(STORE_ALIAS) || "{}");
-      if (raw && typeof raw === "object") {
-        for (var key in raw) {
-          if (
-            Object.prototype.hasOwnProperty.call(raw, key) &&
-            typeof raw[key] === "string"
-          ) {
-            aliases[key] = raw[key];
-          }
-        }
-      }
-    } catch (error) {
-      aliases = {};
-    }
-  })();
+  function hostRemove(key) {
+    if (HostState) HostState.remove(key);
+  }
 
   // ------------------------------------------------------------------- i18n
   function locale() {
@@ -370,16 +347,27 @@
     return t('termFallback', { n: index });
   }
 
+  function aliasOf(session) {
+    var hostKey = HostState ? Interaction.aliasHostKey(session.key) : null;
+    if (!hostKey) return memAliases[session.key] || "";
+    return Interaction.normalizeAlias(hostGet(hostKey, "")) || "";
+  }
+
   function displayName(session) {
-    var alias = aliases[session.key];
-    return alias ? alias : defaultName(session);
+    return aliasOf(session) || defaultName(session);
   }
 
   function setAlias(session, value) {
     var alias = Interaction.normalizeAlias(value);
-    if (alias) aliases[session.key] = alias;
-    else delete aliases[session.key];
-    storeSet(STORE_ALIAS, JSON.stringify(aliases));
+    var hostKey = HostState ? Interaction.aliasHostKey(session.key) : null;
+    if (!hostKey) {
+      if (alias) memAliases[session.key] = alias;
+      else delete memAliases[session.key];
+    } else if (alias) {
+      hostSet(hostKey, alias);
+    } else {
+      hostRemove(hostKey);
+    }
   }
 
   // Returns one of: running | reconnecting | exited.  `alive` only proves the
@@ -849,12 +837,16 @@
   }
 
   // ------------------------------------------------------------- timeline
-  function setTimelineOpen(open) {
+  function applyTimelineOpen(open) {
     timelineOpen = !!open;
     el.timeline.dataset.open = timelineOpen ? "true" : "false";
     el.timelineToggle.setAttribute("aria-expanded", timelineOpen ? "true" : "false");
-    storeSet(STORE_TIMELINE, timelineOpen ? "1" : "0");
     scheduleActiveFit();
+  }
+
+  function setTimelineOpen(open) {
+    applyTimelineOpen(open);
+    hostSet(PREF_TIMELINE, timelineOpen);
   }
 
   function statusIcon(status) {
@@ -1000,10 +992,13 @@
     el.conn.dataset.state = state;
     el.connText.textContent = t(CONN_KEYS[state]);
     el.statusCount.textContent = t('counts', { n: sessions.length, m: sessionsOf("worker").length });
+    el.statusSave.hidden = !prefsSaveFailed;
+    el.statusSave.textContent = prefsSaveFailed ? t('prefsSaveFailed') : "";
     el.statusTime.textContent = lastUpdate ? t('updatedAt', { time: timeText(lastUpdate) }) : t('noUpdate');
   }
 
   function render() {
+    pruneAliases();
     renderSidebar();
     renderInfobar();
     renderBanner();
@@ -2205,10 +2200,10 @@
   function changeFont(delta, reset) {
     if (reset) {
       fontOverride = null;
-      storeSet(STORE_FONT, null);
+      hostRemove(PREF_FONT);
     } else {
       fontOverride = Interaction.clampFontSize(termFontSize(), delta);
-      storeSet(STORE_FONT, fontOverride);
+      hostSet(PREF_FONT, fontOverride);
     }
     for (var i = 0; i < sessions.length; i += 1) {
       applyTermOptions(sessions[i]);
@@ -2303,6 +2298,54 @@
     }
     if (!el.help.hidden) buildHelp();
     render();
+  }
+
+  function applyFontToSessions() {
+    for (var i = 0; i < sessions.length; i += 1) {
+      applyTermOptions(sessions[i]);
+      scheduleFit(sessions[i]);
+    }
+  }
+
+  // Read the host-persisted preferences into the UI. The first render uses the
+  // defaults; once the host state is ready only values that differ are applied.
+  function applyHostPrefs() {
+    var size = Interaction.normalizeFontSize(hostGet(PREF_FONT, null));
+    var open = Interaction.normalizeTimelineOpen(hostGet(PREF_TIMELINE, null));
+    var fontChanged = size !== fontOverride;
+    fontOverride = size;
+    if (open !== timelineOpen) applyTimelineOpen(open);
+    if (fontChanged) applyFontToSessions();
+    render();
+  }
+
+  // Renames of sessions that no longer exist are dropped so the host key budget
+  // (128) is never exhausted. Only after a successful session list.
+  function pruneAliases() {
+    if (!HostState || !HostState.isLoaded() || listState !== "ready" || !sessions.length) return;
+    var live = {};
+    for (var i = 0; i < sessions.length; i += 1) {
+      var hostKey = Interaction.aliasHostKey(sessions[i].key);
+      if (hostKey) live[hostKey] = true;
+    }
+    var stored = HostState.keys(Interaction.PREF_ALIAS_PREFIX);
+    for (var j = 0; j < stored.length; j += 1) {
+      if (!live[stored[j]]) HostState.remove(stored[j]);
+    }
+  }
+
+  function connectHostState() {
+    if (!HostState) return;
+    HostState.start({ base: appRoot });
+    HostState.onChange(function () { applyHostPrefs(); });
+    HostState.onStatus(function (status) {
+      prefsSaveFailed = status === "error";
+      renderStatusbar();
+    });
+    // Registered before the ready handler so migrated values are already in the
+    // mirror when the preferences are applied.
+    HostState.migrateLegacy(Interaction.LEGACY_PREFS);
+    HostState.ready.then(applyHostPrefs);
   }
 
   function connectHostSettings() {
@@ -2431,6 +2474,7 @@
   applyStaticCopy();
   render();
   if (appRoot) {
+    connectHostState();
     connectActivity();
     connectHostSettings();
     refreshSessions();

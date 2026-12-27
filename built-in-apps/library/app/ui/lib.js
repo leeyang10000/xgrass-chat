@@ -85,6 +85,11 @@
     return appRootFromPath(pathname) + "/focus";
   }
 
+  // The only persisted preference: list view mode ("grid" by default).
+  function normalizeView(value) {
+    return value === "table" ? "table" : "grid";
+  }
+
   var MOBILE_BREAKPOINT = 640;
 
   function isMobileViewport(width) {
@@ -563,6 +568,7 @@
     appRootFromPath: appRootFromPath,
     hostCapabilityBase: hostCapabilityBase,
     hostFocusPath: hostFocusPath,
+    normalizeView: normalizeView,
     formatTime: formatTime,
     formatBytes: formatBytes,
     isAllowedImageMime: isAllowedImageMime,

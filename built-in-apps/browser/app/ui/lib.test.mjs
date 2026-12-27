@@ -124,7 +124,8 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
   assert.ok(!app.includes("tabBusy"), "global tabBusy lock is replaced by pending/close records");
   assert.ok(app.includes("pendingCreates"), "new-tab placeholders are tracked per request");
   assert.ok(app.includes("closingTabs"), "closing tabs are deduplicated per tab");
-  assert.ok(app.includes("xgrass.browser.quality"), "quality persists in localStorage");
+  assert.ok(app.includes("browser.quality"), "quality persists in the host app state");
+  assert.ok(!app.includes("localStorage"), "no persistent preference may use localStorage");
   assert.ok(app.includes("createTouchGesture"), "canvas uses touch gesture classifier");
   assert.ok(app.includes("createWheelCoalescer"), "wheel deltas are coalesced");
   assert.ok(app.includes("mapCanvasDelta"), "touch scroll reuses canvas coordinate conversion");
@@ -358,7 +359,7 @@ test("effective WebRTC content rect excludes add-borders and object-fit bars", (
   assert.equal(Lib.subscriptionKey("tab-a", { width: 800, height: 600, dpr: 1 }, "sharp"), "tab-a|800x600@1|sharp");
 });
 
-function createBrowserUiHarness(initialTabs) {
+function createBrowserUiHarness(initialTabs, options = {}) {
   let now = 1000;
   const baseNow = 5000;
   let timerId = 0;
@@ -691,14 +692,28 @@ function createBrowserUiHarness(initialTabs) {
   }
   FakeResizeObserver.instances = [];
 
+  // The app persists preferences through window.XgrassHostState (never localStorage).
+  const hostStateStore = Object.assign({}, options.hostState);
+  const hostStateWrites = [];
+  const hostStateListeners = [];
+  const hostStateStatusListeners = [];
+  const hostStateMigrations = [];
+  const hostStateApi = {
+    start() {},
+    get(key, fallback) { return Object.prototype.hasOwnProperty.call(hostStateStore, key) ? hostStateStore[key] : fallback; },
+    set(key, value) { hostStateStore[key] = value; hostStateWrites.push([key, value]); return true; },
+    remove(key) { delete hostStateStore[key]; hostStateWrites.push([key, null]); return true; },
+    onChange(fn) { hostStateListeners.push(fn); return () => {}; },
+    onStatus(fn) { hostStateStatusListeners.push(fn); return () => {}; },
+    migrateLegacy(map) { hostStateMigrations.push(map); return Promise.resolve({}); },
+    ready: Promise.resolve(true),
+  };
+
   const windowObj = {
     location: locationObj,
     parent: null,
     devicePixelRatio: 1,
-    localStorage: {
-      getItem(key) { return Object.prototype.hasOwnProperty.call(storage, key) ? storage[key] : null; },
-      setItem(key, value) { storage[key] = String(value); },
-    },
+    XgrassHostState: hostStateApi,
     setTimeout: setTimeoutFake,
     clearTimeout: clearTimeoutFake,
     requestAnimationFrame(fn) { return setTimeoutFake(fn, 16); },
@@ -788,6 +803,14 @@ function createBrowserUiHarness(initialTabs) {
     },
     getServerTabs() { return currentTabs.map((tab) => Object.assign({}, tab)); },
     getServerRevision() { return currentRevision; },
+    hostState: {
+      store: hostStateStore,
+      writes: hostStateWrites,
+      listeners: hostStateListeners,
+      statusListeners: hostStateStatusListeners,
+      migrations: hostStateMigrations,
+      api: hostStateApi,
+    },
     bumpServerRevision() { currentRevision += 1; return currentRevision; },
     peerConnections: FakeRTCPeerConnection.instances,
     documentListeners,
@@ -1795,8 +1818,8 @@ test("shell markup and styles follow the redesign contract", () => {
 // Redesigned shell: behaviour through the fake DOM
 // ---------------------------------------------------------------------------
 
-async function bootShellHarness(tabs) {
-  const harness = createBrowserUiHarness(tabs);
+async function bootShellHarness(tabs, options) {
+  const harness = createBrowserUiHarness(tabs, options);
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
   return harness;
 }
@@ -1955,7 +1978,8 @@ test("connection popover opens from the address bar, closes with Esc and restore
   button.dispatch("click");
   elements.quality.value = "sharp";
   elements.quality.dispatch("change");
-  assert.equal(harness.window.localStorage.getItem("xgrass.browser.quality"), "sharp");
+  assert.deepEqual(harness.hostState.writes[harness.hostState.writes.length - 1], ["browser.quality", "sharp"]);
+  assert.equal(harness.window.localStorage, undefined, "the page has no localStorage to fall back on");
   assert.equal(elements["quality-sharp"].checked, true);
   assert.equal(elements["quality-balanced"].checked, false);
 
@@ -2015,4 +2039,40 @@ test("empty state explains itself, keeps the address bar usable, and a typed URL
   assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 1);
   assert.equal(elements["empty-title"].textContent, "Creating tab…");
   assert.equal(elements["empty-new"].hidden, true);
+});
+
+test("a quality stored on the host is applied once the host state is ready (no reload)", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]], { hostState: { "browser.quality": "sharp" } });
+  assert.equal(harness.elements["quality-sharp"].checked, true);
+  assert.equal(harness.elements["quality-balanced"].checked, false);
+  assert.equal(harness.hostState.writes.length, 0, "applying the stored value must not write it back");
+});
+
+test("a quality changed by another client updates the radios live", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]]);
+  assert.equal(harness.elements["quality-balanced"].checked, true);
+  harness.hostState.store["browser.quality"] = "smooth";
+  harness.hostState.listeners.forEach((fn) => fn(["browser.quality"]));
+  assert.equal(harness.elements["quality-smooth"].checked, true);
+  assert.equal(harness.elements["quality-balanced"].checked, false);
+  harness.hostState.store["browser.quality"] = "bogus";
+  harness.hostState.listeners.forEach((fn) => fn(["browser.quality"]));
+  assert.equal(harness.elements["quality-balanced"].checked, true, "an invalid host value falls back to balanced");
+});
+
+test("the legacy localStorage quality is handed to the one-time host migration", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]]);
+  assert.equal(harness.hostState.migrations.length, 1);
+  const spec = harness.hostState.migrations[0]["xgrass.browser.quality"];
+  assert.equal(spec.key, "browser.quality");
+  assert.equal(spec.transform("sharp"), "sharp");
+  assert.equal(spec.transform("smooth"), "smooth");
+  assert.equal(spec.transform("junk"), undefined);
+});
+
+test("a failed preference save shows one quiet toast in the status rail", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0]]);
+  harness.hostState.statusListeners.forEach((fn) => fn("error"));
+  assert.equal(harness.elements.toast.textContent, "Couldn't save preferences to the host; retrying.");
+  harness.hostState.statusListeners.forEach((fn) => fn("idle"));
 });

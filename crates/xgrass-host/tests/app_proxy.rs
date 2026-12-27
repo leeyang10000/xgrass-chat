@@ -278,6 +278,71 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
     assert!(settings.get("theme").is_some());
     assert!(settings.get("apiKey").is_none());
 
+    // Per-app UI state: GET/PUT reach the gateway through the cookie-authenticated
+    // proxy, stay per app, and are refused without the app session cookie.
+    let state_url = format!("{base}/apps/release/terminal/host/state");
+    let response = http
+        .get(&state_url)
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let state_doc: Value = response.json().await.unwrap();
+    assert_eq!(state_doc, json!({"revision": 0, "state": {}}));
+    let response = http
+        .put(&state_url)
+        .header("Cookie", &cookie_pair)
+        .json(&json!({"expectedRevision": 0, "set": {"terminal.fontSize": 14}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let state_doc: Value = response.json().await.unwrap();
+    assert_eq!(
+        state_doc,
+        json!({"revision": 1, "state": {"terminal.fontSize": 14}})
+    );
+    let response = http
+        .put(&state_url)
+        .header("Cookie", &cookie_pair)
+        .json(&json!({"expectedRevision": 0, "set": {"terminal.fontSize": 16}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    let conflict: Value = response.json().await.unwrap();
+    assert_eq!(conflict["code"], "conflict");
+    assert_eq!(conflict["revision"], 1);
+    assert_eq!(conflict["state"]["terminal.fontSize"], 14);
+    let response = http.get(&state_url).send().await.unwrap();
+    assert_eq!(response.status(), 401, "state needs the app session cookie");
+    let response = http
+        .put(&state_url)
+        .json(&json!({"expectedRevision": 1, "set": {"x": 1}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = http
+        .get(format!("{base}/apps/release/library/host/state"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        401,
+        "the terminal session cannot reach another app's state"
+    );
+
     // Gateway SSE streams through the proxy unbuffered.
     let response = http
         .get(format!("{base}/apps/release/terminal/host/settings/events"))

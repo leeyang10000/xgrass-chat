@@ -337,6 +337,11 @@ pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
     let Ok((RouteClass::Apps, path)) = classify_target(raw_target) else {
         return false;
     };
+    // The per-app UI state document is read with GET and replaced with PUT; it
+    // takes no query and no other write method (POST/PATCH/DELETE).
+    if is_host_state_path(path) {
+        return !raw_target.contains('?') && matches!(method, "GET" | "HEAD" | "PUT" | "OPTIONS");
+    }
     match (method, path) {
         ("GET" | "HEAD", "/apps/__launch" | "/apps/__launch.js") => true,
         ("POST", "/apps/__launch/exchange") => true,
@@ -344,6 +349,29 @@ pub fn is_allowed_app_request(method: &str, raw_target: &str) -> bool {
         ("PUT" | "PATCH" | "DELETE", _) if is_controlled_app_write(method, path) => true,
         _ => false,
     }
+}
+
+/// `/apps/release/{id}/host/state` or `/apps/dev/{numeric task}/{id}/host/state`
+/// (exact path; the Harness gateway serves `GET`/`PUT` there).
+fn is_host_state_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/apps/release/") {
+        return rest
+            .strip_suffix("/host/state")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    }
+    if let Some(rest) = path.strip_prefix("/apps/dev/") {
+        return rest.strip_suffix("/host/state").is_some_and(|ids| {
+            let mut parts = ids.split('/');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(task), Some(id), None)
+                    if !task.is_empty()
+                        && task.bytes().all(|b| b.is_ascii_digit())
+                        && !id.is_empty()
+            )
+        });
+    }
+    false
 }
 
 fn is_app_subtree(path: &str) -> bool {
@@ -710,6 +738,70 @@ mod tests {
         ] {
             assert!(!is_allowed_app_request(method, target), "{method} {target}");
         }
+    }
+
+    #[test]
+    fn host_state_route_allows_only_get_head_put_options_without_a_query() {
+        for target in [
+            "/apps/release/notes/host/state",
+            "/apps/dev/7/notes/host/state",
+            "/apps/release/my_app-1/host/state",
+        ] {
+            for method in ["GET", "HEAD", "PUT", "OPTIONS"] {
+                assert!(is_allowed_app_request(method, target), "{method} {target}");
+            }
+            for method in ["POST", "DELETE", "PATCH", "CONNECT", "TRACE", "get"] {
+                assert!(!is_allowed_app_request(method, target), "{method} {target}");
+            }
+            // Any query is refused for every method.
+            for method in ["GET", "PUT", "OPTIONS"] {
+                for suffix in ["?x=1", "?", "?revision=2", "?path=%2Fetc%2Fpasswd"] {
+                    let with_query = format!("{target}{suffix}");
+                    assert!(
+                        !is_allowed_app_request(method, &with_query),
+                        "{method} {with_query}"
+                    );
+                }
+            }
+        }
+        // Not the exact state path: no PUT, whatever the shape.
+        for target in [
+            "/apps/release/notes/host/state/",
+            "/apps/release/notes/host/state/extra",
+            "/apps/release/notes/host/states",
+            "/apps/release/notes/host",
+            "/apps/release/notes/host/settings",
+            "/apps/release/host/state",
+            "/apps/release//host/state",
+            "/apps/release/a/b/host/state",
+            "/apps/dev/abc/notes/host/state",
+            "/apps/dev/7/host/state",
+            "/apps/dev//notes/host/state",
+            "/apps/dev/7/a/b/host/state",
+            "/apps/release/notes/%68ost/state",
+        ] {
+            assert!(!is_allowed_app_request("PUT", target), "PUT {target}");
+        }
+        // Traversal and encoded separators never reach the Harness.
+        for target in [
+            "/apps/release/notes/../other/host/state",
+            "/apps/release/../host/state",
+            "/apps/release/%2e%2e/host/state",
+            "/apps/release/notes%2f..%2fother/host/state",
+            "/apps/release/notes\\..\\other/host/state",
+            "/apps/dev/7/../8/notes/host/state",
+            "/n/xgrass-test/apps/release/notes/host/state",
+        ] {
+            for method in ["GET", "PUT"] {
+                assert!(!is_allowed_app_request(method, target), "{method} {target}");
+            }
+        }
+        // The capability header is never forwarded onto host routes.
+        assert!(!allows_host_access_header(
+            "x-notes-access",
+            "PUT",
+            "/apps/release/notes/host/state"
+        ));
     }
 
     #[test]

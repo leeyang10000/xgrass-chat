@@ -8,7 +8,16 @@
   var lang = Theme ? Theme.initialLocale() : (String(navigator.language || "en").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
 
   var STALE = { stale: true };
-  var VIEW_KEY = "xgrass.library.view";
+  var HostState = window.XgrassHostState || null;
+  // Durable preference lives in the host app state; the legacy browser-storage
+  // key is only read once by migrateLegacy().
+  var VIEW_HOST_KEY = "library.view";
+  var LEGACY_PREFS = {
+    "xgrass.library.view": {
+      key: VIEW_HOST_KEY,
+      transform: function (raw) { return raw === "table" || raw === "grid" ? raw : undefined; },
+    },
+  };
   var FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   var KIND_KEYS = { text: "kindText", image: "kindImage", pdf: "kindPdf", document: "kindDocument", sheet: "kindSheet", slide: "kindSlide", other: "kindOther" };
   var GROUP_KEYS = { today: "groupToday", yesterday: "groupYesterday", week: "groupWeek", earlier: "groupEarlier" };
@@ -105,13 +114,10 @@
   var apiBase = Lib.hostCapabilityBase(window.location.pathname, "library");
   var focusUrl = Lib.hostFocusPath(window.location.pathname);
 
+  // Before the host state is ready this is the default ("grid"); applyHostView()
+  // switches once the stored value is known.
   function loadViewPref() {
-    try {
-      var value = window.localStorage.getItem(VIEW_KEY);
-      return value === "table" ? "table" : "grid";
-    } catch (error) {
-      return "grid";
-    }
+    return Lib.normalizeView(HostState ? HostState.get(VIEW_HOST_KEY, "grid") : "grid");
   }
 
   var state = {
@@ -1285,7 +1291,7 @@
   function setView(view) {
     if (view === state.view) return;
     state.view = view;
-    try { window.localStorage.setItem(VIEW_KEY, view); } catch (error) { /* storage unavailable */ }
+    if (HostState) HostState.set(VIEW_HOST_KEY, view);
     syncViewButtons();
     renderList({ keepScroll: true });
     announce(view === "grid" ? t("viewGrid") : t("viewTable"));
@@ -2161,7 +2167,31 @@
     window.addEventListener("beforeunload", function () { state.focusStopped = true; });
   }
 
+  function applyHostView() {
+    var next = loadViewPref();
+    if (next === state.view) return;
+    state.view = next;
+    syncViewButtons();
+    renderList({ keepScroll: true });
+  }
+
+  function startHostState() {
+    if (!HostState) return;
+    HostState.start();
+    HostState.onChange(function (keys) {
+      if (keys.indexOf(VIEW_HOST_KEY) !== -1) applyHostView();
+    });
+    HostState.onStatus(function (status) {
+      if (status === "error") toast(t("prefsSaveFailed"));
+    });
+    // Registered before the ready handler so a migrated value is already in the
+    // mirror when the view is applied.
+    HostState.migrateLegacy(LEGACY_PREFS);
+    HostState.ready.then(applyHostView);
+  }
+
   function init() {
+    startHostState();
     startTheme();
     applyStatic();
     bindEvents();

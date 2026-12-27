@@ -1,12 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#B8590E"/>
-      <stop offset="1" stop-color="#9C4707"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" fill="url(#bg)"/>
-  <path d="M180 110 H342 L402 170 V320" fill="none" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M110 362 V160 H274 L330 216 V362 Q330 402 290 402 H150 Q110 402 110 362 Z M274 160 V216 H330" fill="none" stroke="#FFFFFF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M170 316 H270" fill="none" stroke="#FFFFFF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+<title id="t">xgrass Library logo</title>
+<rect width="512" height="512" fill="#BD4B00"/>
+<path fill="#FFFFFF" fill-rule="evenodd" d="M197.6 128L300 128L300 286.4C300 350.82 266.82 384 202.4 384L197.6 384C133.18 384 100 350.82 100 286.4L100 225.6C100 161.18 133.18 128 197.6 128ZM150 340C152.53 278.51 198.18 229.15 264.55 225.45C261.69 291.32 213.85 340.51 150 340Z"/>
+<path fill="#EBC9B2" d="M368.99 240L412 240L412 343.01C412 370.06 398.06 384 371.01 384L368.99 384C341.94 384 328 370.06 328 343.01L328 280.99C328 253.94 341.94 240 368.99 240Z"/>
 </svg>

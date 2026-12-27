@@ -26,6 +26,7 @@ use crate::catalog::{submit_message_inner, AppManager, InstalledApp, ManagerInne
 use crate::error::{codes, AppError};
 use crate::manifest::{self, UiKind};
 use crate::types::{AppKey, AppMessageInput, HostSettingsView};
+use crate::ui_state::{self, UiStatePut, UpdateError};
 
 const MAX_MESSAGE_BODY: usize = 256 * 1024;
 const MAX_UI_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -116,6 +117,10 @@ fn gateway_router(state: GatewayState) -> Router {
             get(host_settings_events_release),
         )
         .route(
+            "/apps/release/{id}/host/state",
+            get(host_state_get_release).put(host_state_put_release),
+        )
+        .route(
             "/apps/release/{id}/host/activity/events",
             get(activity_events_release),
         )
@@ -170,6 +175,10 @@ fn gateway_router(state: GatewayState) -> Router {
         .route(
             "/apps/dev/{task_id}/{id}/host/settings/events",
             get(host_settings_events_dev),
+        )
+        .route(
+            "/apps/dev/{task_id}/{id}/host/state",
+            get(host_state_get_dev).put(host_state_put_dev),
         )
         .route(
             "/apps/dev/{task_id}/{id}/host/activity/events",
@@ -1023,6 +1032,157 @@ async fn host_settings_events_dev(
         Ok(stream) => stream.into_response(),
         Err(error) => error_response(error),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Host UI state: `GET`/`PUT .../host/state` (per-app document on the host)
+
+/// `application/json`, optionally followed by parameters such as `; charset=utf-8`.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    value.to_str().is_ok_and(|raw| {
+        raw.split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+    })
+}
+
+fn host_state_doc_response(status: StatusCode, doc: &ui_state::UiStateDoc) -> Response {
+    host_state_json_response(
+        status,
+        serde_json::to_value(doc).unwrap_or_else(|_| json!({})),
+    )
+}
+
+fn host_state_json_response(status: StatusCode, body: Value) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn host_state_get(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    headers: HeaderMap,
+) -> Response {
+    let app = match key.and_then(|key| app_for_route(&state.inner, &key, true)) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_loopback_headers(&headers) {
+        return host_error_response(error);
+    }
+    let dir = app.data_dir.clone();
+    let label = app.key.to_string();
+    match tokio::task::spawn_blocking(move || ui_state::load(&dir, &label)).await {
+        Ok(doc) => host_state_doc_response(StatusCode::OK, &doc),
+        Err(_) => host_error_response(AppError::new(codes::IO, "could not read ui state")),
+    }
+}
+
+async fn host_state_put(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let app = match key.and_then(|key| app_for_route(&state.inner, &key, true)) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_loopback_headers(&headers) {
+        return host_error_response(error);
+    }
+    if !is_json_content_type(&headers) {
+        return host_error_response(AppError::new(
+            codes::INVALID_INPUT,
+            "Content-Type must be application/json",
+        ));
+    }
+    let bytes: Bytes = match axum::body::to_bytes(body, ui_state::MAX_REQUEST_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return host_error_response(AppError::new(
+                codes::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds {} bytes", ui_state::MAX_REQUEST_BYTES),
+            ))
+        }
+    };
+    let put: UiStatePut = match ui_state::parse_put(&bytes) {
+        Ok(put) => put,
+        Err(error) => {
+            return host_error_response(AppError::new(
+                codes::INVALID_INPUT,
+                format!("invalid ui state request: {error}"),
+            ))
+        }
+    };
+    let dir = app.data_dir.clone();
+    let label = app.key.to_string();
+    let outcome = tokio::task::spawn_blocking(move || ui_state::update(&dir, &label, &put)).await;
+    match outcome {
+        Ok(Ok(doc)) => host_state_doc_response(StatusCode::OK, &doc),
+        Ok(Err(UpdateError::Conflict(current))) => host_state_json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "code": codes::CONFLICT,
+                "message": "expectedRevision does not match the current revision",
+                "revision": current.revision,
+                "state": current.state,
+            }),
+        ),
+        Ok(Err(UpdateError::Invalid(message))) => {
+            host_error_response(AppError::new(codes::INVALID_INPUT, message))
+        }
+        Ok(Err(UpdateError::TooLarge(message))) => {
+            host_error_response(AppError::new(codes::PAYLOAD_TOO_LARGE, message))
+        }
+        Ok(Err(UpdateError::Io)) | Err(_) => {
+            host_error_response(AppError::new(codes::IO, "could not persist ui state"))
+        }
+    }
+}
+
+async fn host_state_get_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    host_state_get(state, key_for("release", None, &id), headers).await
+}
+
+async fn host_state_get_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    host_state_get(state, dev_key(&task_id, &id), headers).await
+}
+
+async fn host_state_put_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    host_state_put(state, key_for("release", None, &id), headers, body).await
+}
+
+async fn host_state_put_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    host_state_put(state, dev_key(&task_id, &id), headers, body).await
 }
 
 fn activity_events_for_route(

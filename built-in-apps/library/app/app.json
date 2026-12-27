@@ -1,7 +1,7 @@
 {
   "id": "library",
   "name": "Library",
-  "version": "0.5.1",
+  "version": "0.5.3",
   "description": "Built-in Library: a read-only delivered-file gallery for the current workspace. Type facets, grid or compact table grouped by day, infinite scroll, Quick Look (Space), an inspector with source task and same-path delivery timeline, and a command palette (Ctrl/Cmd+K).",
   "i18n": {
     "zh": {

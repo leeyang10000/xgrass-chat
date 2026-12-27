@@ -73,6 +73,13 @@ the app UI:
   `AppMessageCard`s on an assistant row.
 - **Host settings are read-only.** An app UI may read locale, theme, palette,
   fontSize, workdir and colorScheme. It cannot write host settings.
+- **App data lives on the host.** An app's logo, description, files and every
+  piece of data it produces (including UI preferences) are stored on the machine
+  that runs the harness, under the app's install root; clients only load and
+  display them. Business data goes in `XGRASS_APP_DATA`; UI preferences and UI
+  state go through `GET`/`PUT .../host/state` (see "Persist UI state on the
+  host"). Do not keep durable preferences in `localStorage`, `sessionStorage`,
+  IndexedDB or cookies.
 - **Built-in apps are protected.** Seeded built-ins such as Terminal cannot be
   uninstalled, exported, or replaced.
 
@@ -508,6 +515,69 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
   full JSON snapshot.
 - POST/PUT/PATCH/DELETE on `/host/settings` return 405. Host settings stay
   authoritative. Do not ask the lead (via inbox) to change them.
+
+### Persist UI state on the host (`host/state`)
+
+Use this for preferences and UI state that should follow the user to every
+client (list/grid view mode, image quality, session aliases, font size, last
+opened tab, ...). It is a small per-app JSON document stored on the harness
+host at `data/ui-state.json` (in `XGRASS_APP_DATA`), isolated per app key,
+never included in an export zip. It is **not** for business data (use your own
+files or database in `data/`) and **not** for host settings (read-only above).
+
+```text
+GET /apps/<key-path>/host/state   -> {"revision": 3, "state": {...}}
+PUT /apps/<key-path>/host/state   -> same document, revision + 1
+```
+
+No file yet: `{"revision":0,"state":{}}`. PUT body (`Content-Type:
+application/json`, at most 64 KiB):
+
+```json
+{ "expectedRevision": 3, "set": { "view.mode": "grid" }, "remove": ["old.key"] }
+```
+
+- `set` and `remove` are optional but not both empty; a key may not be in both.
+  `set` replaces the whole value of a key (no deep merge).
+- `expectedRevision` must equal the current revision. If not, the answer is
+  `409 { "code": "conflict", "message", "revision", "state" }` with the current
+  whole state: merge your change into it and retry.
+- Limits: key `^[A-Za-z0-9._-]{1,64}$`; value at most 4 KiB serialized; whole
+  state at most 32 KiB and 128 keys. Bad input is `400 invalid_input`, a limit
+  breach `413 payload_too_large`. Errors are `{ "code", "message" }` and never
+  contain a path.
+- Only your own document is reachable (the app key in the path decides). The
+  app must be running. Do not put secrets or large blobs here.
+- Do not mirror this state into `localStorage`/`sessionStorage`/IndexedDB/cookies.
+  A short-lived cache refreshed from the host and the first-paint theme cache
+  are the only exceptions.
+
+```js
+const base = location.pathname.split("/ui/")[0];
+let doc = { revision: 0, state: {} };
+async function loadState() {
+  const r = await fetch(base + "/host/state", { cache: "no-store" });
+  if (r.ok) doc = await r.json();
+  return doc.state;
+}
+async function saveState(set, remove) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fetch(base + "/host/state", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expectedRevision: doc.revision, set, remove }),
+    });
+    if (r.ok) { doc = await r.json(); return doc.state; }
+    if (r.status !== 409) throw new Error("host/state " + r.status);
+    const current = await r.json(); // re-apply the intent on top of it
+    doc = { revision: current.revision, state: current.state };
+  }
+  throw new Error("host/state conflict");
+}
+```
+
+`url` UIs forward this route through their own same-origin server route like
+the settings routes (fixed gateway upstream, methods `GET` and `PUT` only).
 
 ### Follow the host theme (required for every app)
 

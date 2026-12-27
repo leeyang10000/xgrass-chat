@@ -17,6 +17,7 @@ mod package;
 mod pty;
 mod runtime;
 mod types;
+mod ui_state;
 
 pub use activity::AppActivityCall;
 pub use catalog::{AppConfig, AppManager};

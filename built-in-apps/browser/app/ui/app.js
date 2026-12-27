@@ -55,6 +55,7 @@
       qualitySmooth: "流畅",
       qualityBalanced: "均衡",
       qualitySharp: "清晰",
+      prefsSaveFailed: "偏好未能保存到宿主，将自动重试。",
       stale: "输入已过期，已丢弃。",
       staleNotExecuted: "输入已过期，未执行。",
       syncing: "正在同步…",
@@ -126,6 +127,7 @@
       qualitySmooth: "Smooth",
       qualityBalanced: "Balanced",
       qualitySharp: "Sharp",
+      prefsSaveFailed: "Couldn't save preferences to the host; retrying.",
       stale: "Input was stale and discarded.",
       staleNotExecuted: "Input was stale and was not executed.",
       syncing: "Syncing…",
@@ -159,20 +161,23 @@
     return text;
   }
 
+  // The quality preference lives in the host app state. Until it is ready the
+  // default ("balanced") is used; applyHostQuality() switches afterwards.
+  var HostState = window.XgrassHostState || null;
+  var QUALITY_HOST_KEY = "browser.quality";
+  var LEGACY_PREFS = {
+    "xgrass.browser.quality": {
+      key: QUALITY_HOST_KEY,
+      transform: function (raw) { return Lib.normalizeQuality(raw) === raw ? raw : undefined; },
+    },
+  };
+
   function loadQuality() {
-    try {
-      return Lib.normalizeQuality(window.localStorage.getItem("xgrass.browser.quality"));
-    } catch (error) {
-      return "balanced";
-    }
+    return Lib.normalizeQuality(HostState ? HostState.get(QUALITY_HOST_KEY, "balanced") : "balanced");
   }
 
   function saveQuality(value) {
-    try {
-      window.localStorage.setItem("xgrass.browser.quality", value);
-    } catch (error) {
-      /* storage may be unavailable */
-    }
+    if (HostState) HostState.set(QUALITY_HOST_KEY, value);
   }
 
   var access = Lib.parseAccessHash(window.location.hash, "browserAccess");
@@ -3427,7 +3432,31 @@
     Theme.start();
   }
 
+  function applyHostQuality() {
+    var next = loadQuality();
+    if (next === state.quality) return;
+    state.quality = next;
+    syncQualityRadios();
+    if (state.activeTabId) updateSubscriptionTarget();
+  }
+
+  function startHostState() {
+    if (!HostState) return;
+    HostState.start();
+    HostState.onChange(function (keys) {
+      if (keys.indexOf(QUALITY_HOST_KEY) !== -1) applyHostQuality();
+    });
+    HostState.onStatus(function (status) {
+      if (status === "error") showToast(t("prefsSaveFailed"));
+    });
+    // Registered before the ready handler so a migrated value is already in the
+    // mirror when the quality is applied.
+    HostState.migrateLegacy(LEGACY_PREFS);
+    HostState.ready.then(applyHostQuality);
+  }
+
   function init() {
+    startHostState();
     startTheme();
     applyLabels();
     try { window.__xgrassBrowserPerf = state.perf; } catch (error) { /* ignore */ }

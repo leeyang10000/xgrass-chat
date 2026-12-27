@@ -1,12 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#0A72AD"/>
-      <stop offset="1" stop-color="#075A8B"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" fill="url(#bg)"/>
-  <path d="M243.3 401.4 A146 146 0 1 1 397 293.8" fill="none" stroke="#FFFFFF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M322.0 264.0 L322.0 381.0 L350.1 356.0 L370.4 401.3 L389.1 391.9 L368.8 348.2 L406.2 348.2 Z" fill="#B5D1E1" stroke="#B5D1E1" stroke-width="28" stroke-linejoin="round"/>
-  <path d="M196.0 178.0 L196.0 298.0 L224.8 272.4 L245.6 318.8 L264.8 309.2 L244.0 264.4 L282.4 264.4 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="28" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="t">
+<title id="t">xgrass Browser logo</title>
+<rect width="512" height="512" fill="#005CA3"/>
+<path fill="#B2CEE3" fill-rule="evenodd" d="M148.8 107L412 107L412 158.2C412 190.41 395.41 207 363.2 207L148.8 207C116.59 207 100 190.41 100 158.2L100 155.8C100 123.59 116.59 107 148.8 107ZM163 139L321 139C329.28 139 336 145.72 336 154L336 160C336 168.28 329.28 175 321 175L163 175C154.72 175 148 168.28 148 160L148 154C148 145.72 154.72 139 163 139Z"/>
+<path fill="#FFFFFF" fill-rule="evenodd" d="M126.84 233L385.16 233C402.87 233 412 242.13 412 259.84L412 317.57C412 375.27 382.27 405 324.57 405L187.43 405C129.73 405 100 375.27 100 317.57L100 259.84C100 242.13 109.13 233 126.84 233ZM262 377C207.17 373.34 162.17 331.55 157.35 272.35C216.08 276.4 260.99 320.14 262 377ZM368 381C336.14 378.88 309.99 354.59 307.19 320.19C341.32 322.55 367.41 347.96 368 381Z"/>
 </svg>

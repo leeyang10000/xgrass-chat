@@ -1,0 +1,53 @@
+{
+  "description": "Per-app UI state document kept on the harness host (app install root data/ui-state.json). GET/PUT /apps/release/{id}/host/state and /apps/dev/{task_id}/{id}/host/state. Values are opaque JSON; keys match ^[A-Za-z0-9._-]{1,64}$.",
+  "limits": {
+    "key_pattern": "^[A-Za-z0-9._-]{1,64}$",
+    "max_value_bytes": 4096,
+    "max_state_bytes": 32768,
+    "max_keys": 128,
+    "max_request_bytes": 65536
+  },
+  "get_response": {
+    "revision": 3,
+    "state": {
+      "library.viewMode": "grid",
+      "terminal.fontSize": 14
+    }
+  },
+  "put_request": {
+    "expectedRevision": 3,
+    "set": {
+      "terminal.fontSize": 16,
+      "terminal.aliases": { "session-1": "build" }
+    },
+    "remove": ["library.viewMode"]
+  },
+  "put_response": {
+    "revision": 4,
+    "state": {
+      "terminal.aliases": { "session-1": "build" },
+      "terminal.fontSize": 16
+    }
+  },
+  "conflict_response": {
+    "code": "conflict",
+    "message": "expectedRevision does not match the current revision",
+    "revision": 4,
+    "state": {
+      "terminal.aliases": { "session-1": "build" },
+      "terminal.fontSize": 16
+    }
+  },
+  "empty_response": {
+    "revision": 0,
+    "state": {}
+  },
+  "error_invalid_input": {
+    "code": "invalid_input",
+    "message": "state keys must match [A-Za-z0-9._-]{1,64}"
+  },
+  "error_payload_too_large": {
+    "code": "payload_too_large",
+    "message": "a state value may be at most 4096 bytes serialized"
+  }
+}

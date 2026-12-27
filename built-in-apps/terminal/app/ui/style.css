@@ -824,6 +824,15 @@ body {
   font-size: var(--fs-xs);
 }
 
+.status-save {
+  color: var(--warn);
+  font-size: var(--fs-xs);
+}
+
+.status-save[hidden] {
+  display: none;
+}
+
 /* ----------------------------------------------------------------- overlays */
 .overlay {
   position: fixed;

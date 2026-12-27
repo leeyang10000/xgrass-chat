@@ -166,6 +166,76 @@
     return chars.length > 40 ? chars.slice(0, 40).join("") : text;
   }
 
+  // ------------------------------------------- host-persisted preferences
+  // Durable preferences live in the host app state (hoststate.js), never in
+  // localStorage. Host keys: terminal.fontSize (number), terminal.timelineOpen
+  // (boolean) and one terminal.alias.<owner>.<sessionId> string per renamed
+  // session (one key each so concurrent renames never overwrite each other and
+  // no value approaches the 4 KiB limit).
+  var PREF_FONT = "terminal.fontSize";
+  var PREF_TIMELINE = "terminal.timelineOpen";
+  var PREF_ALIAS_PREFIX = "terminal.alias.";
+  var MAX_LEGACY_ALIASES = 64;
+
+  function normalizeFontSize(value) {
+    var size = typeof value === "string" ? parseInt(value, 10) : value;
+    if (typeof size !== "number" || !isFinite(size) || Math.floor(size) !== size) return null;
+    return size >= FONT_MIN && size <= FONT_MAX ? size : null;
+  }
+
+  // Open unless the stored value says otherwise.
+  function normalizeTimelineOpen(value) {
+    return !(value === false || value === "0");
+  }
+
+  // "user:abc" -> "terminal.alias.user.abc"; null when it cannot be a host key.
+  function aliasHostKey(sessionKey) {
+    if (typeof sessionKey !== "string") return null;
+    var cut = sessionKey.indexOf(":");
+    if (cut < 1) return null;
+    var owner = sessionKey.slice(0, cut);
+    var id = sessionKey.slice(cut + 1);
+    if (!id || (owner !== "user" && owner !== "worker")) return null;
+    var key = PREF_ALIAS_PREFIX + owner + "." + id;
+    return /^[A-Za-z0-9._-]{1,64}$/.test(key) ? key : null;
+  }
+
+  // Legacy localStorage "xgrass.terminal.aliases" JSON ({sessionKey: alias})
+  // -> { hostKey: alias }. Only the newest MAX_LEGACY_ALIASES are kept so the
+  // host key budget (128) is never exhausted by stale sessions.
+  function parseLegacyAliases(raw) {
+    var out = {};
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      return out;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    Object.keys(parsed).slice(-MAX_LEGACY_ALIASES).forEach(function (sessionKey) {
+      var hostKey = aliasHostKey(sessionKey);
+      var alias = normalizeAlias(parsed[sessionKey]);
+      if (hostKey && alias) out[hostKey] = alias;
+    });
+    return out;
+  }
+
+  function parseLegacyFontSize(raw) {
+    var size = normalizeFontSize(raw);
+    return size === null ? undefined : size;
+  }
+
+  function parseLegacyTimelineOpen(raw) {
+    return raw === "0" ? false : raw === "1" ? true : undefined;
+  }
+
+  // localKey -> how XgrassHostState.migrateLegacy moves it to the host.
+  var LEGACY_PREFS = {
+    "xgrass.terminal.fontSize": { key: PREF_FONT, transform: parseLegacyFontSize },
+    "xgrass.terminal.timelineOpen": { key: PREF_TIMELINE, transform: parseLegacyTimelineOpen },
+    "xgrass.terminal.aliases": { expand: parseLegacyAliases },
+  };
+
   // ------------------------------------------------------------------- ANSI
 
   var ANSI_KEYS = [
@@ -293,6 +363,14 @@
     nextMatchIndex: nextMatchIndex,
     cwdTail: cwdTail,
     normalizeAlias: normalizeAlias,
+    PREF_FONT: PREF_FONT,
+    PREF_TIMELINE: PREF_TIMELINE,
+    PREF_ALIAS_PREFIX: PREF_ALIAS_PREFIX,
+    normalizeFontSize: normalizeFontSize,
+    normalizeTimelineOpen: normalizeTimelineOpen,
+    aliasHostKey: aliasHostKey,
+    parseLegacyAliases: parseLegacyAliases,
+    LEGACY_PREFS: LEGACY_PREFS,
     ANSI_KEYS: ANSI_KEYS,
     ANSI_LIGHT: ANSI_LIGHT,
     ANSI_DARK: ANSI_DARK,

@@ -32,6 +32,7 @@ pub mod codes {
     pub const IO: &str = "io";
     pub const GATEWAY: &str = "gateway";
     pub const CONFLICT: &str = "conflict";
+    pub const INVALID_INPUT: &str = "invalid_input";
     pub const VALIDATION: &str = "validation";
     pub const EXTRACT_FAILED: &str = "extract_failed";
     pub const UNSUPPORTED: &str = "unsupported";
