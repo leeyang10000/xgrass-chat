@@ -1140,7 +1140,21 @@ func statusColor(_ status: String, _ c: XColors) -> Color {
 }
 
 struct UsageSheet: View {
-    let metrics: AssistantMetrics
+    private let metrics: AssistantMetrics
+    private let session: SessionStats?
+
+    init(metrics: AssistantMetrics) {
+        self.metrics = metrics
+        session = nil
+    }
+
+    init(session: SessionStats) {
+        metrics = session.metrics
+        self.session = session
+    }
+
+    @Environment(\.xLocale) private var locale
+    private var en: Bool { locale == "en" }
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.dismiss) private var dismiss
@@ -1153,7 +1167,13 @@ struct UsageSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 header
-                timingSummary
+                if let session {
+                    if let percent = session.contextPercent, let pressure = session.pressureTokens {
+                        contextSummary(percent: percent, pressure: pressure, window: session.contextWindow)
+                    }
+                } else {
+                    timingSummary
+                }
                 if total > 0 { tokenSummary }
                 if let hit = TurnMetrics.cacheHitPercent(cacheRead: metrics.cacheReadTokens, prompt: billed) {
                     Divider()
@@ -1172,11 +1192,18 @@ struct UsageSheet: View {
         .presentationBackground(c.bg)
     }
 
+    private var subtitle: [String] {
+        guard let session else { return [metrics.model, metrics.provider].compactMap { $0 }.filter { !$0.isEmpty } }
+        guard session.steps > 0 else { return [] }
+        var parts = [en ? "\(session.turns) turns, \(session.steps) steps" : "\(session.turns) 轮 \(session.steps) 步"]
+        if let speed = session.tokensPerSecond { parts.append("\(TurnMetrics.tokensPerSecond(speed)) tok/s") }
+        return parts
+    }
+
     private var header: some View {
-        let subtitle = [metrics.model, metrics.provider].compactMap { $0 }.filter { !$0.isEmpty }
-        return HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("本轮性能")
+                Text(session == nil ? (en ? "Turn performance" : "本轮性能") : (en ? "Session usage" : "会话用量"))
                     .font(.system(size: 20 * scale, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 if !subtitle.isEmpty {
@@ -1198,9 +1225,31 @@ struct UsageSheet: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("关闭")
+            .accessibilityLabel(en ? "Close" : "关闭")
             .padding(.trailing, -7)
         }
+    }
+
+    private func contextSummary(percent: Int, pressure: Int64, window: Int64) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(en ? "Context used" : "上下文已用")
+                    .font(.system(size: 14 * scale, weight: .medium))
+                Text("\(percent)%")
+                    .font(.system(size: 18 * scale, weight: .semibold, design: .rounded))
+                Spacer(minLength: 4)
+                Text("~\(TurnMetrics.compactTokens(pressure)) / \(TurnMetrics.compactTokens(window))")
+                    .font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            ProgressView(value: Double(percent), total: 100)
+                .tint(percent > 85 ? c.amber : c.blue)
+                .accessibilityHidden(true)
+        }
+        .padding(16)
+        .background(c.bgSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -1209,14 +1258,14 @@ struct UsageSheet: View {
         if metrics.firstTokenMs != nil || decode > 0 {
             HStack(spacing: 0) {
                 if let first = metrics.firstTokenMs {
-                    timing("首字延迟", TurnMetrics.duration(first))
+                    timing(en ? "First token" : "首字延迟", TurnMetrics.duration(first))
                     if decode > 0 { Divider() }
                 }
                 if decode > 0 {
-                    timing("解码耗时", TurnMetrics.duration(decode))
+                    timing(en ? "Decode time" : "解码耗时", TurnMetrics.duration(decode))
                     Divider()
                     let rate = Double(metrics.outputTokens) * 1000 / Double(decode)
-                    timing("生成速度", "\(TurnMetrics.tokensPerSecond(rate)) tok/s")
+                    timing(en ? "Speed" : "生成速度", "\(TurnMetrics.tokensPerSecond(rate)) tok/s")
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -1241,10 +1290,11 @@ struct UsageSheet: View {
         let showSplit = billed + metrics.outputTokens == total
         return VStack(spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Token 用量").font(.system(size: 16 * scale, weight: .semibold))
+                Text(en ? "Token usage" : "Token 用量").font(.system(size: 16 * scale, weight: .semibold))
                 Spacer()
-                Text(TurnMetrics.exactTokens(total))
+                Text(session == nil ? TurnMetrics.exactTokens(total) : "\(TurnMetrics.compactTokens(total)) tok")
                     .font(.system(size: 20 * scale, weight: .semibold, design: .rounded))
+                    .accessibilityLabel("\(TurnMetrics.exactTokens(total)) tokens")
             }
             .accessibilityElement(children: .combine)
             if showSplit {
@@ -1258,9 +1308,9 @@ struct UsageSheet: View {
             }
             if billed > 0 || metrics.outputTokens > 0 {
                 HStack(spacing: 12) {
-                    tokenLabel("输入", billed, color: showSplit ? c.blue : nil)
+                    tokenLabel(en ? "Input" : "输入", billed, color: showSplit ? c.blue : nil)
                     Spacer(minLength: 0)
-                    tokenLabel("输出", metrics.outputTokens, color: showSplit ? c.green : nil)
+                    tokenLabel(en ? "Output" : "输出", metrics.outputTokens, color: showSplit ? c.green : nil)
                 }
             }
         }
@@ -1269,17 +1319,17 @@ struct UsageSheet: View {
     private func inputDetails(hit: String) -> some View {
         VStack(spacing: 12) {
             HStack {
-                Text("输入明细").font(.system(size: 16 * scale, weight: .semibold))
+                Text(en ? "Input details" : "输入明细").font(.system(size: 16 * scale, weight: .semibold))
                 Spacer()
-                Text("缓存命中 \(hit)%")
+                Text(en ? "Cache hit \(hit)%" : "缓存命中 \(hit)%")
                     .font(.system(size: 12 * scale, weight: .medium))
                     .foregroundStyle(c.blueStrong)
                     .padding(.horizontal, 10).padding(.vertical, 5)
                     .background(c.blueSoft, in: Capsule())
             }
-            tokenLabel("缓存读取", metrics.cacheReadTokens)
-            tokenLabel("缓存写入", metrics.cacheWriteTokens)
-            tokenLabel("未命中缓存", metrics.inputTokens)
+            tokenLabel(en ? "Cache read" : "缓存读取", metrics.cacheReadTokens)
+            tokenLabel(en ? "Cache write" : "缓存写入", metrics.cacheWriteTokens)
+            tokenLabel(en ? "Uncached input" : "未命中缓存", metrics.inputTokens)
         }
     }
 

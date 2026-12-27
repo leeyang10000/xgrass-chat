@@ -337,11 +337,73 @@ final class ChatDomainTests: XCTestCase {
         // Guards against regression where new fields break memberwise ordering.
         let state = ChatState()
         XCTAssertEqual(state.streamStatus, "idle")
-        XCTAssertEqual(state.contextPercent, 0)
-        var busy = state
-        busy.pressureTokens = 50
-        busy.contextWindow = 200
-        XCTAssertEqual(busy.contextPercent, 25)
+        XCTAssertNil(state.stats.contextPercent)
+        let busy = ChatReducer.reduce(state, event("context", ["pressure_tokens": 50, "context_window": 200]))
+        XCTAssertEqual(busy.stats.contextPercent, 25)
+    }
+
+    func testSessionStatsUseWholeHistoryAndKeepLatestPageTotals() {
+        let history = HistoryPayload.from(["stats": [
+            "turns": 19, "steps": 25, "decodeTokens": 2220, "decodeMs": 10000,
+            "inputTokens": 44800, "cacheReadTokens": 133200, "cacheWriteTokens": 2000,
+            "outputTokens": 8000, "contextWindow": 128000, "pressureTokens": 10000
+        ]])
+        let state = ChatReducer.fromHistory(history, generation: 1)
+        let stats = state.stats
+        XCTAssertEqual(stats.turns, 19)
+        XCTAssertEqual(stats.steps, 25)
+        XCTAssertEqual(stats.tokensPerSecond, 222)
+        XCTAssertEqual(TurnMetrics.compactTokens(TurnMetrics.totalTokens(stats.metrics)), "188K")
+        XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: stats.metrics.cacheReadTokens,
+                                                   prompt: TurnMetrics.billedInputTokens(stats.metrics)), "74")
+        XCTAssertEqual(stats.contextPercent, 8)
+        let next = ChatReducer.reduce(state, event("step-start", ["turn": 19]))
+        XCTAssertEqual(next.stats.turns, 19)
+        XCTAssertEqual(next.stats.steps, 26)
+        XCTAssertEqual(ChatReducer.prependHistory(next, payload: history).stats, next.stats)
+        XCTAssertEqual(ChatReducer.reconcileHistory(next, payload: history).stats, stats)
+    }
+
+    func testSessionUsagePairsSplitTimingAndIgnoresRunTotals() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start", ["turn": 1]))
+        state = ChatReducer.reduce(state, event("step-start", ["turn": 1]))
+        state = ChatReducer.reduce(state, event("context", ["input_tokens": 100, "cache_read_tokens": 50,
+                                                             "cache_write_tokens": 10, "output_tokens": 20]))
+        state = ChatReducer.reduce(state, event("context", ["decode_ms": 500]))
+        state = ChatReducer.reduce(state, event("step-start", ["turn": 1]))
+        state = ChatReducer.reduce(state, event("context", ["decode_ms": 250]))
+        state = ChatReducer.reduce(state, event("context", ["input_tokens": 30, "cache_read_tokens": 70, "output_tokens": 40]))
+        state = ChatReducer.reduce(state, event("done", ["input_tokens": 999, "output_tokens": 60,
+                                                          "pressure_tokens": 200, "context_window": 1000]))
+        XCTAssertEqual(state.stats.turns, 1)
+        XCTAssertEqual(state.stats.steps, 2)
+        XCTAssertEqual(TurnMetrics.totalTokens(state.stats.metrics), 320)
+        XCTAssertEqual(state.stats.tokensPerSecond, 80)
+        XCTAssertEqual(state.stats.contextPercent, 20)
+        state = ChatReducer.reduce(state, event("turn-start", ["turn": 2]))
+        state = ChatReducer.reduce(state, event("done", ["input_tokens": 15, "output_tokens": 5]))
+        XCTAssertEqual(TurnMetrics.totalTokens(state.stats.metrics), 340)
+        XCTAssertEqual(state.stats.turns, 2)
+    }
+
+    func testLateSessionUsageAfterDoneOnlyRefreshesOccupancy() {
+        var state = ChatReducer.reduce(ChatState(), event("turn-start", ["turn": 1]))
+        state = ChatReducer.reduce(state, event("done", ["input_tokens": 90, "output_tokens": 10, "decode_ms": 500]))
+        state = ChatReducer.reduce(state, event("context", ["input_tokens": 90, "output_tokens": 10,
+                                                            "decode_ms": 500, "pressure_tokens": 110, "context_window": 100]))
+        XCTAssertEqual(TurnMetrics.totalTokens(state.stats.metrics), 100)
+        XCTAssertEqual(state.stats.tokensPerSecond, 20)
+        XCTAssertEqual(state.stats.contextPercent, 100)
+    }
+
+    func testSessionUsageWithoutContextWindowAndCacheRounding() {
+        XCTAssertFalse(ChatState().stats.hasData)
+        let state = ChatReducer.reduce(ChatState(), event("done", ["output_tokens": 40, "decode_ms": 800]))
+        XCTAssertTrue(state.stats.hasData)
+        XCTAssertNil(state.stats.contextPercent)
+        XCTAssertEqual(state.stats.tokensPerSecond, 50)
+        XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: 737, prompt: 1000), "74")
+        XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: 9999, prompt: 10000), "99.99")
     }
 
     func testHistoryKeepsAbortedAndInterruptedStopReasons() {

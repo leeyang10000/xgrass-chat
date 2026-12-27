@@ -157,14 +157,21 @@ enum TurnMetrics {
 
     static func tokensPerSecond(_ value: Double) -> String {
         guard value.isFinite, value > 0 else { return "0" }
-        return value >= 10 ? "\(Int(value.rounded()))" : String(format: "%.1f", value)
+        let rounded = value >= 10 ? value.rounded() : (value * 10).rounded() / 10
+        return rounded == rounded.rounded() ? String(format: "%.0f", rounded) : String(rounded)
     }
 
     static func cacheHitPercent(cacheRead: Int64, prompt: Int64) -> String? {
         guard prompt > 0 else { return nil }
-        let ratio = Double(cacheRead) / Double(prompt) * 100
-        if ratio >= 100 { return "100" }
-        if ratio > 99.9 { return "99.9" }
-        return String(Int(ratio))
+        if cacheRead >= prompt { return "100" }
+        // A partial cache hit must stay distinguishable from a full hit.
+        var value = Decimal(max(0, cacheRead)) * 100 / Decimal(prompt)
+        var rounded = Decimal()
+        var places = 0
+        repeat {
+            NSDecimalRound(&rounded, &value, places, .plain)
+            places += 1
+        } while rounded == 100 && places <= 18
+        return NSDecimalNumber(decimal: rounded).stringValue
     }
 }

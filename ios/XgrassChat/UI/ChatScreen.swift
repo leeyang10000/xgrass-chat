@@ -78,7 +78,6 @@ struct ChatScreen: View {
                 } else {
                     Color.clear
                         .frame(width: 16)
-                        .padding(.top, insets.top + UiMetrics.headerHeight)
                         .frame(maxHeight: .infinity, alignment: .topLeading)
                         .contentShape(Rectangle())
                         .gesture(
@@ -87,6 +86,7 @@ struct ChatScreen: View {
                                     if value.translation.width > 56 { setDrawer(true) }
                                 }
                         )
+                        .padding(.top, insets.top + UiMetrics.headerHeight)
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -127,7 +127,9 @@ struct ChatScreen: View {
 
     private func chatColumn(topInset: CGFloat, bottomInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         VStack(spacing: 0) {
-            header
+            ChatHeader(nodeName: session.label, streamStatus: chat.state.streamStatus, stats: chat.state.stats,
+                       onOpenDrawer: { setDrawer(true) }, onOpenConnection: onOpenConnection)
+                .id(session.generation)
             ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
                              streamStatus: chat.state.streamStatus,
                              onOpenTask: onOpenTask,
@@ -162,73 +164,6 @@ struct ChatScreen: View {
 
     private func closeDrawer() { setDrawer(false) }
 
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            Button {
-                setDrawer(!drawerOpen)
-            } label: {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(c.text)
-                    .frame(width: 44, height: 44)
-                    .background(c.surface)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(c.border, lineWidth: 0.5))
-            }.buttonStyle(.plain).accessibilityLabel("菜单")
-            Button(action: onOpenConnection) {
-                HStack(spacing: 9) {
-                    BrandMark(size: 26)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Xgrass").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text).lineLimit(1)
-                        HStack(spacing: 5) {
-                            Circle().fill(statusDotColor).frame(width: 6, height: 6)
-                            Text("\(session.label) · \(statusText)").font(.system(size: 11 * scale)).foregroundStyle(c.secondary).lineLimit(1)
-                        }
-                    }
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(c.tertiary)
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 44)
-                .background(c.surface)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(c.border, lineWidth: 0.5))
-            }.buttonStyle(.plain)
-            Spacer(minLength: 4)
-            if chat.state.contextWindow > 0 {
-                Text("\(chat.state.contextPercent)%")
-                    .font(.system(size: 11 * scale, weight: .medium, design: .monospaced))
-                    .foregroundStyle(chat.state.contextPercent > 85 ? c.amber : c.tertiary)
-                    .padding(.horizontal, 8).frame(minHeight: 32)
-                    .background(c.surface)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(c.border, lineWidth: 0.5))
-                    .accessibilityLabel("上下文占用 \(chat.state.contextPercent)%")
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 56)
-    }
-
-    private var statusText: String {
-        switch chat.state.streamStatus {
-        case "open": return "已连接"
-        case "connecting": return "连接中"
-        case "reconnecting": return "重连中"
-        case "unauthorized": return "鉴权失效"
-        case "forbidden": return "权限不足"
-        default: return "已断开"
-        }
-    }
-    private var statusDotColor: Color {
-        switch chat.state.streamStatus {
-        case "open": return c.green
-        case "connecting", "reconnecting": return c.amber
-        case "unauthorized", "forbidden": return c.red
-        default: return c.caption
-        }
-    }
-
     @ViewBuilder
     private var promptOrComposer: some View {
         if let approval = chat.state.approvals.first {
@@ -246,6 +181,125 @@ struct ChatScreen: View {
         } else {
             ChatComposerView(chat: chat, appearance: appearance, onPreviewAttachment: onPreviewLocal)
         }
+    }
+}
+
+private struct ChatHeader: View {
+    let nodeName: String
+    let streamStatus: String
+    let stats: SessionStats
+    @State private var showUsage = false
+    let onOpenDrawer: () -> Void
+    let onOpenConnection: () -> Void
+
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+    @ScaledMetric(relativeTo: .headline) private var titleSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .caption) private var detailSize: CGFloat = 12
+
+    private var en: Bool { locale == "en" }
+    private var title: String { nodeName.isEmpty ? "Xgrass" : nodeName }
+    private var status: (text: String, color: Color) {
+        switch streamStatus {
+        case "open": return (en ? "Connected" : "已连接", c.green)
+        case "connecting": return (en ? "Connecting" : "连接中", c.amber)
+        case "reconnecting": return (en ? "Reconnecting" : "重连中", c.amber)
+        case "unauthorized": return (en ? "Auth expired" : "鉴权失效", c.red)
+        case "forbidden": return (en ? "Access denied" : "权限不足", c.red)
+        default: return (en ? "Disconnected" : "已断开", c.caption)
+        }
+    }
+
+    var body: some View {
+        // Equal side slots keep the node centered even before usage data arrives.
+        let sideWidth: CGFloat = 64
+        HStack(spacing: UiSpace.md) {
+            Button(action: onOpenDrawer) {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(c.text)
+                    .frame(width: UiMetrics.touchTarget, height: UiMetrics.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(en ? "Menu" : "菜单")
+            .frame(width: sideWidth, alignment: .leading)
+
+            Button(action: onOpenConnection) {
+                VStack(spacing: UiSpace.xxs) {
+                    HStack(spacing: UiSpace.xs) {
+                        Text(title)
+                            .font(.system(size: min(titleSize * scale, 28), weight: .semibold))
+                            .foregroundStyle(c.text)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(c.secondary)
+                    }
+                    HStack(spacing: UiSpace.xs) {
+                        Circle().fill(status.color).frame(width: 6, height: 6)
+                        Text(status.text)
+                            .font(.system(size: min(detailSize * scale, 18)))
+                            .foregroundStyle(c.secondary)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .lineLimit(1)
+                .frame(minWidth: UiMetrics.touchTarget, minHeight: UiMetrics.touchTarget)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(title)
+            .accessibilityValue(status.text)
+            .accessibilityHint(en ? "Opens connection settings" : "打开连接与设备")
+            .frame(maxWidth: .infinity)
+
+            ZStack {
+                if stats.hasData {
+                    Button { showUsage = true } label: {
+                        Group {
+                            if let percent = stats.contextPercent {
+                                contextUsage(percent)
+                            } else {
+                                Image(systemName: "chart.bar")
+                                    .font(.system(size: 19, weight: .medium))
+                                    .foregroundStyle(c.text)
+                                    .frame(width: UiMetrics.touchTarget)
+                            }
+                        }
+                        .frame(width: sideWidth, height: UiMetrics.touchTarget, alignment: .trailing)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(en ? "Session usage" : "会话用量")
+                    .accessibilityValue(stats.contextPercent.map { en ? "\($0)% of context used" : "上下文占用 \($0)%" } ?? "")
+                }
+            }
+            .frame(width: sideWidth)
+            .sheet(isPresented: $showUsage) { UsageSheet(session: stats) }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, UiSpace.lg)
+        .padding(.vertical, UiSpace.xs)
+        .frame(minHeight: UiMetrics.headerHeight)
+        .overlay(alignment: .bottom) { c.border.frame(height: 0.5) }
+    }
+
+    private func contextUsage(_ percent: Int) -> some View {
+        HStack(spacing: UiSpace.sm) {
+            Circle().stroke(c.borderStrong, lineWidth: 2.5)
+                .overlay {
+                    Circle().trim(from: 0, to: CGFloat(percent) / 100)
+                        .stroke(percent > 85 ? c.amber : c.blue, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: 15, height: 15)
+            Text("\(percent)%")
+                .font(.system(size: min(detailSize * scale, 18), weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(c.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+        }
+        .padding(.trailing, UiSpace.xs)
     }
 }
 

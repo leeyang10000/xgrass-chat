@@ -167,8 +167,7 @@ struct ChatState: Equatable, Sendable {
     var todos: [TodoItem] = []
     var planModeActive: Bool = false
     var planModePending: Bool = false
-    var pressureTokens: Int64 = 0
-    var contextWindow: Int64 = 0
+    var stats = SessionStats()
     var hasMore: Bool = false
     var beforeSeq: Int? = nil
     var loadingHistory: Bool = false
@@ -182,11 +181,6 @@ struct ChatState: Equatable, Sendable {
     /// Bumped when the app returns to the foreground so the timeline can
     /// re-anchor. Not part of the node protocol.
     var resumeTick: UInt64 = 0
-
-    var contextPercent: Int {
-        guard contextWindow > 0, pressureTokens > 0 else { return 0 }
-        return min(100, max(0, Int(Double(pressureTokens) * 100.0 / Double(contextWindow))))
-    }
 
     var runningTasks: [TaskCard] {
         var seen = Set<Int>()
@@ -381,10 +375,8 @@ enum ChatReducer {
             }
         }
         if let live = keepLive, live.live { entries.append(.assistant(live)) }
-        let stats = payload.raw.obj("stats")
         return ChatState(entries: entries, schedules: payload.schedules, streamGeneration: generation,
-                         pressureTokens: stats?.long("pressureTokens") ?? 0,
-                         contextWindow: stats?.long("contextWindow") ?? 0,
+                         stats: SessionStats(history: payload.raw["stats"]),
                          hasMore: payload.hasMore, beforeSeq: payload.beforeSeq)
     }
 
@@ -486,6 +478,7 @@ enum ChatReducer {
                 }
             }
             var next = state
+            next.stats.start(event)
             next.entries = entries
             next.busy = true
             next.approvals = []
@@ -497,7 +490,10 @@ enum ChatReducer {
                 copy.live = true; copy.finalized = false; copy.retryText = nil
                 return copy
             }
-        case "step-start": return state
+        case "step-start":
+            var next = state
+            next.stats.start(event)
+            return next
         case "retry":
             return withLive(state) { a in
                 var copy = a
@@ -543,9 +539,7 @@ enum ChatReducer {
                 if metrics == a.metrics { return a }
                 var copy = a; copy.metrics = metrics; return copy
             }
-            if let pressure = computePressure(event.raw) { next.pressureTokens = pressure }
-            if let window = event.raw.longOrNull("context_window"), window > 0 { next.contextWindow = window }
-            else if event.raw.has("context_window") && event.raw["context_window"].isNull { next.contextWindow = 0 }
+            next.stats.record(event)
             return next
         case "approval-ask":
             var next = state
@@ -643,8 +637,7 @@ enum ChatReducer {
             next.approvals = []
             next.questions = []
             next.planReviews = []
-            if let pressure = computePressure(event.raw) { next.pressureTokens = pressure }
-            if let window = event.raw.longOrNull("context_window") { next.contextWindow = window }
+            next.stats.record(event)
             return next
         case "compaction-start":
             if state.entries.contains(where: { if case .compact(let c) = $0 { return c.live }; return false }) { return state }
@@ -969,12 +962,6 @@ enum ChatReducer {
         if agent.has("taskId") { return agent.intOrNull("taskId") }
         if agent.has("task_id") { return agent.intOrNull("task_id") }
         return nil
-    }
-
-    private static func computePressure(_ raw: JSONValue) -> Int64? {
-        if let pressure = raw.longOrNull("pressure_tokens") { return pressure }
-        guard let input = raw.longOrNull("input_tokens") else { return nil }
-        return input + (raw.longOrNull("cache_read_tokens") ?? 0) + (raw.longOrNull("cache_write_tokens") ?? 0)
     }
 
     static func parseTodos(_ details: JSONValue?) -> [TodoItem] {
