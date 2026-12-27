@@ -518,6 +518,7 @@ struct AssistantRow: View {
     var onPreviewFence: (String, String) -> Void
     var onUsage: (AssistantMetrics) -> Void
     var autoExpandProcess: Bool = false
+    var showWorkerSummary: Bool = true
     var loadingProcess: Set<Int> = []
     var processErrors: [Int: String] = [:]
     var onRevealProcess: (() -> Void)? = nil
@@ -589,7 +590,7 @@ struct AssistantRow: View {
             if !assistant.presented.isEmpty {
                 PresentedFilesRow(files: assistant.presented, onOpenPreview: onOpenPreview)
             }
-            if let worker = assistant.workerSummary {
+            if showWorkerSummary, let worker = assistant.workerSummary {
                 WorkerSummaryCardView(worker: worker, codeCollapsed: codeCollapsed,
                                       onPreviewFence: onPreviewFence, onOpenPreview: onOpenPreview)
             }

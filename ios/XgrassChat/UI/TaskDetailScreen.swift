@@ -63,18 +63,6 @@ struct TaskDetailScreen: View {
                         if state.status == "waiting_user" { waitingBanner }
                         currentStep
                         todoSection
-                        resultSection
-                        libraryButton
-                        if let failure = state.latestFailure,
-                           state.status == "failed" || state.status == "interrupted" {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(en ? "Failure" : "失败原因")
-                                    .font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                                Text(failure).font(.system(size: 13 * scale)).foregroundStyle(c.red)
-                            }
-                            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 14))
-                        }
                         processSection(payload)
                     }
                     .padding(16).padding(.bottom, 30)
@@ -249,6 +237,20 @@ struct TaskDetailScreen: View {
             if let pending = state.pendingQuestion {
                 pendingQuestionCard(pending)
             }
+            if let failure = state.latestFailure,
+               state.status == "failed" || state.status == "interrupted" {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(en ? "Failure" : "失败原因")
+                        .font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                    Text(failure).font(.system(size: 13 * scale)).foregroundStyle(c.red)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            // Result + library belong at the end of the child transcript, not
+            // above the process rows (Tauri AssistantView workerSummary).
+            resultSection
+            libraryButton
         }
     }
 
@@ -276,20 +278,36 @@ struct TaskDetailScreen: View {
                 .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                 .frame(maxWidth: .infinity)
         case .assistant(let assistant):
-            AssistantRow(assistant: assistant, footer: nil, isLastEntry: false,
-                         codeCollapsed: settings.codeBlockCollapsed,
-                         onOpenTask: { _ in },
-                         onOpenPreview: onOpenPreview,
-                         onPreviewFence: onPreviewFence,
-                         onUsage: { _ in },
-                         autoExpandProcess: false,
-                         loadingProcess: state.loadingProcess,
-                         processErrors: state.processErrors,
-                         onRevealProcess: { controller.revealProcess(assistant) },
-                         onRetryProcess: { seq in controller.retryProcess(assistant, seq: seq) })
+            if isSummaryOnly(assistant) {
+                EmptyView()
+            } else {
+                AssistantRow(assistant: assistant, footer: nil, isLastEntry: false,
+                             codeCollapsed: settings.codeBlockCollapsed,
+                             onOpenTask: { _ in },
+                             onOpenPreview: onOpenPreview,
+                             onPreviewFence: onPreviewFence,
+                             onUsage: { _ in },
+                             autoExpandProcess: false,
+                             showWorkerSummary: false,
+                             loadingProcess: state.loadingProcess,
+                             processErrors: state.processErrors,
+                             onRevealProcess: { controller.revealProcess(assistant) },
+                             onRetryProcess: { seq in controller.retryProcess(assistant, seq: seq) })
+            }
         default:
             EmptyView()
         }
+    }
+
+    private func isSummaryOnly(_ assistant: AssistantEntry) -> Bool {
+        assistant.workerSummary != nil
+            && assistant.text.isEmpty
+            && assistant.thinking.isEmpty
+            && assistant.tools.isEmpty
+            && !assistant.processPending
+            && assistant.processSeqs.isEmpty
+            && assistant.presented.isEmpty
+            && assistant.taskReports.isEmpty
     }
 
     private func pendingQuestionCard(_ question: QuestionAsk) -> some View {
