@@ -23,7 +23,7 @@ enum AppViewerState: Equatable {
     case closed
     case opening(appKey: String, appName: String?, openId: Int64)
     case showing(appKey: String, appName: String, openId: Int64, generation: Int64,
-                 origin: String, entry: AppEntry, builtin: Bool)
+                 origin: String, entry: AppEntry, builtin: Bool, pinnedCertPEM: String?)
     case failed(appKey: String?, appName: String?, message: String, openId: Int64, retryable: Bool)
     case closing(appKey: String, appName: String?, openId: Int64)
 
@@ -128,7 +128,7 @@ final class AppsController: ObservableObject {
     }
 
     func failView(openId: Int64, message: String) {
-        guard case .showing(let key, let name, let id, _, _, _, _) = viewerState, id == openId else { return }
+        guard case .showing(let key, let name, let id, _, _, _, _, _) = viewerState, id == openId else { return }
         let session = activeSession
         activeKey = nil
         activeSession = nil
@@ -143,7 +143,7 @@ final class AppsController: ObservableObject {
     }
 
     func refreshActiveApp() {
-        if case .showing(let appKey, _, _, _, _, _, _) = viewerState {
+        if case .showing(let appKey, _, _, _, _, _, _, _) = viewerState {
             if let session = nodeManager.current {
                 beginOpen(session: session, key: appKey, source: "manual", workerRecord: nil)
             }
@@ -192,7 +192,8 @@ final class AppsController: ObservableObject {
                 self.displayedSession = session
                 self.viewerState = .showing(appKey: key, appName: record.app.name.isEmpty ? (appName ?? key) : record.app.name,
                                             openId: openId, generation: session.generation, origin: session.origin,
-                                            entry: exchange.entry, builtin: record.app.builtin)
+                                            entry: exchange.entry, builtin: record.app.builtin,
+                                            pinnedCertPEM: session.trustedCertPEM)
             } catch {
                 guard self.currentOperation == operation, self.nodeManager.isCurrent(session.generation) else { return }
                 self.viewerState = .failed(appKey: key, appName: appName, message: self.friendly(error),
@@ -239,7 +240,7 @@ final class AppsController: ObservableObject {
             pendingOpenKey = record.app.key
             return
         }
-        if case .showing(let key, _, _, let gen, _, _, _) = viewerState, key == record.app.key, gen == generation { return }
+        if case .showing(let key, _, _, let gen, _, _, _, _) = viewerState, key == record.app.key, gen == generation { return }
         beginOpen(session: session, key: record.app.key, source: "worker", workerRecord: record)
     }
 

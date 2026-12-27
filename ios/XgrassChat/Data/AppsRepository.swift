@@ -260,6 +260,16 @@ enum AppsParser {
 }
 
 enum AppLaunchPolicy {
+    /// Relay `apps/open` carries the configured Web Origin. Direct/LAN must not
+    /// set Origin: a second copy from URLSession is rejected as invalid.
+    static func openOriginHeaders(relay: Bool, relayWebOrigin: String) -> [String: String] {
+        relay ? ["Origin": relayWebOrigin] : [:]
+    }
+
+    static func launchHttpOrigin(relay: Bool, relayWebOrigin: String) -> String? {
+        relay ? relayWebOrigin : nil
+    }
+
     static func ticketUsable(_ record: AppOpenRecord, now: Date = Date()) -> Bool {
         guard let ticket = record.launchTicket, !ticket.isEmpty else { return false }
         guard let expires = record.ticketExpiresAt, !expires.isEmpty else { return true }
@@ -361,10 +371,11 @@ final class AppsRepository {
 
     func openApp(_ session: NodeSession, key: String) async throws -> AppOpenRecord {
         guard AppKeys.parse(key) != nil else { throw AppFailure(message: "应用标识无效", code: "invalid_app_key") }
-        // Relay uses the configured Web Origin. Direct/LAN sends the node
-        // base origin so Host-port mismatches on the dedicated LAN HTTPS
-        // listener still bind a valid ticket (URLSession may omit :port).
-        let headers = ["Origin": session.relayAccess != nil ? relayWebOrigin : session.api.baseOrigin]
+        // Match Android: relay sends the Web Origin; direct/LAN omit Origin so
+        // the node binds a Host-derived candidate. Setting Origin on LAN makes
+        // URLSession emit a second Origin header, which the node rejects as
+        // invalid rather than falling back to Host.
+        let headers = AppLaunchPolicy.openOriginHeaders(relay: session.relayAccess != nil, relayWebOrigin: relayWebOrigin)
         guard let payload = try await session.api.postJSON("/api/apps/open", body: ["key": .string(key)], extraHeaders: headers) else {
             throw AppFailure(message: "应用打开响应为空", code: "invalid_response")
         }
@@ -377,7 +388,7 @@ final class AppsRepository {
         let prepared = try AppLaunchPolicy.prepare(record, expectedKey: expectedKey)
         let relay = session.relayAccess != nil
         let parentOrigin = relay ? relayWebOrigin : session.api.baseOrigin
-        let httpOrigin = parentOrigin
+        let httpOrigin = AppLaunchPolicy.launchHttpOrigin(relay: relay, relayWebOrigin: relayWebOrigin)
         let result: HTTPResponseData
         do {
             result = try await session.api.postLaunchExchange(ticket: prepared.ticket, parentOrigin: parentOrigin, httpOrigin: httpOrigin)

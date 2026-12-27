@@ -249,6 +249,28 @@ final class AppsPolicyTests: XCTestCase {
         }
     }
 
+    func testAppWebTLSUsesSessionPinOnlyForExpectedHost() {
+        let origin = "https://192.168.1.8:3443"
+        XCTAssertTrue(AppWebTLS.hostMatches(challengeHost: "192.168.1.8", challengePort: 3443, expectedOrigin: origin))
+        XCTAssertTrue(AppWebTLS.hostMatches(challengeHost: "192.168.1.8", challengePort: 0, expectedOrigin: origin))
+        XCTAssertFalse(AppWebTLS.hostMatches(challengeHost: "evil.example", challengePort: 3443, expectedOrigin: origin))
+        XCTAssertFalse(AppWebTLS.hostMatches(challengeHost: "192.168.1.8", challengePort: 443, expectedOrigin: origin))
+        XCTAssertEqual(AppWebTLS.decision(challengeHost: "192.168.1.8", challengePort: 3443, expectedOrigin: origin, pinnedPEM: nil), .systemDefault)
+        XCTAssertEqual(AppWebTLS.decision(challengeHost: "192.168.1.8", challengePort: 3443, expectedOrigin: origin, pinnedPEM: "   "), .systemDefault)
+        XCTAssertEqual(AppWebTLS.decision(challengeHost: "192.168.1.8", challengePort: 3443, expectedOrigin: origin, pinnedPEM: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"), .evaluatePin)
+        XCTAssertEqual(AppWebTLS.decision(challengeHost: "evil.example", challengePort: 3443, expectedOrigin: origin, pinnedPEM: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"), .cancel)
+        XCTAssertEqual(AppWebTLS.decision(challengeHost: "node.example", challengePort: 443, expectedOrigin: "https://node.example", pinnedPEM: nil), .systemDefault)
+    }
+
+    func testAppOpenOmitsOriginOnDirectAndSendsWebOriginOnRelay() {
+        XCTAssertEqual(AppLaunchPolicy.openOriginHeaders(relay: false, relayWebOrigin: "https://chat.example.com"), [:])
+        XCTAssertEqual(AppLaunchPolicy.openOriginHeaders(relay: true, relayWebOrigin: "https://chat.example.com"),
+                       ["Origin": "https://chat.example.com"])
+        XCTAssertNil(AppLaunchPolicy.launchHttpOrigin(relay: false, relayWebOrigin: "https://chat.example.com"))
+        XCTAssertEqual(AppLaunchPolicy.launchHttpOrigin(relay: true, relayWebOrigin: "https://chat.example.com"),
+                       "https://chat.example.com")
+    }
+
     func testLaunchPreparationRejectsExpiredAndMismatchedTickets() throws {
         let app = AppSummary(key: "release:tasks", appId: "tasks", name: "Tasks")
         let record = AppOpenRecord(app: app, url: "/apps/release/tasks/ui/index.html", launchURL: "/apps/__launch",

@@ -63,6 +63,33 @@ enum AppBridgePolicy {
     }
 }
 
+/// WebView TLS uses the same session pin as native chat. It never trusts every
+/// user CA, skips host checks, or falls back to HTTP.
+enum AppWebTLS {
+    enum Decision: Equatable {
+        case systemDefault
+        case evaluatePin
+        case cancel
+    }
+
+    static func hostMatches(challengeHost: String, challengePort: Int, expectedOrigin: String) -> Bool {
+        guard let components = URLComponents(string: expectedOrigin.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = components.host, !host.isEmpty else { return false }
+        let scheme = (components.scheme ?? "https").lowercased()
+        let expectedPort = components.port ?? (scheme == "https" ? 443 : 80)
+        let port = challengePort == 0 ? expectedPort : challengePort
+        return challengeHost.caseInsensitiveCompare(host) == .orderedSame && port == expectedPort
+    }
+
+    static func decision(challengeHost: String, challengePort: Int, expectedOrigin: String, pinnedPEM: String?) -> Decision {
+        guard hostMatches(challengeHost: challengeHost, challengePort: challengePort, expectedOrigin: expectedOrigin) else {
+            return .cancel
+        }
+        let pin = pinnedPEM?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return pin.isEmpty ? .systemDefault : .evaluatePin
+    }
+}
+
 // MARK: - Apps launchpad
 
 struct AppsLaunchpadScreen: View {
@@ -259,7 +286,7 @@ struct AppViewerScreen: View {
                     XButton(text: "重试", kind: .primary) { apps.retryFailed() }
                 }
                 Spacer()
-            case .showing(let key, let name, let openId, let generation, let origin, let entry, let builtin):
+            case .showing(let key, let name, let openId, let generation, let origin, let entry, let builtin, let pinnedCertPEM):
                 header(title: name, onClose: { apps.closeView() }, trailing: AnyView(
                     HStack(spacing: 2) {
                         XIconButton(systemName: "arrow.clockwise", label: "刷新应用", action: { apps.refreshActiveApp() })
@@ -271,10 +298,11 @@ struct AppViewerScreen: View {
                     origin: origin,
                     entry: entry,
                     builtin: builtin,
+                    pinnedCertPEM: pinnedCertPEM,
                     dataStore: host.dataStore,
                     host: host,
                     isStillValid: {
-                        if case .showing(let k, _, let id, let gen, _, _, _) = apps.viewerState {
+                        if case .showing(let k, _, let id, let gen, _, _, _, _) = apps.viewerState {
                             return k == key && id == openId && gen == generation
                         }
                         return false
@@ -312,6 +340,7 @@ struct AppWKWebView: UIViewRepresentable {
     let origin: String
     let entry: AppEntry
     let builtin: Bool
+    let pinnedCertPEM: String?
     let dataStore: WKWebsiteDataStore
     let host: AppWebHost
     let isStillValid: () -> Bool
@@ -490,9 +519,27 @@ struct AppWKWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-            // Never bypass TLS failures in the WebView: a certificate trusted
-            // only inside the native session does not relax WebView checks.
-            completionHandler(.performDefaultHandling, nil)
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let trust = challenge.protectionSpace.serverTrust else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let host = challenge.protectionSpace.host
+            let port = challenge.protectionSpace.port
+            switch AppWebTLS.decision(challengeHost: host, challengePort: port, expectedOrigin: expectedOrigin, pinnedPEM: parent.pinnedCertPEM) {
+            case .systemDefault:
+                completionHandler(.performDefaultHandling, nil)
+            case .cancel:
+                parent.onLoadFailed("应用页面证书主机与节点地址不一致。")
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            case .evaluatePin:
+                if TLSMaterial.evaluate(trust: trust, host: host, pinnedPEM: parent.pinnedCertPEM) {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                } else {
+                    parent.onLoadFailed("节点证书与当前会话钉扎不匹配。请重新连接节点后再打开应用。")
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                }
+            }
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -520,7 +567,7 @@ struct AppWKWebView: UIViewRepresentable {
             let certificateCodes: Set<Int> = [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
                 NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid]
             if ns.domain == NSURLErrorDomain && certificateCodes.contains(ns.code) {
-                parent.onLoadFailed("节点证书不受系统信任；WebView 不会放宽校验。请为节点配置系统受信证书，原生聊天不受影响。")
+                parent.onLoadFailed("节点证书不受系统信任。请重新连接节点以使用会话钉扎，或为节点配置系统受信证书。")
             } else {
                 parent.onLoadFailed("加载应用页面失败：\(error.localizedDescription)")
             }
