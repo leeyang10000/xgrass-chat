@@ -258,3 +258,50 @@ struct LoginGridBackground: View {
         .accessibilityHidden(true)
     }
 }
+
+enum ConnectionPanelMetrics {
+    static let maxWidth: CGFloat = 420
+    static let radius: CGFloat = 16
+    static let gatePadding: CGFloat = 24
+}
+
+/// Centered login card matching web `.connection-panel` on the grid gate.
+struct ConnectionPanelHost<Content: View>: View {
+    var alignment: HorizontalAlignment = .center
+    @ViewBuilder var content: () -> Content
+    @Environment(\.xColors) private var c
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView {
+                content()
+                    .frame(maxWidth: .infinity, alignment: Alignment(horizontal: alignment, vertical: .top))
+                    .padding(.horizontal, 22)
+                    .padding(.top, 24)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: ConnectionPanelMetrics.maxWidth, alignment: .top)
+                    .background { chrome }
+                    .padding(ConnectionPanelMetrics.gatePadding)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: geo.size.height, alignment: .center)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var chrome: some View {
+        let shape = RoundedRectangle(cornerRadius: ConnectionPanelMetrics.radius, style: .continuous)
+        let fill = c.dark ? XTheme.color("#151517") : Color.white
+        let border = c.dark ? Color.white.opacity(0.20) : Color.black.opacity(0.16)
+        let shadow = c.dark
+            ? Color.black.opacity(0.32)
+            : Color(red: 17 / 255, green: 24 / 255, blue: 39 / 255).opacity(0.06)
+        return shape
+            .fill(fill.opacity(0.92))
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.stroke(border, lineWidth: 1))
+            .shadow(color: shadow, radius: 12, x: 0, y: 8)
+    }
+}

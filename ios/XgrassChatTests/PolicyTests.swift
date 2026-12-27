@@ -371,5 +371,7 @@ final class AppsPolicyTests: XCTestCase {
 
     func testLoginGridMatchesWebCellSize() {
         XCTAssertEqual(LoginGridBackground.cell, 28)
+        XCTAssertEqual(ConnectionPanelMetrics.maxWidth, 420)
+        XCTAssertEqual(ConnectionPanelMetrics.radius, 16)
     }
 }

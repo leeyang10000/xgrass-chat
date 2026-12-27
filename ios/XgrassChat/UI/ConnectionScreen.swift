@@ -147,126 +147,117 @@ private struct LoginView: View {
     private var busy: Bool { connections.accountBusy }
 
     var body: some View {
-        GeometryReader { geo in
+        ConnectionPanelHost {
             ZStack(alignment: .topTrailing) {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        BrandMark(size: 56)
-                        Spacer().frame(height: 10)
-                        Text("Xgrass")
-                            .font(.system(size: 18 * scale, weight: .semibold))
-                            .foregroundStyle(c.text)
-                            .accessibilityIdentifier("login-brand-title")
-                        Spacer().frame(height: 22)
+                VStack(spacing: 0) {
+                    BrandMark(size: 56)
+                    Spacer().frame(height: 10)
+                    Text("Xgrass")
+                        .font(.system(size: 18 * scale, weight: .semibold))
+                        .foregroundStyle(c.text)
+                        .accessibilityIdentifier("login-brand-title")
+                    Spacer().frame(height: 22)
 
-                        if connections.restoring || connections.connectingText != nil {
-                            HStack(spacing: 8) {
-                                ProgressView().tint(c.blue).controlSize(.small)
-                                Text(connections.connectingText ?? "正在连接上次的节点…")
-                                    .font(.system(size: 12 * scale))
-                                    .foregroundStyle(c.muted)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.bottom, 14)
-                        }
-
-                        fieldLabel("邮箱")
-                        XTextField(placeholder: "name@example.com", text: $email, keyboard: .emailAddress,
-                                   enabled: !busy, submitLabel: .next, onSubmit: { focused = .password },
-                                   textContentType: .username)
-                            .focused($focused, equals: .email)
-                            .padding(.top, 4)
-                            .onChange(of: email) { _, _ in error = nil }
-
-                        Spacer().frame(height: 10)
-                        fieldLabel("密码")
-                        XTextField(placeholder: mode == "register" ? "至少 8 个字符" : "密码", text: $password,
-                                   secure: true, enabled: !busy,
-                                   submitLabel: mode == "register" ? .next : .done,
-                                   onSubmit: { if mode == "register" { focused = .invite } else { submit() } },
-                                   textContentType: .password)
-                            .focused($focused, equals: .password)
-                            .padding(.top, 4)
-                            .onChange(of: password) { _, _ in error = nil }
-
-                        if mode == "register" {
-                            Spacer().frame(height: 10)
-                            fieldLabel("邀请码（必填）")
-                            XTextField(placeholder: "XG-XXXXXXXX", text: $invite, enabled: !busy,
-                                       submitLabel: .done, onSubmit: submit)
-                                .focused($focused, equals: .invite)
-                                .padding(.top, 4)
-                                .onChange(of: invite) { _, _ in error = nil }
-                        }
-
-                        Spacer().frame(height: 14)
-                        XButton(text: busy ? (mode == "login" ? "正在登录…" : "正在注册…") : (mode == "login" ? "登录" : "注册"),
-                                kind: .primary, enabled: !busy, fullWidth: true, action: submit)
-
-                        Spacer().frame(height: 8)
-                        XButton(text: testBusy ? "正在测试…" : "测试连接", kind: .secondary,
-                                enabled: !busy && !testBusy, fullWidth: true) {
-                            testBusy = true
-                            testMessage = nil
-                            Task {
-                                await connections.testServer()
-                                testBusy = false
-                                if let health = connections.serverHealth {
-                                    testOk = health.ok
-                                    testMessage = health.ok ? "Server 可达（\(health.latencyMs) ms）" : "无法连接 Server：\(health.error ?? "未知错误")"
-                                }
-                            }
-                        }
-                        if let testMessage {
-                            Text(testMessage)
+                    if connections.restoring || connections.connectingText != nil {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(c.blue).controlSize(.small)
+                            Text(connections.connectingText ?? "正在连接上次的节点…")
                                 .font(.system(size: 12 * scale))
-                                .foregroundStyle(testOk == true ? c.muted : c.danger)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 4)
+                                .foregroundStyle(c.muted)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 14)
+                    }
 
-                        Spacer().frame(height: 8)
-                        Button {
-                            switchMode(mode == "login" ? "register" : "login")
-                        } label: {
-                            Text(mode == "register" ? "已有账号？返回登录" : "没有账号？注册")
-                                .font(.system(size: 13 * scale))
-                                .foregroundStyle(c.blue)
-                                .padding(8)
+                    fieldLabel("邮箱")
+                    XTextField(placeholder: "name@example.com", text: $email, keyboard: .emailAddress,
+                               enabled: !busy, submitLabel: .next, onSubmit: { focused = .password },
+                               textContentType: .username)
+                        .focused($focused, equals: .email)
+                        .padding(.top, 4)
+                        .onChange(of: email) { _, _ in error = nil }
+
+                    Spacer().frame(height: 10)
+                    fieldLabel("密码")
+                    XTextField(placeholder: mode == "register" ? "至少 8 个字符" : "密码", text: $password,
+                               secure: true, enabled: !busy,
+                               submitLabel: mode == "register" ? .next : .done,
+                               onSubmit: { if mode == "register" { focused = .invite } else { submit() } },
+                               textContentType: .password)
+                        .focused($focused, equals: .password)
+                        .padding(.top, 4)
+                        .onChange(of: password) { _, _ in error = nil }
+
+                    if mode == "register" {
+                        Spacer().frame(height: 10)
+                        fieldLabel("邀请码（必填）")
+                        XTextField(placeholder: "XG-XXXXXXXX", text: $invite, enabled: !busy,
+                                   submitLabel: .done, onSubmit: submit)
+                            .focused($focused, equals: .invite)
+                            .padding(.top, 4)
+                            .onChange(of: invite) { _, _ in error = nil }
+                    }
+
+                    Spacer().frame(height: 14)
+                    XButton(text: busy ? (mode == "login" ? "正在登录…" : "正在注册…") : (mode == "login" ? "登录" : "注册"),
+                            kind: .primary, enabled: !busy, fullWidth: true, action: submit)
+
+                    Spacer().frame(height: 8)
+                    XButton(text: testBusy ? "正在测试…" : "测试连接", kind: .secondary,
+                            enabled: !busy && !testBusy, fullWidth: true) {
+                        testBusy = true
+                        testMessage = nil
+                        Task {
+                            await connections.testServer()
+                            testBusy = false
+                            if let health = connections.serverHealth {
+                                testOk = health.ok
+                                testMessage = health.ok ? "Server 可达（\(health.latencyMs) ms）" : "无法连接 Server：\(health.error ?? "未知错误")"
+                            }
+                        }
+                    }
+                    if let testMessage {
+                        Text(testMessage)
+                            .font(.system(size: 12 * scale))
+                            .foregroundStyle(testOk == true ? c.muted : c.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    }
+
+                    Spacer().frame(height: 8)
+                    Button {
+                        switchMode(mode == "login" ? "register" : "login")
+                    } label: {
+                        Text(mode == "register" ? "已有账号？返回登录" : "没有账号？注册")
+                            .font(.system(size: 13 * scale))
+                            .foregroundStyle(c.blue)
+                            .padding(8)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busy)
+
+                    if AppConfig.isDebug {
+                        Spacer().frame(height: 6)
+                        Button { showServerEdit.toggle() } label: {
+                            Text(showServerEdit ? "收起 Server 地址" : "Server 地址")
+                                .font(.system(size: 12 * scale))
+                                .foregroundStyle(c.muted)
+                                .padding(6)
                         }
                         .buttonStyle(.plain)
                         .disabled(busy)
-
-                        if AppConfig.isDebug {
-                            Spacer().frame(height: 6)
-                            Button { showServerEdit.toggle() } label: {
-                                Text(showServerEdit ? "收起 Server 地址" : "Server 地址")
-                                    .font(.system(size: 12 * scale))
-                                    .foregroundStyle(c.muted)
-                                    .padding(6)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(busy)
-                            if showServerEdit { serverEditor }
-                        }
-
-                        Spacer().frame(height: 14)
-                        Rectangle().fill(c.border).frame(height: 1)
-                        Spacer().frame(height: 12)
-                        XButton(text: "选择其他连接方式", kind: .secondary, enabled: !busy, fullWidth: true, action: onOther)
-                        Spacer().frame(height: 24)
+                        if showServerEdit { serverEditor }
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 24)
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                    .frame(maxWidth: .infinity)
+
+                    Spacer().frame(height: 14)
+                    Rectangle().fill(c.border).frame(height: 1)
+                    Spacer().frame(height: 12)
+                    XButton(text: "选择其他连接方式", kind: .secondary, enabled: !busy, fullWidth: true, action: onOther)
                 }
-                .scrollDismissesKeyboard(.interactively)
 
                 if embedded, let onClose {
-                    XIconButton(systemName: "xmark", label: "关闭连接面板", size: 40, tint: c.secondary, action: onClose)
-                        .padding(.trailing, 8)
-                        .padding(.top, 8)
+                    XIconButton(systemName: "xmark", label: "关闭连接面板", size: 36, tint: c.secondary, action: onClose)
+                        .offset(x: 8, y: -8)
                 }
             }
         }
@@ -423,7 +414,7 @@ private struct AccountDevicesView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ConnectionPanelHost(alignment: .leading) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -439,10 +430,10 @@ private struct AccountDevicesView: View {
                         Text("退出登录").font(.system(size: 13 * scale)).foregroundStyle(c.danger).padding(8)
                     }.buttonStyle(.plain).disabled(connections.accountBusy)
                     if embedded, let onClose {
-                        XIconButton(systemName: "xmark", label: "关闭连接面板", size: 40, tint: c.secondary, action: onClose)
+                        XIconButton(systemName: "xmark", label: "关闭连接面板", size: 36, tint: c.secondary, action: onClose)
                     }
                 }
-                .frame(minHeight: 52)
+                .frame(minHeight: 44)
 
                 if embedded, let session {
                     Text("当前设备：\(session.label)\(sourceSuffix(session.source))")
@@ -516,9 +507,7 @@ private struct AccountDevicesView: View {
                         .padding(.horizontal, 4).frame(minHeight: 48)
                     }.buttonStyle(.plain)
                 }
-                Spacer().frame(height: 28)
             }
-            .padding(.horizontal, 16)
         }
         .onAppear {
             connections.startLanScan()
@@ -603,48 +592,44 @@ private struct AuthClaimView: View {
     @Environment(\.xFontScale) private var scale
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button(action: onBack) {
-                    HStack(spacing: 2) {
-                        Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        Text("返回").font(.system(size: 14 * scale, weight: .medium))
-                    }.foregroundStyle(c.blue).padding(.horizontal, 4).frame(minHeight: 48)
-                }.buttonStyle(.plain)
-                Spacer()
-                Text("鉴权").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Spacer()
-                Color.clear.frame(width: 64, height: 1)
-            }
-            .padding(.horizontal, 12)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if connections.account == nil {
-                        Text("认领节点 Key 需要先登录 Server 账号。").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
-                        XButton(text: "前往登录", kind: .primary, fullWidth: true, action: onRequireLogin)
-                    } else {
-                        Text("输入节点生成的 API Key，节点会出现在账号认领列表。")
-                            .font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
-                        XTextField(placeholder: "xg_ 开头的节点 API Key", text: $claimInput, secure: true)
-                        XButton(text: connections.claiming ? "认领中…" : "认领到账号",
-                                kind: .primary, enabled: !connections.claiming && !claimInput.trimmingCharacters(in: .whitespaces).isEmpty,
-                                fullWidth: true) {
-                            let key = claimInput
-                            Task {
-                                if let err = await connections.claimKey(key) {
-                                    connections.lastError = err
-                                } else {
-                                    claimInput = ""
-                                    onBack()
-                                }
+        ConnectionPanelHost(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Button(action: onBack) {
+                        HStack(spacing: 2) {
+                            Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
+                            Text("返回").font(.system(size: 14 * scale, weight: .medium))
+                        }.foregroundStyle(c.blue).frame(minHeight: 36)
+                    }.buttonStyle(.plain)
+                    Spacer()
+                    Text("鉴权").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    Spacer()
+                    Color.clear.frame(width: 52, height: 1)
+                }
+                if connections.account == nil {
+                    Text("认领节点 Key 需要先登录 Server 账号。").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+                    XButton(text: "前往登录", kind: .primary, fullWidth: true, action: onRequireLogin)
+                } else {
+                    Text("输入节点生成的 API Key，节点会出现在账号认领列表。")
+                        .font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+                    XTextField(placeholder: "xg_ 开头的节点 API Key", text: $claimInput, secure: true)
+                    XButton(text: connections.claiming ? "认领中…" : "认领到账号",
+                            kind: .primary, enabled: !connections.claiming && !claimInput.trimmingCharacters(in: .whitespaces).isEmpty,
+                            fullWidth: true) {
+                        let key = claimInput
+                        Task {
+                            if let err = await connections.claimKey(key) {
+                                connections.lastError = err
+                            } else {
+                                claimInput = ""
+                                onBack()
                             }
                         }
-                        if let error = connections.keysError {
-                            XBanner(text: error, kind: .error)
-                        }
+                    }
+                    if let error = connections.keysError {
+                        XBanner(text: error, kind: .error)
                     }
                 }
-                .padding(16)
             }
         }
     }
@@ -669,19 +654,19 @@ private struct OtherConnectionsView: View {
     @Environment(\.xFontScale) private var scale
 
     var body: some View {
-        ScrollView {
+        ConnectionPanelHost(alignment: .leading) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Button(action: onBack) {
                         HStack(spacing: 2) {
                             Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
                             Text(backLabel).font(.system(size: 14 * scale, weight: .medium))
-                        }.foregroundStyle(c.blue).padding(.horizontal, 4).frame(minHeight: 48)
+                        }.foregroundStyle(c.blue).frame(minHeight: 36)
                     }.buttonStyle(.plain)
                     Spacer()
                     Text("其他连接方式").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
                 }
-                .frame(minHeight: 56)
+                .frame(minHeight: 44)
 
                 sectionHeader("局域网", infoOpen: lanInfo, onInfo: { lanInfo.toggle() }) {
                     HStack {
@@ -744,9 +729,7 @@ private struct OtherConnectionsView: View {
                     .overlay(RoundedRectangle(cornerRadius: UiRadius.sm, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
-                Spacer().frame(height: 28)
             }
-            .padding(.horizontal, 16)
         }
         .onAppear { connections.startLanScan() }
         .onDisappear {
