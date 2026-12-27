@@ -383,7 +383,18 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     Text("预览", color = c.tertiary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                     Text("示例消息随设置实时预览", style = XType.base(15f * appearance.fontSize / 14f, 1.45f), color = c.text,
                         modifier = Modifier.align(Alignment.End).background(c.bubble, RoundedCornerShape(UiRadius.lg)).padding(horizontal = 16.dp, vertical = 9.dp))
-                    Text("Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。", style = MaterialTheme.typography.bodyLarge, color = c.text)
+                    Text(
+                        "Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = c.text,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(c.surfaceStrong, RoundedCornerShape(UiMetrics.userBubbleRadius.dp))
+                            .padding(
+                                horizontal = UiMetrics.userBubblePaddingH.dp,
+                                vertical = UiMetrics.userBubblePaddingV.dp,
+                            ),
+                    )
                 }
             }
         }

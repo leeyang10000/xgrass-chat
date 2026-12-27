@@ -2112,16 +2112,16 @@ export default function App() {
               )
             : event.app;
           if (event.source === "worker") {
-            // Worker opens keep their own ticket and never consume a user
-            // request queue entry or touch another instance's iframe.
+            // Worker SSE never carries a ticket. Auto-refresh POSTs
+            // /api/apps/open for this client's Origin. Do not consume a user
+            // request queue entry or remount another instance's iframe.
             if (openRecord) {
-              const generation = transport.getConnectionGeneration();
               const current = appPlatformRef.current;
               const matches = current.open.filter(
                 (existing) => existing.app.key === openRecord.app.key,
               );
               let targetInstanceId: string | undefined;
-              let needsProxy = false;
+              let needsTicket = true;
               if (matches.length > 0) {
                 const selectedIsSame =
                   current.selectedKey !== null &&
@@ -2135,35 +2135,19 @@ export default function App() {
                     )!
                   : matches[matches.length - 1];
                 targetInstanceId = target.instanceId;
-                needsProxy =
-                  Boolean(openRecord.launch_ticket) &&
-                  !hasUsableLaunchTicket(target);
+                needsTicket = !hasUsableLaunchTicket(target);
               } else {
                 targetInstanceId = createAppInstanceId();
-                needsProxy = Boolean(openRecord.launch_ticket);
               }
               dispatchApps({
                 type: "opened",
                 record: openRecord,
                 source: "worker",
+                awaitingTicket: needsTicket || undefined,
                 ...(matches.length === 0 && targetInstanceId
                   ? { instanceId: targetInstanceId }
                   : {}),
               });
-              if (
-                needsProxy &&
-                targetInstanceId &&
-                shouldUseDesktopAppProxy(
-                  transport.isTauri,
-                  transport.getConnection(),
-                )
-              ) {
-                void attachAppProxy(
-                  openRecord,
-                  targetInstanceId,
-                  generation,
-                );
-              }
             }
           } else {
             const matched = key

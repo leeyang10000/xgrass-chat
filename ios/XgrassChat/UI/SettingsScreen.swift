@@ -475,7 +475,11 @@ struct AppearanceSettingsPage: View {
                         .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: 20))
                 }
                 Text("Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。")
-                    .font(.system(size: 16 * scale)).foregroundStyle(c.text).padding(.top, 2)
+                    .font(.system(size: 16 * scale)).foregroundStyle(c.text)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(c.surfaceStrong)
+                    .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
             }
             .padding(14).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))

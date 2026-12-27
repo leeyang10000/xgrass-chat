@@ -484,17 +484,15 @@ function nonEmptyString(value: string | undefined): string | undefined {
 }
 
 /**
- * Launchpad and AppMessageCard already receive a one-time ticket on
- * `POST /api/apps/open`. The follow-up SSE `app-open` must not keep a
- * different ticket: that event is often delivered first, the iframe exchanges
- * it, and a relay that only bound the RPC ticket returns 401. Worker opens
- * have no RPC response, so they keep the event ticket.
+ * SSE `app-open` never carries a usable launch ticket. Tickets are one-time
+ * and bound to the opener's Origin, so sharing the event ticket across Web /
+ * desktop / native lets the first iframe burn it (or fail origin checks) for
+ * every other client. Each client that shows the iframe POSTs `/api/apps/open`.
  */
 export function appOpenRecordForEvent(
   record: AppOpenRecord,
-  source?: string | null,
+  _source?: string | null,
 ): AppOpenRecord {
-  if (source === "worker") return record;
   if (
     record.launch_ticket === undefined &&
     record.launch_url === undefined &&

@@ -966,8 +966,7 @@ test("launch tickets survive SSE merges, refresh replaces them and first-open us
   assert.equal(worker.open[0].launch_ticket, "lt_worker_sse");
   assert.equal(worker.open[0].launch_url, launchUrl);
 
-  // A non-worker SSE ticket is dropped so a later RPC ticket is the one
-  // exchanged. Worker events keep their ticket.
+  // SSE tickets are always dropped so each client exchanges its own RPC ticket.
   const stripped = appOpenRecordForEvent(
     ticketRecord("lt_sse_first", future),
   );
@@ -976,7 +975,7 @@ test("launch tickets survive SSE merges, refresh replaces them and first-open us
   assert.equal(
     appOpenRecordForEvent(ticketRecord("lt_worker_keep", future), "worker")
       .launch_ticket,
-    "lt_worker_keep",
+    undefined,
   );
 
   let raced = appPlatformReducer(EMPTY_APP_PLATFORM_STATE, {

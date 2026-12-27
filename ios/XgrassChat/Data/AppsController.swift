@@ -241,7 +241,9 @@ final class AppsController: ObservableObject {
             return
         }
         if case .showing(let key, _, _, let gen, _, _, _, _) = viewerState, key == record.app.key, gen == generation { return }
-        beginOpen(session: session, key: record.app.key, source: "worker", workerRecord: record)
+        // Worker SSE is only a signal. Each client POSTs /api/apps/open so the
+        // launch ticket is bound to this client's Origin, not a shared event.
+        beginOpen(session: session, key: record.app.key, source: "worker", workerRecord: nil)
     }
 
     func setUiVisible(_ visible: Bool) {

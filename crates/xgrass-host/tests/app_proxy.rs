@@ -718,7 +718,7 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
             .and_then(Value::as_str)
             .unwrap_or("")
             .is_empty(),
-        "non-worker SSE app-open must not issue a second launch ticket: {sse_event}"
+        "SSE app-open must not carry a launch ticket: {sse_event}"
     );
     let response = exchange(&http, &base, &node_host, &rpc_ticket, &node_origin).await;
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());

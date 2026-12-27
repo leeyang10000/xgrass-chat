@@ -544,8 +544,8 @@ struct AssistantRow: View {
                     .foregroundStyle(c.amber)
             }
             if !assistant.text.isEmpty && assistant.taskReports.isEmpty {
-                ChatMarkdownView(text: assistant.text, defaultCollapseCode: codeCollapsed,
-                                 onPreviewFence: onPreviewFence)
+                AssistantMarkdownBubble(text: assistant.text, defaultCollapseCode: codeCollapsed,
+                                        onPreviewFence: onPreviewFence)
             }
             if let error = assistant.error {
                 XBanner(text: error, kind: .error)

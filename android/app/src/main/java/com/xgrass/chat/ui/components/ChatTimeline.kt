@@ -231,7 +231,7 @@ private fun AssistantMessage(
             }
         }
         if (entry.text.isNotBlank() && entry.taskReports.isEmpty()) {
-            ChatMarkdownText(entry.text, messageKey = entry.id)
+            AssistantMarkdownBubble(entry.text, messageKey = entry.id)
         }
         entry.error?.let { ErrorBanner(it) }
         for (card in entry.planCards) {

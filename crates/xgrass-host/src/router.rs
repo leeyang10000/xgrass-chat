@@ -27,7 +27,6 @@ use xgrass_core::{
 
 use crate::apps_proxy::{
     app_router, relative_gateway_url, resolve_ticket_origin_for_state, ticket_origin_bindings,
-    TicketOrigin,
 };
 use crate::auth::{api_middleware, json_error, no_store_headers};
 use crate::keys::NodeKeyMeta;
@@ -2043,15 +2042,9 @@ async fn toggle_skill(
 
 // ------------------------------------------------------------------ events
 
-fn event_payload(
-    state: &HostState,
-    key_id: &str,
-    event: &ChatEvent,
-    ticket_origin: &TicketOrigin,
-) -> String {
+fn event_payload(event: &ChatEvent) -> String {
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
     let is_app_open = value.get("type").and_then(Value::as_str) == Some("app-open");
-    let worker = value.get("source").and_then(Value::as_str) == Some("worker");
     if is_app_open {
         if let Some(app) = value.get_mut("app").and_then(Value::as_object_mut) {
             let raw_url = app
@@ -2061,36 +2054,14 @@ fn event_payload(
                 .to_string();
             if let Ok(relative) = relative_gateway_url(&raw_url) {
                 app.insert("url".into(), json!(relative));
-                // Launchpad/AppMessageCard already get a ticket on POST
-                // /api/apps/open. A second SSE ticket is often delivered first,
-                // the iframe exchanges it, and a relay that only bound the RPC
-                // ticket returns 401. Worker opens have no RPC, so they still
-                // issue a one-time ticket here.
-                if !worker {
-                    return value.to_string();
-                }
-                let app_key = app
-                    .get("app")
-                    .and_then(|inner| inner.get("key"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let Some((parent_origin, candidate_origin)) = ticket_origin_bindings(ticket_origin)
-                else {
-                    return value.to_string();
-                };
-                if let Ok((ticket, expires_at)) = state.apps.issue_ticket(
-                    key_id,
-                    &app_key,
-                    &relative,
-                    parent_origin,
-                    candidate_origin,
-                ) {
-                    app.insert("launch_url".into(), json!("/apps/__launch"));
-                    app.insert("launch_ticket".into(), json!(ticket));
-                    app.insert("ticket_expires_at".into(), json!(expires_at));
-                }
             }
+            // Never attach a launch ticket to SSE. Tickets are one-time and
+            // bound to the opener's Origin; sharing one across Web / desktop /
+            // native burns it for every other client. Each client that shows
+            // the iframe must POST /api/apps/open for its own ticket.
+            app.remove("launch_ticket");
+            app.remove("launch_url");
+            app.remove("ticket_expires_at");
         }
     }
     value.to_string()
@@ -2099,9 +2070,6 @@ fn event_payload(
 async fn events(
     State(state): State<HostState>,
     Extension(credential): Extension<Credential>,
-    relay_ctx: Option<Extension<crate::state::RelayRequestContext>>,
-    headers: HeaderMap,
-    uri: Uri,
 ) -> Response {
     let Some(key_id) = credential.key_id().map(str::to_string) else {
         return json_error(
@@ -2114,20 +2082,15 @@ async fn events(
     // is the snapshot, followed by every event broadcast after subscribe.
     let (receiver, snapshot) = state.service.subscribe_with_snapshot();
     let (_, cancel, guard) = state.cancels.register(&key_id);
-    let ticket_origin =
-        resolve_ticket_origin_for_state(&state, &headers, &uri, relay_ctx.is_some());
     let stream_state = (
-        state.clone(),
-        key_id,
         receiver,
         cancel,
         guard,
-        ticket_origin,
         Some(EventsPending::Snapshot(snapshot.to_json())),
     );
     let stream = futures::stream::unfold(
         stream_state,
-        |(state, key_id, mut rx, cancel, guard, ticket_origin, mut pending)| async move {
+        |(mut rx, cancel, guard, mut pending)| async move {
             loop {
                 if let Some(next) = pending.take() {
                     let frame = match next {
@@ -2141,20 +2104,17 @@ async fn events(
                             Ok::<Event, Infallible>(Event::default().comment("flush"))
                         }
                     };
-                    return Some((
-                        frame,
-                        (state, key_id, rx, cancel, guard, ticket_origin, pending),
-                    ));
+                    return Some((frame, (rx, cancel, guard, pending)));
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => return None,
                     result = rx.recv() => {
                         match result {
                             Ok(event) => {
-                                let data = event_payload(&state, &key_id, &event, &ticket_origin);
+                                let data = event_payload(&event);
                                 let frame = Ok::<Event, Infallible>(Event::default().data(data));
                                 pending = Some(EventsPending::Flush);
-                                return Some((frame, (state, key_id, rx, cancel, guard, ticket_origin, pending)));
+                                return Some((frame, (rx, cancel, guard, pending)));
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 // Clients reload history/meta on reconnect and
@@ -2222,6 +2182,30 @@ mod tests {
         assert!(attachment_mime(std::path::Path::new("a.tgz")).is_none());
         assert!(attachment_mime(std::path::Path::new("a.rar")).is_none());
         assert!(attachment_mime(std::path::Path::new("a.7z")).is_none());
+    }
+
+    #[test]
+    fn sse_app_open_strips_launch_tickets_for_every_client() {
+        let event = ChatEvent::AppOpen {
+            app: json!({
+                "url": "http://127.0.0.1:9/apps/release/terminal/ui/index.html",
+                "launch_ticket": "lt_shared",
+                "launch_url": "/apps/__launch",
+                "ticket_expires_at": "2099-01-01T00:00:00Z",
+                "app": { "key": "release:terminal" }
+            }),
+            source: Some("worker".into()),
+        };
+        let payload: Value = serde_json::from_str(&event_payload(&event)).unwrap();
+        assert_eq!(payload["type"], "app-open");
+        assert_eq!(payload["source"], "worker");
+        assert_eq!(
+            payload["app"]["url"],
+            "/apps/release/terminal/ui/index.html"
+        );
+        assert!(payload["app"].get("launch_ticket").is_none());
+        assert!(payload["app"].get("launch_url").is_none());
+        assert!(payload["app"].get("ticket_expires_at").is_none());
     }
 
     #[test]

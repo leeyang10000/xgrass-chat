@@ -72,6 +72,7 @@ import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.components.ChatCodeBlockState
+import com.xgrass.chat.ui.components.AssistantMarkdownBubble
 import com.xgrass.chat.ui.components.ChatMarkdownText
 import com.xgrass.chat.ui.components.CollapsibleMarkdownText
 import com.xgrass.chat.ui.components.processCounts
@@ -327,7 +328,7 @@ private fun TaskEntryView(entry: ChatEntry, state: TaskDetailState, controller: 
                 ProcessRow(entry, state, controller)
             }
             if (entry.text.isNotBlank() && entry.taskReports.none { it.summary == entry.text }) {
-                ChatMarkdownText(entry.text, messageKey = entry.id)
+                AssistantMarkdownBubble(entry.text, messageKey = entry.id)
             }
             entry.notice?.let { NoticeBanner(it) }
             for (card in entry.planCards) {

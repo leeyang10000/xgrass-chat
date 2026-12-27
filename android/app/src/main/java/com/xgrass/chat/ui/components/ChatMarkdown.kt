@@ -49,6 +49,7 @@ import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
+import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XColors
 import com.xgrass.chat.ui.XType
@@ -214,6 +215,30 @@ fun ChatMarkdownText(
             }
         }
     }
+}
+
+/** LLM reply on a raised surface so it reads against the chat canvas. */
+@Composable
+fun AssistantMarkdownBubble(
+    text: String,
+    messageKey: String,
+    modifier: Modifier = Modifier,
+    selectable: Boolean = true,
+) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
+    ChatMarkdownText(
+        text = text,
+        messageKey = messageKey,
+        selectable = selectable,
+        modifier = modifier
+            .fillMaxWidth()
+            .background(c.surfaceStrong, shape)
+            .padding(
+                horizontal = UiMetrics.userBubblePaddingH.dp,
+                vertical = UiMetrics.userBubblePaddingV.dp,
+            ),
+    )
 }
 
 private val knownLanguageFamilies = setOf(

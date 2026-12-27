@@ -121,6 +121,24 @@ func inlineMarkdown(_ text: String) -> AttributedString {
     return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
 }
 
+/// LLM reply on a raised surface so it reads against the chat canvas.
+struct AssistantMarkdownBubble: View {
+    let text: String
+    var defaultCollapseCode: Bool = true
+    var onPreviewFence: ((String, String) -> Void)? = nil
+    @Environment(\.xColors) private var c
+
+    var body: some View {
+        ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
+                         onPreviewFence: onPreviewFence)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(c.surfaceStrong)
+            .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
+    }
+}
+
 /// Streaming Markdown renderer with collapsible fenced code blocks, tables,
 /// quotes, headings, lists and inline formatting. Code blocks keep the full
 /// fence text for copy/preview even while collapsed.

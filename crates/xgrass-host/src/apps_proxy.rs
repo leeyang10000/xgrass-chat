@@ -200,9 +200,9 @@ pub fn extract_origin_header(headers: &HeaderMap) -> OriginHeader {
     {
         return OriginHeader::Invalid;
     }
-    // Keep the exact configured Origin text; existing bound semantics compare
-    // the header value byte-for-byte.
-    OriginHeader::Valid(value.to_string())
+    // Bind the trimmed Origin text; browsers send a bare origin with no
+    // surrounding whitespace, and exchange compares byte-for-byte.
+    OriginHeader::Valid(trimmed.to_string())
 }
 
 fn authority_from_request(headers: &HeaderMap, uri: &Uri) -> Result<String, String> {
@@ -412,6 +412,11 @@ pub fn ticket_origin_bindings(origin: &TicketOrigin) -> Option<(Option<String>, 
 
 /// Whether a consumed ticket may be exchanged against this request. Direct
 /// node-origin candidates are rejected when either side is relayed.
+///
+/// A ticket already bound at issuance is redeemed by matching parent origin
+/// only. Issuance already passed CORS; requiring the (narrower) node
+/// allow-list here rejected the production Web origin
+/// (`XGRASS_RELAY_WEB_ORIGIN`) even when the strings matched.
 pub fn ticket_exchange_origin_ok(
     bound_parent: Option<&str>,
     candidate_origin: Option<&str>,
@@ -420,7 +425,7 @@ pub fn ticket_exchange_origin_ok(
     exchange: &ExchangeRequestContext,
 ) -> bool {
     if let Some(bound) = bound_parent {
-        configured_origin_allowed && constant_time_eq(bound, parent_origin)
+        constant_time_eq(bound, parent_origin)
     } else if let Some(candidate) = candidate_origin {
         !exchange.relay
             && exchange
@@ -657,6 +662,7 @@ impl AppSessions {
         secure_transport: bool,
         exchange: &ExchangeRequestContext,
     ) -> Result<(String, String, String, String), (StatusCode, &'static str, String)> {
+        let parent_origin = parent_origin.trim();
         if ticket.is_empty() || ticket.len() > 256 || parent_origin.is_empty() {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1828,13 +1834,10 @@ mod tests {
             true,
             &relay_exchange
         ));
-        assert!(!ticket_exchange_origin_ok(
-            Some(bound),
-            None,
-            bound,
-            false,
-            &relay_exchange
-        ));
+        assert!(
+            ticket_exchange_origin_ok(Some(bound), None, bound, false, &relay_exchange),
+            "a bound ticket redeems on origin match even when the node allow-list is empty"
+        );
         assert!(!ticket_exchange_origin_ok(
             Some(bound),
             None,
