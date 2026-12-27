@@ -37,15 +37,19 @@ struct ChatScreen: View {
                 c.bg
                 // Drawer sits behind the scaled chat card and fills the screen,
                 // including the status-bar and home-indicator regions.
-                DrawerView(connections: connections, session: session,
-                           safeInsets: insets,
-                           onClose: { closeDrawer() },
-                           onOpenConnection: { closeDrawer(); onOpenConnection() },
-                           onOpenSettings: { closeDrawer(); onOpenSettings() },
-                           onOpenApps: { closeDrawer(); onOpenApps() })
-                    .frame(width: drawerW, height: size.height)
-                    .offset(x: drawerOpen ? 0 : -drawerW)
-                    .allowsHitTesting(drawerOpen)
+                if drawerOpen {
+                    DrawerView(connections: connections, session: session, state: chat.state,
+                               safeInsets: insets,
+                               onClose: { closeDrawer() },
+                               onOpenConnection: { closeDrawer(); onOpenConnection() },
+                               onOpenSettings: { closeDrawer(); onOpenSettings() },
+                               onOpenApps: { closeDrawer(); onOpenApps() },
+                               onOpenTask: { id in closeDrawer(); onOpenTask(id) },
+                               onLoadOlder: { chat.loadOlder() })
+                        .frame(width: drawerW, height: size.height)
+                        .accessibilityAction(.escape) { closeDrawer() }
+                        .transition(.move(edge: .leading))
+                }
                 chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top),
                            bottomInset: bottomInset,
                            leadingInset: insets.leading,
@@ -59,6 +63,7 @@ struct ChatScreen: View {
                     .scaleEffect(cardScale, anchor: .leading)
                     .offset(x: cardOffset)
                     .allowsHitTesting(!drawerOpen)
+                    .accessibilityHidden(drawerOpen)
                 if drawerOpen {
                     HStack(spacing: 0) {
                         Color.clear
@@ -128,7 +133,7 @@ struct ChatScreen: View {
     private func chatColumn(topInset: CGFloat, bottomInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             ChatHeader(nodeName: session.label, streamStatus: chat.state.streamStatus, stats: chat.state.stats,
-                       onOpenDrawer: { setDrawer(true) }, onOpenConnection: onOpenConnection)
+                       onOpenDrawer: { setDrawer(true) })
                 .id(session.generation)
             ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
                              streamStatus: chat.state.streamStatus,
@@ -190,7 +195,6 @@ private struct ChatHeader: View {
     let stats: SessionStats
     @State private var showUsage = false
     let onOpenDrawer: () -> Void
-    let onOpenConnection: () -> Void
 
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
@@ -200,14 +204,14 @@ private struct ChatHeader: View {
 
     private var en: Bool { locale == "en" }
     private var title: String { nodeName.isEmpty ? "Xgrass" : nodeName }
-    private var status: (text: String, color: Color) {
+    private var status: (symbol: String, color: Color, label: String) {
         switch streamStatus {
-        case "open": return (en ? "Connected" : "已连接", c.green)
-        case "connecting": return (en ? "Connecting" : "连接中", c.amber)
-        case "reconnecting": return (en ? "Reconnecting" : "重连中", c.amber)
-        case "unauthorized": return (en ? "Auth expired" : "鉴权失效", c.red)
-        case "forbidden": return (en ? "Access denied" : "权限不足", c.red)
-        default: return (en ? "Disconnected" : "已断开", c.caption)
+        case "open": return ("link", c.green, en ? "Connected" : "已连接")
+        case "connecting": return ("ellipsis.circle", c.amber, en ? "Connecting" : "连接中")
+        case "reconnecting": return ("arrow.triangle.2.circlepath", c.amber, en ? "Reconnecting" : "重连中")
+        case "unauthorized": return ("lock", c.red, en ? "Auth expired" : "鉴权失效")
+        case "forbidden": return ("nosign", c.red, en ? "Access denied" : "权限不足")
+        default: return ("wifi.slash", c.secondary, en ? "Disconnected" : "已断开")
         }
     }
 
@@ -217,7 +221,7 @@ private struct ChatHeader: View {
         HStack(spacing: UiSpace.md) {
             Button(action: onOpenDrawer) {
                 Image(systemName: "sidebar.left")
-                    .font(.system(size: 20, weight: .medium))
+                    .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(c.text)
                     .frame(width: UiMetrics.touchTarget, height: UiMetrics.touchTarget)
                     .contentShape(Rectangle())
@@ -225,33 +229,22 @@ private struct ChatHeader: View {
             .accessibilityLabel(en ? "Menu" : "菜单")
             .frame(width: sideWidth, alignment: .leading)
 
-            Button(action: onOpenConnection) {
-                VStack(spacing: UiSpace.xxs) {
-                    HStack(spacing: UiSpace.xs) {
-                        Text(title)
-                            .font(.system(size: min(titleSize * scale, 28), weight: .semibold))
-                            .foregroundStyle(c.text)
-                            .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(c.secondary)
-                    }
-                    HStack(spacing: UiSpace.xs) {
-                        Circle().fill(status.color).frame(width: 6, height: 6)
-                        Text(status.text)
-                            .font(.system(size: min(detailSize * scale, 18)))
-                            .foregroundStyle(c.secondary)
-                            .minimumScaleFactor(0.8)
-                    }
-                }
-                .lineLimit(1)
-                .frame(minWidth: UiMetrics.touchTarget, minHeight: UiMetrics.touchTarget)
-                .contentShape(Rectangle())
+            HStack(spacing: UiSpace.sm) {
+                Image(systemName: status.symbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(status.color)
+                    .frame(width: 21)
+                Text(title)
+                    .font(.system(size: min(titleSize * scale, 28), weight: .medium))
+                    .foregroundStyle(c.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .accessibilityLabel(title)
-            .accessibilityValue(status.text)
-            .accessibilityHint(en ? "Opens connection settings" : "打开连接与设备")
             .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+            .accessibilityValue(status.label)
+            .accessibilityAddTraits(.isHeader)
 
             ZStack {
                 if stats.hasData {
@@ -261,7 +254,7 @@ private struct ChatHeader: View {
                                 contextUsage(percent)
                             } else {
                                 Image(systemName: "chart.bar")
-                                    .font(.system(size: 19, weight: .medium))
+                                    .font(.system(size: 18, weight: .medium))
                                     .foregroundStyle(c.text)
                                     .frame(width: UiMetrics.touchTarget)
                             }
@@ -285,10 +278,10 @@ private struct ChatHeader: View {
 
     private func contextUsage(_ percent: Int) -> some View {
         HStack(spacing: UiSpace.sm) {
-            Circle().stroke(c.borderStrong, lineWidth: 2.5)
+            Circle().stroke(c.borderStrong, lineWidth: 2)
                 .overlay {
                     Circle().trim(from: 0, to: CGFloat(percent) / 100)
-                        .stroke(percent > 85 ? c.amber : c.blue, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .stroke(percent > 85 ? c.amber : c.blue, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
                 .frame(width: 15, height: 15)
@@ -453,11 +446,14 @@ struct PlanReviewPromptView: View {
 struct DrawerView: View {
     @ObservedObject var connections: ConnectionController
     let session: SessionInfo
+    let state: ChatState
     var safeInsets: EdgeInsets = EdgeInsets()
     var onClose: () -> Void
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
     var onOpenApps: () -> Void
+    var onOpenTask: (Int) -> Void
+    var onLoadOlder: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -477,12 +473,26 @@ struct DrawerView: View {
             .padding(.bottom, 18)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
                     DrawerNavRow(systemName: "wifi", title: en ? "Connection" : "连接与设备", action: onOpenConnection)
                     DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
+                    recentTasks
                 }
                 .padding(.horizontal, 10)
+                .padding(.bottom, UiSpace.huge)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .overlay(alignment: .bottom) {
+                LinearGradient(colors: [c.bg.opacity(0), c.bg], startPoint: .top, endPoint: .bottom)
+                    .overlay(alignment: .bottom) {
+                        LinearGradient(colors: [c.overlay.opacity(0), c.overlay.opacity(c.dark ? 0.2 : 0.09)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: UiSpace.lg)
+                    }
+                    .frame(height: UiSpace.huge)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
 
             HStack(spacing: 2) {
@@ -512,6 +522,63 @@ struct DrawerView: View {
         .padding(.leading, safeInsets.leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(c.bg)
+    }
+
+    @ViewBuilder
+    private var recentTasks: some View {
+        let tasks = state.recentTasks
+        let canLoadOlder = state.hasMore && state.beforeSeq != nil
+        Text(en ? "Recent tasks" : "最近任务")
+            .font(.system(size: 13 * scale, weight: .medium))
+            .foregroundStyle(c.secondary)
+            .padding(.horizontal, UiSpace.lg)
+            .padding(.top, UiSpace.xxl)
+            .padding(.bottom, UiSpace.sm)
+            .accessibilityAddTraits(.isHeader)
+
+        ForEach(tasks) { task in
+            Button { onOpenTask(task.taskId) } label: {
+                VStack(alignment: .leading, spacing: UiSpace.xs) {
+                    Text(task.task.isEmpty ? (en ? "Task #\(task.taskId)" : "任务 #\(task.taskId)") : task.task)
+                        .font(.system(size: 15 * scale))
+                        .foregroundStyle(c.text)
+                        .lineLimit(1)
+                    HStack(spacing: UiSpace.sm) {
+                        Circle().fill(statusColor(task.status, c)).frame(width: 6, height: 6)
+                        Text(statusLabel(task.status, locale: locale)).fixedSize()
+                        Text("#\(task.taskId)").monospacedDigit()
+                        if !task.subAgentName.isEmpty { Text("· \(task.subAgentName)") }
+                    }
+                    .font(.system(size: 12 * scale))
+                    .foregroundStyle(c.secondary)
+                    .lineLimit(1)
+                }
+                .padding(.horizontal, UiSpace.lg)
+                .padding(.vertical, UiSpace.md)
+                .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+
+        if state.loadingOlder || state.loadingHistory {
+            ProgressView().frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
+        } else if canLoadOlder {
+            Button(action: onLoadOlder) {
+                Text(en ? "Load earlier history" : "加载更早的记录")
+                    .font(.system(size: 14 * scale))
+                    .foregroundStyle(c.blueStrong)
+                    .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else if tasks.isEmpty {
+            Text(en ? "No tasks yet" : "暂无任务")
+                .font(.system(size: 14 * scale))
+                .foregroundStyle(c.secondary)
+                .padding(.horizontal, UiSpace.lg)
+                .padding(.vertical, UiSpace.md)
+        }
     }
 
     private var drawerAvatar: some View {

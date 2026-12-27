@@ -236,6 +236,26 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(footers[report.id]?.text.contains("凡人修仙传"), true)
     }
 
+    func testRecentTasksShowNewestFirstAndMergePagedReports() {
+        let state = ChatState(entries: [
+            .assistant(AssistantEntry(id: "cards", timestamp: 1, taskCards: [
+                TaskCard(taskId: 12, task: "Newest", status: "running"),
+                TaskCard(taskId: 8, subAgentName: "writer", task: "Draft", status: "pending"),
+                TaskCard(taskId: 0)
+            ])),
+            .assistant(AssistantEntry(id: "reports", timestamp: 2, taskReports: [
+                TaskReportCard(taskId: 10, title: "Only report", status: "failed"),
+                TaskReportCard(taskId: 8, status: "completed")
+            ]))
+        ])
+        let tasks = state.recentTasks
+        XCTAssertEqual(tasks.map(\.taskId), [12, 10, 8])
+        XCTAssertEqual(tasks.map(\.task), ["Newest", "Only report", "Draft"])
+        XCTAssertEqual(tasks.map(\.status), ["running", "failed", "completed"])
+        XCTAssertEqual(tasks.last?.subAgentName, "writer")
+        XCTAssertTrue(ChatState().recentTasks.isEmpty)
+    }
+
     func testHistoryTaskReportDoesNotRepeatSummaryAsMarkdownBody() {
         let raw: JSONValue = [
             "messages": .array([

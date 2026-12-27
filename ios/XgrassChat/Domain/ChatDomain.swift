@@ -194,6 +194,25 @@ struct ChatState: Equatable, Sendable {
         return result
     }
 
+    /// A paged transcript can contain a completion report without its original task card.
+    var recentTasks: [TaskCard] {
+        var tasks: [Int: TaskCard] = [:]
+        for entry in entries {
+            guard let assistant = entry.assistant else { continue }
+            for card in assistant.taskCards where card.taskId > 0 {
+                tasks[card.taskId] = card
+            }
+            for report in assistant.taskReports where report.taskId > 0 {
+                var card = tasks[report.taskId] ?? TaskCard(taskId: report.taskId)
+                if card.task.isEmpty { card.task = report.task.isEmpty ? report.title ?? "" : report.task }
+                if card.subAgentName.isEmpty { card.subAgentName = report.subAgentName }
+                card.status = report.status
+                tasks[report.taskId] = card
+            }
+        }
+        return tasks.values.sorted { $0.taskId > $1.taskId }
+    }
+
     var allTasks: [TaskCard] {
         var seen = Set<Int>()
         var result: [TaskCard] = []
