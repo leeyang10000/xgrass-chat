@@ -185,8 +185,8 @@ struct TaskDetailScreen: View {
                     Text(title).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.secondary)
                 }
                 if !summary.isEmpty {
-                    ChatMarkdownView(text: summary, defaultCollapseCode: settings.codeBlockCollapsed,
-                                     onPreviewFence: onPreviewFence)
+                    CollapsibleMarkdownView(text: summary, defaultCollapseCode: settings.codeBlockCollapsed,
+                                            onPreviewFence: onPreviewFence)
                 }
                 if !files.isEmpty {
                     PresentedFilesRow(files: files, onOpenPreview: onOpenPreview)

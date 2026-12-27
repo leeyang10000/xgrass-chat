@@ -996,8 +996,8 @@ struct TaskReportCardView: View {
                             .foregroundStyle(c.text)
                     }
                     if !summary.isEmpty {
-                        ChatMarkdownView(text: report.summary, defaultCollapseCode: codeCollapsed,
-                                         onPreviewFence: onPreviewFence)
+                        CollapsibleMarkdownView(text: report.summary, defaultCollapseCode: codeCollapsed,
+                                                onPreviewFence: onPreviewFence)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1075,7 +1075,8 @@ struct WorkerSummaryCardView: View {
                 }
             }
             if !worker.summary.isEmpty {
-                ChatMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
+                CollapsibleMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed,
+                                        onPreviewFence: onPreviewFence)
             }
             if !worker.files.isEmpty {
                 PresentedFilesRow(files: worker.files, onOpenPreview: onOpenPreview)

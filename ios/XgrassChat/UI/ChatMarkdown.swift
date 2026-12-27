@@ -213,10 +213,12 @@ struct ChatMarkdownView: View {
 }
 
 /// Collapsed fences keep a 4-line peek and fade from the third line, matching
-/// Tauri `.block[data-code-collapsed]`.
+/// Tauri `.block[data-code-collapsed]`. Task summaries reuse the same peek.
 enum CodeBlockChrome {
     static let collapsedVisibleLines = 4
     static let fadeAfterLines = 2
+    /// A single wrapped paragraph with no newlines still counts as long.
+    static let collapsibleCharacterCount = 160
 
     static func lineCount(_ code: String) -> Int {
         max(1, code.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count)
@@ -224,6 +226,93 @@ enum CodeBlockChrome {
 
     static func showsCollapsedFade(_ code: String) -> Bool {
         lineCount(code) > fadeAfterLines
+    }
+
+    static func isCollapsible(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return lineCount(trimmed) > collapsedVisibleLines || trimmed.count > collapsibleCharacterCount
+    }
+
+    static func peekHeight(fontSize: CGFloat, lineSpacing: CGFloat) -> CGFloat {
+        let lineHeight = UIFont.systemFont(ofSize: fontSize).lineHeight
+        return CGFloat(collapsedVisibleLines) * (lineHeight + lineSpacing)
+    }
+
+    static func fadeHeight(fontSize: CGFloat) -> CGFloat {
+        16 + CGFloat(fadeAfterLines) * (fontSize * 1.58)
+    }
+}
+
+/// Task / worker summaries: same 4-line peek, bottom fade, and 展开/折叠
+/// chrome as fenced code. Short copy stays fully visible with no toggle.
+struct CollapsibleMarkdownView: View {
+    let text: String
+    var defaultCollapseCode: Bool = true
+    var compact: Bool = false
+    var onPreviewFence: ((String, String) -> Void)? = nil
+    @State private var collapsed: Bool
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    init(text: String, defaultCollapseCode: Bool = true, compact: Bool = false,
+         onPreviewFence: ((String, String) -> Void)? = nil, defaultCollapsed: Bool = true) {
+        self.text = text
+        self.defaultCollapseCode = defaultCollapseCode
+        self.compact = compact
+        self.onPreviewFence = onPreviewFence
+        self._collapsed = State(initialValue: defaultCollapsed)
+    }
+
+    var body: some View {
+        let collapsible = CodeBlockChrome.isCollapsible(text)
+        let isCollapsed = collapsible && collapsed
+        let fontSize = (compact ? 13 : 16) * scale
+        VStack(alignment: .leading, spacing: 0) {
+            if collapsible {
+                HStack {
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { collapsed.toggle() }
+                    } label: {
+                        Text(collapsed
+                             ? (locale == "en" ? "Expand" : "展开")
+                             : (locale == "en" ? "Collapse" : "折叠"))
+                            .font(.system(size: 11 * scale, weight: .medium))
+                            .foregroundStyle(c.secondary)
+                            .frame(minHeight: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(collapsed
+                                        ? (locale == "en" ? "Expand summary" : "展开总结")
+                                        : (locale == "en" ? "Collapse summary" : "折叠总结"))
+                }
+            }
+            ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
+                             compact: compact, onPreviewFence: onPreviewFence)
+                .frame(maxHeight: isCollapsed
+                       ? CodeBlockChrome.peekHeight(fontSize: fontSize, lineSpacing: compact ? 2 : 4)
+                       : nil,
+                       alignment: .top)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    if isCollapsed && (CodeBlockChrome.showsCollapsedFade(text)
+                                       || text.count > CodeBlockChrome.collapsibleCharacterCount) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: c.surface.opacity(0), location: 0),
+                                .init(color: c.surface.opacity(0.72), location: 0.45),
+                                .init(color: c.surface, location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: CodeBlockChrome.fadeHeight(fontSize: fontSize))
+                        .allowsHitTesting(false)
+                    }
+                }
+        }
     }
 }
 
