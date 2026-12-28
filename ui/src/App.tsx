@@ -2850,6 +2850,68 @@ export default function App() {
     ? [connection.label, sourceText, connection.origin].filter(Boolean).join(" · ")
     : disconnectedLabel;
 
+  const chromeActions = (
+    <>
+      <button
+        type="button"
+        className="connection-trigger"
+        title={triggerTitle}
+        aria-label={locale === "en" ? "Node and account" : "连接节点与账号"}
+        aria-haspopup="dialog"
+        aria-expanded={connectionsOpen}
+        onClick={() => setConnectionsOpen(true)}
+      >
+        <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
+        <span className="connection-trigger-label">{triggerLabel}</span>
+      </button>
+      {capabilities.apps && capabilities.remoteApps !== false ? (
+        <button
+          type="button"
+          className="settings-trigger"
+          aria-label={t("apps.launchpad")}
+          title={t("apps.launchpad")}
+          aria-haspopup="dialog"
+          aria-expanded={launchpadOpen}
+          onClick={() => {
+            setAppsActionError(null);
+            setLaunchpadOpen(true);
+            void reloadApps();
+          }}
+        >
+          <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
+        </button>
+      ) : null}
+      {capabilities.apps && capabilities.remoteApps !== false ? (
+        <button
+          type="button"
+          className="settings-trigger"
+          aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+          title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+          aria-pressed={appPlatform.open.length > 0 ? appPaneVisible : undefined}
+          disabled={appPlatform.open.length === 0}
+          onClick={() => setAppPaneVisible((value) => !value)}
+        >
+          {appPaneVisible ? (
+            <PanelRightClose size={15} strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <PanelRight size={15} strokeWidth={1.5} aria-hidden="true" />
+          )}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="settings-trigger"
+        aria-label={t("app.settings")}
+        title={t("app.settings")}
+        aria-haspopup="dialog"
+        aria-expanded={settingsOpen}
+        onClick={() => openSettings("appearance")}
+      >
+        <Settings size={15} strokeWidth={1.5} aria-hidden="true" />
+      </button>
+    </>
+  );
+
   return (
     <TranscriptPreferencesProvider
       value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
@@ -2889,65 +2951,7 @@ export default function App() {
         </div>
         <div className="topbar-drag" {...dragRegion} />
         <div className="topbar-actions">
-          <button
-            type="button"
-            className="connection-trigger"
-            title={triggerTitle}
-            aria-label={locale === "en" ? "Node and account" : "连接节点与账号"}
-            aria-haspopup="dialog"
-            aria-expanded={connectionsOpen}
-            onClick={() => setConnectionsOpen(true)}
-          >
-            <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
-            <span className="connection-trigger-label">
-              {triggerLabel}
-            </span>
-          </button>
-          {capabilities.apps && capabilities.remoteApps !== false ? (
-          <button
-            type="button"
-            className="settings-trigger"
-            aria-label={t("apps.launchpad")}
-            title={t("apps.launchpad")}
-            aria-haspopup="dialog"
-            aria-expanded={launchpadOpen}
-            onClick={() => {
-              setAppsActionError(null);
-              setLaunchpadOpen(true);
-              void reloadApps();
-            }}
-          >
-            <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
-          </button>
-          ) : null}
-          {capabilities.apps && capabilities.remoteApps !== false ? (
-          <button
-            type="button"
-            className="settings-trigger"
-            aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
-            title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
-            aria-pressed={appPlatform.open.length > 0 ? appPaneVisible : undefined}
-            disabled={appPlatform.open.length === 0}
-            onClick={() => setAppPaneVisible((value) => !value)}
-          >
-            {appPaneVisible ? (
-              <PanelRightClose size={15} strokeWidth={1.5} aria-hidden="true" />
-            ) : (
-              <PanelRight size={15} strokeWidth={1.5} aria-hidden="true" />
-            )}
-          </button>
-          ) : null}
-          <button
-            type="button"
-            className="settings-trigger"
-            aria-label={t("app.settings")}
-            title={t("app.settings")}
-            aria-haspopup="dialog"
-            aria-expanded={settingsOpen}
-            onClick={() => openSettings("appearance")}
-          >
-            <Settings size={15} strokeWidth={1.5} aria-hidden="true" />
-          </button>
+          {taskSidebarOpen ? null : chromeActions}
           {transport.isTauri ? <WindowControls /> : null}
         </div>
       </header>
@@ -2960,6 +2964,7 @@ export default function App() {
             tasks={sessionTasks}
             selectedId={taskPreviewId}
             onOpen={setTaskPreviewId}
+            chrome={chromeActions}
           />
         ) : null}
         <div className="chat-pane">

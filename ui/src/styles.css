@@ -9054,6 +9054,30 @@ html.tauri .attachment-preview-overlay {
   line-height: 1.45;
 }
 
+.task-sidebar-chrome {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 6px 8px;
+  border-top: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 45%, transparent);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.task-sidebar-chrome .connection-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  justify-content: flex-start;
+}
+
+.task-sidebar-chrome .settings-trigger {
+  flex: none;
+}
+
 .chat-pane {
   background: var(--chat-canvas);
   position: relative;

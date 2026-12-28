@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ListChecks, Search } from "lucide-react";
 import type { TaskCard } from "../types";
 import { formatDateTime, formatExactDateTime } from "../format";
@@ -16,10 +16,12 @@ export function TaskSidebar({
   tasks,
   selectedId,
   onOpen,
+  chrome,
 }: {
   tasks: TaskCard[];
   selectedId?: number | null;
   onOpen: (taskId: number) => void;
+  chrome?: ReactNode;
 }) {
   const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
@@ -116,6 +118,9 @@ export function TaskSidebar({
           })}
         </ul>
       )}
+      {chrome ? (
+        <div className="task-sidebar-chrome">{chrome}</div>
+      ) : null}
     </aside>
   );
 }
