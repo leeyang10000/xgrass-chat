@@ -33,6 +33,11 @@ sha2.workspace = true
 encoding_rs.workspace = true
 zstd.workspace = true
 ignore = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
+quick-xml = "0.31"
+calamine = "0.26"
 # Optional; compiled only with `--features browser-webrtc` on the Linux image.
 gstreamer = { version = "0.23", optional = true }
 gstreamer-app = { version = "0.23", optional = true }
@@ -50,6 +55,9 @@ browser-webrtc = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-webrtc", 
 name = "build_kb_synonyms"
 path = "examples/build_kb_synonyms.rs"
 required-features = ["kb-synonyms-generator"]
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true

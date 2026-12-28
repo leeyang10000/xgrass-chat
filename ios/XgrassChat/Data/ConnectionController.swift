@@ -262,21 +262,42 @@ final class ConnectionController: ObservableObject {
                 if connectingKeyId == nil, lanPrompt == nil { connectingText = nil }
             }
         }
-        if await restoreLastLocalConnection(generation: gen) { return }
-        guard account != nil else { return }
-        if store.lastConnection?.source == "lan" { return }
-        keysLoading = true
-        do {
+        let keysTask: Task<[ClaimedKey], Error>? = account == nil ? nil : Task {
             let api = try makeServerAPI()
-            let keys = try await api.listKeys()
+            return try await api.listKeys()
+        }
+        if let keysTask {
+            keysLoading = true
+            Task {
+                do {
+                    let keys = try await keysTask.value
+                    guard gen == restoreGeneration else { return }
+                    claimedKeys = keys
+                    keysLoading = false
+                    keysError = nil
+                } catch {
+                    // The awaited restore path below reports the same failure.
+                }
+            }
+        }
+        let localConnected = await restoreLastLocalConnection(generation: gen)
+        guard gen == restoreGeneration else { return }
+        guard account != nil else { return }
+        if store.lastConnection?.source == "lan", localConnected { return }
+        do {
+            let keys = try await keysTask?.value ?? []
             guard gen == restoreGeneration else { return }
             claimedKeys = keys
             keysLoading = false
+            keysError = nil
             await refreshDevices()
             guard gen == restoreGeneration else { return }
-            await decideAndAutoConnect(generation: gen)
+            if nodeManager.current == nil {
+                await decideAndAutoConnect(generation: gen)
+            }
         } catch let error as ServerError {
             guard gen == restoreGeneration else { return }
+            keysLoading = false
             keysError = error.message
             lastError = error.status == 401 ? "登录已过期，请重新登录" : error.message
             if error.status == 401 {
@@ -286,6 +307,7 @@ final class ConnectionController: ObservableObject {
             }
         } catch {
             guard gen == restoreGeneration else { return }
+            keysLoading = false
             keysError = error.localizedDescription
             lastError = error.localizedDescription
         }

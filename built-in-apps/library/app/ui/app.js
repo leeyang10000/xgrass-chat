@@ -170,6 +170,10 @@
   var lookSeq = 0;
   var lastStacked = null;
   var downloading = false;
+  var SOURCE_MAX_CHARS = 40000;
+  var lookSession = null;
+  var inspectorSession = null;
+  var inspectorMode = { id: null, mode: "preview", html: null };
 
   /* ---------------------------------------------------------- transport -- */
 
@@ -917,6 +921,8 @@
     if (!state.inspectorOpen) return;
     window.clearTimeout(inspectTimer);
     previewSeq += 1;
+    disposeInspectorPreview();
+    inspectorMode = { id: null, mode: "preview", html: null };
     state.inspectorOpen = false;
     state.inspectedId = null;
     state.preview = null;
@@ -945,6 +951,7 @@
       if (seq !== previewSeq) return;
       state.preview = data;
       state.previewState = "ready";
+      if (inspectorMode.id === id) inspectorMode.html = null;
       if (state.frameFromList) renderInspectorBody();
       else renderInspectorFrame();
     }).catch(function (error) {
@@ -984,6 +991,7 @@
     var hadFocus = node.contains(document.activeElement);
     var meta = inspectorMeta();
     state.frameFromList = Boolean(meta) && !(state.preview && state.preview.id === state.inspectedId);
+    disposeInspectorPreview();
     clear(node);
     node.setAttribute("aria-label", t("inspectorLabel"));
     var kind = meta ? (meta.kind === "metadata" ? "other" : meta.kind) : "other";
@@ -1013,29 +1021,456 @@
     list.appendChild(el("dd", { className: mono ? "mono" : null, text: String(value) }));
   }
 
-  function previewBlock(data) {
-    var block = el("div", { className: "pv" });
-    function note(key) {
-      block.appendChild(el("p", { className: "note", text: t(key) }));
+  /* --------------------------------------------------------- previews -- */
+
+  function teardownFrame(frame) {
+    if (!frame) return;
+    try { frame.src = "about:blank"; } catch (error) { /* ignore */ }
+    try { frame.removeAttribute("srcdoc"); } catch (error) { /* ignore */ }
+  }
+
+  function createPreviewSession() {
+    var session = {
+      cancelled: false,
+      frame: null,
+      urls: Lib.createBlobUrls(),
+      dispose: function () {
+        session.cancelled = true;
+        if (session.frame) {
+          var frame = session.frame;
+          session.frame = null;
+          teardownFrame(frame);
+        }
+        session.urls.revokeAll();
+      },
+    };
+    return session;
+  }
+
+  function disposeInspectorPreview() {
+    if (!inspectorSession) return;
+    var session = inspectorSession;
+    inspectorSession = null;
+    session.dispose();
+  }
+
+  function disposeLookPreview() {
+    if (!lookSession) return;
+    var session = lookSession;
+    lookSession = null;
+    session.dispose();
+  }
+
+  function previewNote(parent, key, params) {
+    parent.appendChild(el("p", { className: "note", text: t(key, params) }));
+  }
+
+  function fetchArtifactDownload(id) {
+    return api("GET", "/artifacts/" + encodeURIComponent(id) + "/download").then(function (data) {
+      if (!data || typeof data.base64 !== "string") throw new Error("Invalid download response");
+      return {
+        bytes: Lib.decodeBase64ToBytes(data.base64),
+        mime: data.mime || "application/octet-stream",
+        filename: data.filename || "",
+      };
+    });
+  }
+
+  function previewIssueText(data) {
+    if (!data) return t("metadataOnly");
+    if (data.kind === "archive" && data.error === "encrypted") return t("archiveEncryptedError");
+    if (data.error) return t("previewUnreadable", { message: String(data.error) });
+    return t(Lib.previewStatusTextKey(data.status) || "metadataOnly");
+  }
+
+  function previewGlyph(kind) {
+    if (kind === "docx") return "document";
+    if (kind === "xlsx") return "sheet";
+    if (kind === "pptx") return "slide";
+    if (kind === "image" || kind === "text" || kind === "pdf") return kind;
+    return "other";
+  }
+
+  function previewModeToggle(mode, onChange) {
+    function button(value, key) {
+      return el("button", {
+        type: "button",
+        className: "pv-mode",
+        "aria-pressed": mode === value ? "true" : "false",
+        text: t(key),
+        onClick: function () {
+          if (mode !== value) onChange(value);
+        },
+      });
     }
+    return el("div", { className: "pv-modes", role: "group", "aria-label": t("modeLabel") }, [
+      button("preview", "modePreview"),
+      button("source", "modeSource"),
+    ]);
+  }
+
+  function mountHtmlPreview(block, data, session, opts) {
+    var host = el("div", { className: "pv-asset" });
+    block.appendChild(host);
+    var toolbar = null;
+    function paint(text) {
+      clear(host);
+      var mode = opts.htmlMode === "source" ? "source" : "preview";
+      var bar = el("div", { className: "pv-toolbar" }, [
+        previewModeToggle(mode, function (next) {
+          if (opts.onHtmlMode) opts.onHtmlMode(next);
+        }),
+      ]);
+      if (toolbar) toolbar.remove();
+      toolbar = bar;
+      block.insertBefore(bar, host);
+      if (mode === "source") {
+        var source = String(text || "");
+        var cut = source.length > SOURCE_MAX_CHARS;
+        if (cut) source = source.slice(0, SOURCE_MAX_CHARS);
+        if (cut) previewNote(host, "truncated");
+        host.appendChild(el("pre", {
+          className: "pv-text pv-source",
+          tabindex: "0",
+          "aria-label": t("modeSource"),
+          text: source,
+        }));
+      } else {
+        var frame = el("iframe", {
+          className: "pv-frame pv-html-frame",
+          sandbox: "allow-scripts",
+          title: data.filename || t("previewTitle"),
+        });
+        session.frame = frame;
+        frame.srcdoc = Lib.withStorageShim(text || "");
+        host.appendChild(frame);
+      }
+    }
+    if (typeof opts.htmlText === "string") {
+      paint(opts.htmlText);
+      return;
+    }
+    host.appendChild(el("p", { className: "note", text: t("loadingAsset") }));
+    fetchArtifactDownload(data.id).then(function (asset) {
+      if (session.cancelled) return;
+      var text = new TextDecoder("utf-8").decode(asset.bytes);
+      if (opts.onHtmlLoaded) opts.onHtmlLoaded(text);
+      paint(text);
+    }).catch(function (error) {
+      if (session.cancelled) return;
+      clear(host);
+      previewNote(host, "assetFailed", { message: Lib.errorMessage(error) });
+    });
+  }
+
+  function mountMediaPreview(block, data, session) {
+    var host = el("div", { className: "pv-asset" });
+    block.appendChild(host);
+    host.appendChild(el("p", { className: "note", text: t("loadingAsset") }));
+    fetchArtifactDownload(data.id).then(function (asset) {
+      if (session.cancelled) return;
+      clear(host);
+      var mime = data.mime || asset.mime || "application/octet-stream";
+      var url = session.urls.create(asset.bytes, mime);
+      var node;
+      if (data.kind === "video") {
+        node = el("video", {
+          className: "pv-media pv-video",
+          controls: true,
+          preload: "metadata",
+          playsinline: true,
+          src: url,
+        });
+      } else {
+        node = el("audio", {
+          className: "pv-media pv-audio",
+          controls: true,
+          preload: "metadata",
+          src: url,
+        });
+      }
+      node.addEventListener("error", function () {
+        if (session.cancelled) return;
+        clear(host);
+        previewNote(host, "mediaUnsupported");
+      });
+      host.appendChild(node);
+    }).catch(function (error) {
+      if (session.cancelled) return;
+      clear(host);
+      previewNote(host, "assetFailed", { message: Lib.errorMessage(error) });
+    });
+  }
+
+  function mountPdfPreview(block, data, session) {
+    var host = el("div", { className: "pv-asset" });
+    block.appendChild(host);
+    host.appendChild(el("p", { className: "note", text: t("loadingAsset") }));
+    fetchArtifactDownload(data.id).then(function (asset) {
+      if (session.cancelled) return;
+      clear(host);
+      if (!Lib.isPdfMagic(asset.bytes)) {
+        previewNote(host, "unsupported");
+        return;
+      }
+      // Chromium's PDF viewer needs an unsandboxed frame; magic-byte sniff
+      // keeps a forged HTML document from loading under application/pdf.
+      var url = session.urls.create(asset.bytes, "application/pdf");
+      var frame = el("iframe", {
+        className: "pv-frame pv-pdf-frame",
+        title: data.filename || t("previewTitle"),
+        src: url,
+      });
+      session.frame = frame;
+      host.appendChild(frame);
+    }).catch(function (error) {
+      if (session.cancelled) return;
+      clear(host);
+      previewNote(host, "assetFailed", { message: Lib.errorMessage(error) });
+    });
+  }
+
+  function renderSpreadsheet(block, data) {
+    var sheets = Array.isArray(data.sheets) ? data.sheets : [];
+    if (sheets.length === 0) {
+      previewNote(block, "workbookEmpty");
+      return;
+    }
+    var active = 0;
+    var tabs = null;
+    var tableHost = el("div", { className: "pv-table-host" });
+
+    function paint() {
+      var sheet = sheets[Math.min(active, sheets.length - 1)] || {};
+      if (tabs) {
+        Array.prototype.slice.call(tabs.querySelectorAll(".pv-tab")).forEach(function (button, index) {
+          var selected = index === active;
+          button.setAttribute("aria-selected", selected ? "true" : "false");
+          button.setAttribute("tabindex", selected ? "0" : "-1");
+        });
+      }
+      clear(tableHost);
+      var rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+      if (rows.length === 0) {
+        previewNote(tableHost, "sheetEmpty");
+      } else {
+        var tbody = el("tbody");
+        rows.forEach(function (cells) {
+          var tr = el("tr");
+          (Array.isArray(cells) ? cells : []).forEach(function (cell) {
+            var text = cell === null || cell === undefined ? "" : String(cell);
+            tr.appendChild(el("td", { text: text, title: text || null }));
+          });
+          tbody.appendChild(tr);
+        });
+        var table = el("table", { className: "pv-table", "aria-label": t("previewTitle") }, [tbody]);
+        tableHost.appendChild(el("div", { className: "pv-table-scroll" }, [table]));
+      }
+      var notes = [];
+      if (sheet.rowsTruncated) notes.push(t("sheetCapped", { rows: Lib.SHEET_MAX_ROWS }));
+      if (sheet.columnsTruncated) notes.push(t("sheetColsCapped", { cols: Lib.SHEET_MAX_COLUMNS }));
+      if (notes.length) tableHost.appendChild(el("div", { className: "pv-meta", text: notes.join(" \u00b7 ") }));
+    }
+
+    function selectSheet(index) {
+      if (index === active) return;
+      active = index;
+      paint();
+    }
+
+    if (sheets.length > 1) {
+      tabs = el("div", { className: "pv-tabs", role: "tablist", "aria-label": t("sheetTabsLabel") });
+      sheets.forEach(function (sheet, index) {
+        var name = sheet && sheet.name ? String(sheet.name) : t("sheetFallbackName", { n: index + 1 });
+        tabs.appendChild(el("button", {
+          type: "button",
+          className: "pv-tab",
+          role: "tab",
+          "aria-selected": index === active ? "true" : "false",
+          tabindex: index === active ? "0" : "-1",
+          text: name,
+          onClick: function () { selectSheet(index); },
+        }));
+      });
+      tabs.addEventListener("keydown", function (event) {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+        event.preventDefault();
+        var next = active;
+        if (event.key === "ArrowRight") next = Lib.cycleIndex(active, 1, sheets.length);
+        else if (event.key === "ArrowLeft") next = Lib.cycleIndex(active, -1, sheets.length);
+        else if (event.key === "Home") next = 0;
+        else if (event.key === "End") next = sheets.length - 1;
+        if (next < 0) return;
+        selectSheet(next);
+        var buttons = tabs.querySelectorAll(".pv-tab");
+        if (buttons[next]) buttons[next].focus();
+      });
+      block.appendChild(tabs);
+    }
+    block.appendChild(tableHost);
+    paint();
+  }
+
+  function renderSlides(block, data) {
+    var slides = Array.isArray(data.slides) ? data.slides : [];
+    if (slides.length === 0) {
+      previewNote(block, "slidesEmpty");
+      return;
+    }
+    var list = el("div", { className: "pv-slides" });
+    slides.forEach(function (slide, index) {
+      var number = slide && slide.index ? slide.index : index + 1;
+      var section = el("section", { className: "pv-slide" });
+      section.appendChild(el("header", { className: "pv-slide-head", text: t("slideLabel", { slide: number }) }));
+      var lines = Array.isArray(slide && slide.lines) ? slide.lines : [];
+      if (lines.length > 0) {
+        var textBox = el("div", { className: "pv-slide-text" });
+        lines.forEach(function (line) { textBox.appendChild(el("p", { text: String(line) })); });
+        section.appendChild(textBox);
+      } else {
+        section.appendChild(el("div", { className: "pv-slide-empty", text: t("slideNoText") }));
+      }
+      var images = Array.isArray(slide && slide.images) ? slide.images : [];
+      var imageBox = el("div", { className: "pv-slide-images" });
+      images.forEach(function (src) {
+        if (typeof src !== "string" || src.indexOf("data:image/") !== 0) return;
+        imageBox.appendChild(el("img", { alt: "", loading: "lazy", src: src }));
+      });
+      if (imageBox.childNodes.length > 0) section.appendChild(imageBox);
+      list.appendChild(section);
+    });
+    block.appendChild(list);
+    if (data.truncated || slides.length >= Lib.SLIDES_MAX) {
+      block.appendChild(el("p", { className: "pv-meta", text: t("slidesCapped", { shown: Lib.SLIDES_MAX }) }));
+    }
+  }
+
+  function renderArchive(block, data) {
+    var archive = data && typeof data === "object" ? data : null;
+    if (!archive) {
+      previewNote(block, "previewUnreadable", { message: t("unsupported") });
+      return;
+    }
+    var entries = Array.isArray(archive.entries) ? archive.entries : [];
+    if (entries.length === 0) {
+      var emptyWrap = el("div", { className: "pv-archive" });
+      previewNote(emptyWrap, "archiveEmpty");
+      block.appendChild(emptyWrap);
+      return;
+    }
+    var wrap = el("div", { className: "pv-archive" });
+    var tbody = el("tbody");
+    entries.forEach(function (entry) {
+      var name = entry && entry.name !== undefined ? String(entry.name) : "";
+      var directory = Boolean(entry && entry.directory);
+      var symlink = Boolean(entry && entry.symlink);
+      var unsafe = Boolean(entry && entry.unsafe);
+      var iconName = directory ? "folder" : (symlink ? "link" : "file");
+      var nameCell = el("td", { className: "pv-archive-name-cell" });
+      var nameWrap = el("div", { className: "pv-archive-name-wrap" });
+      var label = el("span", { className: "pv-archive-name", title: name });
+      label.appendChild(el("span", { className: "pv-archive-ic", "aria-hidden": "true" }, [ic(iconName)]));
+      label.appendChild(el("span", { className: "pv-archive-label", text: name }));
+      nameWrap.appendChild(label);
+      if (unsafe) {
+        nameWrap.appendChild(el("span", {
+          className: "pv-archive-warn",
+          title: t("archiveUnsafe"),
+          "aria-label": t("archiveUnsafe"),
+          text: "!",
+        }));
+      }
+      nameCell.appendChild(nameWrap);
+      var size = directory ? "\u2014" : Lib.formatBytes(entry ? entry.size : 0);
+      tbody.appendChild(el("tr", { "data-unsafe": unsafe ? "true" : null }, [
+        nameCell,
+        el("td", { className: "pv-archive-size", text: size }),
+      ]));
+    });
+    var table = el("table", { className: "pv-archive-table", "aria-label": t("archiveListLabel") }, [
+      el("thead", {}, [el("tr", {}, [
+        el("th", { text: t("archiveName") }),
+        el("th", { className: "pv-archive-size", text: t("archiveSize") }),
+      ])]),
+      tbody,
+    ]);
+    wrap.appendChild(el("div", { className: "pv-archive-scroll" }, [table]));
+    var foot = el("div", { className: "pv-archive-foot" });
+    foot.appendChild(el("span", { text: t("archiveCount", { count: entries.length }) }));
+    if (archive.truncated) foot.appendChild(el("span", { text: t("archiveTruncated", { count: Lib.ARCHIVE_MAX_ENTRIES }) }));
+    if (archive.encrypted) foot.appendChild(el("span", { text: t("archiveEncrypted") }));
+    wrap.appendChild(foot);
+    block.appendChild(wrap);
+  }
+
+  function previewBlock(data, session, opts) {
+    opts = opts || {};
+    var block = el("div", { className: "pv", "data-kind": data.kind || "metadata" });
     if (data.status === "missing" || data.status === "too_large" || data.status === "unsupported") {
-      note(Lib.previewStatusTextKey(data.status));
-    } else if (data.kind === "text") {
-      if (data.truncated) note("truncated");
+      block.appendChild(el("p", { className: "note", text: previewIssueText(data) }));
+      return block;
+    }
+    if (data.kind === "text") {
+      if (data.truncated) previewNote(block, "truncated");
       block.appendChild(el("pre", { className: "pv-text", tabindex: "0", "aria-label": t("previewTitle"), text: data.text || "" }));
-    } else if (data.kind === "image" && Lib.isAllowedImageMime(data.mime) && typeof data.base64 === "string" && BASE64_RE.test(data.base64)) {
+      return block;
+    }
+    if (data.kind === "image" && Lib.isAllowedImageMime(data.mime) && typeof data.base64 === "string" && BASE64_RE.test(data.base64)) {
       block.appendChild(el("img", { className: "pv-image", alt: data.filename || t("imagePreview"), src: "data:" + data.mime + ";base64," + data.base64 }));
       if (data.width && data.height) block.appendChild(el("div", { className: "pv-meta", text: data.width + " \u00d7 " + data.height }));
-    } else {
-      note("metadataOnly");
+      return block;
     }
+    if (data.kind === "docx") {
+      if (typeof data.html === "string" && data.html) {
+        var docFrame = el("iframe", {
+          className: "pv-frame pv-docx-frame",
+          sandbox: "",
+          title: data.filename || t("previewTitle"),
+        });
+        session.frame = docFrame;
+        docFrame.srcdoc = data.html;
+        block.appendChild(docFrame);
+      } else {
+        previewNote(block, "previewUnreadable", { message: t("unsupported") });
+      }
+      return block;
+    }
+    if (data.kind === "xlsx") {
+      renderSpreadsheet(block, data);
+      return block;
+    }
+    if (data.kind === "pptx") {
+      renderSlides(block, data);
+      return block;
+    }
+    if (data.kind === "archive") {
+      renderArchive(block, data.archive);
+      return block;
+    }
+    if (data.kind === "html") {
+      mountHtmlPreview(block, data, session, opts);
+      return block;
+    }
+    if (data.kind === "audio" || data.kind === "video") {
+      mountMediaPreview(block, data, session);
+      return block;
+    }
+    if (data.kind === "pdf") {
+      mountPdfPreview(block, data, session);
+      return block;
+    }
+    previewNote(block, "metadataOnly");
     return block;
   }
 
   function renderInspectorBody() {
     var scroll = byId("insp-scroll");
     if (!scroll) return;
+    disposeInspectorPreview();
     clear(scroll);
+    if (inspectorMode.id !== state.inspectedId) {
+      inspectorMode = { id: state.inspectedId, mode: "preview", html: null };
+    }
     var meta = inspectorMeta();
     var data = state.preview && state.preview.id === state.inspectedId ? state.preview : null;
     if (!meta) {
@@ -1061,14 +1496,28 @@
     kvRow(list, t("fieldDelivered"), Lib.formatTime(meta.deliveredAt));
     scroll.appendChild(list);
 
-    var section = el("div", {}, [el("h3", { className: "sec-title", text: t("previewTitle") })]);
+    var section = el("div", { className: "pv-section" }, [el("h3", { className: "sec-title", text: t("previewTitle") })]);
     if (state.previewState === "error") {
       section.appendChild(el("p", { className: "note", "data-tone": "error", role: "alert", text: t("previewFailed", { message: state.previewError }) }));
       section.appendChild(el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { loadInspector(state.inspectedId); } }));
     } else if (!data) {
       section.appendChild(el("div", { className: "sk sk-block", role: "status", "aria-label": t("loadingPreview") }));
     } else {
-      section.appendChild(previewBlock(data));
+      var session = createPreviewSession();
+      inspectorSession = session;
+      var previewId = data.id;
+      section.appendChild(previewBlock(data, session, {
+        htmlText: inspectorMode.id === previewId ? inspectorMode.html : null,
+        htmlMode: inspectorMode.mode,
+        onHtmlLoaded: function (text) {
+          if (inspectorMode.id === previewId) inspectorMode.html = text;
+        },
+        onHtmlMode: function (mode) {
+          if (inspectorMode.id !== previewId) return;
+          inspectorMode.mode = mode;
+          renderInspectorBody();
+        },
+      }));
     }
     scroll.appendChild(section);
 
@@ -1330,6 +1779,7 @@
     var current = overlay;
     if (!current) return;
     overlay = null;
+    if (current.kind === "look") disposeLookPreview();
     var app = byId("app");
     app.inert = false;
     app.removeAttribute("aria-hidden");
@@ -1370,6 +1820,7 @@
 
   function relocalizeOverlay() {
     if (!overlay) return;
+    if (overlay.kind === "look") disposeLookPreview();
     clear(overlay.dialog);
     overlay.spec.render(overlay.dialog);
     overlay.dialog.setAttribute("aria-label", overlay.spec.label());
@@ -1387,13 +1838,19 @@
   function openQuickLook(id) {
     var target = id || state.inspectedId || state.activeId;
     if (!target) return;
-    look = { id: target, data: null, state: "loading", error: "" };
+    disposeLookPreview();
+    look = { id: target, data: null, state: "loading", error: "", viewMode: "preview", html: null };
     openOverlay({
       kind: "look",
       label: function () { return t("qlLabel"); },
       render: renderLookFrame,
       onKey: lookKeydown,
-      onClose: function () { look = null; lookUi = null; lookSeq += 1; },
+      onClose: function () {
+        disposeLookPreview();
+        look = null;
+        lookUi = null;
+        lookSeq += 1;
+      },
       restoreFocus: function () { focusActive(); },
       initialFocus: function () { if (lookUi) lookUi.close.focus(); },
     });
@@ -1433,7 +1890,10 @@
     if (index >= 0) lookUi.pos.setAttribute("aria-label", t("qlPosition", { n: index + 1, total: state.total }));
     lookUi.prev.disabled = index <= 0;
     lookUi.next.disabled = index < 0 || (index >= order.length - 1 && !state.hasMore);
+    disposeLookPreview();
     clear(lookUi.body);
+    lookUi.body.removeAttribute("data-kind");
+    lookUi.body.removeAttribute("data-view");
     if (look.state === "loading") {
       lookUi.body.appendChild(el("div", { className: "sk sk-block", role: "status", "aria-label": t("loadingPreview") }));
       var seq = lookSeq + 1;
@@ -1455,12 +1915,36 @@
         el("button", { type: "button", className: "btn", text: t("retry"), onClick: function () { look.state = "loading"; updateLook(); } })));
     } else if (look.data) {
       var data = look.data;
-      var inline = data.status !== "missing" && data.status !== "too_large" && data.status !== "unsupported" && (data.kind === "text" || data.kind === "image");
+      var inline = Lib.isInlinePreviewKind(data.kind) && data.status === "ok";
       if (inline) {
-        lookUi.body.appendChild(previewBlock(data));
+        var session = createPreviewSession();
+        lookSession = session;
+        var lookId = look.id;
+        lookUi.body.appendChild(previewBlock(data, session, {
+          htmlText: look.html,
+          htmlMode: look.viewMode,
+          onHtmlLoaded: function (text) {
+            if (look && look.id === lookId) look.html = text;
+          },
+          onHtmlMode: function (mode) {
+            if (!look || look.id !== lookId) return;
+            look.viewMode = mode;
+            updateLook();
+          },
+        }));
+        lookUi.body.setAttribute("data-kind", data.kind || "metadata");
+        if (data.kind === "html") {
+          lookUi.body.setAttribute("data-view", look.viewMode === "source" ? "source" : "preview");
+        }
       } else {
-        var key = Lib.previewStatusTextKey(data.status) || "metadataOnly";
-        lookUi.body.appendChild(stateBlock("empty", data.kind === "image" ? "image" : (data.kind === "metadata" ? "other" : data.kind) || "other", data.filename || data.path || "", t(key), null));
+        lookUi.body.setAttribute("data-kind", data.kind === "metadata" ? "other" : (data.kind || "other"));
+        lookUi.body.appendChild(stateBlock(
+          "empty",
+          previewGlyph(data.kind),
+          data.filename || data.path || "",
+          previewIssueText(data),
+          null
+        ));
       }
     }
     announce(meta ? t("qlPosition", { n: index + 1, total: state.total }) + " " + (meta.filename || "") : "");
@@ -1468,7 +1952,8 @@
 
   function setLook(id) {
     if (!look) return;
-    look = { id: id, data: null, state: "loading", error: "" };
+    disposeLookPreview();
+    look = { id: id, data: null, state: "loading", error: "", viewMode: "preview", html: null };
     setActive(id, { scroll: true });
     if (state.inspectorOpen) selectItem(id, { scroll: false });
     updateLook();
@@ -2164,7 +2649,11 @@
     });
     window.addEventListener("orientationchange", applyLayout);
     window.addEventListener("message", onMessage);
-    window.addEventListener("beforeunload", function () { state.focusStopped = true; });
+    window.addEventListener("beforeunload", function () {
+      state.focusStopped = true;
+      disposeInspectorPreview();
+      disposeLookPreview();
+    });
   }
 
   function applyHostView() {

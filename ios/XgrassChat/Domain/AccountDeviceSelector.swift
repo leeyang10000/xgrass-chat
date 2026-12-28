@@ -27,6 +27,19 @@ enum AccountDeviceSelector {
         return order.compactMap { byHarness[$0] }
     }
 
+    /// Match web `claimedKeyStatusCopy`: offline/disabled devices stay listed.
+    static func statusLabel(_ key: ClaimedKey) -> String {
+        let endpoint = key.relayEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !endpoint.isEmpty {
+            return (key.relayStatus == nil || key.relayStatus == "ready") ? "可连接" : "暂无可用地址"
+        }
+        switch key.relayStatus {
+        case "ready", "connecting": return "连接中"
+        case "offline", "revoked", "disabled", "unsupported": return "不在线"
+        default: return "暂无可用地址"
+        }
+    }
+
     /// Saved history is exact: if its authorization disappeared, never silently
     /// switch (even when only one other device remains). Without history, one
     /// deduped device auto-connects, multiple require choosing, zero guides to

@@ -450,7 +450,9 @@ private struct AccountDevicesView: View {
                     .padding(.vertical, 10)
                 }
 
-                if connections.lastError != nil || connections.keysError != nil, !checking {
+                if let error = connections.lastError ?? connections.keysError, !checking {
+                    XBanner(text: error, kind: .error)
+                        .padding(.vertical, 8)
                     VStack(spacing: 8) {
                         XButton(text: "重试", kind: .primary, fullWidth: true) {
                             Task { await connections.restoreSession() }
@@ -465,7 +467,7 @@ private struct AccountDevicesView: View {
                 Text("账号设备").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
                 Spacer().frame(height: 6)
 
-                if connections.keysLoading && keys.isEmpty {
+                if keys.isEmpty && (connections.keysLoading || checking) {
                     Text("正在加载账号设备…").font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)
                 } else if keys.isEmpty {
                     if connections.keysError != nil {
@@ -526,7 +528,8 @@ private struct AccountDevicesView: View {
                 } else if connecting {
                     Text(connections.connectingText ?? "连接中").font(.system(size: 13 * scale)).foregroundStyle(c.blue)
                 } else {
-                    Text("连接").font(.system(size: 13 * scale)).foregroundStyle(c.blue).padding(6)
+                    Text(AccountDeviceSelector.statusLabel(key))
+                        .font(.system(size: 13 * scale)).foregroundStyle(c.muted).padding(6)
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)

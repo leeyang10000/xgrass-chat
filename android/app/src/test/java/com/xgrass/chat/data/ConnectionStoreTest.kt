@@ -183,6 +183,10 @@ class ConnectionStoreTest {
         // when the empty list is a confirmed result with no history.
         val failedLoadWithHistory = AccountDeviceSelector.decide(emptyList(), "h_1")
         assertTrue(failedLoadWithHistory is AccountDeviceDecision.HistoryMissing)
+
+        assertEquals("不在线", AccountDeviceSelector.statusLabel(key("k1", "h_1", null).copy(relayStatus = "offline")))
+        assertEquals("不在线", AccountDeviceSelector.statusLabel(key("k1", "h_1", null).copy(relayStatus = "disabled")))
+        assertEquals("可连接", AccountDeviceSelector.statusLabel(one))
     }
 
     @Test

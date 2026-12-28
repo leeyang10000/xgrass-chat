@@ -9,6 +9,8 @@ import com.xgrass.chat.domain.isUnreachable
 import com.xgrass.chat.domain.selectLocalRestore
 import com.xgrass.chat.domain.withoutAssociation
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.update
@@ -377,33 +379,37 @@ class ConnectionController(
         if (token == null && local == null) return
         restoreJob = scope.launch {
             try {
-                if (local != null) restoreLocal(local, epoch, selection)
-                if (!isEpoch(epoch)) return@launch
                 if (token == null) {
-                    _account.update { it.copy(restoring = false) }
+                    if (local != null) restoreLocal(local, epoch, selection)
+                    if (isEpoch(epoch)) _account.update { it.copy(restoring = false) }
                     return@launch
                 }
                 val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-                val user = withTimeout(15_000) { api.me() }.user
-                if (!isEpoch(epoch)) return@launch
-                store.setAccount(token, url, toUserJson(user))
-                _account.update { it.copy(user = user, serverUrl = url) }
-                registerDeviceBestEffort(epoch, api)
-                startPollers(epoch, url)
-                val keys = withTimeout(15_000) { api.listKeys() }
-                if (!isEpoch(epoch)) return@launch
-                _account.value = _account.value.copy(
-                    user = user,
-                    keys = keys,
-                    keysLoading = false,
-                    keysError = null,
-                    restoring = false,
-                    hasSession = true,
-                    error = null,
-                    notice = null,
-                )
-                fetchDevicesBestEffort(epoch, api)
-                decideAndAutoConnect(epoch, selection, user, keys, url)
+                coroutineScope {
+                    val userJob = async { withTimeout(15_000) { api.me() } }
+                    val keysJob = async { loadAccountKeys(epoch, api) }
+                    if (local != null) restoreLocal(local, epoch, selection)
+                    val user = userJob.await().user
+                    if (!isEpoch(epoch)) return@coroutineScope
+                    store.setAccount(token, url, toUserJson(user))
+                    _account.update { it.copy(user = user, serverUrl = url, hasSession = true) }
+                    registerDeviceBestEffort(epoch, api)
+                    startPollers(epoch, url)
+                    val keys = keysJob.await()
+                    if (!isEpoch(epoch)) return@coroutineScope
+                    _account.value = _account.value.copy(
+                        user = user,
+                        keys = if (_account.value.keysError == null) keys else _account.value.keys,
+                        keysLoading = false,
+                        restoring = false,
+                        hasSession = true,
+                        notice = null,
+                    )
+                    fetchDevicesBestEffort(epoch, api)
+                    if (_account.value.keysError == null) {
+                        decideAndAutoConnect(epoch, selection, user, keys, url)
+                    }
+                }
             } catch (e: TimeoutCancellationException) {
                 if (isEpoch(epoch)) {
                     _account.value = _account.value.copy(
@@ -660,6 +666,34 @@ class ConnectionController(
         message
     }
 
+    private suspend fun loadAccountKeys(epoch: Long, api: ServerApi): List<ClaimedKey> {
+        return try {
+            val keys = withTimeout(15_000) { api.listKeys() }
+            if (isEpoch(epoch)) {
+                _account.update { it.copy(keys = keys, keysLoading = false, keysError = null) }
+            }
+            keys
+        } catch (e: TimeoutCancellationException) {
+            if (isEpoch(epoch)) {
+                _account.update { it.copy(keysLoading = false, keysError = "加载账号设备超时，请重试") }
+            }
+            emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ServerError) {
+            if (e.status == 401) throw e
+            if (isEpoch(epoch)) {
+                _account.update { it.copy(keysLoading = false, keysError = describeServerError(e)) }
+            }
+            emptyList()
+        } catch (e: Throwable) {
+            if (isEpoch(epoch)) {
+                _account.update { it.copy(keysLoading = false, keysError = e.message ?: "获取节点失败") }
+            }
+            emptyList()
+        }
+    }
+
     private suspend fun resolveKeysAfterAuth(
         epoch: Long,
         selection: Long,
@@ -668,25 +702,29 @@ class ConnectionController(
         user: ServerUser,
     ) {
         try {
-            localTarget(url, user, true)?.let { restoreLocal(it, epoch, selection) }
-            if (!isEpoch(epoch)) return
             val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
-            val keys = withTimeout(15_000) { api.listKeys() }
-            if (!isEpoch(epoch)) return
-            _account.value = _account.value.copy(
-                keys = keys,
-                keysLoading = false,
-                keysError = null,
-                restoring = false,
-                error = null,
-            )
-            fetchDevicesBestEffort(epoch, api)
-            decideAndAutoConnect(epoch, selection, user, keys, url)
+            coroutineScope {
+                val keysJob = async { loadAccountKeys(epoch, api) }
+                localTarget(url, user, true)?.let { restoreLocal(it, epoch, selection) }
+                val keys = keysJob.await()
+                if (!isEpoch(epoch)) return@coroutineScope
+                _account.value = _account.value.copy(
+                    keys = if (_account.value.keysError == null) keys else _account.value.keys,
+                    keysLoading = false,
+                    restoring = false,
+                    error = if (_account.value.keysError == null) null else _account.value.error,
+                )
+                fetchDevicesBestEffort(epoch, api)
+                if (_account.value.keysError == null) {
+                    decideAndAutoConnect(epoch, selection, user, keys, url)
+                }
+            }
         } catch (e: TimeoutCancellationException) {
             if (isEpoch(epoch)) {
                 _account.value = _account.value.copy(
                     keysLoading = false,
                     keysError = "加载账号设备超时，请重试",
+                    restoring = false,
                 )
             }
         } catch (e: CancellationException) {
@@ -698,7 +736,7 @@ class ConnectionController(
             } else {
                 _account.value = _account.value.copy(
                     keysLoading = false,
-                    keys = emptyList(),
+                    restoring = false,
                     keysError = describeServerError(e),
                 )
             }
@@ -706,7 +744,7 @@ class ConnectionController(
             if (isEpoch(epoch)) {
                 _account.value = _account.value.copy(
                     keysLoading = false,
-                    keys = emptyList(),
+                    restoring = false,
                     keysError = e.message ?: "获取节点失败",
                 )
             }

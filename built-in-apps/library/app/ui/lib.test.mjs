@@ -31,8 +31,15 @@ test("query builder, filters and preview helpers", () => {
   assert.equal(Lib.isAllowedImageMime("image/png"), true);
   assert.equal(Lib.isAllowedImageMime("image/jpeg"), true);
   assert.equal(Lib.isAllowedImageMime("image/webp"), true);
-  assert.equal(Lib.isAllowedImageMime("image/svg+xml"), false);
+  assert.equal(Lib.isAllowedImageMime("image/gif"), true);
+  assert.equal(Lib.isAllowedImageMime("image/bmp"), true);
+  assert.equal(Lib.isAllowedImageMime("image/svg+xml"), true);
+  assert.equal(Lib.isAllowedImageMime("image/avif"), true);
+  assert.equal(Lib.isAllowedImageMime("image/x-icon"), true);
   assert.equal(Lib.isAllowedImageMime("text/html"), false);
+  assert.equal(Lib.isPdfMagic(Uint8Array.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31])), true);
+  assert.equal(Lib.isPdfMagic(Uint8Array.from([0x25, 0x50, 0x44, 0x46])), false, "needs the version hyphen");
+  assert.equal(Lib.isPdfMagic(new TextEncoder().encode("<!doctype html>")), false);
   assert.deepEqual(Lib.filterParams({ offset: 0, limit: 30, taskId: "7", search: "a", kind: "text", since: "7d" }), {
     offset: 0, limit: 30, taskId: "7", search: "a", kind: "text", since: "7d",
   });
@@ -71,6 +78,55 @@ test("library static UI never injects untrusted HTML and keeps the transport con
   assert.ok(app.includes("focusSeq"));
   assert.ok(app.includes("/download"));
   assert.ok(app.includes("/preview"));
+  assert.ok(app.includes("frame.srcdoc ="));
+  assert.ok(app.includes('sandbox: "allow-scripts"'));
+  assert.ok(app.includes('sandbox: ""'));
+  assert.ok(app.includes("Lib.withStorageShim"));
+  assert.ok(app.includes("withStorageShim"));
+  assert.ok(app.includes("about:blank"));
+  assert.ok(app.includes('removeAttribute("srcdoc")'));
+  assert.ok(app.includes("createBlobUrls"));
+  assert.ok(app.includes("Lib.isPdfMagic"));
+});
+
+test("library preview helpers: inline kinds, HTML storage shim and blob lifecycle", () => {
+  for (const kind of ["text", "image", "html", "audio", "video", "pdf", "docx", "xlsx", "pptx", "archive"]) {
+    assert.equal(Lib.isInlinePreviewKind(kind), true, kind);
+  }
+  assert.equal(Lib.isInlinePreviewKind("metadata"), false);
+  assert.equal(Lib.isInlinePreviewKind(""), false);
+  assert.equal(Lib.isInlinePreviewKind(null), false);
+
+  const withHead = Lib.withStorageShim("<!doctype html><html><head><title>x</title></head><body></body></html>");
+  const titleAt = withHead.indexOf("<title>");
+  const shimAt = withHead.indexOf("localStorage");
+  assert.ok(shimAt > withHead.indexOf("<head>"));
+  assert.ok(shimAt < titleAt, "shim runs before the document's own head content");
+  assert.ok(withHead.includes("sessionStorage"));
+  assert.ok(withHead.includes("Object.defineProperty(window,n"));
+
+  const withoutHead = Lib.withStorageShim("<p>hi</p>");
+  assert.ok(withoutHead.startsWith(Lib.STORAGE_SHIM));
+  assert.ok(withoutHead.endsWith("<p>hi</p>"));
+
+  let seq = 0;
+  const revoked = [];
+  const tracker = Lib.createBlobUrls({
+    createObjectURL: () => `blob:test-${++seq}`,
+    revokeObjectURL: (url) => revoked.push(url),
+  });
+  const first = tracker.create(new Uint8Array([1, 2, 3]), "audio/mpeg");
+  const second = tracker.create(new Uint8Array([4]), "video/mp4");
+  assert.equal(first, "blob:test-1");
+  assert.equal(second, "blob:test-2");
+  assert.equal(tracker.size(), 2);
+  tracker.revoke(first);
+  assert.deepEqual(revoked, [first]);
+  tracker.revoke("blob:unknown");
+  assert.deepEqual(revoked, [first], "unknown URLs are not double-revoked");
+  tracker.revokeAll();
+  assert.deepEqual(revoked, [first, second]);
+  assert.equal(tracker.size(), 0);
 });
 
 test("index.html loads theme.css before style.css, theme.js in <head>, and every script it needs", () => {

@@ -52,11 +52,119 @@
     if (!Number.isFinite(bytes) || bytes < 0) return "";
     if (bytes < 1024) return bytes + " B";
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    return (bytes / (1024 * 1024 * 1024)).toFixed(1) + " GB";
   }
 
   function isAllowedImageMime(mime) {
-    return mime === "image/png" || mime === "image/jpeg" || mime === "image/webp";
+    return (
+      mime === "image/png" ||
+      mime === "image/jpeg" ||
+      mime === "image/webp" ||
+      mime === "image/gif" ||
+      mime === "image/bmp" ||
+      mime === "image/svg+xml" ||
+      mime === "image/avif" ||
+      mime === "image/x-icon"
+    );
+  }
+
+  /** `%PDF` magic so a blob iframe is never handed HTML under a PDF MIME. */
+  function isPdfMagic(bytes) {
+    return Boolean(
+      bytes &&
+        bytes.length >= 5 &&
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46 &&
+        bytes[4] === 0x2d
+    );
+  }
+
+  /**
+   * The sandboxed HTML frame has an opaque origin, so touching localStorage or
+   * sessionStorage throws. Back both with in-memory storage ahead of the page's
+   * own scripts, matching the host FilePreview shim.
+   */
+  var STORAGE_SHIM = "<style>:where(html,body){margin:0}</style><script>(function(){function make(){var d={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(d,k)?d[k]:null},setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}}['localStorage','sessionStorage'].forEach(function(n){try{void window[n].getItem('x')}catch(e){try{Object.defineProperty(window,n,{value:make(),configurable:true})}catch(_){}}})})();</script>";
+
+  function withStorageShim(html) {
+    var value = String(html == null ? "" : html);
+    var head = /<head[^>]*>/i.exec(value);
+    if (head) {
+      var at = head.index + head[0].length;
+      return value.slice(0, at) + STORAGE_SHIM + value.slice(at);
+    }
+    return STORAGE_SHIM + value;
+  }
+
+  /** Server preview `kind` values the inspector and Quick Look render inline. */
+  var INLINE_PREVIEW_KINDS = [
+    "text",
+    "image",
+    "html",
+    "audio",
+    "video",
+    "pdf",
+    "docx",
+    "xlsx",
+    "pptx",
+    "archive",
+  ];
+
+  function isInlinePreviewKind(kind) {
+    return INLINE_PREVIEW_KINDS.indexOf(String(kind || "")) !== -1;
+  }
+
+  /** Caps shared with the server parsers and the host chat preview. */
+  var SHEET_MAX_ROWS = 200;
+  var SHEET_MAX_COLUMNS = 80;
+  var SLIDES_MAX = 300;
+  var SLIDE_IMAGES_MAX = 8;
+  var ARCHIVE_MAX_ENTRIES = 2048;
+
+  /**
+   * Track object URLs for a preview session so every blob created for audio,
+   * video, PDF or downloads is revoked when the preview is replaced or closed.
+   */
+  function createBlobUrls(api) {
+    var env = api || {};
+    var createObjectURL =
+      env.createObjectURL ||
+      function (blob) {
+        return URL.createObjectURL(blob);
+      };
+    var revokeObjectURL =
+      env.revokeObjectURL ||
+      function (url) {
+        URL.revokeObjectURL(url);
+      };
+    var urls = [];
+    return {
+      create: function (bytes, mime) {
+        var blob = new Blob([bytes], mime ? { type: mime } : undefined);
+        var url = createObjectURL(blob);
+        if (url) urls.push(url);
+        return url;
+      },
+      revoke: function (url) {
+        var index = urls.indexOf(url);
+        if (index === -1) return;
+        urls.splice(index, 1);
+        revokeObjectURL(url);
+      },
+      revokeAll: function () {
+        var pending = urls.slice();
+        urls.length = 0;
+        pending.forEach(function (url) {
+          revokeObjectURL(url);
+        });
+      },
+      size: function () {
+        return urls.length;
+      },
+    };
   }
 
   function errorMessage(error) {
@@ -572,6 +680,17 @@
     formatTime: formatTime,
     formatBytes: formatBytes,
     isAllowedImageMime: isAllowedImageMime,
+    isPdfMagic: isPdfMagic,
+    STORAGE_SHIM: STORAGE_SHIM,
+    withStorageShim: withStorageShim,
+    INLINE_PREVIEW_KINDS: INLINE_PREVIEW_KINDS,
+    isInlinePreviewKind: isInlinePreviewKind,
+    SHEET_MAX_ROWS: SHEET_MAX_ROWS,
+    SHEET_MAX_COLUMNS: SHEET_MAX_COLUMNS,
+    SLIDES_MAX: SLIDES_MAX,
+    SLIDE_IMAGES_MAX: SLIDE_IMAGES_MAX,
+    ARCHIVE_MAX_ENTRIES: ARCHIVE_MAX_ENTRIES,
+    createBlobUrls: createBlobUrls,
     errorMessage: errorMessage,
     MOBILE_BREAKPOINT: MOBILE_BREAKPOINT,
     isMobileViewport: isMobileViewport,

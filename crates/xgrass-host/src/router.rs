@@ -1649,7 +1649,7 @@ async fn attachment_archive(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(kind) = crate::archive::ArchiveKind::from_name(&file_name) else {
+    let Some(kind) = xgrass_core::archive::ArchiveKind::from_name(&file_name) else {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_archive",
@@ -1657,7 +1657,7 @@ async fn attachment_archive(
         );
     };
     match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.len() > crate::archive::MAX_ARCHIVE_BYTES => {
+        Ok(metadata) if metadata.len() > xgrass_core::archive::MAX_ARCHIVE_BYTES => {
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
@@ -1668,29 +1668,30 @@ async fn attachment_archive(
         Ok(_) => {}
         Err(_) => return not_found(),
     }
-    let result = tokio::task::spawn_blocking(move || crate::archive::list_archive(&path, kind))
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::archive::ArchiveError::Invalid(
-                "archive listing task failed".into(),
-            ))
-        });
+    let result =
+        tokio::task::spawn_blocking(move || xgrass_core::archive::list_archive(&path, kind))
+            .await
+            .unwrap_or_else(|_| {
+                Err(xgrass_core::archive::ArchiveError::Invalid(
+                    "archive listing task failed".into(),
+                ))
+            });
     match result {
         Ok(listing) => (StatusCode::OK, Json(listing)).into_response(),
-        Err(crate::archive::ArchiveError::Unsupported) => json_error(
+        Err(xgrass_core::archive::ArchiveError::Unsupported) => json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_archive",
             "archive format is not supported for preview",
         ),
-        Err(crate::archive::ArchiveError::Invalid(message)) => {
+        Err(xgrass_core::archive::ArchiveError::Invalid(message)) => {
             json_error(StatusCode::BAD_REQUEST, "invalid_archive", &message)
         }
-        Err(crate::archive::ArchiveError::Encrypted) => json_error(
+        Err(xgrass_core::archive::ArchiveError::Encrypted) => json_error(
             StatusCode::BAD_REQUEST,
             "encrypted_archive",
             "archive is encrypted and its directory cannot be listed",
         ),
-        Err(crate::archive::ArchiveError::TooLarge) => json_error(
+        Err(xgrass_core::archive::ArchiveError::TooLarge) => json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",
             "archive is too large to preview",

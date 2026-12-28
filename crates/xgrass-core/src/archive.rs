@@ -1,8 +1,8 @@
-//! Read-only archive directory listings for attachment previews.
+//! Read-only archive directory listings for attachment and library previews.
 //!
 //! Only zip/tar/tar.gz metadata is inspected. Nothing is extracted, written to
-//! disk, or decompressed on the Host side; unsupported formats (rar, 7z,
-//! split archives, etc.) are rejected by the caller before reaching here.
+//! disk, or decompressed beyond the entry headers; unsupported formats (rar,
+//! 7z, split archives, etc.) are rejected by the caller before reaching here.
 
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -100,6 +100,12 @@ pub fn list_archive(path: &Path, kind: ArchiveKind) -> Result<ArchiveListing, Ar
         return Err(ArchiveError::TooLarge);
     }
     let file = File::open(path).map_err(io_error)?;
+    list_archive_file(file, kind)
+}
+
+/// List one already-opened archive handle (used by Library artifact previews
+/// after their workspace containment check) without reopening the path.
+pub fn list_archive_file(file: File, kind: ArchiveKind) -> Result<ArchiveListing, ArchiveError> {
     match kind {
         ArchiveKind::Zip => list_zip(file),
         ArchiveKind::Tar => list_tar(file, "tar"),

@@ -3,7 +3,6 @@
 //! node API keys.
 
 pub mod apps_proxy;
-pub mod archive;
 pub mod auth;
 pub mod discovery;
 pub mod keys;

@@ -19,7 +19,9 @@ incrementally as you scroll. Space opens Quick Look (left/right switch files,
 Esc closes); Enter opens the right-hand inspector with path, size, source
 task, delivery batch, current-file preview and the delivery timeline of the
 same path. Ctrl/Cmd+K opens a command palette and `?` lists every shortcut.
-Text/Markdown and images preview inline; other formats offer download.
+Text/code, images (PNG/JPEG/WebP/GIF/BMP/SVG/AVIF/ICO), audio, video, PDF, HTML
+(sandboxed preview with a source toggle), Office (DOCX/XLSX/PPTX) and zip/tar/tgz
+listings preview inline in Quick Look and the inspector; other formats offer download.
 "View source task" opens the task detail; "Save to knowledge" sends the
 artifact id to the Knowledge app, where it is revalidated and copied.
 

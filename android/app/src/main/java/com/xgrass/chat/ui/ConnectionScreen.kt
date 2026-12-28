@@ -755,7 +755,7 @@ private fun AccountDevicesView(
             Text("账号设备", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(6.dp))
             when {
-                account.keysLoading && keys.isEmpty() -> {
+                keys.isEmpty() && (account.keysLoading || checking) -> {
                     Text("正在加载账号设备…", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                 }
                 keys.isEmpty() -> {
@@ -830,7 +830,12 @@ private fun AccountDevicesView(
                                         }
                                     }
                                     connecting -> Text(connection.connectingLabel ?: "连接中", color = c.blue, fontSize = 13.sp)
-                                    else -> Text("连接", color = c.blue, fontSize = 13.sp, modifier = Modifier.padding(6.dp))
+                                    else -> Text(
+                                        AccountDeviceSelector.statusLabel(key),
+                                        color = c.muted,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(6.dp),
+                                    )
                                 }
                             }
                         }

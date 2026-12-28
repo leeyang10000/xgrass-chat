@@ -182,6 +182,14 @@ final class PolicyTests: XCTestCase {
         } else {
             XCTFail("empty keys with history is missing history, not zero devices")
         }
+
+        var offline = key("k1", "h_1", endpoint: nil)
+        offline.relayStatus = "offline"
+        XCTAssertEqual(AccountDeviceSelector.statusLabel(offline), "不在线")
+        var disabled = key("k1", "h_1", endpoint: nil)
+        disabled.relayStatus = "disabled"
+        XCTAssertEqual(AccountDeviceSelector.statusLabel(disabled), "不在线")
+        XCTAssertEqual(AccountDeviceSelector.statusLabel(one), "可连接")
     }
 
     func testNotificationPrefsWireShapeAndDefaults() throws {

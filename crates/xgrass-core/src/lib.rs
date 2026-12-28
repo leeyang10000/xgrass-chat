@@ -7,6 +7,8 @@
 
 pub mod agent_class;
 pub mod apps;
+pub mod archive;
+mod artifact_preview;
 pub mod artifacts;
 pub mod browser;
 pub mod browser_host;

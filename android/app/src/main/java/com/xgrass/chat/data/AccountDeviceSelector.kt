@@ -23,6 +23,19 @@ object AccountDeviceSelector {
         return byHarness.values.toList()
     }
 
+    /** Match web `claimedKeyStatusCopy`: offline/disabled devices stay listed. */
+    fun statusLabel(key: ClaimedKey): String {
+        val endpoint = key.relayEndpoint?.trim().orEmpty()
+        if (endpoint.isNotEmpty()) {
+            return if (key.relayStatus == null || key.relayStatus == "ready") "可连接" else "暂无可用地址"
+        }
+        return when (key.relayStatus) {
+            "ready", "connecting" -> "连接中"
+            "offline", "revoked", "disabled", "unsupported" -> "不在线"
+            else -> "暂无可用地址"
+        }
+    }
+
     private fun rank(key: ClaimedKey): Int = when {
         !key.relayEndpoint.isNullOrBlank() -> 0
         key.relayStatus == null || key.relayStatus == "ready" -> 1

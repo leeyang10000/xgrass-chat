@@ -609,10 +609,12 @@ impl ArtifactStore {
 
     /// Preview one indexed artifact. Only ids belonging to the current
     /// workspace are visible. Text/Markdown are returned as JSON text with a
-    /// 1 MiB cap, PNG/JPEG/WebP are validated and returned as base64 with
-    /// decode limits, everything else is metadata only. The preview always
-    /// reads the current file at the path, never a historical snapshot; the
-    /// returned `deliveries` list shows each time that path was delivered.
+    /// 1 MiB cap; images are validated and returned as base64 with decode
+    /// limits; HTML/audio/video/PDF return their preview kind (the UI fetches
+    /// bytes from `/download`); Office documents and archives are parsed on
+    /// the server into JSON. Everything else is metadata only. The preview
+    /// always reads the current file at the path, never a historical snapshot;
+    /// the returned `deliveries` list shows each time that path was delivered.
     pub fn preview(&self, workspace: &Path, id: &str) -> Result<Value, ArtifactError> {
         let id = id.trim();
         if id.is_empty() || id.len() > 160 {
@@ -713,7 +715,8 @@ impl ArtifactStore {
             "currentFile": true,
             "deliveries": deliveries,
         });
-        let opened = match open_regular_file_in_workspace(&workspace_canon, &row.relative_path) {
+        let mut opened = match open_regular_file_in_workspace(&workspace_canon, &row.relative_path)
+        {
             Ok(opened) => opened,
             Err(error) if error.code == "ARTIFACT_MISSING" => {
                 let mut value = base;
@@ -730,8 +733,129 @@ impl ArtifactStore {
             .to_ascii_lowercase();
         let mut value = base;
         value["size"] = json!(size);
+        let filename = file_name(&row.relative_path);
+        if let Some(archive_kind) = crate::archive::ArchiveKind::from_name(&filename) {
+            value["kind"] = json!("archive");
+            if size > MAX_DOWNLOAD_BYTES {
+                value["status"] = json!("too_large");
+                value["maxBytes"] = json!(MAX_DOWNLOAD_BYTES);
+                return Ok(value);
+            }
+            match crate::archive::list_archive_file(opened.file, archive_kind) {
+                Ok(listing) => {
+                    value["status"] = json!("ok");
+                    value["archive"] = serde_json::to_value(&listing).map_err(|error| {
+                        ArtifactError::new(
+                            "ARTIFACT_READ_FAILED",
+                            format!("cannot encode archive listing: {error}"),
+                        )
+                    })?;
+                }
+                Err(crate::archive::ArchiveError::Encrypted) => {
+                    value["status"] = json!("unsupported");
+                    value["error"] = json!("encrypted");
+                }
+                Err(error) => {
+                    value["status"] = json!("unsupported");
+                    value["error"] = json!(error.to_string());
+                }
+            }
+            return Ok(value);
+        }
         match extension.as_str() {
-            "txt" | "md" | "markdown" | "text" | "log" | "json" | "csv" | "tsv" => {
+            "html" | "htm" => {
+                if size > MAX_DOWNLOAD_BYTES {
+                    value["status"] = json!("too_large");
+                    value["maxBytes"] = json!(MAX_DOWNLOAD_BYTES);
+                } else {
+                    value["status"] = json!("ok");
+                }
+                value["kind"] = json!("html");
+                Ok(value)
+            }
+            "pdf" => {
+                mark_download_kind(&mut value, "pdf", Some("application/pdf"), size);
+                Ok(value)
+            }
+            "docx" => {
+                fill_office_preview(
+                    &mut value,
+                    &mut opened.file,
+                    size,
+                    "docx",
+                    crate::artifact_preview::preview_docx,
+                )?;
+                Ok(value)
+            }
+            "xlsx" => {
+                fill_office_preview(
+                    &mut value,
+                    &mut opened.file,
+                    size,
+                    "xlsx",
+                    crate::artifact_preview::preview_xlsx,
+                )?;
+                Ok(value)
+            }
+            "pptx" => {
+                fill_office_preview(
+                    &mut value,
+                    &mut opened.file,
+                    size,
+                    "pptx",
+                    crate::artifact_preview::preview_pptx,
+                )?;
+                Ok(value)
+            }
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "avif" | "ico" => {
+                if size > MAX_IMAGE_BYTES {
+                    value["status"] = json!("too_large");
+                    value["maxBytes"] = json!(MAX_IMAGE_BYTES);
+                    value["kind"] = json!("image");
+                    return Ok(value);
+                }
+                let Some(bytes) = read_artifact_bytes(&mut opened.file, MAX_IMAGE_BYTES)? else {
+                    value["status"] = json!("too_large");
+                    value["maxBytes"] = json!(MAX_IMAGE_BYTES);
+                    value["kind"] = json!("image");
+                    return Ok(value);
+                };
+                let Some((mime, dimensions)) = sniff_image(&bytes) else {
+                    value["status"] = json!("unsupported");
+                    value["kind"] = json!("metadata");
+                    return Ok(value);
+                };
+                if let Some((width, height)) = dimensions {
+                    if width == 0
+                        || height == 0
+                        || width > MAX_IMAGE_DIMENSION
+                        || height > MAX_IMAGE_DIMENSION
+                        || (width as u64) * (height as u64) > MAX_IMAGE_PIXELS
+                    {
+                        value["status"] = json!("too_large");
+                        value["kind"] = json!("image");
+                        value["width"] = json!(width);
+                        value["height"] = json!(height);
+                        return Ok(value);
+                    }
+                    value["width"] = json!(width);
+                    value["height"] = json!(height);
+                }
+                value["status"] = json!("ok");
+                value["kind"] = json!("image");
+                value["mime"] = json!(mime);
+                value["base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                Ok(value)
+            }
+            _ if audio_mime(&extension).is_some() => {
+                mark_download_kind(&mut value, "audio", audio_mime(&extension), size);
+                Ok(value)
+            }
+            _ if video_mime(&extension).is_some() => {
+                mark_download_kind(&mut value, "video", video_mime(&extension), size);
+                Ok(value)
+            }
+            _ if is_text_extension(&extension) => {
                 if size > MAX_TEXT_BYTES * 4 {
                     value["status"] = json!("too_large");
                     value["maxBytes"] = json!(MAX_TEXT_BYTES);
@@ -764,49 +888,6 @@ impl ArtifactStore {
                 });
                 value["text"] = json!(text);
                 value["truncated"] = json!(truncated);
-                Ok(value)
-            }
-            "png" | "jpg" | "jpeg" | "webp" => {
-                if size > MAX_IMAGE_BYTES {
-                    value["status"] = json!("too_large");
-                    value["maxBytes"] = json!(MAX_IMAGE_BYTES);
-                    value["kind"] = json!("image");
-                    return Ok(value);
-                }
-                let mut bytes = Vec::with_capacity(size as usize);
-                opened
-                    .file
-                    .take(MAX_IMAGE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| {
-                        ArtifactError::new(
-                            "ARTIFACT_READ_FAILED",
-                            format!("cannot read artifact: {error}"),
-                        )
-                    })?;
-                let Some((mime, width, height)) = sniff_image(&bytes) else {
-                    value["status"] = json!("unsupported");
-                    value["kind"] = json!("metadata");
-                    return Ok(value);
-                };
-                if width == 0
-                    || height == 0
-                    || width > MAX_IMAGE_DIMENSION
-                    || height > MAX_IMAGE_DIMENSION
-                    || (width as u64) * (height as u64) > MAX_IMAGE_PIXELS
-                {
-                    value["status"] = json!("too_large");
-                    value["kind"] = json!("image");
-                    value["width"] = json!(width);
-                    value["height"] = json!(height);
-                    return Ok(value);
-                }
-                value["status"] = json!("ok");
-                value["kind"] = json!("image");
-                value["mime"] = json!(mime);
-                value["width"] = json!(width);
-                value["height"] = json!(height);
-                value["base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
                 Ok(value)
             }
             _ => {
@@ -926,7 +1007,182 @@ impl ArtifactStore {
     }
 }
 
-const MAX_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_artifact_bytes(
+    file: &mut std::fs::File,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, ArtifactError> {
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ArtifactError::new(
+                "ARTIFACT_READ_FAILED",
+                format!("cannot read artifact: {error}"),
+            )
+        })?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn mark_download_kind(value: &mut Value, kind: &str, mime: Option<&'static str>, size: u64) {
+    value["kind"] = json!(kind);
+    if size > MAX_DOWNLOAD_BYTES {
+        value["status"] = json!("too_large");
+        value["maxBytes"] = json!(MAX_DOWNLOAD_BYTES);
+        return;
+    }
+    value["status"] = json!("ok");
+    if let Some(mime) = mime {
+        value["mime"] = json!(mime);
+    }
+}
+
+fn fill_office_preview(
+    value: &mut Value,
+    file: &mut std::fs::File,
+    size: u64,
+    kind: &str,
+    parse: fn(&[u8]) -> Result<Value, String>,
+) -> Result<(), ArtifactError> {
+    value["kind"] = json!(kind);
+    if size > MAX_DOWNLOAD_BYTES {
+        value["status"] = json!("too_large");
+        value["maxBytes"] = json!(MAX_DOWNLOAD_BYTES);
+        return Ok(());
+    }
+    let Some(bytes) = read_artifact_bytes(file, MAX_DOWNLOAD_BYTES)? else {
+        value["status"] = json!("too_large");
+        value["maxBytes"] = json!(MAX_DOWNLOAD_BYTES);
+        return Ok(());
+    };
+    match parse(&bytes) {
+        Ok(parsed) => {
+            if let (Some(destination), Some(source)) = (value.as_object_mut(), parsed.as_object()) {
+                for (key, item) in source {
+                    destination.insert(key.clone(), item.clone());
+                }
+                destination.insert("status".into(), json!("ok"));
+            }
+        }
+        Err(error) => {
+            value["status"] = json!("unsupported");
+            value["error"] = json!(error);
+        }
+    }
+    Ok(())
+}
+
+fn is_text_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "txt"
+            | "md"
+            | "markdown"
+            | "text"
+            | "log"
+            | "json"
+            | "jsonc"
+            | "csv"
+            | "tsv"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "ini"
+            | "conf"
+            | "cfg"
+            | "env"
+            | "css"
+            | "scss"
+            | "less"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "mjs"
+            | "cjs"
+            | "vue"
+            | "svelte"
+            | "py"
+            | "rs"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "swift"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "bat"
+            | "sql"
+            | "r"
+            | "lua"
+            | "pl"
+            | "pm"
+            | "dart"
+            | "scala"
+            | "clj"
+            | "ex"
+            | "exs"
+            | "hs"
+            | "fs"
+            | "vb"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "hcl"
+            | "tf"
+            | "nix"
+            | "gradle"
+            | "mk"
+            | "makefile"
+    )
+}
+
+fn audio_mime(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "mid" | "midi" => "audio/midi",
+        _ => return None,
+    })
+}
+
+fn video_mime(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "mp4" => "video/mp4",
+        "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
+        _ => return None,
+    })
+}
 
 fn file_name(relative: &str) -> String {
     relative.rsplit('/').next().unwrap_or(relative).to_string()
@@ -943,7 +1199,7 @@ fn extension_of(relative: &str) -> String {
 fn file_kind(relative: &str) -> &'static str {
     match extension_of(relative).as_str() {
         "txt" | "md" | "markdown" | "text" | "log" | "json" | "csv" | "tsv" => "text",
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => "image",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" | "ico" => "image",
         "pdf" => "pdf",
         "doc" | "docx" | "odt" | "rtf" => "document",
         "xls" | "xlsx" | "ods" | "csv2" => "sheet",
@@ -962,17 +1218,31 @@ fn file_type_label(relative: &str) -> String {
 }
 
 fn mime_for_path(relative: &str) -> &'static str {
-    match extension_of(relative).as_str() {
+    let extension = extension_of(relative);
+    if let Some(mime) = audio_mime(&extension) {
+        return mime;
+    }
+    if let Some(mime) = video_mime(&extension) {
+        return mime;
+    }
+    if relative.to_ascii_lowercase().ends_with(".tar.gz") || extension == "gz" {
+        return "application/gzip";
+    }
+    match extension.as_str() {
         "md" | "markdown" => "text/markdown",
         "txt" | "text" | "log" => "text/plain",
-        "json" => "application/json",
+        "json" | "jsonc" => "application/json",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",
         "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xls" => "application/vnd.ms-excel",
@@ -980,6 +1250,8 @@ fn mime_for_path(relative: &str) -> &'static str {
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        "tgz" => "application/gzip",
         _ => "application/octet-stream",
     }
 }
@@ -1202,14 +1474,15 @@ fn open_relative_checked(
     Ok(OpenedArtifact { file, meta })
 }
 
-/// Validate PNG/JPEG/WebP magic bytes and decode dimensions from headers only.
-/// Returns `(mime, width, height)` or `None` when the bytes are not a
-/// supported image.
-fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+/// Validate image magic/root bytes and decode dimensions from headers only.
+/// Returns `(mime, Option<(width, height)>)`; vector/unknown-size formats
+/// return `None` dimensions, or `None` when the bytes are not a supported
+/// image.
+fn sniff_image(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
         let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
         let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-        return Some(("image/png", width, height));
+        return Some(("image/png", Some((width, height))));
     }
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         let mut index = 2usize;
@@ -1254,7 +1527,7 @@ fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
             if is_sof && length >= 7 {
                 let height = u16::from_be_bytes([bytes[index + 3], bytes[index + 4]]) as u32;
                 let width = u16::from_be_bytes([bytes[index + 5], bytes[index + 6]]) as u32;
-                return Some(("image/jpeg", width, height));
+                return Some(("image/jpeg", Some((width, height))));
             }
             index += length;
         }
@@ -1267,7 +1540,7 @@ fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
                     1 + (u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) & 0x00FF_FFFF);
                 let height =
                     1 + (u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) & 0x00FF_FFFF);
-                return Some(("image/webp", width, height));
+                return Some(("image/webp", Some((width, height))));
             }
             b"VP8 " if bytes.len() >= 30 => {
                 if bytes[23] != 0x9D || bytes[24] != 0x01 || bytes[25] != 0x2A {
@@ -1275,18 +1548,127 @@ fn sniff_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
                 }
                 let width = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
                 let height = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
-                return Some(("image/webp", width, height));
+                return Some(("image/webp", Some((width, height))));
             }
             b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
                 let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
                 let width = (bits & 0x3FFF) + 1;
                 let height = ((bits >> 14) & 0x3FFF) + 1;
-                return Some(("image/webp", width, height));
+                return Some(("image/webp", Some((width, height))));
             }
             _ => return None,
         }
     }
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some(("image/gif", Some((width, height))));
+    }
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+        let width = width.unsigned_abs();
+        let height = height.unsigned_abs();
+        if width > 0 && height > 0 {
+            return Some(("image/bmp", Some((width, height))));
+        }
+        return None;
+    }
+    if bytes.len() >= 22 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && bytes[3] == 0 {
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if count > 0 {
+            let width = if bytes[6] == 0 { 256 } else { bytes[6] as u32 };
+            let height = if bytes[7] == 0 { 256 } else { bytes[7] as u32 };
+            return Some(("image/x-icon", Some((width, height))));
+        }
+        return None;
+    }
+    if is_avif(bytes) {
+        return Some(("image/avif", avif_dimensions(bytes)));
+    }
+    if looks_like_svg(bytes) {
+        return Some(("image/svg+xml", None));
+    }
     None
+}
+
+fn is_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_size == 0 || box_size > bytes.len() {
+        bytes.len()
+    } else {
+        box_size
+    };
+    let brand = &bytes[8..12];
+    if brand == b"avif" || brand == b"avis" {
+        return true;
+    }
+    let mut offset = 16usize;
+    while offset + 4 <= end {
+        let candidate = &bytes[offset..offset + 4];
+        if candidate == b"avif" || candidate == b"avis" {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let position = bytes.windows(4).position(|window| window == b"ispe")?;
+    let end = position.checked_add(16)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[position + 8..position + 12].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[position + 12..position + 16].try_into().ok()?);
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some((width, height))
+    }
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(64 * 1024)];
+    let text = String::from_utf8_lossy(prefix);
+    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if rest.starts_with("<?") {
+            let Some(end) = rest.find("?>") else {
+                return false;
+            };
+            rest = rest[end + 2..].trim_start();
+        } else if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return false;
+            };
+            rest = rest[end + 3..].trim_start();
+        } else if rest
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<!doctype"))
+        {
+            let Some(end) = rest.find('>') else {
+                return false;
+            };
+            rest = rest[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if !rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<svg"))
+    {
+        return false;
+    }
+    matches!(
+        rest.as_bytes().get(4),
+        Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'>') | Some(b'/')
+    )
 }
 
 /// Artifact store shared by the chat core and the Library host bridge.
@@ -1654,6 +2036,323 @@ mod tests {
         assert_eq!(old_preview["deliveryId"], "delivery-1");
         let filtered = store.backfill_workspace(&work);
         assert_eq!(filtered, (0, 0));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_html_keeps_kind_and_download_returns_the_whole_document() {
+        let root = temp_dir("html");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut html =
+            String::from("<!doctype html><html><head><title>doudizhu</title></head><body><script>");
+        html.push_str(&"var cards = [];\n".repeat(80_000));
+        html.push_str("</script><p>END_MARKER</p></body></html>");
+        assert!(html.len() as u64 > MAX_TEXT_BYTES);
+        let path = work.join("doudizhu.html");
+        std::fs::write(&path, &html).unwrap();
+        let store = ArtifactStore::open(&root.join("data")).unwrap();
+        store.record_delivery(
+            &work,
+            &work,
+            1,
+            "s",
+            "d",
+            &[json!({ "path": path.to_string_lossy() })],
+        );
+        let id = store.list(&work, 0, 5, None).unwrap()["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let preview = store.preview(&work, &id).unwrap();
+        assert_eq!(preview["kind"], "html");
+        assert_eq!(preview["status"], "ok");
+        assert!(
+            preview.get("text").is_none(),
+            "HTML preview never embeds truncated text"
+        );
+        let download = store.download(&work, &id).unwrap();
+        assert_eq!(download["mime"], "text/html");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(download["base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes.len(), html.len());
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text == html,
+            "downloaded HTML must match the whole document"
+        );
+        assert!(text.ends_with("END_MARKER</p></body></html>"));
+
+        // The byte cap matches the host preview limit (64 MiB).
+        let huge = work.join("huge.html");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_DOWNLOAD_BYTES + 1).unwrap();
+        drop(file);
+        store.record_delivery(
+            &work,
+            &work,
+            2,
+            "s",
+            "d2",
+            &[json!({ "path": huge.to_string_lossy() })],
+        );
+        let huge_id = store.list(&work, 0, 10, None).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == "huge.html")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let too_large = store.preview(&work, &huge_id).unwrap();
+        assert_eq!(too_large["status"], "too_large");
+        assert_eq!(too_large["kind"], "html");
+        assert_eq!(too_large["maxBytes"], MAX_DOWNLOAD_BYTES);
+        assert_eq!(
+            store.download(&work, &huge_id).unwrap_err().code,
+            "ARTIFACT_TOO_LARGE"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_archive_lists_entries_without_reading_contents() {
+        use std::io::{Cursor, Write};
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer.add_directory("src/", options).unwrap();
+        writer.start_file("src/secret.txt", options).unwrap();
+        writer.write_all(b"TOP_SECRET_CONTENT").unwrap();
+        let zip_bytes = writer.finish().unwrap().into_inner();
+
+        let root = temp_dir("archive");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let path = work.join("bundle.zip");
+        std::fs::write(&path, zip_bytes).unwrap();
+        let store = ArtifactStore::open(&root.join("data")).unwrap();
+        store.record_delivery(
+            &work,
+            &work,
+            1,
+            "s",
+            "d",
+            &[json!({ "path": path.to_string_lossy() })],
+        );
+        let id = store.list(&work, 0, 5, None).unwrap()["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let preview = store.preview(&work, &id).unwrap();
+        assert_eq!(preview["kind"], "archive");
+        assert_eq!(preview["status"], "ok");
+        assert_eq!(preview["archive"]["format"], "zip");
+        let entries = preview["archive"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "src/");
+        assert_eq!(entries[0]["directory"], true);
+        assert_eq!(entries[1]["name"], "src/secret.txt");
+        assert_eq!(entries[1]["size"], 18);
+        assert!(!preview.to_string().contains("TOP_SECRET_CONTENT"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_accepts_gif_bmp_svg_ico_and_avif_images() {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&3u16.to_le_bytes());
+        gif.extend_from_slice(&[0; 8]);
+        let mut bmp = vec![0u8; 54];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[18..22].copy_from_slice(&4i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-5i32).to_le_bytes());
+        let svg = br#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="4" height="5"></svg>"#;
+        let mut ico = vec![0u8; 22];
+        ico[2] = 1;
+        ico[4] = 1;
+        ico[6] = 16;
+        ico[7] = 16;
+        let mut avif = Vec::new();
+        avif.extend_from_slice(&20u32.to_be_bytes());
+        avif.extend_from_slice(b"ftypavif");
+        avif.extend_from_slice(&[0, 0, 0, 0]);
+        avif.extend_from_slice(b"mif1");
+
+        let root = temp_dir("images");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        for (name, bytes) in [
+            ("a.gif", gif.as_slice()),
+            ("b.bmp", bmp.as_slice()),
+            ("c.svg", svg.as_slice()),
+            ("d.ico", ico.as_slice()),
+            ("e.avif", avif.as_slice()),
+        ] {
+            std::fs::write(work.join(name), bytes).unwrap();
+        }
+        let files: Vec<Value> = ["a.gif", "b.bmp", "c.svg", "d.ico", "e.avif"]
+            .iter()
+            .map(|name| json!({ "path": work.join(name).to_string_lossy() }))
+            .collect();
+        let store = ArtifactStore::open(&root.join("data")).unwrap();
+        store.record_delivery(&work, &work, 1, "s", "d", &files);
+        let items = store.list(&work, 0, 10, None).unwrap();
+        let by_path = |name: &str| {
+            let id = items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["path"] == name)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            store.preview(&work, &id).unwrap()
+        };
+        let expected = [
+            ("a.gif", "image/gif", Some((2, 3))),
+            ("b.bmp", "image/bmp", Some((4, 5))),
+            ("c.svg", "image/svg+xml", None),
+            ("d.ico", "image/x-icon", Some((16, 16))),
+            ("e.avif", "image/avif", None),
+        ];
+        for (name, mime, dimensions) in expected {
+            let preview = by_path(name);
+            assert_eq!(preview["status"], "ok", "{name}");
+            assert_eq!(preview["kind"], "image", "{name}");
+            assert_eq!(preview["mime"], mime, "{name}");
+            if let Some((width, height)) = dimensions {
+                assert_eq!(preview["width"], width, "{name}");
+                assert_eq!(preview["height"], height, "{name}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn preview_classifies_media_code_and_office_payloads() {
+        let root = temp_dir("kinds");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("song.mp3"), b"ID3").unwrap();
+        std::fs::write(work.join("clip.mp4"), b"ftyp").unwrap();
+        std::fs::write(work.join("doc.pdf"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(work.join("main.rs"), b"fn main() {}\n").unwrap();
+        let xlsx = zip_bytes(&[
+            (
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+                  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+                  <Default Extension="xml" ContentType="application/xml"/>
+                  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+                  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+                </Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+                </Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
+                </workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+                </Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c></row></sheetData>
+                </worksheet>"#,
+            ),
+        ]);
+        std::fs::write(work.join("table.xlsx"), xlsx).unwrap();
+        let docx = zip_bytes(&[(
+            "word/document.xml",
+            br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        std::fs::write(work.join("note.docx"), docx).unwrap();
+
+        let store = ArtifactStore::open(&root.join("data")).unwrap();
+        let files: Vec<Value> = [
+            "song.mp3",
+            "clip.mp4",
+            "doc.pdf",
+            "main.rs",
+            "table.xlsx",
+            "note.docx",
+        ]
+        .iter()
+        .map(|name| json!({ "path": work.join(name).to_string_lossy() }))
+        .collect();
+        store.record_delivery(&work, &work, 1, "s", "d", &files);
+        let items = store.list(&work, 0, 10, None).unwrap();
+        let by_path = |name: &str| {
+            let id = items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["path"] == name)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            store.preview(&work, &id).unwrap()
+        };
+
+        let audio = by_path("song.mp3");
+        assert_eq!(audio["kind"], "audio");
+        assert_eq!(audio["status"], "ok");
+        assert_eq!(audio["mime"], "audio/mpeg");
+        assert!(audio.get("base64").is_none());
+
+        let video = by_path("clip.mp4");
+        assert_eq!(video["kind"], "video");
+        assert_eq!(video["mime"], "video/mp4");
+
+        let pdf = by_path("doc.pdf");
+        assert_eq!(pdf["kind"], "pdf");
+        assert_eq!(pdf["status"], "ok");
+
+        let rust = by_path("main.rs");
+        assert_eq!(rust["kind"], "text");
+        assert_eq!(rust["text"], "fn main() {}\n");
+
+        let sheet = by_path("table.xlsx");
+        assert_eq!(sheet["kind"], "xlsx");
+        assert_eq!(sheet["status"], "ok");
+        assert_eq!(sheet["sheets"][0]["rows"][0][0], "Hello");
+
+        let word = by_path("note.docx");
+        assert_eq!(word["kind"], "docx");
+        assert_eq!(word["status"], "ok");
+        let html = word["html"].as_str().unwrap();
+        assert!(html.contains("<p>Hi</p>"));
+        assert!(!html.contains("<script>"));
         let _ = std::fs::remove_dir_all(root);
     }
 }
