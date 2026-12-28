@@ -575,8 +575,7 @@ struct AssistantRow: View {
             if !assistant.taskReports.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(assistant.taskReports, id: \.taskId) { report in
-                        TaskReportCardView(report: report, codeCollapsed: codeCollapsed,
-                                           onPreviewFence: onPreviewFence) { onOpenTask(report.taskId) }
+                        TaskReportCardView(report: report) { onOpenTask(report.taskId) }
                     }
                 }
             }
@@ -966,49 +965,25 @@ struct TaskCardRow: View {
 
 struct TaskReportCardView: View {
     let report: TaskReportCard
-    let codeCollapsed: Bool
-    var onPreviewFence: (String, String) -> Void
     var onOpen: () -> Void
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     var body: some View {
         let tint = taskTint(report.status, c)
-        let heading = report.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let summary = report.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let showHeading = !heading.isEmpty && !summary.replacingOccurrences(of: #"^#+\s*"#, with: "", options: .regularExpression).hasPrefix(heading)
-        VStack(spacing: 0) {
-            ChatFileCardRow(
-                systemName: "cpu",
-                iconTint: tint,
-                iconBackground: taskIconBackground(report.status, c),
-                title: report.task.isEmpty ? "#\(report.taskId)" : "#\(report.taskId) \(report.task)",
-                meta: [report.subAgentName.isEmpty ? (locale == "en" ? "Sub-agent" : "子智能体") : report.subAgentName,
-                       statusLabel(report.status, locale: locale)].filter { !$0.isEmpty }.joined(separator: " · "),
-                actionLabel: locale == "en" ? "Open" : "打开",
-                chrome: false,
-                onClick: onOpen
-            )
-            if showHeading || !summary.isEmpty {
-                Rectangle().fill(c.border).frame(height: 0.5)
-                VStack(alignment: .leading, spacing: 8) {
-                    if showHeading {
-                        Text(heading)
-                            .font(.system(size: 13.5 * scale, weight: .semibold))
-                            .foregroundStyle(c.text)
-                    }
-                    if !summary.isEmpty {
-                        CollapsibleMarkdownView(text: report.summary, defaultCollapseCode: codeCollapsed,
-                                                onPreviewFence: onPreviewFence)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
+        let short = (report.shortTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = short.isEmpty ? report.task : short
+        ChatFileCardRow(
+            systemName: "cpu",
+            iconTint: tint,
+            iconBackground: taskIconBackground(report.status, c),
+            title: label.isEmpty ? "#\(report.taskId)" : "#\(report.taskId) \(label)",
+            meta: [report.subAgentName.isEmpty ? (locale == "en" ? "Sub-agent" : "子智能体") : report.subAgentName,
+                   statusLabel(report.status, locale: locale)].filter { !$0.isEmpty }.joined(separator: " · "),
+            actionLabel: locale == "en" ? "Open" : "打开",
+            chrome: false,
+            onClick: onOpen
+        )
         .background(c.surface)
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))

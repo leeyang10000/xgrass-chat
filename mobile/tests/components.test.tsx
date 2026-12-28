@@ -353,6 +353,53 @@ describe('chat panels and markdown', () => {
     expect(getByText('移动验收计划.md')).toBeTruthy();
   });
 
+  test('MessageRow renders a completed task report as one compact row without summary body', async () => {
+    const services = makeServices();
+    const onOpenTask = jest.fn();
+    const summary = '这是一整篇不应出现在主会话卡片里的天气报告正文。';
+    const reportEntry: any = {
+      kind: 'assistant',
+      id: 'r1',
+      timestamp: 1,
+      thinking: '',
+      thinkingRunning: false,
+      text: '',
+      tools: [],
+      planCards: [],
+      taskCards: [],
+      taskReports: [{
+        taskId: 7,
+        sessionId: null,
+        subAgentId: 1,
+        subAgentName: 'snake',
+        task: '查西安明天天气',
+        shortTitle: '查西安明天天气',
+        title: '西安天气',
+        summary,
+        citations: [],
+        status: 'completed',
+      }],
+      presented: [],
+      cards: [],
+      error: null,
+      stopReason: 'stop',
+      durationMs: 1000,
+      live: false,
+      finalized: true,
+      retryText: null,
+      notice: null,
+    };
+    const { getByTestId, getByText, queryByText } = await wrap(
+      <MessageRow entry={reportEntry} nodeLabel="工作室 Mac" defaultCodeCollapsed onOpenTask={onOpenTask} />,
+      services,
+    );
+    expect(getByTestId('chat.taskReport.7')).toBeTruthy();
+    expect(getByText('查西安明天天气')).toBeTruthy();
+    expect(queryByText(summary)).toBeNull();
+    await fireEvent.press(getByText('查西安明天天气'));
+    expect(onOpenTask).toHaveBeenCalledWith(7);
+  });
+
   test('ChatComposer shows disabled send without voice, enables with draft and shows unknown context', async () => {
     const services = makeServices();
     const { getByTestId, queryByTestId } = await wrap(<ChatComposer />, services);

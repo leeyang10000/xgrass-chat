@@ -433,6 +433,22 @@ impl Tool for DispatchTaskTool {
         };
         match self.backend.dispatch_tasks(requests).await {
             Ok(value) => {
+                // Wait mode blocks until the workers settle and returns each
+                // report's summary here. When there is a real summary the lead
+                // stays in this turn to write the short user-facing answer;
+                // failures or empty reports can still end the turn.
+                let has_waited_report = value.get("waited").and_then(Value::as_bool) == Some(true)
+                    && value
+                        .get("reports")
+                        .and_then(Value::as_array)
+                        .is_some_and(|reports| {
+                            reports.iter().any(|report| {
+                                report
+                                    .get("summary")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|summary| !summary.trim().is_empty())
+                            })
+                        });
                 let cards = value
                     .get("taskCards")
                     .and_then(Value::as_array)
@@ -447,9 +463,7 @@ impl Tool for DispatchTaskTool {
                         "taskCard": first,
                     }));
                 }
-                // The worker now runs on its own (or the wait already produced
-                // its report). Do not start another model call.
-                outcome.conclude_turn = true;
+                outcome.conclude_turn = !has_waited_report;
                 outcome
             }
             Err(message) => ToolOutcome::failure("dispatch_task", "DISPATCH_FAILED", message),
@@ -576,7 +590,10 @@ mod tests {
     use super::*;
     use crate::host::{StdHostFs, StdHostShell};
 
-    struct StubBackend;
+    #[derive(Default)]
+    struct StubBackend {
+        dispatch_response: Option<Value>,
+    }
 
     #[async_trait]
     impl OrchestratorBackend for StubBackend {
@@ -611,6 +628,9 @@ mod tests {
             Ok(json!({ "id": id }))
         }
         async fn dispatch_tasks(&self, tasks: Vec<DispatchTaskRequest>) -> Result<Value, String> {
+            if let Some(response) = &self.dispatch_response {
+                return Ok(response.clone());
+            }
             let cards: Vec<Value> = tasks
                 .iter()
                 .enumerate()
@@ -707,7 +727,7 @@ mod tests {
 
     #[test]
     fn dispatch_schema_points_the_lead_at_read_work_models() {
-        let schema = DispatchTaskTool::new(Arc::new(StubBackend)).schema();
+        let schema = DispatchTaskTool::new(Arc::new(StubBackend::default())).schema();
         let description = schema.parameters.to_string();
         assert!(description.contains("provider"));
         assert!(description.contains("model"));
@@ -763,7 +783,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_dispatch_concludes_the_turn() {
-        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "sub_agent_id": 1, "task": "查天气" }))
             .await;
         assert!(!outcome.is_error);
@@ -774,8 +794,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waited_dispatch_with_reports_keeps_the_turn_for_the_short_answer() {
+        let backend = StubBackend {
+            dispatch_response: Some(json!({
+                "tasks": [{ "taskId": 7, "status": "completed" }],
+                "taskCards": [{ "taskId": 7, "status": "completed" }],
+                "taskCard": { "taskId": 7, "status": "completed" },
+                "waited": true,
+                "reports": [{
+                    "taskId": 7,
+                    "status": "completed",
+                    "summary": "明天西安晴转多云，0～9℃。"
+                }]
+            })),
+        };
+        let outcome = DispatchTaskTool::new(Arc::new(backend))
+            .execute(&ctx(), json!({ "sub_agent_id": 1, "task": "查天气" }))
+            .await;
+        assert!(!outcome.is_error);
+        assert!(!outcome.conclude_turn);
+    }
+
+    #[tokio::test]
+    async fn a_waited_dispatch_without_a_summary_still_concludes_the_turn() {
+        for reports in [
+            json!([]),
+            json!([{ "taskId": 7, "status": "failed", "reason": "error" }]),
+            json!([{ "taskId": 7, "status": "completed", "summary": "   " }]),
+        ] {
+            let backend = StubBackend {
+                dispatch_response: Some(json!({
+                    "tasks": [{ "taskId": 7, "status": "completed" }],
+                    "taskCards": [{ "taskId": 7, "status": "completed" }],
+                    "taskCard": { "taskId": 7, "status": "completed" },
+                    "waited": true,
+                    "reports": reports
+                })),
+            };
+            let outcome = DispatchTaskTool::new(Arc::new(backend))
+                .execute(&ctx(), json!({ "sub_agent_id": 1, "task": "查天气" }))
+                .await;
+            assert!(!outcome.is_error);
+            assert!(outcome.conclude_turn);
+        }
+    }
+
+    #[tokio::test]
     async fn a_batch_dispatch_returns_every_card() {
-        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend::default()))
             .execute(
                 &ctx(),
                 json!({
@@ -796,7 +862,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_item_without_a_task_is_rejected() {
-        let outcome = DispatchTaskTool::new(Arc::new(StubBackend))
+        let outcome = DispatchTaskTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "tasks": [{ "sub_agent_id": 1 }] }))
             .await;
         assert!(outcome.is_error);
@@ -805,7 +871,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_send_concludes_the_turn() {
-        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "sub_agent_id": 1, "message": "继续" }))
             .await;
         assert!(!outcome.is_error);
@@ -814,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_task_id_is_forwarded_for_continue() {
-        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend::default()))
             .execute(
                 &ctx(),
                 json!({ "sub_agent_id": 1, "task_id": 31, "message": "继续" }),
@@ -838,7 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_legacy_mode_argument_is_ignored_and_delivery_stays_immediate() {
-        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend::default()))
             .execute(
                 &ctx(),
                 json!({ "sub_agent_id": 1, "message": "继续", "mode": "later" }),
@@ -858,7 +924,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_action_needs_no_message() {
-        let outcome = SendSubagentTool::new(Arc::new(StubBackend))
+        let outcome = SendSubagentTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "sub_agent_id": 3, "action": "interrupt" }))
             .await;
         assert!(!outcome.is_error);
@@ -877,13 +943,13 @@ mod tests {
 
     #[test]
     fn schemas_describe_proportional_task_depth() {
-        let agent_class = AgentClassTool::new(Arc::new(StubBackend))
+        let agent_class = AgentClassTool::new(Arc::new(StubBackend::default()))
             .schema()
             .parameters
             .to_string();
         assert!(agent_class.contains("depth-neutral"));
 
-        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend)).schema();
+        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend::default())).schema();
         let dispatch_args = dispatch.parameters.to_string();
         assert!(dispatch_args.contains("Keep quick checks narrow"));
         assert!(dispatch_args.contains("risks and required verification"));
@@ -892,7 +958,7 @@ mod tests {
         assert!(dispatch_args.contains("presented / summary.files paths to reuse"));
         assert!(!dispatch_args.contains("workspace paths or a markdown file"));
 
-        let send = SendSubagentTool::new(Arc::new(StubBackend)).schema();
+        let send = SendSubagentTool::new(Arc::new(StubBackend::default())).schema();
         let message = send.parameters["properties"]["message"]["description"]
             .as_str()
             .unwrap_or_default();
@@ -913,13 +979,13 @@ mod tests {
 
     #[tokio::test]
     async fn argument_errors_keep_the_lead_turning() {
-        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend))
+        let dispatch = DispatchTaskTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "sub_agent_id": 1 }))
             .await;
         assert!(dispatch.is_error);
         assert!(!dispatch.conclude_turn);
 
-        let missing_message = SendSubagentTool::new(Arc::new(StubBackend))
+        let missing_message = SendSubagentTool::new(Arc::new(StubBackend::default()))
             .execute(&ctx(), json!({ "sub_agent_id": 1 }))
             .await;
         assert!(missing_message.is_error);

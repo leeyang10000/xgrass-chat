@@ -305,12 +305,14 @@ struct TaskReportCard: Codable, Equatable, Sendable {
     let taskId: Int
     var subAgentName: String = ""
     var task: String = ""
+    var shortTitle: String? = nil
     var title: String? = nil
     var summary: String = ""
     var status: String = "completed"
     static func from(_ o: JSONValue) -> TaskReportCard {
         TaskReportCard(taskId: o.int("taskId", o.int("task_id")),
                        subAgentName: o.str("subAgentName"), task: o.str("task"),
+                       shortTitle: o.strOrNull("shortTitle"),
                        title: o.strOrNull("title"), summary: o.str("summary"),
                        status: o.str("status", "completed"))
     }

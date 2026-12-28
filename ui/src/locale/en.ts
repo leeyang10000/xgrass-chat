@@ -246,7 +246,7 @@ export const en: Record<LocaleKey, string> = {
   "agent.busySend.queue": "Queue message",
   "agent.busySend.now": "Send immediately",
   "agent.afterDispatch": "After dispatching tasks",
-  "agent.afterDispatchHint": "Choose what the lead does after dispatch: wait for the sub-agent to finish and show the report, or return the composer immediately.",
+  "agent.afterDispatchHint": "Choose what the lead does after dispatch: wait for the sub-agent to finish and let the lead give a brief conclusion, or return the composer immediately.",
   "agent.afterDispatch.continue": "Continue",
   "agent.afterDispatch.wait": "Wait",
   "agent.multiTask": "Multitasking",

@@ -726,7 +726,9 @@ test("a persisted worker report replays on its own completion-card row", () => {
   assert.equal(row.kind, "assistant");
   if (row.kind !== "assistant") return;
   assert.deepEqual(row.taskReports, [report]);
-  // The summary lives in the card, not a second markdown block or process row.
+  // The summary lives in the taskReport/detail data, not a second markdown
+  // block or process row on the main transcript.
+  assert.equal(row.taskReports[0]?.summary, summary);
   assert.equal(row.blocks.some((block) => block.kind === "text"), false);
   assert.equal(row.blocks.some((block) => block.kind === "process"), false);
   assert.deepEqual(row.presented, [{ path: "/tmp/续章.md", description: "续章" }]);

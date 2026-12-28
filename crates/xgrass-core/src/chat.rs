@@ -214,10 +214,9 @@ impl QuestionBridge {
     }
 }
 
-/// What a pooled sub-agent reminder is about. Completed and failed tasks no
-/// longer pool a reminder (their reports are written directly), but older
-/// sessions and future notice kinds still share this shape.
-#[allow(dead_code)]
+/// What a pooled sub-agent reminder is about. Completed and failed tasks pool
+/// a bounded summary so the lead can write a short user-facing answer, unless
+/// a wait-mode dispatch already holds the report for its tool result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PoolNoticeKind {
     TaskDone,
@@ -235,8 +234,13 @@ impl PoolNoticeKind {
     }
 }
 
-/// Reminder-only payload for one sub-agent event. It deliberately has no
-/// report, files, tool trace or closing text.
+/// A pooled report summary is capped so a huge worker report never floods the
+/// lead's reminder turn; the full text stays in the task card preview/history.
+const POOLED_SUMMARY_MAX_CHARS: usize = 1_200;
+
+/// Reminder-only payload for one sub-agent event. It carries no files, tool
+/// trace or closing text; a completed/failed task may include a bounded
+/// summary excerpt for the lead's short answer.
 #[derive(Clone, Debug)]
 pub(crate) struct PooledNotice {
     pub(crate) kind: PoolNoticeKind,
@@ -248,6 +252,7 @@ pub(crate) struct PooledNotice {
     pub(crate) preview: String,
     pub(crate) task_status: String,
     pub(crate) questions: Option<Vec<QuestionSpec>>,
+    pub(crate) summary: Option<String>,
 }
 
 impl PooledNotice {
@@ -270,7 +275,22 @@ impl PooledNotice {
             preview: preview_text(&task.task),
             task_status: task.status.clone(),
             questions,
+            summary: None,
         }
+    }
+
+    /// Attach a bounded copy of the worker's summary for a task completion
+    /// reminder. Empty summaries are omitted.
+    pub(crate) fn with_summary(mut self, summary: &str) -> Self {
+        let trimmed = summary.trim();
+        if !trimmed.is_empty() {
+            let mut text: String = trimmed.chars().take(POOLED_SUMMARY_MAX_CHARS).collect();
+            if trimmed.chars().count() > POOLED_SUMMARY_MAX_CHARS {
+                text.push('…');
+            }
+            self.summary = Some(text);
+        }
+        self
     }
 }
 
@@ -292,6 +312,11 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
         "You have {} sub-agent reminder(s) (not reports). Handle all in this turn. Reports are in the task card preview.\n",
         notices.len()
     );
+    if notices.iter().any(|notice| notice.summary.is_some()) {
+        text.push_str(
+            "For a completed or failed task reminder with a summary, write the user-facing answer now: for a completed task give the answer first in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give a short failure line from the summary. Point to the task card for details.\n",
+        );
+    }
     for (index, notice) in notices.iter().enumerate() {
         let preview = serde_json::to_string(&notice.preview).unwrap_or_default();
         text.push_str(&format!(
@@ -306,6 +331,12 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
             preview,
             serde_json::to_string(&notice.task_status).unwrap_or_default(),
         ));
+        if let Some(summary) = &notice.summary {
+            text.push_str(&format!(
+                " summary={}",
+                serde_json::to_string(summary).unwrap_or_default()
+            ));
+        }
         if let Some(questions) = &notice.questions {
             text.push_str(&format!(
                 " questions={}",
@@ -3184,8 +3215,8 @@ impl ChatService {
             while rx.recv().await.is_some() {
                 service.try_drain_main_pool();
                 service.try_drain_app_inbox();
-                // Continue-mode worker reports wake this loop only to persist
-                // their assistant row; there is no pooled reminder to drain.
+                // A completion reminder starts a lead turn above; keep the
+                // report row persisted while no turn owns the session.
                 service.flush_pending_log_idle();
             }
         });
@@ -5715,7 +5746,7 @@ fn permission_policy(config: &Config) -> String {
 
 /// Marker stamped into the current lead policy prompt. Existing sessions
 /// migrate their system head once from an older version and keep it stable.
-pub(crate) const MAIN_PROMPT_VERSION: &str = "main-forget-v2";
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-short-answer-v3";
 
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
@@ -5772,9 +5803,10 @@ fn main_system_prompt(config: &Config) -> String {
          and recheck only what the change affects. Match effort to risk and dependencies, not \
          request length.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. \
-         Do not wait, poll, or keep thinking about it. Put any acknowledgment in the same message \
-         as the tool call. When the user chose to wait, the tool result already carries each \
-         worker's summary.{capability}\n\n\
+         Do not wait, poll, or keep thinking about it. A short acknowledgment in the same message \
+         as the tool call is fine, but the real answer waits until the task comes back. When a \
+         `dispatch_task` result already carries completed `reports`, answer now in the same turn \
+         with the short answer below.{capability}\n\n\
          Following up:\n\
          - If the user wants to change, fix, extend or polish what an earlier COMPLETED task \
          produced (a file, page, report or code), dispatch a NEW task with \
@@ -5808,9 +5840,14 @@ fn main_system_prompt(config: &Config) -> String {
          instance's `latestTask.status`; answer in one or two sentences. Never dispatch a task \
          just to check progress. When the user asks where an earlier result/file is or what was \
          said, use `recall_history`; never dispatch a task for a pure lookup.\n\
-         - A worker's `summary` is published in this chat as the reply, with its presented \
-         files. Do not paraphrase, re-summarize or repeat it, and never ask the user to open a \
-         workspace file to see the result.\n\
+         - When a worker's `summary` comes back (in a wait result or a completion reminder), \
+         answer the user yourself: give the answer first in 2-5 plain, natural sentences. Keep \
+         only conclusions that help the user (for example for weather: cold or not, umbrella, \
+         air quality); do not recap report structure, source lists or comparison tables. Keep \
+         numbers, replace technical jargon with everyday words, and point to the task card for \
+         details instead of asking the user to open a workspace file. Never paste the worker's \
+         `summary` or a whole report into chat. For a failure, give a short failure line and \
+         the failed card; never invent results that did not happen.\n\
          - Use `ask_user_question` yourself when you need a detail or decision only the user can \
          supply; do not guess. When a sub-agent asks a question, relay exactly those questions \
          with `ask_user_question` — never rewrite, merge or answer them yourself — then end \
@@ -7606,8 +7643,18 @@ mod tests {
         assert!(prompt.contains("call `send_subagent` with that instance and its `task_id`"));
         assert!(prompt.contains("related_task_ids=[old task id]"));
         assert!(prompt.contains("Never interrupt a task and dispatch a replacement"));
-        assert!(prompt.contains("published in this chat as the reply"));
-        assert!(prompt.contains("Do not paraphrase, re-summarize or repeat it"));
+        assert!(
+            prompt.contains("When a `dispatch_task` result already carries completed `reports`")
+        );
+        assert!(prompt.contains("answer the user yourself"));
+        assert!(prompt.contains("give the answer first in 2-5 plain, natural sentences"));
+        assert!(prompt.contains("do not recap report structure, source lists or comparison tables"));
+        assert!(prompt.contains("Keep numbers, replace technical jargon with everyday words"));
+        assert!(prompt.contains("point to the task card for details"));
+        assert!(prompt.contains("Never paste the worker's `summary` or a whole report into chat"));
+        assert!(prompt.contains("never invent results that did not happen"));
+        assert!(!prompt.contains("Do not paraphrase, re-summarize or repeat it"));
+        assert!(!prompt.contains("published in this chat as the reply"));
         assert!(prompt.contains("whole current request exactly once"));
         assert!(prompt.contains("integration checks with one worker"));
         assert!(prompt.contains("Always set"));
@@ -12755,6 +12802,67 @@ mod tests {
         assert!(!text.contains("summary"));
         assert!(!text.contains("files"));
         assert!(!text.contains("tool"));
+        service.inner.busy.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_task_done_reminder_carries_a_bounded_summary() {
+        let (service, root) = test_service("main-pool-summary").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "查西安明天天气", None)
+            .unwrap();
+        let notice =
+            pooled_notice(PoolNoticeKind::TaskDone, &task, None).with_summary(&"晴".repeat(1_500));
+        service.inner.main_pool.lock().unwrap().push(notice);
+        let message = service.drain_main_pool().expect("combined message");
+        let text = message.text("\n");
+        assert!(text.contains("answer first in 2-5 plain sentences"));
+        assert!(text.contains("summary=\""));
+        assert!(text.contains(&"晴".repeat(1_200)));
+        assert!(!text.contains(&"晴".repeat(1_201)));
+        assert!(text.contains('…'));
+        service.inner.busy.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_empty_summary_is_omitted_from_a_pooled_notice() {
+        let (service, root) = test_service("main-pool-empty-summary").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "查天气", None)
+            .unwrap();
+        let notice = pooled_notice(PoolNoticeKind::TaskDone, &task, None).with_summary("   ");
+        assert!(notice.summary.is_none());
+        service.inner.main_pool.lock().unwrap().push(notice);
+        let message = service.drain_main_pool().expect("combined message");
+        let text = message.text("\n");
+        assert!(!text.contains("summary"));
+        assert!(!text.contains("2-5 plain sentences"));
         service.inner.busy.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(root);
     }

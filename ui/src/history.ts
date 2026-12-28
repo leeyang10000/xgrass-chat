@@ -439,8 +439,8 @@ function messageBlocks(
   if (steps.length > 0) {
     blocks.push({ kind: "process", id: `${base}-process`, steps } satisfies ProcessBlock);
   }
-  // The completion card owns the worker summary, so the same markdown is not
-  // rendered a second time as this row's reply.
+  // The completion row stays compact; the worker summary belongs to the task
+  // detail/card data, never a second markdown reply on the main transcript.
   if (item.text && !report) {
     blocks.push({ kind: "text", id: `${base}-text`, text: item.text } satisfies TextBlock);
   }

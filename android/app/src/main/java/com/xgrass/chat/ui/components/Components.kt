@@ -815,9 +815,6 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
     }
     val label = report.shortTitle?.trim().orEmpty().ifBlank { report.task }
     val title = if (label.isNotBlank()) "#${report.taskId} $label" else "#${report.taskId}"
-    val heading = report.title?.trim().orEmpty()
-    val summary = report.summary.trim()
-    val showHeading = heading.isNotBlank() && !summary.replace(Regex("^#+\\s*"), "").startsWith(heading)
     Column(
         Modifier
             .fillMaxWidth()
@@ -863,22 +860,6 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
             }
             Spacer(Modifier.width(8.dp))
             CardOpenPill(label = if (en) "Open" else "打开", onClick = { onClick(report.taskId) })
-        }
-        if (showHeading || summary.isNotBlank()) {
-            Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
-            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 14.dp)) {
-                if (showHeading) {
-                    Text(
-                        heading,
-                        color = c.text,
-                        style = XType.base(13.5f * chatFontScale(), 1.4f, FontWeight.SemiBold),
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                }
-                if (summary.isNotBlank()) {
-                    CollapsibleMarkdownText(summary, messageKey = "report-${report.taskId}")
-                }
-            }
         }
     }
 }

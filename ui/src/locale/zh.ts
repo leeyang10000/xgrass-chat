@@ -242,7 +242,7 @@ export const zh = {
   "agent.busySend.queue": "排队发送",
   "agent.busySend.now": "立即发送",
   "agent.afterDispatch": "分发完任务后",
-  "agent.afterDispatchHint": "选择主智能体派发任务后的行为：等待子智能体完成并直接显示报告，或立即把输入框交还给你。",
+  "agent.afterDispatchHint": "选择主智能体派发任务后的行为：等待子智能体完成后由主智能体给出简短结论，或立即把输入框交还给你。",
   "agent.afterDispatch.continue": "继续",
   "agent.afterDispatch.wait": "等待",
   "agent.multiTask": "多任务处理",

@@ -4,8 +4,9 @@
 //! `pending` task row, and the runtime starts it FIFO when capacity allows.
 //! Task completion is gated on `summary`. `promote` is recommended only when
 //! the task produced a reusable class improvement. Summaries are queued as
-//! parent surface context and never wake the lead model. Only a worker
-//! question wakes the lead.
+//! parent surface context; an async completion also pools a bounded reminder
+//! so the lead wakes to write a short user-facing answer. A worker question
+//! wakes the lead the same way.
 
 #![allow(clippy::items_after_test_module)]
 
@@ -37,7 +38,8 @@ use crate::agent_class::{
 };
 use crate::chat::{
     assemble_worker_pipeline, KbCompactionArchiver, MainPool, PendingLog, PendingRecord,
-    PipelineEnv, QuestionBridge, WorkerJobNotifier, WorkerQuestionAsker,
+    PipelineEnv, PoolNoticeKind, PooledNotice, QuestionBridge, WorkerJobNotifier,
+    WorkerQuestionAsker,
 };
 use crate::events::ChatEvent;
 use crate::handoff;
@@ -48,6 +50,35 @@ use crate::settings::{Settings, WorkerModel};
 const MAX_CONCURRENCY: usize = 8;
 /// Hard stop for a model that keeps ending without the completion gate.
 const MAX_GATE_NUDGES: u32 = 4;
+
+/// Queue a bounded completion reminder unless a wait-mode dispatch already
+/// holds this task for its tool result. Wait mode answers in the same turn;
+/// continue mode wakes the lead from `main_pool`.
+fn enqueue_completion_reminder(
+    awaited_tasks: &Mutex<HashSet<i64>>,
+    main_pool: &MainPool,
+    task: &TaskRecord,
+    sub_agent_id: i64,
+    sub_agent_name: impl Into<String>,
+    completed: bool,
+    summary: &str,
+) {
+    let awaited = awaited_tasks
+        .lock()
+        .expect("awaited tasks lock")
+        .remove(&task.id);
+    if awaited {
+        return;
+    }
+    let kind = if completed {
+        PoolNoticeKind::TaskDone
+    } else {
+        PoolNoticeKind::TaskFailed
+    };
+    let notice = PooledNotice::new(kind, sub_agent_id, sub_agent_name, "sleeping", task, None)
+        .with_summary(summary);
+    main_pool.lock().expect("main pool lock").push(notice);
+}
 
 /// The user-facing report a worker recorded with `summary`.
 #[derive(Clone, Debug, Default)]
@@ -329,6 +360,9 @@ pub struct SubAgentRuntime {
     live: Mutex<HashMap<i64, LiveHandle>>,
     /// Reports of finished tasks, keyed by task id, for a waiting dispatch.
     finished: Mutex<HashMap<i64, Value>>,
+    /// Tasks a wait-mode dispatch is blocking on; their completion returns the
+    /// summary through the tool result instead of pooling a reminder.
+    awaited_tasks: Mutex<HashSet<i64>>,
     /// Wakes waiters whenever any task settles.
     done_notify: Notify,
     self_ref: Mutex<Weak<Self>>,
@@ -369,6 +403,7 @@ impl SubAgentRuntime {
             questions,
             live: Mutex::new(HashMap::new()),
             finished: Mutex::new(HashMap::new()),
+            awaited_tasks: Mutex::new(HashSet::new()),
             done_notify: Notify::new(),
             self_ref: Mutex::new(Weak::new()),
         }
@@ -1085,8 +1120,8 @@ impl SubAgentRuntime {
         // completion card carries the task info, status and worker summary; the
         // summary markdown is no longer glued onto any existing live row.
         // summary.files plus the child's `present` results become that turn's
-        // presented files. No TaskDone reminder is pooled, so the lead model is
-        // not woken to paraphrase it.
+        // presented files. An async completion also pools a bounded reminder so
+        // the lead wakes to write the short user-facing answer.
         let summary = report
             .as_ref()
             .map(|report| report.summary.clone())
@@ -1179,6 +1214,23 @@ impl SubAgentRuntime {
             &usage,
             duration_ms,
         );
+        if let Ok(task) = self.classes.get_task(task_id) {
+            enqueue_completion_reminder(
+                &self.awaited_tasks,
+                &self.main_pool,
+                &task,
+                handle.sub_agent_id,
+                &handle.name,
+                report.is_some(),
+                &summary,
+            );
+        } else {
+            let _ = self
+                .awaited_tasks
+                .lock()
+                .expect("awaited tasks lock")
+                .remove(&task_id);
+        }
         let _ = self.main_pool_tx.send(());
         let finished = report
             .map(|report| {
@@ -1478,7 +1530,21 @@ impl SubAgentRuntime {
             )?;
             ids.push(created.id);
         }
-        self.pump()?;
+        if wait {
+            self.awaited_tasks
+                .lock()
+                .expect("awaited tasks lock")
+                .extend(ids.iter().copied());
+        }
+        if let Err(error) = self.pump() {
+            if wait {
+                let mut awaited = self.awaited_tasks.lock().expect("awaited tasks lock");
+                for id in &ids {
+                    awaited.remove(id);
+                }
+            }
+            return Err(error);
+        }
         if wait {
             self.wait_for_tasks(&ids).await;
         }
@@ -2764,6 +2830,7 @@ fn repair_dangling_tool_calls(session: &mut Session) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::db::Db;
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn temp_store() -> (ClassStore, PathBuf) {
@@ -3569,6 +3636,83 @@ mod tests {
         assert_eq!(logs[0].sub_agent_id, 0);
         assert_eq!(logs[1].sub_agent_id, 42);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn sample_task(id: i64) -> TaskRecord {
+        TaskRecord {
+            id,
+            class_id: 1,
+            sub_agent_id: 3,
+            task: "查西安明天天气".into(),
+            title: "西安天气".into(),
+            status: "completed".into(),
+            session_id: None,
+            provider: None,
+            model: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn continue_mode_completion_pools_a_bounded_summary() {
+        let awaited = Mutex::new(HashSet::new());
+        let pool: MainPool = Arc::new(Mutex::new(Vec::new()));
+        enqueue_completion_reminder(
+            &awaited,
+            &pool,
+            &sample_task(7),
+            3,
+            "snake",
+            true,
+            "明天西安晴转多云，0～9℃。",
+        );
+        let notices = pool.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, PoolNoticeKind::TaskDone);
+        assert_eq!(
+            notices[0].summary.as_deref(),
+            Some("明天西安晴转多云，0～9℃。")
+        );
+    }
+
+    #[test]
+    fn wait_mode_completion_does_not_pool_a_reminder() {
+        let awaited = Mutex::new(HashSet::from([7]));
+        let pool: MainPool = Arc::new(Mutex::new(Vec::new()));
+        enqueue_completion_reminder(
+            &awaited,
+            &pool,
+            &sample_task(7),
+            3,
+            "snake",
+            true,
+            "明天西安晴转多云，0～9℃。",
+        );
+        assert!(pool.lock().unwrap().is_empty());
+        assert!(!awaited.lock().unwrap().contains(&7));
+    }
+
+    #[test]
+    fn a_failed_continue_completion_pools_a_task_failed_notice() {
+        let awaited = Mutex::new(HashSet::new());
+        let pool: MainPool = Arc::new(Mutex::new(Vec::new()));
+        enqueue_completion_reminder(
+            &awaited,
+            &pool,
+            &sample_task(8),
+            3,
+            "snake",
+            false,
+            "查天气失败：网络超时。",
+        );
+        let notices = pool.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, PoolNoticeKind::TaskFailed);
+        assert_eq!(
+            notices[0].summary.as_deref(),
+            Some("查天气失败：网络超时。")
+        );
     }
 }
 

@@ -471,11 +471,6 @@ function TaskReportView({
         </AppText>
         <Icon name="chevron-right" size={18} color={colors.tertiary} />
       </Pressable>
-      {report.summary ? (
-        <AppText variant="formBody" tone="secondary" style={{ marginTop: 6 }} selectable>
-          {report.summary}
-        </AppText>
-      ) : null}
       {files.map(file => (
         <AttachmentRow
           key={file.path}
