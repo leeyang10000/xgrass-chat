@@ -711,6 +711,25 @@ export function latestAssistantIndex(entries: Entry[]): number {
 }
 
 /**
+ * Reopen a settled (or crash-orphaned) assistant as the live turn.
+ *
+ * History marks an open `turn/start` as `stopReason: interrupted` so a reload
+ * of a dead session looks paused, not completed. A still-running task then
+ * hydrates that row as live; the interrupted label must not follow it.
+ */
+export function reopenLiveAssistant(assistant: AssistantEntry): AssistantEntry {
+  if (assistant.live && !assistant.finalized && assistant.stopReason == null) {
+    return assistant;
+  }
+  return {
+    ...assistant,
+    live: true,
+    finalized: false,
+    stopReason: undefined,
+  };
+}
+
+/**
  * Overlay live events continue the newest assistant even after it settled.
  * Unlike `withLiveAssistant` this never opens a second turn's chrome; if the
  * preview has no assistant yet, one is created.
@@ -730,12 +749,7 @@ export function continueLatestAssistant(
   }
   if (index === -1) return [...entries, mutate(newAssistant())];
   const next = [...entries];
-  const assistant = next[index] as AssistantEntry;
-  const resumed =
-    assistant.live && !assistant.finalized
-      ? assistant
-      : { ...assistant, live: true, finalized: false };
-  next[index] = mutate(resumed);
+  next[index] = mutate(reopenLiveAssistant(next[index] as AssistantEntry));
   return next;
 }
 

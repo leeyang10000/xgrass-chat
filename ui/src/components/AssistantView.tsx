@@ -554,7 +554,7 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {aborted || interrupted ? (
+      {!live && (aborted || interrupted) ? (
         <div className="stopped-note">
           <span className="stopped-pill">
             {aborted ? t("run.aborted") : t("run.paused")}

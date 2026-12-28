@@ -57,6 +57,7 @@ import {
   finishThinking,
   latestAssistantIndex,
   newAssistant,
+  reopenLiveAssistant,
   settleQuestionAsk,
   startContinuedTurn,
   startTool,
@@ -131,11 +132,7 @@ function latestTodos(entries: Entry[]): TodoItem[] {
 /** A still-running task's last reply is live; history replay marks every row settled. */
 function resumeIfRunning(entries: Entry[], status: string): Entry[] {
   if (status !== "running" && status !== "waiting_user") return entries;
-  return withLatestAssistant(entries, (assistant) =>
-    assistant.live && !assistant.finalized
-      ? assistant
-      : { ...assistant, live: true, finalized: false },
-  );
+  return withLatestAssistant(entries, reopenLiveAssistant);
 }
 
 function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {

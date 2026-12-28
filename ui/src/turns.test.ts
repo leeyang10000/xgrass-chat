@@ -21,6 +21,7 @@ import {
   dismissApproval,
   dropEmptyLiveAssistants,
   newAssistant,
+  reopenLiveAssistant,
   settleQuestionAsk,
   settleSubagent,
   startContinuedTurn,
@@ -542,6 +543,30 @@ test("preview live events resume the settled row instead of opening another", ()
   assert.equal(assistant.live, true);
   assert.equal(assistant.finalized, false);
   assert.equal(assistant.startedAt, 1000);
+});
+
+test("reopening a live assistant drops a stale interrupted stop reason", () => {
+  const orphaned: AssistantEntry = {
+    ...newAssistant(),
+    live: false,
+    finalized: true,
+    stopReason: "interrupted",
+  };
+  const reopened = reopenLiveAssistant(orphaned);
+  assert.equal(reopened.live, true);
+  assert.equal(reopened.finalized, false);
+  assert.equal(reopened.stopReason, undefined);
+
+  const continued = continueLatestAssistant([orphaned], (assistant) => assistant);
+  assert.equal(assistantAt(continued, 0).stopReason, undefined);
+
+  const alreadyLive: AssistantEntry = {
+    ...newAssistant(),
+    live: true,
+    finalized: false,
+    stopReason: "interrupted",
+  };
+  assert.equal(reopenLiveAssistant(alreadyLive).stopReason, undefined);
 });
 
 test("preview live events create a row when the overlay has none", () => {
