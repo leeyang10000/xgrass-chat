@@ -66,7 +66,7 @@ pub struct SubAgentRecord {
 
 /// One dispatched task. `session_id` is set when the child session is created.
 /// `provider`/`model` pin the worker route chosen at dispatch; a resumed task
-/// keeps the same route.
+/// keeps the same route. `title` is the short card label from `dispatch_task`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
@@ -74,6 +74,8 @@ pub struct TaskRecord {
     pub class_id: i64,
     pub sub_agent_id: i64,
     pub task: String,
+    #[serde(default)]
+    pub title: String,
     pub status: String,
     pub session_id: Option<String>,
     pub provider: Option<String>,
@@ -448,7 +450,7 @@ impl ClassStore {
         task: &str,
         model: Option<(&str, &str)>,
     ) -> Result<TaskRecord, String> {
-        self.create_task_with_handoff(class_id, sub_agent_id, task, model, None)
+        self.create_task_with_handoff(class_id, sub_agent_id, task, model, None, "")
     }
 
     /// Create a task and, when supplied, its handoff snapshot in one SQLite
@@ -460,11 +462,13 @@ impl ClassStore {
         task: &str,
         model: Option<(&str, &str)>,
         handoff: Option<(&str, &Value)>,
+        title: &str,
     ) -> Result<TaskRecord, String> {
         let task = task.trim();
         if task.is_empty() {
             return Err("task text must not be empty".into());
         }
+        let title = title.trim();
         let now = now();
         let (provider, model) = match model {
             Some((provider, model)) => (Some(provider.trim()), Some(model.trim())),
@@ -475,9 +479,9 @@ impl ClassStore {
             .transaction()
             .map_err(|e| format!("begin task transaction: {e}"))?;
         tx.execute(
-            "INSERT INTO tasks (class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'pending', NULL, ?4, ?5, ?6, ?7)",
-            params![class_id, sub_agent_id, task, provider, model, now, now],
+            "INSERT INTO tasks (class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, ?6, ?7, ?8)",
+            params![class_id, sub_agent_id, task, title, provider, model, now, now],
         )
         .map_err(|e| format!("create task: {e}"))?;
         let id = tx.last_insert_rowid();
@@ -536,7 +540,7 @@ impl ClassStore {
     pub fn get_task(&self, id: i64) -> Result<TaskRecord, String> {
         let conn = self.db.connection();
         conn.query_row(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE id = ?1",
+            "SELECT id, class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE id = ?1",
             params![id],
             task_from_row,
         )
@@ -558,7 +562,7 @@ impl ClassStore {
 
     pub fn list_tasks(&self, filter: TaskFilter) -> Result<Vec<TaskRecord>, String> {
         let mut sql = String::from(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE 1 = 1",
+            "SELECT id, class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE 1 = 1",
         );
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(sub_agent_id) = filter.sub_agent_id {
@@ -595,7 +599,7 @@ impl ClassStore {
     ) -> Result<Option<TaskRecord>, String> {
         let conn = self.db.connection();
         conn.query_row(
-            "SELECT id, class_id, sub_agent_id, task, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE sub_agent_id = ?1 ORDER BY id DESC LIMIT 1",
+            "SELECT id, class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE sub_agent_id = ?1 ORDER BY id DESC LIMIT 1",
             params![sub_agent_id],
             task_from_row,
         )
@@ -655,12 +659,13 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         class_id: row.get(1)?,
         sub_agent_id: row.get(2)?,
         task: row.get(3)?,
-        status: row.get(4)?,
-        session_id: row.get(5)?,
-        provider: row.get(6)?,
-        model: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        title: row.get(4)?,
+        status: row.get(5)?,
+        session_id: row.get(6)?,
+        provider: row.get(7)?,
+        model: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -795,6 +800,7 @@ mod tests {
             .unwrap();
         assert_eq!(task.status, "pending");
         assert!(task.session_id.is_none());
+        assert_eq!(task.title, "");
         assert_eq!(task.provider.as_deref(), Some("test"));
         assert_eq!(task.model.as_deref(), Some("good-model"));
         store.set_task_session(task.id, "session-1").unwrap();
@@ -813,6 +819,18 @@ mod tests {
             })
             .unwrap();
         assert!(pending.is_empty());
+        let titled = store
+            .create_task_with_handoff(
+                class.id,
+                instance.id,
+                "in snake.html 原地修改",
+                None,
+                None,
+                "修改贪吃蛇",
+            )
+            .unwrap();
+        assert_eq!(titled.title, "修改贪吃蛇");
+        assert_eq!(store.get_task(titled.id).unwrap().title, "修改贪吃蛇");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

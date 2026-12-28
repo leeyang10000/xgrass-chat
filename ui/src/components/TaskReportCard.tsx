@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Bot } from "lucide-react";
 import type { TaskReportCard as TaskReportCardModel } from "../types";
 import { useLocale } from "../lib/locale";
+import { taskRowTitle } from "../lib/taskTitle";
 import { taskStatusKey } from "../lib/taskStatus";
 import { Markdown } from "./Markdown";
 import { TaskPreview } from "./TaskPreview";
@@ -15,8 +16,7 @@ import { TaskPreview } from "./TaskPreview";
 export function TaskReportCard({ card }: { card: TaskReportCardModel }) {
   const { t } = useLocale();
   const [open, setOpen] = useState(false);
-  const taskText = card.task.trim();
-  const title = taskText ? `#${card.taskId} ${taskText}` : `#${card.taskId}`;
+  const title = taskRowTitle(card.taskId, card.task, card.shortTitle);
   const summary = card.summary.trim();
   const heading = card.title?.trim() ?? "";
   const showHeading =

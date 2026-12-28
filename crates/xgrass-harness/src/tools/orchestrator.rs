@@ -8,11 +8,17 @@ use serde_json::{json, Value};
 use crate::llm::ToolSchema;
 use crate::tool::{Tool, ToolContext, ToolOutcome};
 
+/// Compact card label; longer values are stored truncated.
+const TASK_TITLE_MAX_CHARS: usize = 80;
+
 /// One item in a `dispatch_task` call.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DispatchTaskRequest {
     pub sub_agent_id: i64,
     pub task: String,
+    /// Short card label in the user's language. Empty falls back to the first
+    /// line of `task` in the UI.
+    pub title: String,
     /// Worker route chosen from `read_work_models`; both halves travel
     /// together. `None` uses the first enabled worker model, else the chat
     /// model.
@@ -277,6 +283,7 @@ impl DispatchTaskTool {
                     Ok(DispatchTaskRequest {
                         sub_agent_id,
                         task: task.to_string(),
+                        title: task_title(item),
                         provider,
                         model,
                         related_task_ids,
@@ -299,6 +306,7 @@ impl DispatchTaskTool {
         Ok(vec![DispatchTaskRequest {
             sub_agent_id,
             task: task.to_string(),
+            title: task_title(args),
             provider,
             model,
             related_task_ids,
@@ -326,6 +334,20 @@ fn route_args(args: &Value) -> Result<(Option<String>, Option<String>), String> 
         (None, None) => Ok((None, None)),
         _ => Err("provider and model must be given together".into()),
     }
+}
+
+/// Trim and cap the optional card title. Missing or blank becomes empty so
+/// older clients and tests still dispatch; the UI then falls back to `task`.
+fn task_title(args: &Value) -> String {
+    let raw = args
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    raw.chars().take(TASK_TITLE_MAX_CHARS).collect()
 }
 
 /// Parse optional positive related task ids, preserving first-seen order and
@@ -360,6 +382,10 @@ impl Tool for DispatchTaskTool {
             "type": "string",
             "description": "This worker's goal, unseen context, constraints and observable success criteria. When revising a completed task, pass its id in related_task_ids and give only the delta; do not retype the whole old report. Include exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
         });
+        let title = json!({
+            "type": "string",
+            "description": "Required short card title in the user's language: a few words that name the work (for example Fix snake game). Never paste the full goal, a file path, or constraints here; those belong in task."
+        });
         let related = json!({
             "type": "array",
             "items": { "type": "number" },
@@ -367,12 +393,13 @@ impl Tool for DispatchTaskTool {
         });
         ToolSchema::new(
             "dispatch_task",
-            "Give one or more sub-agents work. Send a single { sub_agent_id, task } or a tasks array. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. When the user asks to change or extend what a COMPLETED task produced, dispatch a new task with `related_task_ids` (default); it gets a fresh child session and a bounded handoff of the old deliverables edited in place. Never put two tasks that edit the same file in one batch; merge coupled edits into one task. Returns task cards the user can open.",
+            "Give one or more sub-agents work. Send a single { sub_agent_id, title, task } or a tasks array. Always set title to a short card label; put the full goal in task. In parallel mode entries in one call run together: entries sharing a sub_agent_id are split across cloned instances of that class (name-2, ...), and different instances run side by side up to the global cap. In serial mode tasks stay FIFO, one at a time. Call `read_work_models` first and pick each task's `provider` + `model` from its `workers` list; omitting both uses the first enabled worker model, else the chat model. A provider/model outside that list is refused. A sleeping instance starts immediately; a working instance queues behind its current task. When the user asks to change or extend what a COMPLETED task produced, dispatch a new task with `related_task_ids` (default); it gets a fresh child session and a bounded handoff of the old deliverables edited in place. Never put two tasks that edit the same file in one batch; merge coupled edits into one task. Returns task cards the user can open.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
-                    "task": task,
+                    "title": title.clone(),
+                    "task": task.clone(),
                     "related_task_ids": related.clone(),
                     "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
@@ -383,12 +410,13 @@ impl Tool for DispatchTaskTool {
                             "type": "object",
                             "properties": {
                                 "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                                "title": title,
                                 "task": task,
                                 "related_task_ids": related,
                                 "provider": { "type": "string", "description": "Worker provider id from `read_work_models.workers`; requires `model`." },
                                 "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." }
                             },
-                            "required": ["sub_agent_id", "task"]
+                            "required": ["sub_agent_id", "title", "task"]
                         }
                     }
                 }
@@ -595,6 +623,7 @@ mod tests {
                         "classId": 1,
                         "className": "worker",
                         "task": request.task,
+                        "title": request.title,
                         "status": "running",
                     })
                 })
@@ -654,6 +683,7 @@ mod tests {
         .unwrap();
         assert_eq!(single[0].provider.as_deref(), Some("p"));
         assert_eq!(single[0].model.as_deref(), Some("fast"));
+        assert_eq!(single[0].title, "");
 
         let batch = DispatchTaskTool::requests(&json!({
             "tasks": [
@@ -700,6 +730,35 @@ mod tests {
         assert!(single_task.contains("observable success criteria"));
         assert!(single_task.contains("Cover the request once across tasks"));
         assert!(single_task.contains("integration checks together"));
+        let title = schema.parameters["properties"]["title"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(title.contains("short card title"));
+        assert_eq!(
+            schema.parameters["properties"]["tasks"]["items"]["required"],
+            json!(["sub_agent_id", "title", "task"])
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_forwards_a_short_card_title() {
+        let single = DispatchTaskTool::requests(&json!({
+            "sub_agent_id": 1,
+            "title": "  修改贪吃蛇  ",
+            "task": "in snake.html 原地修改（同一个文件，不要新建副本）"
+        }))
+        .unwrap();
+        assert_eq!(single[0].title, "修改贪吃蛇");
+
+        let batch = DispatchTaskTool::requests(&json!({
+            "tasks": [{
+                "sub_agent_id": 1,
+                "title": "写周报",
+                "task": "根据附件汇总本周进展"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(batch[0].title, "写周报");
     }
 
     #[tokio::test]

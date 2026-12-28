@@ -549,7 +549,9 @@ export function toolPresentation(
     case "dispatch_task":
       return {
         title: toolTitle(running, "tool.dispatchTask", t),
-        summary: shortText(value.task || value.message || resultPreview(resultText)),
+        summary: shortText(
+          value.title || value.task || value.message || resultPreview(resultText),
+        ),
       };
     case "send_subagent": {
       const interrupting = sendSubagentInterrupt(value, resultText);

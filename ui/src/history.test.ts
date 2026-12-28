@@ -598,6 +598,40 @@ test("dispatch_task replay builds a task card", () => {
   assert.equal(entry.taskCards[0]?.status, "running");
 });
 
+test("dispatch_task replay keeps the short card title", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "dispatch_task",
+            args: { sub_agent_id: 3, title: "审计仓库", task: "audit the repo" },
+            content: "queued",
+            details: {
+              taskCard: {
+                taskId: 11,
+                sessionId: "child-1",
+                subAgentId: 3,
+                subAgentName: "agent-1",
+                classId: 2,
+                className: "worker",
+                task: "audit the repo",
+                title: "审计仓库",
+                status: "running",
+              },
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.taskCards[0]?.title, "审计仓库");
+});
+
 test("a batched dispatch replays every task card", () => {
   const { entries } = historyToEntries(
     payload([

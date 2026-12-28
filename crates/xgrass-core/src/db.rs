@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     class_id INTEGER NOT NULL,
     sub_agent_id INTEGER NOT NULL,
     task TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     session_id TEXT,
     provider TEXT,
@@ -112,6 +113,7 @@ impl Db {
         // the columns to older databases instead of dropping task history.
         add_column_if_missing(&conn, "tasks", "provider", "TEXT")?;
         add_column_if_missing(&conn, "tasks", "model", "TEXT")?;
+        add_column_if_missing(&conn, "tasks", "title", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -612,9 +614,11 @@ mod tests {
             db.conn
                 .lock()
                 .unwrap()
-                .query_row("SELECT value FROM settings WHERE key = 'palette'", [], |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'palette'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
                 .unwrap()
         };
         let mut settings = db.load_settings().unwrap();

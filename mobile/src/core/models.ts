@@ -245,6 +245,7 @@ export interface TaskCard {
   classId: number;
   className: string;
   task: string;
+  title?: string;
   status: string;
   capability: string | null;
   capabilityApp: string | null;
@@ -259,6 +260,7 @@ export function taskCardFromJson(o: JsonObject): TaskCard {
     classId: int(o, 'classId', int(o, 'class_id')),
     className: str(o, 'className', str(o, 'class_name')),
     task: str(o, 'task'),
+    title: str(o, 'title') || undefined,
     status: str(o, 'status', 'pending'),
     capability: strOrNull(o, 'capability'),
     capabilityApp: strOrNull(o, 'capabilityApp'),
@@ -269,6 +271,7 @@ export interface TaskReportCard {
   taskId: number;
   subAgentName: string;
   task: string;
+  shortTitle?: string | null;
   title: string | null;
   summary: string;
   status: string;
@@ -279,6 +282,7 @@ export function taskReportFromJson(o: JsonObject): TaskReportCard {
     taskId: int(o, 'taskId', int(o, 'task_id')),
     subAgentName: str(o, 'subAgentName'),
     task: str(o, 'task'),
+    shortTitle: strOrNull(o, 'shortTitle'),
     title: strOrNull(o, 'title'),
     summary: str(o, 'summary'),
     status: str(o, 'status', 'completed'),

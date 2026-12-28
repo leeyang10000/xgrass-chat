@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Bot } from "lucide-react";
 import type { TaskCard as TaskCardModel } from "../types";
 import { useLocale } from "../lib/locale";
+import { taskRowTitle } from "../lib/taskTitle";
 import { taskStatusKey, isLiveTaskStatus } from "../lib/taskStatus";
 import { transport } from "../transport";
 import { TaskPreview } from "./TaskPreview";
@@ -22,8 +23,7 @@ export function TaskCard({ card }: { card: TaskCardModel }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const taskText = card.task.trim();
-  const title = taskText ? `#${card.taskId} ${taskText}` : `#${card.taskId}`;
+  const title = taskRowTitle(card.taskId, card.task, card.title);
   const live = isLiveTaskStatus(card.status);
 
   const confirmInterrupt = async () => {

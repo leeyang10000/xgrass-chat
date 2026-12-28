@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronDown, ListChecks } from "lucide-react";
 import type { TaskCard } from "../types";
 import { useLocale } from "../lib/locale";
+import { taskRowTitle } from "../lib/taskTitle";
 import { TaskPreview } from "./TaskPreview";
 import { TodoMark } from "./TodoListPanel";
 
@@ -53,7 +54,7 @@ export function TaskListPanel({ tasks }: { tasks: TaskCard[] }) {
                 >
                   <TodoMark status="in_progress" />
                   <span className="task-list-text">
-                    {task.task.trim() || `#${task.taskId}`}
+                    {taskRowTitle(task.taskId, task.task, task.title)}
                   </span>
                   <span className="task-list-meta">{task.subAgentName}</span>
                 </button>

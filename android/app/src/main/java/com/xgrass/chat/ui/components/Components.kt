@@ -682,7 +682,8 @@ fun TaskCardView(card: TaskCard, onClick: (Int) -> Unit) {
         "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
         else -> c.blueSoft
     }
-    val title = if (card.task.isNotBlank()) "#${card.taskId} ${card.task}" else "#${card.taskId}"
+    val label = card.title.ifBlank { card.task }
+    val title = if (label.isNotBlank()) "#${card.taskId} $label" else "#${card.taskId}"
     val meta = listOf(
         card.subAgentName.ifBlank { if (en) "Sub-agent" else "子智能体" },
         localizedTaskStatus(status),
@@ -756,7 +757,7 @@ fun TaskListPanelView(
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "#${task.taskId} ${task.task}",
+                                "#${task.taskId} ${task.title.ifBlank { task.task }}",
                                 style = XType.base(14f, 1.45f),
                                 color = c.text,
                                 maxLines = 1,
@@ -812,7 +813,8 @@ fun TaskReportCardView(report: TaskReportCard, onClick: (Int) -> Unit) {
         "completed" -> c.green.copy(alpha = if (c.dark) 0.16f else 0.10f)
         else -> c.blueSoft
     }
-    val title = if (report.task.isNotBlank()) "#${report.taskId} ${report.task}" else "#${report.taskId}"
+    val label = report.shortTitle?.trim().orEmpty().ifBlank { report.task }
+    val title = if (label.isNotBlank()) "#${report.taskId} $label" else "#${report.taskId}"
     val heading = report.title?.trim().orEmpty()
     val summary = report.summary.trim()
     val showHeading = heading.isNotBlank() && !summary.replace(Regex("^#+\\s*"), "").startsWith(heading)

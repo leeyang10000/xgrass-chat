@@ -83,6 +83,15 @@ fn apply_task_report(
     citations: &[Value],
 ) {
     if let Some(object) = card.as_object_mut() {
+        // Dispatch `title` is the compact card label. The worker summary
+        // heading also uses `title`; keep the dispatch label as `shortTitle`
+        // so the report row does not fall back to the full instruction.
+        if let Some(existing) = object.get("title").and_then(Value::as_str) {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() && !object.contains_key("shortTitle") {
+                object.insert("shortTitle".into(), json!(trimmed));
+            }
+        }
         object.insert("status".into(), json!(status));
         object.insert("title".into(), json!(title));
         object.insert("summary".into(), json!(summary));
@@ -387,6 +396,7 @@ impl SubAgentRuntime {
             "classId": class.id,
             "className": class.name,
             "task": task.task,
+            "title": task.title,
             "status": task.status,
             "provider": task.provider,
             "model": task.model,
@@ -1349,6 +1359,7 @@ impl SubAgentRuntime {
             vec![DispatchTaskRequest {
                 sub_agent_id,
                 task: task.to_string(),
+                title: String::new(),
                 provider: None,
                 model: None,
                 related_task_ids: Vec::new(),
@@ -1463,6 +1474,7 @@ impl SubAgentRuntime {
                 handoff_payload
                     .as_ref()
                     .map(|payload| (parent_session.as_str(), payload)),
+                &request.title,
             )?;
             ids.push(created.id);
         }
@@ -3400,7 +3412,7 @@ mod tests {
 
     #[test]
     fn a_completion_card_carries_the_harvested_citations() {
-        let mut card = json!({ "taskId": 7, "status": "running" });
+        let mut card = json!({ "taskId": 7, "title": "修改贪吃蛇", "status": "running" });
         apply_task_report(
             &mut card,
             "completed",
@@ -3410,6 +3422,7 @@ mod tests {
         );
         assert_eq!(card["status"], "completed");
         assert_eq!(card["title"], "Report");
+        assert_eq!(card["shortTitle"], "修改贪吃蛇");
         assert_eq!(card["citations"][0]["url"], "https://a.test");
     }
 

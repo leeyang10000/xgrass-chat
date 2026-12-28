@@ -193,6 +193,7 @@ function taskCardFromRecord(raw: unknown): TaskCard | undefined {
     classId: typeof record.classId === "number" ? record.classId : 0,
     className: typeof record.className === "string" ? record.className : "",
     task: typeof record.task === "string" ? record.task : "",
+    ...(typeof record.title === "string" ? { title: record.title } : {}),
     status: typeof record.status === "string" ? record.status : "pending",
   };
 }
@@ -232,6 +233,9 @@ function taskReportFromRecord(raw: unknown): TaskReportCard | undefined {
     classId: typeof record.classId === "number" ? record.classId : undefined,
     className: typeof record.className === "string" ? record.className : undefined,
     task: typeof record.task === "string" ? record.task : "",
+    ...(typeof record.shortTitle === "string"
+      ? { shortTitle: record.shortTitle }
+      : {}),
     title: typeof record.title === "string" ? record.title : undefined,
     summary: typeof record.summary === "string" ? record.summary : "",
     ...(citations.length > 0 ? { citations } : {}),

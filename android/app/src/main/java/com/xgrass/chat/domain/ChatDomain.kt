@@ -211,6 +211,7 @@ data class ChatState(
                     val card = tasks[report.taskId] ?: TaskCard(report.taskId)
                     tasks[report.taskId] = card.copy(
                         task = card.task.ifEmpty { report.task.ifEmpty { report.title.orEmpty() } },
+                        title = card.title.ifEmpty { report.shortTitle.orEmpty() },
                         subAgentName = card.subAgentName.ifEmpty { report.subAgentName },
                         status = report.status,
                     )
@@ -905,6 +906,7 @@ object ChatReducer {
             subAgentId = agent.int("subAgentId"),
             subAgentName = agent.str("name", "子智能体"),
             task = agent.str("task", "任务 #$taskId"),
+            title = agent.str("title"),
             status = status,
             capability = agent.strOrNull("capability"),
             capabilityApp = agent.strOrNull("capabilityApp"),
@@ -937,6 +939,7 @@ object ChatReducer {
                 TaskCard(
                     taskId = taskId,
                     task = report?.task.orEmpty().ifEmpty { report?.title.orEmpty() },
+                    title = report?.shortTitle.orEmpty(),
                     subAgentName = report?.subAgentName.orEmpty(),
                     status = status,
                 ),

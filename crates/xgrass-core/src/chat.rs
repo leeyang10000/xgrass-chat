@@ -5760,7 +5760,9 @@ fn main_system_prompt(config: &Config) -> String {
          do not create an instance per task first. In parallel mode tasks sharing an instance \
          are split across cloned instances of its class; serial mode queues them one at a time.\n\
          - In the user's language give each worker only its goal, unseen context, constraints \
-         and observable success criteria, not implementation steps or note files. For a revision \
+         and observable success criteria, not implementation steps or note files. Always set \
+         `title` to a short card label of a few words; put the full goal in `task`, never a path \
+         dump or the whole instruction in `title`. For a revision \
          of a completed task, pass its id in `related_task_ids` and send only the delta: the \
          backend validates and hands over the conclusions, delivery batch and the exact file \
          paths (attachments and `summary.files` paths to reuse). \
@@ -7528,6 +7530,8 @@ mod tests {
         assert!(prompt.contains("Do not paraphrase, re-summarize or repeat it"));
         assert!(prompt.contains("whole current request exactly once"));
         assert!(prompt.contains("integration checks with one worker"));
+        assert!(prompt.contains("Always set"));
+        assert!(prompt.contains("`title` to a short card label"));
         assert!(prompt.contains("observable success criteria"));
         assert!(prompt.contains("risk and dependencies, not request length"));
         assert!(prompt.contains("recheck only what the change affects"));
@@ -8976,6 +8980,7 @@ mod tests {
             .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
                 sub_agent_id: sub.id,
                 task: "查天气".into(),
+                title: String::new(),
                 provider: Some("p".into()),
                 model: Some("fast".into()),
                 related_task_ids: Vec::new(),
@@ -8989,6 +8994,7 @@ mod tests {
             .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
                 sub_agent_id: sub.id,
                 task: "查天气".into(),
+                title: String::new(),
                 provider: None,
                 model: None,
                 related_task_ids: Vec::new(),
@@ -9001,6 +9007,7 @@ mod tests {
             .task_model(&xgrass_harness::tools::orchestrator::DispatchTaskRequest {
                 sub_agent_id: sub.id,
                 task: "查天气".into(),
+                title: String::new(),
                 provider: Some("p".into()),
                 model: Some("unlisted".into()),
                 related_task_ids: Vec::new(),
@@ -9457,6 +9464,7 @@ mod tests {
                 vec![DispatchTaskRequest {
                     sub_agent_id: sub.id,
                     task: "改标题".into(),
+                    title: String::new(),
                     provider: None,
                     model: None,
                     related_task_ids: vec![broken.id],
@@ -9483,6 +9491,7 @@ mod tests {
                 vec![DispatchTaskRequest {
                     sub_agent_id: sub.id,
                     task: "把月报标题改成 Q4，其余不变".into(),
+                    title: "改月报标题".into(),
                     provider: None,
                     model: None,
                     related_task_ids: vec![source.id, source.id],
@@ -9494,6 +9503,7 @@ mod tests {
         let new_id = result["taskId"].as_i64().unwrap();
         assert_ne!(new_id, source.id);
         assert_eq!(result["taskCard"]["relatedTaskIds"], json!([source.id]));
+        assert_eq!(result["taskCard"]["title"], "改月报标题");
         assert!(result["taskCard"].get("handoff").is_none());
         let handoff = service
             .inner
@@ -9588,6 +9598,7 @@ mod tests {
                     DispatchTaskRequest {
                         sub_agent_id: sub.id,
                         task: "改第一处".into(),
+                        title: String::new(),
                         provider: None,
                         model: None,
                         related_task_ids: vec![source.id],
@@ -9595,6 +9606,7 @@ mod tests {
                     DispatchTaskRequest {
                         sub_agent_id: second_sub.id,
                         task: "改第二处".into(),
+                        title: String::new(),
                         provider: None,
                         model: None,
                         related_task_ids: vec![source.id],
@@ -11583,6 +11595,7 @@ mod tests {
         xgrass_harness::tools::orchestrator::DispatchTaskRequest {
             sub_agent_id,
             task: task.to_string(),
+            title: String::new(),
             provider: None,
             model: None,
             related_task_ids: Vec::new(),

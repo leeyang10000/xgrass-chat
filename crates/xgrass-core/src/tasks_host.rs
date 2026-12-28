@@ -335,12 +335,17 @@ fn build_board(
             _ => SessionDisplay::default(),
         };
         let delivery_count = delivery_counts.get(&task.id).copied().unwrap_or(0);
+        let title = if !task.title.trim().is_empty() {
+            task.title.clone()
+        } else {
+            display.title.clone()
+        };
         tasks_out.push(json!({
             "id": task.id,
             "classId": task.class_id,
             "subAgentId": task.sub_agent_id,
             "task": task.task,
-            "title": display.title,
+            "title": title,
             "summary": display.summary,
             "error": display.error,
             "deliveryCount": delivery_count,

@@ -1069,6 +1069,8 @@ export interface TaskCard {
   classId: number;
   className: string;
   task: string;
+  /** Short card label from `dispatch_task.title`; omitted on older transcripts. */
+  title?: string;
   /** `pending` | `running` | `waiting_user` | `interrupted` | `completed` | `failed`. */
   status: string;
   /** The worker is using a capability right now (`cua` or `browser`). */
@@ -1091,8 +1093,10 @@ export interface TaskReportCard {
   subAgentName: string;
   classId?: number;
   className?: string;
-  /** The dispatched task text, shown as the card title. */
+  /** The dispatched task text, shown as the card title when no short label exists. */
   task: string;
+  /** Dispatch short title, preserved when the worker summary overwrites `title`. */
+  shortTitle?: string;
   /** Worker summary heading, when the worker recorded one. */
   title?: string;
   /** Worker summary markdown, rendered inside the card body. */

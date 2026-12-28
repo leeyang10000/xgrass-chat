@@ -383,7 +383,7 @@ function TaskRow({ card, onOpenTask }: { card: TaskCard; onOpenTask: (id: number
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`${t('chat.taskCard', { id: card.taskId })} ${card.task}`}
+      accessibilityLabel={`${t('chat.taskCard', { id: card.taskId })} ${card.title?.trim() || card.task}`}
       onPress={() => onOpenTask(card.taskId)}
       style={{
         marginTop: 8,
@@ -412,7 +412,7 @@ function TaskRow({ card, onOpenTask }: { card: TaskCard; onOpenTask: (id: number
         </AppText>
       </View>
       <AppText variant="formBody" style={{ flex: 1 }} numberOfLines={1}>
-        {card.task || card.subAgentName || `#${card.taskId}`}
+        {card.title?.trim() || card.task || card.subAgentName || `#${card.taskId}`}
       </AppText>
       <Icon name="chevron-right" size={18} color={colors.tertiary} />
     </Pressable>
@@ -444,7 +444,7 @@ function TaskReportView({
     >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${t('chat.taskReport')} ${report.title || report.task}`}
+        accessibilityLabel={`${t('chat.taskReport')} ${report.shortTitle || report.task || report.title || ''}`}
         onPress={() => onOpenTask(report.taskId)}
         style={{ flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 32 }}
       >
@@ -467,7 +467,7 @@ function TaskReportView({
           </AppText>
         </View>
         <AppText variant="formBody" style={{ fontWeight: '600', flex: 1 }} numberOfLines={1}>
-          {report.title || report.task || `#${report.taskId}`}
+          {report.shortTitle?.trim() || report.task || report.title || `#${report.taskId}`}
         </AppText>
         <Icon name="chevron-right" size={18} color={colors.tertiary} />
       </Pressable>
