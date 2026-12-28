@@ -1143,6 +1143,7 @@ impl AgentLoop {
 
         let mut continued = false;
         let mut conclude = false;
+        let mut dispatch_cards = Vec::new();
         for (call_id, name, arguments) in tool_calls {
             self.append(
                 "tool/call",
@@ -1198,12 +1199,23 @@ impl AgentLoop {
             if let Some(context) = outcome.additional_context.clone() {
                 self.inbox.next_step.push(context);
             }
+            if name == "dispatch_task" && !outcome.is_error && outcome.conclude_turn {
+                if let Some(cards) = outcome
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("taskCards"))
+                    .and_then(Value::as_array)
+                {
+                    dispatch_cards.extend(cards.iter().cloned());
+                }
+            }
             if outcome.conclude_turn {
                 conclude = true;
             }
             continued = true;
         }
         if conclude {
+            self.publish_created_task_notice(turn, step, &content, &dispatch_cards)?;
             Ok(StepResult::Concluded)
         } else if continued {
             Ok(StepResult::Continued)
@@ -2016,6 +2028,53 @@ impl AgentLoop {
             .map_err(session_error)
     }
 
+    /// After a concluding `dispatch_task`, speak a short user-facing notice
+    /// with `任务 #<id>` when the model did not write one. The turn otherwise
+    /// ends on the tool result and the chat stays silent.
+    fn publish_created_task_notice(
+        &mut self,
+        turn: u64,
+        step: u64,
+        content: &[ContentBlock],
+        cards: &[Value],
+    ) -> Result<(), LlmError> {
+        let spoken = content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let Some(notice) = crate::tools::orchestrator::created_task_notice(cards, &spoken) else {
+            return Ok(());
+        };
+        let live = if spoken.trim().is_empty() {
+            notice.clone()
+        } else {
+            format!("\n\n{notice}")
+        };
+        self.emit(AgentEvent::TextDelta {
+            index: 0,
+            text: live,
+        });
+        let message = Message::assistant(
+            vec![ContentBlock::text(notice)],
+            self.route.id.clone(),
+            self.profile.id.clone(),
+        );
+        self.append_surface(
+            "assistant/message",
+            json!({
+                "turn": turn,
+                "step": step,
+                "message": message,
+            }),
+            SurfaceOp::Append,
+        )?;
+        Ok(())
+    }
+
     fn emit(&self, event: AgentEvent) {
         (self.sink)(event);
     }
@@ -2372,6 +2431,72 @@ mod tests {
             .events()
             .iter()
             .any(|event| event.kind == "subagent/summary"));
+    }
+
+    struct ConcludeDispatch;
+
+    #[async_trait]
+    impl Tool for ConcludeDispatch {
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(
+                "dispatch_task",
+                "Give work.",
+                json!({ "type": "object" }),
+            )
+        }
+
+        async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+            let card = json!({
+                "taskId": 12,
+                "title": "查深圳实时天气",
+                "task": "查深圳实时天气",
+            });
+            let mut outcome = ToolOutcome::success("{}").with_meta(json!({
+                "taskCards": [card.clone()],
+                "taskCard": card,
+            }));
+            outcome.conclude_turn = true;
+            outcome
+        }
+    }
+
+    #[tokio::test]
+    async fn a_concluding_dispatch_speaks_a_created_task_notice() {
+        let response = tool_response(
+            "d",
+            "dispatch_task",
+            r#"{"sub_agent_id":1,"title":"查深圳实时天气","task":"查深圳实时天气"}"#,
+        );
+        let responses = vec![response.into_iter().map(Ok).collect()];
+        let adapter = Arc::new(RecordingAdapter::new(responses));
+        let (mut agent, events) = setup_adapter("dispatch-notice", adapter.clone());
+        agent.pipeline.register(Arc::new(ConcludeDispatch));
+        agent.followup(Message::user("查天气"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+        let spoken = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::TextDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(spoken.contains("任务 #12"), "{spoken}");
+        assert!(spoken.contains("查深圳实时天气"), "{spoken}");
+        let notice = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "assistant/message")
+            .expect("notice");
+        let text = notice.data["message"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("任务 #12"), "{text}");
     }
 
     #[tokio::test]

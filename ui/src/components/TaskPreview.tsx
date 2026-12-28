@@ -29,7 +29,7 @@ import {
   workspaceChangesFromRecord,
 } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
-import { presentedFromDetails } from "../present";
+import { presentedFilesFrom, presentedFromDetails, stampPresentedTaskId } from "../present";
 import { useFollowScroll } from "../lib/useFollowScroll";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
@@ -81,20 +81,9 @@ const loadTaskPreview = createPreviewLoader((taskId, view) =>
 
 const OPTIMISTIC_MATCH_MS = 15_000;
 
-function summaryFiles(value: unknown): PresentedFile[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((raw) => {
-    if (!raw || typeof raw !== "object") return [];
-    const entry = raw as Record<string, unknown>;
-    if (typeof entry.path !== "string") return [];
-    return [
-      {
-        path: entry.path,
-        description:
-          typeof entry.description === "string" ? entry.description : undefined,
-      },
-    ];
-  });
+function summaryFiles(value: unknown, taskId?: number): PresentedFile[] {
+  const files = presentedFilesFrom(value);
+  return taskId != null ? stampPresentedTaskId(files, taskId) : files;
 }
 
 function summaryCitations(value: unknown): Citation[] {
@@ -521,7 +510,7 @@ export function TaskPreview({
         const workerSummary: WorkerSummary = {
           title: typeof agent.title === "string" ? agent.title : undefined,
           summary: text,
-          files: summaryFiles(agent.files),
+          files: summaryFiles(agent.files, taskId),
         };
         setEntries((previous) => {
           if (latestAssistantIndex(previous) === -1) {
@@ -937,7 +926,7 @@ export function TaskPreview({
                   ? data.summary.title
                   : undefined,
               summary: data.summary.summary,
-              files: summaryFiles(data.summary.files),
+              files: summaryFiles(data.summary.files, taskId),
             },
           });
         }

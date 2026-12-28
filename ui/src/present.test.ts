@@ -25,17 +25,37 @@ test("presented files keep declaration order and later paths win", () => {
   assert.equal(mergePresentedFiles(current, []), current);
 });
 
+test("later files keep an earlier task id when they omit it", () => {
+  const merged = mergePresentedFiles(
+    [{ path: "C:/out/report.md", description: "Draft", taskId: 7 }],
+    [{ path: "C:/out/report.md", description: "Final report" }],
+  );
+  assert.deepEqual(merged, [
+    { path: "C:/out/report.md", description: "Final report", taskId: 7 },
+  ]);
+});
+
 test("tool metadata accepts only non-empty path entries", () => {
   assert.deepEqual(
     presentedFromDetails({
       files: [
-        { path: " C:/out/report.docx ", description: " Final deliverable " },
+        {
+          path: " C:/out/report.docx ",
+          description: " Final deliverable ",
+          taskId: 13,
+        },
         { path: "  " },
         { description: "no path" },
         "nope",
       ],
     }),
-    [{ path: "C:/out/report.docx", description: "Final deliverable" }],
+    [
+      {
+        path: "C:/out/report.docx",
+        description: "Final deliverable",
+        taskId: 13,
+      },
+    ],
   );
   assert.deepEqual(presentedFromDetails(null), []);
 });

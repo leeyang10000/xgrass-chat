@@ -31,6 +31,7 @@ import {
   mergePresentedFiles,
   presentedFilesFrom,
   presentedFromTool,
+  stampPresentedTaskId,
 } from "./present.ts";
 import { isReportOnlyAssistant, jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
@@ -182,6 +183,16 @@ function subagentFromDetails(
   };
 }
 
+function parseTaskCreatedAt(raw: unknown): string | number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) return numeric;
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
+
 function taskCardFromRecord(raw: unknown): TaskCard | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
@@ -189,6 +200,7 @@ function taskCardFromRecord(raw: unknown): TaskCard | undefined {
     return undefined;
   }
   if (typeof record.subAgentName !== "string") return undefined;
+  const createdAt = parseTaskCreatedAt(record.createdAt);
   return {
     taskId: record.taskId,
     sessionId: typeof record.sessionId === "string" ? record.sessionId : null,
@@ -199,6 +211,7 @@ function taskCardFromRecord(raw: unknown): TaskCard | undefined {
     task: typeof record.task === "string" ? record.task : "",
     ...(typeof record.title === "string" ? { title: record.title } : {}),
     status: typeof record.status === "string" ? record.status : "pending",
+    ...(createdAt !== undefined ? { createdAt } : {}),
   };
 }
 
@@ -252,20 +265,7 @@ export function workerSummaryFromRecord(raw: unknown): WorkerSummary | undefined
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
   if (typeof record.summary !== "string") return undefined;
-  const files = Array.isArray(record.files)
-    ? record.files.flatMap((entry) => {
-        if (!entry || typeof entry !== "object") return [];
-        const file = entry as Record<string, unknown>;
-        if (typeof file.path !== "string") return [];
-        return [
-          {
-            path: file.path,
-            description:
-              typeof file.description === "string" ? file.description : undefined,
-          },
-        ];
-      })
-    : [];
+  const files = presentedFilesFrom(record.files);
   return {
     title: typeof record.title === "string" ? record.title : undefined,
     summary: record.summary,
@@ -418,6 +418,7 @@ function messageBlocks(
   const changes = workspaceChangesFromRecord(item.workspaceChanges);
   if (changes) workspaceChanges.push(changes);
   let presented: PresentedFile[] = presentedFilesFrom(item.presented);
+  if (report) presented = stampPresentedTaskId(presented, report.taskId);
   let citations: Citation[] = [];
   const steps: Step[] = [];
   const base = `history-${prefix}${entryIndex}`;
@@ -449,7 +450,10 @@ function messageBlocks(
     }
     const files = presentedFromTool(tool);
     if (files.length > 0) {
-      presented = mergePresentedFiles(presented, files);
+      presented = mergePresentedFiles(
+        presented,
+        report ? stampPresentedTaskId(files, report.taskId) : files,
+      );
     }
     citations = mergeCitations(citations, citationsFromDetails(tool.details));
     const dispatched = taskCardsFromDetails(tool.details as

@@ -11,6 +11,7 @@ import type {
   AssistantEntry,
   Citation,
   ProcessBlock,
+  TaskCard,
   TurnBlock,
 } from "../types";
 import { Chevron } from "../icons";
@@ -18,15 +19,19 @@ import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
 import { formatCountBuckets, processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
-import { assistantSteps, assistantText, visibleTaskCards } from "../turns";
+import { assistantSteps, assistantText } from "../turns";
 import { mergeCitations, stripCitationLinks } from "../citations";
+import {
+  mergeTaskMentionRefs,
+  taskMentionsFromEntry,
+  type TaskMentionRef,
+} from "../lib/taskMentions";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
 import { PresentedFiles } from "./PresentedFiles";
 import { ChangedFiles } from "./ChangedFiles";
-import { TaskCard as TaskCardView } from "./TaskCard";
-import { TaskReportCard as TaskReportCardView } from "./TaskReportCard";
+import { TaskMentionHost } from "./TaskMentionHost";
 import { AppMessageCard } from "./AppMessageCard";
 import {
   MessageActions,
@@ -70,10 +75,12 @@ function ReplyMarkdown({
   text,
   streaming,
   citations,
+  tasks,
 }: {
   text: string;
   streaming: boolean;
   citations: readonly Citation[];
+  tasks: readonly TaskMentionRef[];
 }) {
   const shown = useDrainedText(text, streaming, { mode: "pace" });
   return (
@@ -81,6 +88,7 @@ function ReplyMarkdown({
       text={shown}
       streaming={streaming}
       citations={citations}
+      tasks={tasks}
       textInteractionSource={!streaming}
     />
   );
@@ -215,6 +223,7 @@ export const AssistantView = memo(function AssistantView({
   onOpenApp,
   apps,
   onRevealProcess,
+  sessionTasks,
 }: {
   entry: AssistantEntry;
   now: number;
@@ -228,6 +237,8 @@ export const AssistantView = memo(function AssistantView({
   apps?: readonly { key: string; logo?: string | null }[];
   /** Overlay: load tool bodies for this row when the process header expands. */
   onRevealProcess?: (entry: AssistantEntry) => Promise<void>;
+  /** Conversation-wide task cards so later replies can still chip `任务 #id`. */
+  sessionTasks?: readonly TaskCard[];
 }) {
   const { t } = useLocale();
   const policy = usePresentationPolicy();
@@ -315,8 +326,15 @@ export const AssistantView = memo(function AssistantView({
   }
   // One alignment row per card kind: schedules stay left, plan files stretch
   // across the column like a DSH file row, and answered questions already live
-  // inside their `ask_user_question` process step.
-  const taskCards = visibleTaskCards(entry);
+  // inside their `ask_user_question` process step. Task cards are highlighted
+  // inline in the reply instead of painting a separate row.
+  const taskMentions = mergeTaskMentionRefs(
+    taskMentionsFromEntry({
+      taskCards: sessionTasks ?? [],
+      taskReports: [],
+    }),
+    taskMentionsFromEntry(entry),
+  );
   const cards = (
     <>
       {entry.cards.length > 0 ? (
@@ -333,26 +351,8 @@ export const AssistantView = memo(function AssistantView({
           ))}
         </div>
       ) : null}
-      {taskCards.length > 0 ? (
-        <div className="card-row card-row-stretch">
-          {taskCards.map((task) => (
-            <TaskCardView key={`task-${task.taskId}`} card={task} />
-          ))}
-        </div>
-      ) : null}
     </>
   );
-  const reportCards =
-    entry.taskReports.length > 0 ? (
-      <div className="card-row card-row-stretch">
-        {entry.taskReports.map((report) => (
-          <TaskReportCardView
-            key={`report-${report.taskId}`}
-            card={report}
-          />
-        ))}
-      </div>
-    ) : null;
 
   // Verbose keeps the process open. Completion folds as soon as the answer
   // settles; next-input keeps the latest completed turn open until the next
@@ -435,6 +435,7 @@ export const AssistantView = memo(function AssistantView({
                       text={text.text}
                       streaming={false}
                       citations={citations}
+                      tasks={taskMentions}
                     />
                   </div>
                 );
@@ -460,6 +461,7 @@ export const AssistantView = memo(function AssistantView({
   );
 
   return (
+    <TaskMentionHost>
     <section
       className={`turn ${live ? "live" : "settled"}`}
       data-entry-id={entry.id}
@@ -506,17 +508,17 @@ export const AssistantView = memo(function AssistantView({
               text={block.text}
               streaming={live && index === blocks.length - 1}
               citations={citations}
+              tasks={taskMentions}
             />
           </div>
         ),
       )}
 
       {lastProcessIndex === -1 ? cards : null}
-      {reportCards}
 
       {entry.presented.length > 0 ? (
         <div className="card-row card-row-stretch">
-          <PresentedFiles files={entry.presented} />
+          <PresentedFiles files={entry.presented} tasks={taskMentions} />
         </div>
       ) : null}
 
@@ -539,7 +541,10 @@ export const AssistantView = memo(function AssistantView({
           />
           {(entry.workerSummary.files?.length ?? 0) > 0 ? (
             <div className="task-preview-files">
-              <PresentedFiles files={entry.workerSummary.files ?? []} />
+              <PresentedFiles
+                files={entry.workerSummary.files ?? []}
+                tasks={taskMentions}
+              />
             </div>
           ) : null}
         </div>
@@ -602,5 +607,6 @@ export const AssistantView = memo(function AssistantView({
         />
       ) : null}
     </section>
+    </TaskMentionHost>
   );
 });

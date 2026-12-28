@@ -27,7 +27,7 @@ import type {
   UserEntry,
   WorkspaceChangesSummary,
 } from "./types.ts";
-import { mergePresentedFiles } from "./present.ts";
+import { mergePresentedFiles, stampPresentedTaskId } from "./present.ts";
 import { isTerminalTaskStatus } from "./lib/taskStatus.ts";
 import { mergeAppMessages } from "./apps.ts";
 
@@ -192,7 +192,7 @@ export function applyTaskReportEvent(
     if (entry.kind !== "assistant") return entry;
     return updateTaskCard(entry, args.taskId, { status: args.status });
   });
-  const files = args.files ?? [];
+  const files = stampPresentedTaskId(args.files ?? [], args.taskId);
   const live = liveAssistantIndex(withStatus);
   if (live !== -1) {
     const next = [...withStatus];

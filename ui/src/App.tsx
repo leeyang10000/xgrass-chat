@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AppOpenRecord, TaskCard as TaskCardModel } from "./types";
+import type { AppOpenRecord } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -15,6 +15,8 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  PanelLeft,
+  PanelLeftClose,
   PanelRight,
   PanelRightClose,
   Settings,
@@ -84,7 +86,7 @@ import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
 import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
-import { isRunningTaskStatus } from "./lib/taskStatus";
+import { detectTaskSidebarOpen, latestTaskCards, saveTaskSidebarOpen } from "./lib/taskList";
 import { takeScreenshotCrop } from "./lib/screenshot";
 import {
   DEFAULT_COLLAPSE_TIMING,
@@ -102,6 +104,7 @@ import type {
 } from "./lib/presentation";
 import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
+import { TaskSidebar } from "./components/TaskSidebar";
 import { TurnRail } from "./components/TurnRail";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
@@ -427,17 +430,8 @@ export default function App() {
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [quotes, setQuotes] = useState<string[]>([]);
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
-  // Main-agent task list: only sub-agent tasks that are running right now.
-  const activeTasks = useMemo(() => {
-    const byId = new Map<number, TaskCardModel>();
-    for (const entry of entries) {
-      if (entry.kind !== "assistant") continue;
-      for (const card of entry.taskCards) byId.set(card.taskId, card);
-    }
-    return Array.from(byId.values()).filter((card) =>
-      isRunningTaskStatus(card.status),
-    );
-  }, [entries]);
+  const sessionTasks = useMemo(() => latestTaskCards(entries), [entries]);
+  const [taskSidebarOpen, setTaskSidebarOpen] = useState(detectTaskSidebarOpen);
   const [running, setRunning] = useState(false);
   const [historyState, setHistoryState] = useState<PageResourceState>(
     EMPTY_RESOURCE_LOAD_STATE,
@@ -2854,12 +2848,38 @@ export default function App() {
     >
       <div className="app">
       <header className="topbar">
-        <div className="brand topbar-drag" {...dragRegion}>
+        <div className="brand">
           <span className="brand-mark" aria-hidden="true" {...dragRegion}>
             <BrandMark size={21} />
           </span>
           <span className="brand-name" {...dragRegion}>Xgrass</span>
+          <button
+            type="button"
+            className="settings-trigger"
+            aria-label={
+              taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
+            }
+            title={
+              taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
+            }
+            aria-expanded={taskSidebarOpen}
+            aria-controls={taskSidebarOpen ? "task-sidebar" : undefined}
+            onClick={() => {
+              setTaskSidebarOpen((open) => {
+                const next = !open;
+                saveTaskSidebarOpen(next);
+                return next;
+              });
+            }}
+          >
+            {taskSidebarOpen ? (
+              <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
+            )}
+          </button>
         </div>
+        <div className="topbar-drag" {...dragRegion} />
         <div className="topbar-actions">
           <button
             type="button"
@@ -2925,8 +2945,15 @@ export default function App() {
       </header>
 
       <div
-        className={`app-body${appPlatform.open.length > 0 && appPaneVisible ? " has-app-pane" : ""}`}
+        className={`app-body${taskSidebarOpen ? " has-task-sidebar" : ""}${appPlatform.open.length > 0 && appPaneVisible ? " has-app-pane" : ""}`}
       >
+        {taskSidebarOpen ? (
+          <TaskSidebar
+            tasks={sessionTasks}
+            selectedId={taskPreviewId}
+            onOpen={setTaskPreviewId}
+          />
+        ) : null}
         <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>
@@ -2994,6 +3021,7 @@ export default function App() {
                 history={history}
                 onOpenApp={openApp}
                 apps={appPlatform.apps}
+                sessionTasks={sessionTasks}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}
@@ -3024,7 +3052,6 @@ export default function App() {
         mentions={mentions}
         quotes={quotes}
         queue={queue}
-        tasks={activeTasks}
         busySend={busySend}
         skills={skills}
         stats={sessionStats}

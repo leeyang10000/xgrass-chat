@@ -39,9 +39,7 @@ import { QuotePreview } from "./QuotePreview";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
-import { TaskListPanel } from "./TaskListPanel";
 import { TodoListPanel } from "./TodoListPanel";
-import type { TaskCard } from "../types";
 import { ComposerStats } from "./ComposerStats";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
@@ -188,7 +186,6 @@ export function Composer({
   mentions,
   quotes,
   queue,
-  tasks = [],
   todos,
   busySend,
   skills,
@@ -225,9 +222,7 @@ export function Composer({
   mentions: WorkspaceMention[];
   quotes: string[];
   queue: QueuedMessage[];
-  /** Sub-agent tasks running right now (the main agent task list). */
-  tasks?: TaskCard[];
-  /** Worker checklist; when present it replaces the main task list panel. */
+  /** Worker checklist shown above the composer in a task popup. */
   todos?: TodoItem[];
   busySend: "queue" | "now";
   skills: SkillInfo[];
@@ -777,11 +772,7 @@ export function Composer({
   return (
     <footer className="composer-wrap" data-text-interaction-exclude="">
       {dragging ? <DropOverlay disabled={blocked} /> : null}
-      {todos && todos.length > 0 ? (
-        <TodoListPanel todos={todos} />
-      ) : tasks.length > 0 ? (
-        <TaskListPanel tasks={tasks} />
-      ) : null}
+      {todos && todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
       {queue.length > 0 ? (
         <QueuePanel
           messages={queue}

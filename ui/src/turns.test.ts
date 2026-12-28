@@ -742,6 +742,27 @@ test("a report attaches to the live wait-mode turn instead of a second round", (
   assert.equal(row.live, true);
 });
 
+test("a report stamps its task id onto presented files", () => {
+  const dispatch = addTaskCard(newAssistant(), {
+    taskId: 7,
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "write a report",
+    status: "running",
+  });
+  const next = applyTaskReportEvent([dispatch], {
+    taskId: 7,
+    status: "completed",
+    files: [{ path: "/tmp/out.md", description: "Report" }],
+  });
+  const row = assistantAt(next, 0);
+  assert.deepEqual(row.presented, [
+    { path: "/tmp/out.md", description: "Report", taskId: 7 },
+  ]);
+});
+
 test("a continue-mode report is absorbed into the next lead turn", () => {
   const dispatch = {
     ...addTaskCard(newAssistant(), {

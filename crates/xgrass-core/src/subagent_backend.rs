@@ -61,7 +61,7 @@ fn enqueue_completion_reminder(
     task: &TaskRecord,
     sub_agent_id: i64,
     sub_agent_name: impl Into<String>,
-    completed: bool,
+    outcome: &str,
     summary: &str,
 ) {
     let awaited = awaited_tasks
@@ -71,10 +71,10 @@ fn enqueue_completion_reminder(
     if awaited {
         return;
     }
-    let kind = if completed {
-        PoolNoticeKind::TaskDone
-    } else {
-        PoolNoticeKind::TaskFailed
+    let kind = match outcome {
+        "completed" => PoolNoticeKind::TaskDone,
+        "interrupted" => PoolNoticeKind::TaskInterrupted,
+        _ => PoolNoticeKind::TaskFailed,
     };
     let notice = PooledNotice::new(kind, sub_agent_id, sub_agent_name, "sleeping", task, None)
         .with_summary(summary);
@@ -521,6 +521,7 @@ impl SubAgentRuntime {
             "status": task.status,
             "provider": task.provider,
             "model": task.model,
+            "createdAt": task.created_at,
         });
         // Only relation ids travel on the visible card; the bounded handoff
         // material itself is stored separately and injected once into the new
@@ -1312,7 +1313,7 @@ impl SubAgentRuntime {
                 &task,
                 handle.sub_agent_id,
                 &handle.name,
-                report.is_some(),
+                outcome,
                 &summary,
             );
         } else {
@@ -3978,7 +3979,7 @@ mod tests {
             &sample_task(7),
             3,
             "snake",
-            true,
+            "completed",
             "明天西安晴转多云，0～9℃。",
         );
         let notices = pool.lock().unwrap();
@@ -4000,7 +4001,7 @@ mod tests {
             &sample_task(7),
             3,
             "snake",
-            true,
+            "completed",
             "明天西安晴转多云，0～9℃。",
         );
         assert!(pool.lock().unwrap().is_empty());
@@ -4017,7 +4018,7 @@ mod tests {
             &sample_task(8),
             3,
             "snake",
-            false,
+            "error",
             "查天气失败：网络超时。",
         );
         let notices = pool.lock().unwrap();
@@ -4027,6 +4028,25 @@ mod tests {
             notices[0].summary.as_deref(),
             Some("查天气失败：网络超时。")
         );
+    }
+
+    #[test]
+    fn an_interrupted_task_pools_a_task_interrupted_notice() {
+        let awaited = Mutex::new(HashSet::new());
+        let pool: MainPool = Arc::new(Mutex::new(Vec::new()));
+        enqueue_completion_reminder(
+            &awaited,
+            &pool,
+            &sample_task(9),
+            3,
+            "weather",
+            "interrupted",
+            "Task interrupted.",
+        );
+        let notices = pool.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, PoolNoticeKind::TaskInterrupted);
+        assert_eq!(notices[0].summary.as_deref(), Some("Task interrupted."));
     }
 
     #[test]

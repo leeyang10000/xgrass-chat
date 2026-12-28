@@ -28,6 +28,11 @@ import {
 } from "../citations";
 import type { Citation } from "../types";
 import { CitationChip } from "../components/CitationChip";
+import { TaskMention } from "../components/TaskMention";
+import {
+  splitTaskMentions,
+  type TaskMentionRef,
+} from "../lib/taskMentions";
 import css from "./MarkdownText.module.css";
 
 /** Copy-button labels forwarded to fence code blocks. */
@@ -128,6 +133,8 @@ export interface MarkdownRenderContext {
   readonly inLink?: boolean;
   /** Web sources this turn can cite from `cite:n` links. */
   readonly citations?: readonly Citation[];
+  /** Dispatched tasks this turn can highlight as `任务 #13 · name`. */
+  readonly tasks?: readonly TaskMentionRef[];
   /** Reference targets visible to this pass. */
   readonly targets: ReferenceTargets;
   /** Footnote identifiers in first-reference order; a footnote's number is its 1-based index here. */
@@ -196,7 +203,7 @@ function renderChildren(
 function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderContext): ReactNode {
   switch (node.type) {
     case "text":
-      return renderCitedText(node.value, key, context);
+      return renderInlineText(node.value, key, context);
     case "paragraph":
       return <p key={key}>{renderChildren(node.children, context)}</p>;
     case "heading":
@@ -432,6 +439,30 @@ function renderSafeLink(href: string, children: ReactNode[], key: Key, glyph = f
     >
       {children}
     </a>
+  );
+}
+
+function renderInlineText(
+  value: string,
+  key: Key,
+  context: MarkdownRenderContext,
+): ReactNode {
+  const tasks = context.inLink ? undefined : context.tasks;
+  const taskParts =
+    tasks && tasks.length > 0 ? splitTaskMentions(value, tasks) : null;
+  if (!taskParts || (taskParts.length === 1 && taskParts[0].kind === "text")) {
+    return renderCitedText(value, key, context);
+  }
+  return (
+    <Fragment key={key}>
+      {taskParts.map((part, index) =>
+        part.kind === "task" ? (
+          <TaskMention key={`task-${index}`} task={part.task} />
+        ) : (
+          renderCitedText(part.value, `text-${index}`, context)
+        ),
+      )}
+    </Fragment>
   );
 }
 

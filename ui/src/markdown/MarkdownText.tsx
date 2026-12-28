@@ -28,6 +28,7 @@ import type {
   ReferenceTargets,
 } from "./render";
 import type { Citation } from "../types";
+import type { TaskMentionRef } from "../lib/taskMentions";
 import "katex/dist/katex.min.css";
 import "./tokens.css";
 import css from "./MarkdownText.module.css";
@@ -40,6 +41,7 @@ function renderSettled(
   labels: MarkdownLabels,
   omitHtml: boolean,
   citations: readonly Citation[] | undefined,
+  tasks: readonly TaskMentionRef[] | undefined,
 ): ReactNode[] {
   const root = parseGfmWithMath(text);
   const targets = createReferenceTargets();
@@ -49,6 +51,7 @@ function renderSettled(
     labels,
     omitHtml,
     citations,
+    tasks,
     targets,
     footnoteOrder: [],
     footnoteCounts: new Map(),
@@ -87,6 +90,7 @@ class StreamingRenderer {
     private readonly labels: MarkdownLabels,
     readonly omitHtml: boolean,
     readonly citations: readonly Citation[] | undefined,
+    readonly tasks: readonly TaskMentionRef[] | undefined,
   ) {}
 
   /**
@@ -124,6 +128,7 @@ class StreamingRenderer {
         labels: this.labels,
         omitHtml: this.omitHtml,
         citations: this.citations,
+        tasks: this.tasks,
         targets: frameTargets,
         footnoteOrder: this.frozenFootnoteOrder,
         footnoteCounts: this.frozenFootnoteCounts,
@@ -141,6 +146,7 @@ class StreamingRenderer {
       labels: this.labels,
       omitHtml: this.omitHtml,
       citations: this.citations,
+      tasks: this.tasks,
       targets: frameTargets,
       footnoteOrder: [...this.frozenFootnoteOrder],
       footnoteCounts: new Map(this.frozenFootnoteCounts),
@@ -171,6 +177,7 @@ export const MarkdownText = memo(function MarkdownText({
   variant = "body",
   omitHtml = false,
   citations,
+  tasks,
   onImageClick,
   onCodePreview,
   textInteractionSource = false,
@@ -181,6 +188,7 @@ export const MarkdownText = memo(function MarkdownText({
   variant?: "body" | "compact";
   omitHtml?: boolean;
   citations?: readonly Citation[];
+  tasks?: readonly TaskMentionRef[];
   onImageClick?: (src: string, alt: string) => void;
   onCodePreview?: (name: string, content: string) => void;
   textInteractionSource?: boolean;
@@ -188,23 +196,26 @@ export const MarkdownText = memo(function MarkdownText({
   const streamRef = useRef<StreamingRenderer | null>(null);
   const streamLabelsRef = useRef<MarkdownLabels>(labels);
   const streamCitationsRef = useRef<readonly Citation[] | undefined>(citations);
+  const streamTasksRef = useRef<readonly TaskMentionRef[] | undefined>(tasks);
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null;
-      return renderSettled(text, labels, omitHtml, citations);
+      return renderSettled(text, labels, omitHtml, citations, tasks);
     }
     if (
       streamRef.current === null ||
       streamLabelsRef.current !== labels ||
       streamRef.current.omitHtml !== omitHtml ||
-      streamCitationsRef.current !== citations
+      streamCitationsRef.current !== citations ||
+      streamTasksRef.current !== tasks
     ) {
-      streamRef.current = new StreamingRenderer(labels, omitHtml, citations);
+      streamRef.current = new StreamingRenderer(labels, omitHtml, citations, tasks);
       streamLabelsRef.current = labels;
       streamCitationsRef.current = citations;
+      streamTasksRef.current = tasks;
     }
     return streamRef.current.render(text);
-  }, [text, streaming, labels, omitHtml, citations]);
+  }, [text, streaming, labels, omitHtml, citations, tasks]);
   return (
     <div
       className={clsx("markdown", css.markdown, variant === "compact" && css.compact)}

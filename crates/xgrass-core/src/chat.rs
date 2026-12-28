@@ -258,6 +258,7 @@ impl QuestionBridge {
 pub(crate) enum PoolNoticeKind {
     TaskDone,
     TaskFailed,
+    TaskInterrupted,
     AskUser,
 }
 
@@ -266,6 +267,7 @@ impl PoolNoticeKind {
         match self {
             Self::TaskDone => "task_done",
             Self::TaskFailed => "task_failed",
+            Self::TaskInterrupted => "task_interrupted",
             Self::AskUser => "ask_user",
         }
     }
@@ -346,12 +348,22 @@ fn preview_text(text: &str) -> String {
 /// One combined model-facing message for every reminder currently pooled.
 fn render_pool_message(notices: &[PooledNotice]) -> Message {
     let mut text = format!(
-        "You have {} sub-agent reminder(s) (not reports). Handle all in this turn. Reports are in the task card preview.\n",
+        "You have {} sub-agent reminder(s) (not reports). Handle all in this turn. Every user-facing mention of a task must use the exact token `任务 #<id>` (English: `Task #<id>`) with a space before `#`.\n",
         notices.len()
     );
-    if notices.iter().any(|notice| notice.summary.is_some()) {
+    if notices
+        .iter()
+        .any(|notice| notice.kind == PoolNoticeKind::TaskInterrupted)
+    {
         text.push_str(
-            "For a completed or failed task reminder with a summary, write the user-facing answer now: for a completed task give the answer first in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give a short failure line from the summary. Point to the task card for details.\n",
+            "For an interrupted task: the user or host already stopped it. Write one short sentence starting with `任务 #<id>` (English: `Task #<id>`) that it was stopped. Do not call send_subagent, dispatch_task, or otherwise resume, retry, or replace it. Only continue that task if the user's latest message explicitly asks to resume it.\n",
+        );
+    }
+    if notices.iter().any(|notice| {
+        notice.summary.is_some() && notice.kind != PoolNoticeKind::TaskInterrupted
+    }) {
+        text.push_str(
+            "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`), then for a completed task give the answer in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give a short failure line from the summary.\n",
         );
     }
     for (index, notice) in notices.iter().enumerate() {
@@ -6105,7 +6117,7 @@ fn permission_policy(config: &Config) -> String {
 
 /// Marker stamped into the current lead policy prompt. Existing sessions
 /// migrate their system head once from an older version and keep it stable.
-pub(crate) const MAIN_PROMPT_VERSION: &str = "main-task-continuity-v5";
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-task-continuity-v8";
 
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
@@ -6183,8 +6195,11 @@ fn main_system_prompt(config: &Config) -> String {
          risk and dependencies, not \
          request length.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. \
-         Do not wait, poll, or keep thinking about it. A short acknowledgment in the same message \
-         as the tool call is fine, but the real answer waits until the task comes back. When a \
+         Do not wait, poll, or keep thinking about it. The host tells the user you created each \
+         new task with `任务 #<id>` (English: `Task #<id>`). Whenever you mention a task yourself, \
+         always write that exact token with a space before `#` — never `任务#<id>`, a bare \
+         `#<id>`, or the worker name alone. The real \
+         answer waits until the task comes back. When a \
          `dispatch_task` result already carries completed `reports`, answer now in the same turn \
          with the short answer below.{capability}\n\n\
          Following up:\n\
@@ -6199,9 +6214,13 @@ fn main_system_prompt(config: &Config) -> String {
          explicitly asks to continue/reopen that original task in place (for example, the user says to \
          keep editing inside original task 31); never set it from a task number mention or a request to revise output. The \
          flag without a task_id is invalid.\n\
-         - To retry a failed task or continue a running, waiting or interrupted task, call \
+         - To retry a failed task or continue a running or waiting task, call \
          `send_subagent` with that instance and its `task_id`; the same task, session and directory \
-         continue. Send only the change and any new constraints. For a pending task, use \
+         continue. Send only the change and any new constraints. An interrupted task was stopped \
+         by the user or the host: never resume, retry, or dispatch a replacement after a reminder, \
+         a `sub_agent` list/get, or a status read. Only continue an interrupted task when the \
+         user's latest message explicitly asks to resume that same task; then call `send_subagent` \
+         with its `task_id`. For a pending task, use \
          `send_subagent` with its `task_id` and the full merged instruction: the message replaces \
          the queued text. Preserve the goal, paths and constraints that still apply. If the child \
          session is missing, locked or the instance is busy with another task, report the error instead of \
@@ -6219,13 +6238,13 @@ fn main_system_prompt(config: &Config) -> String {
          just to check progress. When the user asks where an earlier result/file is or what was \
          said, use `recall_history`; never dispatch a task for a pure lookup.\n\
          - When a worker's `summary` comes back (in a wait result or a completion reminder), \
-         answer the user yourself: give the answer first in 2-5 plain, natural sentences. Keep \
+         answer the user yourself: start with `任务 #<id>` (English: `Task #<id>`) for that \
+         task, then give the answer in 2-5 plain, natural sentences. Keep \
          only conclusions that help the user (for example for weather: cold or not, umbrella, \
          air quality); do not recap report structure, source lists or comparison tables. Keep \
-         numbers, replace technical jargon with everyday words, and point to the task card for \
-         details instead of asking the user to open a workspace file. Never paste the worker's \
-         `summary` or a whole report into chat. For a failure, give a short failure line and \
-         the failed card; never invent results that did not happen.\n\
+         numbers, replace technical jargon with everyday words. Never paste the worker's \
+         `summary` or a whole report into chat. For a failure, start with the same task \
+         mention, give a short failure line, and never invent results that did not happen.\n\
          - Use `ask_user_question` yourself when you need a detail or decision only the user can \
          supply; do not guess. When a sub-agent asks a question, relay exactly those questions \
          with `ask_user_question` — never rewrite, merge or answer them yourself — then end \
@@ -8068,8 +8087,10 @@ mod tests {
         assert!(prompt.contains("serial mode queues them one at a time"));
         assert!(!prompt.contains("create one with `sub_agent` (create) and wait"));
         assert!(prompt.contains("never give two tasks the same file to"));
-        assert!(prompt
-            .contains("To retry a failed task or continue a running, waiting or interrupted task"));
+        assert!(prompt.contains("To retry a failed task or continue a running or waiting task"));
+        assert!(prompt.contains("An interrupted task was stopped"));
+        assert!(prompt.contains("never resume, retry, or dispatch a replacement after a reminder"));
+        assert!(prompt.contains("always write that exact token"));
         assert!(prompt.contains("call `send_subagent` with that instance and its `task_id`"));
         assert!(prompt.contains("related_task_ids=[old task id]"));
         assert!(prompt.contains("Never interrupt a task and dispatch a replacement"));
@@ -8077,10 +8098,11 @@ mod tests {
             prompt.contains("When a `dispatch_task` result already carries completed `reports`")
         );
         assert!(prompt.contains("answer the user yourself"));
-        assert!(prompt.contains("give the answer first in 2-5 plain, natural sentences"));
+        assert!(prompt.contains("The host tells the user you created each new task"));
+        assert!(prompt.contains("start with `任务 #<id>`"));
+        assert!(prompt.contains("give the answer in 2-5 plain, natural sentences"));
         assert!(prompt.contains("do not recap report structure, source lists or comparison tables"));
         assert!(prompt.contains("Keep numbers, replace technical jargon with everyday words"));
-        assert!(prompt.contains("point to the task card for details"));
         assert!(prompt.contains("Never paste the worker's `summary` or a whole report into chat"));
         assert!(prompt.contains("never invent results that did not happen"));
         assert!(!prompt.contains("Do not paraphrase, re-summarize or repeat it"));
@@ -13338,11 +13360,43 @@ mod tests {
         service.inner.main_pool.lock().unwrap().push(notice);
         let message = service.drain_main_pool().expect("combined message");
         let text = message.text("\n");
-        assert!(text.contains("answer first in 2-5 plain sentences"));
+        assert!(text.contains("give the answer in 2-5 plain sentences"));
         assert!(text.contains("summary=\""));
         assert!(text.contains(&"晴".repeat(1_200)));
         assert!(!text.contains(&"晴".repeat(1_201)));
         assert!(text.contains('…'));
+        service.inner.busy.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_reminder_forbids_resume() {
+        let (service, root) = test_service("main-pool-interrupted").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "weather")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "查深圳实时天气", None)
+            .unwrap();
+        service.inner.main_pool.lock().unwrap().push(
+            pooled_notice(PoolNoticeKind::TaskInterrupted, &task, None)
+                .with_summary("Task interrupted."),
+        );
+        let message = service.drain_main_pool().expect("combined message");
+        let text = message.text("\n");
+        assert!(text.contains("[task_interrupted]"));
+        assert!(text.contains("already stopped"));
+        assert!(text.contains("Do not call send_subagent"));
+        assert!(!text.contains("give the answer in 2-5 plain sentences"));
         service.inner.busy.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(root);
     }

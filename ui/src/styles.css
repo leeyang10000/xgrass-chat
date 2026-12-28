@@ -32,7 +32,9 @@
   --popover-shadow: 0 16px 36px rgb(0 0 0 / 0.24), inset 0 1px 0 rgb(255 255 255 / 0.9);
   --dialog-shadow: 0 20px 60px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --toast-shadow: 0 16px 40px -8px rgb(0 0 0 / 0.28), 0 3px 8px rgb(0 0 0 / 0.12);
-  --composer-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  --composer-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+  --composer-focus-glow: 0 0 0 2px color-mix(in srgb, var(--green) 14%, transparent),
+    0 0 10px color-mix(in srgb, var(--green) 18%, transparent);
   --selected-mix: 14%;
   --focus-ring: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent);
   --radius: 10px;
@@ -119,7 +121,9 @@ html.dark {
   --popover-shadow: 0 16px 36px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.08);
   --dialog-shadow: 0 24px 72px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --toast-shadow: 0 16px 40px -8px rgb(0 0 0 / 0.55), 0 3px 8px rgb(0 0 0 / 0.3);
-  --composer-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+  --composer-shadow: 0 1px 4px rgb(0 0 0 / 0.22);
+  --composer-focus-glow: 0 0 0 2px color-mix(in srgb, var(--green) 16%, transparent),
+    0 0 12px color-mix(in srgb, var(--green) 22%, transparent);
   --selected-mix: 20%;
   --dialog-mask: rgba(0, 0, 0, 0.68);
   --media-scrim: rgb(10 10 10 / 0.72);
@@ -448,6 +452,7 @@ html.tauri .app {
 }
 
 .brand {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -462,9 +467,14 @@ html.tauri .app {
 }
 
 .brand-name {
+  flex: none;
   font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
+}
+
+.brand .settings-trigger {
+  flex: none;
 }
 
 .window-controls {
@@ -947,7 +957,10 @@ html.dialog-open .topbar {
   color: var(--caption);
 }
 
-.settings-field input:focus,
+.settings-field input:focus {
+  border-color: var(--ring);
+}
+
 .settings-field select:focus {
   border-color: var(--ring);
   box-shadow: var(--focus-ring);
@@ -1309,7 +1322,6 @@ html.dialog-open .topbar {
 
 .model-row input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .model-row input.model-context {
@@ -1400,10 +1412,13 @@ html.dialog-open .topbar {
   outline: none;
 }
 
-.model-reasoning-row select:focus,
-.model-reasoning-row input:focus {
+.model-reasoning-row select:focus {
   border-color: var(--ring);
   box-shadow: var(--focus-ring);
+}
+
+.model-reasoning-row input:focus {
+  border-color: var(--ring);
 }
 
 .model-reasoning-row input[aria-invalid="true"] {
@@ -1730,7 +1745,6 @@ html.dialog-open .topbar {
 
 .provider-fetch-toolbar input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .provider-fetch-toggle {
@@ -2188,7 +2202,6 @@ html.dialog-open .topbar {
 
 .settings-shortcut-input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
   cursor: default;
 }
 
@@ -2222,7 +2235,6 @@ html.dialog-open .topbar {
 
 .settings-k-input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .settings-k-input:disabled {
@@ -3816,8 +3828,33 @@ button.action-time:hover {
 }
 
 .presented-files .plan-file-card {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
+  height: auto;
+  min-height: 60px;
   margin-top: 0;
+  padding: 8px 12px;
+}
+
+.presented-file-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.presented-file-task {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48%;
+}
+
+.presented-file-meta-row .plan-file-meta {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .presented-files-toggle {
@@ -4304,8 +4341,14 @@ button.action-time:hover {
 }
 
 .composer:focus-within {
-  border-color: var(--ring);
-  box-shadow: var(--composer-shadow), 0 0 0 3px color-mix(in srgb, var(--chat-focus-ring) 35%, transparent);
+  border-color: color-mix(in srgb, var(--green) 32%, var(--composer-border));
+  box-shadow: var(--composer-shadow), var(--composer-focus-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer:focus-within {
+    box-shadow: var(--composer-shadow);
+  }
 }
 
 .composer[data-dragging="true"] {
@@ -4772,7 +4815,6 @@ button.action-time:hover {
 
 .question-input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .question-actions {
@@ -6354,7 +6396,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .workdir-editor input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .workdir-editor-actions {
@@ -6518,7 +6559,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .model-picker-search:focus {
   border-color: var(--blue);
-  box-shadow: var(--focus-ring);
 }
 
 .model-picker-list {
@@ -7427,7 +7467,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .settings-inline input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 /* Skills pane: keep a dedicated list region filling the settings panel. */
@@ -7526,7 +7565,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .settings-textarea:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .settings-switch {
@@ -7616,7 +7654,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .auth-inline-input:focus {
   border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .auth-inline-input:disabled {
@@ -8861,6 +8898,148 @@ html.tauri .attachment-preview-overlay {
   overflow: hidden;
 }
 
+.task-sidebar {
+  flex: 0 0 240px;
+  width: 240px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 0.5px solid var(--border);
+  background: var(--bg);
+}
+
+.task-sidebar-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 0.5px solid var(--border);
+  background: color-mix(in srgb, var(--bg-soft) 45%, transparent);
+  color: var(--secondary);
+}
+
+.task-sidebar-title {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.task-sidebar-count {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 12px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-sidebar-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  margin: 8px 10px 4px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--tertiary);
+}
+
+.task-sidebar-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+  appearance: none;
+}
+
+@media (pointer: coarse) {
+  .task-sidebar-search {
+    height: 44px;
+  }
+}
+
+.task-sidebar-rows {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task-sidebar-item {
+  align-items: flex-start;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px;
+  border-radius: 8px;
+}
+
+.task-sidebar-item .task-list-mark {
+  margin-top: 2px;
+}
+
+.task-sidebar-item[data-selected] {
+  background: color-mix(in srgb, var(--text) var(--selected-mix), var(--surface));
+  color: var(--text);
+  box-shadow: inset 0 0 0 0.5px var(--border);
+}
+
+.task-sidebar-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.task-sidebar-meta {
+  overflow: hidden;
+  color: var(--caption);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-sidebar-empty {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 16px;
+  color: var(--tertiary);
+  text-align: center;
+}
+
+.task-sidebar-empty-title {
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.task-sidebar-empty-hint {
+  margin: 0;
+  max-width: 16em;
+  color: var(--caption);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .chat-pane {
   background: var(--chat-canvas);
   position: relative;
@@ -9374,11 +9553,6 @@ html.tauri .attachment-preview-overlay {
   border-radius: 8px;
   background: var(--surface);
   color: var(--tertiary);
-}
-
-.apps-search:focus-within {
-  border-color: var(--ring);
-  box-shadow: var(--focus-ring);
 }
 
 .apps-search input {
@@ -10089,6 +10263,17 @@ html.tauri .attachment-preview-overlay {
 /* Narrow windows: the side pane becomes a full-width overlay beneath the
    topbar instead of squeezing the conversation to an unusable width. */
 @media (max-width: 820px) {
+  .task-sidebar {
+    position: fixed;
+    top: 42px;
+    left: 0;
+    bottom: 0;
+    z-index: 8;
+    width: min(280px, 85vw);
+    flex-basis: auto;
+    box-shadow: var(--menu-shadow);
+  }
+
   .app-pane-wrap {
     position: fixed;
     top: 42px;
@@ -10701,7 +10886,7 @@ html.tauri .attachment-preview-overlay {
   font-size: 14px;
   line-height: 22px;
   outline: none;
-  transition: border-color 160ms ease;
+  transition: border-color 160ms ease, background 160ms ease;
 }
 
 .connection-input-wrap .connection-input {
@@ -11430,9 +11615,14 @@ html.tauri .attachment-preview-overlay {
 }
 
 /* The translucent halo alone is too faint, especially on a dark hover fill. */
-:is(button, select, input, [role="button"], [role="tab"], a[href]):focus-visible {
+:is(button, select, [role="button"], [role="tab"], a[href]):focus-visible {
   outline: 2px solid color-mix(in srgb, var(--text) 65%, var(--bg));
   outline-offset: 1px;
+}
+
+:is(input, textarea):is(:focus, :focus-visible) {
+  outline: none;
+  outline-offset: 0;
 }
 
 :is(.dialog-nav, .app-pane-tabs, .composer-pop, .slash-menu, .quote-selection-bar) :focus-visible,

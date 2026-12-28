@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { MarkdownText, type MarkdownLabels } from "../markdown/MarkdownText";
 import { useLocale } from "../lib/locale";
 import type { Citation } from "../types";
+import type { TaskMentionRef } from "../lib/taskMentions";
 import { FilePreview } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
 
@@ -15,12 +16,14 @@ export const Markdown = memo(function Markdown({
   variant = "default",
   streaming = false,
   citations,
+  tasks,
   textInteractionSource = false,
 }: {
   text: string;
   variant?: "default" | "compact";
   streaming?: boolean;
   citations?: readonly Citation[];
+  tasks?: readonly TaskMentionRef[];
   textInteractionSource?: boolean;
 }) {
   const { t } = useLocale();
@@ -58,6 +61,7 @@ export const Markdown = memo(function Markdown({
         streaming={streaming}
         variant={variant === "compact" ? "compact" : "body"}
         citations={citations}
+        tasks={tasks}
         onImageClick={openImage}
         onCodePreview={openCodePreview}
         textInteractionSource={textInteractionSource}

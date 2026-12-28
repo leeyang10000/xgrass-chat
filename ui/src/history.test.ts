@@ -698,6 +698,39 @@ test("a batched dispatch replays every task card", () => {
   );
 });
 
+test("a dispatch card keeps createdAt from the persisted task card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        tools: [
+          {
+            id: "c1",
+            name: "dispatch_task",
+            args: { task: "audit" },
+            content: "queued",
+            details: {
+              taskCard: {
+                taskId: 11,
+                subAgentId: 3,
+                subAgentName: "agent-1",
+                classId: 2,
+                className: "worker",
+                task: "audit",
+                status: "running",
+                createdAt: "2026-12-29T01:02:03.000Z",
+              },
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.taskCards[0]?.createdAt, "2026-12-29T01:02:03.000Z");
+});
+
 test("a persisted worker report folds into the following lead reply", () => {
   const summary = "## 凡人修仙传·续章\n\n灵界，外海之滨。";
   const report = {
@@ -745,7 +778,9 @@ test("a persisted worker report folds into the following lead reply", () => {
   if (reply.kind !== "assistant") return;
   assert.deepEqual(reply.taskReports, [report]);
   assert.equal(reply.taskReports[0]?.summary, summary);
-  assert.deepEqual(reply.presented, [{ path: "/tmp/续章.md", description: "续章" }]);
+  assert.deepEqual(reply.presented, [
+    { path: "/tmp/续章.md", description: "续章", taskId: 7 },
+  ]);
   assert.deepEqual(
     reply.blocks.map((block) => (block.kind === "text" ? block.text : block.kind)),
     ["续章已经写好了。"],

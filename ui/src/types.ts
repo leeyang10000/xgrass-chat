@@ -1087,6 +1087,8 @@ export interface TaskCard {
   capabilityActive?: boolean;
   /** The application named by the current capability call, when known. */
   capabilityApp?: string | null;
+  /** RFC3339 or epoch millis from `task_card.createdAt`. */
+  createdAt?: string | number;
 }
 
 /**
@@ -1180,6 +1182,8 @@ export interface PresentedFile {
   path: string;
   /** Short user-facing label shown under the file name. */
   description?: string;
+  /** Sub-agent task that produced this file, when known. */
+  taskId?: number;
 }
 
 /** One unified-diff hunk with three context lines. */

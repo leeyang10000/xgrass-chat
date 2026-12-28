@@ -11,7 +11,7 @@ export function taskStatusKey(status: string): string {
 }
 
 /**
- * Statuses that still occupy the composer task list. `working` is the live
+ * Statuses that still occupy the live task list. `working` is the live
  * wire value workers emit; `running` is the SQLite status at dispatch.
  */
 export function isRunningTaskStatus(status: string): boolean {
@@ -37,4 +37,14 @@ export function isLiveTaskStatus(status: string): boolean {
  */
 export function isTerminalTaskStatus(status: string | undefined): boolean {
   return status === "interrupted" || status === "completed" || status === "failed";
+}
+
+/** Map a dispatch status onto the compact list glyph. */
+export function taskListMarkStatus(
+  status: string,
+): "pending" | "in_progress" | "completed" | "cancelled" {
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "interrupted") return "cancelled";
+  if (isRunningTaskStatus(status)) return "in_progress";
+  return "pending";
 }

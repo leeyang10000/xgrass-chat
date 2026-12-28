@@ -82,6 +82,105 @@ fn output(value: Value) -> ToolOutcome {
     ToolOutcome::success(serde_json::to_string_pretty(&value).unwrap_or_default())
 }
 
+fn spoken_mentions_task(spoken: &str, id: i64) -> bool {
+    spoken.contains(&format!("任务 #{id}")) || spoken.contains(&format!("Task #{id}"))
+}
+
+fn looks_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        ('\u{3400}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&ch)
+    })
+}
+
+fn card_label(card: &Value) -> String {
+    let title = card
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let task = card
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let raw = title.or(task).unwrap_or("");
+    let mut label: String = raw.chars().take(40).collect();
+    if raw.chars().count() > 40 {
+        label.push('…');
+    }
+    label
+}
+
+fn join_zh(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} 和 {second}"),
+        rest => {
+            let (last, head) = rest.split_last().unwrap();
+            format!("{} 和 {last}", head.join("、"))
+        }
+    }
+}
+
+fn join_en(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        rest => {
+            let (last, head) = rest.split_last().unwrap();
+            format!("{}, and {last}", head.join(", "))
+        }
+    }
+}
+
+/// User-facing sentence after a concluding `dispatch_task`, so the lead turn
+/// is not silent. Skips ids already written in `spoken`.
+pub fn created_task_notice(cards: &[Value], spoken: &str) -> Option<String> {
+    let mut ids = Vec::new();
+    let mut labels = Vec::new();
+    for card in cards {
+        let Some(id) = card.get("taskId").and_then(Value::as_i64) else {
+            continue;
+        };
+        if spoken_mentions_task(spoken, id) {
+            continue;
+        }
+        ids.push(id);
+        labels.push(card_label(card));
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    let chinese = labels.iter().any(|label| looks_cjk(label)) || looks_cjk(spoken);
+    if chinese {
+        let mentions = ids
+            .iter()
+            .map(|id| format!("任务 #{id}"))
+            .collect::<Vec<_>>();
+        let joined = join_zh(&mentions);
+        if ids.len() == 1 && !labels[0].is_empty() {
+            Some(format!("已创建 {joined}，正在处理「{}」。", labels[0]))
+        } else {
+            Some(format!("已创建 {joined}，正在处理。"))
+        }
+    } else {
+        let mentions = ids
+            .iter()
+            .map(|id| format!("Task #{id}"))
+            .collect::<Vec<_>>();
+        let joined = join_en(&mentions);
+        if ids.len() == 1 && !labels[0].is_empty() {
+            Some(format!("Created {joined} to handle “{}”.", labels[0]))
+        } else {
+            Some(format!("Created {joined} and it is running."))
+        }
+    }
+}
+
 /// `agent_class` CRUD over class blueprints.
 pub struct AgentClassTool {
     backend: Arc<dyn OrchestratorBackend>,
@@ -492,7 +591,7 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a live sub-agent, continue an unfinished task (pending/running/waiting/interrupted or failed retry) on the same task id/session/directory, or interrupt its current task. For a COMPLETED task: do NOT reopen it by default; dispatch a new task with `related_task_ids` so the completed task, report and session stay unchanged. Passing only its task_id without `resume_completed` is refused. Set `resume_completed=true` together with `task_id` only when the user explicitly asks to continue or edit in that original task. The flag without task_id is invalid. With a live loop the message is delivered immediately; without one, an unfinished/failed task is resumed on its existing child session. If that session is missing, locked or the instance is busy with another task, the call explains why and never silently switches to a new task or session. For follow-ups, always pass the original task_id. Omitting it can target an unrelated latest task or start a new session. Never interrupt and dispatch a replacement task just to change it. `action: interrupt` stops the running task the way the General setting says; use only when the user explicitly wants it stopped.",
+            "Send a message to a live sub-agent, continue an unfinished task (pending/running/waiting or failed retry) on the same task id/session/directory, or interrupt its current task. An interrupted task was stopped by the user or host: do not resume it from a reminder or status read; only continue it when the user explicitly asks. For a COMPLETED task: do NOT reopen it by default; dispatch a new task with `related_task_ids` so the completed task, report and session stay unchanged. Passing only its task_id without `resume_completed` is refused. Set `resume_completed=true` together with `task_id` only when the user explicitly asks to continue or edit in that original task. The flag without task_id is invalid. With a live loop the message is delivered immediately; without one, an unfinished/failed task is resumed on its existing child session. If that session is missing, locked or the instance is busy with another task, the call explains why and never silently switches to a new task or session. For follow-ups, always pass the original task_id. Omitting it can target an unrelated latest task or start a new session. Never interrupt and dispatch a replacement task just to change it. `action: interrupt` stops the running task the way the General setting says; use only when the user explicitly wants it stopped.",
             json!({
                 "type": "object",
                 "properties": {
@@ -795,6 +894,51 @@ mod tests {
         assert_eq!(batch[0].title, "写周报");
     }
 
+    #[test]
+    fn created_task_notice_writes_a_chinese_sentence() {
+        let notice = created_task_notice(
+            &[json!({ "taskId": 12, "title": "查深圳实时天气" })],
+            "",
+        )
+        .unwrap();
+        assert!(notice.contains("任务 #12"));
+        assert!(notice.contains("查深圳实时天气"));
+        assert!(notice.starts_with("已创建"));
+    }
+
+    #[test]
+    fn created_task_notice_skips_already_mentioned_ids() {
+        assert_eq!(
+            created_task_notice(
+                &[json!({ "taskId": 12, "title": "查深圳实时天气" })],
+                "已创建 任务 #12，正在处理。"
+            ),
+            None
+        );
+        let notice = created_task_notice(
+            &[
+                json!({ "taskId": 12, "title": "查深圳" }),
+                json!({ "taskId": 13, "title": "查北京" }),
+            ],
+            "任务 #12",
+        )
+        .unwrap();
+        assert!(!notice.contains("任务 #12"));
+        assert!(notice.contains("任务 #13"));
+    }
+
+    #[test]
+    fn created_task_notice_uses_english_when_the_title_is_latin() {
+        let notice = created_task_notice(
+            &[json!({ "taskId": 8, "title": "Check the weather" })],
+            "",
+        )
+        .unwrap();
+        assert!(notice.contains("Task #8"));
+        assert!(notice.contains("Check the weather"));
+        assert!(notice.starts_with("Created"));
+    }
+
     #[tokio::test]
     async fn successful_dispatch_concludes_the_turn() {
         let outcome = DispatchTaskTool::new(Arc::new(StubBackend::default()))
@@ -988,6 +1132,9 @@ mod tests {
         assert!(send
             .description
             .contains("Never interrupt and dispatch a replacement"));
+        assert!(send
+            .description
+            .contains("do not resume it from a reminder or status read"));
         let action = send.parameters["properties"]["action"]["description"]
             .as_str()
             .unwrap_or_default();

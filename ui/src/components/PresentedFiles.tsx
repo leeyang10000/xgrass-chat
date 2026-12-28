@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, FileText } from "lucide-react";
 import type { PresentedFile } from "../types";
+import type { TaskMentionRef } from "../lib/taskMentions";
 import { useLocale } from "../lib/locale";
 import { fileBasename, presentedTypeLabel } from "../present";
 import { FilePreview } from "./FilePreview";
+import { TaskMention } from "./TaskMention";
 
 /** DSH collapses a turn's delivery list past this many files. */
 const COLLAPSED_PRESENTED_COUNT = 4;
@@ -21,7 +23,29 @@ function cardDescription(description: string | undefined, fallback: string): str
  * several form a two-column grid on wide screens. A card opens the existing
  * preview overlay instead of a bespoke viewer.
  */
-export function PresentedFiles({ files }: { files: PresentedFile[] }) {
+function mentionForFile(
+  file: PresentedFile,
+  tasks: readonly TaskMentionRef[],
+): TaskMentionRef | undefined {
+  if (file.taskId == null) return undefined;
+  return (
+    tasks.find((task) => task.taskId === file.taskId) ?? {
+      taskId: file.taskId,
+      subAgentName: "",
+      task: "",
+      status: "",
+      subAgentId: 0,
+    }
+  );
+}
+
+export function PresentedFiles({
+  files,
+  tasks = [],
+}: {
+  files: PresentedFile[];
+  tasks?: readonly TaskMentionRef[];
+}) {
   const { t } = useLocale();
   const [openPath, setOpenPath] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -42,23 +66,44 @@ export function PresentedFiles({ files }: { files: PresentedFile[] }) {
               file.description,
               presentedTypeLabel(name, t("common.file")),
             );
+            const task = mentionForFile(file, tasks);
+            const openFile = () => setOpenPath(file.path);
             return (
-              <button
+              <div
                 key={`${file.path}-${index}`}
-                type="button"
                 className="plan-file-card presented-file-card"
-                title={file.path}
-                onClick={() => setOpenPath(file.path)}
+                data-has-task={task ? true : undefined}
+                onClick={openFile}
               >
                 <span className="plan-file-icon" aria-hidden="true">
                   <FileText size={20} strokeWidth={1.7} />
                 </span>
                 <span className="plan-file-body">
                   <span className="plan-file-title">{name}</span>
-                  <span className="plan-file-meta">{meta}</span>
+                  <span className="presented-file-meta-row">
+                    {task ? (
+                      <span
+                        className="presented-file-task"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <TaskMention task={task} quiet />
+                      </span>
+                    ) : null}
+                    <span className="plan-file-meta">{meta}</span>
+                  </span>
                 </span>
-                <span className="plan-file-open">{t("plan.open")}</span>
-              </button>
+                <button
+                  type="button"
+                  className="plan-file-open"
+                  title={file.path}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openFile();
+                  }}
+                >
+                  {t("plan.open")}
+                </button>
+              </div>
             );
           })}
         </div>

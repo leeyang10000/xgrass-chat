@@ -4,6 +4,7 @@ import {
   isLiveTaskStatus,
   isRunningTaskStatus,
   isTerminalTaskStatus,
+  taskListMarkStatus,
   taskStatusKey,
 } from "./taskStatus.ts";
 
@@ -31,6 +32,14 @@ test("terminal task statuses stay sticky on dispatch cards", () => {
   for (const status of ["pending", "running", "working", "waiting_user", undefined]) {
     assert.equal(isTerminalTaskStatus(status), false, String(status));
   }
+});
+
+test("sidebar glyphs follow running, settled, and queued statuses", () => {
+  assert.equal(taskListMarkStatus("working"), "in_progress");
+  assert.equal(taskListMarkStatus("waiting_user"), "in_progress");
+  assert.equal(taskListMarkStatus("completed"), "completed");
+  assert.equal(taskListMarkStatus("failed"), "cancelled");
+  assert.equal(taskListMarkStatus("pending"), "pending");
 });
 
 test("task cards map every settled status to its own label", () => {

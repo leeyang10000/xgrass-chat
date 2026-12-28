@@ -111,9 +111,19 @@ test("new interface keys reach both dictionaries", () => {
     translate("en", "composer.compactSubmitted"),
     "Background compaction submitted; you can keep chatting.",
   );
+  assert.equal(translate("zh", "tasklist.showSidebar"), "显示任务列表");
+  assert.equal(translate("en", "tasklist.hideSidebar"), "Hide task list");
+  assert.equal(translate("zh", "tasklist.empty"), "暂无任务");
+  assert.equal(translate("zh", "tasklist.searchPlaceholder"), "搜索任务…");
+  assert.equal(translate("en", "tasklist.noMatches"), "No matching tasks");
   assert.equal(translate("zh", "task.status.completed"), "已完成");
   assert.equal(translate("en", "task.status.waitingUser"), "Waiting for you");
   assert.equal(translate("en", "task.previewTitle", { id: 7 }), "Task #7");
+  assert.equal(
+    translate("zh", "task.mention", { id: 13, name: "researcher" }),
+    "任务 #13 · researcher",
+  );
+  assert.equal(translate("en", "task.mentionId", { id: 13 }), "Task #13");
   assert.equal(
     translate("en", "task.composerPlaceholder", { name: "writer" }),
     "Message writer…",

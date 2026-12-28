@@ -19,13 +19,20 @@ export function mergePresentedFiles(
       changed = true;
       continue;
     }
+    const description = file.description ?? next[index].description;
+    const taskId = file.taskId ?? next[index].taskId;
     if (
-      next[index].description === file.description &&
-      next[index].path === file.path
+      next[index].description === description &&
+      next[index].path === file.path &&
+      next[index].taskId === taskId
     ) {
       continue;
     }
-    next[index] = file;
+    next[index] = {
+      path: file.path,
+      ...(description !== undefined ? { description } : {}),
+      ...(taskId != null ? { taskId } : {}),
+    };
     changed = true;
   }
   return changed ? next : current;
@@ -45,9 +52,32 @@ export function presentedFilesFrom(value: unknown): PresentedFile[] {
       typeof record.description === "string" && record.description.trim()
         ? record.description.trim()
         : undefined;
-    files.push({ path, description });
+    const taskId =
+      typeof record.taskId === "number" && Number.isFinite(record.taskId)
+        ? record.taskId
+        : undefined;
+    files.push({
+      path,
+      ...(description ? { description } : {}),
+      ...(taskId != null && taskId > 0 ? { taskId } : {}),
+    });
   }
   return files;
+}
+
+/** Attach a source task id to files that do not already have one. */
+export function stampPresentedTaskId(
+  files: PresentedFile[],
+  taskId: number,
+): PresentedFile[] {
+  if (!Number.isFinite(taskId) || taskId <= 0 || files.length === 0) return files;
+  let changed = false;
+  const next = files.map((file) => {
+    if (file.taskId != null) return file;
+    changed = true;
+    return { ...file, taskId };
+  });
+  return changed ? next : files;
 }
 
 /** Files carried by live `tool-end` metadata or stored `tool/result.meta`. */
