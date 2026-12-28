@@ -188,6 +188,17 @@ pub fn resolved_base_url(provider_id: &str, model_id: &str) -> Option<&'static s
         })
 }
 
+/// The endpoint "Fetch available models" interrogates when the form has no
+/// typed URL. Only `opencode-go` does this: it has no provider-level URL, and
+/// the live listing is what the user's key can actually call. Other catalog
+/// routes keep the installed snapshot (matching harness).
+pub fn listing_base_url(provider_id: &str) -> Option<&'static str> {
+    if provider_id.trim() != "opencode-go" {
+        return None;
+    }
+    resolved_base_url(provider_id, "")
+}
+
 /// Whether the catalog can produce an absolute endpoint for this route
 /// without a user-typed URL.
 ///
@@ -216,6 +227,16 @@ pub fn can_resolve_url(provider_id: &str, model_ids: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_go_lists_from_its_completions_endpoint() {
+        let url = listing_base_url("opencode-go").expect("opencode-go listing");
+        assert_eq!(url, "https://opencode.ai/inference/go/openai/v1");
+        assert!(url.ends_with("/openai/v1"), "{url}");
+        assert_eq!(listing_base_url("openai"), None);
+        assert_eq!(listing_base_url("opencode"), None);
+        assert_eq!(listing_base_url(""), None);
+    }
 
     #[test]
     fn opencode_go_flash_has_a_model_endpoint() {

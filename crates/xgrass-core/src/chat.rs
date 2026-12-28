@@ -1334,18 +1334,15 @@ impl ChatService {
         api_key: Option<String>,
         provider_id: Option<String>,
     ) -> Result<Value, String> {
-        let base_url = base_url.trim();
-        if base_url.is_empty() {
-            return Err("请先填写 API 地址，再获取。".into());
-        }
-        validate_base_url(base_url)?;
+        let provider_id = provider_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let (base_url, from_catalog) = resolve_listing_base_url(base_url, provider_id)?;
+        validate_base_url(&base_url)?;
         let mut key = api_key.as_deref().and_then(sanitize_api_key);
         if key.is_none() {
-            if let Some(id) = provider_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
+            if let Some(id) = provider_id {
                 let settings = self.inner.settings.read().expect("settings lock");
                 if let Some(provider) = settings.provider(id) {
                     key = provider
@@ -1431,14 +1428,18 @@ impl ChatService {
             .collect();
         // Many llama.cpp / Strata servers omit the window on `/v1/models`; a
         // second `GET /props` reports the runtime `n_ctx`. It is optional: a
-        // failure only leaves the rows blank for the user to fill in.
-        if models
-            .iter()
-            .any(|model| model.detected_context_window.is_none())
+        // failure only leaves the rows blank for the user to fill in. A catalog
+        // listing URL (opencode-go) has no /props beside it — fill from the
+        // snapshot instead of probing the origin.
+        if !from_catalog
+            && models
+                .iter()
+                .any(|model| model.detected_context_window.is_none())
         {
-            let window = fetch_props_context_window(&client, base_url, key.as_deref()).await;
+            let window = fetch_props_context_window(&client, &base_url, key.as_deref()).await;
             fill_missing_model_windows(&mut models, window);
         }
+        enrich_listed_models(provider_id, &mut models);
         Ok(json!({ "models": models }))
     }
 
@@ -6338,6 +6339,43 @@ fn ensure_provider_configured(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// The URL `list_remote_models` should GET `/models` from. A typed address
+/// always wins. An empty field is allowed only for routes that ship a live
+/// listing endpoint in the catalog (`opencode-go`).
+fn resolve_listing_base_url(
+    typed: &str,
+    provider_id: Option<&str>,
+) -> Result<(String, bool), String> {
+    let typed = typed.trim();
+    if !typed.is_empty() {
+        return Ok((typed.to_string(), false));
+    }
+    if let Some(url) = provider_id.and_then(crate::provider_catalog::listing_base_url) {
+        return Ok((url.to_string(), true));
+    }
+    Err("请先填写 API 地址，再获取。".into())
+}
+
+/// Overlay catalog display names and windows onto a live listing. Unknown ids
+/// (models the account has that the snapshot does not) stay as the endpoint
+/// reported them.
+fn enrich_listed_models(provider_id: Option<&str>, models: &mut [ProviderModel]) {
+    let Some(provider_id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return;
+    };
+    for model in models {
+        let Some(catalog) = crate::provider_catalog::model(provider_id, &model.id) else {
+            continue;
+        };
+        if (model.name.is_empty() || model.name == model.id) && !catalog.name.is_empty() {
+            model.name = catalog.name.clone();
+        }
+        if model.detected_context_window.is_none() {
+            model.detected_context_window = catalog.context_window;
+        }
+    }
+}
+
 fn validate_base_url(base_url: &str) -> Result<(), String> {
     let base_url = base_url.trim();
     if base_url.is_empty() {
@@ -7164,6 +7202,48 @@ mod tests {
 
         fill_missing_model_windows(&mut models, None);
         assert_eq!(models[1].detected_context_window, Some(262_144));
+    }
+
+    #[test]
+    fn empty_listing_url_resolves_only_for_opencode_go() {
+        let (url, from_catalog) = resolve_listing_base_url("", Some("opencode-go")).unwrap();
+        assert_eq!(url, "https://opencode.ai/inference/go/openai/v1");
+        assert!(from_catalog);
+
+        let (url, from_catalog) =
+            resolve_listing_base_url("https://proxy.example/v1", Some("opencode-go")).unwrap();
+        assert_eq!(url, "https://proxy.example/v1");
+        assert!(!from_catalog);
+
+        let err = resolve_listing_base_url("", Some("openai")).unwrap_err();
+        assert!(err.contains("API 地址"), "{err}");
+        let err = resolve_listing_base_url("", None).unwrap_err();
+        assert!(err.contains("API 地址"), "{err}");
+    }
+
+    #[test]
+    fn a_live_listing_adopts_catalog_names_and_windows() {
+        let mut models = vec![
+            ProviderModel {
+                id: "beam-contributor".into(),
+                name: "beam-contributor".into(),
+                reasoning_efforts: None,
+                context_window: None,
+                detected_context_window: None,
+            },
+            ProviderModel {
+                id: "only-on-this-key".into(),
+                name: "only-on-this-key".into(),
+                reasoning_efforts: None,
+                context_window: None,
+                detected_context_window: None,
+            },
+        ];
+        enrich_listed_models(Some("opencode-go"), &mut models);
+        assert_eq!(models[0].name, "Beam Contributor");
+        assert_eq!(models[0].detected_context_window, Some(1_048_576));
+        assert_eq!(models[1].name, "only-on-this-key");
+        assert!(models[1].detected_context_window.is_none());
     }
 
     #[test]
@@ -8690,6 +8770,36 @@ mod tests {
         (service, root)
     }
 
+    /// A stand-in OpenAI-compatible `/models` endpoint on a random loopback port.
+    async fn listing_server(body: Value) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = serde_json::to_string(&body).unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if request.contains(" /models") {
+                    ("200 OK", payload.as_str())
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), handle)
+    }
+
     async fn settings_view_or_timeout(service: &ChatService) -> Value {
         let service = service.clone();
         tokio::time::timeout(
@@ -8954,6 +9064,48 @@ mod tests {
         );
         assert!(ensure_provider_configured(&runtime.config).is_ok());
         drop(runtime);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_remote_models_reads_an_openai_listing() {
+        xgrass_harness::http::configure_proxy(None).unwrap();
+        let (base, server) = listing_server(json!({
+            "data": [
+                { "id": "beam-contributor" },
+                { "id": "only-on-this-key", "name": "Account Only" }
+            ]
+        }))
+        .await;
+        let (service, root) = test_service("list-remote-models").await;
+        let listed = service
+            .list_remote_models(&base, None, Some("opencode-go".into()))
+            .await
+            .unwrap();
+        let models = listed["models"].as_array().expect("models");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["id"], "beam-contributor");
+        assert_eq!(models[0]["name"], "Beam Contributor");
+        assert_eq!(models[0]["detectedContextWindow"], 1_048_576);
+        assert_eq!(models[1]["id"], "only-on-this-key");
+        assert_eq!(models[1]["name"], "Account Only");
+        server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_remote_models_needs_a_url_unless_the_catalog_lists() {
+        let (service, root) = test_service("list-remote-models-url").await;
+        let err = service
+            .list_remote_models("", None, Some("openai".into()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("API 地址"), "{err}");
+        let err = service
+            .list_remote_models("", None, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("API 地址"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 

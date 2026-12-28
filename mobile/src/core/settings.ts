@@ -105,6 +105,11 @@ export function providerIsEditable(provider: { source: string }): {
   };
 }
 
+/** Providers whose fetch button hits the live listing without a typed URL. */
+export function providerFetchesRemote(id: string | null | undefined): boolean {
+  return (id ?? '').trim() === 'opencode-go';
+}
+
 export function validateProviderForm(form: {
   displayName: string;
   baseUrl: string;

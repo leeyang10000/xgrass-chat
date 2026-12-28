@@ -93,6 +93,17 @@ export function catalogDefaultBaseUrl(id: string): string {
  * @param models - the route's configured models; empty means the whole catalog.
  * @returns whether a per-model or provider-level URL exists.
  */
+/**
+ * Catalog routes whose "Fetch available models" button interrogates the live
+ * `/models` listing instead of returning the installed snapshot. `opencode-go`
+ * has no provider-level URL; the user's key decides which models answer.
+ * @param id - provider route id.
+ * @returns whether fetch should go to the network with an empty typed URL.
+ */
+export function catalogFetchesRemote(id: string): boolean {
+  return id.trim() === "opencode-go";
+}
+
 export function catalogCanResolveUrl(
   id: string,
   models: ProviderModel[] = [],

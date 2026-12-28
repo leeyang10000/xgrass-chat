@@ -16,6 +16,7 @@ import type { CatalogProvider } from "./providerCatalog";
 import {
   catalogCanResolveUrl,
   catalogDefaultBaseUrl,
+  catalogFetchesRemote,
   catalogModel,
   catalogModels,
   inheritsCatalogModels,
@@ -631,7 +632,7 @@ export function ProviderForm({
 
   const fetchModels = async () => {
     const baseUrl = draft.baseUrl.trim();
-    if (!baseUrl) {
+    if (!baseUrl && !catalogFetchesRemote(draft.id)) {
       // A catalog route answers from its installed catalog without network I/O.
       if (draft.source === "custom") {
         setFetchError(t("provider.fetchBeforeUrl"));
@@ -905,7 +906,7 @@ export function ProviderForm({
                 title={
                   customNeedsUrl
                     ? t("provider.fetchBeforeUrl")
-                    : draft.baseUrl.trim()
+                    : draft.baseUrl.trim() || catalogFetchesRemote(draft.id)
                       ? undefined
                       : t("provider.fetchUseCatalog")
                 }

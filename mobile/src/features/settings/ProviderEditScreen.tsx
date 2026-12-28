@@ -12,6 +12,7 @@ import {
 } from '../../core/models';
 import {
   buildProviderPayload,
+  providerFetchesRemote,
   providerIsEditable,
   validateProviderForm,
 } from '../../core/settings';
@@ -239,7 +240,7 @@ export function ProviderEditScreen({ navigation, route }: Props) {
   const fetchModels = async () => {
     if (!form || fetching) return;
     const base = form.baseUrl.trim();
-    if (!base) {
+    if (!base && !providerFetchesRemote(form.id)) {
       setFieldError(t('models.urlRequired'));
       return;
     }
@@ -431,7 +432,7 @@ export function ProviderEditScreen({ navigation, route }: Props) {
                   variant="ghost"
                   label={t('models.fetch')}
                   compact
-                  disabled={saving || fetching || !form.baseUrl.trim()}
+                  disabled={saving || fetching || (!form.baseUrl.trim() && !providerFetchesRemote(form.id))}
                   onPress={() => void fetchModels()}
                   testID="providerEdit.fetchModels"
                 />

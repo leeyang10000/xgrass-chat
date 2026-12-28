@@ -16,6 +16,7 @@ import {
   buildSettingsPatch,
   parseEnvLines,
   parseHeaderLines,
+  providerFetchesRemote,
   validateContextSizeK,
   validateProviderForm,
   validateProxyUrl,
@@ -215,6 +216,9 @@ describe('contracts/v1 fixtures', () => {
     expect(parseHeaderLines('invalid').error).toBe(true);
     expect(validateProviderForm({ displayName: '', baseUrl: '', source: 'custom', models: [{ id: 'm', contextWindow: null }], apiKey: '' })).toBe('models.nameRequired');
     expect(validateProviderForm({ displayName: 'X', baseUrl: '', source: 'custom', models: [{ id: 'm', contextWindow: null }], apiKey: '' })).toBe('models.urlRequired');
+    expect(providerFetchesRemote('opencode-go')).toBe(true);
+    expect(providerFetchesRemote('openai')).toBe(false);
+    expect(providerFetchesRemote(null)).toBe(false);
     expect(validateProviderForm({ displayName: 'X', baseUrl: 'https://api.test', source: 'custom', models: [], apiKey: '' })).toBe('models.modelsRequired');
     expect(validateProviderForm({ displayName: 'X', baseUrl: 'https://api.test', source: 'custom', models: [{ id: 'm', contextWindow: 0 }], apiKey: '' })).toBe('models.contextRange');
     expect(validateProviderForm({ displayName: 'X', baseUrl: 'https://api.test', source: 'custom', models: [{ id: 'm', contextWindow: 8192 }], apiKey: '' })).toBeNull();
