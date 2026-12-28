@@ -655,6 +655,9 @@ export const en: Record<LocaleKey, string> = {
 
   "app.settings": "Settings",
   "app.backToBottom": "Back to bottom",
+  "app.turnRail": "Conversation rounds",
+  "app.turnRailJump": "Jump to: {label}",
+  "app.turnRailUntitled": "Round {index}",
   "app.loading": "Loading conversation…",
   "app.loadingOlder": "Loading earlier conversation…",
   "app.subscriptionFailed": "Live updates disconnected: {message}",

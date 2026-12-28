@@ -76,6 +76,11 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "markdown.expand"), "取消折叠");
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
   assert.equal(translate("zh", "app.loadingOlder"), "正在加载更早对话…");
+  assert.equal(translate("zh", "app.turnRail"), "对话轮次");
+  assert.equal(
+    translate("en", "app.turnRailJump", { label: "weather" }),
+    "Jump to: weather",
+  );
   assert.equal(translate("en", "app.loadingOlder"), "Loading earlier conversation…");
   assert.equal(
     translate("zh", "history.loadFailed", { message: "timeout" }),

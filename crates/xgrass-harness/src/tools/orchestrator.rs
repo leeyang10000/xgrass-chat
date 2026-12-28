@@ -409,7 +409,7 @@ impl Tool for DispatchTaskTool {
                     "model": { "type": "string", "description": "Worker model id from `read_work_models.workers`; requires `provider`." },
                     "tasks": {
                         "type": "array",
-                        "description": "Several independent tasks in one call. In parallel mode tasks sharing a sub_agent_id are split across cloned instances of its class and start together; in serial mode they stay FIFO on the same instance. Use this instead of one dispatch per task or creating an instance per task. Never reference the same deliverable file from two tasks in one batch.",
+                        "description": "Only for independently useful outcomes. Keep related requests, steps and checks for one outcome in a single task, even if they can run in parallel. In parallel mode tasks sharing a sub_agent_id are split across cloned instances of its class and start together; in serial mode they stay FIFO on the same instance. Use this instead of one dispatch per task or creating an instance per task. Never reference the same deliverable file from two tasks in one batch.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -492,19 +492,19 @@ impl Tool for SendSubagentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "send_subagent",
-            "Send a message to a live sub-agent, continue an unfinished task (pending/running/waiting/interrupted or failed retry) on the same task id/session/directory, or interrupt its current task. For a COMPLETED task: do NOT reopen it by default; dispatch a new task with `related_task_ids` so the completed task, report and session stay unchanged. Passing only its task_id without `resume_completed` is refused. Set `resume_completed=true` together with `task_id` only when the user explicitly asks to continue or edit in that original task. The flag without task_id is invalid. With a live loop the message is delivered immediately; without one, an unfinished/failed task is resumed on its existing child session. If that session is missing, locked or the instance is busy with another task, the call explains why and never silently switches to a new task or session. Omitting task_id after completion starts a fresh worker session; include the prior finding, related task_id and presented / summary.files paths to reuse. Omitting task_id also updates/continues a pending or running latest task. Never interrupt and dispatch a replacement task just to change it. `action: interrupt` stops the running task the way the General setting says; use only when the user explicitly wants it stopped.",
+            "Send a message to a live sub-agent, continue an unfinished task (pending/running/waiting/interrupted or failed retry) on the same task id/session/directory, or interrupt its current task. For a COMPLETED task: do NOT reopen it by default; dispatch a new task with `related_task_ids` so the completed task, report and session stay unchanged. Passing only its task_id without `resume_completed` is refused. Set `resume_completed=true` together with `task_id` only when the user explicitly asks to continue or edit in that original task. The flag without task_id is invalid. With a live loop the message is delivered immediately; without one, an unfinished/failed task is resumed on its existing child session. If that session is missing, locked or the instance is busy with another task, the call explains why and never silently switches to a new task or session. For follow-ups, always pass the original task_id. Omitting it can target an unrelated latest task or start a new session. Never interrupt and dispatch a replacement task just to change it. `action: interrupt` stops the running task the way the General setting says; use only when the user explicitly wants it stopped.",
             json!({
                 "type": "object",
                 "properties": {
                     "sub_agent_id": { "type": "number", "description": "Target instance id." },
-                    "task_id": { "type": "number", "description": "Exact task id for continuing an unfinished/failed task, or with resume_completed=true for an explicitly authorized completed task. Omit to continue the live/pending latest task or start new work." },
+                    "task_id": { "type": "number", "description": "Use the exact matching task id for follow-ups, including additions and corrections. Only reopen a completed task with resume_completed=true and explicit user authorization." },
                     "resume_completed": { "type": "boolean", "description": "Default false. Only true when the user explicitly requires continuing/reopening the named completed task in place; requires task_id. Never set it from a task number alone or a request to revise deliverables (use related dispatch instead)." },
                     "action": {
                         "type": "string",
                         "enum": ["interrupt"],
                         "description": "interrupt the current task; message is ignored. Use only when the user asks to stop, never to revise or retarget a task."
                     },
-                    "message": { "type": "string", "description": "Required unless interrupting. For a live/pending/failed task send only the change or retry guidance and recheck only affected work. Omitting task_id after completion starts a fresh worker session, so include the prior finding, related task_id and presented / summary.files paths to reuse, or dispatch a new task with related_task_ids instead. For an explicitly reopened completed task send the in-place change." }
+                    "message": { "type": "string", "description": "Required unless interrupting. For a pending task this replaces the instruction: merge the original goal, still-valid constraints and paths with the change. For a started task send only the change or retry guidance and recheck only affected work. Always target the matching task_id; omitting it after completion starts a fresh worker session without the prior finding or presented / summary.files paths to reuse." }
                 },
                 "required": ["sub_agent_id"]
             }),
@@ -976,6 +976,9 @@ mod tests {
         let message = send.parameters["properties"]["message"]["description"]
             .as_str()
             .unwrap_or_default();
+        assert!(dispatch_args.contains("Keep related requests, steps and checks"));
+        assert!(message.contains("pending task this replaces the instruction"));
+        assert!(message.contains("Always target the matching task_id"));
         assert!(message.contains("recheck only affected work"));
         assert!(message.contains("starts a fresh worker session"));
         assert!(message.contains("prior finding"));

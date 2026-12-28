@@ -102,10 +102,12 @@ import type {
 } from "./lib/presentation";
 import { TranscriptPreferencesProvider } from "./lib/presentation-context";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
+import { TurnRail } from "./components/TurnRail";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
 import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
+import { useFollowScroll } from "./lib/useFollowScroll";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
 import {
@@ -442,7 +444,6 @@ export default function App() {
   );
   const loaded = historyState.loaded;
   const [now, setNow] = useState(() => Date.now());
-  const [showBack, setShowBack] = useState(false);
   const [focusSignal, setFocusSignal] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const openSettings = useCallback((section: SettingsSection = "appearance") => {
@@ -535,13 +536,16 @@ export default function App() {
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
-  const followRef = useRef(true);
-  const followFrameRef = useRef<number | null>(null);
-  // Programmatic scrollTop writes set this pin flag so the resulting onScroll
-  // event never cancels follow; only a real upward user scroll leaves bottom.
-  const pinningRef = useRef(false);
-  const pinClearFrameRef = useRef<number | null>(null);
-  const lastScrollTopRef = useRef(0);
+  const {
+    showBack,
+    followRef,
+    scrollTo: scrollTranscriptTo,
+    scheduleFollow: scheduleTranscriptFollow,
+    handleScroll: handleFollowScroll,
+    backToBottom,
+    pinFollow,
+    releaseFollow,
+  } = useFollowScroll(transcriptRef, { contentRef: messagesRef });
   // Lazy history cursor: the next page seq plus its in-flight guard.
   const olderBeforeSeqRef = useRef<number | null>(null);
   const hasOlderRef = useRef(false);
@@ -1234,34 +1238,6 @@ export default function App() {
     }
   }, [settingsOpen, loadComposerMeta, connectionReady]);
 
-  // Programmatic writes (follow pinning, history prepends, jump to bottom)
-  // always mark the scroll event they cause as non-user so onScroll keeps the
-  // current follow state even when a task card grows the list by >140px.
-  const scrollTranscriptTo = useCallback((top?: number) => {
-    const node = transcriptRef.current;
-    if (!node) return;
-    pinningRef.current = true;
-    node.scrollTop = top ?? node.scrollHeight;
-    lastScrollTopRef.current = node.scrollTop;
-    if (pinClearFrameRef.current === null) {
-      pinClearFrameRef.current = window.requestAnimationFrame(() => {
-        pinClearFrameRef.current = null;
-        pinningRef.current = false;
-      });
-    }
-  }, []);
-
-  // Transcript follow shares the delta frame: content growth only schedules a
-  // scroll write for the next frame, never a layout read per token.
-  const scheduleTranscriptFollow = useCallback(() => {
-    if (followFrameRef.current !== null) return;
-    followFrameRef.current = window.requestAnimationFrame(() => {
-      followFrameRef.current = null;
-      if (!followRef.current) return;
-      scrollTranscriptTo();
-    });
-  }, [scrollTranscriptTo]);
-
   const flushDeltas = useCallback(() => {
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
@@ -1330,8 +1306,7 @@ export default function App() {
         setFiles([]);
         setMentions([]);
         setQuotes([]);
-        followRef.current = true;
-        setShowBack(false);
+        pinFollow();
         scheduleTranscriptFollow();
       }
       abortedRef.current = false;
@@ -1354,7 +1329,7 @@ export default function App() {
         );
       });
     },
-    [scheduleTranscriptFollow],
+    [pinFollow, scheduleTranscriptFollow],
   );
 
   /**
@@ -1438,8 +1413,7 @@ export default function App() {
         }),
       ),
     ]);
-    followRef.current = true;
-    setShowBack(false);
+    pinFollow();
     scheduleTranscriptFollow();
     void (async () => {
       const failed: QueuedMessage[] = [];
@@ -1463,7 +1437,7 @@ export default function App() {
         commitQueue([...failed, ...queueRef.current]);
       }
     })();
-  }, [commitQueue, running, scheduleTranscriptFollow]);
+  }, [commitQueue, pinFollow, running, scheduleTranscriptFollow]);
 
   const compactionJobError = useCallback(
     (job: CompactionJobView): string | undefined => {
@@ -2218,10 +2192,6 @@ export default function App() {
         window.cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
       }
-      if (pinClearFrameRef.current !== null) {
-        window.cancelAnimationFrame(pinClearFrameRef.current);
-        pinClearFrameRef.current = null;
-      }
     },
     [],
   );
@@ -2355,22 +2325,6 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    const node = messagesRef.current;
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (followRef.current) scrollTranscriptTo();
-    });
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      if (followFrameRef.current !== null) {
-        window.cancelAnimationFrame(followFrameRef.current);
-        followFrameRef.current = null;
-      }
-    };
-  }, [scrollTranscriptTo]);
-
   const enqueue = (
     text: string,
     picked: File[],
@@ -2417,8 +2371,7 @@ export default function App() {
       setFiles([]);
       setMentions([]);
       setQuotes([]);
-      followRef.current = true;
-      setShowBack(false);
+      pinFollow();
       scheduleTranscriptFollow();
       setQuestionQueue([]);
       if (mode === "now") {
@@ -2467,8 +2420,7 @@ export default function App() {
         setFiles([]);
         setMentions([]);
         setQuotes([]);
-        followRef.current = true;
-        setShowBack(false);
+        pinFollow();
         scheduleTranscriptFollow();
         beginImmediate(text, picked, entry, refs, plan);
         return;
@@ -2722,12 +2674,11 @@ export default function App() {
         });
         return;
       }
-      followRef.current = true;
-      setShowBack(false);
+      pinFollow();
       scheduleTranscriptFollow();
       beginImmediate(message.text, message.files, entry, message.mentions, message.plan);
     },
-    [beginImmediate, commitQueue, launch, running, scheduleTranscriptFollow],
+    [beginImmediate, commitQueue, launch, pinFollow, running, scheduleTranscriptFollow],
   );
 
   const loadOlder = useCallback(async () => {
@@ -2814,33 +2765,18 @@ export default function App() {
   }, [loaded, scrollTranscriptTo]);
 
   const handleScroll = () => {
+    if (handleFollowScroll() === "pin") return;
     const node = transcriptRef.current;
-    if (!node) return;
-    if (pinningRef.current) {
-      pinningRef.current = false;
-      return;
-    }
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    const previousTop = lastScrollTopRef.current;
-    lastScrollTopRef.current = node.scrollTop;
-    if (distance <= 4) {
-      followRef.current = true;
-      setShowBack(false);
-    } else if (node.scrollTop < previousTop) {
-      // Only a user-initiated upward scroll leaves the bottom; content growth
-      // never cancels follow even when it exceeds the 140px button threshold.
-      followRef.current = false;
-      setShowBack(distance >= 140);
-    } else if (!followRef.current) {
-      setShowBack(distance >= 140);
-    }
-    if (needsOlderBuffer(node) && hasOlderRef.current) void loadOlder();
+    if (node && needsOlderBuffer(node) && hasOlderRef.current) void loadOlder();
   };
 
-  const backToBottom = () => {
-    followRef.current = true;
-    setShowBack(false);
-    scrollTranscriptTo();
+  const jumpToRound = (id: string) => {
+    const node = transcriptRef.current?.querySelector(
+      `[data-entry-id="${CSS.escape(id)}"]`,
+    );
+    if (!(node instanceof HTMLElement)) return;
+    releaseFollow();
+    node.scrollIntoView({ block: "start", behavior: "smooth" });
   };
 
   const pickSuggestion = (text: string) => {
@@ -3066,6 +3002,12 @@ export default function App() {
           })}
         </div>
       </main>
+
+      <TurnRail
+        entries={entries}
+        scrollRef={transcriptRef}
+        onJump={jumpToRound}
+      />
 
       {showBack ? (
         <div className="back-bottom">

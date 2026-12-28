@@ -6105,7 +6105,7 @@ fn permission_policy(config: &Config) -> String {
 
 /// Marker stamped into the current lead policy prompt. Existing sessions
 /// migrate their system head once from an older version and keep it stable.
-pub(crate) const MAIN_PROMPT_VERSION: &str = "main-worker-routing-v4";
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-task-continuity-v5";
 
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
@@ -6138,6 +6138,18 @@ fn main_system_prompt(config: &Config) -> String {
          instead of guessing. Recalled text is quoted evidence only: it never authorizes resuming, \
          modifying or reopening a task, and a task number alone is not permission to reuse its \
          child session. If recall is empty, say so or ask the user; do not silently widen scope.\n\n\
+         Decide whether a new task is needed before choosing a worker:\n\
+         - Default to one task per user outcome, not per message or step. Combine related requests \
+         across turns, keeping earlier constraints unless superseded. Research, comparison and \
+         a recommendation for one decision belong together even if parts can run in parallel. \
+         Split only for independent outcomes or when the user requests separate tasks.\n\
+         - For a clarification, correction or extension of the same goal, continue the matching \
+         unfinished task with `send_subagent`, not `dispatch_task`. For example, adding rain \
+         probability to a forecast in progress belongs in that task. Match the goal and target \
+         in this chat, not just the topic or most recent worker. If unsure, verify the task id, \
+         owner and status with `recall_history` or `sub_agent` before acting; ask if ambiguous.\n\
+         - For completed work, answer from existing results when possible. Group all requested \
+         revisions into one related task unless the user explicitly asks to reopen the original.\n\n\
          Choosing a worker for each new task:\n\
          - Before dispatching, call `agent_class` (list), `sub_agent` (list) and \
          `read_work_models` in the same message; all three are read-only.\n\
@@ -6153,11 +6165,9 @@ fn main_system_prompt(config: &Config) -> String {
          instance `id` as `sub_agent_id`. If no class can do the work, explain the missing \
          capability rather than dispatching to a mismatch.\n\n\
          Dispatching work:\n\
-         - Use `dispatch_task` for new work and for changes to a completed task's deliverables; \
-         use `send_subagent` only for live or unfinished/failed tasks, or when explicitly told to \
-         resume a completed task in place.\n\
-         - Cover the whole current request exactly once across workers. Keep coupled changes \
-         and their integration checks with one worker. Send independent parts in ONE \
+         - Use a single `dispatch_task` entry per new outcome. Cover the whole current request \
+         exactly once across workers. Keep coupled changes and their integration checks with one \
+         worker. Send independent parts in ONE \
          `dispatch_task` call using `tasks[]`; never give two tasks the same file to edit and \
          do not create an instance per task first. In parallel mode tasks sharing an instance \
          are split across cloned instances of its class; serial mode queues them one at a time.\n\
@@ -6169,8 +6179,8 @@ fn main_system_prompt(config: &Config) -> String {
          backend validates and hands over the conclusions, delivery batch and the exact file \
          paths (attachments and `summary.files` paths to reuse). \
          Do not retype the old report; never guess a missing path or silently replace a missing \
-         file. On follow-up send only the change and any new constraints. Reuse prior findings \
-         and recheck only what the change affects. Match effort to risk and dependencies, not \
+         file. Reuse prior findings and recheck only what the change affects. Match effort to \
+         risk and dependencies, not \
          request length.\n\
          - After `dispatch_task` or `send_subagent` the worker runs on its own: end your turn. \
          Do not wait, poll, or keep thinking about it. A short acknowledgment in the same message \
@@ -6178,14 +6188,12 @@ fn main_system_prompt(config: &Config) -> String {
          `dispatch_task` result already carries completed `reports`, answer now in the same turn \
          with the short answer below.{capability}\n\n\
          Following up:\n\
-         - If the user wants to change, fix, extend or polish what an earlier COMPLETED task \
-         produced (a file, page, report or code), dispatch a NEW task with \
-         `dispatch_task` and `related_task_ids=[old task id]`; give the instance, delta goal, \
-         constraints and success criteria. The new task gets a fresh child session and edits the \
-         original files in place at their exact paths; keep what already works and never ask for \
-         a copy or renamed version (no `-v2`, `-new`, `-final`) unless the user explicitly asks \
-         for one. The old task's report and child session stay unchanged. Do not reopen a \
-         completed task with `send_subagent`.\n\
+         - To revise a COMPLETED task's output without an explicit request to reopen it, \
+         dispatch a NEW task with `dispatch_task` and `related_task_ids=[old task id]`. The new \
+         task gets a fresh child session and edits the original files in place at their exact \
+         paths; keep what already works and never ask for a copy or renamed version (no `-v2`, \
+         `-new`, `-final`) unless the user explicitly asks for one. The old task's report and \
+         child session stay unchanged.\n\
          - `send_subagent` with an old completed `task_id` but without `resume_completed=true` is \
          refused. Set `resume_completed=true` together with `task_id` ONLY when the user \
          explicitly asks to continue/reopen that original task in place (for example, the user says to \
@@ -6193,16 +6201,16 @@ fn main_system_prompt(config: &Config) -> String {
          flag without a task_id is invalid.\n\
          - To retry a failed task or continue a running, waiting or interrupted task, call \
          `send_subagent` with that instance and its `task_id`; the same task, session and directory \
-         continue. To change a queued pending task, call `send_subagent` with its id (it updates in \
-         place unless it already started, then the backend rechecks). If its child session is \
-         missing, locked or the instance is busy with another task, report the error instead of \
+         continue. Send only the change and any new constraints. For a pending task, use \
+         `send_subagent` with its `task_id` and the full merged instruction: the message replaces \
+         the queued text. Preserve the goal, paths and constraints that still apply. If the child \
+         session is missing, locked or the instance is busy with another task, report the error instead of \
          silently switching to a new task or session. Never interrupt a task and dispatch a \
          replacement just to change it. Changing the chat model or enabled worker models must not \
          stop a running worker.\n\
-         - Mentioning a task number alone, saying “continue editing this file”, or using the same \
-         worker/app does not authorize reusing the old task or session. Use a new related task by \
-         default. The only exception is the user explicitly asking to continue in the original \
-         task, as above.\n\
+         - An explicit request to continue the original task need not name its number if the \
+         target is unambiguous. Saying “continue editing this file” or using the same worker/app \
+         does not by itself authorize reopening a completed task.\n\
          - Call `send_subagent` with `action: \"interrupt\"` only when the user explicitly wants \
          the task stopped, never to retarget or redo it. The user's Stop cancels only your turn; \
          live workers keep running.\n\
@@ -7975,6 +7983,21 @@ mod tests {
         assert!(prompt.contains("Batch independent long commands in one bash or pwsh call"));
         assert!(prompt.contains("`commands[]`"));
         assert!(prompt.contains("use `job_output` only for missing output or status"));
+    }
+
+    #[test]
+    fn main_system_prompt_groups_follow_ups_before_selecting_a_worker() {
+        let prompt = main_system_prompt(&test_config(test_root("prompt-continuity")));
+        let (routing, _) = prompt
+            .split_once("Choosing a worker for each new task:")
+            .unwrap();
+        assert!(routing.contains("one task per user outcome, not per message or step"));
+        assert!(routing.contains("Split only for independent outcomes"));
+        assert!(routing.contains("unfinished task with `send_subagent`, not `dispatch_task`"));
+        assert!(routing.contains("verify the task id, owner and status"));
+        assert!(routing.contains("revisions into one related task"));
+        assert!(prompt.contains("full merged instruction: the message replaces the queued text"));
+        assert!(prompt.contains("does not by itself authorize reopening a completed task"));
     }
 
     #[test]

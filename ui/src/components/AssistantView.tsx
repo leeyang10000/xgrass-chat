@@ -460,7 +460,11 @@ export const AssistantView = memo(function AssistantView({
   );
 
   return (
-    <section className={`turn ${live ? "live" : "settled"}`} data-history={history || undefined}>
+    <section
+      className={`turn ${live ? "live" : "settled"}`}
+      data-entry-id={entry.id}
+      data-history={history || undefined}
+    >
       {showProcessBar ? (
         policy.foldCompletedTurns ? (
           <button

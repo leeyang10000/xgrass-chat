@@ -633,6 +633,8 @@ export type HistoryItem =
       tools: HistoryTool[];
       /** Collapsed process-row buckets when tool bodies were omitted. */
       process?: ProcessCountBuckets & { pending?: boolean };
+      /** Outline `present` cards; tool bodies stay empty until the process row expands. */
+      presented?: PresentedFile[];
       stopReason: string;
       error?: string | null;
       usage?: HistoryUsage | null;

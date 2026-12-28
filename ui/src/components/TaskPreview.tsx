@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type {
@@ -29,6 +29,8 @@ import {
   workspaceChangesFromRecord,
 } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
+import { presentedFromDetails } from "../present";
+import { useFollowScroll } from "../lib/useFollowScroll";
 import { useLocale } from "../lib/locale";
 import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
 import {
@@ -48,6 +50,7 @@ import { parseCompactCommand, parseModeCommand } from "../skills";
 import { EMPTY_SESSION_STATS, foldSessionStats } from "../session-stats";
 import { transport } from "../transport";
 import {
+  addPresentedFiles,
   addWorkspaceChanges,
   appendText,
   appendThinking,
@@ -68,7 +71,9 @@ import {
 import { AssistantView } from "./AssistantView";
 import { Composer } from "./Composer";
 import type { QueuedMessage } from "./QueuePanel";
+import { TurnRail } from "./TurnRail";
 import { CompactRow, UserRow } from "./UserRow";
+import { Icon } from "../icons";
 
 const loadTaskPreview = createPreviewLoader((taskId, view) =>
   transport.taskPreview(taskId, { view }),
@@ -344,6 +349,17 @@ export function TaskPreview({
       ?.focus({ preventScroll: true });
   }, [taskId]);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
+  const {
+    showBack,
+    followRef,
+    scrollTo,
+    scheduleFollow,
+    handleScroll,
+    backToBottom,
+    pinFollow,
+    releaseFollow,
+  } = useFollowScroll(scrollRef, { contentRef: messagesRef });
   const catalogRef = useRef<Citation[]>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -788,6 +804,10 @@ export function TaskPreview({
                 : null;
             const citations = citationsFromDetails(details);
             if (citations.length > 0) rememberCatalog(citations);
+            const presented =
+              typeof agent.tool === "string" && agent.tool === "present"
+                ? presentedFromDetails(details)
+                : [];
             return continueLatestAssistant(previous, (assistant) => {
               const updated = updateTool(assistant, id, (step) => ({
                 ...step,
@@ -797,11 +817,15 @@ export function TaskPreview({
                 details: details || step.details,
                 ask: undefined,
               }));
-              if (citations.length === 0) return updated;
-              const merged = mergeCitations(updated.citations, citations);
-              return merged === updated.citations
-                ? updated
-                : { ...updated, citations: merged };
+              const withFiles =
+                presented.length > 0
+                  ? addPresentedFiles(updated, presented)
+                  : updated;
+              if (citations.length === 0) return withFiles;
+              const merged = mergeCitations(withFiles.citations, citations);
+              return merged === withFiles.citations
+                ? withFiles
+                : { ...withFiles, citations: merged };
             });
           }
           case "context":
@@ -1014,10 +1038,26 @@ export function TaskPreview({
     });
   }, [entries, catalog, now, revealProcess]);
 
-  useEffect(() => {
-    const node = scrollRef.current;
-    if (node) node.scrollTop = node.scrollHeight;
-  }, [entries, question?.requestId, planReview?.requestId, retry]);
+  useLayoutEffect(() => {
+    if (followRef.current) scrollTo();
+  }, [entries, question?.requestId, planReview?.requestId, retry, followRef, scrollTo]);
+
+  useLayoutEffect(() => {
+    if (!full) return;
+    const jump = () => {
+      if (followRef.current) scrollTo();
+    };
+    jump();
+    const frame = window.requestAnimationFrame(() => {
+      jump();
+      window.requestAnimationFrame(jump);
+    });
+    const timer = window.setTimeout(jump, 300);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [full, followRef, scrollTo]);
 
   const changeTaskMode = useCallback(
     (active: boolean) => {
@@ -1102,6 +1142,8 @@ export function TaskPreview({
       }
       return [...base, entry, newAssistant()];
     });
+    pinFollow();
+    scheduleFollow();
     optimisticSendsRef.current.push({ text, at: Date.now() });
     setPayload((current) =>
       current ? { ...current, task: { ...current.task, status: "running" } } : current,
@@ -1163,6 +1205,8 @@ export function TaskPreview({
       );
       return [...base, ...rows, newAssistant()];
     });
+    pinFollow();
+    scheduleFollow();
     for (const message of pending) {
       optimisticSendsRef.current.push({ text: message.text, at: Date.now() });
     }
@@ -1432,6 +1476,15 @@ export function TaskPreview({
     });
   };
 
+  const jumpToRound = (id: string) => {
+    const node = scrollRef.current?.querySelector(
+      `[data-entry-id="${CSS.escape(id)}"]`,
+    );
+    if (!(node instanceof HTMLElement)) return;
+    releaseFollow();
+    node.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+
   const editQueued = useCallback(
     (id: string, text: string) => {
       const target = queueRef.current.find((item) => item.id === id);
@@ -1505,38 +1558,60 @@ export function TaskPreview({
           </button>
         </header>
 
-        <div className="attachment-preview-body task-preview-body" ref={scrollRef}>
-          {error ? (
-            <div className="attachment-preview-note task-preview-note">{error}</div>
-          ) : null}
-          <TranscriptPreferencesProvider
-            value={{
-              transcriptView: presentationPolicy.mode,
-              collapseTiming: presentationPolicy.collapseTiming,
-              foldedReplies: "final",
-              codeBlockCollapsed,
-            }}
+        <div className="task-preview-chat">
+          <div
+            className="attachment-preview-body task-preview-body"
+            ref={scrollRef}
+            onScroll={handleScroll}
           >
-            <div className="task-preview-transcript">
-              {!full && !error ? (
-                <div className="attachment-preview-note">{t("task.loading")}</div>
-              ) : full ? (
-                transcript ?? (
-                  <div className="attachment-preview-note">
-                    {t("task.noTranscript")}
+            {error ? (
+              <div className="attachment-preview-note task-preview-note">{error}</div>
+            ) : null}
+            <TranscriptPreferencesProvider
+              value={{
+                transcriptView: presentationPolicy.mode,
+                collapseTiming: presentationPolicy.collapseTiming,
+                foldedReplies: "final",
+                codeBlockCollapsed,
+              }}
+            >
+              <div className="task-preview-transcript" ref={messagesRef}>
+                {!full && !error ? (
+                  <div className="attachment-preview-note">{t("task.loading")}</div>
+                ) : full ? (
+                  transcript ?? (
+                    <div className="attachment-preview-note">
+                      {t("task.noTranscript")}
+                    </div>
+                  )
+                ) : null}
+                {retry ? (
+                  <div className="attachment-preview-note task-preview-retry">
+                    {t("task.retryingDetail", {
+                      attempt: retry.attempt,
+                      max: retry.maxAttempts,
+                    })}
                   </div>
-                )
-              ) : null}
-              {retry ? (
-                <div className="attachment-preview-note task-preview-retry">
-                  {t("task.retryingDetail", {
-                    attempt: retry.attempt,
-                    max: retry.maxAttempts,
-                  })}
-                </div>
-              ) : null}
+                ) : null}
+              </div>
+            </TranscriptPreferencesProvider>
+          </div>
+          <TurnRail
+            entries={entries}
+            scrollRef={scrollRef}
+            onJump={jumpToRound}
+          />
+          {showBack ? (
+            <div className="back-bottom">
+              <button
+                type="button"
+                aria-label={t("app.backToBottom")}
+                onClick={backToBottom}
+              >
+                <Icon name="chevron" size={16} />
+              </button>
             </div>
-          </TranscriptPreferencesProvider>
+          ) : null}
         </div>
 
         <div className="task-preview-composer">

@@ -27,7 +27,11 @@ import type {
 } from "./types";
 import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
-import { mergePresentedFiles, presentedFromTool } from "./present.ts";
+import {
+  mergePresentedFiles,
+  presentedFilesFrom,
+  presentedFromTool,
+} from "./present.ts";
 import { isReportOnlyAssistant, jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
 import { mergeAppMessages, normalizeAppMessages } from "./apps.ts";
@@ -413,7 +417,7 @@ function messageBlocks(
   if (report) taskReports.push(report);
   const changes = workspaceChangesFromRecord(item.workspaceChanges);
   if (changes) workspaceChanges.push(changes);
-  let presented: PresentedFile[] = [];
+  let presented: PresentedFile[] = presentedFilesFrom(item.presented);
   let citations: Citation[] = [];
   const steps: Step[] = [];
   const base = `history-${prefix}${entryIndex}`;

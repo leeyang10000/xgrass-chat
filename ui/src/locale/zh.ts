@@ -650,6 +650,9 @@ export const zh = {
 
   "app.settings": "设置",
   "app.backToBottom": "回到底部",
+  "app.turnRail": "对话轮次",
+  "app.turnRailJump": "跳转到：{label}",
+  "app.turnRailUntitled": "第 {index} 轮",
   "app.loading": "正在载入对话…",
   "app.loadingOlder": "正在加载更早对话…",
   "app.subscriptionFailed": "实时更新连接失败：{message}",

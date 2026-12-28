@@ -101,7 +101,11 @@ export function UserRow({
   const quoted = parseQuotedMessage(entry.text);
   return (
     <>
-    <div className="user-row" data-history={history || undefined}>
+    <div
+      className="user-row"
+      data-entry-id={entry.id}
+      data-history={history || undefined}
+    >
       <div className="user-stack">
         {attachments.length > 0 ? (
           <div className="user-attachments">

@@ -208,6 +208,26 @@ test("a message with only a reply stays a single text block", () => {
   assert.deepEqual(entry.blocks.map((block) => block.kind), ["text"]);
 });
 
+test("outline presented files paint without loading tool bodies", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "done",
+        process: { tools: 1, pending: true },
+        presented: [{ path: "/tmp/game.html", description: "贪吃蛇" }],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.processPending, true);
+  assert.deepEqual(entry.presented, [
+    { path: "/tmp/game.html", description: "贪吃蛇" },
+  ]);
+});
+
 test("outline process buckets keep counts until tools load", () => {
   const { entries } = historyToEntries(
     payload([
