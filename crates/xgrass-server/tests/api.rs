@@ -1768,8 +1768,7 @@ fn contract_fixtures_match_server_wire_shapes() {
     assert_eq!(ios_register.push_provider, "fcm");
     assert!(ios_register.push_token.is_some());
     let ios_response_value = load("devices_register_ios_response.json");
-    let ios_response: DeviceResponse =
-        serde_json::from_value(ios_response_value.clone()).unwrap();
+    let ios_response: DeviceResponse = serde_json::from_value(ios_response_value.clone()).unwrap();
     assert_eq!(ios_response.device.platform, "ios");
     assert_eq!(
         serde_json::to_value(&ios_response).unwrap(),
@@ -1790,7 +1789,9 @@ fn contract_fixtures_match_server_wire_shapes() {
     use xgrass_server::store::NotificationPrefs;
     let prefs_request: NotificationPrefs =
         serde_json::from_value(load("devices_notifications_request.json")).unwrap();
-    assert!(prefs_request.chat_done && !prefs_request.schedule_reminder && prefs_request.approval_ask);
+    assert!(
+        prefs_request.chat_done && !prefs_request.schedule_reminder && prefs_request.approval_ask
+    );
     let prefs_response_value = load("devices_notifications_response.json");
     let prefs_response: DeviceNotificationsResponse =
         serde_json::from_value(prefs_response_value.clone()).unwrap();
@@ -1799,11 +1800,14 @@ fn contract_fixtures_match_server_wire_shapes() {
         serde_json::to_value(&prefs_response).unwrap(),
         prefs_response_value
     );
-    assert_eq!(NotificationPrefs::default(), NotificationPrefs {
-        chat_done: true,
-        schedule_reminder: true,
-        approval_ask: true,
-    });
+    assert_eq!(
+        NotificationPrefs::default(),
+        NotificationPrefs {
+            chat_done: true,
+            schedule_reminder: true,
+            approval_ask: true,
+        }
+    );
 
     let notify_value = load("harness_notify_request.json");
     let notify: NotifyRequest = serde_json::from_value(notify_value.clone()).unwrap();

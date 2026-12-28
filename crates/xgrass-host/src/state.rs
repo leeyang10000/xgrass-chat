@@ -152,6 +152,9 @@ pub struct HostState {
     pub lan: Arc<crate::lan::LanController>,
     pub apps: Arc<crate::apps_proxy::AppSessions>,
     pub relay: Arc<crate::relay::RelayManager>,
+    /// Shared loopback HTTP client for Host → AppGateway proxying. Keep-alive
+    /// across every app UI/API request; never built per request.
+    pub gateway_http: reqwest::Client,
 }
 
 impl HostState {

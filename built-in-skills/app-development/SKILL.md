@@ -909,7 +909,10 @@ window.addEventListener("beforeunload", () => source.close());
   `xgrass.md` so hierarchy and a11y come from that skill while colours/type
   stay on host tokens.
 - Static pages must not load public CDNs, webfonts, remote scripts, or remote
-  images. Keep assets under `app/ui/` and use relative URLs.
+  images. Keep assets under `app/ui/` and use relative URLs. Body
+  `<script src>` tags should use `defer` so the browser fetches them in
+  parallel and still runs them in document order. Keep `theme.js` in
+  `<head>` without `defer` so host tokens apply before first paint.
 - Switching AppPane tabs hides the iframe; it is not torn down (keep-alive). Do
   not rely on `beforeunload` to persist state. Each host instance tab has its
   own iframe and memory, but all instances share the same `data/` business

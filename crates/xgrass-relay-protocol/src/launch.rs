@@ -12,15 +12,11 @@ pub const LAUNCH_SCRIPT_CONTENT_TYPE: &str = "application/javascript; charset=ut
 pub const LAUNCH_CACHE_CONTROL: &str = "no-store";
 pub const LAUNCH_CONTENT_TYPE_OPTIONS: &str = "nosniff";
 pub const LAUNCH_HTML_CSP: &str =
-    "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'";
+    "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'";
 
-pub const LAUNCH_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Opening app…</title>
-<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
-</head><body><div id="msg">Opening app…</div><script src="__launch.js"></script></body></html>"#;
-
-pub const LAUNCH_JS: &str = r#"(function () {
+macro_rules! launch_js_src {
+    () => {
+        r#"(function () {
   var launched = false;
   var msg = document.getElementById("msg");
   // Keep in sync with Rust `launch_apps_prefix`: relayed launch pages keep
@@ -84,7 +80,21 @@ pub const LAUNCH_JS: &str = r#"(function () {
     });
   });
   announceReady();
-})();"#;
+})();"#
+    };
+}
+
+pub const LAUNCH_JS: &str = launch_js_src!();
+
+pub const LAUNCH_HTML: &str = concat!(
+    r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Opening app…</title>
+<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
+</head><body><div id="msg">Opening app…</div><script>"#,
+    launch_js_src!(),
+    "</script></body></html>"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchAsset {
@@ -157,8 +167,10 @@ mod tests {
         assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
         assert!(LAUNCH_JS.contains("announceReady()"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
-        assert!(LAUNCH_HTML.contains("src=\"__launch.js\""));
+        assert!(LAUNCH_HTML.contains(LAUNCH_JS));
+        assert!(!LAUNCH_HTML.contains("src=\"__launch.js\""));
         assert!(!LAUNCH_HTML.contains("/apps/__launch.js"));
+        assert!(LAUNCH_HTML_CSP.contains("unsafe-inline"));
     }
 
     #[test]

@@ -561,9 +561,9 @@ test("hoststate.js is byte-identical in library, browser and terminal and absent
 test("the three apps load hoststate.js before app.js and their app.js uses it", () => {
   for (const id of PERSISTENT_APPS) {
     const html = read(id, "index.html");
-    const tag = '<script src="hoststate.js"></script>';
+    const tag = '<script src="hoststate.js" defer></script>';
     const host = html.indexOf(tag);
-    const app = html.indexOf('<script src="app.js"></script>');
+    const app = html.indexOf('<script src="app.js" defer></script>');
     assert.ok(host !== -1 && app !== -1 && host < app, `${id}: hoststate.js must load before app.js`);
     assert.equal(html.split(tag).length - 1, 1, `${id}: loaded once`);
     const js = read(id, "app.js");

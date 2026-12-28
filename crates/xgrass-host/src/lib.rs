@@ -302,6 +302,8 @@ async fn start_host_with_default_key(
         lan: lan.clone(),
         apps,
         relay: relay.clone(),
+        gateway_http: crate::apps_proxy::loopback_http_client()
+            .map_err(|error| format!("app gateway HTTP client: {error}"))?,
     };
 
     // Bind before announcing readiness. A port conflict is a startup error.

@@ -797,9 +797,9 @@ fn capture_sck(
     use std::{sync::mpsc::sync_channel, time::Duration};
 
     use block2::RcBlock;
-    use objc2::AnyThread;
-    use objc2::runtime::AnyClass;
     use objc2::rc::Retained;
+    use objc2::runtime::AnyClass;
+    use objc2::AnyThread;
     use objc2_core_foundation::CFRetained;
     use objc2_core_graphics::CGImage;
     use objc2_foundation::{NSArray, NSError};
@@ -818,13 +818,15 @@ fn capture_sck(
         let (tx, rx) = sync_channel::<Result<Retained<SCShareableContent>, String>>(1);
         let handler = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
-                let result = if !error.is_null() {
-                    Err(unsafe { &*error }.localizedDescription().to_string())
-                } else if content.is_null() {
-                    Err("ScreenCaptureKit 没有返回可共享内容".into())
-                } else {
-                    Ok(unsafe { Retained::retain(content) }.expect("shareable content is not null"))
-                };
+                let result =
+                    if !error.is_null() {
+                        Err(unsafe { &*error }.localizedDescription().to_string())
+                    } else if content.is_null() {
+                        Err("ScreenCaptureKit 没有返回可共享内容".into())
+                    } else {
+                        Ok(unsafe { Retained::retain(content) }
+                            .expect("shareable content is not null"))
+                    };
                 let _ = tx.send(result);
             },
         );
@@ -966,13 +968,16 @@ fn cgimage_to_bmp(image: &objc2_core_graphics::CGImage) -> Result<Vec<u8>, Strin
     if bytes_per_row < row_bytes {
         return Err("截图像素行宽不足".into());
     }
-    let provider = CGImage::data_provider(Some(image)).ok_or_else(|| "无法读取截图像素".to_string())?;
+    let provider =
+        CGImage::data_provider(Some(image)).ok_or_else(|| "无法读取截图像素".to_string())?;
     let data =
         CGDataProvider::data(Some(&provider)).ok_or_else(|| "无法复制截图像素".to_string())?;
     let raw = data.to_vec();
     let swap_rb = matches!(
         CGImage::alpha_info(Some(image)),
-        CGImageAlphaInfo::PremultipliedLast | CGImageAlphaInfo::Last | CGImageAlphaInfo::NoneSkipLast
+        CGImageAlphaInfo::PremultipliedLast
+            | CGImageAlphaInfo::Last
+            | CGImageAlphaInfo::NoneSkipLast
     );
     let mut bmp = bmp_skeleton(width as u32, height as u32);
     bmp.reserve_exact(row_bytes * height);
@@ -1013,14 +1018,7 @@ fn bmp_pixel_size(bmp: &[u8]) -> Option<(u32, u32)> {
     Some((width as u32, height.unsigned_abs()))
 }
 
-fn map_to_frame(
-    x: i32,
-    y: i32,
-    from_w: u32,
-    from_h: u32,
-    to_w: u32,
-    to_h: u32,
-) -> (i32, i32) {
+fn map_to_frame(x: i32, y: i32, from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> (i32, i32) {
     if from_w == 0 || from_h == 0 {
         return (x, y);
     }

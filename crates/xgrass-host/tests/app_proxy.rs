@@ -117,7 +117,9 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let launch_html = response.text().await.unwrap();
-    assert!(launch_html.contains("src=\"__launch.js\""));
+    assert!(launch_html.contains("xgrass.launch.ticket"));
+    assert!(launch_html.contains("<script>"));
+    assert!(!launch_html.contains("src=\"__launch.js\""));
     assert!(!launch_html.contains("/apps/__launch.js"));
     let response = http
         .get(format!("{base}/apps/__launch.js"))
@@ -258,8 +260,24 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("ui etag")
+        .to_string();
     let html = response.text().await.unwrap();
     assert!(html.contains("xterm") || html.contains("<html"));
+    let not_modified = http
+        .get(format!("{base}{app_path}"))
+        .header("Cookie", &cookie_pair)
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), 304);
+    let unauthenticated = http.get(format!("{base}{app_path}")).send().await.unwrap();
+    assert_eq!(unauthenticated.status(), 401);
     let response = http
         .get(format!("{base}/apps/release/library/ui/index.html"))
         .header("Cookie", &cookie_pair)

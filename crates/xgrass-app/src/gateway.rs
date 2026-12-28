@@ -5,6 +5,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -22,7 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{submit_message_inner, AppManager, InstalledApp, ManagerInner};
+use crate::catalog::{submit_message_inner, AppManager, CachedUiFile, InstalledApp, ManagerInner};
 use crate::error::{codes, AppError};
 use crate::manifest::{self, UiKind};
 use crate::types::{AppKey, AppMessageInput, HostSettingsView};
@@ -30,6 +31,8 @@ use crate::ui_state::{self, UiStatePut, UpdateError};
 
 const MAX_MESSAGE_BODY: usize = 256 * 1024;
 const MAX_UI_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const UI_FILE_CACHE_MAX: usize = 256;
+const UI_CACHE_CONTROL: &str = "private, no-cache";
 
 #[derive(Clone)]
 struct GatewayState {
@@ -299,7 +302,7 @@ async fn ui_release_root(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    serve_ui_root(state, key_for("release", None, &id), &headers)
+    serve_ui_root(state, key_for("release", None, &id), &headers).await
 }
 
 async fn ui_release_path(
@@ -307,7 +310,7 @@ async fn ui_release_path(
     Path((id, path)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    serve_ui_path(state, key_for("release", None, &id), path, &headers)
+    serve_ui_path(state, key_for("release", None, &id), path, &headers).await
 }
 
 async fn ui_dev_root(
@@ -315,7 +318,7 @@ async fn ui_dev_root(
     Path((task_id, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    serve_ui_root(state, dev_key(&task_id, &id), &headers)
+    serve_ui_root(state, dev_key(&task_id, &id), &headers).await
 }
 
 async fn ui_dev_path(
@@ -323,7 +326,7 @@ async fn ui_dev_path(
     Path((task_id, id, path)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    serve_ui_path(state, dev_key(&task_id, &id), path, &headers)
+    serve_ui_path(state, dev_key(&task_id, &id), path, &headers).await
 }
 
 fn dev_key(raw_task_id: &str, id: &str) -> Result<AppKey, AppError> {
@@ -336,13 +339,13 @@ fn dev_key(raw_task_id: &str, id: &str) -> Result<AppKey, AppError> {
     key_for("dev", Some(task_id), id)
 }
 
-fn serve_ui_root(
+async fn serve_ui_root(
     state: GatewayState,
     key: Result<AppKey, AppError>,
     headers: &HeaderMap,
 ) -> Response {
     match key {
-        Ok(key) => match serve_ui(&state.inner, &key, None, headers) {
+        Ok(key) => match serve_ui(&state.inner, &key, None, headers).await {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
@@ -350,14 +353,14 @@ fn serve_ui_root(
     }
 }
 
-fn serve_ui_path(
+async fn serve_ui_path(
     state: GatewayState,
     key: Result<AppKey, AppError>,
     path: String,
     headers: &HeaderMap,
 ) -> Response {
     match key {
-        Ok(key) => match serve_ui(&state.inner, &key, Some(path), headers) {
+        Ok(key) => match serve_ui(&state.inner, &key, Some(path), headers).await {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
@@ -372,7 +375,7 @@ fn service_public_base(key: &AppKey) -> String {
     }
 }
 
-fn serve_ui(
+async fn serve_ui(
     inner: &Arc<ManagerInner>,
     key: &AppKey,
     requested: Option<String>,
@@ -407,62 +410,153 @@ fn serve_ui(
             Ok(response)
         }
         UiKind::Static => {
-            let requested_path = match requested {
-                Some(path) if !path.trim_matches('/').is_empty() => {
-                    path.trim_start_matches('/').to_string()
-                }
-                _ => app.manifest.ui.entry.clone(),
-            };
-            let relative = manifest::validate_relative(&requested_path, "ui path")?;
-            let app_dir = std::fs::canonicalize(&app.app_dir)
-                .map_err(|error| AppError::io("resolve app directory", error))?;
-            let candidate = app_dir.join(&relative);
-            let canonical = match std::fs::canonicalize(&candidate) {
-                Ok(path) => path,
-                Err(_) => {
-                    return Err(AppError::new(
-                        codes::NOT_FOUND,
-                        format!("ui file {requested_path:?} was not found"),
-                    ))
-                }
-            };
-            if !canonical.starts_with(&app_dir) || canonical == app_dir {
-                return Err(AppError::new(
-                    codes::PATH_ESCAPE,
-                    "ui path escapes the app directory",
-                ));
-            }
-            let meta = std::fs::metadata(&canonical).map_err(|error| {
-                AppError::new(
-                    codes::NOT_FOUND,
-                    format!("ui file {requested_path:?} is not readable: {error}"),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err(AppError::new(
-                    codes::NOT_FOUND,
-                    format!("ui path {requested_path:?} is not a file"),
-                ));
-            }
-            if meta.len() > MAX_UI_FILE_BYTES {
-                return Err(AppError::new(
-                    codes::PAYLOAD_TOO_LARGE,
-                    "ui file is too large to serve",
-                ));
-            }
-            let bytes =
-                std::fs::read(&canonical).map_err(|error| AppError::io("read ui file", error))?;
-            let mime = ui_mime(&canonical);
-            let mut response = Response::new(Body::from(bytes));
-            let headers = response.headers_mut();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            headers.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            Ok(response)
+            let if_none_match = headers.get(header::IF_NONE_MATCH).cloned();
+            let inner = inner.clone();
+            let key = key.clone();
+            tokio::task::spawn_blocking(move || {
+                serve_static_ui(&inner, &key, requested, if_none_match.as_ref())
+            })
+            .await
+            .map_err(|_| AppError::new(codes::GATEWAY, "ui worker cancelled"))?
         }
+    }
+}
+
+fn serve_static_ui(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    requested: Option<String>,
+    if_none_match: Option<&HeaderValue>,
+) -> Result<Response, AppError> {
+    let app = app_for_route(inner, key, true)?;
+    let requested_path = match requested {
+        Some(path) if !path.trim_matches('/').is_empty() => {
+            path.trim_start_matches('/').to_string()
+        }
+        _ => app.manifest.ui.entry.clone(),
+    };
+    let relative = manifest::validate_relative(&requested_path, "ui path")?;
+    let cache_key = (key.as_string(), relative.to_string_lossy().into_owned());
+    let app_dir = std::fs::canonicalize(&app.app_dir)
+        .map_err(|error| AppError::io("resolve app directory", error))?;
+    let candidate = app_dir.join(&relative);
+    let canonical = match std::fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(_) => {
+            return Err(AppError::new(
+                codes::NOT_FOUND,
+                format!("ui file {requested_path:?} was not found"),
+            ))
+        }
+    };
+    if !canonical.starts_with(&app_dir) || canonical == app_dir {
+        return Err(AppError::new(
+            codes::PATH_ESCAPE,
+            "ui path escapes the app directory",
+        ));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|error| {
+        AppError::new(
+            codes::NOT_FOUND,
+            format!("ui file {requested_path:?} is not readable: {error}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::new(
+            codes::NOT_FOUND,
+            format!("ui path {requested_path:?} is not a file"),
+        ));
+    }
+    if meta.len() > MAX_UI_FILE_BYTES {
+        return Err(AppError::new(
+            codes::PAYLOAD_TOO_LARGE,
+            "ui file is too large to serve",
+        ));
+    }
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+    let len = meta.len();
+    let cached = {
+        let cache = inner.ui_files.lock().expect("ui file cache lock");
+        cache.get(&cache_key).and_then(|entry| {
+            (entry.mtime == mtime && entry.len == len).then(|| {
+                (
+                    entry.etag.clone(),
+                    entry.mime,
+                    Bytes::from(entry.bytes.clone()),
+                )
+            })
+        })
+    };
+    let (etag, mime, bytes) = if let Some(hit) = cached {
+        hit
+    } else {
+        let bytes =
+            std::fs::read(&canonical).map_err(|error| AppError::io("read ui file", error))?;
+        let mime = ui_mime(&canonical);
+        let etag = ui_file_etag(mtime, len);
+        {
+            let mut cache = inner.ui_files.lock().expect("ui file cache lock");
+            if cache.len() >= UI_FILE_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedUiFile {
+                    etag: etag.clone(),
+                    mime,
+                    bytes: bytes.clone(),
+                    mtime,
+                    len,
+                },
+            );
+        }
+        (etag, mime, Bytes::from(bytes))
+    };
+    if if_none_match_hits(if_none_match, &etag) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        fill_ui_headers(response.headers_mut(), mime, &etag);
+        return Ok(response);
+    }
+    let mut response = Response::new(Body::from(bytes));
+    fill_ui_headers(response.headers_mut(), mime, &etag);
+    Ok(response)
+}
+
+fn ui_file_etag(mtime: SystemTime, len: u64) -> String {
+    let nanos = mtime
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("\"{nanos:x}-{len:x}\"")
+}
+
+fn if_none_match_hits(header: Option<&HeaderValue>, etag: &str) -> bool {
+    let Some(value) = header.and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    value.split(',').any(|part| {
+        let part = part.trim();
+        part == "*"
+            || part == etag
+            || part
+                .strip_prefix("W/")
+                .is_some_and(|weak| weak.trim() == etag)
+    })
+}
+
+fn fill_ui_headers(headers: &mut HeaderMap, mime: &'static str, etag: &str) {
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(UI_CACHE_CONTROL),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, value);
     }
 }
 
@@ -3607,7 +3701,36 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("text/html"));
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .expect("static ui etag")
+            .to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
         assert!(response.text().await.unwrap().contains("static gateway ui"));
+        let not_modified = http
+            .get(&record.url)
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_modified.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            not_modified
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert!(not_modified.bytes().await.unwrap().is_empty());
 
         // Non-numeric task id on the dev route is structured, not a panic.
         let response = http

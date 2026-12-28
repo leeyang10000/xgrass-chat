@@ -1157,16 +1157,7 @@ async fn app_proxy(
         });
     }
 
-    let client = match local_http_client() {
-        Ok(client) => client,
-        Err(error) => {
-            return crate::auth::json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway_client",
-                &error,
-            )
-        }
-    };
+    let client = state.gateway_http.clone();
     let mut upstream = format!("http://127.0.0.1:{port}{path}");
     if !query.is_empty() {
         upstream.push('?');
@@ -1285,7 +1276,9 @@ fn forward_http_headers(
     out
 }
 
-fn local_http_client() -> Result<reqwest::Client, String> {
+/// Loopback client used by the Apps proxy to reach the private AppGateway.
+/// Built once per process (`HostState.gateway_http`) so keep-alive is reused.
+pub fn loopback_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -1531,7 +1524,8 @@ mod tests {
         assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
         assert!(LAUNCH_JS.contains("announceReady()"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
-        assert!(LAUNCH_HTML.contains("src=\"__launch.js\""));
+        assert!(LAUNCH_HTML.contains(LAUNCH_JS));
+        assert!(!LAUNCH_HTML.contains("src=\"__launch.js\""));
         assert!(!LAUNCH_HTML.contains("/apps/__launch.js"));
     }
 

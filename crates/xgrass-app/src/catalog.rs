@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -211,7 +211,12 @@ pub(crate) struct ManagerInner {
     pub errors: Mutex<HashMap<AppKey, String>>,
     pub inbox: Arc<AppInbox>,
     pub events: broadcast::Sender<AppEvent>,
-    pub lifecycle: tokio::sync::Mutex<()>,
+    /// Per-app start/stop mutexes. The map lock is only held to get/create
+    /// an entry; different apps start and stop concurrently.
+    pub lifecycle_locks: Mutex<HashMap<AppKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// In-process static UI bytes keyed by (app key, relative path). Entries
+    /// are keyed by mtime+size so a rewrite invalidates the cached body.
+    pub ui_files: Mutex<HashMap<(String, String), CachedUiFile>>,
     pub rates: Mutex<HashMap<AppKey, Vec<Instant>>>,
     pub gateway_port: RwLock<Option<u16>>,
     pub shutting_down: AtomicBool,
@@ -256,6 +261,45 @@ pub(crate) struct ManagerInner {
     /// host capabilities at runtime, in addition to the release `.builtin`
     /// marker and manifest declaration checks.
     pub trusted_builtin_ids: std::collections::BTreeSet<String>,
+}
+
+/// Cached static UI file body plus validators for 304 responses.
+pub(crate) struct CachedUiFile {
+    pub etag: String,
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub mtime: SystemTime,
+    pub len: u64,
+}
+
+impl ManagerInner {
+    pub(crate) fn lifecycle_mutex(&self, key: &AppKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.lifecycle_locks.lock().expect("lifecycle locks");
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
+pub(crate) async fn lock_app_lifecycle(
+    inner: &ManagerInner,
+    key: &AppKey,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    inner.lifecycle_mutex(key).lock_owned().await
+}
+
+pub(crate) async fn lock_app_lifecycles(
+    inner: &ManagerInner,
+    keys: impl IntoIterator<Item = AppKey>,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let mut keys: Vec<AppKey> = keys.into_iter().collect();
+    keys.sort();
+    keys.dedup();
+    let mut guards = Vec::with_capacity(keys.len());
+    for key in keys {
+        guards.push(lock_app_lifecycle(inner, &key).await);
+    }
+    guards
 }
 
 #[derive(Debug, Clone)]
@@ -336,7 +380,8 @@ impl AppManager {
             errors: Mutex::new(HashMap::new()),
             inbox: Arc::new(inbox),
             events,
-            lifecycle: tokio::sync::Mutex::new(()),
+            lifecycle_locks: Mutex::new(HashMap::new()),
+            ui_files: Mutex::new(HashMap::new()),
             rates: Mutex::new(HashMap::new()),
             gateway_port: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
@@ -694,12 +739,11 @@ impl AppManager {
     /// Update the active workdir and rescan dev apps. Running dev apps from the
     /// old workdir are stopped; release apps keep their run state.
     pub async fn set_workdir(&self, workdir: &Path) -> Result<(), AppError> {
-        let _guard = self.inner.lifecycle.lock().await;
         let workdir = normalize_root(workdir, "workdir")?;
         if self.inner.config.read().expect("app config lock").workdir == workdir {
             return Ok(());
         }
-        let dev_keys: Vec<AppKey> = self
+        let mut dev_keys: Vec<AppKey> = self
             .inner
             .running
             .lock()
@@ -708,8 +752,28 @@ impl AppManager {
             .filter(|key| matches!(key, AppKey::Dev { .. }))
             .cloned()
             .collect();
-        for key in dev_keys {
-            let _ = runtime::stop_locked(&self.inner, &key).await;
+        {
+            let apps = self.inner.apps.read().expect("apps lock");
+            for key in apps.keys() {
+                if matches!(key, AppKey::Dev { .. }) && !dev_keys.contains(key) {
+                    dev_keys.push(key.clone());
+                }
+            }
+        }
+        {
+            let locks = self.inner.lifecycle_locks.lock().expect("lifecycle locks");
+            for key in locks.keys() {
+                if matches!(key, AppKey::Dev { .. }) && !dev_keys.contains(key) {
+                    dev_keys.push(key.clone());
+                }
+            }
+        }
+        let _guards = lock_app_lifecycles(&self.inner, dev_keys.clone()).await;
+        if self.inner.config.read().expect("app config lock").workdir == workdir {
+            return Ok(());
+        }
+        for key in &dev_keys {
+            let _ = runtime::stop_locked(&self.inner, key).await;
         }
         {
             // Drop old dev entries so the new workdir's apps get fresh tokens
@@ -731,23 +795,19 @@ impl AppManager {
         self.open_record(key)
     }
 
-    /// Start the installed built-in apps in dependency order after all host
-    /// bridges have been attached. Each app has its own timeout and failure is
-    /// independent; already-running apps are left untouched. `start_browser`
-    /// follows the worker-browser setting (a manually disabled browser is
-    /// never secretly restarted by tools).
+    /// Start the installed built-in apps after all host bridges have been
+    /// attached. Each app has its own timeout and failure is independent;
+    /// already-running apps are left untouched. Starts run concurrently so one
+    /// slow app cannot stall the others. `start_browser` follows the
+    /// worker-browser setting (a manually disabled browser is never secretly
+    /// restarted by tools).
     pub async fn autostart_builtins(&self, start_browser: bool) -> Vec<(String, String)> {
-        let mut failures = Vec::new();
-        let mut steps: Vec<(&str, bool)> = vec![
-            ("terminal", true),
-            ("library", true),
-            ("tasks", true),
-            ("knowledge", true),
-        ];
+        let mut steps: Vec<&str> = vec!["terminal", "library", "tasks", "knowledge"];
         if start_browser {
-            steps.push(("browser", true));
+            steps.push("browser");
         }
-        for (id, _) in steps {
+        let mut keys = Vec::new();
+        for id in steps {
             let key = AppKey::release(id);
             let installed = self
                 .inner
@@ -769,17 +829,28 @@ impl AppManager {
             {
                 continue;
             }
-            let result =
-                tokio::time::timeout(std::time::Duration::from_secs(10), self.start(&key)).await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => failures.push((key.as_string(), error.message)),
-                Err(_) => {
-                    failures.push((key.as_string(), "autostart timed out after 10s".to_string()))
+            keys.push(key);
+        }
+        let inner = self.inner.clone();
+        let results = futures_util::future::join_all(keys.into_iter().map(|key| {
+            let inner = inner.clone();
+            async move {
+                let mutex = inner.lifecycle_mutex(&key);
+                let _guard = mutex.lock().await;
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    runtime::start_locked(&inner, &key),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => Some((key.as_string(), error.message)),
+                    Err(_) => Some((key.as_string(), "autostart timed out after 10s".to_string())),
                 }
             }
-        }
-        failures
+        }))
+        .await;
+        results.into_iter().flatten().collect()
     }
 
     /// Build the `AppOpenRecord` for an installed, running app. The URL is the
@@ -1019,7 +1090,23 @@ impl AppManager {
             cancel.cancel();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), join).await;
         }
-        let _guard = self.inner.lifecycle.lock().await;
+        let mut keys: Vec<AppKey> = self
+            .inner
+            .running
+            .lock()
+            .expect("running lock")
+            .keys()
+            .cloned()
+            .collect();
+        {
+            let locks = self.inner.lifecycle_locks.lock().expect("lifecycle locks");
+            for key in locks.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+        let _guards = lock_app_lifecycles(&self.inner, keys).await;
         runtime::stop_all_locked(&self.inner).await;
         clear_pty_access(&self.inner);
         clear_all_host_state(&self.inner);

@@ -114,9 +114,8 @@ impl FcmTokenSource {
             Self::Static(token) => token.clone(),
             Self::File(path) => std::fs::read_to_string(path)
                 .map_err(|error| format!("read FCM access token file failed: {error}"))?,
-            Self::EnvVar(name) => {
-                std::env::var(name).map_err(|_| format!("FCM access token env {name} is missing"))?
-            }
+            Self::EnvVar(name) => std::env::var(name)
+                .map_err(|_| format!("FCM access token env {name} is missing"))?,
         };
         let token = value.trim().to_string();
         if token.is_empty() {
@@ -232,21 +231,15 @@ impl FcmPushSender {
         let access_token = std::env::var("XGRASS_FCM_ACCESS_TOKEN").ok();
         let access_token_file = std::env::var("XGRASS_FCM_ACCESS_TOKEN_FILE").ok();
         let endpoint = std::env::var("XGRASS_FCM_ENDPOINT").ok();
-        let source = Self::token_source_from_parts(
-            access_token.as_deref(),
-            access_token_file.as_deref(),
-        )?;
+        let source =
+            Self::token_source_from_parts(access_token.as_deref(), access_token_file.as_deref())?;
         let endpoint = endpoint.as_deref().map(str::trim).filter(|v| !v.is_empty());
         let project = project_id
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty());
-        Self::with_endpoint_and_source(
-            endpoint.unwrap_or_default().to_string(),
-            project,
-            source,
-        )
-        .ok()
+        Self::with_endpoint_and_source(endpoint.unwrap_or_default().to_string(), project, source)
+            .ok()
     }
 }
 
@@ -937,7 +930,8 @@ mod tests {
 
         // File source takes precedence over a static inline token when both
         // are configured, so rotated files are never shadowed by startup env.
-        let source = FcmPushSender::token_source_from_parts(Some("inline"), Some("/tmp/x")).unwrap();
+        let source =
+            FcmPushSender::token_source_from_parts(Some("inline"), Some("/tmp/x")).unwrap();
         assert!(matches!(source, FcmTokenSource::File(_)));
         let source = FcmPushSender::token_source_from_parts(Some("inline"), None).unwrap();
         assert!(matches!(source, FcmTokenSource::Static(ref t) if t == "inline"));

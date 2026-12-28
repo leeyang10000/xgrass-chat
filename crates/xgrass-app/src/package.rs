@@ -60,7 +60,6 @@ impl AppManager {
         task_context: Option<TaskContext>,
         replace: bool,
     ) -> Result<AppSummary, AppError> {
-        let _guard = self.inner.lifecycle.lock().await;
         install_locked(&self.inner, source, channel, task_context, replace).await
     }
 
@@ -296,7 +295,7 @@ impl AppManager {
     /// whole install root (irreversible; callers must ask explicitly).
     /// Built-in apps are protected and always rejected.
     pub async fn uninstall(&self, key: &AppKey, purge_data: bool) -> Result<AppSummary, AppError> {
-        let _guard = self.inner.lifecycle.lock().await;
+        let _guard = crate::catalog::lock_app_lifecycle(&self.inner, key).await;
         let app = self.app(key)?;
         if app.builtin {
             return Err(AppError::new(
@@ -369,6 +368,7 @@ async fn install_locked(
     }
     let id = manifest.id.clone();
     let key = compute_key(inner, channel, task_context, &id)?;
+    let _guard = crate::catalog::lock_app_lifecycle(inner, &key).await;
     let config = inner.config.read().expect("app config lock").clone();
     let target_root = target_root_for(&config, channel, task_context, &id)?;
     let parent = target_root

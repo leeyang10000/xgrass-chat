@@ -2303,18 +2303,12 @@ mod tests {
             "ios",
             "iOS login must not be labelled Android"
         );
-        assert_eq!(
-            client_kind_of(true, &empty, Some("ANDROID")),
-            "android"
-        );
+        assert_eq!(client_kind_of(true, &empty, Some("ANDROID")), "android");
         assert_eq!(
             client_kind_of(true, &header_map("x-xgrass-client", "ios"), None),
             "ios"
         );
-        assert_eq!(
-            client_kind_of(true, &empty, Some("desktop")),
-            "desktop"
-        );
+        assert_eq!(client_kind_of(true, &empty, Some("desktop")), "desktop");
         assert!(wants_desktop_client(
             Some("desktop"),
             &header_map("x-xgrass-client", "tauri")
@@ -2339,13 +2333,11 @@ mod tests {
             parse_strict_body(valid_none.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
         assert!(validate_device_request(&request).is_ok());
 
-        let valid_ios =
-            r#"{"platform":"ios","device_id":"ios-123","push_provider":"fcm","push_token":"apns-token-abc"}"#;
+        let valid_ios = r#"{"platform":"ios","device_id":"ios-123","push_provider":"fcm","push_token":"apns-token-abc"}"#;
         let request: DeviceRegisterRequest =
             parse_strict_body(valid_ios.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
         assert!(validate_device_request(&request).is_ok());
-        let valid_ios_none =
-            r#"{"platform":"ios","device_id":"ios-123","push_provider":"none"}"#;
+        let valid_ios_none = r#"{"platform":"ios","device_id":"ios-123","push_provider":"none"}"#;
         let request: DeviceRegisterRequest =
             parse_strict_body(valid_ios_none.as_bytes(), MAX_DEVICE_BODY_BYTES).unwrap();
         assert!(validate_device_request(&request).is_ok());
@@ -2488,8 +2480,8 @@ mod tests {
 
     #[test]
     fn device_notification_preferences_default_enable_all_and_delivery_filters_by_kind() {
-        use crate::store::NotificationPrefs;
         use crate::push::NotifyKind;
+        use crate::store::NotificationPrefs;
         let legacy = NotificationPrefs::parse_stored(None);
         assert_eq!(legacy, NotificationPrefs::default());
         assert!(legacy.chat_done && legacy.schedule_reminder && legacy.approval_ask);
@@ -2518,10 +2510,8 @@ mod tests {
         assert!(!prefs.allows(NotifyKind::ApprovalAsk));
         let stored = prefs.encode_stored();
         assert_eq!(NotificationPrefs::parse_stored(Some(&stored)), prefs);
-        let response = serde_json::to_value(DeviceNotificationsResponse {
-            preferences: prefs,
-        })
-        .unwrap();
+        let response =
+            serde_json::to_value(DeviceNotificationsResponse { preferences: prefs }).unwrap();
         assert_eq!(
             response,
             json!({"preferences":{"chat_done":false,"schedule_reminder":true,"approval_ask":false}})

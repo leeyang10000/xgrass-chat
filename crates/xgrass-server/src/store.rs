@@ -1814,14 +1814,13 @@ impl ServerStore {
         account_id: &str,
         id: &str,
     ) -> Result<Option<NotificationPrefs>, String> {
-        let row: Option<(Option<String>,)> = sqlx::query_as(
-            "SELECT notify_prefs FROM devices WHERE id = ? AND account_id = ?",
-        )
-        .bind(id)
-        .bind(account_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|_| "read device notification preferences failed".to_string())?;
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT notify_prefs FROM devices WHERE id = ? AND account_id = ?")
+                .bind(id)
+                .bind(account_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| "read device notification preferences failed".to_string())?;
         Ok(row.map(|(raw,)| NotificationPrefs::parse_stored(raw.as_deref())))
     }
 
@@ -1833,16 +1832,15 @@ impl ServerStore {
         id: &str,
         prefs: &NotificationPrefs,
     ) -> Result<bool, String> {
-        let changed = sqlx::query(
-            "UPDATE devices SET notify_prefs = ? WHERE id = ? AND account_id = ?",
-        )
-        .bind(prefs.encode_stored())
-        .bind(id)
-        .bind(account_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|_| "update device notification preferences failed".to_string())?
-        .rows_affected();
+        let changed =
+            sqlx::query("UPDATE devices SET notify_prefs = ? WHERE id = ? AND account_id = ?")
+                .bind(prefs.encode_stored())
+                .bind(id)
+                .bind(account_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|_| "update device notification preferences failed".to_string())?
+                .rows_affected();
         Ok(changed > 0)
     }
 
@@ -1860,7 +1858,8 @@ impl ServerStore {
         .await
         .map_err(|_| "list notify recipients failed".to_string())?;
         let mut recipients = Vec::with_capacity(rows.len());
-        for (id, platform, provider, token_ciphertext, account_id, device_id, notify_prefs) in rows {
+        for (id, platform, provider, token_ciphertext, account_id, device_id, notify_prefs) in rows
+        {
             let token = if provider == "fcm" {
                 match token_ciphertext.as_deref() {
                     Some(ciphertext) => match decrypt_server_secret(

@@ -59,13 +59,13 @@ impl AppManager {
     /// Start the app's init script (once) and its services in dependency
     /// order. Idempotent while the app is already running.
     pub async fn start(&self, key: &AppKey) -> Result<AppSummary, AppError> {
-        let _guard = self.inner.lifecycle.lock().await;
+        let _guard = crate::catalog::lock_app_lifecycle(&self.inner, key).await;
         start_locked(&self.inner, key).await
     }
 
     /// Stop every service process tree for one app. Idempotent.
     pub async fn stop(&self, key: &AppKey) -> Result<AppSummary, AppError> {
-        let _guard = self.inner.lifecycle.lock().await;
+        let _guard = crate::catalog::lock_app_lifecycle(&self.inner, key).await;
         stop_locked(&self.inner, key).await
     }
 }
