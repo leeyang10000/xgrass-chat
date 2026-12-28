@@ -479,6 +479,18 @@ html.tauri .app {
   flex: none;
 }
 
+/* The sidebar is a persistent rail, not a menu: keep the toggle quiet while open. */
+.brand .settings-trigger[aria-expanded="true"] {
+  background: transparent;
+  color: var(--secondary);
+}
+
+.brand .settings-trigger:hover,
+.brand .settings-trigger[aria-expanded="true"]:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
 .window-controls {
   flex: none;
   display: flex;
