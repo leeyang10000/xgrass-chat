@@ -40,7 +40,7 @@ import {
   withStorageShim,
 } from '../src/core/previewSandbox';
 import { certificateFingerprint, describeCertificate, pemToDer } from '../src/core/x509';
-import { buildColors, buildTypography, PALETTE_LABELS } from '../src/design/tokens';
+import { buildColors, buildTypography } from '../src/design/tokens';
 import { zhStrings, enStrings, translate } from '../src/design/i18n';
 
 function key(partial: Partial<ClaimedKey> & { id: string; harnessId: string }): ClaimedKey {
@@ -254,30 +254,28 @@ describe('design tokens and i18n', () => {
     const l2 = luminance(b);
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   }
-  test('six palettes light+dark satisfy semantic contrast and spec tokens', () => {
-    const ids = ['neutral', 'warm', 'forest', 'ocean', 'dusk', 'graphite'] as const;
+  test('single Orca light+dark canvas satisfies semantic contrast and spec tokens', () => {
     const neutralLight = buildColors(false, 'neutral');
-    expect(neutralLight.canvas).toBe('#F6F8F7');
+    expect(neutralLight.canvas).toBe('#FFFFFF');
     expect(neutralLight.surface).toBe('#FFFFFF');
-    expect(neutralLight.text).toBe('#17241E');
-    expect(neutralLight.secondary).toBe('#52635A');
+    expect(neutralLight.text).toBe('#0A0A0A');
+    expect(neutralLight.secondary).toBe('#696969');
     const neutralDark = buildColors(true, 'neutral');
-    expect(neutralDark.canvas).toBe('#101412');
-    expect(neutralDark.surface).toBe('#1A211E');
-    expect(neutralDark.text).toBe('#EDF4F0');
-    expect(neutralDark.primary).toBe('#74DCA7');
+    expect(neutralDark.canvas).toBe('#0A0A0A');
+    expect(neutralDark.surface).toBe('#171717');
+    expect(neutralDark.text).toBe('#F0F0F0');
+    expect(neutralDark.primary).toBe('#E5E5E5');
     expect(neutralLight.brand).toBe('#07C160');
-    for (const id of ids) {
-      expect(PALETTE_LABELS[id]).toBeTruthy();
-      for (const dark of [false, true]) {
-        const c = buildColors(dark, id);
-        expect(contrast(c.text, c.canvas)).toBeGreaterThanOrEqual(4.5);
-        expect(contrast(c.text, c.surface)).toBeGreaterThanOrEqual(4.5);
-        expect(contrast(c.secondary, c.canvas)).toBeGreaterThanOrEqual(4.5);
-        expect(contrast(c.secondary, c.surface)).toBeGreaterThanOrEqual(4.5);
-        expect(contrast(c.onPrimary, c.primary)).toBeGreaterThanOrEqual(4.5);
-        expect(contrast(c.danger, c.canvas)).toBeGreaterThanOrEqual(3);
-      }
+    expect(neutralLight.palette).toBe('neutral');
+    expect(neutralDark.palette).toBe('neutral');
+    for (const dark of [false, true]) {
+      const c = buildColors(dark, 'neutral');
+      expect(contrast(c.text, c.canvas)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.text, c.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.secondary, c.canvas)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.secondary, c.surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.onPrimary, c.primary)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(c.danger, c.canvas)).toBeGreaterThanOrEqual(3);
     }
     const type = buildTypography(20);
     expect(type.chatBody.fontSize).toBe(20);

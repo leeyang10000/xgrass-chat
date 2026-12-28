@@ -33,7 +33,7 @@ import {
 } from "../apps";
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
 import { useLocale } from "../lib/locale";
-import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
+import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
 import { fileToBase64, transport } from "../transport";
 
 export interface AppsLaunchpadProps {
@@ -105,6 +105,8 @@ export function AppsLaunchpad({
   }, [open]);
 
   useDialogChrome(open);
+  const dialogRef = useDialogFocus(open);
+  const confirmRef = useDialogFocus(open && Boolean(confirmApp));
 
   useEffect(() => {
     if (!open) return;
@@ -265,6 +267,7 @@ export function AppsLaunchpad({
       onMouseDown={closeOnBackdrop}
     >
       <div
+        ref={dialogRef}
         className="dialog-card apps-launchpad"
         role="dialog"
         aria-modal="true"
@@ -611,6 +614,7 @@ export function AppsLaunchpad({
 
         {confirmApp ? (
           <div
+            ref={confirmRef}
             className="apps-subdialog"
             role="alertdialog"
             aria-modal="true"

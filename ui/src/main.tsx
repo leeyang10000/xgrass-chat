@@ -7,6 +7,7 @@ import { ThemeProvider } from "./lib/theme";
 import { ToastHost } from "./lib/toast";
 import { transport } from "./transport";
 import { registerWebPwa } from "./pwa";
+import "./fonts.css";
 import "./markdown/tokens.css";
 import "./styles.css";
 

@@ -22,12 +22,60 @@ test("theme.css and theme.js are byte-identical in every built-in app", () => {
   }
 });
 
-test("theme.css carries a light and a dark block for every host palette", () => {
+test("isolated app frames bundle the host Geist font and its license", () => {
+  assert.match(read("knowledge", "theme.css"), /@font-face\s*\{[^}]+url\("\.\/Geist-Variable\.woff2"\)/);
+  for (const file of ["Geist-Variable.woff2", "Geist-OFL.txt"]) {
+    const source = readFileSync(join(here, "../ui/src/assets/fonts", file));
+    for (const id of APPS) {
+      assert.ok(source.equals(readFileSync(ui(id, file))), `${id}/${file} differs from the host`);
+    }
+  }
+});
+
+function canvasTokens(css) {
+  const light = new Map();
+  const dark = new Map();
+  for (const [, selector, block] of css.matchAll(/^(:root|html\.dark)\s*\{([^{}]*)\}/gm)) {
+    const target = selector === ":root" ? light : dark;
+    for (const [, name, value] of block.matchAll(/(--[\w-]+):\s*([^;]+);/g)) {
+      target.set(name, value.trim().replace(/\s+/g, " "));
+    }
+  }
+  return { light, dark: new Map([...light, ...dark]) };
+}
+
+test("theme.css mirrors the host light and dark canvas without palette presets", () => {
   const css = read("knowledge", "theme.css");
-  assert.match(css, /^html\.dark \{/m);
-  for (const palette of Theme.PALETTES.filter((id) => id !== "neutral")) {
-    assert.ok(css.includes(`html[data-palette="${palette}"] {`), `${palette} light`);
-    assert.ok(css.includes(`html.dark[data-palette="${palette}"] {`), `${palette} dark`);
+  assert.equal(css.includes("data-palette"), false, "theme.css must not style palette attributes");
+  assert.deepEqual(Array.from(Theme.PALETTES), ["neutral"]);
+  const host = canvasTokens(readFileSync(join(here, "../ui/src/styles.css"), "utf8"));
+  const app = canvasTokens(css);
+  for (const mode of ["light", "dark"]) {
+    for (const name of [
+      "--bg", "--bg-soft", "--surface", "--surface-strong", "--text", "--secondary", "--tertiary", "--caption",
+      "--border", "--border-strong", "--input", "--ring", "--hover", "--primary", "--primary-foreground",
+      "--blue", "--blue-strong", "--blue-soft", "--blue-border", "--red", "--green", "--amber", "--on-danger",
+      "--code-bg", "--radius", "--sans", "--mono", "--card-shadow", "--card-shadow-hover", "--focus-ring",
+      "--menu-shadow", "--dialog-shadow", "--dialog-mask", "--selected-mix",
+    ]) {
+      assert.ok(host[mode].has(name), `missing host ${mode} ${name}`);
+      assert.equal(app[mode].get(name), host[mode].get(name), `${mode} ${name}`);
+    }
+    assert.equal(app[mode].get("--app-font-size"), "13px");
+    assert.equal(app[mode].get("--fs-base"), "var(--app-font-size)");
+    assert.equal(app[mode].get("--fs-sm"), "calc(var(--app-font-size) - 1px)");
+  }
+});
+
+test("primary buttons pair the host fill with its foreground at rest and on hover", () => {
+  for (const id of APPS) {
+    const css = read(id, "style.css");
+    const primary = css.match(/\.\S*btn-primary\s*(?:,[^{]+)?\{([^}]+)\}/)?.[1];
+    const hover = css.match(/\.\S*btn-primary:hover[^{]*\{([^}]+)\}/)?.[1];
+    assert.match(primary, /background: var\(--primary\)/, id);
+    assert.match(primary, /color: var\(--primary-foreground\)/, id);
+    assert.match(hover, /background: color-mix\(in srgb, var\(--primary\) 90%, transparent\)/, id);
+    assert.match(hover, /color: var\(--primary-foreground\)/, id);
   }
 });
 
@@ -54,17 +102,17 @@ test("app styles use host tokens only: no raw hex colours and no prefers-color-s
   }
 });
 
-test("normalize() validates untrusted host settings", () => {
-  const dark = Theme.normalize({ locale: "en", theme: "dark", palette: "ocean", fontSize: 16 }, false);
+test("normalize() validates untrusted host settings and retires palettes", () => {
+  const dark = Theme.normalize({ locale: "en", theme: "dark", palette: "legacy", fontSize: 16 }, false);
   assert.equal(dark.colorScheme, "dark");
-  assert.equal(dark.palette, "ocean");
+  assert.equal(dark.palette, "neutral");
   assert.equal(dark.fontSize, 16);
   assert.equal(dark.locale, "en");
 
   const bad = Theme.normalize({ locale: "fr", theme: "neon", palette: "nope", fontSize: 99 }, true);
   assert.equal(bad.theme, "system");
   assert.equal(bad.palette, "neutral");
-  assert.equal(bad.fontSize, 14);
+  assert.equal(bad.fontSize, 13);
   assert.equal(bad.colorScheme, "dark");
 
   assert.equal(Theme.normalize({ theme: "system" }, false).colorScheme, "light");
@@ -73,14 +121,15 @@ test("normalize() validates untrusted host settings", () => {
   assert.equal(Theme.appRootFromPath("/apps/release/tasks/ui/index.html"), "/apps/release/tasks");
 });
 
-function harness({ prefersDark = false, cached = null } = {}) {
+function harness({ prefersDark = false, cached = null, snapshot = null } = {}) {
   const classes = new Set();
   const props = {};
   const html = {
     classList: {
       toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
     },
-    dataset: {},
+    dataset: { palette: "legacy" },
+    removeAttribute(name) { delete this.dataset[name.replace(/^data-/, "")]; },
     style: { colorScheme: "", setProperty(key, value) { props[key] = value; } },
     lang: "",
   };
@@ -114,7 +163,10 @@ function harness({ prefersDark = false, cached = null } = {}) {
     matchMedia: () => media,
     navigator: { language: "en-US" },
     location: { pathname: "/apps/release/knowledge/ui/index.html" },
-    fetch: (url) => { fetched.push(url); return Promise.resolve({ ok: false }); },
+    fetch: async (url) => {
+      fetched.push(url);
+      return { ok: !!snapshot, json: async () => snapshot };
+    },
     EventSource: FakeEventSource,
     addEventListener() {},
   };
@@ -124,14 +176,36 @@ function harness({ prefersDark = false, cached = null } = {}) {
 }
 
 test("cached appearance is applied before first paint", () => {
-  const h = harness({ cached: { locale: "en", theme: "dark", palette: "forest", fontSize: 16 } });
+  const h = harness({ cached: { locale: "en", theme: "dark", palette: "legacy", fontSize: 16 } });
   assert.equal(h.api.initialLocale(), "en");
+  assert.equal(h.api.get().palette, "neutral");
   assert.ok(h.classes.has("dark"));
-  assert.equal(h.html.dataset.palette, "forest");
+  assert.equal(h.html.dataset.palette, undefined);
   assert.equal(h.props["--app-font-size"], "16px");
 });
 
-test("host settings frames update theme, palette, font size and locale live", () => {
+test("a delayed initial settings GET cannot overwrite a newer SSE frame", async () => {
+  const h = harness({ snapshot: { locale: "en", theme: "light", fontSize: 14 } });
+  h.api.start();
+  h.sources[0].emit({ locale: "zh", theme: "dark", fontSize: 18 });
+  await new Promise(setImmediate);
+  assert.ok(h.classes.has("dark"));
+  assert.equal(h.html.lang, "zh-CN");
+  assert.equal(h.props["--app-font-size"], "18px");
+  assert.equal(JSON.parse(h.store.get("xgrass.app.hostSettings")).fontSize, 18);
+});
+
+test("malformed SSE data does not suppress the initial GET or reset a stored 14px preference", async () => {
+  const h = harness({ snapshot: { locale: "zh", theme: "dark", fontSize: 14 } });
+  h.api.start();
+  h.sources[0].emit(null);
+  await new Promise(setImmediate);
+  h.sources[0].emit([]);
+  assert.ok(h.classes.has("dark"));
+  assert.equal(h.props["--app-font-size"], "14px");
+});
+
+test("host settings frames update theme, font size and locale live", () => {
   const h = harness({ prefersDark: false });
   const seen = [];
   h.api.onChange((view) => seen.push(view.locale + ":" + view.colorScheme + ":" + view.palette));
@@ -140,34 +214,38 @@ test("host settings frames update theme, palette, font size and locale live", ()
   assert.equal(h.sources[0].url, "/apps/release/knowledge/host/settings/events");
 
   const stream = h.sources[0];
-  stream.emit({ locale: "zh", theme: "dark", palette: "warm", fontSize: 13 });
+  stream.emit({ locale: "zh", theme: "dark", palette: "neutral", fontSize: 13 });
+  assert.deepEqual(seen, ["zh:dark:neutral"]);
   assert.ok(h.classes.has("dark"));
-  assert.equal(h.html.dataset.palette, "warm");
+  assert.equal(h.html.dataset.palette, undefined);
   assert.equal(h.html.style.colorScheme, "dark");
   assert.equal(h.props["--app-font-size"], "13px");
   assert.equal(h.html.lang, "zh-CN");
-  assert.equal(JSON.parse(h.store.get("xgrass.app.hostSettings")).palette, "warm");
+  assert.equal(JSON.parse(h.store.get("xgrass.app.hostSettings")).palette, "neutral");
 
-  stream.emit({ locale: "en", theme: "light", palette: "dusk", fontSize: 18 });
+  stream.emit({ locale: "en", theme: "light", palette: "legacy", fontSize: 18 });
   assert.equal(h.classes.has("dark"), false);
-  assert.equal(h.html.dataset.palette, "dusk");
+  assert.equal(h.html.dataset.palette, undefined);
   assert.equal(h.html.lang, "en");
   assert.equal(h.props["--app-font-size"], "18px");
 
   const before = seen.length;
-  stream.emit({ locale: "en", theme: "light", palette: "dusk", fontSize: 18 });
+  stream.emit({ locale: "en", theme: "light", palette: "neutral", fontSize: 18 });
   assert.equal(seen.length, before, "an identical snapshot must not re-render");
 
   stream.emit("{not json");
-  assert.equal(h.html.dataset.palette, "dusk", "a malformed frame keeps the last snapshot");
+  assert.equal(h.classes.has("dark"), false, "a malformed frame keeps the last snapshot");
+  assert.equal(h.props["--app-font-size"], "18px");
+  assert.equal(h.html.dataset.palette, undefined);
 });
 
 test("theme=system follows the OS scheme live and dispose() releases everything", () => {
   const h = harness({ prefersDark: false });
   h.api.start();
   const stream = h.sources[0];
-  stream.emit({ locale: "zh", theme: "system", palette: "ocean", fontSize: 14 });
+  stream.emit({ locale: "zh", theme: "system", palette: "neutral", fontSize: 13 });
   assert.equal(h.classes.has("dark"), false);
+  assert.equal(h.html.dataset.palette, undefined);
 
   h.media.matches = true;
   h.media.listeners.forEach((fn) => fn());
@@ -180,7 +258,7 @@ test("theme=system follows the OS scheme live and dispose() releases everything"
   h.api.dispose();
   assert.equal(stream.closed, true);
   assert.equal(h.media.listeners.length, 0);
-  stream.emit({ locale: "zh", theme: "dark", palette: "neutral", fontSize: 14 });
+  stream.emit({ locale: "zh", theme: "dark", palette: "neutral", fontSize: 13 });
   assert.equal(h.classes.has("dark"), false, "a disposed theme ignores late frames");
 });
 

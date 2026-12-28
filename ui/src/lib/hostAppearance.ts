@@ -1,14 +1,10 @@
 import { transport } from "../transport";
 import type { AppearanceInput } from "../types";
+import { normalizePalette } from "./palettes";
 
-/**
- * Push the chrome the user is looking at to the node. Built-in apps read
- * appearance from `/host/settings`, not from this window's localStorage, so a
- * palette/theme/locale/font change that stays on the device leaves Library
- * and the other apps on a stale snapshot.
- */
+/** Built-in apps read `/host/settings`, not this window's localStorage. */
 export function persistHostAppearance(patch: AppearanceInput): void {
-  void transport.saveAppearance(patch).catch(() => {
+  void transport.saveAppearance({ ...patch, palette: normalizePalette(patch.palette) }).catch(() => {
     // Sidecar may be down; the chrome already applied the change locally.
   });
 }

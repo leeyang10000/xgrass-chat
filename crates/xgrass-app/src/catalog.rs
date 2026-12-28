@@ -470,7 +470,8 @@ impl AppManager {
 
     /// Store and broadcast the latest public host appearance snapshot. Core
     /// owns the settings database; `xgrass-app` only relays the safe view.
-    pub fn publish_host_settings(&self, view: crate::types::HostSettingsView) {
+    pub fn publish_host_settings(&self, mut view: crate::types::HostSettingsView) {
+        view.palette = "neutral".into();
         *self
             .inner
             .host_settings

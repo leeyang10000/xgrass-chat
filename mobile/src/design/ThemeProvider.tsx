@@ -47,7 +47,6 @@ interface AppThemeContextValue {
   bodyFontSize: number;
   loaded: boolean;
   setMode: (mode: ThemeMode) => Promise<void>;
-  setPalette: (palette: PaletteId) => Promise<void>;
   setLocale: (locale: Locale) => Promise<void>;
   setFontSize: (size: number) => Promise<void>;
   updatePreference: (patch: Partial<AppearancePreference>) => Promise<void>;
@@ -68,22 +67,13 @@ function sanitizePreference(value: unknown): AppearancePreference {
   if (!value || typeof value !== 'object') return DEFAULT_PREFERENCE;
   const raw = value as Partial<AppearancePreference>;
   const modes: ThemeMode[] = ['system', 'light', 'dark'];
-  const palettes: PaletteId[] = [
-    'neutral',
-    'warm',
-    'forest',
-    'ocean',
-    'dusk',
-    'graphite',
-  ];
   const size = Number(raw.fontSize);
   return {
     mode: modes.includes(raw.mode as ThemeMode)
       ? (raw.mode as ThemeMode)
       : DEFAULT_PREFERENCE.mode,
-    palette: palettes.includes(raw.palette as PaletteId)
-      ? (raw.palette as PaletteId)
-      : DEFAULT_PREFERENCE.palette,
+    // Palette presets are retired: legacy stored ids always resolve to neutral.
+    palette: 'neutral',
     locale: raw.locale === 'en' ? 'en' : 'zh',
     fontSize: Number.isFinite(size)
       ? Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(size)))
@@ -192,7 +182,6 @@ export function AppThemeProvider({
       bodyFontSize: type.chatBody.fontSize,
       loaded,
       setMode: mode => persistedUpdate({ mode }),
-      setPalette: palette => persistedUpdate({ palette }),
       setLocale: locale => persistedUpdate({ locale }),
       setFontSize: fontSize =>
         persistedUpdate({

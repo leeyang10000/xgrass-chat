@@ -401,19 +401,15 @@ struct ChatTimelineView: View {
                                 .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.blue)
                         }
                         Text(user.text)
-                            .font(.system(size: 15 * scale))
+                            .font(.system(size: UiMetrics.chatTextSize * scale))
+                            .lineSpacing(4 * scale)
                             .foregroundStyle(c.text)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(c.bubble)
-                    .clipShape(UnevenRoundedRectangle(
-                        topLeadingRadius: UiMetrics.userBubbleRadius,
-                        bottomLeadingRadius: UiMetrics.userBubbleRadius,
-                        bottomTrailingRadius: UiMetrics.userBubbleTailRadius,
-                        topTrailingRadius: UiMetrics.userBubbleRadius,
-                        style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
                     .frame(maxWidth: maxBubble, alignment: .trailing)
                 }
             }

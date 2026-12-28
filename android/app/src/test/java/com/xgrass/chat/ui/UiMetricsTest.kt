@@ -63,16 +63,24 @@ class UiMetricsTest {
     }
 
     @Test
+    fun chatBodyUsesTheSelectedSize() {
+        for (size in listOf(12, 13, 14, 15, 16, 18, 20)) {
+            val body = XType.chatBody(size / UiMetrics.chatTextSize)
+            assertEquals(size.toFloat(), body.fontSize.value, 0.001f)
+            assertEquals(size * 20f / 13f, body.lineHeight.value, 0.001f)
+        }
+    }
+
+    @Test
     fun composerRadiiAndSharedDimensionsAreFrozen() {
-        assertEquals(26f, UiMetrics.composerRadius)
-        assertEquals(22f, UiMetrics.composerMultilineRadius)
+        assertEquals(16f, UiMetrics.composerRadius)
+        assertEquals(16f, UiMetrics.composerMultilineRadius)
         assertEquals(696f, UiMetrics.composerMaxWidth)
         assertEquals(48f, UiMetrics.composerInputMinHeight)
         assertEquals(34f, UiMetrics.composerKey)
         assertEquals(720f, UiMetrics.readingMaxWidth)
         assertEquals(0.70f, UiMetrics.userBubbleMaxFraction)
-        assertEquals(16f, UiMetrics.userBubbleRadius)
-        assertEquals(6f, UiMetrics.userBubbleTailRadius)
+        assertEquals(12f, UiMetrics.userBubbleRadius)
         assertEquals(24f, UiMetrics.processLead)
         assertEquals(8f, UiMetrics.processGap)
         assertEquals(32f, UiMetrics.processIndent)
@@ -88,7 +96,7 @@ class UiMetricsTest {
     @Test
     fun drawerUsesScaledCardAndKeepsAndroidTouchTargets() {
         assertEquals(0.88f, UiMetrics.drawerCardScale)
-        assertEquals(28f, UiMetrics.drawerCardRadius)
+        assertEquals(16f, UiMetrics.drawerCardRadius)
         assertEquals(48f, UiMetrics.touchTarget)
     }
 

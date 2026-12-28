@@ -178,7 +178,7 @@ struct PreviewScreen: View {
                 ShareLink(item: url) {
                     Text("导出 / 分享").font(.system(size: 14 * scale, weight: .semibold))
                         .padding(.horizontal, 18).frame(minHeight: 44)
-                        .background(c.blue).foregroundStyle(c.dark ? c.bg : .white)
+                        .background(c.primary).foregroundStyle(c.primaryForeground)
                         .clipShape(RoundedRectangle(cornerRadius: UiRadius.sm))
                 }
             }

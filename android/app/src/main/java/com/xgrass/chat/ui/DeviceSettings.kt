@@ -144,7 +144,7 @@ internal fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: (
                 SettingsInfoLine("应用包名", BuildConfig.APPLICATION_ID)
                 SettingsInfoLine("构建类型", if (BuildConfig.DEBUG) "Debug" else "Release")
                 SettingsInfoLine("Server 地址", container.connections.effectiveServerUrl())
-                SettingsInfoLine("外观", "${appearance.palette.labelZh} · ${themeLabel(appearance.theme)} · ${appearance.fontSize}")
+                SettingsInfoLine("外观", "${themeLabel(appearance.theme)} · ${appearance.fontSize}")
                 SettingsInfoLine("推送提供方", registration.provider)
             }
             XGroupTitle("节点")

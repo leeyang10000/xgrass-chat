@@ -19,11 +19,11 @@ enum UiSpace {
 }
 
 enum UiRadius {
-    static let xs: CGFloat = 6
-    static let sm: CGFloat = 10
-    static let md: CGFloat = 14
-    static let lg: CGFloat = 20
-    static let xl: CGFloat = 28
+    static let xs: CGFloat = 4
+    static let sm: CGFloat = 8
+    static let md: CGFloat = 10
+    static let lg: CGFloat = 12
+    static let xl: CGFloat = 16
 }
 
 enum UiMetrics {
@@ -36,10 +36,9 @@ enum UiMetrics {
     static let drawerMinResidual: CGFloat = 56
     /// Chat card scale while the drawer is open (Doubao-style stacked page).
     static let drawerCardScale: CGFloat = 0.88
-    static let drawerCardRadius: CGFloat = 28
+    static let drawerCardRadius: CGFloat = 16
     static let userBubbleMaxFraction: CGFloat = 0.70
-    static let userBubbleRadius: CGFloat = 16
-    static let userBubbleTailRadius: CGFloat = 6
+    static let userBubbleRadius = UiRadius.lg
     static let userImageThumb: CGFloat = 132
     static let composerImageThumb: CGFloat = 64
     static let processLead: CGFloat = 24
@@ -48,13 +47,13 @@ enum UiMetrics {
     static let processMinHeight: CGFloat = 32
     static let composerMaxWidth: CGFloat = 696
     static let composerInset: CGFloat = readingGutter
-    static let composerRadius: CGFloat = 26
-    static let composerMultilineRadius: CGFloat = 22
+    static let composerRadius: CGFloat = 16
+    static let composerMultilineRadius: CGFloat = 16
     static let composerActionSize: CGFloat = 34
     static let composerFieldMinHeight: CGFloat = 48
     static let composerVerticalInset: CGFloat = 12
     static let composerExpandAfterLines = 2
-    static let composerTextSize: CGFloat = 16
+    static let chatTextSize: CGFloat = 14
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
     static let settingsInset: CGFloat = 16

@@ -954,7 +954,7 @@ fn current_host_settings(inner: &Arc<ManagerInner>) -> HostSettingsView {
         locale: "zh".into(),
         theme: "system".into(),
         palette: "neutral".into(),
-        font_size: 14,
+        font_size: 13,
         workdir,
         color_scheme: "light".into(),
     }
@@ -4704,7 +4704,7 @@ mod tests {
         HostSettingsView {
             locale: locale.into(),
             theme: theme.into(),
-            palette: "ocean".into(),
+            palette: "neutral".into(),
             font_size,
             workdir: "D:/work/project".into(),
             color_scheme: if theme == "light" { "light" } else { "dark" }.into(),
@@ -4722,17 +4722,21 @@ mod tests {
         .await;
         let port = manager.gateway_port().unwrap();
         let http = client();
-        let view = host_view("dark", 16, "en");
-        manager.publish_host_settings(view.clone());
-
-        // Dev route.
         let dev_url = format!("http://127.0.0.1:{port}/apps/dev/7/hsapp/host/settings");
+        let response = http.get(&dev_url).send().await.unwrap();
+        let fallback: HostSettingsView = response.json().await.unwrap();
+        assert_eq!(fallback.palette, "neutral");
+        assert_eq!(fallback.font_size, 13);
+
+        let mut view = host_view("dark", 16, "en");
+        view.palette = "ocean".into();
+        manager.publish_host_settings(view.clone());
         let response = http.get(&dev_url).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["locale"], "en");
         assert_eq!(body["theme"], "dark");
-        assert_eq!(body["palette"], "ocean");
+        assert_eq!(body["palette"], "neutral");
         assert_eq!(body["fontSize"], 16);
         assert_eq!(body["workdir"], "D:/work/project");
         assert_eq!(body["colorScheme"], "dark");

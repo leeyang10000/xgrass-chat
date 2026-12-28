@@ -1,4 +1,5 @@
 import React from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import { AppThemeProvider, useAppTheme } from '../src/design/ThemeProvider';
 import { ServicesProvider } from '../src/app/AppContext';
@@ -184,17 +185,20 @@ describe('design system components', () => {
     expect(onAction).toHaveBeenCalled();
   });
 
-  test('Theme provider exposes app font size and palette locally', async () => {
+  test('Theme provider ignores a stored palette but preserves mode and font size', async () => {
+    jest.mocked(AsyncStorage.getItem).mockResolvedValueOnce(
+      JSON.stringify({ mode: 'dark', palette: 'forest', fontSize: 14 }),
+    );
     const Probe = () => {
-      const { preference, type, systemFontScale } = useAppTheme();
+      const { preference, colors, type, systemFontScale } = useAppTheme();
       return (
         <AppText testID="probe" variant="chatBody">
-          {`${preference.palette}|${preference.fontSize}|${type.chatBody.fontSize}|${systemFontScale}`}
+          {`${preference.palette}|${colors.canvas}|${preference.fontSize}|${type.chatBody.fontSize}|${systemFontScale}`}
         </AppText>
       );
     };
     const { getByTestId } = await wrap(<Probe />);
-    expect(getByTestId('probe').props.children).toMatch(/^neutral\|16\|16\|\d+(\.\d+)?$/);
+    await waitFor(() => expect(getByTestId('probe').props.children).toMatch(/^neutral\|#0A0A0A\|14\|14\|\d+(\.\d+)?$/));
   });
 });
 
@@ -362,19 +366,18 @@ describe('chat panels and markdown', () => {
 });
 
 describe('settings local screens', () => {
-  test('AppearanceScreen changes palette and font size locally', async () => {
+  test('AppearanceScreen changes theme and font size locally without palette chips', async () => {
     const services = makeServices();
     const navigation = { goBack: jest.fn() } as any;
     const route = { key: 'appearance', name: 'Appearance', params: undefined } as any;
-    const { getByTestId } = await wrap(
+    const { getByTestId, queryByTestId } = await wrap(
       <AppearanceScreen navigation={navigation} route={route} />,
       services,
     );
     expect(getByTestId('appearance.font.value').props.children).toBe(16);
+    expect(queryByTestId('appearance.palettes')).toBeNull();
     await fireEvent.press(getByTestId('appearance.font.increase'));
     await waitFor(() => expect(getByTestId('appearance.font.value').props.children).toBe(17));
-    await fireEvent.press(getByTestId('appearance.palette.forest'));
-    expect(getByTestId('appearance.palette.forest').props.accessibilityState.checked).toBe(true);
     await fireEvent.press(getByTestId('appearance.theme.dark'));
     await waitFor(() => expect(getByTestId('appearance.theme.dark').props.accessibilityState.checked).toBe(true));
   });

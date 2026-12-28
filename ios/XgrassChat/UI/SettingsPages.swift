@@ -1012,7 +1012,7 @@ struct SkillsSettingsPage: View {
                                                     await load()
                                                 } catch { self.error = friendlyError(error) }
                                             }
-                                        })).labelsHidden().tint(c.blue).disabled(busy)
+                                        })).labelsHidden().tint(c.primary).disabled(busy)
                                     }
                                 }
                             }
@@ -1103,7 +1103,7 @@ struct McpSettingsPage: View {
                                     } else {
                                         Toggle("", isOn: Binding(get: { enabled }, set: { next in
                                             toggle(server, enabled: next)
-                                        })).labelsHidden().tint(c.blue).disabled(busy)
+                                        })).labelsHidden().tint(c.primary).disabled(busy)
                                     }
                                 }
                                 let transport = server.str("transport", "stdio").isEmpty ? "stdio" : server.str("transport", "stdio")
@@ -1381,7 +1381,7 @@ struct AboutSettingsPage: View {
                     SettingsInfoLine(label: "应用包名", value: Bundle.main.bundleIdentifier ?? "com.xgrass.chat.ios")
                     SettingsInfoLine(label: "构建类型", value: AppConfig.isDebug ? "Debug" : "Release")
                     SettingsInfoLine(label: "Server 地址", value: connections.effectiveServerURL)
-                    SettingsInfoLine(label: "外观", value: "\(appearance.state.palette.labelZh) · \(appearance.state.theme.label) · \(appearance.state.fontSize)")
+                    SettingsInfoLine(label: "外观", value: "\(appearance.state.theme.label) · \(appearance.state.fontSize)")
                     SettingsInfoLine(label: "推送提供方", value: pushManager.registeredProvider)
                 }
             }

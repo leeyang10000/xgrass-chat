@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Copies the canonical built-in app shared UI files (kept in the knowledge
-// app) so every copy stays byte-identical:
+// Keep the host font assets and knowledge's shared UI files byte-identical:
+//   Geist font and OFL    -> all five apps
 //   theme.css, theme.js   -> library, tasks, browser, terminal
 //   hoststate.js          -> library, browser, terminal (the apps that keep
 //                            persistent preferences on the host; tasks and
@@ -13,16 +13,22 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const source = join(root, "built-in-apps", "knowledge", "app", "ui");
 const uiDir = (id) => join(root, "built-in-apps", id, "app", "ui");
+const copies = ["library", "tasks", "browser", "terminal"];
 const plan = [
-  { files: ["theme.css", "theme.js"], targets: ["library", "tasks", "browser", "terminal"] },
+  // App frames have their own font sets and can run on a different origin.
+  {
+    source: join(root, "ui", "src", "assets", "fonts"),
+    files: ["Geist-Variable.woff2", "Geist-OFL.txt"],
+    targets: ["knowledge", ...copies],
+  },
+  { files: ["theme.css", "theme.js"], targets: copies },
   { files: ["hoststate.js"], targets: ["library", "browser", "terminal"] },
 ];
 const check = process.argv.includes("--check");
 
 let drifted = false;
-for (const { files, targets } of plan) {
+for (const { source = uiDir("knowledge"), files, targets } of plan) {
   for (const file of files) {
     const canonical = readFileSync(join(source, file));
     for (const dir of targets.map(uiDir)) {

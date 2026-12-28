@@ -278,7 +278,7 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                         (if (ready) "可用" else "不可用") + " · ${status.str("state", "unknown")}" +
                             (status.strOrNull("version")?.let { " · v$it" } ?: "") +
                             (status.strOrNull("platform")?.let { " · $it" } ?: ""),
-                        color = if (ready) c.brand else c.warn, style = MaterialTheme.typography.bodySmall,
+                        color = if (ready) c.green else c.warn, style = MaterialTheme.typography.bodySmall,
                     )
                     status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let {
                         Text("受限原因：$it", color = c.warn, style = MaterialTheme.typography.bodySmall)

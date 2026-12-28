@@ -152,7 +152,7 @@ impl Db {
                 "thinking" => settings.thinking = Some(value),
                 "permission" => settings.permission = Some(value),
                 "theme" => settings.theme = Some(value),
-                "palette" => settings.palette = Some(value),
+                "palette" => settings.palette = Some("neutral".into()),
                 "locale" => settings.locale = Some(value),
                 "busySend" => settings.busy_send = Some(value),
                 "afterDispatch" => settings.after_dispatch = Some(value),
@@ -224,7 +224,7 @@ impl Db {
         push_field(&mut fields, "thinking", &settings.thinking);
         push_field(&mut fields, "permission", &settings.permission);
         push_field(&mut fields, "theme", &settings.theme);
-        push_field(&mut fields, "palette", &settings.palette);
+        fields.push(("palette", "neutral".into()));
         push_field(&mut fields, "locale", &settings.locale);
         push_field(&mut fields, "busySend", &settings.busy_send);
         push_field(&mut fields, "afterDispatch", &settings.after_dispatch);
@@ -594,6 +594,45 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("xgrass-db-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn legacy_palette_is_normalized_without_migrating_explicit_font_size() {
+        let dir = temp_dir();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('palette', 'ocean'), ('fontSize', '14')",
+                [],
+            )
+            .unwrap();
+        let stored_palette = || {
+            db.conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT value FROM settings WHERE key = 'palette'", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        let mut settings = db.load_settings().unwrap();
+        assert_eq!(settings.palette.as_deref(), Some("neutral"));
+        assert_eq!(settings.font_size_px(), 14);
+        assert_eq!(stored_palette(), "ocean");
+
+        settings.merge(Settings {
+            palette: Some("forest".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.palette.as_deref(), Some("neutral"));
+        settings.palette = Some("unknown".into());
+        db.save_settings(&settings).unwrap();
+        assert_eq!(stored_palette(), "neutral");
+        assert_eq!(db.load_settings().unwrap().font_size_px(), 14);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

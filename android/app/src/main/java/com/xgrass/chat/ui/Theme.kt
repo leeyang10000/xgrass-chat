@@ -87,9 +87,10 @@ import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.data.PaletteId
 
 /**
- * Semantic color tokens resolved from the Web `styles.css` cascade for all
- * 6 palettes x light/dark. Legacy names (`muted`, `inputBg`, `danger`, `warn`)
- * are derived aliases so existing call sites keep compiling.
+ * Semantic color tokens resolved from the Orca light/dark canvas mirrored in
+ * the Web `styles.css`. Palette presets were retired: every PaletteId maps to
+ * the single neutral canvas. Legacy names (`muted`, `inputBg`, `danger`,
+ * `warn`) are derived aliases so existing call sites keep compiling.
  */
 data class XColors(
     val bg: Color,
@@ -121,6 +122,10 @@ data class XColors(
     val danger: Color get() = red
     val dangerSoft: Color get() = if (dark) Color(0xFF3A2022) else Color(0xFFFEE2E2)
     val warn: Color get() = amber
+    val primary: Color get() = if (dark) Color(0xFFE5E5E5) else Color(0xFF171717)
+    val primaryForeground: Color get() = if (dark) Color(0xFF171717) else Color(0xFFFAFAFA)
+    val onDanger: Color get() = if (dark) Color(0xFF450A0A) else Color.White
+    val ring: Color get() = if (dark) Color(0xFF737373) else Color(0xFFA1A1A1)
 }
 
 /** Testable token row matching one resolved CSS cascade combination. */
@@ -148,116 +153,22 @@ data class PaletteTokens(
     val overlay: String,
 )
 
-private fun neutralTokens(dark: Boolean): PaletteTokens = if (dark) PaletteTokens(
-    bg = "#151517", bgSoft = "#1C1D1F", surface = "#202124", surfaceStrong = "#2A2B2F",
-    text = "#F4F5F7", secondary = "#A8ADB5", tertiary = "#8A8F98", caption = "#737983",
-    border = "#2B2D31", borderStrong = "#373A40", hover = "#27292D", bubble = "#2A2B2F",
-    blue = "#7AAAFF", blueStrong = "#9ABBFF", blueSoft = "#1D293F", blueBorder = "#334A74",
-    green = "#4ED17E", amber = "#F7AD31", red = "#FF7A7A", codeBg = "#24262A", overlay = "#CC000000",
+private fun orcaTokens(dark: Boolean): PaletteTokens = if (dark) PaletteTokens(
+    bg = "#0A0A0A", bgSoft = "#171717", surface = "#171717", surfaceStrong = "#262626",
+    text = "#F0F0F0", secondary = "#ACACAC", tertiary = "#ACACAC", caption = "#8F8F8F",
+    border = "#12FFFFFF", borderStrong = "#24FFFFFF", hover = "#404040", bubble = "#2C2C2C",
+    blue = "#4493F8", blueStrong = "#85C7FF", blueSoft = "#214493F8", blueBorder = "#574493F8",
+    green = "#86EFAC", amber = "#EAB308", red = "#FF6568", codeBg = "#1E1E1E", overlay = "#AD000000",
 ) else PaletteTokens(
-    bg = "#FFFFFF", bgSoft = "#F6F7F9", surface = "#FFFFFF", surfaceStrong = "#F1F3F5",
-    text = "#0F1115", secondary = "#61666B", tertiary = "#81858C", caption = "#9AA0A8",
-    border = "#E9ECF2", borderStrong = "#DCE1E9", hover = "#F3F5F8", bubble = "#F1F3F5",
-    blue = "#4176E6", blueStrong = "#2F63D4", blueSoft = "#EDF3FE", blueBorder = "#C9DAF9",
-    green = "#22C55E", amber = "#DD8629", red = "#E5484D", codeBg = "#F5F6F8", overlay = "#73090B0F",
+    bg = "#FFFFFF", bgSoft = "#FAFAFA", surface = "#FFFFFF", surfaceStrong = "#F5F5F5",
+    text = "#0A0A0A", secondary = "#696969", tertiary = "#696969", caption = "#919191",
+    border = "#E5E5E5", borderStrong = "#D4D4D4", hover = "#F5F5F5", bubble = "#F0F0F0",
+    blue = "#0969DA", blueStrong = "#054A9E", blueSoft = "#1C0969DA", blueBorder = "#4D0969DA",
+    green = "#147638", amber = "#CA8A04", red = "#E40014", codeBg = "#F6F6F6", overlay = "#8C000000",
 )
 
-private fun mergeTokens(base: PaletteTokens, overrides: Map<String, String>): PaletteTokens {
-    fun pick(key: String, fallback: String) = overrides[key] ?: fallback
-    return base.copy(
-        bg = pick("bg", base.bg), bgSoft = pick("bg-soft", base.bgSoft), surface = pick("surface", base.surface),
-        surfaceStrong = pick("surface-strong", base.surfaceStrong), text = pick("text", base.text),
-        secondary = pick("secondary", base.secondary), tertiary = pick("tertiary", base.tertiary),
-        caption = pick("caption", base.caption), border = pick("border", base.border),
-        borderStrong = pick("border-strong", base.borderStrong), hover = pick("hover", base.hover),
-        bubble = pick("bubble", base.bubble), blue = pick("blue", base.blue),
-        blueStrong = pick("blue-strong", base.blueStrong), blueSoft = pick("blue-soft", base.blueSoft),
-        blueBorder = pick("blue-border", base.blueBorder), green = pick("green", base.green),
-        amber = pick("amber", base.amber), red = pick("red", base.red), codeBg = pick("code-bg", base.codeBg),
-    )
-}
-
-private val lightPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
-    PaletteId.Warm to mapOf(
-        "bg" to "#F6EFDF", "bg-soft" to "#F1E8D6", "surface" to "#FFFCF4", "surface-strong" to "#EDE1CC",
-        "text" to "#251D14", "secondary" to "#6C5A45", "tertiary" to "#8A7863", "caption" to "#A4937C",
-        "border" to "#E6DBC7", "border-strong" to "#D9CCB4", "hover" to "#EFE4CF", "bubble" to "#F0E6D2",
-        "blue" to "#8A5A2B", "blue-strong" to "#6F4520", "blue-soft" to "#F3E6D1", "blue-border" to "#DDC7A3",
-        "code-bg" to "#F5EEDF",
-    ),
-    PaletteId.Forest to mapOf(
-        "bg" to "#E9EFE4", "bg-soft" to "#E2EAD9", "surface" to "#FBFDF8", "surface-strong" to "#D8E4CE",
-        "text" to "#16201A", "secondary" to "#4F6054", "tertiary" to "#718076", "caption" to "#8B998F",
-        "border" to "#D8E2CF", "border-strong" to "#C6D4BB", "hover" to "#DFE8D6", "bubble" to "#E2EAD9",
-        "blue" to "#3F6B47", "blue-strong" to "#315438", "blue-soft" to "#E2EFDF", "blue-border" to "#BCD3B9",
-        "code-bg" to "#EEF3E9",
-    ),
-    PaletteId.Ocean to mapOf(
-        "bg" to "#E4EEF2", "bg-soft" to "#DCE9EE", "surface" to "#FAFDFE", "surface-strong" to "#D3E4EA",
-        "text" to "#102026", "secondary" to "#47616A", "tertiary" to "#6B838C", "caption" to "#869BA3",
-        "border" to "#D2E0E6", "border-strong" to "#BFD2DA", "hover" to "#D9E7EC", "bubble" to "#DCE9EE",
-        "blue" to "#2F6473", "blue-strong" to "#244F5B", "blue-soft" to "#DCEEF4", "blue-border" to "#B4D3DE",
-        "code-bg" to "#EBF2F5",
-    ),
-    PaletteId.Dusk to mapOf(
-        "bg" to "#F2E9EE", "bg-soft" to "#EBDFE6", "surface" to "#FDF9FB", "surface-strong" to "#E4D3DD",
-        "text" to "#241820", "secondary" to "#65505C", "tertiary" to "#826D79", "caption" to "#998793",
-        "border" to "#E3D5DD", "border-strong" to "#D2C0CB", "hover" to "#E9DCE4", "bubble" to "#EBDFE6",
-        "blue" to "#7C4A62", "blue-strong" to "#633A4E", "blue-soft" to "#F4E3EC", "blue-border" to "#DFBFD0",
-        "code-bg" to "#F5EDF2",
-    ),
-    PaletteId.Graphite to mapOf(
-        "bg" to "#E7EAEF", "bg-soft" to "#DFE4EA", "surface" to "#FAFBFC", "surface-strong" to "#D6DDE6",
-        "text" to "#141A22", "secondary" to "#4C5966", "tertiary" to "#6C7987", "caption" to "#87939F",
-        "border" to "#D7DDE4", "border-strong" to "#C4CDD8", "hover" to "#DCE2E9", "bubble" to "#DFE4EA",
-        "blue" to "#3C4658", "blue-strong" to "#2E3746", "blue-soft" to "#E2E8EF", "blue-border" to "#C2CCD9",
-        "code-bg" to "#EEF1F5",
-    ),
-)
-
-private val darkPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
-    PaletteId.Warm to mapOf(
-        "bg" to "#221B15", "bg-soft" to "#2A2119", "surface" to "#2B221A", "surface-strong" to "#3A2E22",
-        "text" to "#F2E9DC", "secondary" to "#B8A891", "tertiary" to "#A08F79", "caption" to "#857663",
-        "border" to "#3B2F24", "border-strong" to "#4A3C2D", "hover" to "#31271E", "bubble" to "#33291F",
-        "blue" to "#E0B07A", "blue-strong" to "#EFC593", "blue-soft" to "#3A2B1C", "blue-border" to "#5A452C",
-        "code-bg" to "#2D241B",
-    ),
-    PaletteId.Forest to mapOf(
-        "bg" to "#171F18", "bg-soft" to "#1D261D", "surface" to "#1D271E", "surface-strong" to "#2A362C",
-        "text" to "#E8F0E8", "secondary" to "#A7B8A9", "tertiary" to "#87988A", "caption" to "#74867A",
-        "border" to "#2B362D", "border-strong" to "#3A483B", "hover" to "#222D24", "bubble" to "#253027",
-        "blue" to "#9ECBA4", "blue-strong" to "#B6DDB9", "blue-soft" to "#223528", "blue-border" to "#36533C",
-        "code-bg" to "#20291F",
-    ),
-    PaletteId.Ocean to mapOf(
-        "bg" to "#131E23", "bg-soft" to "#18252B", "surface" to "#18262C", "surface-strong" to "#22323A",
-        "text" to "#E5F0F4", "secondary" to "#A2B8C0", "tertiary" to "#8298A1", "caption" to "#70868F",
-        "border" to "#26363D", "border-strong" to "#324750", "hover" to "#1D2C32", "bubble" to "#212F35",
-        "blue" to "#8CC8DC", "blue-strong" to "#A9DBEA", "blue-soft" to "#16303A", "blue-border" to "#2B4A56",
-        "code-bg" to "#1A262B",
-    ),
-    PaletteId.Dusk to mapOf(
-        "bg" to "#211A20", "bg-soft" to "#281F26", "surface" to "#281F26", "surface-strong" to "#382C34",
-        "text" to "#F2E8F0", "secondary" to "#BDA9B7", "tertiary" to "#9C8996", "caption" to "#857281",
-        "border" to "#362B33", "border-strong" to "#493A45", "hover" to "#2D242B", "bubble" to "#332931",
-        "blue" to "#DDA6C6", "blue-strong" to "#ECC0D8", "blue-soft" to "#35212F", "blue-border" to "#533349",
-        "code-bg" to "#2B2229",
-    ),
-    PaletteId.Graphite to mapOf(
-        "bg" to "#171B20", "bg-soft" to "#1D2329", "surface" to "#1D232A", "surface-strong" to "#2A323C",
-        "text" to "#E9EEF4", "secondary" to "#A7B2C0", "tertiary" to "#8793A2", "caption" to "#727F8E",
-        "border" to "#2A323B", "border-strong" to "#374252", "hover" to "#222932", "bubble" to "#262C33",
-        "blue" to "#9DB4D4", "blue-strong" to "#B8CBE6", "blue-soft" to "#1E2A3A", "blue-border" to "#34465E",
-        "code-bg" to "#1F262E",
-    ),
-)
-
-fun paletteTokens(dark: Boolean, palette: PaletteId): PaletteTokens {
-    val base = neutralTokens(dark)
-    val overrides = if (dark) darkPaletteOverrides[palette] else lightPaletteOverrides[palette]
-    return if (overrides == null) base else mergeTokens(base, overrides)
-}
+/** Palette presets are retired; every id resolves to the single Orca canvas. */
+fun paletteTokens(dark: Boolean, palette: PaletteId): PaletteTokens = orcaTokens(dark)
 
 private fun colorOf(hex: String): Color {
     val raw = hex.removePrefix("#")
@@ -311,13 +222,13 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         }
     }
     val scheme = if (dark) darkColorScheme(
-        primary = colors.blue, onPrimary = colors.bg, background = colors.bg, onBackground = colors.text,
+        primary = colors.primary, onPrimary = colors.primaryForeground, background = colors.bg, onBackground = colors.text,
         surface = colors.surface, onSurface = colors.text, outline = colors.border, error = colors.danger,
     ) else lightColorScheme(
-        primary = colors.blue, onPrimary = Color.White, background = colors.bg, onBackground = colors.text,
+        primary = colors.primary, onPrimary = colors.primaryForeground, background = colors.bg, onBackground = colors.text,
         surface = colors.surface, onSurface = colors.text, outline = colors.border, error = colors.danger,
     )
-    val scale = state.fontSize.coerceIn(12, 20) / 14f
+    val scale = state.fontSize.coerceIn(12, 20) / UiMetrics.chatTextSize
     val typography = MaterialTheme.typography.copy(
         headlineLarge = XType.base(26f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
         headlineMedium = XType.base(22f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
@@ -374,13 +285,13 @@ private fun XButtonShell(
     val bg = when {
         !enabled -> c.surfaceStrong
         danger -> c.red.copy(alpha = 0.12f)
-        primary -> c.blue
+        primary -> c.primary
         else -> Color.Transparent
     }
     val fg = when {
         !enabled -> c.caption
         danger -> c.red
-        primary -> if (c.dark) c.bg else Color.White
+        primary -> c.primaryForeground
         else -> c.text
     }
     Box(
@@ -462,7 +373,7 @@ fun XTextField(
     val shape = RoundedCornerShape(UiRadius.md)
     val edge = when {
         error -> c.red
-        focused && enabled -> c.blue
+        focused && enabled -> c.ring
         !enabled -> c.border
         else -> c.borderStrong
     }
@@ -489,7 +400,7 @@ fun XTextField(
         enabled = enabled,
         singleLine = singleLine,
         textStyle = style.copy(color = if (enabled) c.text else c.tertiary),
-        cursorBrush = SolidColor(c.blue),
+        cursorBrush = SolidColor(c.primary),
         visualTransformation = if (password && !showPassword) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(
             keyboardType = if (password && !showPassword) KeyboardType.Password else keyboardType,
@@ -702,7 +613,7 @@ fun XSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boole
     val c = LocalXColors.current
     val track = when {
         !enabled -> c.surfaceStrong
-        checked -> c.blue
+        checked -> c.primary
         else -> c.borderStrong
     }
     Box(
@@ -719,7 +630,7 @@ fun XSwitch(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boole
                 .padding(2.dp),
             contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
         ) {
-            Box(Modifier.size(20.dp).background(Color.White.copy(alpha = if (enabled) 1f else 0.7f), RoundedCornerShape(10.dp)))
+            Box(Modifier.size(20.dp).background((if (checked) c.primaryForeground else Color.White).copy(alpha = if (enabled) 1f else 0.7f), RoundedCornerShape(10.dp)))
         }
     }
 }

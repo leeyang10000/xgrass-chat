@@ -12,18 +12,18 @@
 - focus 长轮询（`after` / `wait`）与 `focusSeq` 去重；`postMessage` 协议：
   `xgrass.tasksActive` / `xgrass.libraryActive` / `xgrass.openTaskPreview` / `xgrass.openLibraryTask` /
   `xgrass.openKnowledgeImport` / `xgrass.knowledgePendingArtifact` / `xgrass.tasksReady`，以及 native bridge。
-- 宿主主题：`theme.css` / `theme.js` 五个应用字节一致，**不得修改**；改动需走 `scripts/sync-builtin-theme.mjs`。
+- 宿主主题：`theme.css` / `theme.js` 五个应用字节一致，**不得单独修改副本**；只改 knowledge 源文件，再运行 `node scripts/sync-builtin-theme.mjs`。
 - 纯逻辑 `lib.js` 及其测试：可以新增导出，**不得破坏现有导出与测试**；视图层逻辑迁移到新模块也可，但要有测试。
 - worker 侧工具语义不变（SKILL.md 描述的 MCP 行为）；SKILL.md 只在 UI 描述变化处同步更新。
 
 ## 2. 视觉约束（xgrass.md 覆盖层）
 
 - 只用宿主令牌 `var(--bg|--surface|--text|--border|--blue…)`；样式文件**零十六进制色值**、不得使用 `prefers-color-scheme`。
-- 0.5px 发丝边框；圆角 7–10px 控件、10–12px 卡片；`--card-shadow` 仅 hover / focus-within。
-- 指针设备控件高 28px，粗指针与 ≤640px 为 44px；颜色过渡 110ms；`:focus-visible` 用 `--focus-ring`。
+- 外框 0.5px 发丝线，输入框 1px；控件圆角 8px，卡片 10–12px；仅 hover / focus-within 使用 `--card-shadow-hover`。主操作用 `--primary` + `--primary-foreground`，蓝色保留给链接和提示。
+- 指针设备控件高 28px，粗指针与 ≤640px 为 44px；颜色过渡 150ms；`:focus-visible` 用 `--focus-ring`。界面使用本地 Geist，正文字号跟随宿主（默认 13px）。
 - 图标全部内联 SVG（currentColor）；图标按钮必须有可访问名称；禁止 emoji 作图标、禁止 CDN / 远程字体。
 - 空状态：居中图标 + 标题 + 一行提示，不用虚线框。
-- 选中态 = 背景 + 边框（`--blue-soft` + `--blue-border`），不靠单一颜色；状态必须配文字或图形，不能只靠颜色。
+- 选中态使用 `--selected-surface` 和内描边，链接类选择可用 `--blue-soft` + `--blue-border`；状态必须配文字或图形，不能只靠颜色。
 - 遵守 `prefers-reduced-motion`；动效只用 transform/opacity，时长 110–220ms，退出快于进入。
 - `index.html` 中 `theme.css` 先于 `style.css`，`theme.js` 在 `<head>`；`app.js` 使用 `window.XgrassTheme`，调用 `Theme.start(` 与 `Theme.onChange`，locale 变化时整体重渲染 zh/en。
 
@@ -84,6 +84,6 @@
 
 - `node --test built-in-apps/` 全部通过（含 `theme.test.mjs`、各 `lib.test.mjs`、terminal 的 geometry/paths 测试）；`node scripts/sync-builtin-theme.mjs --check` 通过。
 - 无硬编码十六进制色、无 `prefers-color-scheme`、无外链资源。
-- 在 375 / 768 / 1024 / 1440 宽度，浅/深色与五种 palette 下手动检查；大字号（宿主 fontSize 18）不溢出。
+- 在 375 / 768 / 1024 / 1440 宽度，浅/深色（仅 light/dark，无 palette）下手动检查；大字号（宿主 fontSize 18）不溢出；theme/fontSize/locale 通过 SSE 实时跟随。
 - 键盘可完成每个应用的全部主要操作；`prefers-reduced-motion` 下无位移动画。
 - 每个应用交付一份“旧 → 新交互对照”小结（写在该应用目录的 `app/README.md` 以外的 PR 描述里，不新增文件）。

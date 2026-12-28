@@ -21,7 +21,7 @@ struct ConnectionScreen: View {
 
     var body: some View {
         ZStack {
-            LoginGridBackground(dark: c.dark)
+            LoginGridBackground()
             switch route {
             case .auth:
                 AuthClaimView(connections: connections, onBack: { route = authReturn }, onRequireLogin: { route = .home })
@@ -522,7 +522,7 @@ private struct AccountDevicesView: View {
                 Spacer()
                 if current {
                     VStack(alignment: .trailing, spacing: 1) {
-                        Text("已连接").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.brand)
+                        Text("已连接").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.green)
                         Text(sourceLabel(session?.source)).font(.system(size: 11 * scale)).foregroundStyle(c.muted)
                     }
                 } else if connecting {
@@ -534,7 +534,7 @@ private struct AccountDevicesView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .frame(minHeight: 56)
-            .background(current ? c.blueSoft.opacity(0.45) : c.surface)
+            .background(current ? c.blueSoft : c.surface)
             .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
                 .stroke(current ? c.blue.opacity(0.35) : c.border, lineWidth: 0.5))
@@ -739,7 +739,7 @@ private struct OtherConnectionsView: View {
         let conflict = connections.lanConflicts.contains(candidate.harnessId)
         let current = nodeManager.current?.source == "lan" && nodeManager.current?.harnessId == candidate.harnessId
         let status: (String, Color) = {
-            if current { return ("已连接", c.brand) }
+            if current { return ("已连接", c.green) }
             if conflict { return ("身份冲突（同一软件号出现在其他主机）", c.danger) }
             if binding?.needsReentry == true { return ("需重新输入 API Key", c.amber) }
             if binding?.token != nil { return ("已记住 · 可连接", c.muted) }
@@ -771,7 +771,7 @@ private struct OtherConnectionsView: View {
             }
         }
         .frame(minHeight: 54)
-        .background(current ? c.blueSoft.opacity(0.45) : Color.clear)
+        .background(current ? c.blueSoft : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
             .stroke(current ? c.blue.opacity(0.35) : Color.clear, lineWidth: 0.5))
@@ -791,7 +791,7 @@ private struct OtherConnectionsView: View {
                     }
                     Spacer()
                     if connected {
-                        Text("已连接").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.brand)
+                        Text("已连接").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.green)
                     } else {
                         Text("连接").font(.system(size: 13 * scale)).foregroundStyle(c.blue)
                     }
@@ -808,7 +808,7 @@ private struct OtherConnectionsView: View {
             }
         }
         .frame(minHeight: 52)
-        .background(connected ? c.blueSoft.opacity(0.45) : Color.clear)
+        .background(connected ? c.blueSoft : Color.clear)
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
     }
 }
@@ -867,7 +867,7 @@ private struct LanKeyDialog: View {
                 XTextField(placeholder: "xg_…", text: $key, secure: true)
                 Toggle(isOn: $remember) {
                     Text("记住此设备").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
-                }.tint(c.blue)
+                }.tint(c.primary)
             }
         } actions: {
             XButton(text: prompt.busy ? "取消验证" : "取消", kind: .secondary, enabled: true) { connections.dismissLanPrompt() }

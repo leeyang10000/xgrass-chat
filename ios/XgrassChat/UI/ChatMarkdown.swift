@@ -150,8 +150,7 @@ struct ChatMarkdownView: View {
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
-    private var bodySize: CGFloat { (compact ? 13 : 16) * scale }
-    private var listSize: CGFloat { (compact ? 13 : 15) * scale }
+    private var bodySize: CGFloat { (compact ? 13 : UiMetrics.chatTextSize) * scale }
     private var bodyColor: Color { compact ? c.secondary : c.text }
 
     var body: some View {
@@ -183,11 +182,11 @@ struct ChatMarkdownView: View {
         case .listItem(let ordered, let number, let text):
             HStack(alignment: .top, spacing: compact ? 6 : 8) {
                 Text(ordered ? "\(number)." : "•")
-                    .font(.system(size: listSize, weight: ordered ? .medium : .bold))
+                    .font(.system(size: bodySize, weight: ordered ? .medium : .bold))
                     .foregroundStyle(c.tertiary)
                     .frame(minWidth: compact ? 14 : 18, alignment: .trailing)
                 Text(inlineMarkdown(text))
-                    .font(.system(size: listSize))
+                    .font(.system(size: bodySize))
                     .foregroundStyle(bodyColor)
                     .lineSpacing(compact ? 2 : 3)
             }
@@ -195,7 +194,7 @@ struct ChatMarkdownView: View {
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
                 Rectangle().fill(c.borderStrong).frame(width: 3)
                 Text(inlineMarkdown(text))
-                    .font(.system(size: (compact ? 13 : 14) * scale))
+                    .font(.system(size: bodySize))
                     .foregroundStyle(c.secondary)
                     .lineSpacing(compact ? 2 : 3)
             }
@@ -286,7 +285,7 @@ struct CollapsibleMarkdownView: View {
     var body: some View {
         let collapsible = CodeBlockChrome.isCollapsible(text)
         let isCollapsed = collapsible && collapsed
-        let fontSize = (compact ? 13 : 16) * scale
+        let fontSize = (compact ? 13 : UiMetrics.chatTextSize) * scale
         VStack(alignment: .leading, spacing: 0) {
             if collapsible {
                 HStack {

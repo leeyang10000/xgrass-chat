@@ -149,8 +149,7 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
                 }
             }
             if (entry.text.isNotBlank()) {
-                val radius = UiMetrics.userBubbleRadius.dp
-                val shape = RoundedCornerShape(topStart = radius, topEnd = radius, bottomStart = radius, bottomEnd = UiMetrics.userBubbleTailRadius.dp)
+                val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
                 Column(
                     Modifier.background(c.bubble, shape).padding(horizontal = UiMetrics.userBubblePaddingH.dp, vertical = UiMetrics.userBubblePaddingV.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -162,7 +161,7 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
                                 style = XType.base(10f * scale, 1.35f, FontWeight.SemiBold))
                         }
                     }
-                    SelectionContainer { Text(entry.text, color = c.text, style = XType.base(15f * scale, 1.4f)) }
+                    SelectionContainer { Text(entry.text, color = c.text, style = XType.chatBody(scale)) }
                 }
             }
         }

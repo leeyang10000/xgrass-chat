@@ -17,7 +17,7 @@
   height: 22px;
   padding: 0 4px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: none;
   color: var(--caption);
   font: inherit;
@@ -86,10 +86,10 @@
   min-width: min(240px, calc(100vw - 24px));
   max-width: min(340px, calc(100vw - 24px));
   padding: 14px 16px;
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
   background: var(--surface);
-  box-shadow: var(--composer-shadow);
+  box-shadow: var(--menu-shadow);
   color: var(--secondary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -220,27 +220,27 @@
 }
 
 .segSystem {
-  background: #8e95a3;
+  background: var(--tertiary);
 }
 
 .segTools {
-  background: #8b7cf6;
+  background: var(--blue);
 }
 
 .segSkills {
-  background: #d4a017;
+  background: var(--amber);
 }
 
 .segMcp {
-  background: #c44ec8;
+  background: var(--green);
 }
 
 .segSubagent {
-  background: #4d8ef7;
+  background: var(--blue-strong);
 }
 
 .segMessages {
-  background: #e8590c;
+  background: var(--red);
 }
 
 .segFill {

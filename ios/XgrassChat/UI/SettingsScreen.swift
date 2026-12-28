@@ -160,8 +160,8 @@ struct SettingsGroup<Content: View>: View {
     var body: some View {
         VStack(spacing: 0) { content }
             .background(c.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+            .clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
     }
 }
 
@@ -421,35 +421,7 @@ struct AppearanceSettingsPage: View {
                        value: appearance.state.theme.rawValue) { next in
                 appearance.setTheme(ThemeMode(rawValue: next) ?? .system)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                Text("配色").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 10)], spacing: 10) {
-                    ForEach(PaletteId.allCases, id: \.self) { palette in
-                        let selected = appearance.state.palette == palette
-                        Button { appearance.setPalette(palette) } label: {
-                            VStack(spacing: 6) {
-                                HStack(spacing: 4) {
-                                    ForEach([XTheme.colors(dark: false, palette: palette), XTheme.colors(dark: true, palette: palette)], id: \.dark) { theme in
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(theme.bg)
-                                            .frame(width: 26, height: 26)
-                                            .overlay(RoundedRectangle(cornerRadius: 6).fill(theme.blue.opacity(0.85)).padding(6))
-                                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(c.border, lineWidth: 0.5))
-                                    }
-                                }
-                                Text(palette.labelZh).font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? c.blue : c.secondary)
-                            }
-                            .padding(.vertical, 8).frame(maxWidth: .infinity)
-                            .background(selected ? c.blueSoft : c.bgSoft)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+
             XSelectRow(label: "语言", options: [("zh", "中文"), ("en", "English")], value: appearance.state.locale) { next in
                 appearance.setLocale(next)
             }
@@ -464,25 +436,25 @@ struct AppearanceSettingsPage: View {
                     Image(systemName: "plus").frame(width: 44, height: 44).background(c.bgSoft).clipShape(Circle())
                 }.buttonStyle(.plain).disabled(appearance.state.fontSize >= 20)
             }
-            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
             VStack(alignment: .leading, spacing: 6) {
                 Text("预览").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
                 HStack {
                     Spacer()
-                    Text("示例消息随设置实时预览").font(.system(size: 15 * scale)).foregroundStyle(c.text)
+                    Text("示例消息随设置实时预览").font(.system(size: UiMetrics.chatTextSize * scale)).foregroundStyle(c.text)
                         .padding(.horizontal, 16).padding(.vertical, 9)
-                        .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: 20))
+                        .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius))
                 }
                 Text("Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。")
-                    .font(.system(size: 16 * scale)).foregroundStyle(c.text)
+                    .font(.system(size: UiMetrics.chatTextSize * scale)).foregroundStyle(c.text)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(c.surfaceStrong)
                     .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
             }
-            .padding(14).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+            .padding(14).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
         }
     }
 }

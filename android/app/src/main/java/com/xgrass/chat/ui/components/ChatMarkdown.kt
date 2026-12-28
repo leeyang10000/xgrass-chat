@@ -42,7 +42,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.PreviewKindClassifier
 import com.xgrass.chat.ui.LocalAppLocale
@@ -152,7 +151,7 @@ internal fun CollapsibleMarkdownText(text: String, messageKey: String) {
     val collapsible = remember(text) { isCollapsibleSummary(text) }
     var expanded by rememberSaveable(messageKey) { mutableStateOf(false) }
     val collapsed = collapsible && !expanded
-    val peek = with(LocalDensity.current) { (24f * chatFontScale() * PEEK_LINES).sp.toDp() }
+    val peek = with(LocalDensity.current) { XType.chatBody(chatFontScale()).lineHeight.toDp() * PEEK_LINES }
     Column(Modifier.fillMaxWidth()) {
         if (collapsible) {
             Box(Modifier.align(Alignment.End)) {

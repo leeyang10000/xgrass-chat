@@ -80,7 +80,6 @@ import { Composer } from "./components/Composer";
 import { QuoteSelection } from "./components/QuoteSelection";
 import { persistHostAppearance } from "./lib/hostAppearance";
 import { detectChatFontSize } from "./lib/chatFont";
-import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
 import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
@@ -784,7 +783,6 @@ export default function App() {
         // Chrome appearance lives in this window; apps read the node snapshot.
         persistHostAppearance({
           theme: detectTheme(),
-          palette: detectPalette(),
           locale: detectLocale(),
           fontSize: detectChatFontSize(),
         });

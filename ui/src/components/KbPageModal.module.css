@@ -8,7 +8,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgb(0 0 0 / 32%);
+  background: var(--dialog-mask);
 }
 
 .modal {
@@ -17,10 +17,10 @@
   width: min(720px, 100%);
   max-height: min(78vh, 820px);
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 0.5px solid var(--border);
+  border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--dialog-shadow);
 }
 
 .header {
@@ -138,7 +138,7 @@
 }
 
 .error {
-  color: var(--red, #c2410c);
+  color: var(--red);
 }
 
 @media (max-width: 560px) {

@@ -41,19 +41,19 @@ object UiSpace {
 
 object UiRadius {
     /** Inline code / badges. */
-    val xs: Dp = 6.dp
+    val xs: Dp = 4.dp
 
     /** Tags, small buttons. */
-    val sm: Dp = 10.dp
+    val sm: Dp = 8.dp
 
     /** Cards, forms, code blocks. */
-    val md: Dp = 14.dp
+    val md: Dp = 10.dp
 
     /** User bubbles, approvals, settings groups. */
-    val lg: Dp = 20.dp
+    val lg: Dp = 12.dp
 
     /** Composer, dialogs, bottom sheet top corners. */
-    val xl: Dp = 28.dp
+    val xl: Dp = 16.dp
 
     val pill: Dp = 999.dp
 
@@ -71,7 +71,7 @@ object UiMetrics {
     const val drawerWidth: Float = 320f
     const val drawerMinResidual: Float = 56f
     const val drawerCardScale: Float = 0.88f
-    const val drawerCardRadius: Float = 28f
+    const val drawerCardRadius: Float = 16f
 
     /** Chat timeline. */
     const val readingMaxWidth: Float = 720f
@@ -91,14 +91,15 @@ object UiMetrics {
     /** Composer. */
     const val composerMaxWidth: Float = 696f
     const val composerInset: Float = readingGutter
-    const val composerRadius: Float = 26f
-    const val composerMultilineRadius: Float = 22f
+    const val composerRadius: Float = 16f
+    const val composerMultilineRadius: Float = 16f
     const val composerInnerPadding: Float = 6f
     const val composerLeadingInset: Float = 6f
     const val composerNoLeadingInset: Float = 18f
     const val composerInputMinHeight: Float = 48f
     const val composerKey: Float = 34f
-    const val composerTextSize: Float = 16f
+    const val chatTextSize: Float = 14f
+    const val chatLineRatio: Float = 20f / 13f
     const val composerAttachmentHeight: Float = 64f
     const val composerMaxLinesMin: Int = 2
     const val composerMaxLinesMax: Int = 6
@@ -149,8 +150,7 @@ object UiMetrics {
 
     const val userBubblePaddingH: Float = 12f
     const val userBubblePaddingV: Float = 8f
-    const val userBubbleRadius: Float = 16f
-    const val userBubbleTailRadius: Float = 6f
+    const val userBubbleRadius: Float = 12f
     const val userBubbleAttachmentGap: Float = 8f
 }
 
@@ -203,7 +203,7 @@ object XType {
         ),
     )
 
-    fun chatBody(scale: Float = 1f) = base(16f * scale, 1.65f)
+    fun chatBody(scale: Float = 1f) = base(UiMetrics.chatTextSize * scale, UiMetrics.chatLineRatio)
     fun body(scale: Float = 1f) = base(14f * scale, 1.55f)
     fun caption(scale: Float = 1f) = base(12f * scale, 1.5f)
     fun micro(scale: Float = 1f) = base(11f * scale, 1.35f)

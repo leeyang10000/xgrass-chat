@@ -78,22 +78,11 @@ data class HostBounds(val origin: RevealPoint, val size: RevealSize) {
 
 fun applyAppearanceField(state: AppearanceState, field: String, value: Any): AppearanceState = when (field) {
     "theme" -> state.copy(theme = value.toString())
-    "palette" -> state.copy(
-        palette = if (value is PaletteId) value else PaletteId.fromWire(value.toString()),
-    )
     "locale" -> state.copy(locale = value.toString())
     "fontSize" -> state.copy(
         fontSize = value.toString().toIntOrNull()?.coerceIn(12, 20) ?: state.fontSize,
     )
     else -> state
-}
-
-private fun appearanceFieldValue(state: AppearanceState, field: String): Any? = when (field) {
-    "theme" -> state.theme
-    "palette" -> state.palette.wire
-    "locale" -> state.locale
-    "fontSize" -> state.fontSize
-    else -> null
 }
 
 fun effectiveAppearance(committed: AppearanceState, pending: Map<String, Any>): AppearanceState {
@@ -124,17 +113,14 @@ fun decideSelection(
     canAnimate: Boolean,
 ): SelectionDecision {
     val effective = effectiveAppearance(committed, pending)
-    val current = appearanceFieldValue(effective, field)
-    val valueText = if (field == "palette" && value is PaletteId) value.wire else value.toString()
-    if (current != null && current.toString() == valueText) {
+    val next = applyAppearanceField(effective, field, value)
+    if (next == effective) {
         return SelectionDecision(SelectionAction.Ignore, nextState = effective)
     }
     val oldLook = lookOf(effective, systemDark)
-    val next = applyAppearanceField(effective, field, value)
     val newLook = lookOf(next, systemDark)
-    val visualField = field == "theme" || field == "palette"
     val action = when {
-        !visualField || oldLook == newLook -> SelectionAction.PreferenceOnly
+        oldLook == newLook -> SelectionAction.PreferenceOnly
         canAnimate -> SelectionAction.Reveal
         else -> SelectionAction.ApplyDirect
     }

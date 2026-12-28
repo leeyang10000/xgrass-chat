@@ -560,7 +560,11 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(UiMetrics.drawerChatBottomPadding(safeBottom: 34, heightGap: 0), 34)
         XCTAssertEqual(UiMetrics.drawerChatBottomPadding(safeBottom: 34, heightGap: 300), 0)
         XCTAssertEqual(UiMetrics.drawerCardScale, 0.88)
-        XCTAssertEqual(UiMetrics.drawerCardRadius, 28)
+        XCTAssertEqual(UiMetrics.drawerCardRadius, 16)
+        XCTAssertEqual(UiMetrics.userBubbleRadius, 12)
+        XCTAssertEqual(UiMetrics.composerRadius, 16)
+        XCTAssertEqual(UiMetrics.composerMultilineRadius, 16)
+        XCTAssertEqual(UiMetrics.composerMaxWidth, 696)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 400, lineHeight: 22), 6)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 100, lineHeight: 22), 2)
         XCTAssertEqual(composerAction(busy: true, canSend: false, speechAvailable: true), .stop)
@@ -624,18 +628,26 @@ final class UiMetricsAndThemeTests: XCTestCase {
         )
     }
 
-    func testAllTwelvePaletteCombinationsResolveNonEmptyTokens() {
-        var seenBg = Set<String>()
-        for palette in PaletteId.allCases {
-            for dark in [false, true] {
-                let tokens = XTheme.tokens(dark: dark, palette: palette)
-                XCTAssertTrue(tokens.bg.hasPrefix("#"))
-                XCTAssertTrue(tokens.text.hasPrefix("#"))
-                seenBg.insert(tokens.bg + tokens.surface)
-            }
+    func testRetiredPalettesResolveToTheSingleOrcaCanvas() throws {
+        for wire in ["neutral", "warm", "forest", "ocean", "dusk", "graphite", "nope"] {
+            XCTAssertEqual(PaletteId.fromWire(wire), .neutral)
+            let data = try JSONEncoder().encode(wire)
+            XCTAssertEqual(try JSONDecoder().decode(PaletteId.self, from: data), .neutral)
         }
-        XCTAssertEqual(seenBg.count, 12, "six palettes × light/dark must resolve distinct token sets")
-        XCTAssertEqual(XTheme.colors(dark: false, palette: .neutral).brand, XTheme.color("#07C160"))
+        XCTAssertEqual(PaletteId.fromWire(nil), .neutral)
+        let dark = XTheme.colors(dark: true, palette: .neutral)
+        XCTAssertEqual(dark.bg, XTheme.color("#0A0A0A"))
+        XCTAssertEqual(dark.primary, XTheme.color("#E5E5E5"))
+        XCTAssertEqual(dark.primaryForeground, XTheme.color("#171717"))
+        XCTAssertEqual(dark.onDanger, XTheme.color("#450A0A"))
+        let light = XTheme.colors(dark: false, palette: .neutral)
+        XCTAssertEqual(light.bg, XTheme.color("#FFFFFF"))
+        XCTAssertEqual(light.primaryForeground, XTheme.color("#FAFAFA"))
+        XCTAssertEqual(light.text, XTheme.color("#0A0A0A"))
+        XCTAssertEqual(light.blue, XTheme.color("#0969DA"))
+        XCTAssertEqual(light.primary, XTheme.color("#171717"))
+        XCTAssertEqual(light.brand, XTheme.color("#07C160"))
+        XCTAssertEqual(AppearanceDefaults.fontSize, 13)
     }
 
     func testTaskPreviewHintAndTranscriptHelpers() {

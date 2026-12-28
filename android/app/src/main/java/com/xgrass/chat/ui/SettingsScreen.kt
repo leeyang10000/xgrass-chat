@@ -74,7 +74,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.HarnessApi
-import com.xgrass.chat.data.PaletteId
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XDialogActionButton
@@ -200,7 +199,7 @@ internal fun SettingsPageScroll(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 internal fun SettingsGroup(
     modifier: Modifier = Modifier,
-    radius: Dp = 16.dp,
+    radius: Dp = UiRadius.lg,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalXColors.current
@@ -272,10 +271,10 @@ internal fun ChoiceChips(
                         }
                     }.heightIn(min = 48.dp), contentAlignment = Alignment.Center,
             ) {
-                Text(label, color = if (active) c.blue else c.secondary, style = MaterialTheme.typography.bodyMedium,
+                Text(label, color = if (active) c.text else c.secondary, style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier.background(if (active) c.blueSoft else c.bgSoft, CircleShape)
-                        .border(UiRadius.hairline, if (active) c.blueBorder else c.border, CircleShape)
+                    modifier = Modifier.background(if (active) c.surfaceStrong else c.bgSoft, CircleShape)
+                        .border(UiRadius.hairline, if (active) c.ring else c.border, CircleShape)
                         .padding(horizontal = 12.dp, vertical = 8.dp))
             }
         }
@@ -357,12 +356,6 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                 ChoiceChips(listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"), appearance.theme,
                     { set("theme", it) }, enabled = !busy, onSelectAt = { value, center -> set("theme", value, center) })
             }
-            SettingsGroup {
-                Column(Modifier.padding(12.dp)) {
-                    FieldLabel("配色")
-                    PaletteGrid(appearance.palette, !busy) { palette, center -> set("palette", palette.wire, center) }
-                }
-            }
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 FieldLabel("语言")
                 ChoiceChips(listOf("zh" to "中文", "en" to "English"), appearance.locale, { set("locale", it) }, enabled = !busy)
@@ -381,7 +374,7 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("预览", color = c.tertiary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                    Text("示例消息随设置实时预览", style = XType.base(15f * appearance.fontSize / 14f, 1.45f), color = c.text,
+                    Text("示例消息随设置实时预览", style = MaterialTheme.typography.bodyLarge, color = c.text,
                         modifier = Modifier.align(Alignment.End).background(c.bubble, RoundedCornerShape(UiRadius.lg)).padding(horizontal = 16.dp, vertical = 9.dp))
                     Text(
                         "Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。",
@@ -395,45 +388,6 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                                 vertical = UiMetrics.userBubblePaddingV.dp,
                             ),
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PaletteGrid(selected: PaletteId, enabled: Boolean, onSelect: (PaletteId, Offset?) -> Unit) {
-    val c = LocalXColors.current
-    val shape = RoundedCornerShape(12.dp)
-    val swatch = RoundedCornerShape(UiRadius.xs)
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val columns = ((maxWidth + 10.dp) / 98.dp).toInt().coerceIn(1, PaletteId.entries.size)
-        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            for (row in PaletteId.entries.chunked(columns)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    for (palette in row) {
-                        var coordinates by remember(palette) { mutableStateOf<LayoutCoordinates?>(null) }
-                        val active = selected == palette
-                        Column(
-                            Modifier.weight(1f).onGloballyPositioned { coordinates = it }.clip(shape)
-                                .background(if (active) c.blueSoft else c.bgSoft)
-                                .border(UiRadius.hairline, if (active) c.blueBorder else c.border, shape)
-                                .selectable(active, enabled, Role.RadioButton) { if (!active) onSelect(palette, coordinates.windowCenter()) }
-                                .padding(vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                for (dark in listOf(false, true)) {
-                                    val colors = remember(palette, dark) { buildColors(dark, palette) }
-                                    Box(Modifier.size(26.dp).background(colors.bg, swatch).border(UiRadius.hairline, c.border, swatch)
-                                        .padding(6.dp).background(colors.blue.copy(alpha = 0.85f), swatch))
-                                }
-                            }
-                            Text(palette.labelZh, color = if (active) c.blue else c.secondary, style = MaterialTheme.typography.bodySmall,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }

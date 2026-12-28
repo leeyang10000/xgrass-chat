@@ -29,7 +29,7 @@ the app UI:
 - `app.json` `icon` stays a short emoji or glyph. Use the SVG/PNG/favicon output
   for the app's own UI assets only.
 - For in-UI marks, prefer a one-colour SVG using `currentColor` or host tokens
-  (`var(--text)`, `var(--blue)`) so it follows theme and palette. Keep brand
+  (`var(--text)`, `var(--blue)`) so it follows light/dark theme. Keep brand
   colours only for the standalone icon and brand-kit files.
 - Only the upstream lite layout is bundled: `assets/library/` holds catalog
   metadata (`catalog.json`, `classifications.json`, `stats.json`) and no logo SVG
@@ -71,8 +71,9 @@ the app UI:
 - **Inbox is app-to-lead.** A running app can POST messages into the host
   inbox. The lead merges them into the next idle turn; they render as
   `AppMessageCard`s on an assistant row.
-- **Host settings are read-only.** An app UI may read locale, theme, palette,
-  fontSize, workdir and colorScheme. It cannot write host settings.
+- **Host settings are read-only.** An app UI may read locale, theme, fontSize,
+  workdir and colorScheme (the legacy `palette` field is always `"neutral"`). It
+  cannot write host settings.
 - **App data lives on the host.** An app's logo, description, files and every
   piece of data it produces (including UI preferences) are stored on the machine
   that runs the harness, under the app's install root; clients only load and
@@ -506,10 +507,10 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
 }
 ```
 
-- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`. `palette`
-  is for example `neutral` / `warm` / `forest` / `ocean` / `dusk` / `graphite`.
-  `fontSize` is the host transcript size in px. `colorScheme` is the resolved
-  light/dark value.
+- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`.
+  `palette` is kept for wire compatibility only: palette presets were retired
+  and the value is always `neutral`. `fontSize` is the host transcript size in
+  px (default 13). `colorScheme` is the resolved light/dark value.
 - The SSE stream first sends the current snapshot as `event: settings`, then
   the same event whenever appearance, workdir, or locale changes. `data` is a
   full JSON snapshot.
@@ -588,7 +589,7 @@ them.
 Every app UI **must** follow the host appearance and keep following it while it
 is open. This applies to bundled built-ins and to third-party apps alike. An app
 that only reads `prefers-color-scheme`, or reads the settings once on load, is
-not acceptable: the user changes theme, palette, font size and language from
+not acceptable: the user changes theme, font size and language from
 Settings while apps are open, and the app must change with them, without reload.
 
 Requirements:
@@ -599,40 +600,47 @@ Requirements:
    the page path (`location.pathname.split("/ui/")[0]`). `url` UI: forward both
    routes through your own same-origin server route with the fixed gateway
    upstream (see `examples/tasks-app/app/server.js`).
-2. **Apply all five fields live.** `theme`/`colorScheme` (light or dark),
-   `palette`, `fontSize` and `locale`. When `theme` is `system`, also listen to
+2. **Apply the live fields.** `theme`/`colorScheme` (light or dark),
+   `fontSize` and `locale`. The legacy `palette` field is always `neutral`;
+   ignore it. When `theme` is `system`, also listen to
    `prefers-color-scheme` changes and re-resolve. Never write settings back.
 3. **Use the xgrass design tokens, not your own colours.** Use the same token
-   names and values as the host canvas (`ui/src/styles.css`): `--bg`,
-   `--bg-soft`, `--surface`, `--surface-strong`, `--text`, `--secondary`,
-   `--tertiary`, `--caption`, `--border`, `--border-strong`, `--hover`,
-   `--blue` (the accent), `--blue-soft`, `--blue-border`, `--green`, `--red`,
-   `--amber`, `--code-bg`. Switch them with the host convention: `html.dark`
-   for dark and `html[data-palette="warm|forest|ocean|dusk|graphite"]` for the
-   palette (`neutral` is the default and has no attribute block). Style with
-   `var(--token)`; no hard-coded hex colours in component styles.
-4. **Match the xgrass look.** Quiet desktop chrome, not a marketing landing
-   page: canvas `--bg` with `--surface` cards, hairline `0.5px` `--border`
-   outlines, 7–10px radii on controls and 10–12px on cards, pill chips,
-   `--card-shadow` only on hover, host font stack (`--sans`/`--mono`), body
-   size derived from the host `fontSize` (host 14px renders as 13px body text),
-   compact 28px controls (44px on coarse/narrow), 110ms ease transitions,
-   `cursor: pointer` on clickable controls, inline SVG icons (not emoji) for
-   chrome, centred empty states (icon + title + hint, no dashed boxes), and a
-   visible `:focus-visible` ring via `--focus-ring`. Load `ui-ux-pro-max` and
-   follow `xgrass.md` when designing or restyling.
+   names and values as the host canvas (`ui/src/styles.css`, the Orca light/dark
+   canvas): `--bg`, `--bg-soft`, `--surface`, `--surface-strong`, `--text`,
+   `--secondary`, `--tertiary`, `--caption`, `--border`, `--border-strong`,
+   `--hover`, `--primary`, `--primary-foreground`, `--blue` (links, selection,
+   unread), `--blue-soft`, `--blue-border`, `--green`, `--red`, `--amber`,
+   `--on-danger`, `--code-bg`. Switch light/dark only with `html.dark`;
+   palette presets are retired and there is no `data-palette` attribute. Style
+   with `var(--token)`; no hard-coded hex colours in component styles.
+4. **Match the xgrass look.** Quiet Orca desktop chrome, not a marketing
+   landing page: canvas `--bg` with `--surface` cards, hairline `0.5px`
+   `--border` outlines on chrome and 1px on inputs, 8px radii on controls and
+   10px on cards/code blocks, pill chips, `--card-shadow` is none at rest and
+   only shows on hover/focus-within, floating menus use `--menu-shadow` at 12px
+   radius, host font stack (`--sans` locally bundled Geist / system UI for chat
+   body and `--mono`), body size follows host `fontSize` (host default 13px
+   renders at 13px app body), primary buttons use `--primary` with
+   `--primary-foreground` (not blue fill), compact 28px controls (44px on
+   coarse/narrow), 150ms ease transitions, `cursor: pointer` on clickable
+   controls, inline SVG icons (not emoji) for chrome, centred empty states
+   (icon + title + hint, no dashed boxes), and a visible `:focus-visible` ring
+   via `--focus-ring`. Load `ui-ux-pro-max` and follow `xgrass.md` when
+   designing or restyling.
 5. **Re-render localized copy** when `locale` changes; do not freeze the
    language at startup.
 
 Reference implementation: all five built-in apps (Knowledge, Library, Tasks,
 Browser, Terminal) ship
-`theme.css` (all tokens for the 6 palettes x light/dark) and `theme.js`
+`theme.css` (Orca light/dark tokens, no palette presets) and `theme.js`
 (settings fetch + SSE + system-scheme listener + cached first paint +
 `XgrassTheme.onChange`) under `built-in-apps/<id>/app/ui/`. All copies
 must stay byte-identical: edit `knowledge`'s and run
 `node scripts/sync-builtin-theme.mjs`; `npm run test:builtin-apps` fails when
-they drift or when an app style uses raw hex colours. Third-party apps may copy
-these two files into their own `app/ui/`, load `theme.css` then `style.css` and
+they drift or when an app style uses raw hex colours. The sync script also
+bundles `Geist-Variable.woff2` and `Geist-OFL.txt` locally for each iframe.
+Third-party apps may copy the theme files together with these font assets
+into their own `app/ui/`, load `theme.css` then `style.css` and
 `theme.js` from `<head>`, and call `XgrassTheme.start()` once. Minimal
 standalone version:
 
@@ -645,7 +653,7 @@ function apply(s) {
   const isDark = s.theme === "system" ? dark.matches : s.theme === "dark";
   const html = document.documentElement;
   html.classList.toggle("dark", isDark);
-  html.dataset.palette = s.palette;
+  html.removeAttribute("data-palette");
   html.style.colorScheme = isDark ? "dark" : "light";
   html.style.setProperty("--app-font-size", s.fontSize + "px");
   html.lang = s.locale === "en" ? "en" : "zh-CN";
@@ -660,7 +668,7 @@ dark.addEventListener("change", () => last && last.theme === "system" && apply(l
 addEventListener("pagehide", () => source.close());
 ```
 
-Acceptance: switch light/dark/system, each palette, font size and zh/en in
+Acceptance: switch light/dark/system, font size and zh/en in
 Settings while the app is open; every surface, border, chip, chart/SVG stroke
 and empty/error state must change immediately, with no leftover white or black
 panels and body text at least 4.5:1 against its background.
@@ -808,9 +816,9 @@ only by matching CSS text:
 - Spacing and shape: reuse a small spacing/radius scale and thin separators;
   controls align consistently and the final content line is not clipped.
 - Host appearance stays live: read `GET .../host/settings` on load, subscribe to
-  `/host/settings/events`, and update `locale`, `theme`, `colorScheme`,
-  `palette` and `fontSize` immediately without reload, including zh/en copy
-  and system light/dark changes.
+  `/host/settings/events`, and update `locale`, `theme`, `colorScheme` and
+  `fontSize` immediately without reload, including zh/en copy and system
+  light/dark changes (palette is retired and always neutral).
 - Normal text contrast should be at least 4.5:1 against its actual rendered
   background (including opacity and layered surfaces). Do not encode the
   shared-Agent-tab boundary with color alone; keep localized text such as
@@ -829,7 +837,7 @@ only by matching CSS text:
 
 - On load, read `GET .../host/settings` and subscribe to
   `GET .../host/settings/events`. On each `event: settings`, update locale,
-  theme, palette, and font size immediately.
+  theme and font size immediately (palette is retired and always neutral).
 - For live business updates, subscribe to the app activity SSE from the base
   path (static UI: gateway base; `url` UI: your fixed-upstream forwarder).
 - Parse `snapshot` and `activity` frames with the exact fields above. Merge
@@ -893,7 +901,8 @@ window.addEventListener("beforeunload", () => source.close());
   gateway upstream with `XGRASS_AGENT_URL` + `XGRASS_APP_KEY` and preserves
   `Last-Event-ID`; never accept a target URL and never add wildcard CORS.
 - Follow host `locale` (zh/en copy), `theme`/`colorScheme` (light/dark),
-  `palette`, and `fontSize`, live and without reload. This is required for every
+  and `fontSize`, live and without reload (palette is retired and always
+  neutral). This is required for every
   app, built-in or third-party; see "Follow the host theme (required for every
   app)". When `theme` is `system`, the host pushes resolved `colorScheme`
   changes. Visual design and restyles also load `ui-ux-pro-max` and apply

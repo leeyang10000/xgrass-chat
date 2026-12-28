@@ -87,7 +87,7 @@ export function texParses(value: string, displayMode: boolean): boolean {
  * their trailing newline to match the replaced pipeline's text extraction).
  * @param displayMode - Display (block) versus inline rendering.
  * @returns KaTeX's element tree, or the error span when the source does not
- * parse (colored with KaTeX's stock `errorColor`, matching rehype-katex).
+ * parse.
  */
 export function renderTexToReact(value: string, displayMode: boolean): ReactNode {
   let html: string
@@ -95,7 +95,9 @@ export function renderTexToReact(value: string, displayMode: boolean): ReactNode
     html = katex.renderToString(value, { displayMode, throwOnError: true })
   } catch (error) {
     try {
-      html = katex.renderToString(value, { displayMode, strict: 'ignore', throwOnError: false })
+      html = katex.renderToString(value, {
+        displayMode, strict: 'ignore', throwOnError: false, errorColor: 'var(--red)',
+      })
     } catch {
       // KaTeX renders ParseErrors itself under throwOnError: false; only its
       // internal errors reach here, so mirror rehype-katex's manual span.
@@ -103,7 +105,7 @@ export function renderTexToReact(value: string, displayMode: boolean): ReactNode
       return (
         <span
           className="katex-error"
-          style={{ color: '#cc0000' }}
+          style={{ color: 'var(--red)' }}
           title={String(error)}
         >
           {value}

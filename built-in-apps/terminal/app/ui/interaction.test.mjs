@@ -153,7 +153,7 @@ test('contrastRatio and ensureContrast follow WCAG maths', () => {
   assert.equal(I.ensureContrast('var(--x)', '#ffffff'), 'var(--x)');
 });
 
-test('ANSI palette reaches 4.5:1 on every host surface in theme.css (light, dark, all palettes)', () => {
+test('ANSI palette reaches 4.5:1 on both host surfaces in theme.css (light, dark)', () => {
   const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
   const surfaces = [];
   const re = /--surface: (#[0-9a-fA-F]{6});/g;
@@ -162,7 +162,7 @@ test('ANSI palette reaches 4.5:1 on every host surface in theme.css (light, dark
     surfaces.push(m[1]);
     m = re.exec(css);
   }
-  assert.ok(surfaces.length >= 12, 'found ' + surfaces.length + ' surfaces');
+  assert.equal(surfaces.length, 2, 'found ' + surfaces.length + ' surfaces');
   for (const bg of surfaces) {
     const dark = I.contrastRatio(bg, '#ffffff') > I.contrastRatio(bg, '#000000');
     const palette = I.buildAnsiPalette(dark, bg, 4.5);

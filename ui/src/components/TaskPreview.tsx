@@ -20,7 +20,7 @@ import {
 } from "../history";
 import { citationsFromDetails, mergeCitations } from "../citations";
 import { useLocale } from "../lib/locale";
-import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
+import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
 import {
   TranscriptPreferencesProvider,
   useCodeBlockCollapsedDefault,
@@ -155,17 +155,13 @@ export function TaskPreview({
     attempt: number;
     maxAttempts: number;
   } | null>(null);
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const restoreRef = useRef<HTMLElement | null>(null);
+  const dialogRef = useDialogFocus(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const catalogRef = useRef<Citation[]>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    restoreRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
@@ -175,7 +171,6 @@ export function TaskPreview({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      restoreRef.current?.focus();
     };
   }, []);
 
@@ -686,6 +681,7 @@ export function TaskPreview({
       }}
     >
       <div
+        ref={dialogRef}
         className="attachment-preview-card task-preview-card"
         role="dialog"
         aria-modal="true"
@@ -696,7 +692,6 @@ export function TaskPreview({
             {t("task.previewTitle", { id: taskId })}
           </span>
           <button
-            ref={closeRef}
             type="button"
             className="attachment-preview-close"
             aria-label={t("common.close")}

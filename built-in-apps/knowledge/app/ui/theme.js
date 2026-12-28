@@ -3,8 +3,9 @@
  *
  * Reads GET {appRoot}/host/settings and subscribes to
  * {appRoot}/host/settings/events (SSE `settings` frames), then applies
- * locale / theme / colorScheme / palette / fontSize to <html> immediately,
- * with no reload. Host settings are read-only here.
+ * locale / theme / colorScheme / fontSize to <html> immediately, with no
+ * reload. Host settings are read-only here. Palette presets were retired;
+ * the wire field stays for compatibility and always resolves to neutral.
  *
  * Load synchronously from <head> (before style.css paints) so the cached
  * appearance is applied before first paint.
@@ -21,9 +22,9 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function (root) {
   "use strict";
 
-  var PALETTES = ["neutral", "warm", "forest", "ocean", "dusk", "graphite"];
+  var PALETTES = ["neutral"];
   var FONT_SIZES = [12, 13, 14, 15, 16, 18];
-  var DEFAULT_FONT_SIZE = 14;
+  var DEFAULT_FONT_SIZE = 13;
   var CACHE_KEY = "xgrass.app.hostSettings";
 
   var current = null;
@@ -67,7 +68,8 @@
     var input = raw && typeof raw === "object" ? raw : {};
     var locale = input.locale === "en" ? "en" : input.locale === "zh" ? "zh" : browserLocale();
     var theme = input.theme === "light" || input.theme === "dark" ? input.theme : "system";
-    var palette = PALETTES.indexOf(input.palette) !== -1 ? input.palette : "neutral";
+    // Palette presets are retired: legacy ids normalize to the single canvas.
+    var palette = "neutral";
     var size = Number(input.fontSize);
     var fontSize = FONT_SIZES.indexOf(size) !== -1 ? size : DEFAULT_FONT_SIZE;
     var scheme;
@@ -93,7 +95,7 @@
     var html = doc.documentElement;
     html.classList.toggle("dark", view.colorScheme === "dark");
     html.dataset.theme = view.colorScheme;
-    html.dataset.palette = view.palette;
+    html.removeAttribute("data-palette");
     html.style.colorScheme = view.colorScheme;
     html.style.setProperty("--app-font-size", view.fontSize + "px");
     html.lang = view.locale === "en" ? "en" : "zh-CN";
@@ -178,17 +180,22 @@
   }
 
   function connect(base) {
+    // The initial GET may finish after a newer settings frame.
+    var receivedFrame = false;
     if (root.fetch) {
       root.fetch(base + "/host/settings", { cache: "no-store" })
         .then(function (response) { return response.ok ? response.json() : null; })
-        .then(function (view) { if (view) apply(view, true); })
+        .then(function (view) { if (!receivedFrame && view) apply(view, true); })
         .catch(function () { /* the SSE stream delivers the snapshot when available */ });
     }
     if (typeof root.EventSource === "function") {
       source = new root.EventSource(base + "/host/settings/events");
       source.addEventListener("settings", function (event) {
         try {
-          apply(JSON.parse(event.data), true);
+          var view = JSON.parse(event.data);
+          if (!view || typeof view !== "object" || Array.isArray(view)) return;
+          receivedFrame = true;
+          apply(view, true);
         } catch (error) { /* ignore a malformed frame; keep the last snapshot */ }
       });
     }

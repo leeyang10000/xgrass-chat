@@ -3,7 +3,6 @@ package com.xgrass.chat.ui
 import androidx.compose.ui.graphics.Color
 import com.xgrass.chat.data.PaletteId
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -15,85 +14,47 @@ class ThemePaletteTest {
     }
 
     @Test
-    fun neutralLightMatchesWebCalibration() {
+    fun orcaLightMatchesWebTokens() {
         val colors = buildColors(false, PaletteId.Neutral)
         assertEquals(argb("#FFFFFF"), colors.bg)
-        assertEquals(argb("#0F1115"), colors.text)
-        assertEquals(argb("#4176E6"), colors.blue)
-        assertEquals(argb("#F1F3F5"), colors.bubble)
-        assertEquals(argb("#F5F6F8"), colors.codeBg)
+        assertEquals(argb("#0A0A0A"), colors.text)
+        assertEquals(argb("#0969DA"), colors.blue)
+        assertEquals(argb("#F0F0F0"), colors.bubble)
+        assertEquals(argb("#F6F6F6"), colors.codeBg)
+        assertEquals(argb("#171717"), colors.primary)
+        assertEquals(argb("#FAFAFA"), colors.primaryForeground)
+        assertEquals(argb("#E40014"), colors.red)
+        assertEquals(argb("#147638"), colors.green)
         assertEquals(argb("#07C160"), colors.brand)
     }
 
     @Test
-    fun neutralDarkMatchesWebCalibration() {
+    fun orcaDarkMatchesWebTokens() {
         val colors = buildColors(true, PaletteId.Neutral)
-        assertEquals(argb("#151517"), colors.bg)
-        assertEquals(argb("#F4F5F7"), colors.text)
-        assertEquals(argb("#7AAAFF"), colors.blue)
-        assertEquals(argb("#2A2B2F"), colors.bubble)
-        assertEquals(argb("#24262A"), colors.codeBg)
+        assertEquals(argb("#0A0A0A"), colors.bg)
+        assertEquals(argb("#F0F0F0"), colors.text)
+        assertEquals(argb("#4493F8"), colors.blue)
+        assertEquals(argb("#2C2C2C"), colors.bubble)
+        assertEquals(argb("#1E1E1E"), colors.codeBg)
+        assertEquals(argb("#E5E5E5"), colors.primary)
+        assertEquals(argb("#171717"), colors.primaryForeground)
+        assertEquals(argb("#FF6568"), colors.red)
+        assertEquals(argb("#450A0A"), colors.onDanger)
     }
 
     @Test
-    fun warmLightAccentUsesWarmBrownNotNeutralBlue() {
-        assertEquals("#8A5A2B", paletteTokens(false, PaletteId.Warm).blue)
-        assertEquals(argb("#8A5A2B"), buildColors(false, PaletteId.Warm).blue)
-        assertEquals("#E0B07A", paletteTokens(true, PaletteId.Warm).blue)
-        assertEquals(argb("#E0B07A"), buildColors(true, PaletteId.Warm).blue)
-    }
-
-    @Test
-    fun allTwelveCombinationsResolveDistinctSemanticPalettes() {
-        val signatures = HashSet<String>()
-        for (dark in listOf(false, true)) {
-            for (palette in PaletteId.entries) {
-                val t = paletteTokens(dark, palette)
-                val fields = listOf(
-                    t.bg, t.bgSoft, t.surface, t.surfaceStrong, t.text, t.secondary,
-                    t.tertiary, t.caption, t.border, t.borderStrong, t.hover, t.bubble,
-                    t.blue, t.blueStrong, t.blueSoft, t.blueBorder, t.green, t.amber,
-                    t.red, t.codeBg,
-                )
-                assertTrue("blank token in $dark/$palette", fields.all { it.isNotBlank() })
-                assertTrue("duplicate palette $dark/$palette", signatures.add(fields.joinToString("|")))
-                val colors = buildColors(dark, palette)
-                assertEquals(argb(t.bg), colors.bg)
-                assertEquals(argb(t.surface), colors.surface)
-                assertEquals(argb(t.text), colors.text)
-                assertEquals(argb(t.blue), colors.blue)
-                assertEquals(argb(t.bubble), colors.bubble)
-                assertEquals(argb(t.codeBg), colors.codeBg)
-                assertEquals(dark, colors.dark)
-            }
+    fun retiredPalettesResolveToTheSingleNeutralCanvas() {
+        val light = paletteTokens(false, PaletteId.Neutral)
+        val dark = paletteTokens(true, PaletteId.Neutral)
+        for (wire in listOf(null, "neutral", "warm", "forest", "ocean", "dusk", "graphite", "nope")) {
+            assertEquals(PaletteId.Neutral, PaletteId.fromWire(wire))
         }
-        assertEquals(12, signatures.size)
+        assertTrue(light.bg != dark.bg)
     }
 
     @Test
-    fun nonDefaultPalettesInheritUnoverriddenLightAndDarkBaseTokens() {
-        val lightBase = paletteTokens(false, PaletteId.Neutral)
-        val darkBase = paletteTokens(true, PaletteId.Neutral)
-        for (palette in listOf(PaletteId.Warm, PaletteId.Forest, PaletteId.Ocean, PaletteId.Dusk, PaletteId.Graphite)) {
-            val light = paletteTokens(false, palette)
-            assertEquals(lightBase.green, light.green)
-            assertEquals(lightBase.amber, light.amber)
-            assertEquals(lightBase.red, light.red)
-            assertEquals(lightBase.overlay, light.overlay)
-            assertNotEquals(lightBase.bg, light.bg)
-            val dark = paletteTokens(true, palette)
-            assertEquals(darkBase.green, dark.green)
-            assertEquals(darkBase.amber, dark.amber)
-            assertEquals(darkBase.red, dark.red)
-            assertEquals(darkBase.overlay, dark.overlay)
-            assertNotEquals(darkBase.bg, dark.bg)
-        }
-    }
-
-    @Test
-    fun allSixPalettesHaveBothThemesAndLegacyAliasesStayConsistent() {
-        assertTrue(PaletteId.entries.size >= 6)
-        val colors = buildColors(true, PaletteId.Graphite)
+    fun legacyAliasesStayConsistent() {
+        val colors = buildColors(true, PaletteId.Neutral)
         assertEquals(colors.secondary, colors.muted)
         assertEquals(colors.surface, colors.inputBg)
         assertEquals(colors.red, colors.danger)

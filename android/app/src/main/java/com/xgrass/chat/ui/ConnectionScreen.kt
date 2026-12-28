@@ -795,7 +795,7 @@ private fun AccountDevicesView(
                                     .fillMaxWidth()
                                     .heightIn(min = 56.dp)
                                     .padding(vertical = 3.dp)
-                                    .background(if (current) c.blueSoft.copy(alpha = 0.45f) else c.surface, RoundedCornerShape(UiRadius.md))
+                                    .background(if (current) c.blueSoft else c.surface, RoundedCornerShape(UiRadius.md))
                                     .border(UiRadius.hairline, if (current) c.blue.copy(alpha = 0.35f) else c.border, RoundedCornerShape(UiRadius.md))
                                     .clickable(enabled = !connecting && !busyConnecting) {
                                         container.connections.connectClaimedNode(key)
@@ -825,7 +825,7 @@ private fun AccountDevicesView(
                                             else -> "局域网"
                                         }
                                         Column(horizontalAlignment = Alignment.End) {
-                                            Text("已连接", color = c.brand, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                            Text("已连接", color = c.green, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                             Text(source, color = c.muted, fontSize = 11.sp)
                                         }
                                     }
@@ -1349,7 +1349,7 @@ private fun OtherConnectionsScreen(
                             Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 52.dp)
-                                .background(if (connected) c.blueSoft.copy(alpha = 0.45f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
+                                .background(if (connected) c.blueSoft else Color.Transparent, RoundedCornerShape(UiRadius.md))
                                 .border(UiRadius.hairline, if (connected) c.blue.copy(alpha = 0.35f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
                                 .clickable(enabled = !connecting) { container.connections.connectSavedManual(node) }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1360,7 +1360,7 @@ private fun OtherConnectionsScreen(
                                 Text(node.origin.substringAfter("://"), color = c.muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             when {
-                                connected -> Text("已连接", color = c.brand, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                connected -> Text("已连接", color = c.green, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 connecting -> Text(connection.connectingLabel ?: "连接中", color = c.blue, fontSize = 13.sp)
                                 else -> Text("连接", color = c.blue, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
                             }
@@ -1572,7 +1572,7 @@ private fun LanDeviceRow(
     val statusText: String
     val statusColor: Color
     when {
-        row.current -> { statusText = "已连接"; statusColor = c.brand }
+        row.current -> { statusText = "已连接"; statusColor = c.green }
         connectingLabel != null -> { statusText = connectingLabel; statusColor = c.blue }
         row.conflict -> { statusText = "身份冲突（同一软件号出现在其他主机）"; statusColor = c.danger }
         binding?.needsReentry == true -> { statusText = "需重新输入 API Key"; statusColor = c.warn }
@@ -1587,7 +1587,7 @@ private fun LanDeviceRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 54.dp)
-            .background(if (row.current) c.blueSoft.copy(alpha = 0.45f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
+            .background(if (row.current) c.blueSoft else Color.Transparent, RoundedCornerShape(UiRadius.md))
             .border(UiRadius.hairline, if (row.current) c.blue.copy(alpha = 0.35f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
             .clickable(enabled = connectingLabel == null && !row.conflict, role = Role.Button) { onClick() }
             .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
@@ -1603,7 +1603,7 @@ private fun LanDeviceRow(
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (row.current) {
-                Box(Modifier.padding(end = 5.dp).background(c.brand, RoundedCornerShape(4.dp)).padding(4.dp))
+                Box(Modifier.padding(end = 5.dp).background(c.green, RoundedCornerShape(4.dp)).padding(4.dp))
             }
             Text(statusText, color = statusColor, style = MaterialTheme.typography.bodySmall, modifier = Modifier.widthIn(max = 116.dp))
         }

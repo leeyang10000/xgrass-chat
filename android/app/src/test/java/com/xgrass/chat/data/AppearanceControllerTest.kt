@@ -52,15 +52,23 @@ class AppearanceControllerTest {
 
         val state = controller.state.value
         assertEquals("dark", state.theme)
-        assertEquals(PaletteId.Forest, state.palette)
+        assertEquals(PaletteId.Neutral, state.palette)
         assertEquals("en", state.locale)
         assertEquals(18, state.fontSize)
         assertEquals("dark", store.getPref(AppearanceController.PREF_THEME, ""))
-        assertEquals("forest", store.getPref(AppearanceController.PREF_PALETTE, ""))
+        assertEquals("neutral", store.getPref(AppearanceController.PREF_PALETTE, ""))
         assertEquals("en", store.getPref(AppearanceController.PREF_LOCALE, ""))
         assertEquals("18", store.getPref(AppearanceController.PREF_FONT_SIZE, ""))
         assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun newFontDefaultPreservesStoredSize() {
+        val store = MemorySecureStore()
+        assertEquals(13, AppearanceController(store).state.value.fontSize)
+        store.setPref(AppearanceController.PREF_FONT_SIZE, "14")
+        assertEquals(14, AppearanceController(store).state.value.fontSize)
     }
 
     @Test
@@ -78,7 +86,7 @@ class AppearanceControllerTest {
         connect("h_third")
 
         assertEquals("dark", controller.state.value.theme)
-        assertEquals(PaletteId.Ocean, controller.state.value.palette)
+        assertEquals(PaletteId.Neutral, controller.state.value.palette)
         assertEquals("en", controller.state.value.locale)
         assertEquals(16, controller.state.value.fontSize)
         assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))

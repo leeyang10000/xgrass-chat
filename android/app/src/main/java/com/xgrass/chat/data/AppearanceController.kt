@@ -37,7 +37,7 @@ class AppearanceController(
             "fontSize" -> PREF_FONT_SIZE
             else -> return null
         }
-        store.setPref(prefKey, value.toString())
+        store.setPref(prefKey, if (prefKey == PREF_PALETTE) PaletteId.Neutral.wire else value.toString())
         _state.value = loadLocal()
         return null
     }

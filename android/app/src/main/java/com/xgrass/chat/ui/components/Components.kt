@@ -231,8 +231,8 @@ fun MarkdownText(
     val activeRenderer = renderer ?: rememberMarkwon()
     val colors = LocalXColors.current
     val textColor = if (compact) colors.secondary else colors.text
-    val spSize = (if (compact) 13f else 16f) * chatFontScale()
-    val lineRatio = if (compact) 1.4f else 1.5f
+    val spSize = (if (compact) 13f else UiMetrics.chatTextSize) * chatFontScale()
+    val lineRatio = if (compact) 1.4f else UiMetrics.chatLineRatio
     val version = activeRenderer.version.intValue
     val initialKey = "${activeRenderer.styleKey}|$spSize|$selectable|$version|$text"
     var rendered by remember(activeRenderer) { mutableStateOf<CharSequence?>(MarkdownRenderCache.get(initialKey)) }

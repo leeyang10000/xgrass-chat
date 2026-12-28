@@ -18,7 +18,7 @@
 }
 
 .row[data-state="running"] {
-  color: var(--deep-dive);
+  color: var(--chat-link);
 }
 
 .row[data-state="error"] {

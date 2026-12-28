@@ -13,7 +13,6 @@ import { SettingRow } from '../../design/components/SettingRow';
 import { TopBar, SectionHeader } from '../../design/components/TopBar';
 import { useI18n } from '../../design/i18n';
 import { useAppTheme } from '../../design/ThemeProvider';
-import { PALETTE_LABELS } from '../../design/tokens';
 import { IconName } from '../../design/icons';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Settings'>;
@@ -48,7 +47,7 @@ export function SettingsScreen({ navigation }: Props) {
   const services = useServices();
   const session = useCurrentSession();
   const chat = useStore(services.chat.store);
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const { colors, preference } = useAppTheme();
   const insets = useSafeAreaInsets();
   const connection = useStore(services.connection.connection);
@@ -64,8 +63,6 @@ export function SettingsScreen({ navigation }: Props) {
       : preference.mode === 'light'
         ? t('appearance.themeLight')
         : t('appearance.themeDark');
-  const appearanceValue = `${themeLabel} · ${PALETTE_LABELS[preference.palette][locale]}`;
-
   const nodeHintValue = (entry: DirectoryEntry): string => {
     if (!session) return t('settings.noNode');
     switch (entry.key) {
@@ -170,7 +167,7 @@ export function SettingsScreen({ navigation }: Props) {
               title={t(entry.titleKey)}
               value={
                 entry.key === 'Appearance'
-                  ? appearanceValue
+                  ? themeLabel
                   : entry.key === 'Auth'
                     ? t('settings.authHint')
                     : t('settings.notificationsHint')

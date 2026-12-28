@@ -195,17 +195,16 @@ struct ChatComposerView: View {
                 if showExpand { expandButton }
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 8)
+        .padding(6)
         .xSurface(c, radius: radius, strong: true)
-        .shadow(color: Color.black.opacity(c.dark ? 0.22 : 0.07), radius: 10, y: 3)
+        .shadow(color: Color.black.opacity(c.dark ? 0 : 0.04), radius: 2, y: 1)
         .padding(.horizontal, UiMetrics.composerInset)
     }
 
     private var composerField: some View {
         ComposerField(text: draftBinding, lineCount: $lineCount,
                       expanded: expanded, placeholder: "发消息…",
-                      fontSize: UiMetrics.composerTextSize * scale,
+                      fontSize: UiMetrics.chatTextSize * scale,
                       textColor: UIColor(c.text), placeholderColor: UIColor(c.tertiary))
             .frame(maxWidth: .infinity)
     }
@@ -329,19 +328,19 @@ struct ChatComposerView: View {
     private var primaryAction: some View {
         if voice.recording {
             Button { voice.stop() } label: {
-                actionCircle(systemName: "stop.fill", fill: c.red, accessibility: "停止语音输入")
+                actionCircle(systemName: "stop.fill", fill: c.red, icon: c.onDanger, accessibility: "停止语音输入")
             }.buttonStyle(.plain)
         } else {
             switch action {
             case .stop:
                 Button { chat.abort() } label: {
-                    actionCircle(systemName: "stop.fill", fill: c.red, accessibility: "停止")
+                    actionCircle(systemName: "stop.fill", fill: c.red, icon: c.onDanger, accessibility: "停止")
                 }.buttonStyle(.plain)
             case .voice:
                 Button {
                     voice.toggle(locale: locale) { text in chat.updateDraft(text) }
                 } label: {
-                    actionCircle(systemName: "waveform", fill: c.blue,
+                    actionCircle(systemName: "waveform", fill: c.primary, icon: c.primaryForeground,
                                  font: .system(size: 16, weight: .medium), accessibility: "语音输入")
                 }.buttonStyle(.plain)
             case .send:
@@ -353,8 +352,8 @@ struct ChatComposerView: View {
                         dismissKeyboard()
                     }
                 } label: {
-                    actionCircle(systemName: "arrow.up", fill: enabled ? c.blue : c.surfaceStrong,
-                                 icon: enabled ? (c.dark ? c.bg : .white) : c.caption, accessibility: label)
+                    actionCircle(systemName: "arrow.up", fill: enabled ? c.primary : c.surfaceStrong,
+                                 icon: enabled ? c.primaryForeground : c.caption, accessibility: label)
                 }
                 .buttonStyle(.plain)
                 .disabled(!enabled)
@@ -362,11 +361,11 @@ struct ChatComposerView: View {
         }
     }
 
-    private func actionCircle(systemName: String, fill: Color, icon: Color? = nil,
+    private func actionCircle(systemName: String, fill: Color, icon: Color,
                               font: Font = .system(size: 16, weight: .bold), accessibility: String) -> some View {
         Image(systemName: systemName)
             .font(font)
-            .foregroundStyle(icon ?? (c.dark ? c.bg : .white))
+            .foregroundStyle(icon)
             .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
             .background(fill, in: Circle())
             .frame(width: UiMetrics.touchTarget, height: UiMetrics.composerFieldMinHeight)

@@ -52,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
@@ -109,7 +108,7 @@ fun ChatComposer(
     val imeHeight = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val available = windowHeight - imeHeight - 160.dp -
         (if (chat.draftAttachments.isEmpty()) 0.dp else 74.dp) - (if (chat.planModeActive) 54.dp else 0.dp)
-    val fieldStyle = XType.base(UiMetrics.composerTextSize * chatFontScale(), 1.4f).copy(color = c.text)
+    val fieldStyle = XType.chatBody(chatFontScale()).copy(color = c.text)
     val lineHeight = with(density) { fieldStyle.lineHeight.toDp() }
     val maxLines = UiMetrics.composerMaxLines(available.value, lineHeight.value)
     val expandedHeight = minOf(if (windowHeight < 500.dp) 180.dp else 248.dp, available.coerceAtLeast(96.dp))
@@ -143,10 +142,10 @@ fun ChatComposer(
             }
         }
         Column(
-            Modifier.fillMaxWidth().shadow(4.dp, panelShape, clip = false)
+            Modifier.fillMaxWidth().shadow(if (c.dark) 0.dp else 1.dp, panelShape, clip = false)
                 .background(c.surface, panelShape)
-                .border(UiRadius.hairline, if (inputFocused) c.blueBorder else c.borderStrong, panelShape)
-                .padding(horizontal = 6.dp, vertical = 8.dp),
+                .border(1.dp, if (inputFocused) c.ring else c.borderStrong, panelShape)
+                .padding(UiMetrics.composerInnerPadding.dp),
         ) {
             if (chat.draftAttachments.isNotEmpty()) {
                 Row(
@@ -185,7 +184,7 @@ fun ChatComposer(
                         .semantics { contentDescription = placeholder }
                         .onFocusChanged { inputFocused = it.isFocused },
                     textStyle = fieldStyle,
-                    cursorBrush = SolidColor(c.blue),
+                    cursorBrush = SolidColor(c.primary),
                     maxLines = if (expanded) Int.MAX_VALUE else maxLines,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                     onTextLayout = { lineCount = it.lineCount },
@@ -301,9 +300,13 @@ private fun ComposerPrimaryAction(
     val fill = when {
         !enabled -> c.surfaceStrong
         action == ComposerAction.Stop -> c.red
-        else -> c.blue
+        else -> c.primary
     }
-    val tint = if (!enabled) c.caption else if (c.dark) c.bg else Color.White
+    val tint = when {
+        !enabled -> c.caption
+        action == ComposerAction.Stop -> c.onDanger
+        else -> c.primaryForeground
+    }
     Box(
         Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },

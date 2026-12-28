@@ -33,7 +33,7 @@ struct XButton: View {
     private var background: Color {
         guard enabled else { return c.surfaceStrong }
         switch kind {
-        case .primary: return c.blue
+        case .primary: return c.primary
         case .secondary: return .clear
         case .danger: return c.red.opacity(0.12)
         }
@@ -41,7 +41,7 @@ struct XButton: View {
     private var foreground: Color {
         guard enabled else { return c.caption }
         switch kind {
-        case .primary: return c.dark ? c.bg : .white
+        case .primary: return c.primaryForeground
         case .secondary: return c.text
         case .danger: return c.red
         }
@@ -157,6 +157,7 @@ struct XTextField: View {
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @State private var reveal = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         HStack(spacing: 6) {
@@ -171,6 +172,7 @@ struct XTextField: View {
             }
             .font(.system(size: 14 * scale))
             .foregroundStyle(c.text)
+            .focused($focused)
             .keyboardType(keyboard)
             .textInputAutocapitalization(autocapitalization)
             .autocorrectionDisabled()
@@ -190,7 +192,8 @@ struct XTextField: View {
         .frame(minHeight: 46)
         .background(c.bgSoft)
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
+            .stroke(focused && enabled ? c.ring : c.borderStrong, lineWidth: focused && enabled ? 1 : 0.5))
     }
 }
 
@@ -327,7 +330,7 @@ struct XToggleRow: View {
         XSettingRow(title: title, subtitle: subtitle) {
             Toggle("", isOn: isOn)
                 .labelsHidden()
-                .tint(c.blue)
+                .tint(c.primary)
                 .disabled(!enabled)
         }
     }
@@ -351,13 +354,16 @@ struct XSelectRow: View {
                         Button { if enabled && !selected { onSelect(item.0) } } label: {
                             Text(item.1)
                                 .font(.system(size: 13 * scale, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? c.blue : c.secondary)
+                                .foregroundStyle(selected ? c.text : c.secondary)
                                 .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(selected ? c.blueSoft : c.bgSoft)
+                                .background(selected ? c.surfaceStrong : c.bgSoft)
                                 .clipShape(Capsule())
-                                .overlay(Capsule().stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
+                                .overlay(Capsule().stroke(selected ? c.ring : c.border, lineWidth: 0.5))
+                                .frame(minWidth: UiMetrics.touchTarget, minHeight: UiMetrics.touchTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                         .disabled(!enabled)
                         .opacity(enabled ? 1 : 0.5)
                     }

@@ -12,59 +12,74 @@ or generated tokens. Host appearance is the only source of truth.
 ## Host tokens (required)
 
 Every app UI must follow the live host snapshot and keep following it while
-open. Do not read `prefers-color-scheme` alone. Do not freeze theme, palette,
-font size, or locale at first paint.
+open. Do not read `prefers-color-scheme` alone. Do not freeze theme, font size,
+or locale at first paint.
 
 1. `GET .../host/settings`, then `EventSource` on `.../host/settings/events`.
-2. Apply `theme` / `colorScheme`, `palette`, `fontSize`, and `locale` on every
+2. Apply `theme` / `colorScheme`, `fontSize`, and `locale` on every
    `settings` frame. When `theme` is `system`, also listen to
    `prefers-color-scheme`.
+   The `palette` field remains in the wire snapshot for installed third-party
+   apps, is retired, and is always `"neutral"`. Do not add palette UI and do
+   not write `data-palette`.
 3. Style with the host canvas tokens from `ui/src/styles.css` (copied into
    built-in `theme.css`): `--bg`, `--bg-soft`, `--surface`, `--surface-strong`,
    `--text`, `--secondary`, `--tertiary`, `--caption`, `--border`,
-   `--border-strong`, `--hover`, `--blue` (accent), `--blue-soft`,
-   `--blue-border`, `--green`, `--red`, `--amber`, `--code-bg`, `--card-shadow`,
-   `--focus-ring`, `--sans`, `--mono`. Switch with `html.dark` and
-   `html[data-palette="warm|forest|ocean|dusk|graphite"]`. `neutral` has no
-   palette attribute.
+   `--border-strong`, `--hover`, `--primary`, `--primary-foreground`,
+   `--blue` (links, selection, unread), `--blue-soft`, `--blue-border`,
+   `--green`, `--red`, `--amber`, `--code-bg`, `--card-shadow`,
+   `--focus-ring`, `--sans`, `--mono`. Switch light/dark only with `html.dark`
+   (no palette attributes; the Orca light/dark canvas is the only scheme).
 4. Use `var(--token)` in component CSS. No raw hex in app styles. Charts, SVG
    strokes, empty states, and error banners must follow the same tokens.
 5. Re-render zh/en copy when `locale` changes.
 
 Reference: built-in `theme.css` + `theme.js`. Edit `knowledge` then run
-`node scripts/sync-builtin-theme.mjs`. Third-party apps may copy those two
-files.
+`node scripts/sync-builtin-theme.mjs`. The script also copies the bundled Geist
+font and its OFL from `ui/src/assets/fonts/` into every app's `ui/` directory.
+Third-party apps copying the theme should include both local font files or
+remove the `@font-face` declaration to use the system fallback.
 
 ## Visual language (match the host canvas)
 
-xgrass is a quiet desktop product, not a marketing landing page and not a
-generic admin CRUD skin.
+xgrass uses the Orca 1.4 default light/dark visual language on its own layout:
+a quiet desktop product, not a marketing landing page and not a generic admin
+CRUD skin. Monochrome chrome carries the interface; saturated colour is
+reserved for state (links, unread, success, warning, error, diffs).
 
-- **Surfaces:** page `--bg`; cards/lists `--surface`; toolbars a light
+- **Surfaces:** page `--bg`; cards/lists `--surface`; raised/selected controls
+  `--surface-strong` / `--hover`. Toolbars a light
   `--bg-soft` wash (`color-mix(in srgb, var(--bg-soft) 45%, transparent)`).
-- **Lines:** hairline `0.5px solid var(--border)` (controls use
-  `--border-strong`). Do not use 1–2px chrome borders.
-- **Radii:** 7–10px on buttons, inputs, tabs, list rows; 10–12px on cards;
-  16–18px (`--radius`) only on large empty-state marks or dialogs; pills
-  `999px` for chips and status.
-- **Shadow:** `--card-shadow` only on hover/focus-within of a raised card.
-  Selection uses background + border, never colour alone, never a heavy drop
-  shadow.
-- **Type:** host `--sans` / `--mono`. Body size tracks host `fontSize`
-  (host 14px → ~13px app body). Title weight 600–650. No Google Fonts, no
-  remote webfonts, no CDN scripts or images.
+- **Lines:** hairline `0.5px solid var(--border)` on chrome; `1px` on controls
+  and inputs (`--border` / `--border-strong`). Do not use 1–2px chrome borders.
+- **Radii:** `--r-sm: 6px`, `--r-md: 8px`, `--r-lg: 10px` (`--radius: 10px`);
+  buttons, inputs, tabs, list rows 8px; cards and code blocks 10px; setting
+  groups 12px; pills `999px` for chips and status; checkboxes/inline code 4px.
+- **Shadow:** `--card-shadow` is `none` by default; only hover/focus-within
+  uses `0 1px 2px rgb(0 0 0 / 0.04)`. Floating menus use `--menu-shadow` at
+  radius 12px with 6px padding; dialogs use `--dialog-shadow`. Selection uses
+  background + inset hairline, never colour alone, never a heavy drop shadow.
+- **Type:** host `--sans` (locally bundled Geist for chrome; system UI for
+  chat body) and `--mono`. Body size follows host `fontSize` (host default 13px
+  renders at 13px app body; `--fs-sm` steps chrome down 1px). Title weight
+  600; body 400; strong emphasis 700. No Google Fonts, no remote webfonts, no
+  CDN scripts or images.
 - **Controls:** compact 28px height on pointer; 44px min on coarse pointer
-  and ≤640px. 110ms ease colour/background transitions. `cursor: pointer` on
-  every clickable control. Visible `:focus-visible` via `--focus-ring`.
-- **Primary action:** `--blue` fill, `--on-accent` (or white-equivalent token)
-  label. Selected segmented controls and list rows: `--blue-soft` +
-  `--blue-border`.
+  and ≤640px. 150ms ease colour/background transitions (`prefers-reduced-motion`
+  collapses to ~0ms). `cursor: pointer` on every clickable control. Visible
+  `:focus-visible` via `--focus-ring` (neutral 3px ring + `--ring`).
+- **Primary action:** `--primary` fill (near-black in light, near-white in
+  dark) with `--primary-foreground` label. Links, selection, and unread use
+  `--blue`. Danger solid buttons use `--red` with `--on-danger` text. Selected
+  segmented controls and list rows: text mixed into the current surface
+  (`color-mix(in srgb, var(--text) 14%, var(--surface))`, dark 20%) or
+  `--blue-soft` + `--blue-border` for link-like selection.
 - **Icons:** inline SVG (currentColor), not emoji, not icon fonts. Icon-only
   buttons need an accessible name.
 - **Empty states:** centred icon mark + title + one-line hint. No dashed
   placeholder boxes.
 - **Tabs:** match host AppPane tabs — no boxed chrome, hover `--hover`,
-  selected `--bg-soft` with inset `0.5px` hairline. Do not use a thick
+  selected text-mix surface with inset `0.5px` hairline. Do not use a thick
   underline as the only selected cue.
 - **Density:** internal tool (`--density` 7–8 if you run `--design-system`).
   Exclude blur-heavy, glass, neon, and “AI purple” styles.
@@ -95,8 +110,9 @@ only; emit plain CSS against host tokens.
 ## Hard no
 
 - Public CDNs, webfonts, remote scripts, remote images
-- Parallel theme systems or hard-coded hex in component CSS
+- Parallel theme systems, palette presets, `data-palette`, or hard-coded hex
+  in component CSS
 - `prefers-color-scheme` as the only dark-mode source
 - Disabling zoom, hover-only actions, missing focus rings
-- Mixing a generated landing-page style (glass, aurora, clay, brutalism)
-  into the host canvas
+- Mixing a generated landing-page style (glass, aurora, clay, brutalism) into
+  the host canvas

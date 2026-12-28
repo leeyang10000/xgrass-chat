@@ -397,19 +397,19 @@ fun XDialogActionButton(
     val bg = when {
         !enabled -> c.surfaceStrong
         danger -> c.red.copy(alpha = 0.12f)
-        primary -> c.blue
+        primary -> c.primary
         else -> Color.Transparent
     }
     val fg = when {
         !enabled -> c.caption
         danger -> c.red
-        primary -> if (c.dark) c.bg else Color.White
+        primary -> c.primaryForeground
         else -> c.secondary
     }
     val shape = RoundedCornerShape(UiRadius.sm)
     Box(
         modifier
-            .heightIn(min = 44.dp)
+            .heightIn(min = UiMetrics.touchTarget.dp)
             .clip(shape)
             .background(bg, shape)
             .then(if (!primary && !danger) Modifier.border(UiRadius.hairline, c.borderStrong, shape) else Modifier)

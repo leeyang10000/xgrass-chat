@@ -212,7 +212,7 @@ pub struct Settings {
     pub permission: Option<String>,
     /// Appearance preference: `light`, `dark` or `system`.
     pub theme: Option<String>,
-    /// Palette id (`neutral`, `warm`, `forest`, `ocean`, `dusk`, `graphite`).
+    /// Legacy palette column. Retired: the wire value is always `neutral`.
     pub palette: Option<String>,
     /// Interface language: `zh` or `en`.
     pub locale: Option<String>,
@@ -324,7 +324,7 @@ impl Settings {
             }),
         );
         merge_field(&mut self.theme, patch.theme);
-        merge_field(&mut self.palette, patch.palette);
+        self.palette = Some("neutral".into());
         merge_field(&mut self.locale, patch.locale);
         if let Some(value) = nonempty(&patch.busy_send) {
             if matches!(value.as_str(), "queue" | "now") {
@@ -613,13 +613,13 @@ impl Settings {
             .unwrap_or(DEFAULT_SCREENSHOT_SHORTCUT)
     }
 
-    /// The effective transcript font size, defaulting to 14 px.
+    /// The effective transcript font size, defaulting to 13 px.
     pub fn font_size_px(&self) -> u32 {
         self.font_size
             .as_deref()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|size| matches!(size, 12 | 13 | 14 | 15 | 16 | 18))
-            .unwrap_or(14)
+            .unwrap_or(13)
     }
 
     /// The effective work-details presentation, defaulting to `detailed`.
@@ -1199,7 +1199,7 @@ mod tests {
         assert_eq!(reloaded.providers.len(), 1);
         assert!(reloaded.providers[0].has_api_key());
         assert_eq!(reloaded.theme.as_deref(), Some("dark"));
-        assert_eq!(reloaded.palette.as_deref(), Some("forest"));
+        assert_eq!(reloaded.palette.as_deref(), Some("neutral"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1386,7 +1386,7 @@ mod tests {
     fn busy_send_and_font_size_merge_with_valid_values() {
         let mut settings = Settings::default();
         assert_eq!(settings.busy_send_name(), "queue");
-        assert_eq!(settings.font_size_px(), 14);
+        assert_eq!(settings.font_size_px(), 13);
 
         settings.merge(Settings {
             busy_send: Some("now".into()),

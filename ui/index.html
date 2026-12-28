@@ -7,7 +7,7 @@
     <title>Xgrass Chat</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#07C160" />
+    <meta name="theme-color" content="#ffffff" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Xgrass" />
@@ -25,8 +25,9 @@
               window.matchMedia("(prefers-color-scheme: dark)").matches);
           document.documentElement.classList.toggle("dark", dark);
           document.documentElement.style.colorScheme = dark ? "dark" : "light";
-          document.documentElement.dataset.palette =
-            localStorage.getItem("xgrass.palette") || "neutral";
+          document.documentElement.removeAttribute("data-palette");
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.content = dark ? "#0a0a0a" : "#ffffff";
         } catch (error) {}
       })();
     </script>
@@ -34,8 +35,8 @@
       /* First-paint splash. Self-contained: styles.css may not be loaded yet. */
       .xg-splash {
         --xg-splash-bg: #ffffff;
-        --xg-splash-fg: #0f1115;
-        --xg-splash-muted: #61666b;
+        --xg-splash-fg: #0a0a0a;
+        --xg-splash-muted: #696969;
         --xg-splash-ring: rgb(0 0 0 / 10%);
         position: fixed;
         inset: 0;
@@ -45,13 +46,13 @@
         background: var(--xg-splash-bg);
         color: var(--xg-splash-fg);
         pointer-events: none;
-        font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
+        font-family: "Geist", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
           "PingFang SC", system-ui, -apple-system, sans-serif;
       }
       html.dark .xg-splash {
-        --xg-splash-bg: #151517;
-        --xg-splash-fg: #f9fafb;
-        --xg-splash-muted: #adb2b8;
+        --xg-splash-bg: #0a0a0a;
+        --xg-splash-fg: #f0f0f0;
+        --xg-splash-muted: #acacac;
         --xg-splash-ring: rgb(255 255 255 / 12%);
       }
       .xg-splash-card {

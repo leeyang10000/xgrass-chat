@@ -6,7 +6,7 @@
   min-width: 0;
   overflow-wrap: anywhere;
   font: var(--dsw-font-markdown-base);
-  color: var(--dsw-alias-label-primary);
+  color: var(--chat-foreground);
   /* Stacked rows of an image paragraph sit twice the half gap apart; the paragraph gap is the
      distance between blocks that the image rules below preserve. */
   --dsl-markdown-image-half-gap: 8px;
@@ -15,6 +15,11 @@
 
 .markdown strong {
   font-weight: 600;
+}
+
+:global(.assistant-content) .markdown strong:not(:where(h1, h2, h3, h4, h5, h6, a) *) {
+  color: var(--chat-foreground-strong);
+  font-weight: 700;
 }
 
 .markdown h1 {
@@ -63,14 +68,13 @@
 
 .markdown a,
 .markdown .fileLink {
-  /* deepsuite markdown.css uses brand-text (blue in newDesign); this sheet
-     keeps design-platform brand-text as near-black, so links use the
-     dedicated link alias instead. */
   color: var(--dsw-alias-link);
   font-weight: 500;
   transition: box-shadow var(--ds-transition-duration) var(--ds-ease-in-out);
   position: relative;
-  text-decoration: none;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--dsw-alias-link) 40%, transparent);
+  text-underline-offset: 4px;
   /* Transparent hit-area padding; literal zero-alpha only (no painted color). */
   border-left: 3px solid rgb(255 255 255 / 0);
   border-right: 3px solid rgb(255 255 255 / 0);
@@ -82,15 +86,13 @@
 
 .markdown a:focus {
   outline: none;
-  text-decoration: underline dotted var(--dsw-alias-link);
-  text-underline-offset: 3px;
+  text-decoration-color: var(--dsw-alias-link);
 }
 
 @media (hover: hover) {
   .markdown a:hover {
     outline: none;
-    text-decoration: underline dotted var(--dsw-alias-link);
-    text-underline-offset: 3px;
+    text-decoration-color: var(--dsw-alias-link);
   }
 }
 
@@ -180,11 +182,11 @@
   box-sizing: border-box;
   font: var(--dsw-font-markdown-code);
   font-family: var(--ds-font-family-code);
-  font-size: 0.875em !important;
+  font-size: 0.9em !important;
   background-color: var(--dsw-alias-markdown-inline-code);
-  border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: var(--dsw-radius-sm);
-  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--text) 9%, transparent);
+  border-radius: 4px;
+  padding: 1px 4px;
 }
 
 .markdown :where(h1, h2, h3, h4, h5, h6) code {
@@ -333,7 +335,9 @@
   font: inherit;
   font-weight: 500;
   color: var(--dsw-alias-link);
-  text-decoration: none;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--dsw-alias-link) 40%, transparent);
+  text-underline-offset: 4px;
   cursor: pointer;
 }
 
@@ -344,15 +348,13 @@
 
 .fileMention:focus {
   outline: none;
-  text-decoration: underline dotted var(--dsw-alias-link);
-  text-underline-offset: 3px;
+  text-decoration-color: var(--dsw-alias-link);
 }
 
 @media (hover: hover) {
   .fileMention:hover {
     outline: none;
-    text-decoration: underline dotted var(--dsw-alias-link);
-    text-underline-offset: 3px;
+    text-decoration-color: var(--dsw-alias-link);
   }
 }
 
@@ -420,9 +422,9 @@
   display: inline;
   font: inherit;
   font-family: var(--ds-font-family-code);
-  font-size: 1em !important;
-  border-radius: var(--dsw-radius-xs);
-  padding: 0 3px;
+  font-size: 0.9em !important;
+  border-radius: 4px;
+  padding: 1px 4px;
   box-decoration-break: clone;
 }
 

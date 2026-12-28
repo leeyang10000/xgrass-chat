@@ -387,7 +387,7 @@ test("static shell follows the host theme contract", () => {
   assert.ok(css.includes("prefers-reduced-motion"));
   assert.ok(css.includes("0.5px solid var(--border"));
   assert.ok(css.includes("var(--focus-ring)"));
-  assert.ok(css.includes("110ms"));
+  assert.ok(css.includes("--tk-ease: 150ms ease"));
   assert.ok(css.includes("(pointer: coarse)"));
   assert.ok(!/@import|url\(/.test(css), "no remote fonts or images");
   const app = read("./app.js");

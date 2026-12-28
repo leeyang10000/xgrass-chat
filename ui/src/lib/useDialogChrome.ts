@@ -1,4 +1,35 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+
+/** Portaled dialogs share .app with the titlebar, so Tab must stay inside the active layer. */
+export function useDialogFocus(open: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!open || !dialog) return;
+    const previous = document.activeElement;
+    const controls = () =>
+      Array.from(dialog.querySelectorAll<HTMLElement>(
+        'button, input, select, textarea, a[href], [tabindex], [contenteditable="true"]',
+      )).filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+    if (!dialog.contains(previous)) controls()[0]?.focus({ preventScroll: true });
+    const keepFocus = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target.closest('[aria-modal="true"]') !== dialog) return;
+      const items = controls();
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.target !== (event.shiftKey ? first : last)) return;
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    };
+    dialog.addEventListener("keydown", keepFocus);
+    return () => {
+      dialog.removeEventListener("keydown", keepFocus);
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [open]);
+  return ref;
+}
 
 type SavedDragNode = {
   node: HTMLElement;

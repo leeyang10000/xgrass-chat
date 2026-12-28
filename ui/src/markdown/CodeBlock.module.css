@@ -4,8 +4,6 @@
 .block {
   --dsl-code-block-banner-background-color: var(--dsw-alias-markdown-code-block-banner);
   --dsl-code-block-border-radius: var(--dsw-radius-lg);
-  /* Local 11/18 instead of the shared --dsw-font-xs-13: the banner scales
-     with the markdown 0.875 ladder without shrinking every other xs-13 use. */
   --dsl-code-block-banner-font: 11px/18px var(--dsw-font-family);
   --dsl-code-block-content-font: var(--dsw-font-markdown-code-block);
   --dsl-code-block-background: var(--dsw-alias-markdown-code-block);
@@ -14,6 +12,7 @@
   margin: 16px 0;
   color: var(--dsw-alias-label-primary);
   background: var(--dsl-code-block-background);
+  border: 1px solid var(--chat-code-border, var(--dsw-alias-border-l1));
   border-radius: var(--dsl-code-block-border-radius);
 }
 
@@ -33,13 +32,14 @@
 
 .banner {
   background: var(--dsl-code-block-banner-background-color);
-  padding: 9px 14px;
+  padding: 2px 12px;
+  min-height: 30px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
   font: var(--dsl-code-block-banner-font);
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
   border-top-left-radius: var(--dsl-code-block-border-radius);
   border-top-right-radius: var(--dsl-code-block-border-radius);
 }
@@ -63,18 +63,29 @@
 }
 
 .copyButton {
-  background-color: rgb(255 255 255 / 0);
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  background-color: transparent;
   border: none;
+  border-radius: 6px;
   padding: 0;
   margin: 0;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   font: inherit;
-  transition: color 100ms ease;
+  transition: color 150ms ease, background-color 150ms ease;
 }
 
 .copyButton:hover {
+  background: var(--hover);
   color: var(--dsw-alias-label-primary);
+}
+
+.copyButton:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 /* Consumers may turn the stable content node into a viewport without changing
@@ -91,7 +102,7 @@
   position: relative;
   overflow: hidden;
   font: var(--dsl-code-block-content-font);
-  max-height: calc(16px + 4 * 1.58em);
+  max-height: calc(20px + 4 * 1.625em);
   border-bottom-left-radius: var(--dsl-code-block-border-radius);
   border-bottom-right-radius: var(--dsl-code-block-border-radius);
 }
@@ -101,7 +112,7 @@
   position: absolute;
   left: 0;
   right: 0;
-  top: calc(16px + 2 * 1.58em);
+  top: calc(16px + 2 * 1.625em);
   bottom: 0;
   pointer-events: none;
   background: linear-gradient(
@@ -117,7 +128,7 @@
 
 .block :where(pre) {
   font: var(--dsl-code-block-content-font);
-  padding: 16px;
+  padding: 12px;
   margin: 0 !important;
   overflow-x: auto;
   white-space: pre-wrap;

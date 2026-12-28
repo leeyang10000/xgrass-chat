@@ -594,25 +594,22 @@ enum ThemeMode: String, Codable, CaseIterable, Sendable {
     var label: String { switch self { case .system: return "跟随系统"; case .light: return "浅色"; case .dark: return "深色" } }
 }
 
-enum PaletteId: String, Codable, CaseIterable, Sendable {
-    case neutral, warm, forest, ocean, dusk, graphite
-    var labelZh: String {
-        switch self {
-        case .neutral: return "中性"
-        case .warm: return "暖纸"
-        case .forest: return "森林"
-        case .ocean: return "海洋"
-        case .dusk: return "暮色"
-        case .graphite: return "石墨"
-        }
+enum PaletteId: String, Codable, Sendable {
+    case neutral
+
+    init(from decoder: Decoder) throws {
+        self = Self.fromWire(try decoder.singleValueContainer().decode(String.self))
     }
+
+    /// Palette presets are retired: every stored or wire id resolves to Neutral.
+    static func fromWire(_ value: String?) -> PaletteId { .neutral }
 }
 
 enum AppearanceDefaults {
     static let theme = ThemeMode.system
     static let palette = PaletteId.neutral
     static let locale = "zh"
-    static let fontSize = 14
+    static let fontSize = 13
     static let busySend = "queue"
     static let afterDispatch = "wait"
     static let multiTask = "parallel"

@@ -1,4 +1,5 @@
 import { createRoot } from "react-dom/client";
+import "./fonts.css";
 import "./screenshot.css";
 import { LocaleProvider } from "./lib/locale";
 import { ScreenshotOverlay } from "./components/screenshot-overlay";

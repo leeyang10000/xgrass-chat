@@ -631,16 +631,12 @@ data class NodeConnection(
 
 enum class ThemeMode(val wire: String) { System("system"), Light("light"), Dark("dark") }
 
-enum class PaletteId(val wire: String, val labelZh: String) {
-    Neutral("neutral", "中性"),
-    Warm("warm", "暖纸"),
-    Forest("forest", "森林"),
-    Ocean("ocean", "海洋"),
-    Dusk("dusk", "暮色"),
-    Graphite("graphite", "石墨");
+enum class PaletteId(val wire: String) {
+    Neutral("neutral");
 
     companion object {
-        fun fromWire(value: String?): PaletteId = entries.firstOrNull { it.wire == value } ?: Neutral
+        /** Palette presets are retired: legacy stored/wire ids resolve to Neutral. */
+        fun fromWire(value: String?): PaletteId = Neutral
     }
 }
 
@@ -648,7 +644,7 @@ object AppearanceDefaults {
     const val THEME = "system"
     const val PALETTE = "neutral"
     const val LOCALE = "zh"
-    const val FONT_SIZE = 14
+    const val FONT_SIZE = 13
     const val BUSY_SEND = "queue"
     const val AFTER_DISPATCH = "wait"
     const val MULTI_TASK = "parallel"

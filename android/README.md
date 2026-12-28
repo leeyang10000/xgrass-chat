@@ -88,17 +88,17 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 
 ## 视觉基础与输入区
 
-- `ui/Theme.kt` 按 Web `ui/src/styles.css` 级联解析 `neutral / warm / forest / ocean / dusk / graphite` 各自浅/深共 12 组语义色（`bg / bgSoft / surface / surfaceStrong / text / secondary / tertiary / caption / border / borderStrong / hover / bubble / blue / blueStrong / blueSoft / blueBorder / green / amber / red / codeBg / overlay`），非默认色板未覆盖字段继承对应明暗基色；品牌标记保留 Xgrass 品牌绿（`#07C160`），常规图标/焦点/选中使用 Web 强调色。`ui/UiMetrics.kt` 集中定义间距 2/4/6/8/12/16/20/24/32、圆角 6/10/14/20/28、字号与行高、过程行/操作栏/输入区/设置行几何及纯函数（输入按钮状态、动态最大行数、时间线间距、抽屉宽度、阅读列宽）。
-- `ui/components/UiPrimitives.kt` 提供玻璃感实色表面（圆角、hairline 描边、轻投影、无可选模糊依赖）、44 视觉/48 触区圆键、圆键胶囊、分组卡、设置图标盘、状态标签、提示横幅、统一圆角 28 且可滚动/动作可换行的 `XDialogShell`。线性图标使用已引入的 Material Icons Extended 矢量，不再用字符模拟齿轮/加号/关闭/麦克风/箭头。
-- 输入区：仅聊天输入面板参考 RN。外层居中最大宽 696dp、左右 12dp、面板圆角 24、轻描边；附件行仅在有文件时单行横滑；整行多行编辑区在上、工具栏（添加 / 计划 / 压缩 + 主操作）固定在下；忙时主按钮显示「加入队列」或「立即插话」。`BasicTextField` 15sp/1.45，按扣除键盘后的可用高度 40% 推导最大行数并限制 2–6；审批/提问/计划审核继续替代普通输入并防重复提交。
+- `ui/Theme.kt` 对齐 Web `ui/src/styles.css` 的 Orca 明暗语义色。主操作使用黑白反相，蓝色用于链接和提示；品牌标记保留 Xgrass 品牌绿。历史色板统一解析为 `neutral`。`ui/UiMetrics.kt` 集中定义间距 2/4/6/8/12/16/20/24/32、圆角 4/8/10/12/16、字号与行高、过程行/操作栏/输入区/设置行几何及纯函数（输入按钮状态、动态最大行数、时间线间距、抽屉宽度、阅读列宽）。
+- `ui/components/UiPrimitives.kt` 提供玻璃感实色表面（圆角、hairline 描边、轻投影、无可选模糊依赖）、44 视觉/48 触区圆键、圆键胶囊、分组卡、设置图标盘、状态标签、提示横幅、圆角 16 且可滚动/动作可换行的 `XDialogShell`。线性图标使用已引入的 Material Icons Extended 矢量，不再用字符模拟齿轮/加号/关闭/麦克风/箭头。
+- 输入区：外层居中最大宽 696dp、左右 16dp、面板圆角 16、轻描边；附件行仅在有文件时单行横滑；多行编辑区在上、工具栏固定在下。`BasicTextField` 跟随聊天字号，按扣除键盘后的可用高度推导最大行数并限制 2–6；审批/提问/计划审核继续替代普通输入并防重复提交。
 - Markdown：Markwon 表格/任务列表/删除线/图片/预览插件链保留；主题色更新代码/链接/表格/引用/列表与代码块标题栏（语言、预览、折叠/展开）和 Web `codeBg` 块背景；展开状态跨主题重绘保留；行高按实际字体度量设置。代码块预览仍只打开完整正文，`fenceKey` / `peekFenceLiteral` 4 行 160 字规则与默认折叠设置不变。
-- 设置目录与子页：分组卡圆角 20、左右 16、组距 24；行最小 52/双行 64、图标盘 32/线性图标 20、标题 15/1.4、说明 12/1.5、分隔线对齐标题；外观页六色板、主题/语言/12–20 字号与真实气泡预览同步。连接/登录/鉴权/预览/任务/应用页复用的弹窗、按钮、输入框、卡片与工具栏已切换为同一组件层。
+- 设置目录与子页：分组卡圆角 12、左右 16、组距 24；行最小 52/双行 64、图标盘 32/线性图标 20、标题 15/1.4、说明 12/1.5、分隔线对齐标题；外观页主题、语言和 12–20 字号与气泡预览同步。连接/登录/鉴权/预览/任务/应用页复用的弹窗、按钮、输入框、卡片与工具栏已切换为同一组件层。
 
 ## 设置（10 个远端分区 + 本机后台提醒）
 
 设置目录顶部显示当前节点；二级页标注「正在配置：<节点>」并提示远端设置影响使用同一节点的其他客户端。每个分区独立加载、报错、重试；只提交改动字段；切换节点立即丢弃旧页与迟到响应；表单有未保存更改时返回会确认放弃；密钥只显示是否已配置，留空不覆盖，清除/删除/扩大权限需确认。
 
-1. **外观**：主题、六套配色、中英文、字号；连接后以节点 `/api/appearance` 为准并乐观预览，失败回滚；未连接仅写本机偏好，不自动写回新节点。
+1. **外观**：亮色、暗色或跟随系统，中英文，字号（默认 13sp）。外观保存在本机，旧色板不再影响显示。
 2. **模型**：`/api/providers` 列表与自定义提供商增改删、API Key 更新、模型增删/获取（`/api/models/list`）、上下文窗口、当前模型（`/api/providers/select`）、推理等级（`/api/settings`）、子任务模型（`/api/providers/worker-models`）、节点工作目录（`/api/settings`）；环境变量检测（`/api/env-status`）。
 3. **搜索**：提供商（关闭/博查/Brave/DeepSeek/DuckDuckGo）、模式、密钥保存与明确清除（`/api/settings`）。
 4. **通用**：忙时发送、派发后行为、串并行、异常恢复、中断策略、图片处理、过程详略/折叠时机/回复范围走 `/api/appearance`；权限（放宽需确认）与上下文上限走 `/api/settings`。隐藏桌面自启与截图快捷键。
@@ -150,7 +150,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 
 ## 测试与已知限制
 
-- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`，以及本轮新增的 `ThemePaletteTest`（12 组色板、Neutral/Warm 校准、继承与旧字段别名）、`TurnActionsTest`（相邻轮、流式隐藏、历史回放、同轮多段、纯卡片/工具/错误、中止、任务报告/提醒/压缩不抢占、分页半轮、真实脚注）、`UiMetricsTest`（输入按钮状态、动态行数、阅读列、抽屉宽度、时间线间距分类、公共尺寸）；`MarkdownPreviewPluginTest` 补主题重绘状态保留与长围栏用例（202 个，0 失败）。
+- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`，以及本轮新增的 `ThemePaletteTest`（Orca 明暗语义色、反相主按钮和旧色板兼容）、`TurnActionsTest`（相邻轮、流式隐藏、历史回放、同轮多段、纯卡片/工具/错误、中止、任务报告/提醒/压缩不抢占、分页半轮、真实脚注）、`UiMetricsTest`（输入按钮状态、动态行数、阅读列、抽屉宽度、时间线间距分类、公共尺寸）；`MarkdownPreviewPluginTest` 补主题重绘状态保留与长围栏用例（202 个，0 失败）。
 - `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过（lint `0 errors, 66 warnings, 8 hints`；Debug APK `android/app/build/outputs/apk/debug/app-debug.apk`）。
 - 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置环境时仅在交接报告中标注未验证，不视为通过。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

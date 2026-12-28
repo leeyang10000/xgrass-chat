@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Info } from "lucide-react";
 
-const OPEN_DELAY_MS = 180;
+const OPEN_DELAY_MS = 600;
 const EDGE_MARGIN = 12;
 
 interface TipPosition {
@@ -13,7 +13,7 @@ interface TipPosition {
 
 /**
  * Tiny Info icon with a short hover/focus tooltip. Deliberately not HoverCard:
- * the tip is a one-line explanation with a ~180ms delay, not a preview card.
+ * the tip is a one-line explanation, not a preview card.
  */
 export function InfoTip({
   text,
@@ -51,7 +51,7 @@ export function InfoTip({
     const above = rect.bottom + 120 > window.innerHeight && rect.top > 120;
     setPosition({
       left,
-      top: above ? rect.top - 8 : rect.bottom + 8,
+      top: above ? rect.top - 4 : rect.bottom + 4,
       above,
     });
   }, []);

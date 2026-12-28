@@ -45,7 +45,7 @@ struct RootView: View {
 
     private var dark: Bool { PaletteResolver.isDark(mode: appearance.state.theme, system: systemScheme) }
     private var colors: XColors { XTheme.colors(dark: dark, palette: appearance.state.palette) }
-    private var fontScale: CGFloat { CGFloat(appearance.state.fontSize) / 14.0 }
+    private var fontScale: CGFloat { CGFloat(appearance.state.fontSize) / UiMetrics.chatTextSize }
 
     private var session: SessionInfo? { nodeManager.info }
     private var appViewerOpen: Bool { apps.viewerState.isOpen }

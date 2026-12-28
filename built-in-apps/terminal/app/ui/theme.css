@@ -2,273 +2,107 @@
  * xgrass built-in app theme tokens.
  *
  * Mirrors ui/src/styles.css (host canvas tokens) so built-in apps look like
- * part of xgrass. The host drives appearance through `html.dark` and
- * `html[data-palette="..."]`; theme.js sets both from GET /host/settings and
- * the settings SSE stream, so every token below changes live without reload.
+ * part of xgrass. The host drives appearance through `html.dark`; theme.js
+ * sets it from GET /host/settings and the settings SSE stream, so every token
+ * below changes live without reload. Palette presets were retired: there is
+ * only the Orca light/dark canvas.
  *
- * This file is identical in every built-in app (knowledge, library, tasks).
- * Do not fork it per app: edit one copy and run `node scripts/sync-builtin-theme.mjs`.
+ * This file is identical in every built-in app (knowledge, library, tasks,
+ * browser, terminal). Do not fork it per app: edit one copy and run
+ * `node scripts/sync-builtin-theme.mjs`.
  */
+
+@font-face {
+  font-family: "Geist";
+  src: url("./Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
   color-scheme: light;
   --bg: #ffffff;
-  --bg-soft: #f6f7f9;
+  --bg-soft: #fafafa;
   --surface: #ffffff;
-  --surface-strong: #f1f3f5;
-  --text: #0f1115;
-  --secondary: #61666b;
-  --tertiary: #81858c;
-  --caption: #9aa0a8;
-  --border: #e9ecf2;
-  --border-strong: #dce1e9;
-  --hover: #f3f5f8;
-  --bubble: #f1f3f5;
-  --blue: #4176e6;
-  --blue-strong: #2f63d4;
-  --blue-soft: #edf3fe;
-  --blue-border: #c9daf9;
-  --green: #22c55e;
-  --red: #e5484d;
-  --amber: #dd8629;
-  --code-bg: #f5f6f8;
-  --card-shadow: 0 6px 24px rgba(17, 24, 39, 0.06);
-  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--blue) 16%, transparent);
-  --on-accent: #ffffff;
-  --radius: 18px;
-  --mono: "SFMono-Regular", "Cascadia Code", "Consolas", "Liberation Mono", monospace;
-  --sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "IBM Plex Sans",
+  --surface-strong: #f5f5f5;
+  --text: #0a0a0a;
+  --secondary: #696969;
+  --tertiary: #696969;
+  --caption: color-mix(in srgb, var(--text) 45%, var(--bg));
+  --border: #e5e5e5;
+  --border-strong: #d4d4d4;
+  --input: #e5e5e5;
+  --ring: #a1a1a1;
+  --hover: #f5f5f5;
+  --primary: #171717;
+  --primary-foreground: #fafafa;
+  --blue: #0969da;
+  --blue-strong: #054a9e;
+  --blue-soft: color-mix(in srgb, #0969da 11%, transparent);
+  --blue-border: color-mix(in srgb, #0969da 30%, transparent);
+  --green: #147638;
+  --red: #e40014;
+  --amber: #ca8a04;
+  --code-bg: #f6f6f6;
+  --card-shadow: none;
+  --card-shadow-hover: 0 1px 2px rgb(0 0 0 / 0.04);
+  --menu-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px rgb(0 0 0 / 0.08);
+  --popover-shadow: 0 16px 36px rgb(0 0 0 / 0.24), inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --dialog-shadow: 0 20px 60px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --toast-shadow: 0 16px 40px -8px rgb(0 0 0 / 0.28), 0 3px 8px rgb(0 0 0 / 0.12);
+  --composer-shadow: 0 1px 2px rgb(0 0 0 / 0.04);
+  --dialog-mask: rgba(0, 0, 0, 0.55);
+  --selected-mix: 14%;
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent);
+  --on-accent: #fafafa;
+  --on-danger: #ffffff;
+  --danger-text: #e40014;
+  --radius: 10px;
+  --mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas,
+    "Liberation Mono", ui-monospace, "Microsoft YaHei", "Meiryo", "Malgun Gothic", monospace;
+  --sans: "Geist", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
     system-ui, -apple-system, sans-serif;
-  /* Host transcript size in px, set by theme.js (default matches host 14px). */
-  --app-font-size: 14px;
+  /* Host transcript size in px, set by theme.js (default matches host 13px). */
+  --app-font-size: 13px;
 }
 
 html.dark {
   color-scheme: dark;
-  --bg: #151517;
-  --bg-soft: #1c1d1f;
-  --surface: #202124;
-  --surface-strong: #2a2b2f;
-  --text: #f4f5f7;
-  --secondary: #a8adb5;
-  --tertiary: #8a8f98;
-  --caption: #737983;
-  --border: #2b2d31;
-  --border-strong: #373a40;
-  --hover: #27292d;
-  --bubble: #2a2b2f;
-  --blue: #7aaaff;
-  --blue-strong: #9abbff;
-  --blue-soft: #1d293f;
-  --blue-border: #334a74;
-  --green: #4ed17e;
-  --red: #ff7a7a;
-  --amber: #f7ad31;
-  --code-bg: #24262a;
-  --card-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
-  --on-accent: #0f1115;
-}
-
-/* ---------------------------------------------------------------- palettes */
-
-html[data-palette="warm"] {
-  --bg: #f6efdf;
-  --bg-soft: #f1e8d6;
-  --surface: #fffcf4;
-  --surface-strong: #ede1cc;
-  --text: #251d14;
-  --secondary: #6c5a45;
-  --tertiary: #8a7863;
-  --caption: #a4937c;
-  --border: #e6dbc7;
-  --border-strong: #d9ccb4;
-  --hover: #efe4cf;
-  --bubble: #f0e6d2;
-  --blue: #8a5a2b;
-  --blue-strong: #6f4520;
-  --blue-soft: #f3e6d1;
-  --blue-border: #ddc7a3;
-  --code-bg: #f5eedf;
-}
-
-html[data-palette="forest"] {
-  --bg: #e9efe4;
-  --bg-soft: #e2ead9;
-  --surface: #fbfdf8;
-  --surface-strong: #d8e4ce;
-  --text: #16201a;
-  --secondary: #4f6054;
-  --tertiary: #718076;
-  --caption: #8b998f;
-  --border: #d8e2cf;
-  --border-strong: #c6d4bb;
-  --hover: #dfe8d6;
-  --bubble: #e2ead9;
-  --blue: #3f6b47;
-  --blue-strong: #315438;
-  --blue-soft: #e2efdf;
-  --blue-border: #bcd3b9;
-  --code-bg: #eef3e9;
-}
-
-html[data-palette="ocean"] {
-  --bg: #e4eef2;
-  --bg-soft: #dce9ee;
-  --surface: #fafdfe;
-  --surface-strong: #d3e4ea;
-  --text: #102026;
-  --secondary: #47616a;
-  --tertiary: #6b838c;
-  --caption: #869ba3;
-  --border: #d2e0e6;
-  --border-strong: #bfd2da;
-  --hover: #d9e7ec;
-  --bubble: #dce9ee;
-  --blue: #2f6473;
-  --blue-strong: #244f5b;
-  --blue-soft: #dceef4;
-  --blue-border: #b4d3de;
-  --code-bg: #ebf2f5;
-}
-
-html[data-palette="dusk"] {
-  --bg: #f2e9ee;
-  --bg-soft: #ebdfe6;
-  --surface: #fdf9fb;
-  --surface-strong: #e4d3dd;
-  --text: #241820;
-  --secondary: #65505c;
-  --tertiary: #826d79;
-  --caption: #998793;
-  --border: #e3d5dd;
-  --border-strong: #d2c0cb;
-  --hover: #e9dce4;
-  --bubble: #ebdfe6;
-  --blue: #7c4a62;
-  --blue-strong: #633a4e;
-  --blue-soft: #f4e3ec;
-  --blue-border: #dfbfd0;
-  --code-bg: #f5edf2;
-}
-
-html[data-palette="graphite"] {
-  --bg: #e7eaef;
-  --bg-soft: #dfe4ea;
-  --surface: #fafbfc;
-  --surface-strong: #d6dde6;
-  --text: #141a22;
-  --secondary: #4c5966;
-  --tertiary: #6c7987;
-  --caption: #87939f;
-  --border: #d7dde4;
-  --border-strong: #c4cdd8;
-  --hover: #dce2e9;
-  --bubble: #dfe4ea;
-  --blue: #3c4658;
-  --blue-strong: #2e3746;
-  --blue-soft: #e2e8ef;
-  --blue-border: #c2ccd9;
-  --code-bg: #eef1f5;
-}
-
-html.dark[data-palette="warm"] {
-  --bg: #221b15;
-  --bg-soft: #2a2119;
-  --surface: #2b221a;
-  --surface-strong: #3a2e22;
-  --text: #f2e9dc;
-  --secondary: #b8a891;
-  --tertiary: #a08f79;
-  --caption: #857663;
-  --border: #3b2f24;
-  --border-strong: #4a3c2d;
-  --hover: #31271e;
-  --bubble: #33291f;
-  --blue: #e0b07a;
-  --blue-strong: #efc593;
-  --blue-soft: #3a2b1c;
-  --blue-border: #5a452c;
-  --code-bg: #2d241b;
-}
-
-html.dark[data-palette="forest"] {
-  --bg: #171f18;
-  --bg-soft: #1d261d;
-  --surface: #1d271e;
-  --surface-strong: #2a362c;
-  --text: #e8f0e8;
-  --secondary: #a7b8a9;
-  --tertiary: #87988a;
-  --caption: #74867a;
-  --border: #2b362d;
-  --border-strong: #3a483b;
-  --hover: #222d24;
-  --bubble: #253027;
-  --blue: #9ecba4;
-  --blue-strong: #b6ddb9;
-  --blue-soft: #223528;
-  --blue-border: #36533c;
-  --code-bg: #20291f;
-}
-
-html.dark[data-palette="ocean"] {
-  --bg: #131e23;
-  --bg-soft: #18252b;
-  --surface: #18262c;
-  --surface-strong: #22323a;
-  --text: #e5f0f4;
-  --secondary: #a2b8c0;
-  --tertiary: #8298a1;
-  --caption: #70868f;
-  --border: #26363d;
-  --border-strong: #324750;
-  --hover: #1d2c32;
-  --bubble: #212f35;
-  --blue: #8cc8dc;
-  --blue-strong: #a9dbea;
-  --blue-soft: #16303a;
-  --blue-border: #2b4a56;
-  --code-bg: #1a262b;
-}
-
-html.dark[data-palette="dusk"] {
-  --bg: #211a20;
-  --bg-soft: #281f26;
-  --surface: #281f26;
-  --surface-strong: #382c34;
-  --text: #f2e8f0;
-  --secondary: #bda9b7;
-  --tertiary: #9c8996;
-  --caption: #857281;
-  --border: #362b33;
-  --border-strong: #493a45;
-  --hover: #2d242b;
-  --bubble: #332931;
-  --blue: #dda6c6;
-  --blue-strong: #ecc0d8;
-  --blue-soft: #35212f;
-  --blue-border: #533349;
-  --code-bg: #2b2229;
-}
-
-html.dark[data-palette="graphite"] {
-  --bg: #171b20;
-  --bg-soft: #1d2329;
-  --surface: #1d232a;
-  --surface-strong: #2a323c;
-  --text: #e9eef4;
-  --secondary: #a7b2c0;
-  --tertiary: #8793a2;
-  --caption: #727f8e;
-  --border: #2a323b;
-  --border-strong: #374252;
-  --hover: #222932;
-  --bubble: #262c33;
-  --blue: #9db4d4;
-  --blue-strong: #b8cbe6;
-  --blue-soft: #1e2a3a;
-  --blue-border: #34465e;
-  --code-bg: #1f262e;
+  --bg: #0a0a0a;
+  --bg-soft: #171717;
+  --surface: #171717;
+  --surface-strong: #262626;
+  --text: #f0f0f0;
+  --secondary: #acacac;
+  --tertiary: #acacac;
+  --caption: #8f8f8f;
+  --border: rgb(255 255 255 / 0.07);
+  --border-strong: rgb(255 255 255 / 0.14);
+  --input: rgb(255 255 255 / 0.15);
+  --ring: #737373;
+  --hover: #404040;
+  --primary: #e5e5e5;
+  --primary-foreground: #171717;
+  --blue: #4493f8;
+  --blue-strong: #85c7ff;
+  --blue-soft: color-mix(in srgb, #4493f8 13%, transparent);
+  --blue-border: color-mix(in srgb, #4493f8 34%, transparent);
+  --green: #86efac;
+  --red: #ff6568;
+  --amber: #eab308;
+  --code-bg: #1e1e1e;
+  --card-shadow: none;
+  --dialog-mask: rgba(0, 0, 0, 0.68);
+  --selected-mix: 20%;
+  --menu-shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.45);
+  --popover-shadow: 0 16px 36px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --dialog-shadow: 0 24px 72px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --toast-shadow: 0 16px 40px -8px rgb(0 0 0 / 0.55), 0 3px 8px rgb(0 0 0 / 0.3);
+  --composer-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+  --on-accent: #171717;
+  --on-danger: #450a0a;
+  --danger-text: #ff6568;
 }
 
 /* ------------------------------------------------------------- semantic ---- */
@@ -283,10 +117,13 @@ html.dark[data-palette="graphite"] {
   --danger: var(--red);
   --warn: var(--amber);
   --info: var(--blue);
+  --selected-surface: color-mix(in srgb, var(--text) var(--selected-mix), var(--surface));
+  --command-selected: color-mix(in srgb, var(--text) 13%, var(--bg));
+  --command-ring: inset 0 0 0 1px color-mix(in srgb, var(--text) 19%, transparent);
 
-  --r-sm: 8px;
-  --r-md: 12px;
-  --r-lg: var(--radius);
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
   --r-pill: 999px;
 
   --s-1: 4px;
@@ -296,10 +133,10 @@ html.dark[data-palette="graphite"] {
   --s-5: 20px;
   --s-6: 28px;
 
-  /* Body text follows the host transcript size (host 14px -> 13px here). */
-  --fs-base: calc(var(--app-font-size) - 1px);
-  --fs-sm: calc(var(--app-font-size) - 2px);
-  --fs-xs: calc(var(--app-font-size) - 3px);
+  /* Body text follows the host transcript size (same size as chat body). */
+  --fs-base: var(--app-font-size);
+  --fs-sm: calc(var(--app-font-size) - 1px);
+  --fs-xs: calc(var(--app-font-size) - 2px);
   --fs-lg: calc(var(--app-font-size) + 1px);
   --fs-xl: calc(var(--app-font-size) + 4px);
 }
@@ -332,6 +169,7 @@ body {
   font-family: var(--sans);
   font-size: var(--fs-base);
   line-height: 1.5;
+  letter-spacing: 0.01em;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -345,33 +183,40 @@ textarea {
 }
 
 ::selection {
-  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  background: color-mix(in srgb, var(--blue) 30%, var(--bg));
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--secondary) 30%, transparent) transparent;
+  }
 }
 
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background: color-mix(in srgb, var(--secondary) 30%, transparent);
   border: 3px solid transparent;
   background-clip: content-box;
-  border-radius: var(--r-pill);
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--tertiary);
+  background: color-mix(in srgb, var(--secondary) 48%, transparent);
+  border: 3px solid transparent;
   background-clip: content-box;
 }
 
