@@ -3500,6 +3500,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promoted_skill_is_discoverable_and_replaced_by_name_for_future_tasks() {
+        use xgrass_harness::skills::{format_skill_invocation, format_skills_for_system_prompt};
+
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class(
+                "worker",
+                "",
+                "custom prompt",
+                Vec::new(),
+                vec!["skill".into(), "web_fetch".into()],
+                Vec::new(),
+            )
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "weather").unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "forecast", None)
+            .unwrap();
+        let (events, _) = crate::events::ChatEventBus::channel(8);
+        let tools = WorkerTaskTools {
+            classes: classes.clone(),
+            events,
+            progress: Arc::new(RunProgress::default()),
+            class_id: class.id,
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: sub.name,
+            session_id: "weather-session".into(),
+        };
+        let name = "learned-weather-lookup";
+        for content in [
+            "Check the city at https://weather.example/forecast.",
+            "Check the city and date at https://weather.example/forecast.",
+        ] {
+            tools
+                .promote(json!({
+                    "no_change": false,
+                    "rationale": "Avoid broad searches for forecasts",
+                    "skill": { "name": name, "description": "Look up a city forecast", "content": content }
+                }))
+                .await
+                .unwrap();
+            let next = classes.get_class(class.id).unwrap();
+            assert_eq!(next.system_prompt, class.system_prompt);
+            assert_eq!(next.tools, class.tools);
+            assert_eq!(next.skills.len(), 1);
+            let catalog = crate::chat::class_skill_catalog(&next);
+            let listing = format_skills_for_system_prompt(&catalog.skills);
+            assert!(listing.contains("`learned-weather-lookup`: Look up a city forecast"));
+            assert!(!listing.contains("weather.example"));
+            assert!(format_skill_invocation(catalog.get(name).unwrap()).contains(content));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_waiting_dispatch_joins_every_task_id() {
         let finished: Mutex<HashMap<i64, Value>> = Mutex::new(HashMap::new());
         let notify = Notify::new();

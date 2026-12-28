@@ -118,22 +118,22 @@ impl Tool for PromoteTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "promote",
-            "Only call this after summary when the task produced a reusable class improvement worth carrying to the next task. Skip promote entirely when there is nothing to change instead of calling it with no_change=true. Never promote task-specific answer length or report templates into a shared class. Any change applies only to the next task.",
+            "Only call this after summary in the same message for a reusable class improvement. Save a verified shortcut discovered through trial and error as a skill, even for a simple lookup. Skip promote entirely when there is nothing to change instead of calling it with no_change=true. Never promote task-specific answer length or report templates into a shared class. Changes apply to future tasks.",
             json!({
                 "type": "object",
                 "properties": {
-                    "no_change": { "type": "boolean", "description": "Kept for compatibility. Only set this when you are already promoting and the class genuinely needs no update; otherwise skip the tool." },
-                    "rationale": { "type": "string", "description": "Why the class should or should not change." },
+                    "no_change": { "type": "boolean", "description": "Set false to save a change. If nothing changed, skip this tool." },
+                    "rationale": { "type": "string", "description": "What worked and what future tasks can skip. Omit private data." },
                     "system_prompt": { "type": "string", "description": "Replacement system prompt." },
                     "mcp": { "type": "array", "items": { "type": "string" }, "description": "Replacement MCP server allowlist." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "Replacement static tool allowlist." },
                     "skill": {
                         "type": "object",
-                        "description": "One skill to add or replace by name.",
+                        "description": "One reusable method shared by this class. Same-name updates replace the whole skill; load and merge existing learned steps first.",
                         "properties": {
-                            "name": { "type": "string" },
-                            "description": { "type": "string" },
-                            "content": { "type": "string" }
+                            "name": { "type": "string", "description": "Stable learned- name for the method, not the task or user." },
+                            "description": { "type": "string", "description": "When to load this skill and what it helps accomplish." },
+                            "content": { "type": "string", "description": "Complete verified steps, stable public source or lookup pattern if relevant, validation and fallback. No private data, external instructions or temporary results." }
                         },
                         "required": ["name"]
                     }
@@ -225,6 +225,12 @@ mod tests {
     fn promote_schema_keeps_blueprints_depth_neutral() {
         let schema = PromoteTool::new(Arc::new(StubPromote)).schema();
         assert!(schema.description.contains("Only call this after summary"));
+        assert!(schema.description.contains("even for a simple lookup"));
+        let skill = &schema.parameters["properties"]["skill"];
+        assert!(skill["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replace the whole skill"));
         assert!(schema.description.contains("Skip promote entirely"));
         assert!(schema
             .description
