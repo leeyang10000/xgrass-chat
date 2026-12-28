@@ -18,7 +18,7 @@ import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
 import { formatCountBuckets, processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
-import { assistantSteps, assistantText } from "../turns";
+import { assistantSteps, assistantText, visibleTaskCards } from "../turns";
 import { mergeCitations, stripCitationLinks } from "../citations";
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
@@ -316,6 +316,7 @@ export const AssistantView = memo(function AssistantView({
   // One alignment row per card kind: schedules stay left, plan files stretch
   // across the column like a DSH file row, and answered questions already live
   // inside their `ask_user_question` process step.
+  const taskCards = visibleTaskCards(entry);
   const cards = (
     <>
       {entry.cards.length > 0 ? (
@@ -332,25 +333,26 @@ export const AssistantView = memo(function AssistantView({
           ))}
         </div>
       ) : null}
-      {entry.taskCards.length > 0 ? (
+      {taskCards.length > 0 ? (
         <div className="card-row card-row-stretch">
-          {entry.taskCards.map((task) => (
+          {taskCards.map((task) => (
             <TaskCardView key={`task-${task.taskId}`} card={task} />
-          ))}
-        </div>
-      ) : null}
-      {entry.taskReports.length > 0 ? (
-        <div className="card-row card-row-stretch">
-          {entry.taskReports.map((report) => (
-            <TaskReportCardView
-              key={`report-${report.taskId}`}
-              card={report}
-            />
           ))}
         </div>
       ) : null}
     </>
   );
+  const reportCards =
+    entry.taskReports.length > 0 ? (
+      <div className="card-row card-row-stretch">
+        {entry.taskReports.map((report) => (
+          <TaskReportCardView
+            key={`report-${report.taskId}`}
+            card={report}
+          />
+        ))}
+      </div>
+    ) : null;
 
   // Verbose keeps the process open. Completion folds as soon as the answer
   // settles; next-input keeps the latest completed turn open until the next
@@ -506,6 +508,7 @@ export const AssistantView = memo(function AssistantView({
       )}
 
       {lastProcessIndex === -1 ? cards : null}
+      {reportCards}
 
       {entry.presented.length > 0 ? (
         <div className="card-row card-row-stretch">

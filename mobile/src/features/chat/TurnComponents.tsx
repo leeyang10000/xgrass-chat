@@ -716,9 +716,11 @@ function AssistantMessage({
       {entry.planCards.map(card => (
         <PlanCardRow key={card.id} card={card} />
       ))}
-      {entry.taskCards.map(card => (
-        <TaskRow key={card.taskId} card={card} onOpenTask={onOpenTask} />
-      ))}
+      {entry.taskCards
+        .filter(card => !entry.taskReports.some(report => report.taskId === card.taskId))
+        .map(card => (
+          <TaskRow key={card.taskId} card={card} onOpenTask={onOpenTask} />
+        ))}
       {entry.taskReports.map(report => (
         <TaskReportView
           key={`${report.taskId}-${report.title ?? ''}`}

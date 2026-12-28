@@ -432,20 +432,39 @@ fn style_window(window: &tauri::WebviewWindow) {
     }
 }
 
-/// Corner radii AppKit uses for a plain window on each macOS generation.
+/// Corner radii AppKit uses for a plain titled window on each macOS generation.
+/// Used when the live window does not report `_cornerRadius` (borderless
+/// windows often return 0).
 #[cfg(target_os = "macos")]
 const MACOS_RADIUS_BIG_SUR: f64 = 10.0;
 #[cfg(target_os = "macos")]
 const MACOS_RADIUS_TAHOE: f64 = 16.0;
+/// macOS 27 Golden Gate unified titled and toolbar windows at 16 pt (Tahoe
+/// used 16 pt plain / 26 pt toolbar). A larger guess leaves a crescent of
+/// desktop between the CSS chrome and the real window mask.
 #[cfg(target_os = "macos")]
-const MACOS_RADIUS_GOLDEN_GATE: f64 = 20.0;
+const MACOS_RADIUS_GOLDEN_GATE: f64 = 16.0;
 
-/// Match the corner radius each macOS release uses for its own windows:
-/// 10 pt on macOS 11 through 15, 16 pt on macOS 26 Tahoe (toolbar windows use
-/// 26 pt, but the app's plain content window matches 16 pt), and 20 pt from
-/// macOS 27 Golden Gate onward.
+/// AppKit's private window-chrome radius, in points. Borderless windows
+/// typically report 0, in which case the caller falls back to the generation
+/// table.
 #[cfg(target_os = "macos")]
-fn chrome_corner_radius(_window: &tauri::WebviewWindow) -> f64 {
+fn ns_window_reported_radius(ns_window: &objc2_app_kit::NSWindow) -> Option<f64> {
+    use objc2::msg_send;
+    use objc2::runtime::{NSObjectProtocol, Sel};
+
+    let selector = Sel::register(c"_cornerRadius");
+    if !ns_window.respondsToSelector(selector) {
+        return None;
+    }
+    // SAFETY: `_cornerRadius` is an AppKit CGFloat getter on NSWindow when the
+    // selector exists. A missing or non-finite value is treated as unknown.
+    let radius: f64 = unsafe { msg_send![ns_window, _cornerRadius] };
+    (radius.is_finite() && radius > 0.0).then_some(radius)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_generation_radius() -> f64 {
     use objc2_foundation::NSProcessInfo;
 
     let major = NSProcessInfo::processInfo()
@@ -460,12 +479,51 @@ fn chrome_corner_radius(_window: &tauri::WebviewWindow) -> f64 {
     }
 }
 
+/// Match the corner radius AppKit draws: prefer the live window's reported
+/// radius, otherwise the generation default for a plain content window.
+#[cfg(target_os = "macos")]
+fn chrome_corner_radius(window: &tauri::WebviewWindow) -> f64 {
+    use objc2_app_kit::NSWindow;
+
+    if let Ok(ptr) = window.ns_window() {
+        // SAFETY: Tauri returns the live NSWindow owned by this webview.
+        let ns_window: &NSWindow = unsafe { &*ptr.cast::<NSWindow>() };
+        if let Some(radius) = ns_window_reported_radius(ns_window) {
+            return radius;
+        }
+    }
+    macos_generation_radius()
+}
+
+/// Clip one view to the window's continuous corner. WKWebView paints in its
+/// own layer, so the content view's mask alone leaves a square web surface
+/// showing through the CSS circular clip — a crescent at each corner.
+#[cfg(target_os = "macos")]
+fn clip_macos_view(view: &objc2_app_kit::NSView, radius: f64) {
+    use objc2::msg_send;
+    use objc2::runtime::{NSObjectProtocol, Sel};
+    use objc2_app_kit::NSColor;
+    use objc2_quartz_core::kCACornerCurveContinuous;
+
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        layer.setCornerRadius(radius);
+        layer.setMasksToBounds(true);
+    }
+
+    let under_page = Sel::register(c"setUnderPageBackgroundColor:");
+    if view.respondsToSelector(under_page) {
+        let color = NSColor::clearColor();
+        let _: () = unsafe { msg_send![view, setUnderPageBackgroundColor: &*color] };
+    }
+}
+
 /// Clip the content view to the same radius the OS draws so the rounded shape
 /// stays crisp and anti-aliased over the desktop.
 #[cfg(target_os = "macos")]
 fn style_window(window: &tauri::WebviewWindow) {
     use objc2_app_kit::{NSColor, NSWindow};
-    use objc2_quartz_core::kCACornerCurveContinuous;
 
     let radius = chrome_corner_radius(window);
     if radius <= 0.0 {
@@ -484,11 +542,11 @@ fn style_window(window: &tauri::WebviewWindow) {
     ns_window.setHasShadow(true);
 
     if let Some(view) = ns_window.contentView() {
-        view.setWantsLayer(true);
-        if let Some(layer) = view.layer() {
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-            layer.setCornerRadius(radius);
-            layer.setMasksToBounds(true);
+        clip_macos_view(&view, radius);
+        // WKWebView is a direct subview and composites out-of-process; clip it
+        // too, but do not recurse into its internals.
+        for sub in view.subviews().iter() {
+            clip_macos_view(&sub, radius);
         }
     }
 

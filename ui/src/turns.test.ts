@@ -4,11 +4,13 @@ import { addContextUsage, hasMetrics } from "./metrics.ts";
 import {
   addTaskCard,
   addTaskReport,
+  absorbTrailingReportOnly,
   appendText,
   appendThinking,
   applyContextUsage,
   applyDoneUsage,
   applyLiveSnapshot,
+  applyTaskReportEvent,
   applySubagent,
   applyTodo,
   applyUserEvent,
@@ -24,6 +26,7 @@ import {
   startContinuedTurn,
   startThinking,
   startTool,
+  startTurn,
   updateTaskCard,
   withLatestAssistant,
   withLiveAssistant,
@@ -683,46 +686,21 @@ test("dropEmptyLiveAssistants only removes empty live rows", () => {
   assert.equal(dropEmptyLiveAssistants(stable), stable);
 });
 
-test("a report follows the dispatch card once an empty live row is dropped", () => {
-  const dispatch: AssistantEntry = {
-    ...addTaskCard(
-      assistantWith({
-        kind: "tool",
-        id: "t1",
-        name: "dispatch_task",
-        args: { sub_agent_id: 1, task: "write a report" },
-        content: "queued",
-        isError: false,
-        running: false,
-      }),
-      {
-        taskId: 7,
-        sessionId: "s1",
-        subAgentId: 1,
-        subAgentName: "agent-1",
-        classId: 2,
-        className: "worker",
-        task: "write a report",
-        status: "running",
-      },
-    ),
-    live: false,
-    finalized: true,
-  };
-  const ghost = newAssistant();
-  const entries: Entry[] = [dispatch, ghost];
-
-  // The subagent-report path first drops the ghost row, flips the dispatch
-  // card, then appends its own settled report row.
-  const cleaned = dropEmptyLiveAssistants(entries);
-  const withCard = cleaned.map((entry) =>
-    entry.kind === "assistant" && entry.id === dispatch.id
-      ? updateTaskCard(entry, 7, { status: "completed" })
-      : entry,
-  );
-  const reportEntry = addTaskReport(
-    { ...newAssistant(), live: false, finalized: true, stopReason: "stop" },
-    {
+test("a report attaches to the live wait-mode turn instead of a second round", () => {
+  const dispatch = addTaskCard(newAssistant(), {
+    taskId: 7,
+    sessionId: "s1",
+    subAgentId: 1,
+    subAgentName: "agent-1",
+    classId: 2,
+    className: "worker",
+    task: "write a report",
+    status: "running",
+  });
+  const next = applyTaskReportEvent([dispatch], {
+    taskId: 7,
+    status: "completed",
+    report: {
       taskId: 7,
       subAgentId: 1,
       subAgentName: "agent-1",
@@ -730,24 +708,48 @@ test("a report follows the dispatch card once an empty live row is dropped", () 
       summary: "report summary",
       status: "completed",
     },
-  );
-  const next = [...withCard, reportEntry];
+  });
+  assert.equal(next.length, 1);
+  const row = assistantAt(next, 0);
+  assert.equal(row.id, dispatch.id);
+  assert.equal(row.taskCards[0]?.status, "completed");
+  assert.equal(row.taskReports[0]?.taskId, 7);
+  assert.equal(row.live, true);
+});
 
-  assert.equal(next.length, 2);
-  const first = assistantAt(next, 0);
-  const second = assistantAt(next, 1);
-  assert.equal(first.id, dispatch.id);
-  assert.equal(first.taskCards[0]?.status, "completed");
-  assert.equal(first.live, false);
-  assert.equal(second.taskReports[0]?.taskId, 7);
-  assert.equal(second.live, false);
-  assert.equal(
-    next.some(
-      (entry) =>
-        entry.kind === "assistant" && entry.live && !entry.finalized,
-    ),
-    false,
+test("a continue-mode report is absorbed into the next lead turn", () => {
+  const dispatch = {
+    ...addTaskCard(newAssistant(), {
+      taskId: 7,
+      subAgentId: 1,
+      subAgentName: "agent-1",
+      task: "write a report",
+      status: "completed",
+    }),
+    live: false,
+    finalized: true,
+  };
+  const reported = applyTaskReportEvent([dispatch], {
+    taskId: 7,
+    status: "completed",
+    report: {
+      taskId: 7,
+      subAgentId: 1,
+      subAgentName: "agent-1",
+      task: "write a report",
+      summary: "report summary",
+      status: "completed",
+    },
+  });
+  assert.equal(reported.length, 2);
+  const absorbed = absorbTrailingReportOnly(reported, (assistant) =>
+    startTurn(assistant),
   );
+  assert.equal(absorbed.length, 2);
+  const reply = assistantAt(absorbed, 1);
+  assert.equal(reply.taskReports[0]?.taskId, 7);
+  assert.equal(reply.live, true);
+  assert.equal(assistantAt(absorbed, 0).taskReports.length, 0);
 });
 
 test("user event dedupes the sender's optimistic row and inserts for peers", () => {

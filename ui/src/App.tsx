@@ -140,7 +140,6 @@ import {
   addPlanCard,
   addPresentedFiles,
   addTaskCard,
-  addTaskReport,
   addWorkspaceChanges,
   appendText,
   appendThinking,
@@ -154,6 +153,8 @@ import {
   assistantText,
   bindQuestionAsk,
   dismissApproval,
+  absorbTrailingReportOnly,
+  applyTaskReportEvent,
   dropEmptyLiveAssistants,
   finishThinking,
   jobToolStep,
@@ -1586,7 +1587,9 @@ export default function App() {
                 .slice(liveIndex + 1)
                 .some((entry) => entry.kind === "user");
             if (!userAfter) {
-              return withLiveAssistant(previous, (assistant) => startTurn(assistant));
+              return absorbTrailingReportOnly(previous, (assistant) =>
+                startTurn(assistant),
+              );
             }
             const next = [...previous];
             const live = next[liveIndex] as AssistantEntry;
@@ -1805,45 +1808,22 @@ export default function App() {
           const files = presentedFromDetails({ files: event.files });
           const report = event.task_report;
           const changes = workspaceChangesFromRecord(event.workspace_changes);
-          setEntries((previous) => {
-            // A late stream event may have left an empty live row after the
-            // dispatch card; drop it before appending the report row.
-            const cleaned = dropEmptyLiveAssistants(previous);
-            // The dispatch card stays on its own row and only flips status.
-            const withCard = updateTaskCardEntry(cleaned, event.task_id, {
-              status:
-                report?.status === "failed"
-                  ? "failed"
-                  : report?.status === "interrupted"
-                    ? "interrupted"
-                    : "completed",
-            });
-            // A report is always its own settled row: never glue the summary
-            // onto an unrelated live reply (for example a time answer).
-            let entry: AssistantEntry = {
-              ...newAssistant(),
-              live: false,
-              finalized: true,
-              stopReason: "stop",
-              durationMs: event.duration_ms ?? 0,
-              ...(event.usage
-                ? { metrics: addContextUsage(undefined, event.usage) }
-                : {}),
-            };
-            if (report) {
-              entry = addTaskReport(entry, report);
-            } else {
-              // Older backends sent only the summary; keep it readable.
-              entry = {
-                ...entry,
-                blocks: [{ kind: "text", id: uid("text"), text: event.summary }],
-              };
-            }
-            return [
-              ...withCard,
-              addWorkspaceChanges(addPresentedFiles(entry, files), changes),
-            ];
-          });
+          const status =
+            report?.status === "failed"
+              ? "failed"
+              : report?.status === "interrupted"
+                ? "interrupted"
+                : "completed";
+          setEntries((previous) =>
+            applyTaskReportEvent(previous, {
+              taskId: event.task_id,
+              status,
+              report,
+              files,
+              changes,
+              summary: event.summary,
+            }),
+          );
           break;
         }
 

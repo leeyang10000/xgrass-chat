@@ -107,6 +107,127 @@ export function dismissApproval(queue: ApprovalAsk[], requestId: string): Approv
   return queue.filter((item) => item.requestId !== requestId);
 }
 
+/**
+ * A settled worker completion with no lead reply yet. Continue-mode reports
+ * land here until `turn-start` absorbs them into the short-answer round.
+ */
+export function isReportOnlyAssistant(assistant: AssistantEntry): boolean {
+  return (
+    assistant.taskReports.length > 0 &&
+    assistantText(assistant).length === 0 &&
+    assistantSteps(assistant).length === 0 &&
+    assistant.taskCards.length === 0 &&
+    assistant.planCards.length === 0 &&
+    assistant.cards.length === 0 &&
+    (assistant.appMessages?.length ?? 0) === 0 &&
+    !assistant.workerSummary
+  );
+}
+
+/**
+ * Hide a dispatch card once this turn already shows the matching completion
+ * card, so wait mode does not paint two rows for the same task.
+ */
+export function visibleTaskCards(assistant: AssistantEntry): TaskCard[] {
+  if (assistant.taskReports.length === 0) return assistant.taskCards;
+  return assistant.taskCards.filter(
+    (card) =>
+      !assistant.taskReports.some((report) => report.taskId === card.taskId),
+  );
+}
+
+/** Attach one completed worker report (and its files) onto an existing turn. */
+export function attachTaskReport(
+  assistant: AssistantEntry,
+  report: TaskReportCard | null | undefined,
+  files: PresentedFile[] = [],
+  changes?: WorkspaceChangesSummary | null,
+): AssistantEntry {
+  let next = assistant;
+  if (report) next = addTaskReport(next, report);
+  next = addPresentedFiles(next, files);
+  return addWorkspaceChanges(next, changes);
+}
+
+/**
+ * Fold a trailing card-only completion into the lead's next turn instead of
+ * opening a second round underneath it.
+ */
+export function absorbTrailingReportOnly(
+  entries: Entry[],
+  mutate: (assistant: AssistantEntry) => AssistantEntry,
+): Entry[] {
+  const last = entries[entries.length - 1];
+  if (last?.kind === "assistant" && !last.live && isReportOnlyAssistant(last)) {
+    const next = [...entries];
+    next[next.length - 1] = mutate({
+      ...last,
+      live: true,
+      finalized: false,
+      durationMs: 0,
+      metrics: undefined,
+    });
+    return next;
+  }
+  return withLiveAssistant(entries, mutate);
+}
+
+/**
+ * Live worker completion: attach to the current lead turn when one is open
+ * (wait mode), otherwise keep a card-only row for the next `turn-start`.
+ */
+export function applyTaskReportEvent(
+  entries: Entry[],
+  args: {
+    taskId: number;
+    status: string;
+    report?: TaskReportCard | null;
+    files?: PresentedFile[];
+    changes?: WorkspaceChangesSummary | null;
+    summary?: string;
+  },
+): Entry[] {
+  const cleaned = dropEmptyLiveAssistants(entries);
+  const withStatus = cleaned.map((entry) => {
+    if (entry.kind !== "assistant") return entry;
+    return updateTaskCard(entry, args.taskId, { status: args.status });
+  });
+  const files = args.files ?? [];
+  const live = liveAssistantIndex(withStatus);
+  if (live !== -1) {
+    const next = [...withStatus];
+    next[live] = attachTaskReport(
+      next[live] as AssistantEntry,
+      args.report,
+      files,
+      args.changes,
+    );
+    return next;
+  }
+  const last = withStatus[withStatus.length - 1];
+  if (last?.kind === "assistant" && isReportOnlyAssistant(last)) {
+    const next = [...withStatus];
+    next[next.length - 1] = attachTaskReport(last, args.report, files, args.changes);
+    return next;
+  }
+  let entry: AssistantEntry = {
+    ...newAssistant(),
+    live: false,
+    finalized: true,
+    stopReason: "stop",
+  };
+  if (args.report) {
+    entry = attachTaskReport(entry, args.report, files, args.changes);
+  } else if (args.summary) {
+    entry = {
+      ...addPresentedFiles(entry, files),
+      blocks: [{ kind: "text", id: uid("text"), text: args.summary }],
+    };
+    entry = addWorkspaceChanges(entry, args.changes);
+  }
+  return [...withStatus, entry];
+}
+
 /** Append one completed worker report card without touching the dispatch cards. */
 export function addTaskReport(
   assistant: AssistantEntry,

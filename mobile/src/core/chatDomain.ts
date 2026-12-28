@@ -421,7 +421,7 @@ export function stateFromHistory(
         id: `history-assistant-${index++}`,
         timestamp: roundStart ?? ts,
         thinking: str(item, 'thinking'),
-        text: str(item, 'text'),
+        text: report ? '' : str(item, 'text'),
         tools,
         planCards,
         taskCards,
@@ -434,7 +434,9 @@ export function stateFromHistory(
         finalized: true,
       });
       const prev = entries[entries.length - 1];
-      if (prev && prev.kind === 'assistant' && !report && prev.taskReports.length === 0) {
+      if (prev && prev.kind === 'assistant' && isReportOnlyAssistant(prev)) {
+        entries[entries.length - 1] = foldReportIntoReply(prev, assistant);
+      } else if (prev && prev.kind === 'assistant' && !report) {
         entries[entries.length - 1] = {
           ...prev,
           thinking: [prev.thinking, assistant.thinking].filter(s => s.trim()).join('\n'),
@@ -452,6 +454,16 @@ export function stateFromHistory(
         entries.push(assistant);
       }
     }
+  }
+  const last = entries[entries.length - 1];
+  const prior = entries[entries.length - 2];
+  if (
+    last?.kind === 'assistant' &&
+    prior?.kind === 'assistant' &&
+    isReportOnlyAssistant(last) &&
+    last.taskReports.some(report => prior.taskCards.some(card => card.taskId === report.taskId))
+  ) {
+    entries.splice(entries.length - 2, 2, foldReportIntoReply(last, prior));
   }
   if (keepLive && keepLive.live) entries.push(keepLive);
   const stats = obj(payload.raw, 'stats');
@@ -497,6 +509,30 @@ function mergeSchedules(a: ScheduleRecord[], b: ScheduleRecord[]): ScheduleRecor
     map.set(item.id || item.title + item.prompt, item);
   }
   return Array.from(map.values());
+}
+
+function isReportOnlyAssistant(entry: AssistantEntry): boolean {
+  return (
+    entry.taskReports.length > 0 &&
+    !entry.text.trim() &&
+    entry.tools.length === 0 &&
+    !entry.thinking.trim() &&
+    entry.taskCards.length === 0 &&
+    entry.planCards.length === 0 &&
+    entry.cards.length === 0
+  );
+}
+
+function foldReportIntoReply(reportRow: AssistantEntry, reply: AssistantEntry): AssistantEntry {
+  const reports = [...reportRow.taskReports];
+  for (const report of reply.taskReports) {
+    if (!reports.some(value => value.taskId === report.taskId)) reports.push(report);
+  }
+  return {
+    ...reply,
+    taskReports: reports,
+    presented: [...reportRow.presented, ...reply.presented],
+  };
 }
 
 function lastLive(state: ChatState): AssistantEntry | null {
@@ -550,12 +586,22 @@ function withLive(
   if (idx >= 0) {
     list[idx] = transform(list[idx] as AssistantEntry);
   } else {
-    const base = makeAssistant({
-      id: `live-${state.streamGeneration}-${now}`,
-      timestamp: now,
-      live: true,
-    });
-    list.push(transform(base));
+    const last = list[list.length - 1];
+    if (last?.kind === 'assistant' && !last.live && isReportOnlyAssistant(last)) {
+      list[list.length - 1] = transform({
+        ...last,
+        live: true,
+        finalized: false,
+        durationMs: 0,
+      });
+    } else {
+      const base = makeAssistant({
+        id: `live-${state.streamGeneration}-${now}`,
+        timestamp: now,
+        live: true,
+      });
+      list.push(transform(base));
+    }
   }
   return { ...state, entries: list };
 }
@@ -931,15 +977,6 @@ function applySubagentReport(state: ChatState, event: ChatEvent): ChatState {
         ? 'interrupted'
         : 'completed';
   let next = taskId != null ? applyTaskStatus(state, taskId, status) : state;
-  const assistant = makeAssistant({
-    id: `report-${taskId ?? Date.now()}`,
-    timestamp: Date.now(),
-    text: report?.summary ?? event.summary,
-    taskReports: report ? [report] : [],
-    presented: event.files,
-    finalized: true,
-    stopReason: 'stop',
-  });
   if (taskId != null && !allTasks(next).some(card => card.taskId === taskId)) {
     next = upsertTaskCard(next, {
       taskId,
@@ -955,16 +992,45 @@ function applySubagentReport(state: ChatState, event: ChatEvent): ChatState {
       capabilityApp: null,
     });
   }
+  const attach = (entry: AssistantEntry): AssistantEntry => {
+    const reports = report
+      ? [...entry.taskReports.filter(item => item.taskId !== report.taskId), report]
+      : entry.taskReports;
+    return {
+      ...entry,
+      text: report ? entry.text : entry.text || event.summary || '',
+      taskReports: reports,
+      presented: event.files?.length ? [...entry.presented, ...event.files] : entry.presented,
+    };
+  };
   const live = lastLive(next);
-  const cleaned =
-    live &&
-    live.text === '' &&
-    live.tools.length === 0 &&
-    live.thinking === '' &&
-    live.taskCards.length === 0
-      ? next.entries.filter(entry => entry.id !== live.id)
-      : next.entries;
-  return { ...next, entries: [...cleaned, assistant] };
+  if (live) {
+    return {
+      ...next,
+      entries: next.entries.map(entry => (entry.id === live.id ? attach(entry) : entry)),
+    };
+  }
+  const last = next.entries[next.entries.length - 1];
+  if (last?.kind === 'assistant' && isReportOnlyAssistant(last)) {
+    return {
+      ...next,
+      entries: [...next.entries.slice(0, -1), attach(last)],
+    };
+  }
+  return {
+    ...next,
+    entries: [
+      ...next.entries,
+      attach(
+        makeAssistant({
+          id: `report-${taskId ?? Date.now()}`,
+          timestamp: Date.now(),
+          finalized: true,
+          stopReason: 'stop',
+        }),
+      ),
+    ],
+  };
 }
 
 export function reduceChatEvent(

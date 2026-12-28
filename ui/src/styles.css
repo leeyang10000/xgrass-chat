@@ -208,27 +208,13 @@ html:not(.tauri) .app:has(> .connection-gate) .topbar {
   display: none;
 }
 
-/* The desktop shell clips its content to the native window radius so the
-   close-button hover and the rest of the chrome follow the OS border. The web
-   build keeps square corners. */
+/* AppKit and DWM clip the window. Additional CSS radii on the shell or
+   close button leave a sliver of the title bar inside the native curve. */
 html.tauri,
 html.tauri body,
 html.tauri #root,
 html.tauri .app {
-  border-radius: var(--window-radius);
   overflow: hidden;
-}
-
-/* While the settings mask is open the overlay is a full-window `position:
-   fixed` layer. Nested CSS radii on html/body/#root clip that layer to a
-   circular arc that does not match DWM / AppKit's continuous corners, which
-   leaves undimmed crescents. Drop the CSS clip and let the native window
-   mask the overlay. */
-html.tauri.dialog-open,
-html.tauri.dialog-open body,
-html.tauri.dialog-open #root,
-html.tauri.dialog-open .app {
-  border-radius: 0;
 }
 
 /* ---------------------------------------------------------------- top bar */
@@ -321,8 +307,6 @@ html.tauri.dialog-open .app {
   box-shadow: var(--focus-ring);
 }
 
-/* The close button sits flush against the window edge and only rounds the
-   corner the native window rounds. */
 html.tauri .topbar {
   padding-right: 0;
 }
@@ -346,7 +330,6 @@ html.dialog-open .topbar {
   width: 46px;
   height: 100%;
   border-radius: 0;
-  border-top-right-radius: var(--window-radius);
 }
 
 .window-btn-close:hover {
@@ -7936,6 +7919,7 @@ html.dark :is(.slash-item-active, .model-option-active) {
 
 html.tauri .attachment-preview-overlay {
   border-radius: var(--window-radius);
+  corner-shape: squircle;
   overflow: hidden;
 }
 

@@ -678,7 +678,7 @@ test("a batched dispatch replays every task card", () => {
   );
 });
 
-test("a persisted worker report replays on its own completion-card row", () => {
+test("a persisted worker report folds into the following lead reply", () => {
   const summary = "## 凡人修仙传·续章\n\n灵界，外海之滨。";
   const report = {
     taskId: 7,
@@ -714,32 +714,70 @@ test("a persisted worker report replays on its own completion-card row", () => {
     ]),
   );
 
-  // The time reply, the report row and the later reply stay three rows: a
-  // report never merges into a neighboring assistant turn.
-  assert.equal(entries.length, 3);
+  assert.equal(entries.length, 2);
   const time = entries[0];
   assert.equal(time.kind, "assistant");
   if (time.kind !== "assistant") return;
   assert.equal(time.taskReports.length, 0);
 
-  const row = entries[1];
+  const reply = entries[1];
+  assert.equal(reply.kind, "assistant");
+  if (reply.kind !== "assistant") return;
+  assert.deepEqual(reply.taskReports, [report]);
+  assert.equal(reply.taskReports[0]?.summary, summary);
+  assert.deepEqual(reply.presented, [{ path: "/tmp/续章.md", description: "续章" }]);
+  assert.deepEqual(
+    reply.blocks.map((block) => (block.kind === "text" ? block.text : block.kind)),
+    ["续章已经写好了。"],
+  );
+});
+
+test("a trailing worker report folds into the dispatch turn that owns the task", () => {
+  const report = {
+    taskId: 7,
+    subAgentId: 3,
+    subAgentName: "agent-1",
+    task: "查北京明天天气",
+    summary: "晴",
+    status: "completed",
+  };
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "北京明天晴，注意保暖。",
+        tools: [
+          {
+            id: "d1",
+            name: "dispatch_task",
+            args: { task: "查北京明天天气" },
+            content: "queued",
+            details: {
+              taskCard: {
+                taskId: 7,
+                subAgentId: 3,
+                subAgentName: "weather",
+                classId: 1,
+                className: "weather",
+                task: "查北京明天天气",
+                status: "completed",
+              },
+            },
+          },
+        ],
+      }),
+      assistant({ text: "晴", taskReport: report }),
+    ]),
+  );
+  assert.equal(entries.length, 1);
+  const row = entries[0];
   assert.equal(row.kind, "assistant");
   if (row.kind !== "assistant") return;
-  assert.deepEqual(row.taskReports, [report]);
-  // The summary lives in the taskReport/detail data, not a second markdown
-  // block or process row on the main transcript.
-  assert.equal(row.taskReports[0]?.summary, summary);
-  assert.equal(row.blocks.some((block) => block.kind === "text"), false);
-  assert.equal(row.blocks.some((block) => block.kind === "process"), false);
-  assert.deepEqual(row.presented, [{ path: "/tmp/续章.md", description: "续章" }]);
-
-  const later = entries[2];
-  assert.equal(later.kind, "assistant");
-  if (later.kind !== "assistant") return;
-  assert.equal(later.taskReports.length, 0);
+  assert.equal(row.taskCards[0]?.taskId, 7);
+  assert.equal(row.taskReports[0]?.taskId, 7);
+  assert.equal(row.taskReports[0]?.summary, "晴");
   assert.deepEqual(
-    later.blocks.map((block) => (block.kind === "text" ? block.text : block.kind)),
-    ["续章已经写好了。"],
+    row.blocks.filter((block) => block.kind === "text").map((block) => block.text),
+    ["北京明天晴，注意保暖。"],
   );
 });
 

@@ -28,7 +28,7 @@ import type {
 import { citationsFromDetails, mergeCitations } from "./citations.ts";
 import { planCardFromTool } from "./plan.ts";
 import { mergePresentedFiles, presentedFromTool } from "./present.ts";
-import { jobToolStep, startTool } from "./turns.ts";
+import { isReportOnlyAssistant, jobToolStep, startTool } from "./turns.ts";
 import { normalizeSessionStats } from "./session-stats.ts";
 import { mergeAppMessages, normalizeAppMessages } from "./apps.ts";
 
@@ -356,6 +356,29 @@ export function workspaceChangesFromRecord(
                 : "",
           }
         : null,
+  };
+}
+
+/** Keep the lead reply's process, metrics and text; take the completion card. */
+function foldReportIntoReply(
+  reportRow: AssistantEntry,
+  reply: AssistantEntry,
+): AssistantEntry {
+  return {
+    ...reply,
+    taskReports: [
+      ...reportRow.taskReports,
+      ...reply.taskReports.filter(
+        (report) =>
+          !reportRow.taskReports.some((value) => value.taskId === report.taskId),
+      ),
+    ],
+    presented: mergePresentedFiles(reportRow.presented, reply.presented),
+    workspaceChanges: [
+      ...(reportRow.workspaceChanges ?? []),
+      ...(reply.workspaceChanges ?? []),
+    ],
+    citations: mergeCitations(reportRow.citations, reply.citations),
   };
 }
 
@@ -796,12 +819,45 @@ export function historyToEntries(
     const workerSummary = workerSummaryFromRecord(item.workerSummary);
     const process = outlineProcess(item);
 
+    const assistant: AssistantEntry = {
+      kind: "assistant",
+      id: `history-${prefix}assistant-${entryIndex}`,
+      blocks,
+      cards,
+      planCards,
+      taskCards,
+      taskReports,
+      presented,
+      workspaceChanges,
+      ...(workerSummary ? { workerSummary } : {}),
+      ...(appMessages.length > 0 ? { appMessages } : {}),
+      citations,
+      live: false,
+      startedAt,
+      durationMs:
+        reportDurationMs !== null
+          ? reportDurationMs
+          : wallClock > 0
+            ? wallClock
+            : durationMs,
+      stopReason: historyStopReason(item),
+      error: item.error || undefined,
+      finalized: true,
+      metrics,
+      ...(process.counts ? { processCounts: process.counts } : {}),
+      ...(process.pending ? { processPending: true } : {}),
+      ...(process.seqs.length > 0 ? { processSeqs: process.seqs } : {}),
+    };
+
     const previous = entries[entries.length - 1];
-    // A worker report is its own row: never fold it into the preceding reply
-    // (for example a live-time answer), and never absorb a later reply into it.
-    const isolated =
-      Boolean(item.taskReport) ||
-      (previous?.kind === "assistant" && previous.taskReports.length > 0);
+    // A card-only completion is not a lead reply. Fold it into the next
+    // assistant (the short answer) so the transcript stays one round. Do not
+    // glue it onto an earlier unrelated reply such as a time answer.
+    if (previous?.kind === "assistant" && isReportOnlyAssistant(previous)) {
+      entries[entries.length - 1] = foldReportIntoReply(previous, assistant);
+      continue;
+    }
+    const isolated = Boolean(item.taskReport);
     if (previous && previous.kind === "assistant" && !isolated) {
       const groupWall = Math.max(0, item.timestamp - previous.startedAt);
       const mergedAppMessages = mergeAppMessages(
@@ -858,36 +914,20 @@ export function historyToEntries(
       continue;
     }
 
-    const assistant: AssistantEntry = {
-      kind: "assistant",
-      id: `history-${prefix}assistant-${entryIndex}`,
-      blocks,
-      cards,
-      planCards,
-      taskCards,
-      taskReports,
-      presented,
-      workspaceChanges,
-      ...(workerSummary ? { workerSummary } : {}),
-      ...(appMessages.length > 0 ? { appMessages } : {}),
-      citations,
-      live: false,
-      startedAt,
-      durationMs:
-        reportDurationMs !== null
-          ? reportDurationMs
-          : wallClock > 0
-            ? wallClock
-            : durationMs,
-      stopReason: historyStopReason(item),
-      error: item.error || undefined,
-      finalized: true,
-      metrics,
-      ...(process.counts ? { processCounts: process.counts } : {}),
-      ...(process.pending ? { processPending: true } : {}),
-      ...(process.seqs.length > 0 ? { processSeqs: process.seqs } : {}),
-    };
     entries.push(assistant);
+  }
+
+  const last = entries[entries.length - 1];
+  const prior = entries[entries.length - 2];
+  if (
+    last?.kind === "assistant" &&
+    prior?.kind === "assistant" &&
+    isReportOnlyAssistant(last) &&
+    last.taskReports.some((report) =>
+      prior.taskCards.some((card) => card.taskId === report.taskId),
+    )
+  ) {
+    entries.splice(entries.length - 2, 2, foldReportIntoReply(last, prior));
   }
 
   return { entries, schedules, stats };
