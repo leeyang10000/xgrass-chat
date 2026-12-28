@@ -1,15 +1,49 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { applyChatFontSize, CHAT_FONT_SIZES, normalizeChatFontSize } from "./chatFont.ts";
-import { normalizePalette } from "./palettes.ts";
+import { applyPalette, normalizePalette } from "./palettes.ts";
 
-test("legacy palettes collapse to neutral without changing an explicit text size", () => {
-  for (const palette of [null, "warm", "forest", "ocean", "dusk", "graphite", "unknown"]) {
+test("host palette ids normalize while unknown values collapse to neutral", () => {
+  for (const palette of ["neutral", "warm", "forest", "ocean", "dusk", "graphite"]) {
+    assert.equal(normalizePalette(palette), palette);
+  }
+  for (const palette of [null, undefined, "", "unknown"]) {
     assert.equal(normalizePalette(palette), "neutral");
   }
   assert.equal(normalizeChatFontSize(null), 13);
   assert.equal(normalizeChatFontSize(17), 13);
   assert.equal(normalizeChatFontSize("14"), 14);
+});
+
+test("neutral clears data-palette while tinted palettes set it", (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  const attrs = new Map<string, string>();
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: {
+      documentElement: {
+        dataset: {
+          set palette(value: string) {
+            attrs.set("data-palette", value);
+          },
+          get palette() {
+            return attrs.get("data-palette");
+          },
+        },
+        removeAttribute(name: string) {
+          attrs.delete(name);
+        },
+      },
+    },
+  });
+  applyPalette("ocean");
+  assert.equal(attrs.get("data-palette"), "ocean");
+  applyPalette("neutral");
+  assert.equal(attrs.has("data-palette"), false);
 });
 
 test("each size updates prose, code and bubble density, not shell dimensions", (t) => {

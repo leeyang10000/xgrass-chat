@@ -212,7 +212,7 @@ pub struct Settings {
     pub permission: Option<String>,
     /// Appearance preference: `light`, `dark` or `system`.
     pub theme: Option<String>,
-    /// Legacy palette column. Retired: the wire value is always `neutral`.
+    /// Palette id (`neutral`, `warm`, `forest`, `ocean`, `dusk`, `graphite`).
     pub palette: Option<String>,
     /// Interface language: `zh` or `en`.
     pub locale: Option<String>,
@@ -324,7 +324,12 @@ impl Settings {
             }),
         );
         merge_field(&mut self.theme, patch.theme);
-        self.palette = Some("neutral".into());
+        merge_field(
+            &mut self.palette,
+            patch
+                .palette
+                .and_then(|value| normalize_palette(&value).map(str::to_string)),
+        );
         merge_field(&mut self.locale, patch.locale);
         if let Some(value) = nonempty(&patch.busy_send) {
             if matches!(value.as_str(), "queue" | "now") {
@@ -1008,6 +1013,24 @@ fn merge_field(target: &mut Option<String>, value: Option<String>) {
     }
 }
 
+/// Validate a persisted or wire palette id.
+pub fn normalize_palette(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "neutral" => Some("neutral"),
+        "warm" => Some("warm"),
+        "forest" => Some("forest"),
+        "ocean" => Some("ocean"),
+        "dusk" => Some("dusk"),
+        "graphite" => Some("graphite"),
+        _ => None,
+    }
+}
+
+/// Effective palette id, normalizing unknown or missing values to `neutral`.
+pub fn effective_palette(value: Option<&str>) -> &'static str {
+    value.and_then(normalize_palette).unwrap_or("neutral")
+}
+
 /// Clamp the context ceiling to the 8–1024 K range the settings field accepts.
 fn normalize_context_size_k(value: u32) -> u32 {
     value.clamp(8, 1024)
@@ -1199,7 +1222,7 @@ mod tests {
         assert_eq!(reloaded.providers.len(), 1);
         assert!(reloaded.providers[0].has_api_key());
         assert_eq!(reloaded.theme.as_deref(), Some("dark"));
-        assert_eq!(reloaded.palette.as_deref(), Some("neutral"));
+        assert_eq!(reloaded.palette.as_deref(), Some("forest"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

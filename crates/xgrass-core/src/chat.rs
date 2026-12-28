@@ -982,7 +982,7 @@ impl ChatService {
             "reasoning": reasoning,
             "permission": permission.as_str(),
             "theme": stored.theme,
-            "palette": "neutral",
+            "palette": stored.palette,
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "afterDispatch": stored.after_dispatch_name(),
@@ -5900,8 +5900,7 @@ fn host_settings_view_from(settings: &Settings, workdir: &Path) -> xgrass_app::H
     xgrass_app::HostSettingsView {
         locale: locale.to_string(),
         theme: theme.to_string(),
-        // Palette presets were retired; keep the field for installed third-party apps.
-        palette: "neutral".to_string(),
+        palette: crate::settings::effective_palette(settings.palette.as_deref()).to_string(),
         font_size: settings.font_size_px(),
         workdir: workdir.to_string_lossy().into_owned(),
         color_scheme: color_scheme.to_string(),
@@ -7920,9 +7919,9 @@ mod tests {
         assert_eq!(view.theme, "dark");
         assert_eq!(view.color_scheme, "dark");
         assert_eq!(initial.font_size, 13);
-        assert_eq!(saved["palette"], "neutral");
+        assert_eq!(saved["palette"], "forest");
         assert_eq!(saved["fontSize"], 16);
-        assert_eq!(view.palette, "neutral");
+        assert_eq!(view.palette, "forest");
         assert_eq!(view.font_size, 16);
         assert_eq!(view.locale, "en");
         assert_eq!(
@@ -7986,6 +7985,7 @@ mod tests {
             .expect("host settings channel closed");
         assert_eq!(view.theme, "system");
         assert!(view.color_scheme == "light" || view.color_scheme == "dark");
+        assert_eq!(view.palette, "forest");
         assert_eq!(view.font_size, 16);
         assert_eq!(view.locale, "en");
 

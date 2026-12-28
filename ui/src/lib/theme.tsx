@@ -12,6 +12,13 @@ import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { transport } from "../transport";
+import {
+  applyPalette,
+  detectPalette,
+  paletteChanged,
+  PALETTE_KEY,
+} from "./palettes";
+import type { PaletteId } from "./palettes";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
@@ -31,6 +38,13 @@ interface ThemeContextValue {
   /** Switch preference with the circular View Transitions reveal. */
   runThemeTransition: (
     theme: ThemePreference,
+    origin?: ThemeTransitionOrigin,
+  ) => void;
+  palette: PaletteId;
+  setPalette: (palette: PaletteId) => void;
+  /** Switch palette with the same circular reveal as light/dark. */
+  runPaletteTransition: (
+    palette: PaletteId,
     origin?: ThemeTransitionOrigin,
   ) => void;
 }
@@ -72,7 +86,6 @@ function applyTheme(theme: ResolvedTheme) {
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.style.colorScheme = theme;
-  root.removeAttribute("data-palette");
   const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
   if (meta) meta.content = theme === "dark" ? THEME_COLOR_DARK : THEME_COLOR_LIGHT;
 }
@@ -121,10 +134,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return initial;
   });
   const [systemDark, setSystemDark] = useState(systemPrefersDark);
+  const [palette, setPaletteState] = useState<PaletteId>(() => {
+    const initial = detectPalette();
+    applyPalette(initial);
+    return initial;
+  });
 
   const resolvedTheme: ResolvedTheme =
     theme === "system" ? (systemDark ? "dark" : "light") : theme;
   const resolvedThemeRef = useRef<ResolvedTheme>(resolvedTheme);
+  const paletteRef = useRef<PaletteId>(palette);
   const themeRef = useRef<ThemePreference>(theme);
   // Incremented per preference click so an in-flight Tauri `setTheme(null)`
   // cannot apply after the user has already picked something else.
@@ -144,12 +163,17 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Layout effects, not passive: a View Transition snapshots the "new" frame
-  // as soon as the update callback returns, so `.dark` must already be on the
-  // DOM by then.
+  // as soon as the update callback returns, so `.dark` / `data-palette` must
+  // already be on the DOM by then.
   useLayoutEffect(() => {
     applyTheme(resolvedTheme);
     resolvedThemeRef.current = resolvedTheme;
   }, [resolvedTheme]);
+
+  useLayoutEffect(() => {
+    applyPalette(palette);
+    paletteRef.current = palette;
+  }, [palette]);
 
   useLayoutEffect(() => {
     themeRef.current = theme;
@@ -162,6 +186,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       // Storage can be unavailable in private modes.
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PALETTE_KEY, palette);
+    } catch {
+      // Ignore storage failures.
+    }
+  }, [palette]);
 
   // WebView2 reports the OS preference through `prefers-color-scheme`.
   // Explicit light / dark must also reach the native window.
@@ -186,7 +218,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  // Without View Transitions or with reduced motion, apply the new theme immediately.
+  // Reveal a new appearance with a circle growing from `origin`. Light/dark
+  // and palette switches share this so both read as the same gesture. Without
+  // View Transitions or with reduced motion the mutation is applied plainly.
   const runAppearanceTransition = useCallback(
     (origin: ThemeTransitionOrigin | undefined, mutate: () => void) => {
       if (
@@ -306,14 +340,39 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     [runAppearanceTransition],
   );
 
+  const setPalette = useCallback(
+    (next: PaletteId) => setPaletteState(next),
+    [],
+  );
+
+  // Already-selected palettes are a no-op: no state change, no reveal.
+  const runPaletteTransition = useCallback(
+    (next: PaletteId, origin?: ThemeTransitionOrigin) => {
+      if (!paletteChanged(paletteRef.current, next)) return;
+      runAppearanceTransition(origin, () => setPaletteState(next));
+    },
+    [runAppearanceTransition],
+  );
+
   const value = useMemo(
     () => ({
       theme,
       resolvedTheme,
       setTheme,
       runThemeTransition,
+      palette,
+      setPalette,
+      runPaletteTransition,
     }),
-    [theme, resolvedTheme, setTheme, runThemeTransition],
+    [
+      theme,
+      resolvedTheme,
+      setTheme,
+      runThemeTransition,
+      palette,
+      setPalette,
+      runPaletteTransition,
+    ],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

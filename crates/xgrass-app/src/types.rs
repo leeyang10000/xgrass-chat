@@ -429,7 +429,7 @@ pub struct HostSettingsView {
     pub locale: String,
     /// `light`, `dark` or `system`.
     pub theme: String,
-    /// Retained for older apps; the host always publishes `neutral`.
+    /// Host palette id: `neutral`, `warm`, `forest`, `ocean`, `dusk` or `graphite`.
     pub palette: String,
     /// Transcript font size in px.
     pub font_size: u32,

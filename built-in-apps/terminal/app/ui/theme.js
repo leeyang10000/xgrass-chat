@@ -3,9 +3,8 @@
  *
  * Reads GET {appRoot}/host/settings and subscribes to
  * {appRoot}/host/settings/events (SSE `settings` frames), then applies
- * locale / theme / colorScheme / fontSize to <html> immediately, with no
- * reload. Host settings are read-only here. Palette presets were retired;
- * the wire field stays for compatibility and always resolves to neutral.
+ * locale / theme / colorScheme / palette / fontSize to <html> immediately,
+ * with no reload. Host settings are read-only here.
  *
  * Load synchronously from <head> (before style.css paints) so the cached
  * appearance is applied before first paint.
@@ -22,7 +21,7 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function (root) {
   "use strict";
 
-  var PALETTES = ["neutral"];
+  var PALETTES = ["neutral", "warm", "forest", "ocean", "dusk", "graphite"];
   var FONT_SIZES = [12, 13, 14, 15, 16, 18];
   var DEFAULT_FONT_SIZE = 13;
   var CACHE_KEY = "xgrass.app.hostSettings";
@@ -68,8 +67,7 @@
     var input = raw && typeof raw === "object" ? raw : {};
     var locale = input.locale === "en" ? "en" : input.locale === "zh" ? "zh" : browserLocale();
     var theme = input.theme === "light" || input.theme === "dark" ? input.theme : "system";
-    // Palette presets are retired: legacy ids normalize to the single canvas.
-    var palette = "neutral";
+    var palette = PALETTES.indexOf(input.palette) !== -1 ? input.palette : "neutral";
     var size = Number(input.fontSize);
     var fontSize = FONT_SIZES.indexOf(size) !== -1 ? size : DEFAULT_FONT_SIZE;
     var scheme;
@@ -95,7 +93,8 @@
     var html = doc.documentElement;
     html.classList.toggle("dark", view.colorScheme === "dark");
     html.dataset.theme = view.colorScheme;
-    html.removeAttribute("data-palette");
+    if (view.palette === "neutral") html.removeAttribute("data-palette");
+    else html.dataset.palette = view.palette;
     html.style.colorScheme = view.colorScheme;
     html.style.setProperty("--app-font-size", view.fontSize + "px");
     html.lang = view.locale === "en" ? "en" : "zh-CN";

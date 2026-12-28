@@ -29,7 +29,7 @@ the app UI:
 - `app.json` `icon` stays a short emoji or glyph. Use the SVG/PNG/favicon output
   for the app's own UI assets only.
 - For in-UI marks, prefer a one-colour SVG using `currentColor` or host tokens
-  (`var(--text)`, `var(--blue)`) so it follows light/dark theme. Keep brand
+  (`var(--text)`, `var(--blue)`) so it follows theme and palette. Keep brand
   colours only for the standalone icon and brand-kit files.
 - Only the upstream lite layout is bundled: `assets/library/` holds catalog
   metadata (`catalog.json`, `classifications.json`, `stats.json`) and no logo SVG
@@ -71,9 +71,8 @@ the app UI:
 - **Inbox is app-to-lead.** A running app can POST messages into the host
   inbox. The lead merges them into the next idle turn; they render as
   `AppMessageCard`s on an assistant row.
-- **Host settings are read-only.** An app UI may read locale, theme, fontSize,
-  workdir and colorScheme (the legacy `palette` field is always `"neutral"`). It
-  cannot write host settings.
+- **Host settings are read-only.** An app UI may read locale, theme, palette,
+  fontSize, workdir and colorScheme. It cannot write host settings.
 - **App data lives on the host.** An app's logo, description, files and every
   piece of data it produces (including UI preferences) are stored on the machine
   that runs the harness, under the app's install root; clients only load and
@@ -500,17 +499,17 @@ GET /apps/<key-path>/host/settings/events    -> text/event-stream
 {
   "locale": "zh",
   "theme": "system",
-  "palette": "neutral",
+  "palette": "ocean",
   "fontSize": 16,
   "workdir": "D:\\workspace",
   "colorScheme": "light"
 }
 ```
 
-- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`.
-  `palette` is kept for wire compatibility only: palette presets were retired
-  and the value is always `neutral`. `fontSize` is the host transcript size in
-  px (default 13). `colorScheme` is the resolved light/dark value.
+- `locale` is `zh` or `en`. `theme` is `light` / `dark` / `system`. `palette`
+  is the live host canvas id: `neutral` (Orca default) or `warm` / `forest` /
+  `ocean` / `dusk` / `graphite`. `fontSize` is the host transcript size in px
+  (default 13). `colorScheme` is the resolved light/dark value.
 - The SSE stream first sends the current snapshot as `event: settings`, then
   the same event whenever appearance, workdir, or locale changes. `data` is a
   full JSON snapshot.
@@ -589,7 +588,7 @@ them.
 Every app UI **must** follow the host appearance and keep following it while it
 is open. This applies to bundled built-ins and to third-party apps alike. An app
 that only reads `prefers-color-scheme`, or reads the settings once on load, is
-not acceptable: the user changes theme, font size and language from
+not acceptable: the user changes theme, palette, font size and language from
 Settings while apps are open, and the app must change with them, without reload.
 
 Requirements:
@@ -600,18 +599,22 @@ Requirements:
    the page path (`location.pathname.split("/ui/")[0]`). `url` UI: forward both
    routes through your own same-origin server route with the fixed gateway
    upstream (see `examples/tasks-app/app/server.js`).
-2. **Apply the live fields.** `theme`/`colorScheme` (light or dark),
-   `fontSize` and `locale`. The legacy `palette` field is always `neutral`;
-   ignore it. When `theme` is `system`, also listen to
+2. **Apply all five fields live.** `theme`/`colorScheme` (light or dark),
+   `palette`, `fontSize` and `locale`. Set `html.dataset.palette` for
+   `warm`/`forest`/`ocean`/`dusk`/`graphite` and remove `data-palette` for
+   `neutral`. When `theme` is `system`, also listen to
    `prefers-color-scheme` changes and re-resolve. Never write settings back.
 3. **Use the xgrass design tokens, not your own colours.** Use the same token
-   names and values as the host canvas (`ui/src/styles.css`, the Orca light/dark
-   canvas): `--bg`, `--bg-soft`, `--surface`, `--surface-strong`, `--text`,
-   `--secondary`, `--tertiary`, `--caption`, `--border`, `--border-strong`,
-   `--hover`, `--primary`, `--primary-foreground`, `--blue` (links, selection,
-   unread), `--blue-soft`, `--blue-border`, `--green`, `--red`, `--amber`,
-   `--on-danger`, `--code-bg`. Switch light/dark only with `html.dark`;
-   palette presets are retired and there is no `data-palette` attribute. Style
+   names and values as the host canvas (`ui/src/styles.css`: the Orca
+   light/dark canvas plus the five tinted palette overlays): `--bg`,
+   `--bg-soft`, `--surface`, `--surface-strong`, `--text`, `--secondary`,
+   `--tertiary`, `--caption`, `--border`, `--border-strong`, `--hover`,
+   `--primary`, `--primary-foreground`, `--blue` (links, selection, unread),
+   `--blue-soft`, `--blue-border`, `--green`, `--red`, `--amber`,
+   `--on-danger`, `--code-bg`. Switch light/dark with `html.dark` and follow
+   the host palette with `html[data-palette="warm|forest|ocean|dusk|graphite"]`
+   (`neutral` is the default and has no attribute block). Palette overlays
+   only change the canvas and `--blue` tokens; `--primary` stays Orca. Style
    with `var(--token)`; no hard-coded hex colours in component styles.
 4. **Match the xgrass look.** Quiet Orca desktop chrome, not a marketing
    landing page: canvas `--bg` with `--surface` cards, hairline `0.5px`
@@ -632,7 +635,7 @@ Requirements:
 
 Reference implementation: all five built-in apps (Knowledge, Library, Tasks,
 Browser, Terminal) ship
-`theme.css` (Orca light/dark tokens, no palette presets) and `theme.js`
+`theme.css` (Orca light/dark tokens + tinted palette overlays) and `theme.js`
 (settings fetch + SSE + system-scheme listener + cached first paint +
 `XgrassTheme.onChange`) under `built-in-apps/<id>/app/ui/`. All copies
 must stay byte-identical: edit `knowledge`'s and run
@@ -653,7 +656,8 @@ function apply(s) {
   const isDark = s.theme === "system" ? dark.matches : s.theme === "dark";
   const html = document.documentElement;
   html.classList.toggle("dark", isDark);
-  html.removeAttribute("data-palette");
+  if (s.palette && s.palette !== "neutral") html.dataset.palette = s.palette;
+  else html.removeAttribute("data-palette");
   html.style.colorScheme = isDark ? "dark" : "light";
   html.style.setProperty("--app-font-size", s.fontSize + "px");
   html.lang = s.locale === "en" ? "en" : "zh-CN";
@@ -668,7 +672,7 @@ dark.addEventListener("change", () => last && last.theme === "system" && apply(l
 addEventListener("pagehide", () => source.close());
 ```
 
-Acceptance: switch light/dark/system, font size and zh/en in
+Acceptance: switch light/dark/system, each palette, font size and zh/en in
 Settings while the app is open; every surface, border, chip, chart/SVG stroke
 and empty/error state must change immediately, with no leftover white or black
 panels and body text at least 4.5:1 against its background.
@@ -816,9 +820,9 @@ only by matching CSS text:
 - Spacing and shape: reuse a small spacing/radius scale and thin separators;
   controls align consistently and the final content line is not clipped.
 - Host appearance stays live: read `GET .../host/settings` on load, subscribe to
-  `/host/settings/events`, and update `locale`, `theme`, `colorScheme` and
-  `fontSize` immediately without reload, including zh/en copy and system
-  light/dark changes (palette is retired and always neutral).
+  `/host/settings/events`, and update `locale`, `theme`, `colorScheme`,
+  `palette` and `fontSize` immediately without reload, including zh/en copy,
+  palette changes and system light/dark changes.
 - Normal text contrast should be at least 4.5:1 against its actual rendered
   background (including opacity and layered surfaces). Do not encode the
   shared-Agent-tab boundary with color alone; keep localized text such as
@@ -837,7 +841,7 @@ only by matching CSS text:
 
 - On load, read `GET .../host/settings` and subscribe to
   `GET .../host/settings/events`. On each `event: settings`, update locale,
-  theme and font size immediately (palette is retired and always neutral).
+  theme, palette and font size immediately.
 - For live business updates, subscribe to the app activity SSE from the base
   path (static UI: gateway base; `url` UI: your fixed-upstream forwarder).
 - Parse `snapshot` and `activity` frames with the exact fields above. Merge
@@ -901,8 +905,7 @@ window.addEventListener("beforeunload", () => source.close());
   gateway upstream with `XGRASS_AGENT_URL` + `XGRASS_APP_KEY` and preserves
   `Last-Event-ID`; never accept a target URL and never add wildcard CORS.
 - Follow host `locale` (zh/en copy), `theme`/`colorScheme` (light/dark),
-  and `fontSize`, live and without reload (palette is retired and always
-  neutral). This is required for every
+  `palette`, and `fontSize`, live and without reload. This is required for every
   app, built-in or third-party; see "Follow the host theme (required for every
   app)". When `theme` is `system`, the host pushes resolved `colorScheme`
   changes. Visual design and restyles also load `ui-ux-pro-max` and apply

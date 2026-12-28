@@ -16,20 +16,23 @@ open. Do not read `prefers-color-scheme` alone. Do not freeze theme, font size,
 or locale at first paint.
 
 1. `GET .../host/settings`, then `EventSource` on `.../host/settings/events`.
-2. Apply `theme` / `colorScheme`, `fontSize`, and `locale` on every
+2. Apply `theme` / `colorScheme`, `palette`, `fontSize`, and `locale` on every
    `settings` frame. When `theme` is `system`, also listen to
-   `prefers-color-scheme`.
-   The `palette` field remains in the wire snapshot for installed third-party
-   apps, is retired, and is always `"neutral"`. Do not add palette UI and do
-   not write `data-palette`.
+   `prefers-color-scheme`. The host palette is live: `neutral` is the Orca
+   default (no `data-palette` attribute), and `warm`, `forest`, `ocean`, `dusk`,
+   `graphite` apply via `html[data-palette="<id>"]`. Remove the attribute when
+   the palette is `neutral`. Do not add your own palette picker; users choose
+   the host palette in Settings.
 3. Style with the host canvas tokens from `ui/src/styles.css` (copied into
    built-in `theme.css`): `--bg`, `--bg-soft`, `--surface`, `--surface-strong`,
    `--text`, `--secondary`, `--tertiary`, `--caption`, `--border`,
    `--border-strong`, `--hover`, `--primary`, `--primary-foreground`,
    `--blue` (links, selection, unread), `--blue-soft`, `--blue-border`,
    `--green`, `--red`, `--amber`, `--code-bg`, `--card-shadow`,
-   `--focus-ring`, `--sans`, `--mono`. Switch light/dark only with `html.dark`
-   (no palette attributes; the Orca light/dark canvas is the only scheme).
+   `--focus-ring`, `--sans`, `--mono`. Switch light/dark with `html.dark` and
+   follow the host palette with `html[data-palette="..."]`. Palette overlays
+   only tint the canvas and `--blue` tokens; `--primary` /
+   `--primary-foreground` stay Orca so filled buttons keep high contrast.
 4. Use `var(--token)` in component CSS. No raw hex in app styles. Charts, SVG
    strokes, empty states, and error banners must follow the same tokens.
 5. Re-render zh/en copy when `locale` changes.
@@ -110,8 +113,8 @@ only; emit plain CSS against host tokens.
 ## Hard no
 
 - Public CDNs, webfonts, remote scripts, remote images
-- Parallel theme systems, palette presets, `data-palette`, or hard-coded hex
-  in component CSS
+- Parallel theme systems, custom palette presets or hex palettes of your own,
+  or hard-coded hex in component CSS
 - `prefers-color-scheme` as the only dark-mode source
 - Disabling zoom, hover-only actions, missing focus rings
 - Mixing a generated landing-page style (glass, aurora, clay, brutalism) into

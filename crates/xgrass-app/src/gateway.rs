@@ -4859,7 +4859,7 @@ mod tests {
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["locale"], "en");
         assert_eq!(body["theme"], "dark");
-        assert_eq!(body["palette"], "neutral");
+        assert_eq!(body["palette"], "ocean");
         assert_eq!(body["fontSize"], 16);
         assert_eq!(body["workdir"], "D:/work/project");
         assert_eq!(body["colorScheme"], "dark");

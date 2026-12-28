@@ -28,6 +28,8 @@ import type { ChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
 import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
+import { PALETTES } from "../lib/palettes";
+import type { PaletteId } from "../lib/palettes";
 import { persistHostAppearance } from "../lib/hostAppearance";
 import { isAppearanceTransitioning, useTheme } from "../lib/theme";
 import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
@@ -412,7 +414,13 @@ function AboutPane() {
 
 function AppearancePane() {
   const { t, locale, setLocale } = useLocale();
-  const { theme, runThemeTransition } = useTheme();
+  const {
+    theme,
+    resolvedTheme,
+    runThemeTransition,
+    palette,
+    runPaletteTransition,
+  } = useTheme();
   const [fontSize, setFontSize] = useState<ChatFontSize>(detectChatFontSize);
 
   const changeFontSize = (value: string) => {
@@ -421,6 +429,7 @@ function AppearancePane() {
     saveChatFontSize(next);
     persistHostAppearance({
       theme,
+      palette,
       locale,
       fontSize: next,
     });
@@ -447,6 +456,7 @@ function AppearancePane() {
                   runThemeTransition(option.id, originOf(event.currentTarget));
                   persistHostAppearance({
                     theme: option.id,
+                    palette,
                     locale,
                     fontSize,
                   });
@@ -454,6 +464,60 @@ function AppearancePane() {
               >
                 <Glyph size={14} strokeWidth={1.75} aria-hidden="true" />
                 <span>{t(option.key)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <h3 className="settings-section-title">{t("appearance.palette")}</h3>
+        <div
+          className="palette-grid"
+          role="radiogroup"
+          aria-label={t("appearance.palette")}
+        >
+          {PALETTES.map((option) => {
+            const selected = option.id === palette;
+            // Preview with the scheme the app is actually in, otherwise a
+            // dark-mode user only ever sees bright swatches.
+            const swatch = resolvedTheme === "dark" ? option.dark : option;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className="palette-option"
+                onClick={(event) => {
+                  runPaletteTransition(
+                    option.id as PaletteId,
+                    originOf(event.currentTarget),
+                  );
+                  persistHostAppearance({
+                    theme,
+                    palette: option.id,
+                    locale,
+                    fontSize,
+                  });
+                }}
+              >
+                <span
+                  className="palette-swatch"
+                  style={{ background: swatch.canvas }}
+                >
+                  <span
+                    className="palette-swatch-accent"
+                    style={{ background: swatch.accent }}
+                  />
+                  <span
+                    className="palette-swatch-card"
+                    style={{ background: swatch.card }}
+                  />
+                </span>
+                <span className="palette-label">
+                  {t(`appearance.palette.${option.id}`)}
+                </span>
               </button>
             );
           })}
@@ -475,6 +539,7 @@ function AppearancePane() {
               setLocale("zh");
               persistHostAppearance({
                 theme,
+                palette,
                 locale: "zh",
                 fontSize,
               });
@@ -490,6 +555,7 @@ function AppearancePane() {
               setLocale("en");
               persistHostAppearance({
                 theme,
+                palette,
                 locale: "en",
                 fontSize,
               });

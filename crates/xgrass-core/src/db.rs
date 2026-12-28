@@ -154,7 +154,10 @@ impl Db {
                 "thinking" => settings.thinking = Some(value),
                 "permission" => settings.permission = Some(value),
                 "theme" => settings.theme = Some(value),
-                "palette" => settings.palette = Some("neutral".into()),
+                "palette" => {
+                    settings.palette =
+                        Some(crate::settings::effective_palette(Some(value.as_str())).to_string())
+                }
                 "locale" => settings.locale = Some(value),
                 "busySend" => settings.busy_send = Some(value),
                 "afterDispatch" => settings.after_dispatch = Some(value),
@@ -226,7 +229,7 @@ impl Db {
         push_field(&mut fields, "thinking", &settings.thinking);
         push_field(&mut fields, "permission", &settings.permission);
         push_field(&mut fields, "theme", &settings.theme);
-        fields.push(("palette", "neutral".into()));
+        push_field(&mut fields, "palette", &settings.palette);
         push_field(&mut fields, "locale", &settings.locale);
         push_field(&mut fields, "busySend", &settings.busy_send);
         push_field(&mut fields, "afterDispatch", &settings.after_dispatch);
@@ -599,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_palette_is_normalized_without_migrating_explicit_font_size() {
+    fn stored_palette_is_loaded_and_normalized_without_rewriting_or_changing_font_size() {
         let dir = temp_dir();
         let db = Db::open(&dir.join("xgrass.db")).unwrap();
         db.conn
@@ -622,7 +625,7 @@ mod tests {
                 .unwrap()
         };
         let mut settings = db.load_settings().unwrap();
-        assert_eq!(settings.palette.as_deref(), Some("neutral"));
+        assert_eq!(settings.palette.as_deref(), Some("ocean"));
         assert_eq!(settings.font_size_px(), 14);
         assert_eq!(stored_palette(), "ocean");
 
@@ -630,11 +633,22 @@ mod tests {
             palette: Some("forest".into()),
             ..Settings::default()
         });
-        assert_eq!(settings.palette.as_deref(), Some("neutral"));
+        assert_eq!(settings.palette.as_deref(), Some("forest"));
+        db.save_settings(&settings).unwrap();
+        assert_eq!(stored_palette(), "forest");
+
+        settings.merge(Settings {
+            palette: Some("unknown".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.palette.as_deref(), Some("forest"));
+
         settings.palette = Some("unknown".into());
         db.save_settings(&settings).unwrap();
-        assert_eq!(stored_palette(), "neutral");
-        assert_eq!(db.load_settings().unwrap().font_size_px(), 14);
+        assert_eq!(stored_palette(), "unknown");
+        let reloaded = db.load_settings().unwrap();
+        assert_eq!(reloaded.palette.as_deref(), Some("neutral"));
+        assert_eq!(reloaded.font_size_px(), 14);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -708,6 +722,7 @@ mod tests {
             )]
         );
         assert_eq!(loaded.theme.as_deref(), Some("dark"));
+        assert_eq!(loaded.palette.as_deref(), Some("warm"));
         assert_eq!(loaded.busy_send_name(), "now");
         assert_eq!(loaded.after_dispatch_name(), "wait");
         assert_eq!(loaded.on_crash_tasks_name(), "continue");
