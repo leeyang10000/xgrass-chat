@@ -440,6 +440,8 @@ html.tauri .app {
   background: color-mix(in srgb, var(--bg) 86%, transparent);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+  user-select: none;
+  -webkit-user-select: none;
   z-index: 1300;
 }
 
