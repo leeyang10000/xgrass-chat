@@ -6857,25 +6857,37 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   top: 16px;
   right: 6px;
   bottom: 16px;
-  z-index: 2;
+  z-index: 3;
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-end;
+  align-items: stretch;
+  width: auto;
+  max-width: min(280px, calc(100% - 16px));
+  min-height: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.turn-rail-ticks {
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  gap: 4px;
-  width: 22px;
+  width: 18px;
+  height: 100%;
   min-height: 0;
-  pointer-events: none;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
+  padding: 2px 0;
+  opacity: 1;
+  transition: opacity 140ms ease;
 }
 
 .turn-rail-tick {
-  pointer-events: auto;
-  flex: none;
-  width: 22px;
-  height: 18px;
+  flex: 1 1 0;
+  min-height: 3px;
+  max-height: 14px;
+  width: 18px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -6885,34 +6897,174 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   place-items: center;
 }
 
-.turn-rail-tick::after {
-  content: "";
+.turn-rail-flyout {
+  --turn-rail-row: 22px;
+  --turn-rail-gap: 2px;
+  position: absolute;
+  right: 0;
+  top: 50%;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--turn-rail-gap);
+  width: max-content;
+  max-width: min(240px, 70vw);
+  height: fit-content;
+  max-height: min(
+    100%,
+    calc(
+      var(--turn-rail-visible, 10) * var(--turn-rail-row)
+      + (var(--turn-rail-visible, 10) - 1) * var(--turn-rail-gap)
+      + 16px
+    )
+  );
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 8px 6px 8px 12px;
+  border: 0.5px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface-strong);
+  box-shadow: var(--popover-shadow);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(8px, -50%) scale(0.96);
+  transform-origin: right center;
+  transition:
+    opacity 160ms ease,
+    transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.turn-rail:is(:hover, :focus-within) .turn-rail-flyout {
+  opacity: 1;
+  transform: translate(0, -50%);
+  pointer-events: auto;
+}
+
+.turn-rail:not([data-dense]):is(:hover, :focus-within) .turn-rail-ticks {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.turn-rail[data-dense] .turn-rail-flyout {
+  right: 18px;
+}
+
+.turn-rail[data-dense] .turn-rail-row {
+  grid-template-columns: max-content;
+  column-gap: 0;
+}
+
+.turn-rail[data-dense] .turn-rail-row .turn-rail-mark {
+  display: none;
+}
+
+.turn-rail-row {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  flex: 0 0 auto;
+  grid-template-columns: max-content 10px;
+  align-items: center;
+  column-gap: 10px;
+  width: auto;
+  min-height: var(--turn-rail-row, 22px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.turn-rail-label {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: right;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.turn-rail-mark {
+  justify-self: center;
   width: 6px;
-  height: 6px;
+  height: 4px;
   border-radius: 3px;
   background: var(--border-strong);
-  transition: height 120ms ease, background 120ms ease, width 120ms ease;
+  transition:
+    height 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    width 160ms ease,
+    background 160ms ease,
+    box-shadow 160ms ease;
 }
 
-.turn-rail-tick:hover::after,
-.turn-rail-tick:focus-visible::after {
-  width: 8px;
-  height: 8px;
-  background: var(--secondary);
-}
-
-.turn-rail-tick[aria-current="true"]::after {
+.turn-rail-tick .turn-rail-mark {
+  height: 3px;
   width: 6px;
-  height: 14px;
+}
+
+.turn-rail-row[aria-current="true"] .turn-rail-label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.turn-rail-tick[aria-current="true"] .turn-rail-mark,
+.turn-rail-row[aria-current="true"] .turn-rail-mark {
+  width: 6px;
+  height: 12px;
   background: var(--text);
 }
 
-.turn-rail-tick:focus-visible {
+.turn-rail:is(:hover, :focus-within) .turn-rail-row[aria-current="true"]:not(:hover):not([data-hover]) .turn-rail-label {
+  color: var(--tertiary);
+  font-weight: 400;
+}
+
+.turn-rail:is(:hover, :focus-within) .turn-rail-tick[aria-current="true"]:not(:hover):not([data-hover]) .turn-rail-mark {
+  height: 3px;
+  background: var(--border-strong);
+}
+
+.turn-rail:is(:hover, :focus-within) .turn-rail-row[aria-current="true"]:not(:hover):not([data-hover]) .turn-rail-mark {
+  height: 4px;
+  background: var(--border-strong);
+}
+
+.turn-rail-row:hover .turn-rail-label,
+.turn-rail-row:focus-visible .turn-rail-label,
+.turn-rail-row[data-hover] .turn-rail-label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.turn-rail-tick:hover .turn-rail-mark,
+.turn-rail-row:hover .turn-rail-mark,
+.turn-rail-tick:focus-visible .turn-rail-mark,
+.turn-rail-row:focus-visible .turn-rail-mark,
+.turn-rail-tick[data-hover] .turn-rail-mark,
+.turn-rail-row[data-hover] .turn-rail-mark {
+  height: 12px;
+  background: var(--text);
+}
+
+.turn-rail-tick:focus-visible,
+.turn-rail-row:focus-visible {
   outline: none;
 }
 
-.turn-rail-tick:focus-visible::after {
+.turn-rail-tick:focus-visible .turn-rail-mark,
+.turn-rail-row:focus-visible .turn-rail-mark {
   box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.turn-rail[data-dense] .turn-rail-tick {
+  max-height: 8px;
 }
 
 .chat-pane .turn-rail {

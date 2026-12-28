@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { transcriptRoundMarkers } from "./transcriptRounds.ts";
+import { transcriptRoundMarkers, TURN_RAIL_VISIBLE } from "./transcriptRounds.ts";
 import type { Entry, UserEntry } from "../types.ts";
 
 function user(id: string, text: string): UserEntry {
@@ -36,4 +36,8 @@ test("transcript rounds skip assistant rows and keep user prompt order", () => {
     { id: "u1", label: "查江门明天天气" },
     { id: "u2", label: "改成后天 再看湿度" },
   ]);
+});
+
+test("turn rail flyout shows at most ten rows before scrolling", () => {
+  assert.equal(TURN_RAIL_VISIBLE, 10);
 });

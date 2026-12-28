@@ -22,11 +22,19 @@ export function useFollowScroll(
   const followFrameRef = useRef<number | null>(null);
   const [showBack, setShowBack] = useState(false);
 
-  const scrollTo = useCallback((top?: number) => {
+  const scrollTo = useCallback((top?: number, smooth = false) => {
     const node = scrollRef.current;
     if (!node) return;
+    const dest = top ?? node.scrollHeight;
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     pinningRef.current = true;
-    node.scrollTop = top ?? node.scrollHeight;
+    if (smooth && !reduceMotion) {
+      node.scrollTo({ top: dest, behavior: "smooth" });
+    } else {
+      node.scrollTop = dest;
+    }
     lastScrollTopRef.current = node.scrollTop;
     if (pinClearFrameRef.current === null) {
       pinClearFrameRef.current = window.requestAnimationFrame(() => {
@@ -70,7 +78,7 @@ export function useFollowScroll(
   const backToBottom = useCallback(() => {
     followRef.current = true;
     setShowBack(false);
-    scrollTo();
+    scrollTo(undefined, true);
   }, [scrollTo]);
 
   const pinFollow = useCallback(() => {

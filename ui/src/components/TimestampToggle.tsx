@@ -17,7 +17,8 @@ export function TimestampToggle({
   if (value === undefined || value === null || value === "") return null;
   const millis = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(millis) || millis <= 0) return null;
-  const relative = formatRelativeTime(value, now ?? Date.now(), locale);
+  const clock = now && now > 0 ? now : Date.now();
+  const relative = formatRelativeTime(value, clock, locale);
   const absolute = formatExactDateTime(value, locale);
   return (
     <button

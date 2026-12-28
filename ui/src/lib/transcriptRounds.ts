@@ -16,6 +16,9 @@ export function transcriptRoundMarkers(entries: Entry[]): TranscriptRound[] {
   return rounds;
 }
 
+/** Visible label rows in the hover flyout; extra rounds scroll inside. */
+export const TURN_RAIL_VISIBLE = 10;
+
 /** The round whose user row sits at or above the viewport probe line. */
 export function activeTranscriptRound(
   root: HTMLElement,
@@ -33,7 +36,7 @@ export function activeTranscriptRound(
   return active;
 }
 
-function cssEscape(value: string): string {
+export function cssEscape(value: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(value);
   }
