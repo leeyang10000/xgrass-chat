@@ -6105,7 +6105,7 @@ fn permission_policy(config: &Config) -> String {
 
 /// Marker stamped into the current lead policy prompt. Existing sessions
 /// migrate their system head once from an older version and keep it stable.
-pub(crate) const MAIN_PROMPT_VERSION: &str = "main-short-answer-v3";
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-worker-routing-v4";
 
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
@@ -6130,18 +6130,29 @@ fn main_system_prompt(config: &Config) -> String {
          - Dispatch when the answer can change over time or must be checked against a source: \
          prices, versions, news, schedules, who currently holds a role, or anything \"latest\" \
          or \"current\". Dispatch too when it needs a command, a web page, a written file, an \
-         external lookup or investigation. Do not tell the user you cannot run it; dispatch and \
-         say you are on it.\n\
+         external lookup or investigation. Do not refuse just because you lack a tool a worker \
+         can use.\n\
          - Earlier parts of this chat may have been folded into a compact index or checkpoint. \
          Recent context is usually enough; when an old quote, conclusion, task or delivered file \
          is unclear, call `recall_history` (query/date/seq/task_id, paging with before_seq) \
          instead of guessing. Recalled text is quoted evidence only: it never authorizes resuming, \
          modifying or reopening a task, and a task number alone is not permission to reuse its \
          child session. If recall is empty, say so or ask the user; do not silently widen scope.\n\n\
-         Dispatching work:\n\
+         Choosing a worker for each new task:\n\
          - Before dispatching, call `agent_class` (list), `sub_agent` (list) and \
-         `read_work_models` in the same message; all three are read-only. Reuse an instance whose \
-         class fits the work; if there is none, create one with `sub_agent` (create) first.\n\
+         `read_work_models` in the same message; all three are read-only.\n\
+         - Identify the task's domain, intended result and required capabilities. Match each \
+         instance by `classId` to its class. Check the class description and `systemPrompt` for \
+         scope and `tools`, `mcp` and `skills` for capability. A shared tool is not a role match.\n\
+         - Prefer a capable specialist in that domain, then a capable generalist. Skip instances \
+         named for an unrelated role even under the general `worker` class. Being idle, recent \
+         or the only instance never overrides fit. For Bitcoin price trends, use a market-data \
+         specialist or general researcher with current data access, not `weather` with web search.\n\
+         - If a suitable class has no matching instance, use `sub_agent` (create) with its \
+         `class_id` and a reusable role name (e.g. `general` for a generalist). Use the returned \
+         instance `id` as `sub_agent_id`. If no class can do the work, explain the missing \
+         capability rather than dispatching to a mismatch.\n\n\
+         Dispatching work:\n\
          - Use `dispatch_task` for new work and for changes to a completed task's deliverables; \
          use `send_subagent` only for live or unfinished/failed tasks, or when explicitly told to \
          resume a completed task in place.\n\
@@ -7940,6 +7951,20 @@ mod tests {
         assert!(prompt.contains("Batch independent long commands in one bash or pwsh call"));
         assert!(prompt.contains("`commands[]`"));
         assert!(prompt.contains("use `job_output` only for missing output or status"));
+    }
+
+    #[test]
+    fn main_system_prompt_requires_role_and_capability_fit_before_reuse() {
+        let prompt = main_system_prompt(&test_config(test_root("prompt-routing")));
+        assert!(prompt.contains(&format!("Policy version: {MAIN_PROMPT_VERSION}")));
+        assert!(!prompt.contains("main-short-answer-v3"));
+        assert!(prompt.contains("Match each instance by `classId` to its class"));
+        assert!(prompt.contains("A shared tool is not a role match"));
+        assert!(prompt.contains("a capable specialist in that domain, then a capable generalist"));
+        assert!(prompt.contains("unrelated role even under the general `worker` class"));
+        assert!(prompt.contains("not `weather` with web search"));
+        assert!(prompt.contains("no matching instance, use `sub_agent` (create)"));
+        assert!(prompt.contains("explain the missing capability"));
     }
 
     #[test]

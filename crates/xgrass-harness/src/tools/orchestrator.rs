@@ -378,6 +378,10 @@ fn related_task_ids(args: &Value) -> Result<Vec<i64>, String> {
 #[async_trait]
 impl Tool for DispatchTaskTool {
     fn schema(&self) -> ToolSchema {
+        let target = json!({
+            "type": "number",
+            "description": "Instance id, not class id. Match both the instance's role and its class capabilities to this task. Prefer a capable generalist over an unrelated specialist."
+        });
         let task = json!({
             "type": "string",
             "description": "This worker's goal, unseen context, constraints and observable success criteria. When revising a completed task, pass its id in related_task_ids and give only the delta; do not retype the whole old report. Include exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
@@ -397,7 +401,7 @@ impl Tool for DispatchTaskTool {
             json!({
                 "type": "object",
                 "properties": {
-                    "sub_agent_id": { "type": "number", "description": "Target instance id for a single task." },
+                    "sub_agent_id": target.clone(),
                     "title": title.clone(),
                     "task": task.clone(),
                     "related_task_ids": related.clone(),
@@ -409,7 +413,7 @@ impl Tool for DispatchTaskTool {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "sub_agent_id": { "type": "number", "description": "Target instance id." },
+                                "sub_agent_id": target,
                                 "title": title,
                                 "task": task,
                                 "related_task_ids": related,
@@ -739,6 +743,16 @@ mod tests {
             .unwrap_or_default();
         assert!(tasks_description.contains("cloned instances"));
         assert!(tasks_description.contains("serial mode"));
+        let properties = &schema.parameters["properties"];
+        let target = &properties["sub_agent_id"];
+        assert_eq!(
+            target,
+            &properties["tasks"]["items"]["properties"]["sub_agent_id"]
+        );
+        assert!(target["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instance's role and its class capabilities"));
         let single_task = schema.parameters["properties"]["task"]["description"]
             .as_str()
             .unwrap_or_default();
