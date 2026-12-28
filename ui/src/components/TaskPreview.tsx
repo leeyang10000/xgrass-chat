@@ -3,14 +3,24 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import type {
   AssistantEntry,
+  AttachmentRef,
   ChatEvent,
   Citation,
+  CompactEntry,
+  CompactionJobView,
   Entry,
+  PlanModeState,
+  PlanReviewAsk,
   PresentedFile,
+  QuestionAnswer,
+  QuestionAsk,
   QuestionSpec,
+  SkillInfo,
   TaskPreviewPayload,
   TodoItem,
+  UserEntry,
   WorkerSummary,
+  WorkspaceMention,
 } from "../types";
 import {
   applyProcessTurns,
@@ -32,17 +42,22 @@ import {
   hintToPayload,
   type TaskPreviewHint,
 } from "../lib/taskPreview";
-import type { ContextUsage } from "../metrics";
+import { extractDraft } from "../mentions";
+import { formatBodyWithQuotes } from "../quotes";
+import { parseCompactCommand, parseModeCommand } from "../skills";
+import { EMPTY_SESSION_STATS, foldSessionStats } from "../session-stats";
 import { transport } from "../transport";
 import {
   addWorkspaceChanges,
   appendText,
   appendThinking,
   applyContextUsage,
+  bindQuestionAsk,
   continueLatestAssistant,
   finishThinking,
   latestAssistantIndex,
   newAssistant,
+  settleQuestionAsk,
   startContinuedTurn,
   startTool,
   uid,
@@ -50,12 +65,15 @@ import {
   withLatestAssistant,
 } from "../turns";
 import { AssistantView } from "./AssistantView";
-import { TodoListPanel } from "./TodoListPanel";
-import { UserRow } from "./UserRow";
+import { Composer } from "./Composer";
+import type { QueuedMessage } from "./QueuePanel";
+import { CompactRow, UserRow } from "./UserRow";
 
 const loadTaskPreview = createPreviewLoader((taskId, view) =>
   transport.taskPreview(taskId, { view }),
 );
+
+const OPTIMISTIC_MATCH_MS = 15_000;
 
 function summaryFiles(value: unknown): PresentedFile[] {
   if (!Array.isArray(value)) return [];
@@ -120,10 +138,136 @@ function resumeIfRunning(entries: Entry[], status: string): Entry[] {
   );
 }
 
+function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
+  if (picked.length === 0) return undefined;
+  return picked.map((file) => ({
+    name: file.name,
+    path: "",
+    size: file.size,
+    previewUrl: URL.createObjectURL(file),
+  }));
+}
+
+function userEntry(
+  text: string,
+  picked: File[],
+  options: { id?: string; timestamp?: number; queued?: boolean; plan?: boolean } = {},
+): UserEntry {
+  return {
+    kind: "user",
+    id: options.id ?? uid("user"),
+    text,
+    timestamp: options.timestamp ?? Date.now(),
+    attachments: attachmentRefs(picked),
+    queued: options.queued,
+    plan: options.plan,
+  };
+}
+
+function compactErrorEntry(message: string): Entry {
+  return {
+    kind: "compact",
+    id: uid("compact"),
+    timestamp: Date.now(),
+    count: 0,
+    summary: "",
+    error: message,
+  };
+}
+
+function applyCompactJob(
+  previous: Entry[],
+  job: CompactionJobView,
+  error?: string,
+): Entry[] {
+  const isManual = job.source === "manual" || job.trigger === "manual";
+  const work = (job.shadowed ?? 0) + (job.pruned ?? 0);
+  const existingIndex = previous.findIndex(
+    (entry) => entry.kind === "compact" && entry.jobId === job.id,
+  );
+  if (existingIndex === -1 && !isManual && !(job.status === "applied" && work > 0)) {
+    return previous;
+  }
+  const live = job.status === "queued" || job.status === "running" || job.status === "ready";
+  const count = job.status === "applied" ? work : 0;
+  if (existingIndex !== -1) {
+    const next = [...previous];
+    const current = next[existingIndex] as CompactEntry;
+    next[existingIndex] = { ...current, count, live, error };
+    return next;
+  }
+  const entry: CompactEntry = {
+    kind: "compact",
+    id: `compact-job-${job.id}`,
+    jobId: job.id,
+    timestamp: job.updatedAt ?? job.createdAt ?? Date.now(),
+    count,
+    summary: "",
+    live,
+    error,
+  };
+  const liveIndex = latestAssistantIndex(previous);
+  if (liveIndex === -1) return [...previous, entry];
+  const next = [...previous];
+  next.splice(liveIndex, 0, entry);
+  return next;
+}
+
+function normalizeQuestionAsk(requestId: string, questions: QuestionSpec[]): QuestionAsk {
+  return {
+    requestId,
+    questions: questions.map((item, index) => ({
+      id: item.id?.trim() || `q${index + 1}`,
+      question: item.question,
+      header: item.header ?? "",
+      options: item.options ?? [],
+      multi_select: Boolean(item.multi_select),
+    })),
+  };
+}
+
+function normalizeAttachments(value: unknown): AttachmentRef[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const attachments = value.flatMap((raw) => {
+    if (!raw || typeof raw !== "object") return [];
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.name !== "string") return [];
+    return [
+      {
+        name: entry.name,
+        path: typeof entry.path === "string" ? entry.path : "",
+        size: typeof entry.size === "number" ? entry.size : undefined,
+      },
+    ];
+  });
+  return attachments.length > 0 ? attachments : undefined;
+}
+
+function skillsFromPayload(data: TaskPreviewPayload): SkillInfo[] {
+  if (data.skills && data.skills.length > 0) return data.skills;
+  return data.class.skills.map((skill) => ({
+    name: skill.name,
+    description: skill.description,
+  }));
+}
+
+function reviewBelongsToTask(
+  review: { taskId?: number | null; subAgentId?: number | null },
+  taskId: number,
+  subAgentId: number,
+): boolean {
+  if (review.taskId != null) return review.taskId === taskId;
+  if (review.subAgentId != null) return review.subAgentId === subAgentId;
+  return false;
+}
+
+function modeLabel(t: ReturnType<typeof useLocale>["t"], status: string): string {
+  return status ? t(taskStatusKey(status)) : "";
+}
+
 /**
- * Full task view: sub-agent/class metadata, the task text and a narrow chat
- * transcript of the child session. Opened from a TaskCard; it fetches the
- * child JSONL once and then applies live child events while open.
+ * Sub-agent chat popup: the same transcript + full Composer shape as the main
+ * chat pane, bound to one task's child session.
  */
 export function TaskPreview({
   taskId,
@@ -137,6 +281,8 @@ export function TaskPreview({
   onOpenLibrary?: (taskId: number) => void;
 }) {
   const { t } = useLocale();
+  const tRef = useRef(t);
+  tRef.current = t;
   useDialogChrome(true);
   const presentationPolicy = usePresentationPolicy();
   const codeBlockCollapsed = useCodeBlockCollapsedDefault();
@@ -155,11 +301,88 @@ export function TaskPreview({
     attempt: number;
     maxAttempts: number;
   } | null>(null);
+  const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
+  const [quotes, setQuotes] = useState<string[]>([]);
+  const [queue, setQueue] = useState<QueuedMessage[]>([]);
+  const queueRef = useRef<QueuedMessage[]>([]);
+  const commitQueue = useCallback((next: QueuedMessage[]) => {
+    queueRef.current = next;
+    setQueue(next);
+  }, []);
+  const [busySend, setBusySend] = useState<"queue" | "now">("queue");
+  const [planMode, setPlanMode] = useState<PlanModeState>({ active: false, pending: false });
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const [stats, setStats] = useState(EMPTY_SESSION_STATS);
+  const [question, setQuestion] = useState<QuestionAsk | null>(null);
+  const [planReview, setPlanReview] = useState<PlanReviewAsk | null>(null);
+  const [focusSignal, setFocusSignal] = useState(1);
+  const modeRequestRef = useRef<Promise<void> | null>(null);
+  const answeredQuestionRef = useRef<string | null>(null);
+  const optimisticSendsRef = useRef<Array<{ text: string; at: number }>>([]);
+  const sessionIdRef = useRef<string | null>(null);
+  const subAgentIdRef = useRef(0);
+  const statusRef = useRef("");
+  const wasRunningRef = useRef(false);
+  const stopRequestedRef = useRef(false);
+
+  // Main chat behind the modal must not receive keyboard/input/drop events.
+  // Declared before useDialogFocus so its cleanup removes `inert` before focus
+  // returns to the opener.
+  useEffect(() => {
+    const pane = document.querySelector<HTMLElement>(".chat-pane");
+    if (!pane) return;
+    pane.setAttribute("inert", "");
+    return () => {
+      pane.removeAttribute("inert");
+    };
+  }, []);
+
   const dialogRef = useDialogFocus(true);
+  // useDialogFocus lands on the first chrome button; move to the composer.
+  useEffect(() => {
+    dialogRef.current
+      ?.querySelector<HTMLTextAreaElement>(`#task-input-${taskId}`)
+      ?.focus({ preventScroll: true });
+  }, [taskId]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const catalogRef = useRef<Citation[]>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const task = payload?.task;
+  const subAgent = payload?.subAgent;
+  const status = task?.status ?? "";
+  statusRef.current = status;
+  subAgentIdRef.current = subAgent?.id ?? task?.subAgentId ?? subAgentIdRef.current;
+  if (task && task.sessionId !== undefined) {
+    sessionIdRef.current = task.sessionId ?? null;
+  }
+  const deleted = subAgent?.status === "deleted";
+  const running =
+    !deleted &&
+    (status === "running" || status === "retrying" || status === "waiting_user");
+  const live = entries.some(
+    (entry) => entry.kind === "assistant" && entry.live && !entry.finalized,
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void transport
+      .getSettings()
+      .then((settings) => {
+        if (!cancelled) {
+          setBusySend(settings.busySend === "now" ? "now" : "queue");
+        }
+      })
+      .catch(() => {
+        // Keep the default queue preference.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -191,8 +414,17 @@ export function TaskPreview({
     setEntries([]);
     setError("");
     setRetry(null);
-    catalogRef.current = [];
     setCatalog([]);
+    catalogRef.current = [];
+    setStats(EMPTY_SESSION_STATS);
+    setQuestion(null);
+    setPlanReview(null);
+    setPlanMode({ active: false, pending: false });
+    setSkills([]);
+    answeredQuestionRef.current = null;
+    optimisticSendsRef.current = [];
+    sessionIdRef.current = hintRef.current?.sessionId ?? null;
+
     const rememberCatalog = (incoming: Citation[]) => {
       if (incoming.length === 0) return;
       const merged = mergeCitations(catalogRef.current, incoming);
@@ -200,8 +432,67 @@ export function TaskPreview({
       catalogRef.current = merged;
       setCatalog(merged);
     };
+
+    const compactionJobError = (job: CompactionJobView): string | undefined => {
+      const translate = tRef.current;
+      switch (job.status) {
+        case "no-history":
+          return translate("composer.compactNoHistory");
+        case "failed":
+          return translate("composer.compactFailed", {
+            message: job.error || "unknown",
+          });
+        case "cancelled":
+          return translate("composer.compactCancelled");
+        case "superseded":
+          return translate("composer.compactSuperseded");
+        default:
+          return undefined;
+      }
+    };
+
     const apply = (event: ChatEvent) => {
       if (cancelled) return;
+      if (event.type === "plan-review-ask") {
+        if (!reviewBelongsToTask(event, taskId, subAgentIdRef.current)) return;
+        setPlanReview({
+          requestId: event.request_id,
+          plan: event.plan,
+          title: event.title,
+          path: event.path,
+        });
+        setFocusSignal((value) => value + 1);
+        return;
+      }
+      if (event.type === "live-snapshot") {
+        const reviews = (event.plan_reviews ?? []).filter((item) =>
+          reviewBelongsToTask(item, taskId, subAgentIdRef.current),
+        );
+        if (reviews.length > 0) {
+          const item = reviews[0];
+          setPlanReview((current) =>
+            current ?? {
+              requestId: item.request_id,
+              plan: item.plan,
+              title: item.title,
+              path: item.path ?? undefined,
+            },
+          );
+          setFocusSignal((value) => value + 1);
+        }
+        return;
+      }
+      if (event.type === "compaction-job") {
+        if (
+          sessionIdRef.current &&
+          event.job.sessionId === sessionIdRef.current
+        ) {
+          setEntries((previous) =>
+            applyCompactJob(previous, event.job, compactionJobError(event.job)),
+          );
+        }
+        return;
+      }
       if (
         event.type === "subagent" ||
         event.type === "subagent-settled" ||
@@ -241,6 +532,8 @@ export function TaskPreview({
       }
       if (event.type === "subagent-settled") {
         setRetry(null);
+        setQuestion(null);
+        setPlanReview(null);
         const reason =
           typeof event.agent.stopReason === "string" ? event.agent.stopReason : "";
         setPayload((current) =>
@@ -294,12 +587,103 @@ export function TaskPreview({
         return;
       }
       setRetry(null);
+      if (kind === "mode") {
+        setPlanMode({
+          active: agent.active === true,
+          pending: agent.pending === true,
+        });
+        return;
+      }
+      if (kind === "waiting-user") {
+        const questions = Array.isArray(agent.questions)
+          ? (agent.questions as QuestionSpec[])
+          : [];
+        const requestId =
+          typeof agent.requestId === "string" && agent.requestId
+            ? agent.requestId
+            : "live";
+        const ask = normalizeQuestionAsk(requestId, questions);
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: { ...current.task, status: "waiting_user" },
+                pendingQuestion: { requestId, questions },
+              }
+            : current,
+        );
+        setQuestion(ask);
+        setFocusSignal((value) => value + 1);
+        setEntries((previous) =>
+          withLatestAssistant(previous, (assistant) => bindQuestionAsk(assistant, ask)),
+        );
+        return;
+      }
+      if (kind === "question-answered" || kind === "question-unanswered") {
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: { ...current.task, status: "running" },
+                pendingQuestion: undefined,
+              }
+            : current,
+        );
+        setQuestion(null);
+        setFocusSignal((value) => value + 1);
+        return;
+      }
+      if (kind === "interrupted") {
+        setPayload((current) =>
+          current
+            ? {
+                ...current,
+                task: { ...current.task, status: "interrupted" },
+                pendingQuestion: undefined,
+              }
+            : current,
+        );
+        setQuestion(null);
+        setPlanReview(null);
+        setEntries((previous) =>
+          withLatestAssistant(previous, (assistant) => ({
+            ...assistant,
+            live: false,
+            finalized: true,
+            stopReason: "interrupted",
+            durationMs: Math.max(1, Date.now() - assistant.startedAt),
+          })),
+        );
+        return;
+      }
+      if (kind === "turn-start") {
+        setStats((previous) =>
+          foldSessionStats(previous, { type: "turn-start", turn }),
+        );
+      } else if (kind === "step-start") {
+        const step = typeof agent.step === "number" ? agent.step : 0;
+        setStats((previous) =>
+          foldSessionStats(previous, { type: "step-start", turn, step }),
+        );
+        return;
+      } else if (kind === "context") {
+        setStats((previous) =>
+          foldSessionStats(
+            previous,
+            {
+              ...(agent as unknown as Record<string, unknown>),
+              type: "context",
+            } as unknown as ChatEvent,
+          ),
+        );
+      }
       if (kind === "message") {
         setPayload((current) =>
           current &&
           (current.task.status === "completed" ||
             current.task.status === "interrupted" ||
-            current.task.status === "failed")
+            current.task.status === "failed" ||
+            current.task.status === "pending")
             ? { ...current, task: { ...current.task, status: "running" } }
             : current,
         );
@@ -317,38 +701,25 @@ export function TaskPreview({
             : current,
         );
       }
-      if (kind === "waiting-user") {
-        const questions = Array.isArray(agent.questions)
-          ? (agent.questions as QuestionSpec[])
-          : [];
-        setPayload((current) =>
-          current
-            ? {
-                ...current,
-                task: { ...current.task, status: "waiting_user" },
-                pendingQuestion: { requestId: "live", questions },
-              }
-            : current,
-        );
-      } else if (kind === "question-answered" || kind === "question-unanswered") {
-        setPayload((current) =>
-          current
-            ? {
-                ...current,
-                task: { ...current.task, status: "running" },
-                pendingQuestion: undefined,
-              }
-            : current,
-        );
-      }
       setEntries((previous) => {
         switch (kind) {
           case "message": {
+            const text = typeof agent.text === "string" ? agent.text : "";
+            const attachments = normalizeAttachments(agent.attachments);
+            if (!text && !attachments) return previous;
+            const since = Date.now();
+            const pending = optimisticSendsRef.current;
+            const index = pending.findIndex(
+              (item) =>
+                item.text === text && since - item.at < OPTIMISTIC_MATCH_MS,
+            );
+            if (index !== -1) {
+              pending.splice(index, 1);
+              return previous;
+            }
             // A message interrupts the live step: settle the round that was cut
             // off, then show the message as its own user turn so the next turn
             // opens a fresh reply below it.
-            const text = typeof agent.text === "string" ? agent.text : "";
-            if (!text) return previous;
             const settled = withLatestAssistant(previous, (assistant) =>
               assistant.live
                 ? {
@@ -367,7 +738,7 @@ export function TaskPreview({
                 id: uid("user"),
                 text,
                 timestamp: Date.now(),
-                attachments: [],
+                attachments,
               },
             ];
           }
@@ -427,6 +798,7 @@ export function TaskPreview({
                 isError: Boolean(agent.isError),
                 running: false,
                 details: details || step.details,
+                ask: undefined,
               }));
               if (citations.length === 0) return updated;
               const merged = mergeCitations(updated.citations, citations);
@@ -437,7 +809,7 @@ export function TaskPreview({
           }
           case "context":
             return withLatestAssistant(previous, (assistant) =>
-              applyContextUsage(assistant, agent as unknown as ContextUsage),
+              applyContextUsage(assistant, agent as unknown as Parameters<typeof applyContextUsage>[1]),
             );
           case "error": {
             const message = typeof agent.message === "string" ? agent.message : "";
@@ -478,6 +850,9 @@ export function TaskPreview({
         setFull(true);
       }
       setPayload(data);
+      setSkills(skillsFromPayload(data));
+      if (data.mode) setPlanMode(data.mode);
+      sessionIdRef.current = data.task.sessionId ?? null;
       return incomingFull;
     };
 
@@ -511,6 +886,14 @@ export function TaskPreview({
         if (initialCatalog.length > 0) {
           catalogRef.current = initialCatalog;
           setCatalog(initialCatalog);
+        }
+        if (data.pendingQuestion) {
+          setQuestion(
+            normalizeQuestionAsk(
+              data.pendingQuestion.requestId,
+              data.pendingQuestion.questions,
+            ),
+          );
         }
         const hasAttachedSummary = entries.some(
           (entry) => entry.kind === "assistant" && entry.workerSummary,
@@ -554,40 +937,14 @@ export function TaskPreview({
       cancelled = true;
       unlisten?.();
     };
-  }, [taskId]);
-
-  const task = payload?.task;
-  const subAgent = payload?.subAgent;
-  const klass = payload?.class;
-  const status = task?.status ?? "";
-  const pendingQuestion = payload?.pendingQuestion;
-  const live = entries.some(
-    (entry) => entry.kind === "assistant" && entry.live && !entry.finalized,
-  );
+  }, [taskId, commitQueue]);
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
-  const currentTodo = todos.find((item) => item.status === "in_progress") ?? null;
-  const latestWorkerSummary = useMemo(() => {
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i];
-      if (entry.kind === "assistant" && entry.workerSummary) {
-        return entry.workerSummary;
-      }
-    }
-    return null;
-  }, [entries]);
-  const latestFailure = useMemo(() => {
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i];
-      if (entry.kind === "assistant" && entry.error) return entry.error;
-    }
-    return null;
-  }, [entries]);
   const turnLoads = useRef(new Map<string, Promise<void>>());
   const revealProcess = useCallback(
     async (entry: AssistantEntry) => {
       const seqs = entry.processSeqs ?? [];
-      const apply = (turns: Parameters<typeof applyProcessTurns>[1]) => {
+      const applyTurns = (turns: Parameters<typeof applyProcessTurns>[1]) => {
         setEntries((previous) =>
           previous.map((item) =>
             item.kind === "assistant" && item.id === entry.id
@@ -597,7 +954,7 @@ export function TaskPreview({
         );
       };
       if (seqs.length === 0) {
-        apply([]);
+        applyTurns([]);
         return;
       }
       const key = `${entry.id}:${seqs.join(",")}`;
@@ -610,9 +967,9 @@ export function TaskPreview({
               normalizePreviewTurn(await transport.taskPreviewTurn(taskId, seq), seq),
             ),
           );
-          apply(turns);
+          applyTurns(turns);
         } catch {
-          apply([]);
+          applyTurns([]);
         }
       })().finally(() => {
         if (turnLoads.current.get(key) === promise) {
@@ -626,22 +983,20 @@ export function TaskPreview({
   );
 
   useEffect(() => {
-    if (!live) return;
+    if (!live && !running) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [live]);
+  }, [live, running]);
 
-  const taskText = task?.task ?? "";
   const transcript = useMemo(() => {
     if (entries.length === 0) return null;
-    const firstUserId = entries.find((entry) => entry.kind === "user")?.id;
     return entries.map((entry) => {
       if (entry.kind === "user") {
-        if (entry.id === firstUserId && entry.text.trim() === taskText.trim()) {
-          return null;
-        }
         return <UserRow key={entry.id} entry={entry} history />;
+      }
+      if (entry.kind === "compact") {
+        return <CompactRow key={entry.id} entry={entry} />;
       }
       if (entry.kind === "assistant") {
         return (
@@ -660,18 +1015,449 @@ export function TaskPreview({
       }
       return null;
     });
-  }, [entries, catalog, now, taskText, revealProcess]);
-
-  const summaryCount = entries.reduce(
-    (count, entry) =>
-      count + (entry.kind === "assistant" && entry.workerSummary ? 1 : 0),
-    0,
-  );
+  }, [entries, catalog, now, revealProcess]);
 
   useEffect(() => {
     const node = scrollRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [entries.length, summaryCount, pendingQuestion]);
+  }, [entries, question?.requestId, planReview?.requestId, retry]);
+
+  const changeTaskMode = useCallback(
+    (active: boolean) => {
+      const request = transport
+        .setTaskMode(taskId, active)
+        .then((next) => {
+          setPlanMode(next);
+        })
+        .catch(() => {
+          // Keep the previous chip when the worker rejects the switch.
+        });
+      modeRequestRef.current = request;
+      void request.finally(() => {
+        if (modeRequestRef.current === request) modeRequestRef.current = null;
+      });
+      return request;
+    },
+    [taskId],
+  );
+
+  const enqueue = (
+    text: string,
+    picked: File[],
+    refs: WorkspaceMention[],
+    plan = false,
+  ) => {
+    commitQueue([
+      ...queueRef.current,
+      {
+        id: uid("queued"),
+        text,
+        files: picked,
+        mentions: refs,
+        plan,
+        createdAt: Date.now(),
+      },
+    ]);
+    setDraft("");
+    setFiles([]);
+    setMentions([]);
+    setQuotes([]);
+    setFocusSignal((value) => value + 1);
+  };
+
+  const sendMessage = (
+    text: string,
+    picked: File[],
+    refs: WorkspaceMention[],
+    plan: boolean,
+    options: {
+      entry?: UserEntry;
+      keepDraft?: boolean;
+      settleLive?: boolean;
+      now?: boolean;
+      previousStatus?: string;
+    } = {},
+  ) => {
+    const entry = options.entry ?? userEntry(text, picked, { plan });
+    const previousStatus = options.previousStatus ?? statusRef.current;
+    if (!options.keepDraft) {
+      setDraft("");
+      setFiles([]);
+      setMentions([]);
+      setQuotes([]);
+    }
+    answeredQuestionRef.current = question?.requestId ?? answeredQuestionRef.current;
+    setQuestion(null);
+    setEntries((previous) => {
+      let base = previous;
+      if (options.settleLive) {
+        base = withLatestAssistant(base, (assistant) =>
+          assistant.live && !assistant.finalized
+            ? {
+                ...assistant,
+                live: false,
+                finalized: true,
+                stopReason: "aborted",
+                durationMs: Math.max(1, Date.now() - assistant.startedAt),
+              }
+            : assistant,
+        );
+      }
+      return [...base, entry, newAssistant()];
+    });
+    optimisticSendsRef.current.push({ text, at: Date.now() });
+    setPayload((current) =>
+      current ? { ...current, task: { ...current.task, status: "running" } } : current,
+    );
+    transport
+      .sendTaskMessage(taskId, text, picked, refs, options.now ?? false, plan)
+      .catch((reason) => {
+        const pending = optimisticSendsRef.current;
+        const index = pending.findIndex((item) => item.text === text);
+        if (index !== -1) pending.splice(index, 1);
+        const raw = (reason as Error)?.message || String(reason);
+        const message = raw
+          ? tRef.current("task.sendFailed", { message: raw })
+          : tRef.current("task.sendFailedUnknown");
+        setEntries((previous) =>
+          withLatestAssistant(previous, (assistant) => ({
+            ...assistant,
+            live: false,
+            finalized: true,
+            error: message,
+            stopReason: "error",
+            durationMs: Math.max(1, Date.now() - assistant.startedAt),
+          })),
+        );
+        // A failed send keeps the draft so the user can retry without retyping.
+        setDraft((current) => (current ? current : text));
+        setFiles((current) => (current.length > 0 ? current : picked));
+        setMentions((current) => (current.length > 0 ? current : refs));
+        setPayload((current) =>
+          current && current.task.status === "running"
+            ? { ...current, task: { ...current.task, status: previousStatus } }
+            : current,
+        );
+      });
+  };
+
+  const interjectQueue = () => {
+    if (!running || queueRef.current.length === 0) return;
+    const pending = queueRef.current;
+    commitQueue([]);
+    const rows = pending.map((message) =>
+      userEntry(message.text, message.files, {
+        id: message.id,
+        timestamp: message.createdAt,
+        plan: message.plan,
+      }),
+    );
+    setEntries((previous) => {
+      const base = withLatestAssistant(previous, (assistant) =>
+        assistant.live && !assistant.finalized
+          ? {
+              ...assistant,
+              live: false,
+              finalized: true,
+              stopReason: "aborted",
+              durationMs: Math.max(1, Date.now() - assistant.startedAt),
+            }
+          : assistant,
+      );
+      return [...base, ...rows, newAssistant()];
+    });
+    for (const message of pending) {
+      optimisticSendsRef.current.push({ text: message.text, at: Date.now() });
+    }
+    answeredQuestionRef.current = question?.requestId ?? answeredQuestionRef.current;
+    setQuestion(null);
+    setPayload((current) =>
+      current ? { ...current, task: { ...current.task, status: "running" } } : current,
+    );
+    void transport
+      .sendTaskMessages(
+        taskId,
+        pending.map((message) => ({
+          text: message.text,
+          files: message.files,
+          mentions: message.mentions,
+          plan: message.plan ?? false,
+        })),
+        true,
+      )
+      .catch(() => {
+        for (const message of pending) {
+          const index = optimisticSendsRef.current.findIndex(
+            (item) => item.text === message.text,
+          );
+          if (index !== -1) optimisticSendsRef.current.splice(index, 1);
+        }
+        const failedIds = new Set(pending.map((message) => message.id));
+        setEntries((previous) =>
+          previous.filter((entry) => !failedIds.has(entry.id)),
+        );
+        commitQueue([...pending, ...queueRef.current]);
+      });
+  };
+
+  const sendQueued = (id: string) => {
+    const message = queueRef.current.find((item) => item.id === id);
+    if (!message) return;
+    commitQueue(queueRef.current.filter((item) => item.id !== id));
+    const entry = userEntry(message.text, message.files, {
+      id: message.id,
+      timestamp: message.createdAt,
+      plan: message.plan,
+    });
+    sendMessage(message.text, message.files, message.mentions, message.plan ?? false, {
+      entry,
+      keepDraft: true,
+      settleLive: running,
+      now: running,
+    });
+  };
+
+  // Send the next queued message once the worker settles back to idle. A
+  // manual stop keeps the queue parked because status never returns idle until
+  // the user resumes.
+  const flushQueuedRef = useRef<() => void>(() => {});
+  flushQueuedRef.current = () => {
+    const [next, ...rest] = queueRef.current;
+    if (!next) return;
+    commitQueue(rest);
+    const entry = userEntry(next.text, next.files, {
+      id: next.id,
+      timestamp: next.createdAt,
+      plan: next.plan,
+    });
+    sendMessage(next.text, next.files, next.mentions, next.plan ?? false, {
+      entry,
+      keepDraft: true,
+      settleLive: false,
+      now: false,
+    });
+  };
+  useEffect(() => {
+    if (
+      wasRunningRef.current &&
+      !running &&
+      !stopRequestedRef.current &&
+      queueRef.current.length > 0
+    ) {
+      flushQueuedRef.current();
+    }
+    if (!running) stopRequestedRef.current = false;
+    wasRunningRef.current = running;
+  }, [running]);
+
+  const deliver = (
+    text: string,
+    picked: File[],
+    refs: WorkspaceMention[],
+    alternate: boolean,
+    plan = false,
+  ) => {
+    if (!text && picked.length === 0 && refs.length === 0) {
+      if (!running && queueRef.current.length > 0) flushQueuedRef.current();
+      return;
+    }
+    if (running) {
+      if (question) {
+        // Typing while the question card is open wakes the parked worker with
+        // an ignored answer and delivers this message right away.
+        sendMessage(text, picked, refs, plan, {
+          settleLive: true,
+          now: true,
+        });
+        return;
+      }
+      if (alternate && queueRef.current.length > 0) {
+        if (text || picked.length > 0 || refs.length > 0) {
+          enqueue(text, picked, refs, plan);
+        }
+        interjectQueue();
+        return;
+      }
+      const mode = alternate ? (busySend === "queue" ? "now" : "queue") : busySend;
+      if (mode === "now") {
+        sendMessage(text, picked, refs, plan, {
+          settleLive: true,
+          now: true,
+        });
+        return;
+      }
+      enqueue(text, picked, refs, plan);
+      return;
+    }
+    sendMessage(text, picked, refs, plan, { now: false, settleLive: false });
+  };
+
+  const submit = (alternate = false, override?: string) => {
+    const text = override ?? draft;
+    const command = parseModeCommand(text);
+    if (command) {
+      setDraft("");
+      setMentions([]);
+      if (!command.text.trim()) {
+        if (planMode.active === command.active) {
+          setFocusSignal((value) => value + 1);
+          return;
+        }
+        void changeTaskMode(command.active);
+        setFocusSignal((value) => value + 1);
+        return;
+      }
+      const picked = files;
+      const prefixedQuotes = quotes;
+      setQuotes([]);
+      setFiles([]);
+      void (async () => {
+        if (planMode.active !== command.active) {
+          await changeTaskMode(command.active);
+        }
+        const extracted = extractDraft(command.text, mentions);
+        deliver(
+          formatBodyWithQuotes(prefixedQuotes, extracted.text),
+          picked,
+          extracted.mentions,
+          alternate,
+          command.active,
+        );
+      })();
+      return;
+    }
+
+    const extracted = extractDraft(text, mentions);
+    const quotedText = formatBodyWithQuotes(quotes, extracted.text);
+    const picked = files;
+    const compact = parseCompactCommand(text);
+    if (compact) {
+      setDraft("");
+      setMentions([]);
+      setQuotes([]);
+      setFocusSignal((value) => value + 1);
+      if (compact.usage) {
+        setEntries((previous) => [
+          ...previous,
+          compactErrorEntry(tRef.current("composer.compactUsage")),
+        ]);
+        return;
+      }
+      void transport
+        .compactTask(taskId)
+        .then((result) => {
+          if (!result.jobId) return;
+          const job: CompactionJobView = {
+            id: result.jobId,
+            sessionId: sessionIdRef.current ?? undefined,
+            source: "manual",
+            trigger: "manual",
+            status: result.status,
+          };
+          setEntries((previous) => applyCompactJob(previous, job));
+        })
+        .catch((reason) => {
+          const raw = (reason as Error)?.message || String(reason);
+          const message =
+            raw === "no-history"
+              ? tRef.current("composer.compactNoHistory")
+              : raw === "cancelled"
+                ? tRef.current("composer.compactCancelled")
+                : tRef.current("composer.compactFailed", { message: raw });
+          setEntries((previous) => [...previous, compactErrorEntry(message)]);
+        });
+      return;
+    }
+
+    const pendingMode = modeRequestRef.current;
+    if (pendingMode) {
+      void pendingMode.finally(() =>
+        deliver(quotedText, picked, extracted.mentions, alternate),
+      );
+      return;
+    }
+    deliver(quotedText, picked, extracted.mentions, alternate);
+  };
+
+  const stop = () => {
+    const subAgentId = subAgent?.id ?? payload?.task.subAgentId;
+    if (!subAgentId) return;
+    stopRequestedRef.current = true;
+    setQuestion(null);
+    setPlanReview(null);
+    void transport.interruptSubagent(subAgentId).catch(() => {
+      // The task may already have settled.
+    });
+  };
+
+  const answerQuestion = (answers: QuestionAnswer[]) => {
+    const request = question;
+    if (!request || answeredQuestionRef.current === request.requestId) return;
+    answeredQuestionRef.current = request.requestId;
+    setQuestion(null);
+    setFocusSignal((value) => value + 1);
+    setEntries((previous) =>
+      withLatestAssistant(previous, (assistant) =>
+        settleQuestionAsk(assistant, answers),
+      ),
+    );
+    transport.answerQuestion(request.requestId, answers).catch(() => {
+      // The run may have been aborted; nothing else to announce.
+    });
+  };
+
+  const cancelQuestion = () => {
+    const request = question;
+    if (!request || answeredQuestionRef.current === request.requestId) return;
+    answeredQuestionRef.current = request.requestId;
+    setQuestion(null);
+    setFocusSignal((value) => value + 1);
+    setEntries((previous) =>
+      withLatestAssistant(previous, (assistant) =>
+        settleQuestionAsk(assistant, null),
+      ),
+    );
+    transport.cancelQuestion(request.requestId).catch(() => {
+      // The run may have been aborted; nothing else to announce.
+    });
+  };
+
+  const answerPlanReview = (approved: boolean, feedback?: string) => {
+    const request = planReview;
+    if (!request) return;
+    setPlanReview(null);
+    setPlanMode((current) => ({
+      active: approved ? false : current.active,
+      pending: false,
+    }));
+    transport.answerPlanReview(request.requestId, approved, feedback).catch(() => {
+      setPlanReview((current) => current ?? request);
+    });
+  };
+
+  const editQueued = useCallback(
+    (id: string, text: string) => {
+      const target = queueRef.current.find((item) => item.id === id);
+      if (!target) return;
+      if (!text && target.files.length === 0) {
+        commitQueue(queueRef.current.filter((item) => item.id !== id));
+        return;
+      }
+      commitQueue(
+        queueRef.current.map((item) =>
+          item.id === id ? { ...item, text } : item,
+        ),
+      );
+    },
+    [commitQueue],
+  );
+
+  const removeQueued = useCallback(
+    (id: string) => {
+      commitQueue(queueRef.current.filter((item) => item.id !== id));
+    },
+    [commitQueue],
+  );
 
   return createPortal(
     <div
@@ -687,10 +1473,30 @@ export function TaskPreview({
         aria-modal="true"
         aria-label={t("task.previewTitle", { id: taskId })}
       >
-        <header className="attachment-preview-head">
-          <span className="attachment-preview-title">
-            {t("task.previewTitle", { id: taskId })}
+        <header className="attachment-preview-head task-preview-head">
+          <span className="attachment-preview-title task-preview-title">
+            <span className="task-preview-agent">
+              {subAgent?.name || t("task.subAgent")}
+            </span>
+            <span className="task-preview-title-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>{t("task.previewTitle", { id: taskId })}</span>
+            {status ? (
+              <span className="task-preview-status" data-status={status}>
+                {modeLabel(t, status)}
+              </span>
+            ) : null}
           </span>
+          {onOpenLibrary ? (
+            <button
+              type="button"
+              className="attachment-preview-action task-preview-library"
+              onClick={() => onOpenLibrary(taskId)}
+            >
+              {t("task.viewDeliveries")}
+            </button>
+          ) : null}
           <button
             type="button"
             className="attachment-preview-close"
@@ -701,173 +1507,87 @@ export function TaskPreview({
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </header>
+
         <div className="attachment-preview-body task-preview-body" ref={scrollRef}>
-          {error ? <div className="attachment-preview-note">{error}</div> : null}
-          {payload && task && subAgent && klass ? (
-            <>
-              <section className="task-preview-meta">
-                <div>
-                  <span className="task-preview-label">{t("task.id")}</span>
-                  <span>#{task.id}</span>
-                </div>
-                <div>
-                  <span className="task-preview-label">{t("task.subAgent")}</span>
-                  <span>
-                    #{subAgent.id} · {subAgent.name}
-                    {subAgent.status ? ` · ${subAgent.status}` : ""}
-                  </span>
-                </div>
-                <div>
-                  <span className="task-preview-label">{t("task.class")}</span>
-                  <span>
-                    #{klass.id} · {klass.name}
-                    {klass.description ? ` · ${klass.description}` : ""}
-                  </span>
-                </div>
-                <div>
-                  <span className="task-preview-label">{t("task.status")}</span>
-                  <span>{status ? t(taskStatusKey(status)) : status}</span>
-                </div>
-                {task.createdAt ? (
-                  <div>
-                    <span className="task-preview-label">{t("task.times")}</span>
-                    <span>
-                      {task.createdAt} → {task.updatedAt}
-                    </span>
-                  </div>
-                ) : null}
-              </section>
-              <section className="task-preview-task">
-                <h4>{t("task.task")}</h4>
-                <div className="task-preview-task-text" data-text-interaction-source="">
-                  {task.task}
-                </div>
-              </section>
-              {status === "waiting_user" && pendingQuestion ? (
-                <div className="task-preview-question task-preview-top-question">
-                  <span className="task-preview-question-head">
-                    {t("task.waitingUser")}
-                  </span>
-                  {pendingQuestion.questions.map((question) => (
-                    <div key={`top-${question.id}`}>
-                      {question.header ? (
-                        <strong>{question.header}: </strong>
-                      ) : null}
-                      {question.question}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {(status === "running" || status === "retrying") && currentTodo ? (
-                <div className="task-preview-current-step">
-                  <span className="task-preview-label">
-                    {t("task.currentStep")}
-                  </span>
-                  <span>{currentTodo.content}</span>
-                </div>
-              ) : null}
-              {todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
-              {latestWorkerSummary &&
-              (status === "completed" ||
-                status === "failed" ||
-                status === "interrupted" ||
-                status === "waiting_user") ? (
-                <section className="task-preview-result">
-                  <h4>{t("task.result")}</h4>
-                  {latestWorkerSummary.title ? (
-                    <div className="task-preview-result-title">
-                      {latestWorkerSummary.title}
-                    </div>
-                  ) : null}
-                  {latestWorkerSummary.summary ? (
-                    <div className="task-preview-task-text">
-                      {latestWorkerSummary.summary}
-                    </div>
-                  ) : null}
-                  {latestWorkerSummary.files &&
-                  latestWorkerSummary.files.length > 0 ? (
-                    <ul className="task-preview-files">
-                      {latestWorkerSummary.files.map((file) => (
-                        <li key={file.path}>
-                          <span>{file.path}</span>
-                          {file.description ? (
-                            <span className="task-preview-label">
-                              {" "}
-                              · {file.description}
-                            </span>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </section>
-              ) : null}
-              {onOpenLibrary ? (
-                <button
-                  type="button"
-                  className="task-preview-library-btn"
-                  onClick={() => onOpenLibrary(taskId)}
-                >
-                  {t("task.viewDeliveries")}
-                </button>
-              ) : null}
-              {(status === "failed" || status === "interrupted") &&
-              latestFailure ? (
-                <section className="task-preview-failure">
-                  <span className="task-preview-label">
-                    {t("task.failure")}
-                  </span>
-                  <span>{latestFailure}</span>
-                </section>
-              ) : null}
-            </>
+          {error ? (
+            <div className="attachment-preview-note task-preview-note">{error}</div>
           ) : null}
-          <section className="task-preview-chat">
-            <h4>{t("task.execution")}</h4>
-            <TranscriptPreferencesProvider
-              value={{
-                transcriptView: presentationPolicy.mode,
-                collapseTiming: presentationPolicy.collapseTiming,
-                foldedReplies: "final",
-                codeBlockCollapsed,
-              }}
-            >
-              <div className="task-preview-transcript">
-                {!full && !error ? (
-                  <div className="attachment-preview-note">{t("task.loading")}</div>
-                ) : full ? (
-                  transcript ?? (
-                    <div className="attachment-preview-note">
-                      {t("task.noTranscript")}
-                    </div>
-                  )
-                ) : null}
-                {retry ? (
-                  <div className="attachment-preview-note task-preview-retry">
-                    {t("task.retryingDetail", {
-                      attempt: retry.attempt,
-                      max: retry.maxAttempts,
-                    })}
+          <TranscriptPreferencesProvider
+            value={{
+              transcriptView: presentationPolicy.mode,
+              collapseTiming: presentationPolicy.collapseTiming,
+              foldedReplies: "final",
+              codeBlockCollapsed,
+            }}
+          >
+            <div className="task-preview-transcript">
+              {!full && !error ? (
+                <div className="attachment-preview-note">{t("task.loading")}</div>
+              ) : full ? (
+                transcript ?? (
+                  <div className="attachment-preview-note">
+                    {t("task.noTranscript")}
                   </div>
-                ) : null}
-                {pendingQuestion ? (
-                  <div className="task-preview-question">
-                    <span className="task-preview-question-head">
-                      {t("task.waitingUser")}
-                    </span>
-                    {pendingQuestion.questions.map((question) => (
-                      <div key={question.id}>
-                        {question.header ? (
-                          <strong>{question.header}: </strong>
-                        ) : null}
-                        {question.question}
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            </TranscriptPreferencesProvider>
-          </section>
+                )
+              ) : null}
+              {retry ? (
+                <div className="attachment-preview-note task-preview-retry">
+                  {t("task.retryingDetail", {
+                    attempt: retry.attempt,
+                    max: retry.maxAttempts,
+                  })}
+                </div>
+              ) : null}
+            </div>
+          </TranscriptPreferencesProvider>
+        </div>
+
+        <div className="task-preview-composer">
+          {deleted ? (
+            <div className="attachment-preview-note task-preview-note">
+              {t("task.agentDeleted")}
+            </div>
+          ) : (
+            <Composer
+              running={running}
+              value={draft}
+              files={files}
+              mentions={mentions}
+              quotes={quotes}
+              queue={queue}
+              todos={todos}
+              busySend={busySend}
+              skills={skills}
+              stats={stats}
+              onChange={setDraft}
+              onFilesChange={setFiles}
+              onMentionsChange={setMentions}
+              onQuotesChange={setQuotes}
+              onQueueEdit={editQueued}
+              onQueueRemove={removeQueued}
+              onQueueSend={sendQueued}
+              onSend={submit}
+              onStop={stop}
+              focusSignal={focusSignal}
+              approval={null}
+              onAnswerApproval={() => {}}
+              planReview={planReview}
+              onAnswerPlanReview={answerPlanReview}
+              question={question}
+              onAnswerQuestion={answerQuestion}
+              onCancelQuestion={cancelQuestion}
+              planActive={planMode.active}
+              onEnterPlan={() => void changeTaskMode(true)}
+              onExitPlan={() => void changeTaskMode(false)}
+              inputId={`task-input-${taskId}`}
+              sendButtonId={`task-send-${taskId}`}
+              placeholder={t("task.composerPlaceholder", {
+                name: subAgent?.name || t("task.subAgent"),
+              })}
+              enableSkills
+              scope="task"
+            />
+          )}
         </div>
       </div>
     </div>,

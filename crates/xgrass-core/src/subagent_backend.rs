@@ -28,6 +28,7 @@ use xgrass_harness::agent::{AgentEvent, AgentLoop, EventSink, SendMode, TurnEndR
 use xgrass_harness::host::{HostFs, HostShell};
 use xgrass_harness::jobs::{JobNotifier, JobRegistry};
 use xgrass_harness::llm::{ContentBlock, Message, MessageSource, ModelProfile, ProviderRoute};
+use xgrass_harness::plan_todo::{ComposerMode, PlanMode, PlanProjection};
 use xgrass_harness::session::{Session, SessionHeader, SessionStoreConfig, SurfaceOp};
 use xgrass_harness::subagent::{agent_message, LiveAgentInfo, SubagentBackend, SubagentStatus};
 use xgrass_harness::tools::orchestrator::{DispatchTaskRequest, OrchestratorBackend};
@@ -297,6 +298,8 @@ struct LiveHandle {
     cua: bool,
     /// Whether this task's model can see images (drives `--text-only`).
     cua_text_only: bool,
+    /// Worker-owned Plan mode; never shared with the lead's global mode.
+    plan: Arc<PlanMode>,
 }
 
 impl LiveHandle {
@@ -358,6 +361,9 @@ pub struct SubAgentRuntime {
     pending_log: PendingLog,
     questions: QuestionBridge,
     live: Mutex<HashMap<i64, LiveHandle>>,
+    /// Per-task Plan mode kept across turns so the popup can toggle an idle
+    /// task before its next message resumes the child session.
+    task_plans: Mutex<HashMap<i64, Arc<PlanMode>>>,
     /// Reports of finished tasks, keyed by task id, for a waiting dispatch.
     finished: Mutex<HashMap<i64, Value>>,
     /// Tasks a wait-mode dispatch is blocking on; their completion returns the
@@ -402,6 +408,7 @@ impl SubAgentRuntime {
             pending_log,
             questions,
             live: Mutex::new(HashMap::new()),
+            task_plans: Mutex::new(HashMap::new()),
             finished: Mutex::new(HashMap::new()),
             awaited_tasks: Mutex::new(HashSet::new()),
             done_notify: Notify::new(),
@@ -412,6 +419,85 @@ impl SubAgentRuntime {
     /// Attach the serving `Arc` so trait methods can start queued tasks.
     pub(crate) fn attach(self: &Arc<Self>) {
         *self.self_ref.lock().expect("runtime self lock") = Arc::downgrade(self);
+    }
+
+    /// Worker-owned Plan state for one task. Created on first use and reused by
+    /// every live loop for that task so popup toggles survive a resume.
+    fn plan_for_task(&self, task_id: i64) -> Arc<PlanMode> {
+        let mut plans = self.task_plans.lock().expect("task plans lock");
+        plans
+            .entry(task_id)
+            .or_insert_with(|| Arc::new(PlanMode::new(false)))
+            .clone()
+    }
+
+    pub(crate) fn task_mode_projection(&self, task_id: i64) -> PlanProjection {
+        let plan = self
+            .task_plans
+            .lock()
+            .expect("task plans lock")
+            .get(&task_id)
+            .cloned();
+        plan.map(|plan| plan.projection())
+            .unwrap_or(PlanProjection {
+                active: false,
+                pending: false,
+            })
+    }
+
+    /// Switch one task's worker Plan mode. A live loop defers the change to the
+    /// next step boundary (`request`); an idle task applies it immediately.
+    pub(crate) fn set_task_mode(
+        &self,
+        task_id: i64,
+        active: bool,
+    ) -> Result<PlanProjection, String> {
+        let task = self.classes.get_task(task_id)?;
+        let plan = self.plan_for_task(task_id);
+        let live_handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&task.sub_agent_id)
+            .filter(|handle| handle.task_id.load(Ordering::SeqCst) == task_id)
+            .cloned();
+        let mode = if active {
+            ComposerMode::Plan
+        } else {
+            ComposerMode::Agent
+        };
+        let name = if let Some(handle) = &live_handle {
+            handle.plan.request(mode);
+            handle.name.clone()
+        } else {
+            plan.set_active(active);
+            self.classes
+                .get_sub_agent(task.sub_agent_id)
+                .map(|sub| sub.name)
+                .unwrap_or_default()
+        };
+        let projection = live_handle
+            .as_ref()
+            .map(|handle| handle.plan.projection())
+            .unwrap_or_else(|| plan.projection());
+        let status = self
+            .classes
+            .get_sub_agent(task.sub_agent_id)
+            .map(|sub| sub.status)
+            .unwrap_or_else(|_| "sleeping".into());
+        let _ = self.env.events.send(ChatEvent::Subagent {
+            agent: json!({
+                "name": name,
+                "subAgentId": task.sub_agent_id,
+                "taskId": task_id,
+                "childId": task.session_id,
+                "status": status,
+                "event": "mode",
+                "active": projection.active,
+                "pending": projection.pending,
+            }),
+        });
+        Ok(projection)
     }
 
     fn parent_id(&self) -> String {
@@ -575,9 +661,9 @@ impl SubAgentRuntime {
         self: &Arc<Self>,
         task: &TaskRecord,
         session_id: &str,
-        message: &str,
+        message: Message,
     ) -> Result<(), String> {
-        self.reopen_task(task, session_id, Message::user(message))
+        self.reopen_task(task, session_id, message)
     }
 
     fn reopen_task(
@@ -800,12 +886,15 @@ impl SubAgentRuntime {
                 self.env.host.clone(),
             ));
         let worker_skills = crate::chat::merged_worker_skill_catalog(&class, Some(&app_injection));
+        let plan = self.plan_for_task(task.id);
         let pipeline = assemble_worker_pipeline(
             &self.env,
             jobs,
             &class,
             task.id,
+            sub.id,
             &sub.name,
+            plan.clone(),
             asker,
             task_tools.clone(),
             task_tools,
@@ -827,6 +916,7 @@ impl SubAgentRuntime {
             progress,
             cua: wants_cua,
             cua_text_only,
+            plan,
         };
         self.live
             .lock()
@@ -866,6 +956,7 @@ impl SubAgentRuntime {
         );
         agent.set_reasoning_effort(self.task_effort(&task));
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
+        agent.set_plan_mode(handle.plan.clone());
         agent.set_workspace_changes(workspace_changes);
         if class.tools.iter().any(|tool| tool == "memory") {
             agent.set_memory_snapshot(Arc::new(self.env.memories.clone()));
@@ -1290,6 +1381,35 @@ impl SubAgentRuntime {
     }
 }
 
+/// Visible user text and attachment chips for a worker user message. The
+/// builder appends references/attachment listings for the model; the live
+/// event should match what the popup composer painted optimistically.
+fn message_display_parts(message: &Message) -> (String, Vec<Value>) {
+    let full = message.text("\n");
+    let text = message
+        .source()
+        .extra
+        .get("userTextChars")
+        .and_then(Value::as_u64)
+        .map(|count| full.chars().take(count as usize).collect())
+        .unwrap_or(full);
+    let attachments = match message {
+        Message::User { content, .. } => crate::history::split_attachments(content)
+            .1
+            .into_iter()
+            .map(|attachment| {
+                json!({
+                    "name": attachment.name,
+                    "path": attachment.path,
+                    "size": attachment.size,
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    (text, attachments)
+}
+
 #[async_trait]
 impl SubagentBackend for SubAgentRuntime {
     async fn spawn_task(&self, sub_agent_id: i64, task: &str) -> Result<Value, String> {
@@ -1311,57 +1431,10 @@ impl SubagentBackend for SubAgentRuntime {
     }
 
     async fn send(&self, sub_agent_id: i64, message: &str, mode: &str) -> Result<Value, String> {
-        let handle = self
-            .live
-            .lock()
-            .expect("live agents lock")
-            .get(&sub_agent_id)
-            .cloned();
-        let Some(handle) = handle else {
-            return self.spawn_task(sub_agent_id, message).await;
-        };
-        let status = self
-            .classes
-            .get_sub_agent(sub_agent_id)
-            .map(|record| record.status)
-            .unwrap_or_else(|_| "sleeping".into());
-        // Any live loop is cancelled so the message lands right away; the
-        // queued NextTurn becomes the first message of the resumed run. The
-        // SQLite status may already have moved off `working` (for example
-        // `sleeping` while the worker waits on a question) even though the
-        // loop is still thinking, so presence of the handle is what matters.
-        handle
-            .external
-            .lock()
-            .expect("child external lock")
-            .push((Message::user(message), SendMode::NextTurn));
-        handle.steering.store(true, Ordering::SeqCst);
-        handle.cancel_token().cancel();
-        handle.notify.notify_one();
-        let task_id = handle.task_id.load(Ordering::SeqCst);
-        let _ = self.env.events.send(ChatEvent::Subagent {
-            agent: json!({
-                "name": handle.name,
-                "subAgentId": sub_agent_id,
-                "taskId": task_id,
-                "childId": handle.session_id,
-                "status": status,
-                "event": "message",
-                "text": message,
-            }),
-        });
-        let mut value = json!({
-            "subAgentId": sub_agent_id,
-            "delivered": true,
-            "mode": mode,
-            "taskId": task_id,
-            "message": message,
-        });
-        if let Ok(card) = self.task_card_for(task_id) {
-            value["taskCard"] = card.clone();
-            value["taskCards"] = json!([card]);
-        }
-        Ok(value)
+        // The lead's send_subagent tool stays text-only; the UI task popup
+        // delivers a full built user Message through `deliver`.
+        self.send_message(sub_agent_id, Message::user(message), mode)
+            .await
     }
 
     async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String> {
@@ -1591,6 +1664,173 @@ impl SubAgentRuntime {
         wait_for_task_ids(ids, &self.finished, &self.done_notify).await;
     }
 
+    /// Push several full user messages into a live child's inbox, then cancel
+    /// and notify once: one interrupted step, every queued message preserved.
+    async fn send_messages(
+        &self,
+        sub_agent_id: i64,
+        messages: Vec<Message>,
+        mode: &str,
+    ) -> Result<Value, String> {
+        if messages.is_empty() {
+            return Err("message is empty".into());
+        }
+        let handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned()
+            .ok_or_else(|| format!("sub-agent {sub_agent_id} has no live loop"))?;
+        let status = self
+            .classes
+            .get_sub_agent(sub_agent_id)
+            .map(|record| record.status)
+            .unwrap_or_else(|_| "sleeping".into());
+        let mut views = Vec::with_capacity(messages.len());
+        {
+            let mut inbox = handle.external.lock().expect("child external lock");
+            for message in messages {
+                let view = message_display_parts(&message);
+                inbox.push((message, SendMode::NextTurn));
+                views.push(view);
+            }
+        }
+        handle.steering.store(true, Ordering::SeqCst);
+        handle.cancel_token().cancel();
+        handle.notify.notify_one();
+        let task_id = handle.task_id.load(Ordering::SeqCst);
+        for (text, attachments) in &views {
+            let _ = self.env.events.send(ChatEvent::Subagent {
+                agent: json!({
+                    "name": handle.name,
+                    "subAgentId": sub_agent_id,
+                    "taskId": task_id,
+                    "childId": handle.session_id,
+                    "status": status,
+                    "event": "message",
+                    "text": text,
+                    "attachments": attachments,
+                }),
+            });
+        }
+        let texts: Vec<String> = views.into_iter().map(|(text, _)| text).collect();
+        let mut value = json!({
+            "subAgentId": sub_agent_id,
+            "delivered": true,
+            "mode": mode,
+            "taskId": task_id,
+            "message": texts.last().cloned().unwrap_or_default(),
+            "messages": texts,
+        });
+        if let Ok(card) = self.task_card_for(task_id) {
+            value["taskCard"] = card.clone();
+            value["taskCards"] = json!([card]);
+        }
+        Ok(value)
+    }
+
+    /// Deliver a full built user message to a live child and steer it. All
+    /// content blocks (attachments, references, plan extra) travel unchanged.
+    async fn send_message(
+        &self,
+        sub_agent_id: i64,
+        message: Message,
+        mode: &str,
+    ) -> Result<Value, String> {
+        let handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned();
+        let (text, attachments) = message_display_parts(&message);
+        let Some(handle) = handle else {
+            return self.spawn_task(sub_agent_id, &text).await;
+        };
+        let status = self
+            .classes
+            .get_sub_agent(sub_agent_id)
+            .map(|record| record.status)
+            .unwrap_or_else(|_| "sleeping".into());
+        // Any live loop is cancelled so the message lands right away; the
+        // queued NextTurn becomes the first message of the resumed run. The
+        // SQLite status may already have moved off `working` (for example
+        // `sleeping` while the worker waits on a question) even though the
+        // loop is still thinking, so presence of the handle is what matters.
+        handle
+            .external
+            .lock()
+            .expect("child external lock")
+            .push((message, SendMode::NextTurn));
+        handle.steering.store(true, Ordering::SeqCst);
+        handle.cancel_token().cancel();
+        handle.notify.notify_one();
+        let task_id = handle.task_id.load(Ordering::SeqCst);
+        let _ = self.env.events.send(ChatEvent::Subagent {
+            agent: json!({
+                "name": handle.name,
+                "subAgentId": sub_agent_id,
+                "taskId": task_id,
+                "childId": handle.session_id,
+                "status": status,
+                "event": "message",
+                "text": text,
+                "attachments": attachments,
+            }),
+        });
+        let mut value = json!({
+            "subAgentId": sub_agent_id,
+            "delivered": true,
+            "mode": mode,
+            "taskId": task_id,
+            "message": text,
+        });
+        if let Ok(card) = self.task_card_for(task_id) {
+            value["taskCard"] = card.clone();
+            value["taskCards"] = json!([card]);
+        }
+        Ok(value)
+    }
+
+    /// Deliver several full user messages as one live steering batch. For an
+    /// idle task the first message resumes the task and the rest are then
+    /// steered as one batch into the newly live loop.
+    pub(crate) async fn deliver_messages(
+        self: &Arc<Self>,
+        sub_agent_id: i64,
+        task_id: Option<i64>,
+        messages: Vec<Message>,
+        mode: &str,
+        resume_completed: bool,
+    ) -> Result<Value, String> {
+        if messages.is_empty() {
+            return Err("message is empty".into());
+        }
+        let live_batch = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .is_some_and(|handle| {
+                task_id.is_none_or(|id| handle.task_id.load(Ordering::SeqCst) == id)
+            })
+            && !resume_completed;
+        if live_batch {
+            return self.send_messages(sub_agent_id, messages, mode).await;
+        }
+        let mut iter = messages.into_iter();
+        let first = iter.next().expect("non-empty messages");
+        let rest: Vec<Message> = iter.collect();
+        let result = self
+            .deliver(sub_agent_id, task_id, first, mode, resume_completed)
+            .await?;
+        if rest.is_empty() {
+            return Ok(result);
+        }
+        self.send_messages(sub_agent_id, rest, mode).await
+    }
+
     /// Deliver to a live loop, continue/retry an unfinished task on its old
     /// id, reject a completed task unless explicitly resumed, or dispatch new
     /// work. `resume_completed` is the explicit user authorization to reopen a
@@ -1599,7 +1839,7 @@ impl SubAgentRuntime {
         self: &Arc<Self>,
         sub_agent_id: i64,
         task_id: Option<i64>,
-        message: &str,
+        message: Message,
         mode: &str,
         resume_completed: bool,
     ) -> Result<Value, String> {
@@ -1630,7 +1870,7 @@ impl SubAgentRuntime {
                     task_id.unwrap_or(live_task)
                 ));
             }
-            return <Self as SubagentBackend>::send(self, sub_agent_id, message, mode).await;
+            return self.send_message(sub_agent_id, message, mode).await;
         }
 
         let target = match task_id {
@@ -1650,7 +1890,8 @@ impl SubAgentRuntime {
             if resume_completed {
                 return Err("resume_completed requires an existing task_id".into());
             }
-            return self.dispatch(sub_agent_id, message).await;
+            let (text, _) = message_display_parts(&message);
+            return self.dispatch(sub_agent_id, &text).await;
         };
         if task_id.is_none() {
             // Legacy no-id semantics: a completed latest task still starts new
@@ -1660,7 +1901,10 @@ impl SubAgentRuntime {
                 "interrupted" | "waiting_user" | "running" => {
                     self.continue_existing_task(&task, message, mode).await
                 }
-                _ => self.dispatch(sub_agent_id, message).await,
+                _ => {
+                    let (text, _) = message_display_parts(&message);
+                    self.dispatch(sub_agent_id, &text).await
+                }
             };
         }
         self.deliver_targeted(&task, message, mode, resume_completed)
@@ -1672,7 +1916,7 @@ impl SubAgentRuntime {
     async fn deliver_targeted(
         self: &Arc<Self>,
         task: &TaskRecord,
-        message: &str,
+        message: Message,
         mode: &str,
         resume_completed: bool,
     ) -> Result<Value, String> {
@@ -1707,7 +1951,7 @@ impl SubAgentRuntime {
     async fn continue_existing_task(
         self: &Arc<Self>,
         task: &TaskRecord,
-        message: &str,
+        message: Message,
         mode: &str,
     ) -> Result<Value, String> {
         // Recheck live state right before resuming: another dispatch may have
@@ -1721,8 +1965,7 @@ impl SubAgentRuntime {
         };
         if let Some(live_task) = live_task {
             if live_task == task.id && task.status != "completed" {
-                return <Self as SubagentBackend>::send(self, task.sub_agent_id, message, mode)
-                    .await;
+                return self.send_message(task.sub_agent_id, message, mode).await;
             }
             return Err(format!(
                 "sub-agent {} is already running task {live_task}; task {} cannot be reopened right now",
@@ -1766,9 +2009,10 @@ impl SubAgentRuntime {
     async fn update_pending_delivery(
         self: &Arc<Self>,
         task: TaskRecord,
-        message: &str,
+        message: Message,
     ) -> Result<Value, String> {
-        if self.classes.update_pending_task(task.id, message)? {
+        let (text, _) = message_display_parts(&message);
+        if self.classes.update_pending_task(task.id, &text)? {
             let name = self
                 .classes
                 .get_sub_agent(task.sub_agent_id)
@@ -1784,7 +2028,7 @@ impl SubAgentRuntime {
                 "mode": "now",
                 "taskId": refreshed.id,
                 "status": refreshed.status,
-                "message": message,
+                "message": text,
                 "subAgentName": name,
                 "taskCard": card.clone(),
                 "taskCards": [card],
@@ -1801,13 +2045,9 @@ impl SubAgentRuntime {
             .map(|handle| handle.task_id.load(Ordering::SeqCst));
         if let Some(live_task) = live_task {
             if live_task == refreshed.id {
-                return <Self as SubagentBackend>::send(
-                    self,
-                    refreshed.sub_agent_id,
-                    message,
-                    "now",
-                )
-                .await;
+                return self
+                    .send_message(refreshed.sub_agent_id, message, "now")
+                    .await;
             }
             return Err(format!(
                 "sub-agent {} is already running task {live_task}; task {} could not be updated",
@@ -1816,7 +2056,7 @@ impl SubAgentRuntime {
         }
         if refreshed.status == "pending" {
             // Extremely narrow race: retry the atomic update once.
-            if self.classes.update_pending_task(refreshed.id, message)? {
+            if self.classes.update_pending_task(refreshed.id, &text)? {
                 let card = self.task_card_for(refreshed.id)?;
                 return Ok(json!({
                     "subAgentId": refreshed.sub_agent_id,
@@ -1826,7 +2066,7 @@ impl SubAgentRuntime {
                     "mode": "now",
                     "taskId": refreshed.id,
                     "status": refreshed.status,
-                    "message": message,
+                    "message": text,
                     "taskCard": card.clone(),
                     "taskCards": [card],
                 }));
@@ -1854,9 +2094,10 @@ impl SubAgentRuntime {
         self: &Arc<Self>,
         task: &TaskRecord,
         session_id: &str,
-        message: &str,
+        message: Message,
         mode: &str,
     ) -> Result<Value, String> {
+        let (text, attachments) = message_display_parts(&message);
         self.resume_interrupted(task, session_id, message)?;
         let name = self
             .classes
@@ -1871,7 +2112,8 @@ impl SubAgentRuntime {
                 "childId": session_id,
                 "status": "working",
                 "event": "message",
-                "text": message,
+                "text": text,
+                "attachments": attachments,
             }),
         });
         let task = self.classes.get_task(task.id)?;
@@ -1883,7 +2125,7 @@ impl SubAgentRuntime {
             "mode": mode,
             "taskId": task.id,
             "status": task.status,
-            "message": message,
+            "message": text,
             "taskCard": card.clone(),
             "taskCards": [card],
         }))
@@ -1910,6 +2152,7 @@ impl SubAgentRuntime {
         let external = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
         let steering = Arc::new(AtomicBool::new(false));
+        let plan = self.plan_for_task(task_id);
         self.live.lock().expect("live agents lock").insert(
             sub_agent_id,
             LiveHandle {
@@ -1924,9 +2167,18 @@ impl SubAgentRuntime {
                 progress: Arc::new(RunProgress::default()),
                 cua: false,
                 cua_text_only: true,
+                plan,
             },
         );
         (external, cancel, steering)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_test_live(&self, sub_agent_id: i64) {
+        self.live
+            .lock()
+            .expect("live agents lock")
+            .remove(&sub_agent_id);
     }
 
     /// Test view of a live loop: the token it currently observes, how many
@@ -2364,6 +2616,12 @@ fn worker_sink(
         let payload = match event {
             AgentEvent::TurnStart { turn } => {
                 json!({ "status": "working", "event": "turn-start", "turn": turn })
+            }
+            AgentEvent::StepStart { turn, step } => {
+                json!({ "status": "working", "event": "step-start", "turn": turn, "step": step })
+            }
+            AgentEvent::Mode { active, pending } => {
+                json!({ "status": "working", "event": "mode", "active": active, "pending": pending })
             }
             AgentEvent::Retry {
                 turn,
@@ -3714,6 +3972,30 @@ mod tests {
             Some("查天气失败：网络超时。")
         );
     }
+
+    #[test]
+    fn worker_sink_forwards_mode_and_step_events() {
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        sink(AgentEvent::Mode {
+            active: true,
+            pending: false,
+        });
+        sink(AgentEvent::StepStart { turn: 2, step: 3 });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("mode event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "mode");
+        assert_eq!(agent["active"], true);
+        assert_eq!(agent["pending"], false);
+        assert_eq!(agent["taskId"], 9);
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("step event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "step-start");
+        assert_eq!(agent["turn"], 2);
+        assert_eq!(agent["step"], 3);
+    }
 }
 
 /// Lead-facing orchestration backend over the class store and worker runtime.
@@ -3922,7 +4204,13 @@ impl OrchestratorBackend for Orchestrator {
         resume_completed: bool,
     ) -> Result<Value, String> {
         self.runtime
-            .deliver(sub_agent_id, task_id, message, mode, resume_completed)
+            .deliver(
+                sub_agent_id,
+                task_id,
+                Message::user(message),
+                mode,
+                resume_completed,
+            )
             .await
     }
 

@@ -132,6 +132,9 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks/{id}/preview", get(task_preview))
+        .route("/api/tasks/{id}/message", post(task_message))
+        .route("/api/tasks/{id}/mode", post(task_mode))
+        .route("/api/tasks/{id}/compact", post(task_compact))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/attachment/archive", get(attachment_archive))
@@ -434,6 +437,9 @@ fn api_routes() -> Router<HostState> {
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks/{id}/preview", get(task_preview))
+        .route("/api/tasks/{id}/message", post(task_message))
+        .route("/api/tasks/{id}/mode", post(task_mode))
+        .route("/api/tasks/{id}/compact", post(task_compact))
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/attachment/archive", get(attachment_archive))
@@ -1373,6 +1379,92 @@ async fn abort(State(state): State<HostState>) -> Json<Value> {
 
 async fn compact(State(state): State<HostState>) -> impl IntoResponse {
     match state.service.compact_now().await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskMessageRequest {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
+    #[serde(default)]
+    mentions: Vec<WorkspaceMention>,
+    #[serde(default)]
+    now: bool,
+    #[serde(default)]
+    plan: bool,
+    /// Optional batch used by multi-message interjection; each entry matches
+    /// the single `/api/chat` payload shape.
+    #[serde(default)]
+    messages: Vec<ChatRequest>,
+}
+
+async fn task_message(
+    State(state): State<HostState>,
+    Path(id): Path<i64>,
+    Json(request): Json<TaskMessageRequest>,
+) -> impl IntoResponse {
+    let result = if request.messages.is_empty() {
+        state
+            .service
+            .send_task_message(
+                id,
+                request.text,
+                request.attachments,
+                request.mentions,
+                request.now,
+                request.plan,
+            )
+            .await
+            .map(|_| json!({ "ok": true }))
+    } else {
+        let items = request
+            .messages
+            .into_iter()
+            .map(|message| xgrass_core::chat::TaskMessageInput {
+                text: message.text,
+                attachments: message.attachments,
+                mentions: message.mentions,
+                plan: message.plan,
+            })
+            .collect();
+        state
+            .service
+            .send_task_messages(id, items, request.now)
+            .await
+            .map(|value| json!({ "ok": true, "result": value }))
+    };
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+async fn task_mode(
+    State(state): State<HostState>,
+    Path(id): Path<i64>,
+    Json(request): Json<ModeRequest>,
+) -> impl IntoResponse {
+    match state.service.set_task_mode(id, request.active) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
+}
+
+async fn task_compact(State(state): State<HostState>, Path(id): Path<i64>) -> impl IntoResponse {
+    match state.service.compact_task_now(id).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (
             StatusCode::BAD_REQUEST,

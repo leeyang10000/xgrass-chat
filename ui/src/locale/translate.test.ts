@@ -109,6 +109,18 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "task.status.completed"), "已完成");
   assert.equal(translate("en", "task.status.waitingUser"), "Waiting for you");
   assert.equal(translate("en", "task.previewTitle", { id: 7 }), "Task #7");
+  assert.equal(
+    translate("en", "task.composerPlaceholder", { name: "writer" }),
+    "Message writer…",
+  );
+  assert.equal(
+    translate("zh", "task.sendFailed", { message: "timeout" }),
+    "发送失败：timeout",
+  );
+  assert.equal(
+    translate("en", "task.agentDeleted"),
+    "This sub-agent was deleted. The transcript is still readable.",
+  );
   assert.equal(translate("zh", "agent.afterDispatch"), "分发完任务后");
   assert.equal(translate("en", "agent.afterDispatch.wait"), "Wait");
   assert.equal(translate("zh", "agent.afterDispatch.continue"), "继续");

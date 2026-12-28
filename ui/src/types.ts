@@ -724,6 +724,9 @@ export interface LivePlanReviewAskSnapshot {
   plan: string;
   title: string;
   path?: string | null;
+  /** Worker task owning this plan review; absent for the lead chat. */
+  taskId?: number | null;
+  subAgentId?: number | null;
 }
 
 /**
@@ -851,6 +854,9 @@ export type ChatEvent =
       plan: string;
       title: string;
       path?: string;
+      /** Worker task owning this plan review; absent for the lead chat. */
+      taskId?: number;
+      subAgentId?: number;
     }
   | { type: "mode"; active: boolean; pending: boolean }
   | { type: "todo"; todos: TodoItem[] }
@@ -1153,6 +1159,10 @@ export interface TaskPreviewPayload {
     citations?: Citation[];
   } | null;
   pendingQuestion?: TaskPreviewQuestion;
+  /** Worker-scoped skill catalog (class + built-in + running app skills). */
+  skills?: SkillInfo[];
+  /** Worker-owned Plan mode projection. */
+  mode?: PlanModeState;
 }
 
 /** One expanded process row from `GET /api/tasks/{id}/preview?view=turn`. */

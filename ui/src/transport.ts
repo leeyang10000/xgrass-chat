@@ -1072,6 +1072,84 @@ export const transport = {
     );
   },
 
+  /** Send a full composer message to one task's sub-agent. */
+  async sendTaskMessage(
+    taskId: number,
+    text: string,
+    files: File[] = [],
+    mentions: WorkspaceMention[] = [],
+    now = false,
+    plan = false,
+  ): Promise<void> {
+    const attachments = await toAttachmentInputs(files);
+    const data = await requestJson<{ ok?: boolean; error?: string }>(
+      `/api/tasks/${taskId}/message`,
+      {
+        method: "POST",
+        body: { text, attachments, mentions, now, plan },
+      },
+    );
+    if (data && data.ok === false) throw new Error(data.error || "发送失败");
+  },
+
+  /** Interject several queued messages into one task's live worker at once. */
+  async sendTaskMessages(
+    taskId: number,
+    messages: Array<{
+      text: string;
+      files: File[];
+      mentions: WorkspaceMention[];
+      plan: boolean;
+    }>,
+    now = true,
+  ): Promise<void> {
+    const payload = await Promise.all(
+      messages.map(async (message) => ({
+        text: message.text,
+        attachments: await toAttachmentInputs(message.files),
+        mentions: message.mentions,
+        plan: message.plan,
+      })),
+    );
+    const data = await requestJson<{ ok?: boolean; error?: string }>(
+      `/api/tasks/${taskId}/message`,
+      {
+        method: "POST",
+        body: { messages: payload, now },
+      },
+    );
+    if (data && data.ok === false) throw new Error(data.error || "发送失败");
+  },
+
+  /** Switch one task's worker between Agent and Plan mode. */
+  async setTaskMode(taskId: number, active: boolean): Promise<PlanModeState> {
+    return requestJson<PlanModeState>(`/api/tasks/${taskId}/mode`, {
+      method: "POST",
+      body: { active },
+    });
+  },
+
+  /** Submit a background `/compact` job for one task's child session. */
+  async compactTask(
+    taskId: number,
+  ): Promise<{ ok: boolean; jobId: string; status: string }> {
+    const data = await requestJson<{
+      ok?: boolean;
+      jobId?: string;
+      status?: string;
+      error?: string;
+    }>(`/api/tasks/${taskId}/compact`, {
+      method: "POST",
+      body: {},
+    });
+    if (data && data.ok === false) throw new Error(data.error || "压缩失败");
+    return {
+      ok: data?.ok !== false,
+      jobId: data?.jobId ?? "",
+      status: data?.status ?? "queued",
+    };
+  },
+
   /** One knowledge-base page for the citation reader. */
   async kbPage(input: { docId: string; page: number }): Promise<KbPage> {
     return requestJson<KbPage>(

@@ -1535,12 +1535,14 @@ export default function App() {
                 multi_select: Boolean(question.multi_select),
               })),
             }));
-            const reviews: PlanReviewAsk[] = (event.plan_reviews ?? []).map((item) => ({
-              requestId: item.request_id,
-              plan: item.plan,
-              title: item.title,
-              path: item.path ?? undefined,
-            }));
+            const reviews: PlanReviewAsk[] = (event.plan_reviews ?? [])
+              .filter((item) => item.taskId == null && item.subAgentId == null)
+              .map((item) => ({
+                requestId: item.request_id,
+                plan: item.plan,
+                title: item.title,
+                path: item.path ?? undefined,
+              }));
             answeredApprovalRef.current = null;
             answeredQuestionRef.current = null;
             setApprovalQueue(approvals);
@@ -1738,6 +1740,14 @@ export default function App() {
         case "subagent": {
           const agent = event.agent;
           const taskId = typeof agent.taskId === "number" ? agent.taskId : undefined;
+          if (
+            agent.event === "question-answered" ||
+            agent.event === "question-unanswered"
+          ) {
+            // A relayed worker question answered from the task popup settles
+            // the lead composer card on this client as well.
+            setQuestionQueue([]);
+          }
           if (taskId !== undefined) {
             const status =
               typeof agent.status === "string" ? agent.status : undefined;
@@ -1830,6 +1840,9 @@ export default function App() {
         }
 
         case "plan-review-ask":
+          // Worker plans belong to their task popup; the lead composer only
+          // shows its own plan-review card.
+          if (event.taskId != null || event.subAgentId != null) break;
           setPlanReviewQueue((queue) => [
             ...queue,
             {

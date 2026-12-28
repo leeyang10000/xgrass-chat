@@ -87,6 +87,15 @@ pub struct AttachmentInput {
     pub data: String,
 }
 
+/// One full user message in a batched task-popup interjection.
+#[derive(Debug, Clone)]
+pub struct TaskMessageInput {
+    pub text: String,
+    pub attachments: Vec<AttachmentInput>,
+    pub mentions: Vec<WorkspaceMention>,
+    pub plan: bool,
+}
+
 /// One workspace path referenced from the composer with `@`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,9 +171,21 @@ pub(crate) struct WorkerQuestionOutcome {
 }
 
 /// Shared slot for the one worker question the lead is currently relaying.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct QuestionBridge {
     inner: Arc<Mutex<Option<PendingSubagentQuestion>>>,
+    /// Worker request id -> the lead composer card currently relaying it.
+    /// Answering the worker card directly must settle that lead card too.
+    forwarded: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Default for QuestionBridge {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            forwarded: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
 }
 
 impl QuestionBridge {
@@ -183,6 +204,22 @@ impl QuestionBridge {
 
     pub(crate) fn take(&self) -> Option<PendingSubagentQuestion> {
         self.inner.lock().expect("question bridge lock").take()
+    }
+
+    /// Remember the lead composer card relaying one worker question.
+    pub(crate) fn link_forwarded(&self, worker_request_id: &str, main_request_id: &str) {
+        self.forwarded
+            .lock()
+            .expect("question forwarded lock")
+            .insert(worker_request_id.to_string(), main_request_id.to_string());
+    }
+
+    /// Remove and return the lead composer card linked to a worker question.
+    pub(crate) fn unlink_forwarded(&self, worker_request_id: &str) -> Option<String> {
+        self.forwarded
+            .lock()
+            .expect("question forwarded lock")
+            .remove(worker_request_id)
     }
 
     /// Resolve the worker once. Returns false when another path (a new user
@@ -2014,12 +2051,83 @@ impl ChatService {
         let pending = self.inner.subagent_questions.snapshot().filter(|pending| {
             pending.task_id == task_id && pending.sub_agent_id == task.sub_agent_id
         });
+        let mode = {
+            let subagents = self
+                .inner
+                .runtime
+                .read()
+                .expect("runtime lock")
+                .subagents
+                .clone();
+            mode_view(subagents.task_mode_projection(task_id))
+        };
+        let skills = {
+            // Read only the visible app skill list; preview must not construct
+            // MCP providers or mutate the running app capability registry.
+            let capabilities = self.inner.apps.manager.worker_capabilities(task.id);
+            let mut seen_app_skills = BTreeSet::new();
+            let mut app_skills = Vec::new();
+            for capability in &capabilities {
+                for skill in &capability.skills {
+                    if !seen_app_skills.insert(skill.name.clone()) {
+                        continue;
+                    }
+                    app_skills.push(xgrass_harness::skills::Skill {
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                        content: skill.content.clone(),
+                        file_path: PathBuf::from(&skill.skill_uri),
+                        when_to_use: skill.when_to_use.clone(),
+                        disable_model_invocation: false,
+                        user_invocable: true,
+                        metadata: BTreeMap::new(),
+                    });
+                }
+            }
+            let injection = WorkerAppInjection {
+                skills: app_skills,
+                providers: Vec::new(),
+                allowed_mcp: Vec::new(),
+            };
+            let builtin = crate::skills::load_builtin();
+            let builtin_names: HashSet<String> = builtin
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect();
+            let app_names: HashSet<String> = injection
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect();
+            merged_worker_skill_catalog_with_builtin(&class, Some(&injection), builtin)
+                .skills
+                .iter()
+                .map(|skill| {
+                    let mut entry = json!({
+                        "name": skill.name,
+                        "description": skill.description,
+                        "disableModelInvocation": skill.disable_model_invocation,
+                    });
+                    if builtin_names.contains(&skill.name) {
+                        entry["source"] = json!("builtin");
+                        entry["path"] = json!(skill.file_path.to_string_lossy());
+                    } else if app_names.contains(&skill.name) {
+                        entry["source"] = json!("app");
+                        entry["path"] = json!(skill.file_path.to_string_lossy());
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>()
+        };
         let mut payload = json!({
             "task": task,
             "subAgent": sub_agent,
             "class": class,
             "messages": messages,
             "summary": summary,
+            "skills": skills,
+            "mode": mode,
         });
         if let Some(pending) = pending {
             payload["pendingQuestion"] = json!({
@@ -2153,6 +2261,9 @@ impl ChatService {
     /// chatting instead of answering. `/name` stays literal text on the lead.
     fn resolve_ignored_question(&self) {
         if let Some(pending) = self.inner.subagent_questions.take() {
+            self.inner
+                .subagent_questions
+                .unlink_forwarded(&pending.request_id);
             let sender = pending
                 .responder
                 .lock()
@@ -2232,6 +2343,140 @@ impl ChatService {
         Ok(())
     }
 
+    /// Send a full composer message (attachments, mentions, plan extra) to a
+    /// task's own sub-agent. A message from the task popup is explicit user
+    /// intent to continue that task, so a completed task reopens in place.
+    pub async fn send_task_message(
+        &self,
+        task_id: i64,
+        text: impl Into<String>,
+        attachments: Vec<AttachmentInput>,
+        mentions: Vec<WorkspaceMention>,
+        now: bool,
+        plan: bool,
+    ) -> Result<Value, String> {
+        let text = text.into();
+        if text.trim().is_empty() && attachments.is_empty() && mentions.is_empty() {
+            return Err("message is empty".into());
+        }
+        let task = self.inner.classes.get_task(task_id)?;
+        let waiting = task.status == "waiting_user"
+            || self
+                .inner
+                .subagent_questions
+                .snapshot()
+                .is_some_and(|pending| pending.task_id == task_id);
+        if waiting {
+            // Typing while the worker is parked on a question means "keep
+            // going"; resolve the question as ignored before delivering.
+            self.resolve_ignored_question();
+        }
+        let image_read = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .image_read_name();
+        let (message, subagents) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let message = build_user_message(
+                &runtime.config,
+                &text,
+                &attachments,
+                &mentions,
+                plan,
+                image_read,
+            )?;
+            (message, runtime.subagents.clone())
+        };
+        let mode = if now { "now" } else { "next" };
+        subagents
+            .deliver(
+                task.sub_agent_id,
+                Some(task_id),
+                message,
+                mode,
+                task.status == "completed",
+            )
+            .await
+    }
+
+    /// Send several full user messages in one steering batch (task popup
+    /// multi-message interjection): all messages enter the child inbox before a
+    /// single cancel.
+    pub async fn send_task_messages(
+        &self,
+        task_id: i64,
+        items: Vec<TaskMessageInput>,
+        now: bool,
+    ) -> Result<Value, String> {
+        if items.is_empty() {
+            return Err("message is empty".into());
+        }
+        for item in &items {
+            if item.text.trim().is_empty()
+                && item.attachments.is_empty()
+                && item.mentions.is_empty()
+            {
+                return Err("message is empty".into());
+            }
+        }
+        let task = self.inner.classes.get_task(task_id)?;
+        let waiting = task.status == "waiting_user"
+            || self
+                .inner
+                .subagent_questions
+                .snapshot()
+                .is_some_and(|pending| pending.task_id == task_id);
+        if waiting {
+            self.resolve_ignored_question();
+        }
+        let image_read = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .image_read_name();
+        let (messages, subagents) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let mut messages = Vec::with_capacity(items.len());
+            for item in items {
+                messages.push(build_user_message(
+                    &runtime.config,
+                    &item.text,
+                    &item.attachments,
+                    &item.mentions,
+                    item.plan,
+                    image_read,
+                )?);
+            }
+            (messages, runtime.subagents.clone())
+        };
+        let mode = if now { "now" } else { "next" };
+        subagents
+            .deliver_messages(
+                task.sub_agent_id,
+                Some(task_id),
+                messages,
+                mode,
+                task.status == "completed",
+            )
+            .await
+    }
+
+    /// Switch one task's worker between Agent and Plan mode.
+    pub fn set_task_mode(&self, task_id: i64, active: bool) -> Result<Value, String> {
+        let subagents = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        let projection = subagents.set_task_mode(task_id, active)?;
+        Ok(mode_view(projection))
+    }
+
     pub fn abort(&self) {
         // Stopping a turn that is blocked on a relayed worker question must
         // release the worker too, or both sides wait forever. It gets an
@@ -2251,6 +2496,51 @@ impl ChatService {
     /// `busy`, never interrupts a live turn and never waits for the model.
     pub async fn compact_now(&self) -> Result<Value, String> {
         let session_id = self.ensure_session_id();
+        let snapshot = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
+            Snapshot {
+                config: runtime.config.clone(),
+                host: runtime.host.clone(),
+                runtime: runtime.runtime.clone(),
+                llm: runtime.llm.clone(),
+                route: runtime.route.clone(),
+                profile: runtime.profile.clone(),
+                reasoning: runtime.reasoning.clone(),
+                system_prompt: runtime.system_prompt.clone(),
+                plan: runtime.plan.clone(),
+                cancel,
+                pipeline: build_pipeline_from(&runtime, &self.inner),
+                kb: runtime.kb.clone(),
+            }
+        };
+        let tools = snapshot.pipeline.schemas();
+        let store = SessionStoreConfig::new(snapshot.config.data_dir.join("sessions"));
+        let cwd = Some(snapshot.config.workdir.to_string_lossy().into_owned());
+        let request = ManualCompactRequest {
+            session_id,
+            store,
+            cwd,
+            boundary_seq: 0,
+            system_prompt: snapshot.system_prompt,
+            tools,
+            tool_history: None,
+            llm: snapshot.llm,
+            route: snapshot.route,
+            profile: snapshot.profile,
+            summary_resolver: Some(self.summary_route_resolver()),
+        };
+        let (job_id, status) =
+            self.submit_compaction_request(CompactionRequest::Manual(request))?;
+        Ok(json!({ "ok": true, "jobId": job_id, "status": status }))
+    }
+
+    /// Submit a background `/compact` job for one task's child session.
+    pub async fn compact_task_now(&self, task_id: i64) -> Result<Value, String> {
+        let task = self.inner.classes.get_task(task_id)?;
+        let Some(session_id) = task.session_id else {
+            return Err(format!("task {task_id} has no child session to compact"));
+        };
         let snapshot = {
             let runtime = self.inner.runtime.read().expect("runtime lock");
             let cancel = runtime.cancel.lock().expect("runtime cancel lock").clone();
@@ -2920,6 +3210,28 @@ impl ChatService {
         }
     }
 
+    /// Settle the lead composer card that was relaying a worker question when
+    /// the worker card itself was answered from the task popup.
+    fn settle_forwarded_question(&self, worker_request_id: &str, reply: QuestionReply) {
+        let Some(main_request_id) = self
+            .inner
+            .subagent_questions
+            .unlink_forwarded(worker_request_id)
+        else {
+            return;
+        };
+        let sender = self
+            .inner
+            .questions
+            .lock()
+            .expect("questions lock")
+            .remove(&main_request_id);
+        if let Some(sender) = sender {
+            let _ = sender.send(reply);
+        }
+        self.inner.events.remove_question(&main_request_id);
+    }
+
     pub fn answer_question(
         &self,
         request_id: &str,
@@ -2939,7 +3251,24 @@ impl ChatService {
                 self.inner.events.remove_question(request_id);
                 result
             }
-            None => Err("提问不存在或已失效".to_string()),
+            None => {
+                // The task popup answers the worker question by its own id.
+                // Resolve the bridge; if the lead is relaying that question,
+                // settle its card too so both surfaces clear together.
+                let resolved = self.inner.subagent_questions.resolve(
+                    request_id,
+                    WorkerQuestionOutcome {
+                        answers: answers.clone(),
+                        unanswered: false,
+                        reason: Some("answered".into()),
+                    },
+                );
+                if !resolved {
+                    return Err("提问不存在或已失效".to_string());
+                }
+                self.settle_forwarded_question(request_id, QuestionReply::answered(answers));
+                Ok(())
+            }
         }
     }
 
@@ -2959,7 +3288,21 @@ impl ChatService {
                 self.inner.events.remove_question(request_id);
                 result
             }
-            None => Err("提问不存在或已失效".to_string()),
+            None => {
+                let resolved = self.inner.subagent_questions.resolve(
+                    request_id,
+                    WorkerQuestionOutcome {
+                        answers: Vec::new(),
+                        unanswered: true,
+                        reason: Some("skipped".into()),
+                    },
+                );
+                if !resolved {
+                    return Err("提问不存在或已失效".to_string());
+                }
+                self.settle_forwarded_question(request_id, QuestionReply::unanswered("skipped"));
+                Ok(())
+            }
         }
     }
 
@@ -4150,6 +4493,8 @@ pub(crate) fn assemble_main_pipeline(
         Arc::new(UiPlanReviewer {
             events: env.events.clone(),
             reviews: env.plan_reviews.clone(),
+            task_id: None,
+            sub_agent_id: None,
         }),
     )));
     register_orchestrator_tools(&mut pipeline, orchestrator);
@@ -4159,12 +4504,15 @@ pub(crate) fn assemble_main_pipeline(
 /// Build one worker pipeline from a class snapshot. Only `class.tools` may be
 /// registered; `ask_user_question`, `summary`, `promote`, `read`, and
 /// `read_image` are always kept.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_worker_pipeline(
     env: &PipelineEnv,
     jobs: Arc<JobRegistryView>,
     class: &ClassRecord,
     task_id: i64,
+    sub_agent_id: i64,
     task_name: &str,
+    plan: Arc<PlanMode>,
     asker: Arc<dyn QuestionAsker>,
     summary: Arc<dyn SummaryBackend>,
     promote: Arc<dyn PromoteBackend>,
@@ -4183,7 +4531,6 @@ pub(crate) fn assemble_worker_pipeline(
             host: env.host.clone(),
         },
     ))));
-    let plan = Arc::new(PlanMode::new(false));
     let mcp_gate = env.mcp.clone();
     pipeline.add_gate(Arc::new(PlanModeGate::dynamic(
         plan.clone(),
@@ -4239,6 +4586,8 @@ pub(crate) fn assemble_worker_pipeline(
         Arc::new(UiPlanReviewer {
             events: env.events.clone(),
             reviews: env.plan_reviews.clone(),
+            task_id: Some(task_id),
+            sub_agent_id: Some(sub_agent_id),
         }),
     )));
     xgrass_harness::mcp::register_resource_tools(&mut pipeline, env.mcp.clone());
@@ -5247,6 +5596,9 @@ impl QuestionAsker for MainQuestionAsker {
             request_id: request_id.clone(),
             questions: list,
         });
+        if let Some(pending) = &pending {
+            self.bridge.link_forwarded(&pending.request_id, &request_id);
+        }
         let reply = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => QuestionReply::unanswered("cancelled"),
@@ -5264,8 +5616,9 @@ impl QuestionAsker for MainQuestionAsker {
         // Only a relayed worker question has a worker to wake. A lead-originated
         // card just returns its answer.
         if let Some(pending) = pending {
-            // A new user message may have settled the worker as `ignored`
-            // already; resolving is then a harmless no-op.
+            // The lead card itself was answered, closed, ignored or timed out;
+            // clear its worker-card link, then wake the worker once.
+            self.bridge.unlink_forwarded(&pending.request_id);
             self.bridge.resolve(
                 &pending.request_id,
                 WorkerQuestionOutcome {
@@ -5328,6 +5681,7 @@ impl QuestionAsker for WorkerQuestionAsker {
                 "taskId": self.task_id,
                 "status": "sleeping",
                 "event": "waiting-user",
+                "requestId": request_id,
                 "questions": list,
             }),
         });
@@ -5368,6 +5722,7 @@ impl QuestionAsker for WorkerQuestionAsker {
                 "taskId": self.task_id,
                 "status": "working",
                 "event": if outcome.unanswered { "question-unanswered" } else { "question-answered" },
+                "requestId": request_id,
             }),
         });
         Ok(json!({
@@ -5381,6 +5736,8 @@ impl QuestionAsker for WorkerQuestionAsker {
 struct UiPlanReviewer {
     events: ChatEventBus,
     reviews: PlanReviewRegistry,
+    task_id: Option<i64>,
+    sub_agent_id: Option<i64>,
 }
 
 #[async_trait]
@@ -5397,6 +5754,8 @@ impl PlanReviewer for UiPlanReviewer {
             plan: plan.to_string(),
             title: title.to_string(),
             path: path.map(str::to_string),
+            task_id: self.task_id,
+            sub_agent_id: self.sub_agent_id,
         });
         rx.await.unwrap_or(PlanReviewOutcome::Closed)
     }
@@ -9766,7 +10125,13 @@ mod tests {
         runtime.stop_subagent(sub.id);
         wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, new_id).await;
         runtime
-            .deliver(sub.id, Some(new_id), "继续完成".into(), "now", false)
+            .deliver(
+                sub.id,
+                Some(new_id),
+                Message::user("继续完成"),
+                "now",
+                false,
+            )
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -9851,7 +10216,13 @@ mod tests {
             .set_task_status(failed.id, "failed")
             .unwrap();
         let result = runtime
-            .deliver(sub.id, Some(failed.id), "重试并修正", "now", false)
+            .deliver(
+                sub.id,
+                Some(failed.id),
+                Message::user("重试并修正"),
+                "now",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(result["taskId"], failed.id);
@@ -9885,7 +10256,13 @@ mod tests {
             .set_task_status(missing.id, "failed")
             .unwrap();
         let error = runtime
-            .deliver(sub.id, Some(missing.id), "重试", "now", false)
+            .deliver(
+                sub.id,
+                Some(missing.id),
+                Message::user("重试"),
+                "now",
+                false,
+            )
             .await
             .unwrap_err();
         assert!(error.contains("missing"), "{error}");
@@ -9895,7 +10272,7 @@ mod tests {
         );
         // Explicit resume flag without a target is refused.
         assert!(runtime
-            .deliver(sub.id, None, "继续", "now", true)
+            .deliver(sub.id, None, Message::user("继续"), "now", true)
             .await
             .unwrap_err()
             .contains("task_id"));
@@ -9929,7 +10306,13 @@ mod tests {
             .set_task_session(pending.id, "pending-session")
             .unwrap();
         let result = runtime
-            .deliver(sub.id, Some(pending.id), "新目标：先写摘要", "now", false)
+            .deliver(
+                sub.id,
+                Some(pending.id),
+                Message::user("新目标：先写摘要"),
+                "now",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(result["taskId"], pending.id);
@@ -10292,7 +10675,9 @@ mod tests {
             xgrass_harness::jobs::JobRegistry::new(None),
             &class,
             1,
+            7,
             "web-1",
+            Arc::new(PlanMode::new(false)),
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
@@ -10370,7 +10755,9 @@ mod tests {
             xgrass_harness::jobs::JobRegistry::new(None),
             &class,
             0,
+            7,
             "tiny-1",
+            Arc::new(PlanMode::new(false)),
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
@@ -12055,7 +12442,7 @@ mod tests {
         wait_for_no_live(runtime.as_ref(), &service.inner.classes, sub.id, task_id).await;
 
         let result = runtime
-            .deliver(sub.id, None, "31 继续执行", "now", false)
+            .deliver(sub.id, None, Message::user("31 继续执行"), "now", false)
             .await
             .unwrap();
         assert_eq!(result["taskId"], task_id);
@@ -12117,7 +12504,13 @@ mod tests {
         .expect("worker never started");
 
         let result = runtime
-            .deliver(sub.id, Some(task_id), "改用 Edge 完成", "now", false)
+            .deliver(
+                sub.id,
+                Some(task_id),
+                Message::user("改用 Edge 完成"),
+                "now",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(result["delivered"], true);
@@ -12175,7 +12568,7 @@ mod tests {
             .unwrap();
 
         let result = runtime
-            .deliver(sub.id, None, "再写一版", "now", false)
+            .deliver(sub.id, None, Message::user("再写一版"), "now", false)
             .await
             .unwrap();
         let new_id = result["taskId"].as_i64().expect("new task id");
@@ -12230,7 +12623,13 @@ mod tests {
 
         // Naming the finished task alone must not reopen it.
         let rejected = runtime
-            .deliver(sub.id, Some(completed.id), "标题改成月报", "now", false)
+            .deliver(
+                sub.id,
+                Some(completed.id),
+                Message::user("标题改成月报"),
+                "now",
+                false,
+            )
             .await
             .unwrap_err();
         assert!(rejected.contains("related_task_ids"), "{rejected}");
@@ -12242,7 +12641,13 @@ mod tests {
         // The explicit user-authorized flag reopens it in place: same task id,
         // same child session, no new task row.
         let result = runtime
-            .deliver(sub.id, Some(completed.id), "标题改成月报", "now", true)
+            .deliver(
+                sub.id,
+                Some(completed.id),
+                Message::user("标题改成月报"),
+                "now",
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(result["taskId"], completed.id);
@@ -12324,7 +12729,13 @@ mod tests {
             .unwrap();
 
         let result = runtime
-            .deliver(sub.id, Some(interrupted.id), "继续 #31", "now", false)
+            .deliver(
+                sub.id,
+                Some(interrupted.id),
+                Message::user("继续 #31"),
+                "now",
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(result["taskId"], interrupted.id);
@@ -13808,7 +14219,9 @@ mod tests {
             xgrass_harness::jobs::JobRegistry::new(None),
             &class,
             55,
+            7,
             "worker-55",
+            Arc::new(PlanMode::new(false)),
             Arc::new(DummyAsker),
             Arc::new(DummySummary),
             Arc::new(DummyPromote),
@@ -14300,6 +14713,448 @@ mod tests {
         let listed = backend.list().await.unwrap();
         assert!(!serde_json::to_string(&listed).unwrap().contains("xg_"));
         service.shutdown_capabilities().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_message_delivers_full_message_and_plan_mode_to_live_worker() {
+        let (service, root) = test_service("task-message-live").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "初始任务", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        let runtime = service
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        let (external, _cancel, steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        let mut events = service.inner.events.subscribe();
+
+        service
+            .send_task_message(
+                task.id,
+                "看下这个附件",
+                vec![AttachmentInput {
+                    name: "note.txt".into(),
+                    data: "aGVsbG8=".into(),
+                }],
+                vec![WorkspaceMention {
+                    path: "src/main.rs".into(),
+                    kind: "file".into(),
+                }],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(steering.load(Ordering::SeqCst));
+        let inbox = external.lock().unwrap();
+        assert_eq!(inbox.len(), 1);
+        let (message, _) = &inbox[0];
+        let text = message.text("\n");
+        assert!(text.contains("看下这个附件"), "{text}");
+        assert!(text.contains("[references]"), "{text}");
+        assert!(text.contains("- file src/main.rs"), "{text}");
+        assert!(text.contains("[attachments]"), "{text}");
+        assert!(
+            matches!(message, Message::User { content, .. } if content.iter().any(|block| matches!(block, ContentBlock::File { .. })))
+        );
+        assert_eq!(message.source().extra.get("plan"), Some(&json!(true)));
+        drop(inbox);
+
+        let wait_message = async {
+            loop {
+                match events.recv().await.unwrap() {
+                    ChatEvent::Subagent { agent }
+                        if agent["taskId"] == task.id && agent["event"] == "message" =>
+                    {
+                        return agent;
+                    }
+                    _ => continue,
+                }
+            }
+        };
+        let agent = tokio::time::timeout(Duration::from_secs(2), wait_message)
+            .await
+            .expect("message event");
+        assert_eq!(agent["text"], "看下这个附件");
+        assert_eq!(agent["attachments"][0]["name"], "note.txt");
+
+        // A multi-message interjection pushes every Message before steering.
+        service
+            .send_task_messages(
+                task.id,
+                vec![
+                    TaskMessageInput {
+                        text: "第一条".into(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        plan: false,
+                    },
+                    TaskMessageInput {
+                        text: "第二条".into(),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                        plan: true,
+                    },
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        let inbox = external.lock().unwrap();
+        assert_eq!(inbox.len(), 3);
+        assert_eq!(inbox[1].0.text("\n"), "第一条");
+        assert_eq!(inbox[2].0.source().extra.get("plan"), Some(&json!(true)));
+        drop(inbox);
+
+        // Busy worker: request is deferred until the next step boundary.
+        let mode = service.set_task_mode(task.id, true).unwrap();
+        assert_eq!(mode, json!({ "active": false, "pending": true }));
+        let mode_event = async {
+            loop {
+                match events.recv().await.unwrap() {
+                    ChatEvent::Subagent { agent }
+                        if agent["taskId"] == task.id && agent["event"] == "mode" =>
+                    {
+                        return agent;
+                    }
+                    _ => continue,
+                }
+            }
+        };
+        let agent = tokio::time::timeout(Duration::from_secs(2), mode_event)
+            .await
+            .expect("mode event");
+        assert_eq!(agent["active"], false);
+        assert_eq!(agent["pending"], true);
+        assert_eq!(agent["name"], "agent-1");
+
+        // Idle task: mode applies immediately and the preview reports it.
+        runtime.remove_test_live(sub.id);
+        let mode = service.set_task_mode(task.id, true).unwrap();
+        assert_eq!(mode, json!({ "active": true, "pending": false }));
+        let preview = service.task_preview_view(task.id, false).unwrap();
+        assert_eq!(preview["mode"], json!({ "active": true, "pending": false }));
+        assert!(preview["skills"]
+            .as_array()
+            .is_some_and(|skills| !skills.is_empty()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_message_rejects_empty_and_resumes_completed_in_place_with_plan_extra() {
+        let (service, root) = test_service("task-message-resume").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let (cwd, sessions) = {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.workdir.to_string_lossy().into_owned(),
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+            )
+        };
+        let completed = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "第一版周报", None)
+            .unwrap();
+        drop(
+            Session::create(
+                sessions.clone(),
+                SessionHeader::new("resume-task-session", Some(cwd.clone())),
+            )
+            .unwrap(),
+        );
+        service
+            .inner
+            .classes
+            .set_task_session(completed.id, "resume-task-session")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(completed.id, "completed")
+            .unwrap();
+
+        let empty = service
+            .send_task_message(completed.id, "   ", Vec::new(), Vec::new(), false, false)
+            .await
+            .unwrap_err();
+        assert!(empty.contains("message is empty"), "{empty}");
+
+        // Swap in the parking adapter so the resumed worker stays live while
+        // we inspect the child JSONL, without calling a real provider.
+        let (runtime, _, _) = test_worker_runtime(&service);
+        service.inner.runtime.write().unwrap().subagents = runtime.clone();
+
+        let result = service
+            .send_task_message(
+                completed.id,
+                "继续补充",
+                Vec::new(),
+                Vec::new(),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["taskId"], completed.id);
+        assert_eq!(result["resumed"], true);
+        let resumed = service.inner.classes.get_task(completed.id).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.session_id.as_deref(), Some("resume-task-session"));
+
+        let found = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let Ok((_header, events)) =
+                    read_session_events(&sessions, Some(&cwd), "resume-task-session")
+                else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                };
+                if let Some(event) = events.iter().find(|event| {
+                    event.kind == "user/message" && event.data["source"]["kind"] == "user"
+                }) {
+                    return event.data.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumed user message was never logged");
+        let message: Message = serde_json::from_value(found).unwrap();
+        assert!(message.text("\n").contains("继续补充"));
+        assert_eq!(message.source().extra.get("plan"), Some(&json!(true)));
+
+        runtime.stop_subagent(sub.id);
+        wait_for_no_live(
+            runtime.as_ref(),
+            &service.inner.classes,
+            sub.id,
+            completed.id,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn worker_question_request_id_answers_through_the_bridge_and_settles_the_lead_card() {
+        let (service, root) = test_service("worker-question-bridge").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "提问任务", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        let mut events = service.inner.events.subscribe();
+        let (worker_tx, worker_rx) = oneshot::channel();
+        service
+            .inner
+            .subagent_questions
+            .publish(PendingSubagentQuestion {
+                request_id: "worker-request".into(),
+                sub_agent_id: sub.id,
+                task_id: task.id,
+                questions: vec![QuestionSpec {
+                    id: "q1".into(),
+                    question: "继续吗？".into(),
+                    header: "确认".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                }],
+                responder: Arc::new(Mutex::new(Some(worker_tx))),
+            })
+            .unwrap();
+        let asker = Arc::new(MainQuestionAsker {
+            events: service.inner.events.clone(),
+            questions: service.inner.questions.clone(),
+            bridge: service.inner.subagent_questions.clone(),
+            timeout: Duration::from_secs(5),
+        });
+        let lead_task = tokio::spawn(async move { asker.ask(json!({})).await });
+        let main_request_id = loop {
+            match events.recv().await.unwrap() {
+                ChatEvent::QuestionAsk { request_id, .. } => break request_id,
+                _ => continue,
+            }
+        };
+        assert!(service
+            .inner
+            .questions
+            .lock()
+            .unwrap()
+            .contains_key(&main_request_id));
+
+        // Answering the worker's own request id resolves the bridge and
+        // settles the lead composer card that was relaying it.
+        service
+            .answer_question(
+                "worker-request",
+                vec![QuestionAnswer {
+                    id: "q1".into(),
+                    selected: vec!["继续".into()],
+                }],
+            )
+            .unwrap();
+        let outcome = worker_rx.await.unwrap();
+        assert!(!outcome.unanswered);
+        assert_eq!(outcome.answers[0].selected, vec!["继续".to_string()]);
+        let lead = lead_task.await.unwrap().unwrap();
+        assert_eq!(lead["unanswered"], false);
+        assert_eq!(lead["answers"][0]["selected"][0], "继续");
+        assert!(!service
+            .inner
+            .questions
+            .lock()
+            .unwrap()
+            .contains_key(&main_request_id));
+
+        // WorkerQuestionAsker publishes its request id on waiting-user.
+        let ask = WorkerQuestionAsker {
+            bridge: service.inner.subagent_questions.clone(),
+            classes: service.inner.classes.clone(),
+            events: service.inner.events.clone(),
+            main_pool: service.inner.main_pool.clone(),
+            main_pool_tx: service.inner.main_pool_tx.clone(),
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: "agent-1".into(),
+        };
+        let waiting = tokio::spawn(async move {
+            ask.ask(json!([{ "id": "q2", "question": "哪个文件？" }]))
+                .await
+        });
+        let request_id = loop {
+            match events.recv().await.unwrap() {
+                ChatEvent::Subagent { agent }
+                    if agent["taskId"] == task.id && agent["event"] == "waiting-user" =>
+                {
+                    let request_id = agent["requestId"].as_str().unwrap().to_string();
+                    assert!(!request_id.is_empty());
+                    break request_id;
+                }
+                _ => continue,
+            }
+        };
+        service.answer_question(&request_id, Vec::new()).unwrap();
+        let answer = waiting.await.unwrap().unwrap();
+        assert_eq!(answer["unanswered"], false);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn task_compact_uses_the_child_session_and_rejects_missing_sessions() {
+        let (service, root) = test_service("task-compact").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let missing = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "无会话", None)
+            .unwrap();
+        let error = service.compact_task_now(missing.id).await.unwrap_err();
+        assert!(error.contains("no child session"), "{error}");
+
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "有会话", None)
+            .unwrap();
+        let (cwd, sessions) = {
+            let runtime = service.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.workdir.to_string_lossy().into_owned(),
+                SessionStoreConfig::new(runtime.config.data_dir.join("sessions")),
+            )
+        };
+        drop(
+            Session::create(
+                sessions,
+                SessionHeader::new("task-compact-session", Some(cwd)),
+            )
+            .unwrap(),
+        );
+        service
+            .inner
+            .classes
+            .set_task_session(task.id, "task-compact-session")
+            .unwrap();
+        let mut events = service.subscribe();
+        let response = service.compact_task_now(task.id).await.unwrap();
+        assert_eq!(response["ok"], true);
+        let job_id = response["jobId"].as_str().unwrap().to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut status = None;
+        while tokio::time::Instant::now() < deadline {
+            let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            else {
+                continue;
+            };
+            if let Ok(ChatEvent::CompactionJob { job }) = event {
+                if job.get("id").and_then(Value::as_str) == Some(job_id.as_str()) {
+                    if let Some(value) = job.get("status").and_then(Value::as_str) {
+                        status = Some(value.to_string());
+                        if matches!(value, "no-history" | "failed" | "applied") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            matches!(status.as_deref(), Some("no-history" | "failed" | "applied")),
+            "unexpected compact status: {status:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

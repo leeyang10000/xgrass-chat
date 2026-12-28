@@ -18,11 +18,13 @@ import type {
   QuestionAsk,
   SkillInfo,
   SessionStats,
+  TodoItem,
   WorkspaceEntry,
   WorkspaceMention,
 } from "../types";
 import {
   filterBuiltinCommands,
+  filterSkills,
   isComposerCommand,
   slashQuery,
   stripSlashToken,
@@ -38,6 +40,7 @@ import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
 import { TaskListPanel } from "./TaskListPanel";
+import { TodoListPanel } from "./TodoListPanel";
 import type { TaskCard } from "../types";
 import { ComposerStats } from "./ComposerStats";
 import { useLocale } from "../lib/locale";
@@ -152,6 +155,32 @@ function isPointInsideAppPane(position: { x: number; y: number } | null | undefi
   );
 }
 
+const TASK_PREVIEW_SELECTOR = ".task-preview-card";
+
+/** While the task popup is open, only its own composer takes file drops. */
+function hasTaskPreviewCard(): boolean {
+  return document.querySelector(TASK_PREVIEW_SELECTOR) !== null;
+}
+
+function isTaskPreviewDropTarget(target: EventTarget | null): boolean {
+  const card = document.querySelector(TASK_PREVIEW_SELECTOR);
+  return Boolean(card && target instanceof Element && card.contains(target));
+}
+
+function isPointInsideTaskPreview(
+  position: { x: number; y: number } | null | undefined,
+): boolean {
+  if (!position) return false;
+  const rect = document.querySelector(TASK_PREVIEW_SELECTOR)?.getBoundingClientRect();
+  if (!rect) return false;
+  return (
+    position.x >= rect.left &&
+    position.x <= rect.right &&
+    position.y >= rect.top &&
+    position.y <= rect.bottom
+  );
+}
+
 export function Composer({
   running,
   value,
@@ -160,6 +189,7 @@ export function Composer({
   quotes,
   queue,
   tasks = [],
+  todos,
   busySend,
   skills,
   stats,
@@ -183,6 +213,11 @@ export function Composer({
   planActive,
   onEnterPlan,
   onExitPlan,
+  inputId = "input",
+  sendButtonId = "send-button",
+  placeholder,
+  enableSkills = false,
+  scope = "chat",
 }: {
   running: boolean;
   value: string;
@@ -192,6 +227,8 @@ export function Composer({
   queue: QueuedMessage[];
   /** Sub-agent tasks running right now (the main agent task list). */
   tasks?: TaskCard[];
+  /** Worker checklist; when present it replaces the main task list panel. */
+  todos?: TodoItem[];
   busySend: "queue" | "now";
   skills: SkillInfo[];
   stats: SessionStats;
@@ -219,6 +256,15 @@ export function Composer({
   onEnterPlan: () => void;
   /** Leave Plan mode by clicking the toolbar chip. */
   onExitPlan: () => void;
+  /** Input / send button ids so a portal composer never duplicates `#input`. */
+  inputId?: string;
+  sendButtonId?: string;
+  /** Optional task-popup placeholder; defaults to the main chat copy. */
+  placeholder?: string;
+  /** Whether the slash menu lists the supplied skill catalog. */
+  enableSkills?: boolean;
+  /** `task` keeps drops scoped inside `.task-preview-card`; `chat` ignores them while it is open. */
+  scope?: "chat" | "task";
 }) {
   const { t } = useLocale();
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -278,10 +324,15 @@ export function Composer({
   useEffect(() => {
     const hasFiles = (event: DragEvent) =>
       Array.from(event.dataTransfer?.types ?? []).includes("Files");
+    // While the task popup is open the main composer ignores every drop and
+    // the popup composer only accepts drops inside its own card.
+    const allowsTarget = (target: EventTarget | null): boolean =>
+      scope === "task" ? isTaskPreviewDropTarget(target) : !hasTaskPreviewCard();
     const onDragEnter = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
       if (isAppPaneDropTarget(event.target)) return;
+      if (!allowsTarget(event.target)) return;
       setDragDepth((depth) => depth + 1);
     };
     const onDragOver = (event: DragEvent) => {
@@ -290,7 +341,7 @@ export function Composer({
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = isAppPaneDropTarget(event.target)
           ? "copy"
-          : blockedRef.current
+          : !allowsTarget(event.target) || blockedRef.current
             ? "none"
             : "copy";
       }
@@ -320,6 +371,7 @@ export function Composer({
       if (!hasFiles(event)) return;
       event.preventDefault();
       setDragDepth(0);
+      if (!allowsTarget(event.target)) return;
       htmlDropAtRef.current = Date.now();
       if (isAppPaneDropTarget(event.target)) return;
       if (blockedRef.current) return;
@@ -339,7 +391,7 @@ export function Composer({
       window.removeEventListener("drop", onDrop);
       window.removeEventListener("dragend", onDragEnd);
     };
-  }, []);
+  }, [scope]);
 
   // The desktop shell uses Tauri's native drag-drop handler: WebView2 cannot
   // expose OS-dropped files through HTML5 `dataTransfer`, so the native events
@@ -353,11 +405,12 @@ export function Composer({
         getCurrentWebview().onDragDropEvent((event) => {
           const payload = event.payload;
           if (payload.type === "enter" || payload.type === "over") {
-            if (isPointInsideAppPane(payload.position)) {
-              setDragDepth(0);
-            } else {
-              setDragDepth(1);
-            }
+            const insidePopup = isPointInsideTaskPreview(payload.position);
+            const allowed =
+              scope === "task"
+                ? insidePopup
+                : !hasTaskPreviewCard() && !isPointInsideAppPane(payload.position);
+            setDragDepth(allowed ? 1 : 0);
             return;
           }
           if (payload.type === "leave") {
@@ -368,6 +421,11 @@ export function Composer({
           setDragDepth(0);
           if (Date.now() - htmlDropAtRef.current < 1000) return;
           if (isPointInsideAppPane(payload.position)) return;
+          if (scope === "task") {
+            if (!isPointInsideTaskPreview(payload.position)) return;
+          } else if (hasTaskPreviewCard()) {
+            return;
+          }
           if (blockedRef.current) return;
           void Promise.all(payload.paths.map((path) => fileFromPath(path)))
             .then((picked) => {
@@ -389,7 +447,7 @@ export function Composer({
       disposed = true;
       unlisten?.();
     };
-  }, []);
+  }, [scope]);
 
   const canSend =
     Boolean(value.trim()) ||
@@ -413,9 +471,10 @@ export function Composer({
     slashClosed || blocked || mentionOpen ? null : slashQuery(value);
   const builtinCandidates =
     query === null ? [] : filterBuiltinCommands(query);
-  // The lead has no skill tool; `/name` is ordinary text, so the menu only
-  // lists built-in commands.
-  const slashCandidates: SkillInfo[] = [];
+  // The lead has no skill tool; `/name` is ordinary text, so only worker
+  // composers enable the caller-supplied skill catalog in the slash menu.
+  const slashCandidates: SkillInfo[] =
+    enableSkills && query !== null ? filterSkills(skills, query) : [];
   const slashOpen = query !== null;
   const slashTotal = builtinCandidates.length + slashCandidates.length;
   const activeSlash = Math.min(slashIndex, Math.max(0, slashTotal - 1));
@@ -700,7 +759,7 @@ export function Composer({
   const sendButton = (
     <button
       type="button"
-      id="send-button"
+      id={sendButtonId}
       className={`send-button ${showStop ? "running" : ""}`}
       aria-label={showStop ? t("composer.stop") : t("composer.send")}
       title={showStop ? t("composer.stop") : sendTitle}
@@ -718,7 +777,11 @@ export function Composer({
   return (
     <footer className="composer-wrap" data-text-interaction-exclude="">
       {dragging ? <DropOverlay disabled={blocked} /> : null}
-      {tasks.length > 0 ? <TaskListPanel tasks={tasks} /> : null}
+      {todos && todos.length > 0 ? (
+        <TodoListPanel todos={todos} />
+      ) : tasks.length > 0 ? (
+        <TaskListPanel tasks={tasks} />
+      ) : null}
       {queue.length > 0 ? (
         <QueuePanel
           messages={queue}
@@ -895,7 +958,7 @@ export function Composer({
             />
           ) : (
             <>
-              <label className="input-wrap" htmlFor="input">
+              <label className="input-wrap" htmlFor={inputId}>
               <span className="sr-only">{t("composer.message")}</span>
               {files.length > 0 || mentions.length > 0 || quotes.length > 0 ? (
                 <span className="input-chips">
@@ -939,13 +1002,14 @@ export function Composer({
               ) : null}
               <textarea
                 ref={textarea}
-                id="input"
+                id={inputId}
+                className="composer-input"
                 rows={1}
                 value={value}
                 placeholder={
                   planActive
                     ? t("composer.planPlaceholder")
-                    : t("composer.placeholder")
+                    : placeholder ?? t("composer.placeholder")
                 }
                 autoComplete="off"
                 spellCheck={false}

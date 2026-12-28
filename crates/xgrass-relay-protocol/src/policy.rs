@@ -225,6 +225,12 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/events" => Some(GET),
         "/api/settings" | "/api/providers" => Some(GET_POST),
         _ if dynamic_api_route(path, "/api/tasks/", "/preview", true) => Some(GET),
+        _ if dynamic_api_route(path, "/api/tasks/", "/message", true)
+            || dynamic_api_route(path, "/api/tasks/", "/mode", true)
+            || dynamic_api_route(path, "/api/tasks/", "/compact", true) =>
+        {
+            Some(POST)
+        }
         _ if dynamic_api_route(path, "/api/sub-agents/", "/interrupt", false) => Some(POST),
         _ if dynamic_api_route(path, "/api/providers/", "", false) => Some(DELETE),
         _ => None,
@@ -614,6 +620,19 @@ mod tests {
             "/api/tasks/42/preview?view=turn&seq=2"
         ));
         assert!(!is_allowed_api_request("GET", "/api/tasks/abc/preview"));
+        assert!(is_allowed_api_request("POST", "/api/tasks/42/message"));
+        assert!(is_allowed_api_request("POST", "/api/tasks/42/mode"));
+        assert!(is_allowed_api_request("POST", "/api/tasks/42/compact"));
+        assert!(!is_allowed_api_request("GET", "/api/tasks/42/message"));
+        assert!(!is_allowed_api_request("GET", "/api/tasks/42/mode"));
+        assert!(!is_allowed_api_request("GET", "/api/tasks/42/compact"));
+        assert!(!is_allowed_api_request("POST", "/api/tasks/abc/message"));
+        assert!(!is_allowed_api_request("POST", "/api/tasks/abc/mode"));
+        assert!(!is_allowed_api_request("POST", "/api/tasks/abc/compact"));
+        assert!(!is_allowed_api_request(
+            "POST",
+            "/api/tasks/42/message/extra"
+        ));
         assert!(is_allowed_api_request(
             "POST",
             "/api/sub-agents/agent-1/interrupt"

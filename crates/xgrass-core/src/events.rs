@@ -176,6 +176,16 @@ pub enum ChatEvent {
         /// Workspace `.md` file the tool wrote under `.xgrass-chat/plans/`.
         #[serde(skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        /// The worker task that submitted this plan; omitted for the lead.
+        #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+        /// The worker instance that submitted this plan; omitted for the lead.
+        #[serde(
+            default,
+            rename = "subAgentId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        sub_agent_id: Option<i64>,
     },
     Mode {
         active: bool,
@@ -411,6 +421,14 @@ pub struct LivePlanReviewAsk {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+    #[serde(
+        default,
+        rename = "subAgentId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sub_agent_id: Option<i64>,
 }
 
 /// Snapshot of the in-flight turn sent once as the first SSE frame.
@@ -655,12 +673,16 @@ impl LiveMirrorState {
                 plan,
                 title,
                 path,
+                task_id,
+                sub_agent_id,
             } => {
                 let ask = LivePlanReviewAsk {
                     request_id: request_id.clone(),
                     plan: plan.clone(),
                     title: title.clone(),
                     path: path.clone(),
+                    task_id: *task_id,
+                    sub_agent_id: *sub_agent_id,
                 };
                 if let Some(existing) = self
                     .plan_reviews
@@ -1064,5 +1086,40 @@ mod tests {
         assert!(!idle.busy);
         assert!(idle.approvals.is_empty());
         assert_eq!(idle.text, "");
+    }
+
+    #[test]
+    fn plan_review_wire_carries_worker_task_and_subagent_ids() {
+        let event = ChatEvent::PlanReviewAsk {
+            request_id: "r1".into(),
+            plan: "# Plan".into(),
+            title: "Plan".into(),
+            path: None,
+            task_id: Some(7),
+            sub_agent_id: Some(9),
+        };
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(value["type"], "plan-review-ask");
+        assert_eq!(value["request_id"], "r1");
+        assert_eq!(value["taskId"], 7);
+        assert_eq!(value["subAgentId"], 9);
+        let round: ChatEvent = serde_json::from_value(value).unwrap();
+        assert!(matches!(
+            round,
+            ChatEvent::PlanReviewAsk {
+                task_id: Some(7),
+                sub_agent_id: Some(9),
+                ..
+            }
+        ));
+
+        let (bus, _rx) = ChatEventBus::channel(4);
+        let _ = bus.send(event);
+        let snapshot = bus.snapshot();
+        assert_eq!(snapshot.plan_reviews[0].task_id, Some(7));
+        assert_eq!(snapshot.plan_reviews[0].sub_agent_id, Some(9));
+        let wire: Value = serde_json::from_str(&snapshot.to_json()).unwrap();
+        assert_eq!(wire["plan_reviews"][0]["taskId"], 7);
+        assert_eq!(wire["plan_reviews"][0]["subAgentId"], 9);
     }
 }
