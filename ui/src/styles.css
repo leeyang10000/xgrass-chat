@@ -7001,6 +7001,18 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   display: none;
 }
 
+.turn-rail-loading {
+  flex: 0 0 auto;
+  max-width: 220px;
+  min-height: var(--turn-rail-row, 22px);
+  padding: 0 10px 0 0;
+  color: var(--caption);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: right;
+  white-space: nowrap;
+}
+
 .turn-rail-row {
   position: relative;
   z-index: 1;

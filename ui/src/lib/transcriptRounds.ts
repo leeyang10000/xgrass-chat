@@ -19,6 +19,23 @@ export function transcriptRoundMarkers(entries: Entry[]): TranscriptRound[] {
 /** Visible label rows in the hover flyout; extra rounds scroll inside. */
 export const TURN_RAIL_VISIBLE = 10;
 
+/** Two compact flyout rows of slack before fetching an older history page. */
+export const FLYOUT_OLDER_SLACK = 44;
+
+/**
+ * Whether the turn-rail flyout should request an older history page.
+ * A list that still fits in the cap cannot be scrolled to reveal more, so
+ * hovering it is enough to keep loading until it overflows or history ends.
+ */
+export function flyoutNeedsOlder(node: {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}): boolean {
+  if (node.scrollHeight <= node.clientHeight + 1) return true;
+  return node.scrollTop < FLYOUT_OLDER_SLACK;
+}
+
 /** The round whose user row sits at or above the viewport probe line. */
 export function activeTranscriptRound(
   root: HTMLElement,

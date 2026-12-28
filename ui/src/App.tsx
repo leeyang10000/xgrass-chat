@@ -543,7 +543,9 @@ export default function App() {
   // Lazy history cursor: the next page seq plus its in-flight guard.
   const olderBeforeSeqRef = useRef<number | null>(null);
   const hasOlderRef = useRef(false);
+  const [hasOlder, setHasOlder] = useState(false);
   const olderLoadingRef = useRef(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   // First extra page is fetched right after boot, not when the user nears the top.
   const olderWarmedRef = useRef(false);
   const olderAbortRef = useRef<AbortController | null>(null);
@@ -695,6 +697,7 @@ export default function App() {
       setSessionStats(converted.stats);
       hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
       olderBeforeSeqRef.current = history.beforeSeq ?? null;
+      setHasOlder(hasOlderRef.current);
       runUsageSeenRef.current = false;
     },
     [],
@@ -2236,6 +2239,8 @@ export default function App() {
     olderBeforeSeqRef.current = null;
     olderLoadingRef.current = false;
     olderWarmedRef.current = false;
+    setHasOlder(false);
+    setLoadingOlder(false);
     return () => {
       olderAbortRef.current?.abort();
       olderAbortRef.current = null;
@@ -2681,6 +2686,7 @@ export default function App() {
     if (before == null) return;
     const generation = transport.getConnectionGeneration();
     olderLoadingRef.current = true;
+    setLoadingOlder(true);
     olderAbortRef.current?.abort();
     const requestController = new AbortController();
     olderAbortRef.current = requestController;
@@ -2709,12 +2715,14 @@ export default function App() {
       }
       hasOlderRef.current = Boolean(page.hasMore && page.beforeSeq != null);
       olderBeforeSeqRef.current = page.beforeSeq ?? null;
+      setHasOlder(hasOlderRef.current);
     } catch {
       // Leave the cursor untouched so the next approach to the top retries.
     } finally {
       if (olderAbortRef.current === requestController) {
         olderAbortRef.current = null;
         olderLoadingRef.current = false;
+        setLoadingOlder(false);
       }
     }
   }, [controller, schedules]);
@@ -3035,6 +3043,9 @@ export default function App() {
         entries={entries}
         scrollRef={transcriptRef}
         onJump={jumpToRound}
+        onLoadOlder={loadOlder}
+        hasOlder={hasOlder}
+        loadingOlder={loadingOlder}
       />
 
       {showBack ? (

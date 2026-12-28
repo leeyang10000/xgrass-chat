@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { transcriptRoundMarkers, TURN_RAIL_VISIBLE } from "./transcriptRounds.ts";
+import {
+  flyoutNeedsOlder,
+  transcriptRoundMarkers,
+  TURN_RAIL_VISIBLE,
+} from "./transcriptRounds.ts";
 import type { Entry, UserEntry } from "../types.ts";
 
 function user(id: string, text: string): UserEntry {
@@ -40,4 +44,22 @@ test("transcript rounds skip assistant rows and keep user prompt order", () => {
 
 test("turn rail flyout shows at most ten rows before scrolling", () => {
   assert.equal(TURN_RAIL_VISIBLE, 10);
+});
+
+test("flyout loads older rounds when the list cannot scroll yet", () => {
+  assert.equal(
+    flyoutNeedsOlder({ scrollTop: 0, scrollHeight: 220, clientHeight: 220 }),
+    true,
+  );
+});
+
+test("flyout loads older rounds near the top of a long list", () => {
+  assert.equal(
+    flyoutNeedsOlder({ scrollTop: 8, scrollHeight: 800, clientHeight: 220 }),
+    true,
+  );
+  assert.equal(
+    flyoutNeedsOlder({ scrollTop: 80, scrollHeight: 800, clientHeight: 220 }),
+    false,
+  );
 });
