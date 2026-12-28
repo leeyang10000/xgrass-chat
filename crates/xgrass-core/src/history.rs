@@ -605,12 +605,7 @@ fn overlay_turn_stop_reasons(
                 }
             }
             "assistant/message" => {
-                if let Some(turn) = event
-                    .data
-                    .get("turn")
-                    .and_then(Value::as_u64)
-                    .or(open_turn)
-                {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64).or(open_turn) {
                     seq_to_turn.insert(event.seq, turn);
                 }
             }
@@ -882,9 +877,10 @@ fn merge_presented(current: &mut Vec<Value>, incoming: Vec<Value>) {
         let Some(path) = file.get("path").and_then(Value::as_str) else {
             continue;
         };
-        if let Some(existing) = current.iter_mut().find(|item| {
-            item.get("path").and_then(Value::as_str) == Some(path)
-        }) {
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|item| item.get("path").and_then(Value::as_str) == Some(path))
+        {
             *existing = file;
             continue;
         }

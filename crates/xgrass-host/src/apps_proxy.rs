@@ -996,10 +996,7 @@ async fn launch_exchange(
         || node_origin
             .as_deref()
             .is_some_and(|origin| origin.starts_with("https://"));
-    let exchange = ExchangeRequestContext {
-        relay,
-        node_origin,
-    };
+    let exchange = ExchangeRequestContext { relay, node_origin };
     match state.apps.exchange_ticket_secure(
         &state,
         &request.ticket,

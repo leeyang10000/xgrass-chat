@@ -152,9 +152,7 @@ pub fn create_with_details(
         });
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("创建 {} 失败：{error}", dir.display()))?;
-    let template = format!(
-        "---\nname: {name}\ndescription: {description_line}\n---\n\n{body}"
-    );
+    let template = format!("---\nname: {name}\ndescription: {description_line}\n---\n\n{body}");
     std::fs::write(&path, template)
         .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
     Ok(path)

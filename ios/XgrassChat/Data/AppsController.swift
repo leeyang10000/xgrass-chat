@@ -241,8 +241,8 @@ final class AppsController: ObservableObject {
             return
         }
         if case .showing(let key, _, _, let gen, _, _, _, _) = viewerState, key == record.app.key, gen == generation { return }
-        // Worker SSE is only a signal. Each client POSTs /api/apps/open so the
-        // launch ticket is bound to this client's Origin, not a shared event.
+        // Worker SSE is a show request. User/Launchpad opens stay on the
+        // originating client; this path POSTs /api/apps/open for a local ticket.
         beginOpen(session: session, key: record.app.key, source: "worker", workerRecord: nil)
     }
 

@@ -603,12 +603,8 @@ mod tests {
                 .join("built-in-apps")
                 .as_path()
         ));
-        assert!(!is_cargo_target_output(Path::new(
-            "/repo/built-in-apps"
-        )));
-        assert!(!is_cargo_target_output(Path::new(
-            "/app/built-in-apps"
-        )));
+        assert!(!is_cargo_target_output(Path::new("/repo/built-in-apps")));
+        assert!(!is_cargo_target_output(Path::new("/app/built-in-apps")));
         assert!(!is_cargo_target_output(Path::new(
             "/Applications/xgrass-chat.app/Contents/Resources/built-in-apps"
         )));

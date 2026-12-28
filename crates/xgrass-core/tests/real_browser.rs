@@ -105,12 +105,7 @@ fn start_fixture_server() -> (u16, std::thread::JoinHandle<()>) {
     (port, handle)
 }
 
-async fn pointer_with_seq(
-    tx: tokio::sync::mpsc::Sender<Value>,
-    seq: u64,
-    x: f64,
-    y: f64,
-) {
+async fn pointer_with_seq(tx: tokio::sync::mpsc::Sender<Value>, seq: u64, x: f64, y: f64) {
     for (event, button) in [
         ("mouseMoved", "none"),
         ("mousePressed", "left"),
@@ -676,25 +671,30 @@ async fn run_engine_flow(headless: bool) {
 
     // Dual-tab on the existing instance: the CDP port must stay the same,
     // proving the second create reused the running process.
-    let port_before = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
-        .expect("devtools port file")
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let port_before =
+        std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
+            .expect("devtools port file")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
     println!("creating second tab");
     let page2_url = format!("http://127.0.0.1:{port}/page2");
     let tab_b = host
         .create_tab("release:browser", json!({ "url": page2_url }))
         .await
         .expect("create second tab");
-    let port_after = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
-        .expect("devtools port file")
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    assert_eq!(port_before, port_after, "new tab reuses the existing browser instance");
+    let port_after =
+        std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
+            .expect("devtools port file")
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+    assert_eq!(
+        port_before, port_after,
+        "new tab reuses the existing browser instance"
+    );
     let tab_b_id = tab_b["id"].as_str().unwrap().to_string();
     assert_ne!(tab_id, tab_b_id);
     input_tx
@@ -958,12 +958,14 @@ async fn run_engine_flow(headless: bool) {
     let reopen_ms = reopen_started.elapsed().as_millis();
     println!("immediate reopen create in {reopen_ms}ms");
     if headless {
-        let reopen_port = std::fs::read_to_string(data_dir.join("runtime/browser-user-profile/DevToolsActivePort"))
-            .expect("devtools port file after reopen")
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string();
+        let reopen_port = std::fs::read_to_string(
+            data_dir.join("runtime/browser-user-profile/DevToolsActivePort"),
+        )
+        .expect("devtools port file after reopen")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
         assert_eq!(
             reopen_port, port_before,
             "headless immediate reopen should reuse the idle-grace instance"

@@ -287,16 +287,24 @@ impl AppRuntime {
         self.manager.list()
     }
 
-    /// Start an app if needed and emit an open event carrying the gateway URL.
-    /// Failures never emit an open event. The shared implementation is used by
-    /// both the Launchpad RPC (`source = None`) and the worker `app open`.
+    /// Start an app if needed and return its gateway URL.
+    ///
+    /// Launchpad / client RPC (`source = None`) starts the process on the
+    /// host and returns the record so *this* client can open a page. It does
+    /// not broadcast `app-open`; other connected clients keep their own UI.
+    /// Worker `app open` (`source = Some("worker")`) still emits so a client
+    /// can show an agent-requested app. Failures never emit.
     pub(crate) async fn open_app(
         &self,
         key: &AppKey,
         source: Option<&str>,
     ) -> Result<AppOpenRecord, AppError> {
         self.start_app(key).await?;
-        self.show_running_app(key, source)
+        if source.is_some() {
+            self.show_running_app(key, source)
+        } else {
+            self.manager.open_record(key)
+        }
     }
 
     /// Ask the host UI to show an already running app without starting or

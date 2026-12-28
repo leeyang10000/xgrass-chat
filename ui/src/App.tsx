@@ -2156,16 +2156,17 @@ export default function App() {
             if (matched) pendingAppOpensRef.current = matched.entries;
             // A closed tab or previous node's late SSE must not reopen a tab.
             if (matched?.discard) break;
-            if (matched?.entry) {
-              dispatchApps({
-                type: "opened",
-                record: openRecord,
-                instanceId: matched.entry.instanceId,
-                awaitingTicket: matched.awaitingRpc || undefined,
-              });
-            } else {
-              dispatchApps({ type: "opened", record: openRecord });
+            if (!matched?.entry) {
+              // Another client opened this app locally. The process already
+              // runs on the host; do not steal this client's page.
+              break;
             }
+            dispatchApps({
+              type: "opened",
+              record: openRecord,
+              instanceId: matched.entry.instanceId,
+              awaitingTicket: matched.awaitingRpc || undefined,
+            });
           }
           setLaunchpadOpen(false);
           setAppsActionError(null);

@@ -672,9 +672,9 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
         .unwrap();
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
 
-    // 9. Launchpad SSE app-open must not issue a second ticket: the RPC
-    // ticket is the one the iframe exchanges, including on a direct
-    // no-Origin stream whose candidate is the node origin.
+    // 9. Launchpad RPC starts the app on the host and issues this client's
+    // ticket. It must not broadcast `app-open` (other clients would open the
+    // page). The iframe exchanges the RPC ticket.
     let sse_response = http
         .get(format!("{base}/api/events"))
         .bearer_auth(&ready.token)
@@ -690,7 +690,7 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
         .await
         .unwrap();
     let rpc_ticket = opened["launch_ticket"].as_str().unwrap().to_string();
-    let sse_event = tokio::time::timeout(Duration::from_secs(8), async {
+    let saw_app_open = tokio::time::timeout(Duration::from_millis(400), async {
         let mut buf = String::new();
         while let Some(chunk) = sse_stream.next().await {
             buf.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
@@ -701,25 +701,16 @@ async fn direct_no_origin_ticket_is_bound_to_normalized_node_origin() {
                 let Ok(event) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
-                if event.get("type").and_then(Value::as_str) != Some("app-open") {
-                    continue;
+                if event.get("type").and_then(Value::as_str) == Some("app-open") {
+                    return true;
                 }
-                return event;
             }
         }
-        Value::Null
+        false
     })
     .await
-    .expect("SSE app-open timeout");
-    assert_eq!(sse_event["type"], "app-open", "{sse_event}");
-    assert!(
-        sse_event
-            .pointer("/app/launch_ticket")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty(),
-        "SSE app-open must not carry a launch ticket: {sse_event}"
-    );
+    .unwrap_or(false);
+    assert!(!saw_app_open, "launchpad open must not broadcast app-open");
     let response = exchange(&http, &base, &node_host, &rpc_ticket, &node_origin).await;
     assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
     let replay = exchange(&http, &base, &node_host, &rpc_ticket, &node_origin).await;

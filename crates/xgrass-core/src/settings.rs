@@ -1069,12 +1069,8 @@ fn resolve_base_url(provider: &Provider, model: Option<&str>) -> Option<String> 
     if let Some(value) = env_value(provider_base_url_env_names(provider)) {
         return Some(value);
     }
-    if let Some(url) =
-        model.and_then(|model| crate::provider_catalog::model_base_url(&provider.id, model))
-    {
-        return Some(url.to_string());
-    }
-    crate::provider_catalog::provider_base_url(&provider.id).map(str::to_string)
+    crate::provider_catalog::resolved_base_url(&provider.id, model.unwrap_or(""))
+        .map(str::to_string)
 }
 
 fn nonempty(value: &Option<String>) -> Option<String> {
@@ -1860,6 +1856,33 @@ mod tests {
         };
         settings.apply_to(&mut config).unwrap();
         assert_eq!(config.base_url, "https://api.deepseek.com");
+    }
+
+    #[test]
+    fn catalog_route_unknown_model_still_resolves_an_endpoint() {
+        let dir = temp_dir();
+        let mut config = base_config(&dir);
+        let settings = Settings {
+            providers: vec![Provider {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }],
+            active_provider: Some("opencode-go".into()),
+            active_model: Some("typed-outside-the-catalog".into()),
+            ..Settings::default()
+        };
+        settings.apply_to(&mut config).unwrap();
+        assert!(
+            config.base_url.starts_with("https://"),
+            "{}",
+            config.base_url
+        );
+        assert_eq!(config.model, "typed-outside-the-catalog");
     }
 
     #[test]

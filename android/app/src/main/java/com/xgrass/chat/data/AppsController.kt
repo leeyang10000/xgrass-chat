@@ -678,7 +678,7 @@ class AppsController(
 
     // ------------------------------------------------------- worker events
 
-    /** Single app-level consumer of ChatController.events; only worker app-open. */
+    /** Worker `app-open` is a show request. User/Launchpad opens stay local. */
     fun onChatEvent(generation: Long, event: ChatEvent) {
         if (event.type != "app-open") return
         val session = nodeManager.current() ?: return

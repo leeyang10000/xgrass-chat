@@ -180,8 +180,7 @@ impl HostState {
     }
 
     pub fn origin_allowed(&self, origin: &str) -> bool {
-        origin == self.relay_web_origin
-            || self.origins().iter().any(|allowed| allowed == origin)
+        origin == self.relay_web_origin || self.origins().iter().any(|allowed| allowed == origin)
     }
 
     pub fn notify_key_change(&self) {

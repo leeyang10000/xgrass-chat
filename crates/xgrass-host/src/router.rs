@@ -137,8 +137,15 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/attachment/archive", get(attachment_archive))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
-        .route("/api/settings", get(get_settings))
-        .route("/api/providers", get(list_providers))
+        // Remote settings: Web/Android/iOS switch models through this tunnel.
+        .route("/api/settings", get(get_settings).post(apply_settings))
+        .route("/api/providers", get(list_providers).post(save_provider))
+        .route("/api/providers/select", post(select_model))
+        .route("/api/providers/worker-models", post(set_worker_models))
+        .route("/api/providers/{id}", delete(delete_provider))
+        .route("/api/models/list", post(list_remote_models))
+        .route("/api/env-status", post(env_status))
+        .route("/api/appearance", post(apply_appearance))
         .route("/api/sub-agents/{id}/interrupt", post(interrupt_subagent))
         .route("/api/apps", get(apps_list))
         .route("/api/apps/logo", get(apps_logo))
@@ -194,7 +201,7 @@ fn relay_preflight_response(origin: &str) -> Response {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, content-type, accept, cache-control, last-event-id, range, if-range, if-none-match, if-modified-since, x-xgrass-client",
+            "authorization, content-type, accept, cache-control, last-event-id, range, if-range, if-none-match, if-modified-since, x-xgrass-client, x-xgrass-relay-access",
         ),
     );
     headers.insert(
@@ -2056,9 +2063,9 @@ fn event_payload(event: &ChatEvent) -> String {
                 app.insert("url".into(), json!(relative));
             }
             // Never attach a launch ticket to SSE. Tickets are one-time and
-            // bound to the opener's Origin; sharing one across Web / desktop /
-            // native burns it for every other client. Each client that shows
-            // the iframe must POST /api/apps/open for its own ticket.
+            // bound to the opener's Origin. User opens do not broadcast a
+            // page; worker `app-open` is only a show signal. A client that
+            // displays the iframe POSTs /api/apps/open for its own ticket.
             app.remove("launch_ticket");
             app.remove("launch_url");
             app.remove("ticket_expires_at");

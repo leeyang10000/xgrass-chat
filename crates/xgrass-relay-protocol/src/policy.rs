@@ -181,14 +181,17 @@ fn validate_app_prefix(path: &str) -> Result<(), TargetError> {
 pub enum ApiMethod {
     Get,
     Post,
+    Delete,
 }
 
-/// Route/method allow-list mirrored from `tunnel_api_routes` in
+/// Route/method allow-list mirrored from `relay_api_routes` in
 /// `xgrass-host/src/router.rs`. Keep these in sync; consistency tests assert
 /// every route registered there is represented here.
 pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
     const GET: &[ApiMethod] = &[ApiMethod::Get];
     const POST: &[ApiMethod] = &[ApiMethod::Post];
+    const GET_POST: &[ApiMethod] = &[ApiMethod::Get, ApiMethod::Post];
+    const DELETE: &[ApiMethod] = &[ApiMethod::Delete];
     match path {
         "/api/chat"
         | "/api/steer"
@@ -204,6 +207,11 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/apps/open"
         | "/api/apps/close"
         | "/api/apps/send-message"
+        | "/api/providers/select"
+        | "/api/providers/worker-models"
+        | "/api/models/list"
+        | "/api/env-status"
+        | "/api/appearance"
         | "/api/keys" => Some(POST),
         "/api/workspace-entries"
         | "/api/history"
@@ -212,13 +220,13 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/attachment/archive"
         | "/api/meta"
         | "/api/schedules"
-        | "/api/settings"
-        | "/api/providers"
         | "/api/apps"
         | "/api/apps/logo"
         | "/api/events" => Some(GET),
+        "/api/settings" | "/api/providers" => Some(GET_POST),
         _ if dynamic_api_route(path, "/api/tasks/", "/preview", true) => Some(GET),
         _ if dynamic_api_route(path, "/api/sub-agents/", "/interrupt", false) => Some(POST),
+        _ if dynamic_api_route(path, "/api/providers/", "", false) => Some(DELETE),
         _ => None,
     }
 }
@@ -328,6 +336,7 @@ pub fn is_allowed_api_request(method: &str, raw_target: &str) -> bool {
         "GET" => methods.contains(&ApiMethod::Get),
         "HEAD" => methods.contains(&ApiMethod::Get),
         "POST" => methods.contains(&ApiMethod::Post),
+        "DELETE" => methods.contains(&ApiMethod::Delete),
         "OPTIONS" => true,
         _ => false,
     }
@@ -611,10 +620,21 @@ mod tests {
         ));
         assert!(is_allowed_api_request("POST", "/api/keys"));
         for (method, path) in [
+            ("POST", "/api/providers"),
+            ("POST", "/api/providers/select"),
+            ("OPTIONS", "/api/providers/select"),
+            ("POST", "/api/providers/worker-models"),
+            ("DELETE", "/api/providers/opencode-go"),
+            ("POST", "/api/settings"),
+            ("POST", "/api/models/list"),
+            ("POST", "/api/env-status"),
+            ("POST", "/api/appearance"),
+        ] {
+            assert!(is_allowed_api_request(method, path), "{method} {path}");
+        }
+        for (method, path) in [
             ("GET", "/api/keys"),
             ("POST", "/api/node/keys"),
-            ("POST", "/api/settings"),
-            ("POST", "/api/providers"),
             ("POST", "/api/apps/install-zip"),
             ("GET", "/api/node"),
             ("GET", "/api/node/keys"),
@@ -627,6 +647,8 @@ mod tests {
             ("GET", "/api/unknown"),
             ("CONNECT", "/api/meta"),
             ("PUT", "/api/meta"),
+            ("DELETE", "/api/providers"),
+            ("GET", "/api/providers/select"),
         ] {
             assert!(!is_allowed_api_request(method, path), "{method} {path}");
         }

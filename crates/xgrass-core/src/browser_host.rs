@@ -799,18 +799,10 @@ impl AppBrowserHost for BrowserHost {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| {
-                    !value.is_empty()
-                        && value.len() <= 128
-                        && !value.chars().any(char::is_control)
+                    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
                 })
                 .map(str::to_string);
-            create_tab_inner_with_request(
-                &self.inner,
-                TabOwner::User,
-                url,
-                client_request_id,
-            )
-            .await
+            create_tab_inner_with_request(&self.inner, TabOwner::User, url, client_request_id).await
         })
     }
 
@@ -2410,17 +2402,21 @@ fn finish_closing_target(
 async fn target_is_alive(instance: &Arc<Instance>, target_id: &str) -> bool {
     match tokio::time::timeout(
         Duration::from_secs(2),
-        instance
-            .cdp
-            .call(None, "Target.getTargetInfo", json!({ "targetId": target_id })),
+        instance.cdp.call(
+            None,
+            "Target.getTargetInfo",
+            json!({ "targetId": target_id }),
+        ),
     )
     .await
     {
-        Ok(Ok(value)) => value
-            .get("targetInfo")
-            .and_then(|info| info.get("targetId"))
-            .and_then(Value::as_str)
-            == Some(target_id),
+        Ok(Ok(value)) => {
+            value
+                .get("targetInfo")
+                .and_then(|info| info.get("targetId"))
+                .and_then(Value::as_str)
+                == Some(target_id)
+        }
         _ => false,
     }
 }
@@ -2461,9 +2457,11 @@ pub(crate) async fn delete_tab_inner(
     if let Some(instance) = &instance {
         match tokio::time::timeout(
             TARGET_CLOSE_TIMEOUT,
-            instance
-                .cdp
-                .call(None, "Target.closeTarget", json!({ "targetId": tab.target_id })),
+            instance.cdp.call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": tab.target_id }),
+            ),
         )
         .await
         {
@@ -2502,14 +2500,11 @@ pub(crate) async fn delete_tab_inner(
                 let needs_restore = state.closing_targets.contains_key(&key)
                     && !state.tabs.contains_key(&tab.id)
                     && !state.destroyed_targets.contains(&key)
-                    && state
-                        .instances
-                        .get(&tab.instance)
-                        .is_some_and(|current| {
-                            instance
-                                .as_ref()
-                                .is_some_and(|expected| Arc::ptr_eq(current, expected))
-                        });
+                    && state.instances.get(&tab.instance).is_some_and(|current| {
+                        instance
+                            .as_ref()
+                            .is_some_and(|expected| Arc::ptr_eq(current, expected))
+                    });
                 if needs_restore {
                     state.closing_targets.remove(&key);
                     state.tabs.insert(tab.id.clone(), tab.clone());
@@ -2596,7 +2591,8 @@ fn schedule_idle_reclaim(inner: &Arc<HostInner>, kind: InstanceKind) {
                     .get(&kind)
                     .is_some_and(|current| Arc::ptr_eq(current, &instance));
                 let creating = state.pending_creates.get(&kind).copied().unwrap_or(0) > 0;
-                if !token_ok || !generation_ok || !same_instance || !instance_is_idle(&state, kind) {
+                if !token_ok || !generation_ok || !same_instance || !instance_is_idle(&state, kind)
+                {
                     Decision::Abort
                 } else if creating {
                     Decision::WaitForCreate
@@ -2742,7 +2738,10 @@ async fn revoke_all(inner: &Arc<HostInner>) {
         let tabs: Vec<TabRecord> = Vec::new();
         let mut instances: Vec<Arc<Instance>> = state.instances.drain().map(|(_, i)| i).collect();
         for stopping in state.stopping_instances.drain(..) {
-            if !instances.iter().any(|existing| Arc::ptr_eq(existing, &stopping)) {
+            if !instances
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &stopping))
+            {
                 instances.push(stopping);
             }
         }
@@ -4099,8 +4098,7 @@ async fn start_screencast_with_stop(
         .inspect(|_| {
             info!(
                 screencast_ms = started.elapsed().as_millis() as u64,
-                stop_first,
-                "screencast started"
+                stop_first, "screencast started"
             );
         })
 }
@@ -8101,7 +8099,9 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
                 InstanceKind::User,
                 test_instance(&root, InstanceKind::User, cdp, true),
             );
-            state.tabs.insert("tab-a".into(), test_tab("tab-a", "target-a"));
+            state
+                .tabs
+                .insert("tab-a".into(), test_tab("tab-a", "target-a"));
         }
         let error = delete_tab_inner(&inner, "tab-a", None).await.unwrap_err();
         assert_eq!(error.code, codes::SERVICE_FAILED);
@@ -8170,9 +8170,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         let instance = test_instance(&root, InstanceKind::User, cdp, true);
         let generation = {
             let mut state = inner.state.lock().expect("host state");
-            state
-                .instances
-                .insert(InstanceKind::User, instance.clone());
+            state.instances.insert(InstanceKind::User, instance.clone());
             state.app_generation
         };
         assert!(matches!(
@@ -8191,15 +8189,10 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             expected_generation: generation,
             client_request_id: Some("pending:1".into()),
         };
-        let tab = finish_target_registration(
-            &inner,
-            InstanceKind::User,
-            &instance,
-            "target-a",
-            spec,
-        )
-        .await
-        .unwrap();
+        let tab =
+            finish_target_registration(&inner, InstanceKind::User, &instance, "target-a", spec)
+                .await
+                .unwrap();
         assert_eq!(tab.url, "https://p.test/");
         assert_eq!(tab.title, "P");
         assert_eq!(tab.client_request_id.as_deref(), Some("pending:1"));
@@ -8229,15 +8222,10 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
             expected_generation: generation,
             client_request_id: None,
         };
-        let tab_b = finish_target_registration(
-            &inner,
-            InstanceKind::User,
-            &instance,
-            "target-b",
-            spec_b,
-        )
-        .await
-        .unwrap();
+        let tab_b =
+            finish_target_registration(&inner, InstanceKind::User, &instance, "target-b", spec_b)
+                .await
+                .unwrap();
         assert_eq!(tab_b.url, "about:blank");
         let seen = methods.lock().expect("methods").clone();
         assert!(seen.iter().any(|method| method == "Target.getTargets"));
@@ -8266,10 +8254,10 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         std::fs::write(&instance.lock_path, "lock").unwrap();
         {
             let mut state = inner.state.lock().expect("host state");
+            state.instances.insert(InstanceKind::User, instance.clone());
             state
-                .instances
-                .insert(InstanceKind::User, instance.clone());
-            state.tabs.insert("tab-a".into(), test_tab("tab-a", "target-a"));
+                .tabs
+                .insert("tab-a".into(), test_tab("tab-a", "target-a"));
         }
         let started = Instant::now();
         delete_tab_inner(&inner, "tab-a", None).await.unwrap();
@@ -8286,7 +8274,10 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         }
         host.shutdown_async().await;
         assert!(!host.is_running());
-        assert!(!instance.lock_path.exists(), "shutdown cleans the lock file");
+        assert!(
+            !instance.lock_path.exists(),
+            "shutdown cleans the lock file"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

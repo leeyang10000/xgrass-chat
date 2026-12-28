@@ -485,9 +485,9 @@ function nonEmptyString(value: string | undefined): string | undefined {
 
 /**
  * SSE `app-open` never carries a usable launch ticket. Tickets are one-time
- * and bound to the opener's Origin, so sharing the event ticket across Web /
- * desktop / native lets the first iframe burn it (or fail origin checks) for
- * every other client. Each client that shows the iframe POSTs `/api/apps/open`.
+ * and bound to the opener's Origin. User/Launchpad opens do not broadcast a
+ * page; worker events are a show request. A client that actually displays
+ * the iframe POSTs `/api/apps/open` for its own ticket.
  */
 export function appOpenRecordForEvent(
   record: AppOpenRecord,

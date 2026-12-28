@@ -3602,7 +3602,8 @@ impl ChatService {
         self.inner.apps.manager.gateway_port()
     }
 
-    /// Start the app if needed and emit `AppOpen` with the gateway URL.
+    /// Start the app if needed and return its gateway URL for this client.
+    /// Does not broadcast a UI open; worker `app open` still emits `AppOpen`.
     pub async fn apps_open(&self, key: &str) -> Result<AppOpenRecord, String> {
         let key = AppKey::parse(key).map_err(|error| error.to_string())?;
         self.inner
@@ -4920,8 +4921,7 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
     let base_url = if !config.base_url.trim().is_empty() {
         config.base_url.trim().to_string()
     } else {
-        crate::provider_catalog::model_base_url(&config.provider, &config.model)
-            .or_else(|| crate::provider_catalog::provider_base_url(&config.provider))
+        crate::provider_catalog::resolved_base_url(&config.provider, &config.model)
             .unwrap_or_default()
             .to_string()
     };
@@ -6997,6 +6997,20 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_route_can_send_without_a_typed_url() {
+        let mut config = test_config(std::env::temp_dir());
+        config.provider = "opencode-go".into();
+        config.model = "deepseek-v4.1-flash".into();
+        config.base_url = String::new();
+        assert!(ensure_provider_configured(&config).is_ok());
+
+        config.model = "typed-outside-the-catalog".into();
+        assert!(ensure_provider_configured(&config).is_ok());
+        let route = route_for(&config).unwrap();
+        assert!(route.base_url.starts_with("https://"), "{}", route.base_url);
+    }
+
+    #[test]
     fn an_unknown_model_uses_the_262k_default_capped_by_the_slider() {
         let mut config = test_config(std::env::temp_dir());
         config.provider = "custom-unknown".into();
@@ -8898,6 +8912,48 @@ mod tests {
         assert!(service.inner.busy.load(Ordering::SeqCst));
         let runtime = service.inner.runtime.read().unwrap();
         assert_eq!(runtime.config.model, "fast");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn select_model_fills_the_catalog_endpoint() {
+        let (service, root) = test_service("select-model-catalog-url").await;
+        {
+            let mut settings = service
+                .inner
+                .settings
+                .read()
+                .expect("settings lock")
+                .clone();
+            settings.providers = vec![Provider {
+                id: "opencode-go".into(),
+                display_name: "opencode-go".into(),
+                base_url: String::new(),
+                api_key: Some("sk-test".into()),
+                models: vec![],
+                source: "catalog".into(),
+                ..Provider::default()
+            }];
+            settings.active_provider = Some("opencode-go".into());
+            settings.active_model = None;
+            Settings::save(&service.inner.db, &settings).unwrap();
+            *service.inner.settings.write().expect("settings lock") = settings;
+        }
+
+        service
+            .select_model("opencode-go", "deepseek-v4.1-flash")
+            .await
+            .unwrap();
+
+        let runtime = service.inner.runtime.read().unwrap();
+        assert_eq!(runtime.config.model, "deepseek-v4.1-flash");
+        assert!(
+            runtime.config.base_url.starts_with("https://"),
+            "{}",
+            runtime.config.base_url
+        );
+        assert!(ensure_provider_configured(&runtime.config).is_ok());
+        drop(runtime);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -13208,6 +13264,32 @@ mod tests {
             .unwrap()
             .contains("XGRASS_APP"));
 
+        service.shutdown_capabilities().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn launchpad_apps_open_starts_without_broadcasting_ui() {
+        let (service, root) = test_service("apps-open-local").await;
+        service.inner.apps.manager.scaffold_dev(1, "pane").unwrap();
+        let mut events = service.subscribe();
+        let record = service.apps_open("dev:1:pane").await.unwrap();
+        assert_eq!(record.app.status, AppStatus::Running);
+        let unexpected = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                match events.recv().await {
+                    Ok(ChatEvent::AppOpen { .. }) => break true,
+                    Ok(_) => continue,
+                    Err(_) => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !unexpected,
+            "launchpad open must start the app without emitting app-open"
+        );
         service.shutdown_capabilities().await;
         let _ = std::fs::remove_dir_all(root);
     }

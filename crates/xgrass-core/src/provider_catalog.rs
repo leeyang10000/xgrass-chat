@@ -173,12 +173,28 @@ pub fn default_model(provider_id: &str) -> Option<&'static CatalogModel> {
         .or_else(|| entry.models.values().min_by_key(|model| model.id.as_str()))
 }
 
+/// The endpoint this route should call without a user-typed URL.
+///
+/// Prefer the named model's catalog `baseUrl`, then the provider default,
+/// then the catalog default model's URL so routes such as opencode-go still
+/// resolve when the picker names a model the snapshot does not list.
+pub fn resolved_base_url(provider_id: &str, model_id: &str) -> Option<&'static str> {
+    model_base_url(provider_id, model_id)
+        .or_else(|| provider_base_url(provider_id))
+        .or_else(|| {
+            let model = default_model(provider_id)?;
+            let url = model.base_url.trim();
+            (!url.is_empty()).then_some(url)
+        })
+}
+
 /// Whether the catalog can produce an absolute endpoint for this route
 /// without a user-typed URL.
 ///
 /// A provider-level default is enough. Otherwise at least one of the models
 /// the route will serve must carry its own endpoint; an empty `model_ids`
-/// asks about the whole built-in catalog.
+/// asks about the whole built-in catalog. Named ids that the snapshot does
+/// not list still resolve when the provider itself has a catalog endpoint.
 pub fn can_resolve_url(provider_id: &str, model_ids: &[String]) -> bool {
     let Some(entry) = provider(provider_id) else {
         return false;
@@ -194,7 +210,7 @@ pub fn can_resolve_url(provider_id: &str, model_ids: &[String]) -> bool {
     }
     model_ids
         .iter()
-        .any(|model_id| model_base_url(provider_id, model_id).is_some())
+        .any(|model_id| resolved_base_url(provider_id, model_id).is_some())
 }
 
 #[cfg(test)]
@@ -214,6 +230,13 @@ mod tests {
         assert!(can_resolve_url(
             "opencode-go",
             &["deepseek-v4.1-flash".into()]
+        ));
+        let fallback = resolved_base_url("opencode-go", "typed-outside-the-catalog")
+            .expect("catalog default endpoint");
+        assert!(fallback.starts_with("https://"), "{fallback}");
+        assert!(can_resolve_url(
+            "opencode-go",
+            &["typed-outside-the-catalog".into()]
         ));
     }
 
