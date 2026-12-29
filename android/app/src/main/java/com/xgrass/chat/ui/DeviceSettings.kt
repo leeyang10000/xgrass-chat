@@ -133,7 +133,7 @@ internal fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: (
                 Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     BrandMark(48.dp)
                     Column {
-                        Text("芽 Xgrass Chat", style = MaterialTheme.typography.titleLarge, color = c.text)
+                        Text("Xgrass Chat", style = MaterialTheme.typography.titleLarge, color = c.text)
                         Text("原生 Android 客户端 · Android 8.0+", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                     }
                 }

@@ -6,7 +6,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import android.provider.OpenableColumns
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -57,9 +59,12 @@ import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strList
 import com.xgrass.chat.data.strOrNull
+import com.xgrass.chat.data.strings
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeTone
 import com.xgrass.chat.ui.components.XCardRowDivider
+import com.xgrass.chat.ui.components.XDialogActionButton
+import com.xgrass.chat.ui.components.XDialogShell
 import com.xgrass.chat.ui.components.XGroupTitle
 import com.xgrass.chat.ui.components.XNoticeBanner
 import com.xgrass.chat.ui.components.showAppToast
@@ -395,7 +400,39 @@ private data class SkillItem(
     val source: String,
     val appName: String?,
     val disabled: Boolean,
+    val path: String,
 )
+
+private data class SkillImportFile(
+    val name: String,
+    val bytes: ByteArray,
+)
+
+private fun skillFolderName(filePath: String): String {
+    val parts = filePath.split('/', '\\').filter { it.isNotBlank() }
+    val last = parts.lastOrNull() ?: filePath
+    return if (last.equals("SKILL.md", ignoreCase = true) && parts.size > 1) parts[parts.size - 2] else last
+}
+
+private fun isMarkdownSkillFile(name: String): Boolean {
+    val lower = name.lowercase()
+    return lower.endsWith(".md") || lower.endsWith(".markdown")
+}
+
+private fun skillImportMessage(imported: List<String>, skipped: List<String>): String {
+    val base = "已导入 ${imported.size} 个技能"
+    return if (skipped.isEmpty()) base else "$base · 已跳过已存在的 ${skipped.joinToString(", ")}"
+}
+
+private fun uriDisplayName(context: android.content.Context, uri: android.net.Uri): String {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val name = cursor.getString(0)
+            if (!name.isNullOrBlank()) return name
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "skill"
+}
 
 @Composable
 internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
@@ -405,45 +442,35 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var meta by remember { mutableStateOf<JsonObject?>(null) }
-    var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var importOpen by remember { mutableStateOf(false) }
+    var importSource by remember { mutableStateOf("") }
+    var importFile by remember { mutableStateOf<SkillImportFile?>(null) }
 
     fun applyMeta(hostRaw: JsonObject) {
         meta = hostRaw
         runCatching { container.nodeManager.updateMeta(HarnessApi.validateMeta(hostRaw)) }
     }
 
-    val pickZip = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        busy = true
-        scope.launch {
-            try {
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IllegalArgumentException("无法读取文件")
-                container.settingsRepository.validateSkillZipSize(bytes.size)?.let { throw HarnessError(it) }
-                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "skills.zip"
-                val updated = container.settingsRepository.importSkillZip(bytes, name)
-                applyMeta(updated.raw)
-                showAppToast(context, "已导入 $name")
-            } catch (e: Throwable) {
-                showAppToast(context, e.message ?: "导入失败")
-            } finally { busy = false }
-        }
+    fun closeImport() {
+        if (busy) return
+        importOpen = false
+        importSource = ""
+        importFile = null
     }
-    val pickMarkdown = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+
+    val pickImport = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        busy = true
-        scope.launch {
-            try {
-                val text = context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                    ?: throw IllegalArgumentException("无法读取文件")
-                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "skill.md"
-                val updated = container.settingsRepository.importSkillMarkdown(text, name)
-                applyMeta(updated.raw)
-                showAppToast(context, "已导入 $name")
-            } catch (e: Throwable) {
-                showAppToast(context, e.message ?: "导入失败")
-            } finally { busy = false }
+        try {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalArgumentException("无法读取文件")
+            val name = uriDisplayName(context, uri)
+            if (!isMarkdownSkillFile(name)) {
+                container.settingsRepository.validateSkillZipSize(bytes.size)?.let { throw HarnessError(it) }
+            }
+            importFile = SkillImportFile(name, bytes)
+        } catch (e: Throwable) {
+            showAppToast(context, e.message ?: "无法读取文件")
         }
     }
 
@@ -459,19 +486,30 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
     }
     LaunchedEffect(session?.generation) { load() }
 
-    fun create() {
-        val name = newName.trim()
-        if (name.isEmpty()) { showAppToast(context, "请输入技能名称"); return }
+    fun submitImport() {
         if (busy) return
+        val file = importFile
+        val source = importSource.trim()
+        if (file == null && source.isEmpty()) {
+            showAppToast(context, "请上传 zip / Markdown，或粘贴安装命令。")
+            return
+        }
         busy = true
         scope.launch {
             try {
-                val updated = container.settingsRepository.createSkill(name)
-                applyMeta(updated.raw)
-                newName = ""
-                showAppToast(context, "已创建技能 $name")
+                val result = when {
+                    file != null && isMarkdownSkillFile(file.name) ->
+                        container.settingsRepository.importSkillMarkdown(file.bytes.toString(Charsets.UTF_8), file.name)
+                    file != null -> container.settingsRepository.importSkillZip(file.bytes, file.name)
+                    else -> container.settingsRepository.importSkillSource(source)
+                }
+                applyMeta(result.meta.raw)
+                showAppToast(context, skillImportMessage(result.imported, result.skipped))
+                importOpen = false
+                importSource = ""
+                importFile = null
             } catch (e: Throwable) {
-                showAppToast(context, e.message ?: "创建失败")
+                showAppToast(context, e.message ?: "导入失败")
             } finally { busy = false }
         }
     }
@@ -484,7 +522,6 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
             try {
                 val updated = container.settingsRepository.toggleSkill(skill.name, disable)
                 applyMeta(updated.raw)
-                showAppToast(context, if (disable) "已停用技能 ${skill.name}" else "已启用技能 ${skill.name}")
             } catch (e: Throwable) {
                 showAppToast(context, e.message ?: "切换失败")
             } finally { busy = false }
@@ -504,53 +541,131 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 source = o.str("source", "workspace").ifEmpty { "workspace" },
                 appName = o.strOrNull("appName") ?: o.strOrNull("appKey"),
                 disabled = o.bool("disableModelInvocation"),
+                path = o.str("path"),
             )
         }
         val diagnostics = raw.arr("skillDiagnostics").objects()
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-            Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建、导入与切换。不会打开远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                XButton("导入 ZIP", onClick = { pickZip.launch("application/zip") }, enabled = !busy, primary = false, modifier = Modifier.weight(1f))
-                XButton("导入 Markdown", onClick = { pickMarkdown.launch("text/*") }, enabled = !busy, primary = false, modifier = Modifier.weight(1f))
-            }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                XTextField(
-                    value = newName, onValueChange = { newName = it },
-                    placeholder = "新工作区技能名称", enabled = !busy, modifier = Modifier.weight(1f),
-                    imeAction = ImeAction.Done,
-                    onImeAction = { create() },
-                )
-                Spacer(Modifier.width(8.dp))
-                XButton("创建", onClick = { create() }, enabled = !busy && newName.isNotBlank())
-            }
+            Text(
+                "工作区 .xgrass-chat/skills 下的 SKILL.md。模型按目录按需加载；可导入 zip / Markdown，或粘贴 npx skills add 命令，也可对模型隐藏。",
+                color = c.muted,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            XButton(
+                "导入技能",
+                onClick = { importOpen = true },
+                enabled = !busy,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
             SettingsGroup(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                if (skills.isEmpty()) Text("暂无技能", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(14.dp))
+                if (skills.isEmpty() && diagnostics.isEmpty()) {
+                    Text(
+                        "还没有技能。导入 zip / Markdown 或粘贴 npx skills add 命令，或把 SKILL.md 放进 .xgrass-chat/skills。",
+                        color = c.muted,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
                 skills.forEachIndexed { index, skill ->
                     if (index > 0) XCardRowDivider(14.dp)
                     val readOnly = skill.source == "builtin" || skill.source == "app"
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(skill.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            if (skill.source == "app") {
+                                Text("来自应用 ${skill.appName.orEmpty()}", color = c.tertiary, style = MaterialTheme.typography.labelSmall)
+                            } else if (skill.source == "builtin") {
+                                Text("内置", color = c.tertiary, style = MaterialTheme.typography.labelSmall)
+                            }
                             if (skill.description.isNotBlank()) Text(skill.description, color = c.secondary, style = MaterialTheme.typography.bodySmall)
-                            if (!readOnly && skill.disabled) Text("已停用（不向模型公开）", color = c.warn, style = MaterialTheme.typography.labelSmall)
+                            if (skill.path.isNotBlank()) Text("来源: ${skill.path}", color = c.caption, style = MaterialTheme.typography.labelSmall)
                         }
-                        val source = when (skill.source) {
-                            "builtin" -> "内置只读"
-                            "app" -> "应用只读 · ${skill.appName.orEmpty()}"
-                            else -> "工作区"
+                        if (readOnly) {
+                            Text(
+                                if (skill.source == "app") "只读" else "只读（内置）",
+                                color = c.tertiary,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        } else {
+                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    if (skill.disabled) "仅用户" else "模型可用",
+                                    color = if (skill.disabled) c.tertiary else c.secondary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                XButton(
+                                    if (skill.disabled) "对模型显示" else "对模型隐藏",
+                                    onClick = { toggle(skill) },
+                                    enabled = !busy,
+                                    primary = false,
+                                )
+                            }
                         }
-                        Text(source, modifier = Modifier.weight(0.55f, fill = false), color = c.tertiary, style = MaterialTheme.typography.labelSmall)
-                        if (!readOnly) XSwitch(checked = !skill.disabled, onCheckedChange = { toggle(skill) }, enabled = !busy)
+                    }
+                }
+                diagnostics.forEachIndexed { index, diagnostic ->
+                    if (skills.isNotEmpty() || index > 0) XCardRowDivider(14.dp)
+                    val path = diagnostic.str("path")
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("${skillFolderName(path)}  SKILL.md 无法解析", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                        Text(diagnostic.str("message"), color = c.secondary, style = MaterialTheme.typography.bodySmall)
+                        if (path.isNotBlank()) Text(path, color = c.caption, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
-            if (diagnostics.isNotEmpty()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    XGroupTitle("技能诊断")
-                    for (d in diagnostics) XNoticeBanner("${d.str("path")}: ${d.str("message")}", tone = NoticeTone.Warn)
-                }
+        }
+    }
+    if (importOpen) {
+        XDialogShell(
+            title = "导入技能",
+            onDismiss = { closeImport() },
+            onClose = { closeImport() },
+            dismissOnClickOutside = !busy,
+            actions = {
+                XDialogActionButton("取消", onClick = { closeImport() }, enabled = !busy)
+                XDialogActionButton(if (busy) "导入中…" else "导入", onClick = { submitImport() }, primary = true, enabled = !busy)
+            },
+        ) {
+            Text(
+                "上传包含 SKILL.md 的 zip 包、单个 Markdown 文件，或粘贴 npx skills add 命令 / SKILL.md 内容。",
+                color = c.secondary,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            val fileShape = RoundedCornerShape(10.dp)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 44.dp)
+                    .background(c.bgSoft, fileShape)
+                    .border(0.5.dp, c.borderStrong, fileShape)
+                    .clickable(enabled = !busy) { pickImport.launch("*/*") }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    importFile?.let { "已选择 ${it.name}" } ?: "选择 zip 或 Markdown",
+                    color = c.text,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
+            if (importFile != null) {
+                XButton("移除", onClick = { importFile = null }, enabled = !busy, primary = false)
+            }
+            Text("安装命令或 Markdown", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+            XTextField(
+                value = importSource,
+                onValueChange = { importSource = it },
+                placeholder = "npx skills add gamedev-skills/awesome-gamedev-agent-skills -y",
+                enabled = !busy && importFile == null,
+                singleLine = false,
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = 88.dp,
+            )
         }
     }
 }

@@ -161,26 +161,28 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
     fun validateSkillZipSize(bytes: Int): String? =
         if (bytes > MAX_SKILL_ZIP_BYTES) "压缩包超过 48 MB 上限（中继 64 MB base64 限制）" else null
 
-    suspend fun importSkillZip(bytes: ByteArray, fileName: String): NodeMeta {
+    suspend fun importSkillZip(bytes: ByteArray, fileName: String): SkillImportOutcome {
         validateSkillZipSize(bytes.size)?.let { throw HarnessError(it, code = "zip_too_large") }
         val encoded = Base64.getEncoder().encodeToString(bytes)
-        val payload = call { _, api ->
-            api.postJson(
-                "/api/skills/import",
-                Json.obj("data" to encoded, "fileName" to fileName, "source" to "mobile"),
-            ) ?: throw HarnessError("技能导入响应为空")
-        }
-        return HarnessApi.validateMeta(payload)
+        return importSkills(Json.obj("data" to encoded, "fileName" to fileName))
     }
 
-    suspend fun importSkillMarkdown(markdown: String, fileName: String): NodeMeta {
+    suspend fun importSkillMarkdown(markdown: String, fileName: String): SkillImportOutcome =
+        importSkills(Json.obj("markdown" to markdown, "fileName" to fileName))
+
+    suspend fun importSkillSource(source: String): SkillImportOutcome =
+        importSkills(Json.obj("source" to source))
+
+    private suspend fun importSkills(body: JsonObject): SkillImportOutcome {
         val payload = call { _, api ->
-            api.postJson(
-                "/api/skills/import",
-                Json.obj("markdown" to markdown, "fileName" to fileName, "source" to "mobile"),
-            ) ?: throw HarnessError("技能导入响应为空")
+            api.postJson("/api/skills/import", body) ?: throw HarnessError("技能导入响应为空")
         }
-        return HarnessApi.validateMeta(payload)
+        val metaPayload = payload.obj("meta") ?: payload
+        return SkillImportOutcome(
+            imported = payload.arr("imported").strings(),
+            skipped = payload.arr("skipped").strings(),
+            meta = HarnessApi.validateMeta(metaPayload),
+        )
     }
 
     private fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
@@ -190,3 +192,9 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
         const val MAX_SKILL_ZIP_BYTES = 48L * 1024 * 1024
     }
 }
+
+data class SkillImportOutcome(
+    val imported: List<String>,
+    val skipped: List<String>,
+    val meta: NodeMeta,
+)

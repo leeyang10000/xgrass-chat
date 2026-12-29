@@ -1008,9 +1008,11 @@ struct SkillsSettingsPage: View {
     @State private var notice: String? = nil
     @State private var skills: [JSONValue] = []
     @State private var diagnostics: [JSONValue] = []
-    @State private var newName = ""
-    @State private var showImportZip = false
-    @State private var showImportMarkdown = false
+    @State private var importOpen = false
+    @State private var importSource = ""
+    @State private var importFileName: String? = nil
+    @State private var importFileData: Data? = nil
+    @State private var showImportPicker = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
@@ -1021,107 +1023,213 @@ struct SkillsSettingsPage: View {
             if loading {
                 LoadingPane(text: "加载技能列表…")
             } else {
-                Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。")
+                Text("工作区 .xgrass-chat/skills 下的 SKILL.md。模型按目录按需加载；可导入 zip / Markdown，或粘贴 npx skills add 命令，也可对模型隐藏。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                HStack(spacing: 8) {
-                    XButton(text: "导入 ZIP", kind: .secondary, enabled: !busy) { showImportZip = true }
-                    XButton(text: "导入 Markdown", kind: .secondary, enabled: !busy) { showImportMarkdown = true }
-                }
-                Text("不会在节点上打开技能目录；需要改文件请到桌面客户端。")
-                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
-                HStack(spacing: 8) {
-                    XTextField(placeholder: "新工作区技能名称", text: $newName)
-                    XButton(text: "创建", kind: .primary, enabled: !busy && !newName.trimmingCharacters(in: .whitespaces).isEmpty) {
-                        let name = newName.trimmingCharacters(in: .whitespaces)
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do {
-                                _ = try await settings.createSkill(name: name)
-                                newName = ""
-                                notice = "已创建技能 \(name)"
-                                await load()
-                            } catch { self.error = friendlyError(error) }
-                        }
+                XButton(text: "导入技能", kind: .primary, enabled: !busy) { importOpen = true }
+                if skills.isEmpty && diagnostics.isEmpty {
+                    XCard {
+                        Text("还没有技能。导入 zip / Markdown 或粘贴 npx skills add 命令，或把 SKILL.md 放进 .xgrass-chat/skills。")
+                            .font(.system(size: 13 * scale)).foregroundStyle(c.tertiary)
                     }
-                }
-                if skills.isEmpty {
-                    XCard { Text("暂无技能").font(.system(size: 13 * scale)).foregroundStyle(c.tertiary) }
                 } else {
                     SettingsGroup {
                         ForEach(Array(skills.enumerated()), id: \.offset) { index, skill in
                             if index > 0 { XDivider() }
-                            let name = skill.str("name")
-                            let source = skill.str("source", "workspace").isEmpty ? "workspace" : skill.str("source", "workspace")
-                            let readOnly = source == "builtin" || source == "app"
-                            let disabled = skill.bool("disableModelInvocation")
-                            XSettingRow(title: name, subtitle: skill.str("description")) {
-                                HStack(spacing: 8) {
-                                    Text(readOnly ? (source == "builtin" ? "内置只读" : "应用只读") : "工作区")
-                                        .font(.system(size: 10 * scale, weight: .semibold))
-                                        .foregroundStyle(c.tertiary)
-                                        .padding(.horizontal, 7).padding(.vertical, 3)
-                                        .background(c.bgSoft).clipShape(Capsule())
-                                    if !readOnly {
-                                        Toggle("", isOn: Binding(get: { !disabled }, set: { enabled in
-                                            busy = true
-                                            Task {
-                                                defer { busy = false }
-                                                do {
-                                                    _ = try await settings.toggleSkill(name: name, disabled: !enabled)
-                                                    notice = enabled ? "已启用技能 \(name)" : "已停用技能 \(name)"
-                                                    await load()
-                                                } catch { self.error = friendlyError(error) }
-                                            }
-                                        })).labelsHidden().tint(c.primary).disabled(busy)
-                                    }
-                                }
-                            }
+                            skillRow(skill)
                         }
-                    }
-                }
-                if !diagnostics.isEmpty {
-                    XGroupTitle(text: "技能诊断")
-                    ForEach(Array(diagnostics.enumerated()), id: \.offset) { _, diag in
-                        XBanner(text: "\(diag.str("path")): \(diag.str("message"))", kind: .warn)
+                        ForEach(Array(diagnostics.enumerated()), id: \.offset) { index, diag in
+                            if !skills.isEmpty || index > 0 { XDivider() }
+                            diagnosticRow(diag)
+                        }
                     }
                 }
             }
         }
         .task { await load() }
-        .fileImporter(isPresented: $showImportZip, allowedContentTypes: [.zip, .data], allowsMultipleSelection: false) { result in
-            importPicked(result, markdown: false)
+        .fileImporter(
+            isPresented: $showImportPicker,
+            allowedContentTypes: skillImportTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            pickImportFile(result)
         }
-        .fileImporter(isPresented: $showImportMarkdown, allowedContentTypes: [.plainText, .text], allowsMultipleSelection: false) { result in
-            importPicked(result, markdown: true)
+        .overlay {
+            if importOpen { importDialog }
         }
     }
 
-    private func importPicked(_ result: Result<[URL], Error>, markdown: Bool) {
+    private var skillImportTypes: [UTType] {
+        var types: [UTType] = [.zip, .plainText, .text]
+        if let markdown = UTType(filenameExtension: "md") { types.append(markdown) }
+        if let markdown = UTType(filenameExtension: "markdown") { types.append(markdown) }
+        return types
+    }
+
+    @ViewBuilder
+    private func skillRow(_ skill: JSONValue) -> some View {
+        let name = skill.str("name")
+        let source = skill.str("source", "workspace").isEmpty ? "workspace" : skill.str("source", "workspace")
+        let readOnly = source == "builtin" || source == "app"
+        let disabled = skill.bool("disableModelInvocation")
+        let path = skill.str("path")
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.system(size: 15 * scale, weight: .medium)).foregroundStyle(c.text)
+                if source == "app" {
+                    Text("来自应用 \(skill.str("appName").isEmpty ? skill.str("appKey") : skill.str("appName"))")
+                        .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                } else if source == "builtin" {
+                    Text("内置").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                }
+                if !skill.str("description").isEmpty {
+                    Text(skill.str("description")).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                }
+                if !path.isEmpty {
+                    Text("来源: \(path)").font(.system(size: 11 * scale)).foregroundStyle(c.caption)
+                }
+            }
+            Spacer(minLength: 8)
+            if readOnly {
+                Text(source == "app" ? "只读" : "只读（内置）")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+            } else {
+                VStack(alignment: .trailing, spacing: 6) {
+                    Text(disabled ? "仅用户" : "模型可用")
+                        .font(.system(size: 11 * scale))
+                        .foregroundStyle(disabled ? c.tertiary : c.secondary)
+                    XButton(text: disabled ? "对模型显示" : "对模型隐藏", kind: .secondary, enabled: !busy) {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                _ = try await settings.toggleSkill(name: name, disabled: !disabled)
+                                await load()
+                            } catch { self.error = friendlyError(error) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func diagnosticRow(_ diag: JSONValue) -> some View {
+        let path = diag.str("path")
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("\(skillFolderName(path))  SKILL.md 无法解析")
+                .font(.system(size: 15 * scale, weight: .medium)).foregroundStyle(c.text)
+            Text(diag.str("message")).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+            if !path.isEmpty {
+                Text(path).font(.system(size: 11 * scale)).foregroundStyle(c.caption)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var importDialog: some View {
+        ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+                .onTapGesture { closeImport() }
+            XDialogShell(title: "导入技能", onDismiss: { closeImport() }) {
+                Text("上传包含 SKILL.md 的 zip 包、单个 Markdown 文件，或粘贴 npx skills add 命令 / SKILL.md 内容。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                Button {
+                    showImportPicker = true
+                } label: {
+                    Text(importFileName.map { "已选择 \($0)" } ?? "选择 zip 或 Markdown")
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.text)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(c.bgSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                if importFileName != nil {
+                    XButton(text: "移除", kind: .secondary, enabled: !busy) {
+                        importFileName = nil
+                        importFileData = nil
+                    }
+                }
+                Text("安装命令或 Markdown").font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                XTextField(
+                    placeholder: "npx skills add gamedev-skills/awesome-gamedev-agent-skills -y",
+                    text: $importSource,
+                    enabled: !busy && importFileData == nil,
+                    axis: .vertical,
+                    lineLimit: 3...8
+                )
+            } actions: {
+                XButton(text: "取消", kind: .secondary, enabled: !busy) { closeImport() }
+                XButton(text: busy ? "导入中…" : "导入", kind: .primary, enabled: !busy) { submitImport() }
+            }
+        }
+    }
+
+    private func closeImport() {
+        guard !busy else { return }
+        importOpen = false
+        importSource = ""
+        importFileName = nil
+        importFileData = nil
+    }
+
+    private func pickImportFile(_ result: Result<[URL], Error>) {
         switch result {
         case .failure(let error):
             self.error = friendlyError(error)
         case .success(let urls):
             guard let url = urls.first else { return }
-            busy = true
-            Task {
-                defer { busy = false }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let name = url.lastPathComponent
-                    if markdown {
-                        let text = String(data: data, encoding: .utf8) ?? ""
-                        _ = try await settings.importSkillMarkdown(text, fileName: name)
-                    } else {
-                        _ = try await settings.importSkillZip(data: data, fileName: name)
-                    }
-                    notice = "已导入 \(name)"
-                    await load()
-                } catch { self.error = friendlyError(error) }
-            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let name = url.lastPathComponent
+                if !isMarkdownSkillFile(name), data.count > SettingsRepository.maxSkillZipBytes {
+                    throw XgrassError.node("压缩包超过 48 MB 上限（中继 64 MB base64 限制）", code: "zip_too_large")
+                }
+                importFileName = name
+                importFileData = data
+            } catch { self.error = friendlyError(error) }
         }
+    }
+
+    private func submitImport() {
+        let source = importSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        if importFileData == nil && source.isEmpty {
+            error = "请上传 zip / Markdown，或粘贴安装命令。"
+            return
+        }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let result: SkillImportOutcome
+                if let data = importFileData, let name = importFileName {
+                    if isMarkdownSkillFile(name) {
+                        result = try await settings.importSkillMarkdown(String(data: data, encoding: .utf8) ?? "", fileName: name)
+                    } else {
+                        result = try await settings.importSkillZip(data: data, fileName: name)
+                    }
+                } else {
+                    result = try await settings.importSkillSource(source)
+                }
+                notice = skillImportMessage(imported: result.imported, skipped: result.skipped)
+                error = nil
+                closeImportAfterSuccess()
+                await load()
+            } catch { self.error = friendlyError(error) }
+        }
+    }
+
+    private func closeImportAfterSuccess() {
+        importOpen = false
+        importSource = ""
+        importFileName = nil
+        importFileData = nil
     }
 
     private func load() async {
@@ -1134,6 +1242,23 @@ struct SkillsSettingsPage: View {
             diagnostics = meta.objects("skillDiagnostics")
         } catch { self.error = friendlyError(error) }
     }
+}
+
+private func isMarkdownSkillFile(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.hasSuffix(".md") || lower.hasSuffix(".markdown")
+}
+
+private func skillFolderName(_ filePath: String) -> String {
+    let parts = filePath.split { $0 == "/" || $0 == "\\" }.map(String.init).filter { !$0.isEmpty }
+    let last = parts.last ?? filePath
+    if last.lowercased() == "skill.md", parts.count > 1 { return parts[parts.count - 2] }
+    return last
+}
+
+private func skillImportMessage(imported: [String], skipped: [String]) -> String {
+    let base = "已导入 \(imported.count) 个技能"
+    return skipped.isEmpty ? base : "\(base) · 已跳过已存在的 \(skipped.joined(separator: ", "))"
 }
 
 // MARK: - 10 MCP
@@ -1465,7 +1590,7 @@ struct AboutSettingsPage: View {
                 HStack(spacing: 12) {
                     BrandMark(size: 44)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("芽 Xgrass Chat").font(.system(size: 18 * scale, weight: .semibold)).foregroundStyle(c.text)
+                        Text("Xgrass Chat").font(.system(size: 18 * scale, weight: .semibold)).foregroundStyle(c.text)
                         Text("原生 iOS 客户端 · iPhone / iOS 17+").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                     }
                 }

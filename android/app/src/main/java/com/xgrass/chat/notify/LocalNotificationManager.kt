@@ -160,7 +160,7 @@ class LocalNotificationManager(
         val pending = PendingIntent.getActivity(appContext, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return NotificationCompat.Builder(appContext, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_brand)
-            .setContentTitle("芽 Xgrass Chat")
+            .setContentTitle("Xgrass Chat")
             .setContentText("正在接收 $nodeLabel 的通知")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
