@@ -7334,22 +7334,29 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .back-bottom button {
   pointer-events: auto;
+  flex: none;
   width: 34px;
   height: 34px;
   border-radius: 50%;
   border: 0.5px solid var(--border);
   background: var(--surface);
   color: var(--secondary);
-  box-shadow: var(--menu-shadow);
+  /* Menu shadow is a 24–32px plate; it reads as a square behind a 34px circle. */
+  box-shadow: var(--composer-shadow);
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: transform 110ms ease, border-color 110ms ease;
+  transition: transform 110ms ease, border-color 110ms ease, box-shadow 110ms ease;
 }
 
 .back-bottom button:hover {
   transform: translateY(-1px);
   border-color: var(--border-strong);
+}
+
+.back-bottom button:focus-visible {
+  outline: none;
+  box-shadow: var(--composer-shadow), var(--focus-ring);
 }
 
 .back-bottom svg {

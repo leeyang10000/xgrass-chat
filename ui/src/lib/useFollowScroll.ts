@@ -8,8 +8,6 @@ import {
 
 /** Stick when the latest row is within this many pixels of the fold. */
 export const FOLLOW_BOTTOM_PX = 4;
-/** Show the back-to-bottom control once the user is this far from the end. */
-export const SHOW_BACK_PX = 140;
 
 export function distanceFromBottom(node: {
   scrollHeight: number;
@@ -17,6 +15,23 @@ export function distanceFromBottom(node: {
   clientHeight: number;
 }): number {
   return node.scrollHeight - node.scrollTop - node.clientHeight;
+}
+
+/** True when the scroller actually overflows (a scrollbar can appear). */
+export function hasScrollbar(node: {
+  scrollHeight: number;
+  clientHeight: number;
+}): boolean {
+  return node.scrollHeight - node.clientHeight > FOLLOW_BOTTOM_PX;
+}
+
+/** Jump control: only when content overflows and the latest row is off-screen. */
+export function shouldShowBack(node: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}): boolean {
+  return hasScrollbar(node) && distanceFromBottom(node) > FOLLOW_BOTTOM_PX;
 }
 
 /**
@@ -28,23 +43,20 @@ export function applyUserScroll(input: {
   scrollTop: number;
   previousTop: number;
   distance: number;
+  overflow: boolean;
 }): { following: boolean; showBack: boolean } {
+  const showBack =
+    input.overflow && input.distance > FOLLOW_BOTTOM_PX;
   if (input.distance <= FOLLOW_BOTTOM_PX) {
     return { following: true, showBack: false };
   }
   if (input.scrollTop < input.previousTop) {
-    return {
-      following: false,
-      showBack: input.distance >= SHOW_BACK_PX,
-    };
+    return { following: false, showBack };
   }
   if (input.following) {
     return { following: true, showBack: false };
   }
-  return {
-    following: false,
-    showBack: input.distance >= SHOW_BACK_PX,
-  };
+  return { following: false, showBack };
 }
 
 /**
@@ -106,11 +118,17 @@ export function useFollowScroll(
     });
   }, [scrollTo]);
 
+  const syncBack = useCallback(() => {
+    const node = scrollRef.current;
+    setShowBack(node ? shouldShowBack(node) : false);
+  }, [scrollRef]);
+
   const handleScroll = useCallback((): "pin" | "user" => {
     const node = scrollRef.current;
     if (!node) return "user";
     if (pinningRef.current) {
       lastScrollTopRef.current = node.scrollTop;
+      syncBack();
       return "pin";
     }
     const next = applyUserScroll({
@@ -118,12 +136,13 @@ export function useFollowScroll(
       scrollTop: node.scrollTop,
       previousTop: lastScrollTopRef.current,
       distance: distanceFromBottom(node),
+      overflow: hasScrollbar(node),
     });
     lastScrollTopRef.current = node.scrollTop;
     followRef.current = next.following;
     setShowBack(next.showBack);
     return "user";
-  }, [scrollRef]);
+  }, [scrollRef, syncBack]);
 
   const pinFollow = useCallback(() => {
     followRef.current = true;
@@ -163,16 +182,17 @@ export function useFollowScroll(
 
   const releaseFollow = useCallback(() => {
     followRef.current = false;
-    setShowBack(true);
-  }, []);
+    syncBack();
+  }, [syncBack]);
 
   useEffect(() => {
     const scroll = scrollRef.current;
     const content = contentRef?.current ?? null;
     let cancelled = false;
     const onResize = () => {
-      if (cancelled || !followRef.current) return;
-      scrollTo();
+      if (cancelled) return;
+      if (followRef.current) scrollTo();
+      syncBack();
     };
     const observers: ResizeObserver[] = [];
     if (typeof ResizeObserver !== "undefined") {
@@ -194,7 +214,7 @@ export function useFollowScroll(
       for (const observer of observers) observer.disconnect();
       window.removeEventListener("resize", onResize);
     };
-  }, [contentRef, scrollRef, scrollTo]);
+  }, [contentRef, scrollRef, scrollTo, syncBack]);
 
   useEffect(() => {
     return () => {
