@@ -8289,6 +8289,12 @@ html.dark :is(.slash-item-active, .model-option-active) {
   width: min(100%, 640px);
 }
 
+.compact-row details[open] summary {
+  width: max-content;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
 .compact-row summary,
 .compact-row .compact-label {
   display: flex;
