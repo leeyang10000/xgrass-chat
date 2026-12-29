@@ -393,6 +393,21 @@ class HarnessApiTest {
         assertTrue(trust.certificate)
         assertTrue(trust.message!!.contains("证书不受信任"))
     }
+
+    @Test
+    fun describeNetworkFailureRewritesOkHttpConnectSlashHost() {
+        val slash = java.net.ConnectException("Failed to connect to / 192.168.1.2:6178")
+        assertEquals(
+            "无法连接 192.168.1.2:6178（节点未在线或局域网端口已变化）",
+            HarnessApi.describeNetworkFailure(slash),
+        )
+        val named = java.net.ConnectException("Failed to connect to 4060ti/192.168.1.2:6178")
+        assertEquals(
+            "无法连接 192.168.1.2:6178（节点未在线或局域网端口已变化）",
+            HarnessApi.describeNetworkFailure(named),
+        )
+        assertEquals("连接超时", HarnessApi.describeNetworkFailure(java.net.SocketTimeoutException("timeout")))
+    }
 }
 
 

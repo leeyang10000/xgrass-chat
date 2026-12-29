@@ -1102,7 +1102,13 @@ class LanDiscoveryManager(
         mainHandler.postDelayed(timeout, LAN_RESOLVE_TIMEOUT_MS)
         try {
             logLan("resolve_request", "nsd_resolve", "requestId=$requestId attempt=${entry.attempt}")
-            nsd.resolveService(entry.payload, listener)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                nsd.resolveService(entry.payload, { runnable -> mainHandler.post(runnable) }, listener)
+            } else {
+                @Suppress("DEPRECATION")
+                nsd.resolveService(entry.payload, listener)
+            }
         } catch (e: Throwable) {
             logLan(
                 "resolve_sync_error",
@@ -1237,13 +1243,22 @@ class LanDiscoveryManager(
 
     private fun collectAddressCandidates(info: NsdServiceInfo): List<String?> {
         val candidates = ArrayList<String?>()
+        fun addAddress(address: java.net.InetAddress?) {
+            if (address == null) return
+            when (address) {
+                is java.net.Inet4Address -> candidates.add(address.hostAddress)
+                is java.net.Inet6Address -> candidates.add(address.hostAddress?.substringBefore('%'))
+                else -> candidates.add(address.hostAddress)
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            info.hostAddresses?.forEach { address -> candidates.add(address?.hostAddress) }
+            info.hostAddresses?.forEach(::addAddress)
         }
         @Suppress("DEPRECATION")
-        val legacyHost = info.host
-        if (legacyHost != null) candidates.add(legacyHost.hostAddress)
-        return candidates
+        addAddress(info.host)
+        val ipv4 = candidates.filter { parseUsableLanIpv4(it) != null }
+        val rest = candidates.filter { parseUsableLanIpv4(it) == null }
+        return ipv4 + rest
     }
 
     private fun scheduleResolveWake(gen: Long) {

@@ -305,6 +305,9 @@ class LanDiscoveryCoreTest {
         assertNull(parseUsableLanIpv4("192.168.1"))
         assertNull(parseUsableLanIpv4("192.168.01.8"))
         assertNull(parseUsableLanIpv4("192.168.1.256"))
+        assertEquals("192.168.1.2", parseUsableLanIpv4("/192.168.1.2"))
+        assertEquals("192.168.1.2", parseUsableLanIpv4("::ffff:192.168.1.2"))
+        assertEquals("10.0.0.5", parseUsableLanIpv4("::FFFF:10.0.0.5%wlan0"))
     }
 
     @Test
@@ -384,6 +387,18 @@ class LanDiscoveryCoreTest {
                 hasRememberedRows = false,
             )!!.kind,
         )
+        val rememberedResolve = resolveLanDiscoveryNotice(
+            confirmed.copy(
+                rawServiceCallbacks = 2,
+                matchedServiceCallbacks = 2,
+                resolveFailureCount = 1,
+            ),
+            9_000L,
+            hasOnlineRows = false,
+            hasRememberedRows = true,
+        )!!
+        assertEquals(LanNoticeKind.RESOLVE_FAILED, rememberedResolve.kind)
+        assertTrue(rememberedResolve.text.contains("刷新"))
         assertEquals(
             LanNoticeKind.REMEMBERED_ONLY,
             resolveLanDiscoveryNotice(

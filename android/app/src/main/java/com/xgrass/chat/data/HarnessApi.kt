@@ -25,6 +25,7 @@ import okio.Buffer
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.KeyStore
@@ -854,11 +855,7 @@ class HarnessApi(
             if (e is SSLException || e is SSLHandshakeException) {
                 return sslFailure(e.message ?: e.javaClass.simpleName, phase = phase)
             }
-            val detail = when (e) {
-                is SocketTimeoutException -> "连接超时"
-                is UnknownHostException -> "无法解析主机名"
-                else -> e.message ?: e.javaClass.simpleName
-            }
+            val detail = describeNetworkFailure(e)
             return HarnessError(
                 "无法连接到节点：$detail",
                 code = "network_error",
@@ -866,6 +863,27 @@ class HarnessApi(
                 source = ErrorSource.NETWORK,
                 phase = phase,
             )
+        }
+
+        /** Turn OkHttp/Java connect strings like `Failed to connect to /192.168.1.2:6178` into copy. */
+        internal fun describeNetworkFailure(e: IOException): String {
+            if (e is SocketTimeoutException) return "连接超时"
+            if (e is UnknownHostException) return "无法解析主机名"
+            val raw = e.message?.trim().orEmpty()
+            val connect = Regex(
+                """Failed to connect to (?:[^/\s]+)?/\s*(\S+):(\d+)""",
+                RegexOption.IGNORE_CASE,
+            ).find(raw)
+            if (e is ConnectException || connect != null) {
+                val host = connect?.groupValues?.getOrNull(1)
+                val port = connect?.groupValues?.getOrNull(2)
+                return if (!host.isNullOrBlank() && !port.isNullOrBlank()) {
+                    "无法连接 $host:$port（节点未在线或局域网端口已变化）"
+                } else {
+                    "无法连接节点（节点未在线或局域网端口已变化）"
+                }
+            }
+            return raw.ifBlank { e.javaClass.simpleName }
         }
 
         /**

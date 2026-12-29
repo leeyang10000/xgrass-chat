@@ -1,8 +1,9 @@
 //! Optional LAN HTTPS listener + mDNS publisher controlled at runtime.
 //!
 //! The main listener stays on loopback HTTP for the desktop WebView; this
-//! controller owns the separate `0.0.0.0:0` TLS listener used by real phones
-//! on the same Wi-Fi. Enabling/disabling it never interrupts local chat.
+//! controller owns the separate LAN TLS listener (preferred port 3443, else
+//! an ephemeral port) used by real phones on the same Wi-Fi. Enabling or
+//! disabling it never interrupts local chat.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -229,9 +230,7 @@ impl LanController {
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await
             .map_err(|error| format!("load TLS certificate/key: {error}"))?;
-        let std_listener =
-            std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-                .map_err(|error| format!("bind LAN listener failed: {error}"))?;
+        let std_listener = bind_lan_tcp_listener()?;
         std_listener
             .set_nonblocking(true)
             .map_err(|error| format!("configure LAN listener: {error}"))?;
@@ -335,6 +334,19 @@ impl LanController {
     }
 }
 
+/// Phones remember host:port. Prefer a stable LAN HTTPS port so sidecar
+/// restarts keep the same address; fall back to an ephemeral port if 3443 is busy.
+pub const PREFERRED_LAN_HTTPS_PORT: u16 = 3443;
+
+fn bind_lan_tcp_listener() -> Result<std::net::TcpListener, String> {
+    let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    match std::net::TcpListener::bind(SocketAddr::new(unspecified, PREFERRED_LAN_HTTPS_PORT)) {
+        Ok(listener) => Ok(listener),
+        Err(_) => std::net::TcpListener::bind(SocketAddr::new(unspecified, 0))
+            .map_err(|error| format!("bind LAN listener failed: {error}")),
+    }
+}
+
 /// Non-loopback IPv4 addresses currently assigned to this machine.
 pub fn local_lan_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
@@ -361,4 +373,22 @@ pub fn harness_name_for_mdns(store: &HarnessStore) -> String {
         .ok()
         .map(|config| effective_harness_name(config.harness_name.as_deref()))
         .unwrap_or_else(crate::keys::default_harness_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_listener_falls_back_when_preferred_port_is_busy() {
+        let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let hold =
+            std::net::TcpListener::bind(SocketAddr::new(unspecified, PREFERRED_LAN_HTTPS_PORT));
+        let listener = bind_lan_tcp_listener().expect("bind LAN port");
+        let port = listener.local_addr().unwrap().port();
+        assert!(port > 0);
+        if hold.is_ok() {
+            assert_ne!(port, PREFERRED_LAN_HTTPS_PORT);
+        }
+    }
 }

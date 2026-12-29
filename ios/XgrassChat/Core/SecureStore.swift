@@ -52,8 +52,8 @@ struct LanBinding: Codable, Equatable {
         self.host.caseInsensitiveCompare(host) == .orderedSame && self.port == port && self.certPEM == certPEM
     }
     /// Same host + pinned certificate may reuse the key across ports. The LAN
-    /// listener binds `0.0.0.0:0`, so the advertised port changes every harness
-    /// restart and must not force a new API Key.
+    /// listener prefers 3443 but may fall back to an ephemeral port, so a
+    /// restart must not force a new API Key.
     func canReuseKeyOn(host: String, certPEM: String?) -> Bool {
         guard isUsableCredential, !(certPEM ?? "").isEmpty else { return false }
         return self.host.caseInsensitiveCompare(host) == .orderedSame

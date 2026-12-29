@@ -332,6 +332,9 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertNil(LanAddress.parseUsableIpv4("192.168.01.8"))
         XCTAssertNil(LanAddress.parseUsableIpv4("192.168.1.256"))
         XCTAssertNil(LanAddress.parseUsableIpv4("::1"))
+        XCTAssertEqual(LanAddress.parseUsableIpv4("/192.168.1.2"), "192.168.1.2")
+        XCTAssertEqual(LanAddress.parseUsableIpv4("::ffff:192.168.1.2"), "192.168.1.2")
+        XCTAssertEqual(LanAddress.parseUsableIpv4("::FFFF:10.0.0.5%en0"), "10.0.0.5")
     }
 
     func testCancelledTlsChallengeMapsToCertificateError() {
@@ -345,6 +348,13 @@ final class AppsPolicyTests: XCTestCase {
         XCTAssertEqual(untrusted.phase, .tls)
         XCTAssertNotNil(untrusted.certificatePEM)
         XCTAssertEqual(untrusted.message, "节点 TLS 证书不受信任")
+        var info: [String: Any] = [:]
+        info[NSURLErrorFailingURLErrorKey] = URL(string: "https://192.168.1.2:6178/")!
+        let connect = URLError(.cannotConnectToHost, userInfo: info)
+        let mappedConnect = HttpClient.mapError(connect)
+        XCTAssertEqual(mappedConnect.code, "connect_failed")
+        XCTAssertTrue(mappedConnect.message.contains("192.168.1.2:6178"))
+        XCTAssertTrue(mappedConnect.message.contains("端口已变化"))
     }
 
     func testTlsMaterialParsesPemAndFingerprint() {

@@ -288,7 +288,16 @@ final class HttpClient {
         case .timedOut: return XgrassError.node("连接超时", code: "timeout", network: true)
         case .notConnectedToInternet: return XgrassError.node("当前无网络连接", code: "offline", network: true)
         case .cannotFindHost, .dnsLookupFailed: return XgrassError.node("无法解析节点主机名", code: "dns_error", network: true)
-        case .cannotConnectToHost: return XgrassError.node("无法连接到节点", code: "connect_failed", network: true)
+        case .cannotConnectToHost:
+            let hostPort: String? = {
+                guard let url = error.failingURL, let host = url.host, !host.isEmpty else { return nil }
+                if let port = url.port { return "\(host):\(port)" }
+                return host
+            }()
+            if let hostPort {
+                return XgrassError.node("无法连接 \(hostPort)（节点未在线或局域网端口已变化）", code: "connect_failed", network: true)
+            }
+            return XgrassError.node("无法连接到节点（节点未在线或局域网端口已变化）", code: "connect_failed", network: true)
         default: return XgrassError.node(error.localizedDescription, code: "network_error", network: true)
         }
     }

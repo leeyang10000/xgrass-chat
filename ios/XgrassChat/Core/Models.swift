@@ -710,7 +710,16 @@ enum Loopback {
 /// the node certificate does not cover.
 enum LanAddress {
     static func parseUsableIpv4(_ raw: String?) -> String? {
-        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") {
+            trimmed = String(trimmed.drop(while: { $0 == "/" || $0.isWhitespace }))
+        }
+        if let zone = trimmed.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first {
+            trimmed = String(zone)
+        }
+        if trimmed.lowercased().hasPrefix("::ffff:") {
+            trimmed = String(trimmed.dropFirst(7))
+        }
         let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return nil }
         var octets = [Int]()

@@ -110,7 +110,11 @@ sealed interface LanResolveValidation {
 
 /** Accepts only literal IPv4 LAN-usable unicast addresses; never hostnames, loopback or wildcard. */
 fun parseUsableLanIpv4(raw: String?): String? {
-    val trimmed = raw?.trim().orEmpty()
+    var trimmed = raw?.trim().orEmpty()
+    if (trimmed.startsWith("/")) trimmed = trimmed.trimStart('/').trim()
+    trimmed = trimmed.substringBefore('%')
+    val mapped = Regex("^::ffff:([0-9.]+)$", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+    if (mapped != null) trimmed = mapped.groupValues[1]
     val parts = trimmed.split('.')
     if (parts.size != 4) return null
     val octets = IntArray(4)
@@ -454,7 +458,14 @@ fun resolveLanDiscoveryNotice(
         state.matchedServiceCallbacks == 0 ->
             LanDiscoveryNotice(LanNoticeKind.SERVICE_TYPE_MISMATCH, "收到服务但类型不匹配")
         state.resolvePendingCount > 0 -> LanDiscoveryNotice(LanNoticeKind.RESOLVING_NODES, "正在解析节点")
-        state.resolveFailureCount > 0 -> LanDiscoveryNotice(LanNoticeKind.RESOLVE_FAILED, "节点信息解析失败")
+        state.resolveFailureCount > 0 -> LanDiscoveryNotice(
+            LanNoticeKind.RESOLVE_FAILED,
+            if (hasRememberedRows) {
+                "未能刷新当前局域网地址。可点已记住的设备重试；若节点刚重启，请先点刷新。"
+            } else {
+                "节点信息解析失败"
+            },
+        )
         hasRememberedRows -> LanDiscoveryNotice(LanNoticeKind.REMEMBERED_ONLY, "暂无在线设备（保留已记住设备）。")
         else -> LanDiscoveryNotice(LanNoticeKind.EMPTY, "暂无设备")
     }
