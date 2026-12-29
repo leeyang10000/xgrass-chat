@@ -77,6 +77,10 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.codeBlockCollapsed.title"), "代码块默认折叠");
   assert.equal(translate("zh", "markdown.expand"), "取消折叠");
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
+  assert.equal(translate("en", "changes.filterFiles"), "Filter files…");
+  assert.equal(translate("zh", "changes.filterEmpty"), "没有匹配的文件。");
+  assert.equal(translate("en", "changes.filterExtensions"), "File extensions");
+  assert.equal(translate("zh", "changes.filterNoExtension"), "无扩展名");
   assert.equal(translate("zh", "app.loadingOlder"), "正在加载更早对话…");
   assert.equal(translate("zh", "app.turnRail"), "对话轮次");
   assert.equal(

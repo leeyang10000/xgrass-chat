@@ -1,18 +1,35 @@
-import { useEffect, useMemo, useRef } from "react";
-import type { UIEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, UIEvent } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, FolderOpen, X } from "lucide-react";
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  Folder,
+  FolderOpen,
+  ListFilter,
+  Search,
+  X,
+} from "lucide-react";
 import type { WorkspaceChangedFile, WorkspaceDiffHunk } from "../types";
 import { useLocale } from "../lib/locale";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
+import { useDismiss } from "./composer/useDismiss";
 import {
+  CHANGE_NO_EXTENSION,
   cappedDiffRows,
+  changeExtensionCounts,
+  changeTree,
+  expandedChangeFolders,
+  filterChangeTree,
   formatChangeCount,
   MAX_RENDERED_DIFF_LINES,
   resolveWorkspacePath,
   splitRows,
+  type ChangeTreeNode,
 } from "../workspace-changes";
 
 /** Ordered line classes for one unified diff row: add, del, or context. */
@@ -193,37 +210,201 @@ export function FileDiffContent({
   );
 }
 
+function fileStatus(file: WorkspaceChangedFile): "add" | "del" | "edit" {
+  const created = file.diff?.before === false;
+  const deleted = file.diff?.after === false;
+  if (created && !deleted) return "add";
+  if (deleted && !created) return "del";
+  if ((file.added || 0) > 0 && (file.deleted || 0) === 0) return "add";
+  if ((file.deleted || 0) > 0 && (file.added || 0) === 0) return "del";
+  return "edit";
+}
+
+function ChangeTreeRows({
+  nodes,
+  depth,
+  selectedPath,
+  openFolders,
+  onToggleFolder,
+  onSelect,
+}: {
+  nodes: readonly ChangeTreeNode[];
+  depth: number;
+  selectedPath: string;
+  openFolders: ReadonlySet<string>;
+  onToggleFolder: (path: string) => void;
+  onSelect: (file: WorkspaceChangedFile) => void;
+}) {
+  return (
+    <>
+      {nodes.map((node) => {
+        if (node.kind === "folder") {
+          const open = openFolders.has(node.path);
+          return (
+            <li key={`dir:${node.path}`}>
+              <button
+                type="button"
+                className="file-diff-tree-row"
+                style={{ paddingLeft: 8 + depth * 12 }}
+                aria-expanded={open}
+                onClick={() => onToggleFolder(node.path)}
+              >
+                <ChevronRight
+                  className={`file-diff-tree-chevron${open ? " is-open" : ""}`}
+                  size={12}
+                  strokeWidth={2}
+                  aria-hidden="true"
+                />
+                <Folder
+                  className="file-diff-tree-folder"
+                  size={14}
+                  strokeWidth={1.7}
+                  aria-hidden="true"
+                />
+                <span className="file-diff-tree-name">{node.name}</span>
+              </button>
+              {open ? (
+                <ul className="file-diff-tree-list">
+                  <ChangeTreeRows
+                    nodes={node.children}
+                    depth={depth + 1}
+                    selectedPath={selectedPath}
+                    openFolders={openFolders}
+                    onToggleFolder={onToggleFolder}
+                    onSelect={onSelect}
+                  />
+                </ul>
+              ) : null}
+            </li>
+          );
+        }
+        const selected = node.path === selectedPath;
+        const status = fileStatus(node.file);
+        return (
+          <li key={node.path}>
+            <button
+              type="button"
+              className="file-diff-tree-row"
+              data-selected={selected || undefined}
+              data-status={status}
+              style={{ paddingLeft: 8 + depth * 12 }}
+              aria-current={selected ? "true" : undefined}
+              onClick={() => onSelect(node.file)}
+            >
+              <span className="file-diff-tree-spacer" aria-hidden="true" />
+              <FileCode2
+                className="file-diff-tree-file"
+                size={14}
+                strokeWidth={1.7}
+                aria-hidden="true"
+              />
+              <span className="file-diff-tree-name">{node.name}</span>
+            </button>
+          </li>
+        );
+      })}
+    </>
+  );
+}
+
 /**
- * Full-diff overlay for one changed file. The comparison text is embedded in
- * the summary, so this works for live events and reloaded history without
- * another host round trip.
+ * Full-diff overlay for one turn's changed files. The comparison text is
+ * embedded in the summary, so this works for live events and reloaded
+ * history without another host round trip. A left tree lists every file
+ * in the set; search filters that tree without another host round trip.
  */
 export function FileDiff({
   file,
+  files,
   cwd,
   onClose,
 }: {
   file: WorkspaceChangedFile;
+  files?: readonly WorkspaceChangedFile[];
   cwd?: string;
   onClose: () => void;
 }) {
   const { t } = useLocale();
-  const absolutePath = resolveWorkspacePath(cwd || "", file.path);
+  const set = useMemo(
+    () => (files && files.length > 0 ? files : [file]),
+    [file, files],
+  );
+  const [selectedPath, setSelectedPath] = useState(file.display);
+  const selected =
+    set.find((entry) => entry.display === selectedPath) ?? set[0] ?? file;
+  const [query, setQuery] = useState("");
+  const extensions = useMemo(() => changeExtensionCounts(set), [set]);
+  const allExts = useMemo(() => new Set(extensions.map((row) => row.ext)), [extensions]);
+  const [hiddenExts, setHiddenExts] = useState<Set<string>>(() => new Set());
+  const enabledExts = useMemo(() => {
+    const next = new Set<string>();
+    for (const ext of allExts) {
+      if (!hiddenExts.has(ext)) next.add(ext);
+    }
+    return next;
+  }, [allExts, hiddenExts]);
+  const filteringExts = hiddenExts.size > 0;
+  const tree = useMemo(() => changeTree(set), [set]);
+  const visible = useMemo(
+    () =>
+      filterChangeTree(tree, {
+        query,
+        extensions: filteringExts ? enabledExts : undefined,
+      }),
+    [enabledExts, filteringExts, query, tree],
+  );
+  const [openFolders, setOpenFolders] = useState<Set<string>>(
+    () => new Set(expandedChangeFolders(tree)),
+  );
+  const [filterOpen, setFilterOpen] = useState(false);
+  const searching = query.trim().length > 0 || filteringExts;
+  const shown = searching ? visible : tree;
+  const folders = searching ? expandedChangeFolders(visible) : [...openFolders];
+  const folderSet = new Set(folders);
+  const absolutePath = resolveWorkspacePath(cwd || "", selected.path);
   const { copied, onCopy } = useClipboardCopy(absolutePath);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const filterMenuRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const closeFilter = useCallback(() => setFilterOpen(false), []);
+  const filterOpenRef = useRef(filterOpen);
+  filterOpenRef.current = filterOpen;
+  useDismiss(filterOpen, filterMenuRef, closeFilter);
+
+  useEffect(() => {
+    if (set.some((entry) => entry.display === selectedPath)) return;
+    setSelectedPath((set[0] ?? file).display);
+  }, [file, selectedPath, set]);
+
+  useEffect(() => {
+    if (searching) return;
+    setOpenFolders((current) => {
+      const next = new Set(current);
+      let changed = false;
+      for (const path of expandedChangeFolders(tree)) {
+        if (next.has(path)) continue;
+        next.add(path);
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [searching, tree]);
 
   useEffect(() => {
     restoreRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onCloseRef.current();
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      if (filterOpenRef.current) {
+        setFilterOpen(false);
+        return;
       }
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
@@ -252,67 +433,177 @@ export function FileDiff({
         className="attachment-preview-card file-diff-card"
         role="dialog"
         aria-modal="true"
-        aria-label={file.display}
+        aria-label={selected.display}
       >
-        <header className="attachment-preview-head file-diff-head">
-          <span className="attachment-preview-title file-diff-title" title={file.display}>
-            {file.display}
-          </span>
-          <span className="file-diff-counts">
-            {file.binary ? (
-              <span className="changed-muted">{t("changes.binary")}</span>
-            ) : file.oversized ? (
-              <span className="changed-muted">{t("changes.oversized")}</span>
+        <div className="file-diff-shell">
+          <aside className="file-diff-nav" aria-label={t("changes.fileTree")}>
+            <div className="file-diff-filter-row">
+              <label className="file-diff-filter">
+                <Search size={14} strokeWidth={1.8} aria-hidden="true" />
+                <input
+                  ref={filterRef}
+                  type="search"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder={t("changes.filterFiles")}
+                  aria-label={t("changes.filterFilesAria")}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onKeyDown={(event: ReactKeyboardEvent<HTMLInputElement>) => {
+                    if (event.key === "Escape" && query) {
+                      event.stopPropagation();
+                      setQuery("");
+                    }
+                  }}
+                />
+              </label>
+              <div className="file-diff-filter-menu-wrap" ref={filterMenuRef}>
+                <button
+                  type="button"
+                  className="file-diff-filter-btn"
+                  data-active={filterOpen || filteringExts || undefined}
+                  aria-label={t("changes.filterMenu")}
+                  title={t("changes.filterMenu")}
+                  aria-haspopup="menu"
+                  aria-expanded={filterOpen}
+                  onClick={() => setFilterOpen((value) => !value)}
+                >
+                  <ListFilter size={14} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+                {filterOpen ? (
+                  <div
+                    className="file-diff-filter-menu"
+                    role="menu"
+                    aria-label={t("changes.filterMenu")}
+                  >
+                    <div className="file-diff-filter-menu-head">
+                      {t("changes.filterExtensions")}
+                    </div>
+                    {extensions.map((row) => {
+                      const checked = !hiddenExts.has(row.ext);
+                      const label =
+                        row.ext === CHANGE_NO_EXTENSION
+                          ? t("changes.filterNoExtension")
+                          : row.ext;
+                      return (
+                        <button
+                          key={row.ext}
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={checked}
+                          className="file-diff-filter-option"
+                          onClick={() => {
+                            setHiddenExts((current) => {
+                              const next = new Set(current);
+                              if (next.has(row.ext)) next.delete(row.ext);
+                              else next.add(row.ext);
+                              return next;
+                            });
+                          }}
+                        >
+                          <span
+                            className="file-diff-filter-check"
+                            data-checked={checked || undefined}
+                            aria-hidden="true"
+                          >
+                            {checked ? (
+                              <Check size={12} strokeWidth={2.4} />
+                            ) : null}
+                          </span>
+                          <span className="file-diff-filter-ext">{label}</span>
+                          <span className="file-diff-filter-count">{row.count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            {shown.length === 0 ? (
+              <div className="file-diff-tree-empty">{t("changes.filterEmpty")}</div>
             ) : (
-              <>
-                <span className="changed-added">
-                  {t("changes.added", { count: formatChangeCount(file.added) })}
-                </span>
-                <span className="changed-deleted">
-                  {t("changes.deleted", { count: formatChangeCount(file.deleted) })}
-                </span>
-              </>
+              <ul className="file-diff-tree-list file-diff-tree-root">
+                <ChangeTreeRows
+                  nodes={shown}
+                  depth={0}
+                  selectedPath={selected.display}
+                  openFolders={folderSet}
+                  onToggleFolder={(path) => {
+                    if (searching) return;
+                    setOpenFolders((current) => {
+                      const next = new Set(current);
+                      if (next.has(path)) next.delete(path);
+                      else next.add(path);
+                      return next;
+                    });
+                  }}
+                  onSelect={(entry) => setSelectedPath(entry.display)}
+                />
+              </ul>
             )}
-          </span>
-          {transport.capabilities().revealLocalPath ? (
-            <button
-              type="button"
-              className="attachment-preview-action file-diff-action"
-              aria-label={t("changes.reveal")}
-              title={t("changes.reveal")}
-              onClick={() => {
-                void transport.revealPath(absolutePath).catch(() => {});
-              }}
-            >
-              <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="attachment-preview-action file-diff-action"
-            aria-label={copied ? t("common.copied") : t("changes.copyPath")}
-            title={copied ? t("common.copied") : t("changes.copyPath")}
-            onClick={onCopy}
-          >
-            {copied ? (
-              <Check size={14} strokeWidth={1.9} aria-hidden="true" />
-            ) : (
-              <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
-            )}
-          </button>
-          <button
-            ref={closeRef}
-            type="button"
-            className="attachment-preview-close"
-            aria-label={t("changes.closeDiff")}
-            title={t("common.close")}
-            onClick={onClose}
-          >
-            <X size={15} strokeWidth={1.9} aria-hidden="true" />
-          </button>
-        </header>
-        <div className="file-diff-body">
-          <FileDiffContent file={file} split />
+          </aside>
+          <div className="file-diff-main">
+            <header className="attachment-preview-head file-diff-head">
+              <span className="attachment-preview-title file-diff-title" title={selected.display}>
+                {selected.display}
+              </span>
+              <span className="file-diff-counts">
+                {selected.binary ? (
+                  <span className="changed-muted">{t("changes.binary")}</span>
+                ) : selected.oversized ? (
+                  <span className="changed-muted">{t("changes.oversized")}</span>
+                ) : (
+                  <>
+                    <span className="changed-added">
+                      {t("changes.added", { count: formatChangeCount(selected.added) })}
+                    </span>
+                    <span className="changed-deleted">
+                      {t("changes.deleted", { count: formatChangeCount(selected.deleted) })}
+                    </span>
+                  </>
+                )}
+              </span>
+              {transport.capabilities().revealLocalPath ? (
+                <button
+                  type="button"
+                  className="attachment-preview-action file-diff-action"
+                  aria-label={t("changes.reveal")}
+                  title={t("changes.reveal")}
+                  onClick={() => {
+                    void transport.revealPath(absolutePath).catch(() => {});
+                  }}
+                >
+                  <FolderOpen size={14} strokeWidth={1.8} aria-hidden="true" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="attachment-preview-action file-diff-action"
+                aria-label={copied ? t("common.copied") : t("changes.copyPath")}
+                title={copied ? t("common.copied") : t("changes.copyPath")}
+                onClick={onCopy}
+              >
+                {copied ? (
+                  <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+                ) : (
+                  <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+                )}
+              </button>
+              <button
+                ref={closeRef}
+                type="button"
+                className="attachment-preview-close"
+                aria-label={t("changes.closeDiff")}
+                title={t("common.close")}
+                onClick={onClose}
+              >
+                <X size={15} strokeWidth={1.9} aria-hidden="true" />
+              </button>
+            </header>
+            <div className="file-diff-body">
+              <FileDiffContent file={selected} split />
+            </div>
+          </div>
         </div>
       </div>
     </div>,

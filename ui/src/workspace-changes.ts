@@ -154,3 +154,138 @@ export function cappedDiffRows(hunks: readonly WorkspaceDiffHunk[]): {
   }
   return { hunks: kept, truncated };
 }
+
+/** One file in the compare-dialog tree, with its original index. */
+export interface ChangeTreeFile {
+  kind: "file";
+  name: string;
+  path: string;
+  file: WorkspaceChangedFile;
+}
+
+/** One folder in the compare-dialog tree. Nested dirs keep a slash-joined path. */
+export interface ChangeTreeFolder {
+  kind: "folder";
+  name: string;
+  path: string;
+  children: ChangeTreeNode[];
+}
+
+export type ChangeTreeNode = ChangeTreeFolder | ChangeTreeFile;
+
+function compareTreeNames(left: string, right: string): number {
+  return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+}
+
+function folderChild(parent: ChangeTreeFolder, name: string): ChangeTreeFolder {
+  const existing = parent.children.find(
+    (child): child is ChangeTreeFolder => child.kind === "folder" && child.name === name,
+  );
+  if (existing) return existing;
+  const folder: ChangeTreeFolder = {
+    kind: "folder",
+    name,
+    path: parent.path ? `${parent.path}/${name}` : name,
+    children: [],
+  };
+  parent.children.push(folder);
+  return folder;
+}
+
+/** Nested folders and files from slash-separated display paths. */
+export function changeTree(files: readonly WorkspaceChangedFile[]): ChangeTreeNode[] {
+  const root: ChangeTreeFolder = { kind: "folder", name: "", path: "", children: [] };
+  for (const file of files) {
+    const parts = file.display.split("/").filter(Boolean);
+    if (parts.length === 0) continue;
+    let folder = root;
+    for (const name of parts.slice(0, -1)) {
+      folder = folderChild(folder, name);
+    }
+    folder.children.push({
+      kind: "file",
+      name: parts[parts.length - 1] as string,
+      path: file.display,
+      file,
+    });
+  }
+  const sortNode = (node: ChangeTreeNode) => {
+    if (node.kind !== "folder") return;
+    node.children.sort((left, right) => {
+      if (left.kind !== right.kind) return left.kind === "folder" ? -1 : 1;
+      return compareTreeNames(left.name, right.name);
+    });
+    node.children.forEach(sortNode);
+  };
+  sortNode(root);
+  return root.children;
+}
+
+/** Extension key used by the compare-dialog filter; files without a suffix are `(none)`. */
+export const CHANGE_NO_EXTENSION = "(none)";
+
+/** Lowercase `.ext` from a display path, or `(none)` when there is no suffix. */
+export function changeFileExtension(path: string): string {
+  const name = path.split("/").pop() ?? path;
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return CHANGE_NO_EXTENSION;
+  return `.${name.slice(dot + 1).toLowerCase()}`;
+}
+
+/** Count files per extension, sorted by count then name. */
+export function changeExtensionCounts(
+  files: readonly WorkspaceChangedFile[],
+): Array<{ ext: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const ext = changeFileExtension(file.display);
+    counts.set(ext, (counts.get(ext) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([ext, count]) => ({ ext, count }))
+    .sort((left, right) => right.count - left.count || compareTreeNames(left.ext, right.ext));
+}
+
+export interface ChangeTreeFilter {
+  query?: string;
+  /** When set, only these extensions stay visible. An empty set hides every file. */
+  extensions?: ReadonlySet<string>;
+}
+
+/** Keep folders that still have a matching file after search and extension filters. */
+export function filterChangeTree(
+  nodes: readonly ChangeTreeNode[],
+  queryOrFilter: string | ChangeTreeFilter,
+): ChangeTreeNode[] {
+  const filter: ChangeTreeFilter =
+    typeof queryOrFilter === "string" ? { query: queryOrFilter } : queryOrFilter;
+  const needle = (filter.query ?? "").trim().toLowerCase();
+  const extensions = filter.extensions;
+  const visit = (node: ChangeTreeNode): ChangeTreeNode | null => {
+    if (node.kind === "file") {
+      if (needle && !node.path.toLowerCase().includes(needle)) return null;
+      if (extensions && !extensions.has(changeFileExtension(node.path))) return null;
+      return node;
+    }
+    const children = node.children
+      .map(visit)
+      .filter((child): child is ChangeTreeNode => child !== null);
+    if (children.length === 0) return null;
+    return { ...node, children };
+  };
+  return nodes
+    .map(visit)
+    .filter((node): node is ChangeTreeNode => node !== null);
+}
+
+/** Folder paths that should start expanded so every remaining file is visible. */
+export function expandedChangeFolders(nodes: readonly ChangeTreeNode[]): string[] {
+  const open: string[] = [];
+  const walk = (node: ChangeTreeNode) => {
+    if (node.kind !== "folder") return;
+    open.push(node.path);
+    node.children.forEach(walk);
+  };
+  nodes.forEach(walk);
+  return open;
+}

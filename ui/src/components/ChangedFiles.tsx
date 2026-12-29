@@ -247,6 +247,7 @@ export function ChangedFiles({
       {openFile ? (
         <FileDiff
           file={openFile}
+          files={files}
           cwd={changes.cwd}
           onClose={() => setOpenFile(null)}
         />
