@@ -783,7 +783,6 @@ export function RunningStatus({
   const title = liveGroupTitle(steps, t);
   return (
     <div className="running-status">
-      <span className="running-divider" aria-hidden="true" />
       <div className="running-status-head">
         <span className="running-glyph" aria-hidden="true" />
         <span className="running-status-title">

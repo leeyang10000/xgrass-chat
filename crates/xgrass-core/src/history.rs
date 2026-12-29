@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::events::UserAttachment as AttachmentRef;
 use crate::schedule::ScheduleRecord;
 use xgrass_app::AppMessageRecord;
-use xgrass_harness::llm::{ContentBlock, Message};
+use xgrass_harness::llm::{ContentBlock, Message, MessageSource};
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -430,26 +430,60 @@ fn is_checkpoint(event: &xgrass_harness::session::SessionEvent) -> bool {
             == Some("compact-checkpoint")
 }
 
-/// Split the raw log into conversation rounds. A new round starts at each
-/// human prompt; everything after it (assistant replies, tool results, job
-/// notices) belongs to that round until the next prompt. Compaction
-/// checkpoints are skipped so a page is real chat, never a summary plus a
-/// reconstructed span.
+fn compact_item(
+    timestamp: i64,
+    content: &[ContentBlock],
+    source: &MessageSource,
+) -> Option<TranscriptItem> {
+    if source.kind != "compact-checkpoint" {
+        return None;
+    }
+    let text = content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(TranscriptItem::Compact {
+        timestamp,
+        count: source
+            .extra
+            .get("compactedCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize,
+        summary: xgrass_harness::compaction::summary_body(&text).unwrap_or(text),
+    })
+}
+
 fn is_surface_replacement(event: &xgrass_harness::session::SessionEvent) -> bool {
     event.surface_op.as_ref().is_some_and(|op| {
         op.get("op").and_then(Value::as_str) == Some("replace") || op.as_str() == Some("replace")
     })
 }
 
+/// Split the raw log into conversation rounds. A new round starts at each
+/// human prompt; everything after it (assistant replies, tool results, job
+/// notices, compaction checkpoints) belongs to that round until the next
+/// prompt. Compaction prune replacements are skipped so original tool
+/// results stay visible; the checkpoint row itself stays in the transcript.
 fn conversation_rounds(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Round> {
     let mut rounds: Vec<Round> = Vec::new();
     // Display events before the first human prompt (usually a job notice)
     // stay with the first round instead of becoming an unpaged orphan.
     let mut leading: Vec<u64> = Vec::new();
     for event in events {
-        // Original-history pages skip checkpoints and compaction/prune
-        // replacement copies; the original tool results stay visible.
-        if !is_display_event(event) || is_checkpoint(event) || is_surface_replacement(event) {
+        // Checkpoints use SurfaceOp::Replace, but they are the fold row the
+        // chat should keep. Attach them to the preceding round (or leading).
+        if is_checkpoint(event) {
+            if let Some(round) = rounds.last_mut() {
+                round.surface.push(event.seq);
+            } else {
+                leading.push(event.seq);
+            }
+            continue;
+        }
+        // Original-history pages skip compaction/prune replacement copies;
+        // the original tool results stay visible.
+        if !is_display_event(event) || is_surface_replacement(event) {
             continue;
         }
         if is_human_user(event) {
@@ -799,6 +833,10 @@ fn transcript_outline(
                 else {
                     continue;
                 };
+                if let Some(item) = compact_item(event.time, &content, &source) {
+                    items.push(item);
+                    continue;
+                }
                 if source.kind != "user" {
                     continue;
                 }
@@ -1124,21 +1162,8 @@ fn transcript_items(
                 else {
                     continue;
                 };
-                if source.kind == "compact-checkpoint" {
-                    let text = content
-                        .iter()
-                        .filter_map(ContentBlock::as_text)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    items.push(TranscriptItem::Compact {
-                        timestamp: event.time,
-                        count: source
-                            .extra
-                            .get("compactedCount")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize,
-                        summary: xgrass_harness::compaction::summary_body(&text).unwrap_or(text),
-                    });
+                if let Some(item) = compact_item(event.time, content, source) {
+                    items.push(item);
                     continue;
                 }
                 if source.kind != "user" {
@@ -2693,12 +2718,12 @@ mod tests {
     }
 
     #[test]
-    fn history_boot_pages_ten_rounds_and_skips_checkpoints() {
+    fn history_boot_pages_ten_rounds_and_keeps_checkpoints() {
         let mut events = Vec::new();
         push_round(&mut events, 0);
         push_round(&mut events, 1);
         // A checkpoint in the middle of a long session must not define a page
-        // cut and must not show up as a summary row.
+        // cut; it rides with the preceding round and stays visible there.
         push_checkpoint(&mut events, 1, 5, 6);
         for index in 2..12 {
             push_round(&mut events, index);
@@ -2726,13 +2751,38 @@ mod tests {
         assert_eq!(older["hasMore"], false);
         assert_eq!(older["beforeSeq"], 0);
         let messages = older["messages"].as_array().unwrap();
-        assert_eq!(messages.len(), 4);
+        assert_eq!(messages.len(), 5);
         assert_eq!(messages[0]["text"], "prompt 0");
         assert_eq!(messages[1]["text"], "reply 0");
         // The tool result rides along with the assistant of the same round.
         assert_eq!(messages[1]["tools"][0]["content"], "result 0");
         assert_eq!(messages[2]["text"], "prompt 1");
         assert_eq!(messages[3]["text"], "reply 1");
+        assert_eq!(messages[4]["role"], "compact");
+        assert_eq!(messages[4]["count"], 6);
+        assert_eq!(messages[4]["summary"], "summary");
+    }
+
+    #[test]
+    fn a_recent_compaction_stays_on_the_latest_history_page() {
+        let mut events = Vec::new();
+        push_round(&mut events, 0);
+        push_checkpoint(&mut events, 0, 2, 3);
+        events.push(event(
+            events.len() as u64,
+            "user/message",
+            serde_json::to_value(Message::user("after compact")).unwrap(),
+        ));
+        let latest = build_latest(&events, &[]);
+        assert_eq!(roles(&latest), vec!["user", "assistant", "compact", "user"]);
+        let compact = &latest["messages"][2];
+        assert_eq!(compact["count"], 3);
+        assert_eq!(compact["summary"], "summary");
+        assert_eq!(latest["messages"][3]["text"], "after compact");
+        let (outline, _) = build_task_preview(&events);
+        assert_eq!(outline[2]["role"], "compact");
+        assert_eq!(outline[2]["count"], 3);
+        assert_eq!(outline[2]["summary"], "summary");
     }
 
     #[test]
@@ -3204,7 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_history_skips_checkpoints_and_prune_replacements_and_keeps_originals() {
+    fn raw_history_keeps_checkpoints_and_skips_prune_replacements() {
         let mut events = Vec::new();
         events.push(event(
             0,
@@ -3243,6 +3293,12 @@ mod tests {
         assert!(texts.iter().any(|text| text == "question"));
         assert!(texts.iter().any(|text| text == "tail"));
         assert!(!texts.iter().any(|text| text == "summary"));
+        let compact = messages
+            .iter()
+            .find(|item| item["role"] == "compact")
+            .expect("compaction fold");
+        assert_eq!(compact["count"], 2);
+        assert_eq!(compact["summary"], "summary");
         let tools = messages
             .iter()
             .flat_map(|item| {

@@ -65,7 +65,7 @@ export const zh = {
   "history.refreshFailed": "刷新对话失败（已保留当前内容）：{message}",
   "history.retry": "重试",
 
-  "running.status": "{title}，用时 {duration} ···",
+  "running.status": "{title} {duration} ···",
 
   "duration.seconds": "{seconds}秒",
   "duration.minutes": "{minutes}分",
@@ -85,7 +85,7 @@ export const zh = {
   "counts.tools.other": "{count} 个工具",
 
   "run.done": "已完成",
-  "run.doneWithDuration": "已完成，用时 ",
+  "run.doneWithDuration": "已完成 ",
   "run.aborted": "已停止",
   "run.paused": "已暂停",
   "run.failed": "处理失败",

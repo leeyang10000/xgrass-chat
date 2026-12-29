@@ -1878,7 +1878,7 @@ impl ChatService {
         let cwd = runtime.config.workdir.to_string_lossy().into_owned();
         // Read-only replay: history must not compete with the turn's write
         // lease on Windows. Paging walks the raw log, so no replay surface is
-        // needed: compaction checkpoints are skipped when rounds are built.
+        // needed. Compaction checkpoints stay with their preceding round.
         let events = match read_session_events(&store, Some(&cwd), &id) {
             Ok((_header, events)) => events,
             Err(_) => {

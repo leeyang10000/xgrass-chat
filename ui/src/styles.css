@@ -2568,25 +2568,33 @@ html.dialog-open .topbar {
   margin-top: 16px;
 }
 
-/* The settled Turn's fold: one 33px row with a hairline under it. The reply
-   below it stays visible when the process folds. */
+/* The settled Turn's fold: shrink-wrap status, counts and chevron. The reply
+   stays below; no full-width hairline row. */
 .turn-process {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  width: 100%;
+  gap: 6px;
+  width: auto;
+  max-width: 100%;
   min-width: 0;
-  height: 33px;
-  padding: 0 0 8px;
+  min-height: 24px;
+  margin-bottom: 6px;
+  padding: 0;
   border: 0;
-  border-bottom: 0.5px solid var(--border);
   background: none;
   color: var(--tertiary);
   font-size: 14px;
+  line-height: 24px;
   text-align: left;
   cursor: pointer;
   transition: color 100ms ease;
   user-select: none;
+}
+
+.turn-process:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: var(--radius-sm);
 }
 
 .turn-process:hover {
@@ -2617,14 +2625,12 @@ html.dialog-open .topbar {
 }
 
 .turn-process-label .duration-number {
-  font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
 
 .turn-process .turn-process-chevron {
   flex: none;
   display: inline-flex;
-  margin-left: 4px;
   color: inherit;
   transition: transform 100ms ease;
 }
@@ -3150,13 +3156,12 @@ html.dialog-open .topbar {
 /* -------------------------------------------------------------- running */
 
 .running-status {
-  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
   min-height: 28px;
-  margin-top: 16px;
+  margin-top: 8px;
   color: var(--deep-dive);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -3172,15 +3177,6 @@ html.dialog-open .topbar {
 
 .running-status-title {
   min-width: 0;
-}
-
-.running-status .running-divider {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -4px;
-  height: 0.5px;
-  background: color-mix(in srgb, var(--border-strong) 82%, transparent);
 }
 
 /* Process counts trailing the status line: one step smaller and muted. */
@@ -3203,8 +3199,6 @@ html.dialog-open .topbar {
 
 .turn-process .process-counts {
   flex: 0 1 auto;
-  margin-left: 8px;
-  margin-right: auto;
 }
 
 .running-status[hidden] {
