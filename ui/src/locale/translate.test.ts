@@ -121,6 +121,8 @@ test("new interface keys reach both dictionaries", () => {
     translate("en", "composer.compactFailed"),
     "Compaction could not finish. Try again later.",
   );
+  assert.equal(translate("zh", "usage.provider"), "提供方");
+  assert.equal(translate("en", "usage.model"), "Model");
   assert.equal(translate("zh", "tasklist.showSidebar"), "显示任务列表");
   assert.equal(translate("en", "tasklist.hideSidebar"), "Hide task list");
   assert.equal(translate("zh", "tasklist.empty"), "暂无任务");

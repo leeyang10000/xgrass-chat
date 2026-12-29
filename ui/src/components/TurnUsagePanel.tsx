@@ -101,9 +101,8 @@ export function TurnUsagePanel({
   const cacheRead = metrics.cacheReadTokens;
   const output = Math.max(0, Math.round(metrics.outputTokens));
   const cacheHit = formatCacheHitPercent(cacheRead ?? 0, billedInput) ?? "0";
-  const route = [metrics.provider, metrics.model]
-    .filter((value): value is string => Boolean(value && value.trim()))
-    .join(" / ");
+  const provider = metrics.provider?.trim() || "";
+  const model = metrics.model?.trim() || "";
   const decodeMs = metrics.decodeMs;
   const totalMs =
     typeof durationMs === "number" && durationMs > 0 ? durationMs : null;
@@ -151,10 +150,16 @@ export function TurnUsagePanel({
               </div>
               <div className={css.rule} aria-hidden="true" />
               <dl className={css.details}>
-                {route ? (
+                {provider ? (
                   <>
-                    <dt>{t("usage.providerModel")}</dt>
-                    <dd className={css.route}>{route}</dd>
+                    <dt>{t("usage.provider")}</dt>
+                    <dd className={css.route}>{provider}</dd>
+                  </>
+                ) : null}
+                {model ? (
+                  <>
+                    <dt>{t("usage.model")}</dt>
+                    <dd className={css.route}>{model}</dd>
                   </>
                 ) : null}
                 <dt>{t("usage.cacheHit")}</dt>

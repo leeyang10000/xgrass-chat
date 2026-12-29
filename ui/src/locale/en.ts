@@ -100,7 +100,8 @@ export const en: Record<LocaleKey, string> = {
 
   "usage.chip": "Usage {total} tok",
   "usage.title": "Turn usage",
-  "usage.providerModel": "Provider / model",
+  "usage.provider": "Provider",
+  "usage.model": "Model",
   "usage.cacheHit": "Cache hit",
   "usage.uncachedInput": "Uncached input",
   "usage.cacheRead": "Cache read",

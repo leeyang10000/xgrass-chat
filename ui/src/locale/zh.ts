@@ -96,7 +96,8 @@ export const zh = {
 
   "usage.chip": "用量 {total} tok",
   "usage.title": "本轮用量",
-  "usage.providerModel": "提供方 / 模型",
+  "usage.provider": "提供方",
+  "usage.model": "模型",
   "usage.cacheHit": "缓存命中",
   "usage.uncachedInput": "未缓存输入",
   "usage.cacheRead": "缓存读取",
