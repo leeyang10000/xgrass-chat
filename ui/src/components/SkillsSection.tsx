@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { isAppSourcedSkill, isBuiltinSkill } from "../apps";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
-import { transport } from "../transport";
+import { fileToBase64, transport } from "../transport";
 import type { Meta, SkillInfo } from "../types";
+
+function isMarkdownSkillFile(file: File): boolean {
+  const name = file.name.toLowerCase();
+  return (
+    name.endsWith(".md") ||
+    name.endsWith(".markdown") ||
+    file.type === "text/markdown" ||
+    file.type === "text/x-markdown"
+  );
+}
 
 /** `…/abc/SKILL.md` becomes `abc`, the row label for an unreadable skill. */
 function skillFolderName(filePath: string): string {
@@ -15,12 +26,15 @@ function skillFolderName(filePath: string): string {
   return last;
 }
 
-/** Skills settings pane: list, create, toggle and open the skills folder. */
+/** Skills settings pane: list, import, toggle and open the skills folder. */
 export function SkillsSection() {
   const { t } = useLocale();
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [skillName, setSkillName] = useState("");
   const [skillBusy, setSkillBusy] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importSource, setImportSource] = useState("");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const filePicker = useRef<HTMLInputElement>(null);
   const lastLoadError = useRef("");
 
   const refresh = useCallback(async () => {
@@ -45,20 +59,46 @@ export function SkillsSection() {
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
 
-  const createSkill = async () => {
+  const closeImport = () => {
     if (skillBusy) return;
-    const name = skillName.trim();
-    if (!name) {
-      toast.error(t("agent.skillNameRequired"));
+    setImportOpen(false);
+    setImportSource("");
+    setImportFile(null);
+  };
+
+  const importSkills = async () => {
+    if (skillBusy) return;
+    const source = importSource.trim();
+    if (!importFile && !source) {
+      toast.error(t("agent.skillImportNeedSource"));
       return;
     }
     setSkillBusy(true);
     try {
-      const next = await transport.createSkill(name);
-      setMeta(next);
-      setSkillName("");
-    } catch (createError) {
-      toast.error(errorText(createError));
+      const result = await transport.importSkills(
+        importFile
+          ? isMarkdownSkillFile(importFile)
+            ? {
+                markdown: await importFile.text(),
+                fileName: importFile.name,
+              }
+            : {
+                data: await fileToBase64(importFile),
+                fileName: importFile.name,
+              }
+          : { source },
+      );
+      setMeta(result.meta);
+      toast.success(
+        result.skipped.length > 0
+          ? `${t("agent.skillImportSuccess", { count: result.imported.length })} · ${t("agent.skillImportSkipped", { names: result.skipped.join(", ") })}`
+          : t("agent.skillImportSuccess", { count: result.imported.length }),
+      );
+      setImportOpen(false);
+      setImportSource("");
+      setImportFile(null);
+    } catch (importError) {
+      toast.error(errorText(importError));
     } finally {
       setSkillBusy(false);
     }
@@ -94,26 +134,13 @@ export function SkillsSection() {
         <h3 className="settings-section-title">{t("agent.skills")}</h3>
         <p className="settings-hint">{t("agent.skillsHint")}</p>
         <div className="settings-inline settings-skills-toolbar">
-          <input
-            value={skillName}
-            placeholder={t("agent.skillNewPlaceholder")}
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => setSkillName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                void createSkill();
-              }
-            }}
-          />
           <button
             type="button"
             className="settings-save"
             disabled={skillBusy}
-            onClick={() => void createSkill()}
+            onClick={() => setImportOpen(true)}
           >
-            {skillBusy ? t("agent.skillCreating") : t("agent.skillCreate")}
+            {t("agent.skillImport")}
           </button>
           {transport.capabilities().openLocalPath ? (
             <button
@@ -219,6 +246,96 @@ export function SkillsSection() {
           )}
         </div>
       </section>
+
+      {importOpen
+        ? createPortal(
+            <div
+              className="dialog-overlay settings-confirm-overlay"
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) closeImport();
+              }}
+            >
+              <div
+                className="dialog-card settings-confirm-card settings-skill-import-card"
+                role="dialog"
+                aria-modal="true"
+                aria-label={t("agent.skillImportTitle")}
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <div className="settings-skill-import-title">
+                  {t("agent.skillImportTitle")}
+                </div>
+                <p className="settings-confirm-text">{t("agent.skillImportHint")}</p>
+                <input
+                  ref={filePicker}
+                  type="file"
+                  accept=".zip,.md,.markdown,application/zip,text/markdown,text/x-markdown"
+                  hidden
+                  onChange={(event) => {
+                    setImportFile(event.target.files?.[0] ?? null);
+                    event.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="settings-skill-import-zip"
+                  disabled={skillBusy}
+                  onClick={() => filePicker.current?.click()}
+                >
+                  {importFile
+                    ? t("agent.skillImportZipChosen", { name: importFile.name })
+                    : t("agent.skillImportZip")}
+                </button>
+                {importFile ? (
+                  <button
+                    type="button"
+                    className="settings-mini"
+                    disabled={skillBusy}
+                    onClick={() => setImportFile(null)}
+                  >
+                    {t("agent.skillImportClearZip")}
+                  </button>
+                ) : null}
+                <label className="settings-skill-import-label">
+                  {t("agent.skillImportCommand")}
+                  <textarea
+                    className="settings-textarea"
+                    value={importSource}
+                    disabled={skillBusy || Boolean(importFile)}
+                    placeholder={t("agent.skillImportCommandPlaceholder")}
+                    spellCheck={false}
+                    onChange={(event) => setImportSource(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                        event.preventDefault();
+                        void importSkills();
+                      }
+                    }}
+                  />
+                </label>
+                <div className="settings-actions settings-confirm-actions">
+                  <button
+                    type="button"
+                    className="settings-cancel"
+                    disabled={skillBusy}
+                    onClick={closeImport}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-save"
+                    disabled={skillBusy}
+                    onClick={() => void importSkills()}
+                  >
+                    {skillBusy ? t("agent.skillImporting") : t("agent.skillImportSubmit")}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

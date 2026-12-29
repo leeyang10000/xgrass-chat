@@ -1293,6 +1293,15 @@ export const transport = {
     return requestJson<Meta>("/api/skills", { method: "POST", body: { name } });
   },
 
+  async importSkills(input: {
+    data?: string;
+    markdown?: string;
+    fileName?: string;
+    source?: string;
+  }): Promise<{ imported: string[]; skipped: string[]; meta: Meta }> {
+    return requestJson("/api/skills/import", { method: "POST", body: input });
+  },
+
   async toggleSkill(name: string, disabled: boolean): Promise<Meta> {
     return requestJson<Meta>("/api/skills/toggle", {
       method: "POST",

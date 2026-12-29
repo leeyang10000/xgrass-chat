@@ -460,6 +460,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/mcp/toggle", post(toggle_mcp))
         .route("/api/mcp/{name}", delete(delete_mcp))
         .route("/api/skills", post(create_skill))
+        .route("/api/skills/import", post(import_skills))
         .route("/api/skills/toggle", post(toggle_skill))
         .route("/api/env-status", post(env_status))
         .route("/api/models/list", post(list_remote_models))
@@ -2093,6 +2094,60 @@ async fn create_skill(
             &request.name,
             request.description.as_deref(),
             request.content.as_deref(),
+        )
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportSkillsRequest {
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    markdown: Option<String>,
+    #[serde(default, rename = "fileName")]
+    file_name: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn file_stem_from_name(name: Option<&str>) -> Option<String> {
+    let name = name?.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    let stem = stem.trim();
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+async fn import_skills(
+    State(state): State<HostState>,
+    Json(request): Json<ImportSkillsRequest>,
+) -> impl IntoResponse {
+    let zip = match request.data.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(data) => match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid zip data: {error}") })),
+                )
+            }
+        },
+        None => None,
+    };
+    let stem = file_stem_from_name(request.file_name.as_deref());
+    match state
+        .service
+        .import_skills(
+            zip.as_deref(),
+            request.markdown.as_deref(),
+            stem.as_deref(),
+            request.source.as_deref(),
         )
         .await
     {

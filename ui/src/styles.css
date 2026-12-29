@@ -7998,6 +7998,47 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   padding: 20px;
 }
 
+.settings-skill-import-card {
+  width: min(92vw, 28rem);
+  overflow: auto;
+}
+
+.settings-skill-import-title {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.settings-skill-import-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--secondary);
+  font-size: 12px;
+}
+
+.settings-skill-import-zip {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 0.5px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.settings-skill-import-zip:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.settings-skill-import-zip:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
 .settings-confirm-text {
   margin: 0;
   color: var(--text);

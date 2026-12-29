@@ -1337,6 +1337,49 @@ impl ChatService {
         Ok(self.meta())
     }
 
+    pub async fn import_skills(
+        &self,
+        zip: Option<&[u8]>,
+        markdown: Option<&str>,
+        file_stem: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Value, String> {
+        let (config, proxy) = {
+            let runtime = self.inner.runtime.read().expect("runtime lock");
+            (
+                runtime.config.clone(),
+                runtime.config.http_proxy.clone(),
+            )
+        };
+        let result = if let Some(bytes) = zip.filter(|bytes| !bytes.is_empty()) {
+            if crate::skills::looks_like_zip(bytes) {
+                crate::skills::import_zip(&config, bytes, &[], None)?
+            } else {
+                let text = String::from_utf8(bytes.to_vec())
+                    .map_err(|_| "上传的文件既不是 zip 也不是 UTF-8 Markdown".to_string())?;
+                crate::skills::import_markdown(&config, &text, file_stem)?
+            }
+        } else if let Some(text) = markdown.map(str::trim_start).filter(|value| !value.is_empty()) {
+            crate::skills::import_markdown(&config, text, file_stem)?
+        } else {
+            let source = source
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "请上传 zip / Markdown，或粘贴 npx skills add 命令".to_string())?;
+            if crate::skills::looks_like_markdown_skill(source) {
+                crate::skills::import_markdown(&config, source, file_stem)?
+            } else {
+                crate::skills::import_from_source(&config, source, proxy.as_deref()).await?
+            }
+        };
+        self.reload().await?;
+        Ok(json!({
+            "imported": result.imported,
+            "skipped": result.skipped,
+            "meta": self.meta(),
+        }))
+    }
+
     pub async fn toggle_skill(&self, name: &str, disabled: bool) -> Result<Value, String> {
         let name = name.trim();
         if self.inner.apps.app_skill_names().contains(name) {
