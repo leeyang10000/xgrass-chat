@@ -11,6 +11,7 @@ import type { AppOpenRecord } from "./types";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowDown,
   LayoutGrid,
   Maximize2,
   Minimize2,
@@ -123,7 +124,6 @@ import { TaskPreview } from "./components/TaskPreview";
 import { chatComposerDraftKey } from "./lib/composerDraft";
 import { useComposerDraft } from "./lib/useComposerDraft";
 import { useFollowScroll } from "./lib/useFollowScroll";
-import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
@@ -3167,7 +3167,7 @@ export default function App() {
       {showBack ? (
         <div className="back-bottom">
           <button type="button" aria-label={t("app.backToBottom")} onClick={backToBottom}>
-            <Icon name="chevron" size={16} />
+            <ArrowDown size={16} strokeWidth={1.75} aria-hidden="true" />
           </button>
         </div>
       ) : null}

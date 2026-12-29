@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { PanelLeft, PanelLeftClose, X } from "lucide-react";
+import { ArrowDown, PanelLeft, PanelLeftClose, X } from "lucide-react";
 import type {
   AssistantEntry,
   AttachmentRef,
@@ -98,7 +98,6 @@ import {
 } from "./TodoSidebar";
 import { TurnRail } from "./TurnRail";
 import { CompactRow, UserRow } from "./UserRow";
-import { Icon } from "../icons";
 
 const loadTaskPreview = createPreviewLoader((taskId, view) =>
   transport.taskPreview(taskId, { view }),
@@ -1621,7 +1620,7 @@ export function TaskPreview({
                     aria-label={t("app.backToBottom")}
                     onClick={backToBottom}
                   >
-                    <Icon name="chevron" size={16} />
+                    <ArrowDown size={16} strokeWidth={1.75} aria-hidden="true" />
                   </button>
                 </div>
               ) : null}

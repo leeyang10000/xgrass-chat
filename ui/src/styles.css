@@ -3581,7 +3581,7 @@ button.action-time:hover {
   transition: border-color 100ms ease, color 100ms ease, background 100ms ease;
 }
 
-.plan-file-card:hover .plan-file-open {
+.plan-file-open:hover {
   border-color: var(--blue-border);
   color: var(--blue);
   background: var(--blue-soft);
@@ -3983,12 +3983,6 @@ button.action-time:hover {
   color: var(--secondary);
   cursor: pointer;
   transition: border-color 100ms ease, color 100ms ease, background 100ms ease;
-}
-
-.presented-files .plan-file-card:hover .presented-file-reveal {
-  border-color: var(--blue-border);
-  color: var(--blue);
-  background: var(--blue-soft);
 }
 
 .presented-file-reveal:hover {

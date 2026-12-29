@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  AudioLines,
   CircleX,
   FileText,
   Folder,
   ListTodo,
-  Mic,
   Square,
   X,
 } from "lucide-react";
@@ -722,7 +722,7 @@ export function Composer({
       disabled={!micSupported}
       onClick={toggleDictation}
     >
-      <Mic
+      <AudioLines
         size={listening || micPrimary ? 18 : 16}
         strokeWidth={1.75}
         aria-hidden="true"
