@@ -408,8 +408,8 @@ private fun TaskComposer(state: TaskDetailState, controller: TaskDetailControlle
                     UiMetrics.composerShadow.dp,
                     shape,
                     clip = false,
-                    ambientColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = if (c.dark) 0.45f else 0.16f),
-                    spotColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = if (c.dark) 0.45f else 0.16f),
+                    ambientColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = UiMetrics.composerShadowAlpha(c.dark)),
+                    spotColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = UiMetrics.composerShadowAlpha(c.dark) * 0.85f),
                 )
                 .background(c.surface, shape)
                 .border(1.dp, c.borderStrong, shape)

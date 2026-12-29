@@ -119,9 +119,16 @@ object UiMetrics {
     const val composerMaxLinesMax: Int = 6
     const val composerMaxHeightFraction: Float = 0.4f
     const val composerAttachmentMaxWidth: Float = 220f
-    /** Drop shadow under the floating composer, matching the chat pill. */
-    const val composerShadow: Float = 12f
-    const val composerShadowY: Float = 4f
+    /** Doubao-like floating pill: large soft halo, not a tight Material blob. */
+    const val composerShadow: Float = 20f
+    const val composerShadowY: Float = 6f
+    const val composerShadowAlphaLight: Float = 0.10f
+    const val composerShadowAlphaDark: Float = 0.30f
+    const val composerPadTop: Float = 12f
+    const val composerPadBottom: Float = 16f
+
+    fun composerShadowAlpha(dark: Boolean): Float =
+        if (dark) composerShadowAlphaDark else composerShadowAlphaLight
 
     /** Settings. */
     const val settingsInset: Float = 16f

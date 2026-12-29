@@ -181,7 +181,8 @@ fun ChatComposer(
 
     Column(
         Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()
-            .padding(horizontal = UiMetrics.readingGutter.dp, vertical = 8.dp),
+            .padding(horizontal = UiMetrics.readingGutter.dp)
+            .padding(top = UiMetrics.composerPadTop.dp, bottom = UiMetrics.composerPadBottom.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (chat.queued.isNotEmpty()) {
@@ -336,7 +337,7 @@ fun ChatComposer(
         }
 
         val glow = inputFocused && !reduceMotion
-        val shadowAlpha = if (glow) 0.22f else if (c.dark) 0.45f else 0.16f
+        val shadowAlpha = if (glow) 0.22f else UiMetrics.composerShadowAlpha(c.dark)
         val shadowColor = if (glow) c.green.copy(alpha = shadowAlpha) else androidx.compose.ui.graphics.Color.Black.copy(alpha = shadowAlpha)
         Column(
             Modifier.fillMaxWidth()
@@ -345,7 +346,7 @@ fun ChatComposer(
                     panelShape,
                     clip = false,
                     ambientColor = shadowColor,
-                    spotColor = shadowColor,
+                    spotColor = shadowColor.copy(alpha = shadowAlpha * 0.85f),
                 )
                 .background(c.surface, panelShape)
                 .border(
