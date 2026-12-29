@@ -8,7 +8,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.toggleable
@@ -16,7 +15,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -248,7 +246,6 @@ internal fun ConnectionPanelHost(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalXColors.current
-    val focus = LocalFocusManager.current
     val shape = RoundedCornerShape(16.dp)
     BoxWithConstraints(
         Modifier.fillMaxSize().background(c.bg).drawBehind {
@@ -256,7 +253,7 @@ internal fun ConnectionPanelHost(
             val line = c.text.copy(alpha = if (c.dark) .10f else .08f)
             for (i in 0..(size.width / step).toInt()) drawLine(line, Offset(i * step, 0f), Offset(i * step, size.height), 1.dp.toPx())
             for (i in 0..(size.height / step).toInt()) drawLine(line, Offset(0f, i * step), Offset(size.width, i * step), 1.dp.toPx())
-        }.pointerInput(focus) { detectTapGestures { focus.clearFocus() } }.safeDrawingPadding().imePadding(),
+        }.safeDrawingPadding().imePadding(),
     ) {
         val gutter = if (maxWidth < 360.dp) 12.dp else 24.dp
         Box(
@@ -457,10 +454,7 @@ private fun LoginView(
                 showPassword = showPassword,
                 enabled = !busy,
                 error = error == "请输入密码",
-                keyboardType = KeyboardType.Password,
-                modifier = Modifier.fillMaxWidth().semantics {
-                    contentType = if (mode == "register") ContentType.NewPassword else ContentType.Password
-                },
+                modifier = Modifier.fillMaxWidth(),
                 imeAction = if (mode == "register") ImeAction.Next else ImeAction.Done,
                 onImeAction = {
                     if (mode == "register") inviteFocus.requestFocus() else submit()
@@ -1682,7 +1676,6 @@ private fun LanKeyDialog(
             showPassword = dialog.showKey,
             enabled = !dialog.busy,
             modifier = Modifier.fillMaxWidth(),
-            keyboardType = KeyboardType.Password,
             imeAction = ImeAction.Go,
             onImeAction = {
                 if (!dialog.busy && available && dialog.apiKey.isNotBlank()) onSubmit()

@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,6 +49,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
+import android.view.View
+import android.view.inputmethod.InputMethodManager
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -64,7 +69,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
@@ -72,6 +76,7 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -298,6 +303,20 @@ private fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+/** Compose `SoftwareKeyboardController.show()` is a no-op without an input connection. */
+internal fun View.showIme() {
+    isFocusable = true
+    isFocusableInTouchMode = true
+    requestFocus()
+    post {
+        context.findActivity()?.window?.let { window ->
+            WindowCompat.getInsetsController(window, this).show(WindowInsetsCompat.Type.ime())
+        }
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+}
+
 @Suppress("DEPRECATION")
 @Composable
 fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
@@ -468,10 +487,13 @@ fun XTextField(
     error: Boolean = false,
 ) {
     val c = LocalXColors.current
+    val view = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val bringIntoView = remember { BringIntoViewRequester() }
+    val requester = focusRequester ?: remember { FocusRequester() }
+    val tapSource = remember { MutableInteractionSource() }
     var focused by remember { mutableStateOf(false) }
     val style = textStyle ?: MaterialTheme.typography.bodyMedium
     val shape = RoundedCornerShape(UiRadius.md)
@@ -507,20 +529,27 @@ fun XTextField(
         cursorBrush = SolidColor(c.primary),
         visualTransformation = if (password && !showPassword) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(
-            keyboardType = if (password && !showPassword) KeyboardType.Password else keyboardType,
+            capitalization = KeyboardCapitalization.None,
+            autoCorrectEnabled = !password,
+            // Password variation skips the soft keyboard on several OEMs / Autofill.
+            keyboardType = if (password) KeyboardType.Text else keyboardType,
             imeAction = resolvedIme,
         ),
         keyboardActions = keyboardActions,
         modifier = modifier
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .focusRequester(requester)
             .onFocusChanged { state ->
                 focused = state.isFocused
                 onFocusChanged?.invoke(state.isFocused)
                 if (state.isFocused) {
+                    keyboard?.show()
+                    view.showIme()
                     scope.launch {
                         withFrameNanos { }
-                        delay(120)
                         runCatching { bringIntoView.bringIntoView() }
+                        withFrameNanos { }
+                        keyboard?.show()
+                        view.showIme()
                     }
                 }
             },
@@ -532,14 +561,29 @@ fun XTextField(
                     .heightIn(min = minHeight)
                     .background(if (enabled) c.surface else c.bgSoft, shape)
                     .border(if (focused && enabled) 1.dp else UiRadius.hairline, edge, shape)
+                    .clickable(
+                        interactionSource = tapSource,
+                        indication = null,
+                        enabled = enabled,
+                        onClick = {
+                            requester.requestFocus()
+                            keyboard?.show()
+                            view.showIme()
+                        },
+                    )
                     .padding(horizontal = 12.dp, vertical = if (singleLine) 0.dp else 10.dp),
                 verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
             ) {
-                Box(Modifier.weight(1f), contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart) {
+                Box(
+                    Modifier.weight(1f).then(if (singleLine) Modifier.fillMaxHeight() else Modifier),
+                    contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
+                ) {
                     if (value.isEmpty() && placeholder.isNotEmpty()) {
                         Text(placeholder, color = c.caption, style = style)
                     }
-                    inner()
+                    Box(Modifier.fillMaxWidth().then(if (singleLine) Modifier.fillMaxHeight() else Modifier)) {
+                        inner()
+                    }
                 }
                 trailing?.invoke()
             }

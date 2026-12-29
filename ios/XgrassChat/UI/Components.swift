@@ -160,40 +160,48 @@ struct XTextField: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
-            Group {
-                if secure && !reveal {
-                    SecureField(placeholder, text: $text)
-                } else if axis == .vertical {
-                    TextField(placeholder, text: $text, axis: .vertical).lineLimit(lineLimit)
-                } else {
-                    TextField(placeholder, text: $text)
-                }
-            }
+        field
             .font(.system(size: 14 * scale))
             .foregroundStyle(c.text)
             .focused($focused)
-            .keyboardType(keyboard)
+            .keyboardType(secure && !reveal ? .default : keyboard)
             .textInputAutocapitalization(autocapitalization)
             .autocorrectionDisabled()
             .textContentType(textContentType)
             .submitLabel(submitLabel)
             .onSubmit { onSubmit?() }
             .disabled(!enabled)
-            if secure {
-                Button { reveal.toggle() } label: {
-                    Image(systemName: reveal ? "eye.slash" : "eye").foregroundStyle(c.tertiary)
-                        .frame(width: 36, height: 36)
-                }.buttonStyle(.plain).accessibilityLabel(reveal ? "隐藏" : "显示")
+            .padding(.leading, 12)
+            .padding(.trailing, secure ? 44 : 12)
+            .padding(.vertical, axis == .vertical ? 8 : 0)
+            .frame(minHeight: 46, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(c.bgSoft)
+            .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+            .overlay(alignment: .trailing) {
+                if secure {
+                    Button { reveal.toggle() } label: {
+                        Image(systemName: reveal ? "eye.slash" : "eye").foregroundStyle(c.tertiary)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 6)
+                    .accessibilityLabel(reveal ? "隐藏" : "显示")
+                }
             }
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
+                .stroke(focused && enabled ? c.ring : c.borderStrong, lineWidth: focused && enabled ? 1 : 0.5))
+    }
+
+    @ViewBuilder
+    private var field: some View {
+        if secure && !reveal {
+            SecureField(placeholder, text: $text)
+        } else if axis == .vertical {
+            TextField(placeholder, text: $text, axis: .vertical).lineLimit(lineLimit)
+        } else {
+            TextField(placeholder, text: $text)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, axis == .vertical ? 8 : 0)
-        .frame(minHeight: 46)
-        .background(c.bgSoft)
-        .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
-            .stroke(focused && enabled ? c.ring : c.borderStrong, lineWidth: focused && enabled ? 1 : 0.5))
     }
 }
 

@@ -321,7 +321,7 @@ struct ConnectionPanelHost<Content: View>: View {
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: geo.size.height, alignment: .center)
             }
-            .scrollDismissesKeyboard(.immediately)
+            .scrollDismissesKeyboard(.never)
             .scrollIndicators(.hidden)
             .scrollBounceBehavior(.basedOnSize)
         }
