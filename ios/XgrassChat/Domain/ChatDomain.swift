@@ -185,6 +185,12 @@ struct ChatState: Equatable, Sendable {
     /// re-anchor. Not part of the node protocol.
     var resumeTick: UInt64 = 0
 
+    /// Session exists but history/stream has not arrived — show a loading pane, not the empty composer.
+    var awaitingSessionData: Bool {
+        entries.isEmpty && historyError == nil &&
+            (loadingHistory || streamStatus == "connecting" || streamStatus == "reconnecting")
+    }
+
     var runningTasks: [TaskCard] {
         var seen = Set<Int>()
         var result: [TaskCard] = []

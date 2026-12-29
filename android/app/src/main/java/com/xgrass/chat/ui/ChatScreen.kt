@@ -94,6 +94,7 @@ import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
 import com.xgrass.chat.ui.components.EmptyChatState
+import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
@@ -351,7 +352,9 @@ fun ChatScreen(
             // ---------------------------------------------------------- transcript
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val historyError = chat.historyError
-                if (chat.entries.isEmpty()) {
+                if (chat.awaitingSessionData) {
+                    LoadingChatState()
+                } else if (chat.entries.isEmpty()) {
                     EmptyChatState()
                 } else {
                     CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
@@ -453,7 +456,7 @@ fun ChatScreen(
             val approval = chat.approvals.firstOrNull()
             val question = chat.questions.firstOrNull()
             val planReview = chat.planReviews.firstOrNull()
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            if (!chat.awaitingSessionData) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
                     (chat.submitError ?: attachError)?.let { message ->
                         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)

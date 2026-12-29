@@ -102,6 +102,7 @@ struct ChatTimelineView: View {
     @State private var showJump = false
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
     private let bottomId = "xgrass-timeline-bottom"
     private var turnFooters: [String: TurnFooterTarget] { TurnActions.deriveTurnFooters(state.entries) }
     private var lastToolFingerprint: Int {
@@ -136,7 +137,10 @@ struct ChatTimelineView: View {
                                 }
                                 .padding(.horizontal, 16).padding(.vertical, 6)
                         }
-                        if state.entries.isEmpty && !state.loadingHistory {
+                        if state.awaitingSessionData {
+                            loadingState
+                                .frame(minHeight: max(180, outer.size.height - 24))
+                        } else if state.entries.isEmpty && !state.loadingHistory {
                             emptyState
                         }
                         ForEach(Array(state.entries.enumerated()), id: \.element.id) { index, entry in
@@ -320,6 +324,25 @@ struct ChatTimelineView: View {
         if needsOlderHistoryBuffer(contentMinY: contentMinY, viewportHeight: viewportHeight) {
             onLoadOlder()
         }
+    }
+
+    private var loadingState: some View {
+        let en = locale == "en"
+        let title = en ? "Loading conversation" : "正在加载对话"
+        return VStack(spacing: 12) {
+            ProgressView().tint(c.blue).controlSize(.regular)
+            Text(title)
+                .font(.system(size: 16 * scale, weight: .semibold))
+                .foregroundStyle(c.text)
+            Text(en ? "Fetching data from the node…" : "正在从节点获取数据…")
+                .font(.system(size: 12 * scale))
+                .foregroundStyle(c.tertiary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
     }
 
     private var emptyState: some View {

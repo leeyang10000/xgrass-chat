@@ -202,6 +202,12 @@ data class ChatState(
 ) {
     val contextPercent: Int? get() = stats.contextPercent
 
+    /** Session exists but history/stream has not arrived — show a loading pane, not the empty composer. */
+    val awaitingSessionData: Boolean
+        get() = entries.isEmpty() &&
+            historyError == null &&
+            (loadingHistory || streamStatus == "connecting" || streamStatus == "reconnecting")
+
     val recentTasks: List<TaskCard>
         get() {
             val tasks = mutableMapOf<Int, TaskCard>()

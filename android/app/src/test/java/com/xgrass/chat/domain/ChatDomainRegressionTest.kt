@@ -149,4 +149,18 @@ class ChatDomainRegressionTest {
         assertEquals("+ 1 次思考，1 条命令", assistant.processSummary)
         assertNotNull(assistant.metrics)
     }
+
+    @Test
+    fun emptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
+        assertTrue(ChatState(loadingHistory = true, streamStatus = "connecting").awaitingSessionData)
+        assertTrue(ChatState(loadingHistory = false, streamStatus = "connecting").awaitingSessionData)
+        assertTrue(ChatState(loadingHistory = false, streamStatus = "reconnecting").awaitingSessionData)
+        assertFalse(ChatState(loadingHistory = false, streamStatus = "open").awaitingSessionData)
+        assertFalse(ChatState(loadingHistory = false, streamStatus = "connecting", historyError = "超时").awaitingSessionData)
+        val withRow = ChatReducer.fromHistory(
+            history("""{"messages":[{"role":"user","seq":1,"text":"hi","timestamp":1}]}"""),
+            generation = 1,
+        )
+        assertFalse(withRow.copy(loadingHistory = true, streamStatus = "connecting").awaitingSessionData)
+    }
 }

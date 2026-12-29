@@ -353,6 +353,23 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(reminder.prompt, "ping")
     }
 
+    func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
+        XCTAssertTrue(ChatState(loadingHistory: true, streamStatus: "connecting").awaitingSessionData)
+        XCTAssertTrue(ChatState(loadingHistory: false, streamStatus: "connecting").awaitingSessionData)
+        XCTAssertTrue(ChatState(loadingHistory: false, streamStatus: "reconnecting").awaitingSessionData)
+        XCTAssertFalse(ChatState(loadingHistory: false, streamStatus: "open").awaitingSessionData)
+        var failed = ChatState(loadingHistory: false, streamStatus: "connecting")
+        failed.historyError = "超时"
+        XCTAssertFalse(failed.awaitingSessionData)
+        let payload = HistoryPayload.from([
+            "messages": .array([.object(["role": "user", "seq": 1, "text": "hi", "timestamp": .number(1)])]),
+        ])
+        var withRow = ChatReducer.fromHistory(payload, generation: 1)
+        withRow.loadingHistory = true
+        withRow.streamStatus = "connecting"
+        XCTAssertFalse(withRow.awaitingSessionData)
+    }
+
     func testStateOrderingInvariantsInReducer() {
         // Guards against regression where new fields break memberwise ordering.
         let state = ChatState()

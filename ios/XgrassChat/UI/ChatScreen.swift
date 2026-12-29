@@ -174,7 +174,9 @@ struct ChatScreen: View {
 
     @ViewBuilder
     private var promptOrComposer: some View {
-        if let approval = chat.state.approvals.first {
+        if chat.state.awaitingSessionData {
+            EmptyView()
+        } else if let approval = chat.state.approvals.first {
             ApprovalPromptView(approval: approval) { allowed, always in
                 chat.answerApproval(requestId: approval.requestId, allowed: allowed, always: always)
             }

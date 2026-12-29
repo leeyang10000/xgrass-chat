@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -47,7 +48,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -355,6 +360,35 @@ private fun AppMessageCardView(message: AppMessageView, messageKey: String) {
         }
         val body = message.markdown?.takeIf { it.isNotBlank() } ?: message.text
         if (body.isNotBlank()) ChatMarkdownText(body, messageKey = "$messageKey#app-${message.id}")
+    }
+}
+
+@Composable
+fun LoadingChatState() {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val title = if (en) "Loading conversation" else "正在加载对话"
+    Column(
+        Modifier
+            .fillMaxSize()
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = title
+            }
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        CircularProgressIndicator(Modifier.size(28.dp), color = c.blue, strokeWidth = 2.dp)
+        Spacer(Modifier.size(16.dp))
+        Text(title, style = XType.title16(chatFontScale()), color = c.text)
+        Text(
+            if (en) "Fetching data from the node…" else "正在从节点获取数据…",
+            color = c.tertiary,
+            style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 }
 
