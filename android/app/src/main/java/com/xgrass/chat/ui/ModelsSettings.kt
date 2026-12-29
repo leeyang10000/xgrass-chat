@@ -57,6 +57,7 @@ import com.xgrass.chat.data.ProvidersPayload
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.arr
 import com.xgrass.chat.data.bool
+import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
@@ -311,6 +312,35 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             }
             SettingsGroup {
                 SettingsInfoLine("工作目录", settings.str("workdir").ifBlank { "未设置" }) { workdirDraft = settings.str("workdir") }
+            }
+            val contextLimit = settings.intOrNull("contextSizeK") ?: 128
+            var contextDraft by remember(contextLimit) { mutableStateOf(contextLimit.toString()) }
+            var contextInvalid by remember { mutableStateOf(false) }
+            SettingsGroup {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FieldLabel("上下文大小", "填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。")
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        XTextField(
+                            value = contextDraft,
+                            onValueChange = { contextDraft = it.filter(Char::isDigit).take(4); contextInvalid = false },
+                            placeholder = "128",
+                            modifier = Modifier.weight(1f),
+                            keyboardType = KeyboardType.Number,
+                            enabled = !busy,
+                            error = contextInvalid,
+                        )
+                        XButton("保存", onClick = {
+                            val value = contextDraft.toIntOrNull()
+                            if (value == null || value !in 8..1024) contextInvalid = true
+                            else withBusy {
+                                settings = container.settingsRepository.applySettings(Json.obj("contextSizeK" to value))
+                                refreshMeta(container)
+                                showAppToast(context, "已保存上下文大小")
+                            }
+                        }, enabled = !busy, primary = false)
+                    }
+                    if (contextInvalid) Text("上下文大小需为 8–1024 之间的整数", color = c.red, style = MaterialTheme.typography.bodySmall)
+                }
             }
             Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。",
                 color = c.tertiary, style = MaterialTheme.typography.labelSmall)

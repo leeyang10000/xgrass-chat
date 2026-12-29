@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,7 +23,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -37,6 +35,7 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Link
@@ -47,6 +46,8 @@ import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -87,11 +88,11 @@ import com.xgrass.chat.ui.components.XStatusPane
 import com.xgrass.chat.ui.components.showAppToast
 
 internal enum class SettingsPage(val title: String, val icon: ImageVector, val requiresNode: Boolean = true) {
-    Auth("鉴权", Icons.Outlined.Key, false),
     Appearance("外观", Icons.Outlined.Palette, false),
     Models("模型", Icons.Outlined.Memory),
     Search("搜索", Icons.Outlined.Search),
     General("通用", Icons.Outlined.Settings),
+    Auth("鉴权", Icons.Outlined.Key, false),
     Browser("浏览器", Icons.Outlined.Language),
     Desktop("桌面", Icons.Outlined.Computer),
     Proxy("代理", Icons.Outlined.Link),
@@ -282,32 +283,73 @@ private fun LayoutCoordinates?.windowCenter(): Offset? {
 }
 
 @Composable
-internal fun ChoiceChips(
+internal fun SettingsSelectRow(
+    title: String,
     options: List<Pair<String, String>>,
-    selected: String,
-    onSelect: (String) -> Unit,
+    value: String,
     enabled: Boolean = true,
+    hint: String? = null,
+    onSelect: (String) -> Unit,
     onSelectAt: ((String, Offset?) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup().alpha(if (enabled) 1f else 0.5f),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for ((value, label) in options) {
-            val active = value == selected
-            var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-            Box(
-                Modifier.then(if (onSelectAt == null) Modifier else Modifier.onGloballyPositioned { coordinates = it })
-                    .clip(CircleShape).selectable(active, enabled, Role.RadioButton) {
-                        if (!active) {
-                            if (onSelectAt == null) onSelect(value) else onSelectAt(value, coordinates.windowCenter())
-                        }
-                    }.heightIn(min = 48.dp), contentAlignment = Alignment.Center,
+    var expanded by remember { mutableStateOf(false) }
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val label = options.firstOrNull { it.first == value }?.second ?: value
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .alpha(if (enabled) 1f else 0.55f),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            if (hint != null) {
+                Text(hint, color = c.tertiary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 3.dp))
+            }
+        }
+        Box {
+            Row(
+                Modifier
+                    .onGloballyPositioned { coordinates = it }
+                    .widthIn(min = 140.dp)
+                    .heightIn(min = 44.dp)
+                    .clip(shape)
+                    .border(1.dp, c.border, shape)
+                    .background(c.bg)
+                    .clickable(enabled = enabled, role = Role.Button) { expanded = true }
+                    .padding(start = 9.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Text(label, color = if (active) c.blue else c.secondary, style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier.background(if (active) c.blueSoft else c.bgSoft, CircleShape)
-                        .border(UiRadius.hairline, if (active) c.blueBorder else c.border, CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 8.dp))
+                Text(
+                    label,
+                    color = c.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 148.dp),
+                )
+                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, Modifier.size(18.dp), tint = c.tertiary)
+            }
+            DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
+                options.forEach { (id, text) ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(text, fontWeight = if (id == value) FontWeight.SemiBold else FontWeight.Normal)
+                        },
+                        onClick = {
+                            expanded = false
+                            if (id != value) {
+                                if (onSelectAt != null) onSelectAt(id, coordinates.windowCenter())
+                                else onSelect(id)
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -395,10 +437,15 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
     SettingsSubScaffold("外观", null, onBack) {
         SettingsPageScroll {
             XNoticeBanner("外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。")
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                FieldLabel("主题")
-                ChoiceChips(listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"), appearance.theme,
-                    { set("theme", it) }, enabled = !busy, onSelectAt = { value, center -> set("theme", value, center) })
+            SettingsGroup {
+                SettingsSelectRow(
+                    title = "主题",
+                    options = listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"),
+                    value = appearance.theme,
+                    enabled = !busy,
+                    onSelect = { set("theme", it) },
+                    onSelectAt = { value, center -> set("theme", value, center) },
+                )
             }
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -406,9 +453,14 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     PaletteGrid(appearance.palette, !busy) { palette, center -> set("palette", palette.wire, center) }
                 }
             }
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                FieldLabel("语言")
-                ChoiceChips(listOf("zh" to "中文", "en" to "English"), appearance.locale, { set("locale", it) }, enabled = !busy)
+            SettingsGroup {
+                SettingsSelectRow(
+                    title = "语言",
+                    options = listOf("zh" to "中文", "en" to "English"),
+                    value = appearance.locale,
+                    enabled = !busy,
+                    onSelect = { set("locale", it) },
+                )
             }
             SettingsGroup {
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
@@ -421,13 +473,14 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                         enabled = !busy && appearance.fontSize < 20, visualSize = 44.dp, tint = c.text, fill = c.bgSoft)
                 }
             }
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                FieldLabel("聊天字号")
-                ChoiceChips(
-                    com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES.map { it.toString() to it.toString() },
-                    appearance.chatFontSize.toString(),
-                    { set("chatFontSize", it.toInt()) },
+            SettingsGroup {
+                SettingsSelectRow(
+                    title = "聊天字号",
+                    hint = "调整对话正文与内置应用的文字大小。",
+                    options = com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES.map { it.toString() to "$it px" },
+                    value = appearance.chatFontSize.toString(),
                     enabled = !busy,
+                    onSelect = { set("chatFontSize", it.toInt()) },
                 )
             }
             SettingsGroup {

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case auth, appearance, models, search, general, browser, desktop, proxy, skills, mcp, notifications, about, opensource
+    case appearance, models, search, general, auth, browser, desktop, proxy, skills, mcp, notifications, about, opensource
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -456,12 +456,14 @@ struct AppearanceSettingsPage: View {
     var body: some View {
         SettingsPageScroll {
             XBanner(text: "外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。", kind: .info)
-            XSelectRow(label: "主题", options: [("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
-                       value: appearance.state.theme.rawValue) { next in
-                triggerReveal()
-                let theme = ThemeMode(rawValue: next) ?? AppearanceDefaults.theme
-                appearance.setTheme(theme)
-                persist("theme", .string(theme.rawValue))
+            SettingsGroup {
+                XSelectRow(label: "主题", options: [("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
+                           value: appearance.state.theme.rawValue) { next in
+                    triggerReveal()
+                    let theme = ThemeMode(rawValue: next) ?? AppearanceDefaults.theme
+                    appearance.setTheme(theme)
+                    persist("theme", .string(theme.rawValue))
+                }
             }
             VStack(alignment: .leading, spacing: 8) {
                 Text("配色").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
@@ -508,9 +510,11 @@ struct AppearanceSettingsPage: View {
             .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
             .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
 
-            XSelectRow(label: "语言", options: [("zh", "中文"), ("en", "English")], value: appearance.state.locale) { next in
-                appearance.setLocale(next)
-                persist("locale", .string(next))
+            SettingsGroup {
+                XSelectRow(label: "语言", options: [("zh", "中文"), ("en", "English")], value: appearance.state.locale) { next in
+                    appearance.setLocale(next)
+                    persist("locale", .string(next))
+                }
             }
             HStack(spacing: 12) {
                 Text("界面字号").font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text)
@@ -536,31 +540,17 @@ struct AppearanceSettingsPage: View {
             .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
             .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("聊天字号").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
-                HStack(spacing: 8) {
-                    ForEach(AppearanceDefaults.chatFontSizes, id: \.self) { size in
-                        let selected = appearance.state.chatFontSize == size
-                        Button {
-                            guard !selected else { return }
-                            appearance.setChatFontSize(size)
-                        } label: {
-                            Text("\(size)")
-                                .font(.system(size: 14 * scale, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? c.blue : c.secondary)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .background(selected ? c.blueSoft : c.bgSoft)
-                                .clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
-                                .overlay(RoundedRectangle(cornerRadius: UiRadius.group)
-                                    .stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
-                        }.buttonStyle(.plain)
-                            .accessibilityLabel("聊天字号 \(size)")
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
+            SettingsGroup {
+                XSelectRow(
+                    label: "聊天字号",
+                    hint: "调整对话正文与内置应用的文字大小。",
+                    options: AppearanceDefaults.chatFontSizes.map { ("\($0)", "\($0) px") },
+                    value: "\(appearance.state.chatFontSize)"
+                ) { next in
+                    guard let size = Int(next) else { return }
+                    appearance.setChatFontSize(size)
                 }
             }
-            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
-            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("预览").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)

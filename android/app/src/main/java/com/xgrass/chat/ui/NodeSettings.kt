@@ -18,6 +18,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.google.gson.JsonObject
@@ -27,10 +28,10 @@ import com.xgrass.chat.data.ChatController
 import com.xgrass.chat.data.Json
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.bool
-import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.str
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XNoticeBanner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -134,11 +135,15 @@ private fun NodeSettingsState.Content(content: @Composable (JsonObject) -> Unit)
 }
 
 @Composable
-private fun SelectRow(label: String, options: List<Pair<String, String>>, value: String, enabled: Boolean, onSelect: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-        FieldLabel(label)
-        ChoiceChips(options, value, onSelect, enabled)
-    }
+private fun SelectRow(
+    label: String,
+    options: List<Pair<String, String>>,
+    value: String,
+    enabled: Boolean,
+    hint: String? = null,
+    onSelect: (String) -> Unit,
+) {
+    SettingsSelectRow(title = label, hint = hint, options = options, value = value, enabled = enabled, onSelect = onSelect)
 }
 
 internal fun searchSettingsPatch(provider: String, mode: String, key: String? = null): JsonObject =
@@ -159,12 +164,22 @@ internal fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: 
             val hasKey = raw.bool("webSearchHasKey")
             var apiKey by remember(provider) { mutableStateOf("") }
             Text("模型用这里的服务搜索公开网页。密钥只存在节点，不会发给模型。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
-            SelectRow("搜索服务", listOf("off" to "关闭", "bocha" to "博查", "brave" to "Brave", "deepseek" to "DeepSeek", "duckduckgo" to "DuckDuckGo"), provider, !state.busy) {
-                state.save(searchSettingsPatch(it, mode))
+            SettingsGroup {
+                SelectRow("搜索服务", listOf("off" to "关闭", "bocha" to "博查", "brave" to "Brave", "deepseek" to "DeepSeek", "duckduckgo" to "DuckDuckGo"), provider, !state.busy) {
+                    state.save(searchSettingsPatch(it, mode))
+                }
             }
             if (provider != "off") {
-                SelectRow("搜索模式", listOf("speed" to "速度", "balanced" to "均衡", "quality" to "质量"), mode, !state.busy) {
-                    state.save(searchSettingsPatch(provider, it))
+                SettingsGroup {
+                    SelectRow(
+                        "搜索档位",
+                        listOf("speed" to "speed · 速度优先", "balanced" to "balanced · 均衡（默认）", "quality" to "quality · 质量优先"),
+                        mode,
+                        !state.busy,
+                        hint = "speed 只问第一个服务；balanced 失败才换下一个；quality 合并多个服务。",
+                    ) {
+                        state.save(searchSettingsPatch(provider, it))
+                    }
                 }
                 if (provider == "duckduckgo") {
                     XNoticeBanner("DuckDuckGo 不需要 API Key。")
@@ -192,18 +207,63 @@ internal fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: 
     }
 }
 
-private data class GeneralChoice(val key: String, val label: String, val options: List<Pair<String, String>>, val fallback: String = options.first().first)
+private data class GeneralChoice(
+    val key: String,
+    val label: String,
+    val hint: String,
+    val options: List<Pair<String, String>>,
+    val fallback: String = options.first().first,
+)
 
 private val generalChoices = listOf(
-    GeneralChoice("busySend", "忙时发送", listOf("queue" to "排队（等待当前回复结束）", "now" to "立即插话")),
-    GeneralChoice("afterDispatch", "分发任务后", listOf("wait" to "等待任务报告", "continue" to "继续")),
-    GeneralChoice("multiTask", "多任务执行", listOf("parallel" to "并行", "serial" to "串行")),
-    GeneralChoice("onCrashTasks", "异常恢复", listOf("stop" to "中断未完成任务", "continue" to "继续")),
-    GeneralChoice("onInterrupt", "中断策略", listOf("stop" to "直接停止", "message" to "通知工作子智能体收尾")),
-    GeneralChoice("imageRead", "图片处理", listOf("tool" to "工具读取（read_image）", "direct" to "内联发送")),
-    GeneralChoice("transcriptView", "工作步骤展示", listOf("compact" to "简洁", "standard" to "标准", "detailed" to "详细", "verbose" to "完全展开"), "standard"),
-    GeneralChoice("collapseTiming", "工作步骤收起时机", listOf("completion" to "回答结束后", "next-input" to "下次有新消息时")),
-    GeneralChoice("foldedReplies", "收起后显示的回复", listOf("all" to "全部回复", "final" to "仅最终回答")),
+    GeneralChoice(
+        "busySend", "繁忙时的发送行为",
+        "智能体运行时，发送按钮按这里的选项执行。",
+        listOf("queue" to "排队发送", "now" to "立即发送"),
+    ),
+    GeneralChoice(
+        "afterDispatch", "分发完任务后",
+        "选择主智能体派发任务后的行为：等待子智能体完成后由主智能体给出简短结论，或立即把输入框交还给你。",
+        listOf("continue" to "继续", "wait" to "等待"),
+        "continue",
+    ),
+    GeneralChoice(
+        "multiTask", "多任务处理",
+        "选择派发任务的执行方式：并行时不同子智能体同时工作；串行时一次只执行一个任务，其余排队等候。",
+        listOf("serial" to "串行", "parallel" to "并行"),
+        "parallel",
+    ),
+    GeneralChoice(
+        "onCrashTasks", "应用异常退出后的未完成任务",
+        "应用异常退出后，启动时如何处理仍标记为运行中的任务。",
+        listOf("stop" to "停止", "continue" to "继续"),
+    ),
+    GeneralChoice(
+        "onInterrupt", "中断任务",
+        "主智能体中断任务时，是让子智能体收尾，还是立即停止。",
+        listOf("stop" to "立即停止", "message" to "告知停止"),
+    ),
+    GeneralChoice(
+        "imageRead", "读取图片方式",
+        "直接读把图片随消息一起发给模型；工具读只给文件路径，模型需要时再调用 read_image。",
+        listOf("tool" to "工具读", "direct" to "直接读"),
+    ),
+    GeneralChoice(
+        "transcriptView", "工作步骤展示",
+        "选择希望看到多少工具调用细节",
+        listOf("compact" to "简洁", "standard" to "标准", "detailed" to "详细", "verbose" to "完全展开"),
+        "standard",
+    ),
+    GeneralChoice(
+        "collapseTiming", "工作步骤收起时机",
+        "选择何时自动收起工作步骤",
+        listOf("completion" to "回答结束后", "next-input" to "下次有新消息时"),
+    ),
+    GeneralChoice(
+        "foldedReplies", "收起后显示的回复",
+        "工作步骤收起后，保留哪些助手回复",
+        listOf("all" to "全部回复", "final" to "仅最终回答"),
+    ),
 )
 
 @Composable
@@ -214,42 +274,52 @@ internal fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack:
     var busySend by remember { mutableStateOf(container.store.getPref(ChatController.KEY_BUSY_SEND, AppearanceDefaults.BUSY_SEND)) }
     SettingsSubScaffold("通用", session, onBack) {
         state.Content { raw ->
-            generalChoices.forEach { field ->
-                val selected = if (field.key == "busySend") busySend else raw.str(field.key).ifEmpty { field.fallback }
-                SelectRow(field.label, field.options, selected, !state.busy) { next ->
-                    if (field.key == "busySend") {
-                        container.store.setPref(ChatController.KEY_BUSY_SEND, next)
-                        busySend = next
-                    }
-                    state.save(Json.obj(field.key to next), appearance = true)
+            SettingsGroup {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("工作区", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text("工作目录", color = c.text, style = MaterialTheme.typography.bodySmall)
+                    XTextField(
+                        value = raw.str("workdir").ifBlank { "~/.xgrass-chat/workspace" },
+                        onValueChange = {},
+                        enabled = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("工作目录暂不支持修改。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                 }
             }
-            SectionSwitchRow("代码块默认折叠", "新代码块先收起，可逐块展开", raw.bool("codeBlockCollapsed", true), enabled = !state.busy) {
-                state.save(Json.obj("codeBlockCollapsed" to it), appearance = true)
+            SettingsGroup {
+                generalChoices.forEachIndexed { index, field ->
+                    if (index > 0) XCardRowDivider(14.dp)
+                    val selected = if (field.key == "busySend") busySend else raw.str(field.key).ifEmpty { field.fallback }
+                    SelectRow(field.label, field.options, selected, !state.busy, hint = field.hint) { next ->
+                        if (field.key == "busySend") {
+                            container.store.setPref(ChatController.KEY_BUSY_SEND, next)
+                            busySend = next
+                        }
+                        state.save(Json.obj(field.key to next), appearance = true)
+                    }
+                }
+                XCardRowDivider(14.dp)
+                SelectRow(
+                    "代码块默认折叠",
+                    listOf("true" to "默认折叠", "false" to "默认展开"),
+                    if (raw.bool("codeBlockCollapsed", true)) "true" else "false",
+                    !state.busy,
+                    hint = "新代码块先收起，可逐块展开",
+                ) { next ->
+                    state.save(Json.obj("codeBlockCollapsed" to (next == "true")), appearance = true)
+                }
             }
             SettingsGroup {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("节点权限", color = c.tertiary, style = MaterialTheme.typography.labelMedium)
-                    SelectRow("放宽权限会影响该节点上的命令执行范围",
-                        listOf("read-only" to "只读", "workspace-write" to "工作区可写", "danger-full-access" to "完全访问"),
-                        raw.str("permission").ifEmpty { "workspace-write" }, !state.busy) { next ->
-                        if (next == "danger-full-access") confirmDanger = true
-                        else state.save(Json.obj("permission" to next), updateMeta = true)
-                    }
-                    val limit = raw.intOrNull("contextSizeK") ?: 128
-                    var draft by remember(limit) { mutableStateOf(limit.toString()) }
-                    var invalid by remember { mutableStateOf(false) }
-                    FieldLabel("上下文上限（K tokens）", "8–1024，实际窗口取此值与模型上限的较小者")
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        XTextField(value = draft, onValueChange = { draft = it.filter(Char::isDigit).take(4); invalid = false },
-                            placeholder = "128", modifier = Modifier.weight(1f), keyboardType = KeyboardType.Number, enabled = !state.busy, error = invalid)
-                        XButton("保存", onClick = {
-                            val value = draft.toIntOrNull()
-                            if (value == null || value !in 8..1024) invalid = true
-                            else state.save(Json.obj("contextSizeK" to value), updateMeta = true)
-                        }, enabled = !state.busy, primary = false)
-                    }
-                    if (invalid) ErrorBanner("上下文上限需为 8–1024 之间的整数")
+                SelectRow(
+                    "访问模式",
+                    listOf("read-only" to "仅可查看", "workspace-write" to "工作区内修改", "danger-full-access" to "完全权限"),
+                    raw.str("permission").ifEmpty { "workspace-write" },
+                    !state.busy,
+                    hint = "控制智能体可以读取和修改哪些文件，对之后运行立即生效。",
+                ) { next ->
+                    if (next == "danger-full-access") confirmDanger = true
+                    else state.save(Json.obj("permission" to next), updateMeta = true)
                 }
             }
             Text("桌面自启与截图快捷键不适用于 Android，已隐藏。", color = c.tertiary, style = MaterialTheme.typography.labelSmall)

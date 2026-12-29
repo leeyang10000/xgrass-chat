@@ -282,6 +282,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.foldedReplies.final": "Final answer only",
   "settings.codeBlockCollapsed.title": "Code blocks collapsed by default",
   "settings.codeBlockCollapsed.description": "New code blocks start collapsed and can be expanded individually",
+  "settings.codeBlockCollapsed.collapsed": "Collapsed",
+  "settings.codeBlockCollapsed.expanded": "Expanded",
   "agent.autostart": "Launch at login",
   "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
   "settings.screenshot": "Screenshot shortcut",

@@ -346,39 +346,65 @@ struct XToggleRow: View {
 
 struct XSelectRow: View {
     let label: String
+    var hint: String? = nil
     let options: [(String, String)]
     let value: String
     var enabled: Bool = true
     let onSelect: (String) -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+
+    private var currentLabel: String {
+        options.first { $0.0 == value }?.1 ?? value
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(options, id: \.0) { item in
-                        let selected = item.0 == value
-                        Button { if enabled && !selected { onSelect(item.0) } } label: {
-                            Text(item.1)
-                                .font(.system(size: 13 * scale, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(selected ? c.text : c.secondary)
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(selected ? c.surfaceStrong : c.bgSoft)
-                                .clipShape(Capsule())
-                                .overlay(Capsule().stroke(selected ? c.ring : c.border, lineWidth: 0.5))
-                                .frame(minWidth: UiMetrics.touchTarget, minHeight: UiMetrics.touchTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .disabled(!enabled)
-                        .opacity(enabled ? 1 : 0.5)
-                    }
+        HStack(alignment: .top, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                if let hint {
+                    Text(hint)
+                        .font(.system(size: 12 * scale))
+                        .foregroundStyle(c.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Menu {
+                ForEach(options, id: \.0) { item in
+                    Button {
+                        if enabled && item.0 != value { onSelect(item.0) }
+                    } label: {
+                        if item.0 == value {
+                            Label(item.1, systemImage: "checkmark")
+                        } else {
+                            Text(item.1)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(currentLabel)
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.text)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(c.tertiary)
+                }
+                .padding(.horizontal, 9)
+                .frame(minWidth: 140, minHeight: 44)
+                .background(c.bg)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(c.border, lineWidth: 1))
+            }
+            .disabled(!enabled)
+            .opacity(enabled ? 1 : 0.55)
+            .accessibilityLabel(label)
+            .accessibilityValue(currentLabel)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 

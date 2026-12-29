@@ -157,12 +157,22 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                 }
                 if (settings.bool("browserEnabled")) {
                     XCardRowDivider(14.dp)
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                        FieldLabel("操作审批策略")
-                        ChoiceChips(listOf("always" to "总是允许", "ask" to "每次询问"), settings.str("browserAutoApprove").ifEmpty { "always" },
-                            { save(Json.obj("browserAutoApprove" to it)) }, enabled = !busy)
-                        val origins = settings.strList("browserAlwaysAllowOrigins")
-                        if (origins.isNotEmpty()) Text("已记住来源：${origins.joinToString(", ")}", color = c.muted, style = MaterialTheme.typography.labelSmall)
+                    SettingsSelectRow(
+                        title = "网页操作授权",
+                        hint = "总是允许：直接导航和操作网页，不弹窗。询问用户：操作前按站点询问。",
+                        options = listOf("always" to "总是允许", "ask" to "询问用户"),
+                        value = settings.str("browserAutoApprove").ifEmpty { "always" },
+                        enabled = !busy,
+                        onSelect = { save(Json.obj("browserAutoApprove" to it)) },
+                    )
+                    val origins = settings.strList("browserAlwaysAllowOrigins")
+                    if (origins.isNotEmpty()) {
+                        Text(
+                            "已记住来源：${origins.joinToString(", ")}",
+                            color = c.muted,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        )
                     }
                     XCardRowDivider(14.dp)
                     SectionSwitchRow("无头模式", "在节点上无窗口运行浏览器", settings.bool("browserHeadless", true), enabled = !busy) {
@@ -299,11 +309,14 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                 }
                 if (settings.bool("cuaEnabled")) {
                     XCardRowDivider(14.dp)
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                        FieldLabel("操作审批策略")
-                        ChoiceChips(listOf("always" to "总是允许", "ask" to "每次询问"), settings.str("cuaAutoApprove").ifEmpty { "ask" },
-                            { save(Json.obj("cuaAutoApprove" to it)) }, enabled = !busy)
-                    }
+                    SettingsSelectRow(
+                        title = "桌面操作授权",
+                        hint = "询问用户（默认）：首次操作未记住的应用时弹窗。总是允许：不再弹窗。",
+                        options = listOf("ask" to "询问用户", "always" to "总是允许"),
+                        value = settings.str("cuaAutoApprove").ifEmpty { "ask" },
+                        enabled = !busy,
+                        onSelect = { save(Json.obj("cuaAutoApprove" to it)) },
+                    )
                     XCardRowDivider(14.dp)
                     SectionSwitchRow("允许系统级输入", "允许节点控制键盘、鼠标等系统输入（更高权限）", settings.bool("cuaAllowSystemInput"), enabled = !busy) { next ->
                         if (next) confirmSystemInput = true else save(Json.obj("cuaAllowSystemInput" to false))
@@ -849,10 +862,12 @@ private fun McpEditorPage(
                 focusRequester = nameFocus,
             )
             Spacer(Modifier.height(12.dp))
-            FieldLabel("传输方式")
-            ChoiceChips(
-                listOf("stdio" to "stdio", "http" to "HTTP", "sse" to "SSE"),
-                draft.transport, { onChange(draft.copy(transport = it, error = null)) }, enabled = !draft.saving,
+            SettingsSelectRow(
+                title = "传输方式",
+                options = listOf("stdio" to "stdio", "http" to "HTTP", "sse" to "SSE"),
+                value = draft.transport,
+                enabled = !draft.saving,
+                onSelect = { onChange(draft.copy(transport = it, error = null)) },
             )
             Spacer(Modifier.height(12.dp))
             if (draft.transport == "stdio") {

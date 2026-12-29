@@ -17,6 +17,7 @@ struct ModelsSettingsPage: View {
     @State private var showEditor = false
     @State private var showModelPicker = false
     @State private var workdirDraft: String? = nil
+    @State private var contextDraft = "128"
     @State private var deleteTarget: ProviderView? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
@@ -80,6 +81,27 @@ struct ModelsSettingsPage: View {
                         } label: {
                             SettingsInfoLine(label: "工作目录", value: workdir.isEmpty ? "未设置" : workdir, chevron: true)
                         }.buttonStyle(.plain)
+                    }
+                }
+                XCard {
+                    VStack(alignment: .leading, spacing: 8) {
+                        XFieldLabel(text: "上下文大小", hint: "填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。")
+                        HStack(spacing: 8) {
+                            XTextField(placeholder: "128", text: $contextDraft, keyboard: .numberPad)
+                            XButton(text: "保存", kind: .secondary, enabled: !busy) {
+                                guard let value = Int(contextDraft), (8...1024).contains(value) else {
+                                    error = "上下文大小需为 8–1024 之间的整数"; return
+                                }
+                                busy = true
+                                Task {
+                                    defer { busy = false }
+                                    do {
+                                        settingsValue = try await settings.applySettings(["contextSizeK": .number(Double(value))])
+                                        notice = "已保存上下文大小"
+                                    } catch { self.error = friendlyError(error) }
+                                }
+                            }
+                        }
                     }
                 }
                 Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。修改只提交改动字段。")
@@ -156,6 +178,7 @@ struct ModelsSettingsPage: View {
             let (sv, pv) = try await (s, p)
             settingsValue = sv
             providers = pv
+            contextDraft = "\(sv.intOrNull("contextSizeK") ?? 128)"
         } catch { self.error = friendlyError(error) }
     }
 
@@ -381,18 +404,27 @@ struct SearchSettingsPage: View {
             } else {
                 Text("模型用这里的服务搜索公开网页。密钥只存在节点，不会发给模型。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                XSelectRow(label: "搜索服务", options: [("off", "关闭"), ("bocha", "博查"), ("brave", "Brave"), ("deepseek", "DeepSeek"), ("duckduckgo", "DuckDuckGo")],
-                           value: provider, enabled: !busy) { next in
-                    let previous = provider
-                    provider = next
-                    persist(["webSearchProvider": .string(next), "webSearchMode": .string(mode)], revert: { provider = previous })
+                SettingsGroup {
+                    XSelectRow(label: "搜索服务", options: [("off", "关闭"), ("bocha", "博查"), ("brave", "Brave"), ("deepseek", "DeepSeek"), ("duckduckgo", "DuckDuckGo")],
+                               value: provider, enabled: !busy) { next in
+                        let previous = provider
+                        provider = next
+                        persist(["webSearchProvider": .string(next), "webSearchMode": .string(mode)], revert: { provider = previous })
+                    }
                 }
                 if provider != "off" {
-                    XSelectRow(label: "搜索模式", options: [("speed", "速度"), ("balanced", "均衡"), ("quality", "质量")],
-                               value: mode, enabled: !busy) { next in
-                        let previous = mode
-                        mode = next
-                        persist(["webSearchProvider": .string(provider), "webSearchMode": .string(next)], revert: { mode = previous })
+                    SettingsGroup {
+                        XSelectRow(
+                            label: "搜索档位",
+                            hint: "speed 只问第一个服务；balanced 失败才换下一个；quality 合并多个服务。",
+                            options: [("speed", "speed · 速度优先"), ("balanced", "balanced · 均衡（默认）"), ("quality", "quality · 质量优先")],
+                            value: mode,
+                            enabled: !busy
+                        ) { next in
+                            let previous = mode
+                            mode = next
+                            persist(["webSearchProvider": .string(provider), "webSearchMode": .string(next)], revert: { mode = previous })
+                        }
                     }
                     if provider == "duckduckgo" {
                         XBanner(text: "DuckDuckGo 不需要 API Key。", kind: .info)
@@ -468,25 +500,25 @@ struct GeneralSettingsPage: View {
     @State private var values: [String: String] = [:]
     @State private var codeCollapsed = true
     @State private var permission = "workspace-write"
-    @State private var contextDraft = "128"
+    @State private var workdir = ""
     @State private var confirmDanger = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
-    private let appearanceFields: [(String, String, String, [(String, String)])] = [
-        ("busySend", "忙时发送", "queue", [("queue", "排队（等待当前回复结束）"), ("now", "立即插话")]),
-        ("afterDispatch", "分发任务后", "wait", [("wait", "等待任务报告"), ("continue", "继续")]),
-        ("multiTask", "多任务执行", "parallel", [("parallel", "并行"), ("serial", "串行")]),
-        ("onCrashTasks", "异常恢复", "stop", [("stop", "中断未完成任务"), ("continue", "继续")]),
-        ("onInterrupt", "中断策略", "stop", [("stop", "直接停止"), ("message", "通知工作子智能体收尾")]),
-        ("imageRead", "图片处理", "tool", [("tool", "工具读取（read_image）"), ("direct", "内联发送")]),
-        ("transcriptView", "工作步骤展示", "standard", [("compact", "简洁"), ("standard", "标准"), ("detailed", "详细"), ("verbose", "完全展开")]),
-        ("collapseTiming", "工作步骤收起时机", "completion", [("completion", "回答结束后"), ("next-input", "下次有新消息时")]),
-        ("foldedReplies", "收起后显示的回复", "all", [("all", "全部回复"), ("final", "仅最终回答")]),
+    private let appearanceFields: [(key: String, title: String, hint: String, fallback: String, options: [(String, String)])] = [
+        ("busySend", "繁忙时的发送行为", "智能体运行时，发送按钮按这里的选项执行。", "queue", [("queue", "排队发送"), ("now", "立即发送")]),
+        ("afterDispatch", "分发完任务后", "选择主智能体派发任务后的行为：等待子智能体完成后由主智能体给出简短结论，或立即把输入框交还给你。", "continue", [("continue", "继续"), ("wait", "等待")]),
+        ("multiTask", "多任务处理", "选择派发任务的执行方式：并行时不同子智能体同时工作；串行时一次只执行一个任务，其余排队等候。", "parallel", [("serial", "串行"), ("parallel", "并行")]),
+        ("onCrashTasks", "应用异常退出后的未完成任务", "应用异常退出后，启动时如何处理仍标记为运行中的任务。", "stop", [("stop", "停止"), ("continue", "继续")]),
+        ("onInterrupt", "中断任务", "主智能体中断任务时，是让子智能体收尾，还是立即停止。", "stop", [("stop", "立即停止"), ("message", "告知停止")]),
+        ("imageRead", "读取图片方式", "直接读把图片随消息一起发给模型；工具读只给文件路径，模型需要时再调用 read_image。", "tool", [("tool", "工具读"), ("direct", "直接读")]),
+        ("transcriptView", "工作步骤展示", "选择希望看到多少工具调用细节", "standard", [("compact", "简洁"), ("standard", "标准"), ("detailed", "详细"), ("verbose", "完全展开")]),
+        ("collapseTiming", "工作步骤收起时机", "选择何时自动收起工作步骤", "completion", [("completion", "回答结束后"), ("next-input", "下次有新消息时")]),
+        ("foldedReplies", "收起后显示的回复", "工作步骤收起后，保留哪些助手回复", "all", [("all", "全部回复"), ("final", "仅最终回答")]),
     ]
 
     private var permissionOptions: [(String, String)] {
-        [("read-only", "只读"), ("workspace-write", "工作区可写"), ("danger-full-access", "完全访问")]
+        [("read-only", "仅可查看"), ("workspace-write", "工作区内修改"), ("danger-full-access", "完全权限")]
     }
 
     var body: some View {
@@ -496,36 +528,50 @@ struct GeneralSettingsPage: View {
             if loading {
                 LoadingPane(text: "加载通用设置…")
             } else {
-                ForEach(appearanceFields, id: \.0) { field, title, fallback, options in
-                    XSelectRow(label: title, options: options, value: current(field, fallback), enabled: !saving) { next in
-                        saveAppearance(field, next, fallback: fallback)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("工作区").font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    Text("工作目录").font(.system(size: 12 * scale)).foregroundStyle(c.text)
+                    XTextField(
+                        placeholder: "~/.xgrass-chat/workspace",
+                        text: .constant(workdir.isEmpty ? "~/.xgrass-chat/workspace" : workdir),
+                        enabled: false
+                    )
+                    Text("工作目录暂不支持修改。").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                }
+                .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+                .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
+                SettingsGroup {
+                    ForEach(Array(appearanceFields.enumerated()), id: \.element.key) { index, field in
+                        if index > 0 { XDivider() }
+                        XSelectRow(label: field.title, hint: field.hint, options: field.options, value: current(field.key, field.fallback), enabled: !saving) { next in
+                            saveAppearance(field.key, next, fallback: field.fallback)
+                        }
+                    }
+                    XDivider()
+                    XSelectRow(
+                        label: "代码块默认折叠",
+                        hint: "新代码块先收起，可逐块展开",
+                        options: [("true", "默认折叠"), ("false", "默认展开")],
+                        value: codeCollapsed ? "true" : "false",
+                        enabled: !saving
+                    ) { next in
+                        let nextBool = next == "true"
+                        codeCollapsed = nextBool
+                        saveAppearance("codeBlockCollapsed", next, fallback: nextBool ? "false" : "true", bool: nextBool)
                     }
                 }
-                XToggleRow(title: "代码块默认折叠", subtitle: "新代码块先收起，可逐块展开", isOn: Binding(get: { codeCollapsed }, set: { next in
-                    codeCollapsed = next
-                    saveAppearance("codeBlockCollapsed", next ? "1" : "0", fallback: codeCollapsed ? "0" : "1", bool: next)
-                }))
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("节点权限").font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                    XSelectRow(label: "放宽权限会影响该节点上的命令执行范围", options: permissionOptions, value: permission, enabled: !saving) { next in
+                SettingsGroup {
+                    XSelectRow(
+                        label: "访问模式",
+                        hint: "控制智能体可以读取和修改哪些文件，对之后运行立即生效。",
+                        options: permissionOptions,
+                        value: permission,
+                        enabled: !saving
+                    ) { next in
                         if next == "danger-full-access" && permission != "danger-full-access" { confirmDanger = true }
                         else { saveSettings("permission", next) }
                     }
-                    let draft = contextDraft
-                    XFieldLabel(text: "上下文上限（K tokens）", hint: "8–1024，实际窗口取此值与模型上限的较小值")
-                    HStack(spacing: 8) {
-                        XTextField(placeholder: "128", text: $contextDraft, keyboard: .numberPad)
-                        XButton(text: "保存", kind: .secondary) {
-                            guard let value = Int(contextDraft), (8...1024).contains(value) else {
-                                error = "上下文上限需为 8–1024 之间的整数"; return
-                            }
-                            saveSettings("contextSizeK", "\(value)")
-                        }
-                    }
-                    if draft != contextDraft { EmptyView() }
                 }
-                .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
                 Text("桌面自启与截图快捷键不适用于 iOS，已隐藏。").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
             }
         }
@@ -549,10 +595,9 @@ struct GeneralSettingsPage: View {
             let raw = try await settings.getSettings()
             codeCollapsed = raw.bool("codeBlockCollapsed", true)
             permission = raw.str("permission", "workspace-write").isEmpty ? "workspace-write" : raw.str("permission", "workspace-write")
-            let context = raw.intOrNull("contextSizeK") ?? 128
-            contextDraft = "\(context)"
-            for (field, _, fallback, _) in appearanceFields {
-                if field != "busySend" { values[field] = raw.str(field, fallback) }
+            workdir = raw.str("workdir")
+            for field in appearanceFields {
+                if field.key != "busySend" { values[field.key] = raw.str(field.key, field.fallback) }
             }
         } catch { self.error = friendlyError(error) }
     }
@@ -583,19 +628,18 @@ struct GeneralSettingsPage: View {
     }
 
     private func saveSettings(_ field: String, _ value: String) {
-        let previous = field == "permission" ? permission : contextDraft
-        if field == "permission" { permission = value } else { contextDraft = value }
+        let previous = permission
+        permission = value
         saving = true
         error = nil
         Task {
             defer { saving = false }
             do {
-                let json: JSONValue = field == "contextSizeK" ? ["contextSizeK": .number(Double(value) ?? 0)] : ["permission": .string(value)]
-                _ = try await settings.applySettings(json)
+                _ = try await settings.applySettings(["permission": .string(value)])
                 notice = "已保存"
             } catch {
                 self.error = friendlyError(error)
-                if field == "permission" { permission = previous } else { contextDraft = previous }
+                permission = previous
                 notice = nil
             }
         }
@@ -650,9 +694,13 @@ struct BrowserSettingsPage: View {
                                isOn: Binding(get: { settingsValue.bool("browserEnabled") }, set: { save("browserEnabled", .bool($0)) }), enabled: !saving)
                     if settingsValue.bool("browserEnabled") {
                         XDivider()
-                        XSelectRow(label: "操作审批策略", options: [("always", "总是允许"), ("ask", "每次询问")],
-                                   value: settingsValue.str("browserAutoApprove", "always").isEmpty ? "always" : settingsValue.str("browserAutoApprove", "always"),
-                                   enabled: !saving) { save("browserAutoApprove", .string($0)) }
+                        XSelectRow(
+                            label: "网页操作授权",
+                            hint: "总是允许：直接导航和操作网页，不弹窗。询问用户：操作前按站点询问。",
+                            options: [("always", "总是允许"), ("ask", "询问用户")],
+                            value: settingsValue.str("browserAutoApprove", "always").isEmpty ? "always" : settingsValue.str("browserAutoApprove", "always"),
+                            enabled: !saving
+                        ) { save("browserAutoApprove", .string($0)) }
                         let origins = settingsValue.strList("browserAlwaysAllowOrigins")
                         if !origins.isEmpty {
                             Text("已记住来源：\(origins.joined(separator: ", "))").font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
@@ -779,9 +827,13 @@ struct DesktopSettingsPage: View {
                                isOn: Binding(get: { settingsValue.bool("cuaEnabled") }, set: { save("cuaEnabled", .bool($0)) }), enabled: !saving)
                     if settingsValue.bool("cuaEnabled") {
                         XDivider()
-                        XSelectRow(label: "操作审批策略", options: [("always", "总是允许"), ("ask", "每次询问")],
-                                   value: settingsValue.str("cuaAutoApprove", "ask").isEmpty ? "ask" : settingsValue.str("cuaAutoApprove", "ask"),
-                                   enabled: !saving) { save("cuaAutoApprove", .string($0)) }
+                        XSelectRow(
+                            label: "桌面操作授权",
+                            hint: "询问用户（默认）：首次操作未记住的应用时弹窗。总是允许：不再弹窗。",
+                            options: [("ask", "询问用户"), ("always", "总是允许")],
+                            value: settingsValue.str("cuaAutoApprove", "ask").isEmpty ? "ask" : settingsValue.str("cuaAutoApprove", "ask"),
+                            enabled: !saving
+                        ) { save("cuaAutoApprove", .string($0)) }
                         XDivider()
                         XToggleRow(title: "允许系统级输入", subtitle: "允许节点控制键盘、鼠标等系统输入（更高权限）",
                                    isOn: Binding(get: { settingsValue.bool("cuaAllowSystemInput") }, set: { next in
@@ -1255,7 +1307,9 @@ struct McpEditorView: View {
                 if let error { XBanner(text: error, kind: .error) }
                 XFieldLabel(text: "名称")
                 XTextField(placeholder: "例如：filesystem", text: $name)
-                XSelectRow(label: "传输方式", options: [("stdio", "stdio（本地命令）"), ("http", "HTTP")], value: transport) { transport = $0 }
+                SettingsGroup {
+                    XSelectRow(label: "传输方式", options: [("stdio", "stdio（本地命令）"), ("http", "HTTP")], value: transport) { transport = $0 }
+                }
                 XToggleRow(title: "启用", isOn: $enabled)
                 if transport == "stdio" {
                     XFieldLabel(text: "启动命令")

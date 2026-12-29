@@ -647,12 +647,22 @@ export function GeneralSection({
               {t("settings.codeBlockCollapsed.description")}
             </p>
           </div>
-          <SettingsSwitch
-            checked={codeBlockCollapsed}
+          <select
+            className="settings-select"
+            aria-label={t("settings.codeBlockCollapsed.title")}
+            value={codeBlockCollapsed ? "collapsed" : "expanded"}
             disabled={codeBlockCollapsedSaving}
-            label={t("settings.codeBlockCollapsed.title")}
-            onChange={(next) => void saveCodeBlockCollapsed(next)}
-          />
+            onChange={(event) =>
+              void saveCodeBlockCollapsed(event.target.value === "collapsed")
+            }
+          >
+            <option value="collapsed">
+              {t("settings.codeBlockCollapsed.collapsed")}
+            </option>
+            <option value="expanded">
+              {t("settings.codeBlockCollapsed.expanded")}
+            </option>
+          </select>
         </div>
       </section>
 
