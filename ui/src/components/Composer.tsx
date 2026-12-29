@@ -5,9 +5,7 @@ import {
   FileText,
   Folder,
   ListTodo,
-  Maximize2,
   Mic,
-  Minimize2,
   Square,
   X,
 } from "lucide-react";
@@ -253,7 +251,6 @@ export function Composer({
   // already saw so the same files are never added twice.
   const htmlDropAtRef = useRef(0);
 
-  const [expanded, setExpanded] = useState(false);
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
   const [dropHover, setDropHover] = useState(false);
@@ -278,11 +275,16 @@ export function Composer({
     const node = textarea.current;
     if (!node) return;
     node.style.height = "auto";
-    const limit = expanded ? Math.round(window.innerHeight * 0.42) : 190;
-    // Expanding must be visible even when the draft is shorter than the box.
-    const floor = expanded ? Math.round(window.innerHeight * 0.26) : 0;
-    node.style.height = `${Math.min(Math.max(node.scrollHeight, floor), limit)}px`;
-  }, [value, expanded]);
+    const styles = getComputedStyle(node);
+    const line = parseFloat(styles.lineHeight) || 26;
+    const pad =
+      (parseFloat(styles.paddingTop) || 0) +
+      (parseFloat(styles.paddingBottom) || 0);
+    const maxLines =
+      parseFloat(styles.getPropertyValue("--composer-max-lines")) || 8;
+    const limit = line * maxLines + pad;
+    node.style.height = `${Math.min(node.scrollHeight, limit)}px`;
+  }, [value]);
 
   useEffect(() => {
     if (focusSignal > 0) textarea.current?.focus({ preventScroll: true });
@@ -768,23 +770,9 @@ export function Composer({
         />
       ) : null}
       <div
-        className={`composer composer-stacked${expanded ? " composer-expanded" : ""}`}
+        className="composer composer-stacked"
         data-dragging={dragging ? "true" : undefined}
       >
-        <button
-          type="button"
-          className="composer-icon-button composer-expand"
-          aria-label={expanded ? t("composer.collapse") : t("composer.expand")}
-          title={expanded ? t("composer.collapse") : t("composer.expand")}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? (
-            <Minimize2 size={15} strokeWidth={1.75} aria-hidden="true" />
-          ) : (
-            <Maximize2 size={15} strokeWidth={1.75} aria-hidden="true" />
-          )}
-        </button>
-
         {slashOpen ? (
           <div
             className="slash-menu"

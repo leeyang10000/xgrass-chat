@@ -485,8 +485,6 @@ export const zh = {
   "composer.dictationStart": "语音输入",
   "composer.dictationStop": "停止听写",
   "composer.dictationUnsupported": "当前环境不支持语音输入",
-  "composer.expand": "展开编辑区",
-  "composer.collapse": "收起编辑区",
   "composer.dropTitle": "将文件或图片拖到此处添加",
   "composer.dropDesc": "松开即可附加到当前消息",
   "composer.add": "添加",

@@ -489,8 +489,6 @@ export const en: Record<LocaleKey, string> = {
   "composer.dictationStart": "Voice input",
   "composer.dictationStop": "Stop dictation",
   "composer.dictationUnsupported": "Voice input is not available here",
-  "composer.expand": "Expand editor",
-  "composer.collapse": "Collapse editor",
   "composer.dropTitle": "Drop files or images here to add",
   "composer.dropDesc": "Release to attach them to this message",
   "composer.add": "Add",

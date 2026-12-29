@@ -52,6 +52,7 @@
   --chat-code-size: 13px;
   --bubble-padding: 11px 15px;
   --chat-column-max: 780px;
+  --composer-max-lines: 8;
   /* Chat body is system UI, CJK first. Geist stays on --sans for chrome only. */
   --chat-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
     "Microsoft YaHei", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui,
@@ -3912,7 +3913,7 @@ button.action-time:hover {
 .task-preview-composer .queue-panel,
 .task-preview-composer .composer-dock,
 .task-preview-composer .composer-dock-caption {
-  max-width: var(--chat-column-max);
+  max-width: none;
 }
 
 .task-preview-composer .queue-panel {
@@ -6392,7 +6393,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .composer-stacked .attachment-list {
-  padding-right: 34px;
+  padding-right: 0;
 }
 
 /* Image attachments keep a thumbnail tile; only other files become chips. */
@@ -6471,7 +6472,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   display: block;
   width: 100%;
   min-height: 30px;
-  max-height: 190px;
+  max-height: calc(var(--chat-line-height) * var(--composer-max-lines) + 8px);
   padding: 6px 5px 5px;
   border: 0;
   outline: none;
@@ -6498,14 +6499,8 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   padding: 4px 8px 4px 5px;
 }
 
-/* Reserve the expand button's corner so chip names never sit under it. */
 .composer-stacked .input-wrap {
-  padding-right: 30px;
-}
-
-.composer-expanded #input,
-.composer-expanded .composer-input {
-  max-height: 44vh;
+  padding-right: 0;
 }
 
 #input::placeholder,
@@ -6597,31 +6592,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   }
   50% {
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--red) 0%, transparent);
-  }
-}
-
-.composer-expand {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
-  opacity: 0;
-  /* Invisible but still on top: it must not swallow clicks meant for the
-     toolbar chips underneath. */
-  pointer-events: none;
-}
-
-.composer-stacked:hover .composer-expand,
-.composer-expand:focus-visible,
-.composer-expanded .composer-expand {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-@media (hover: none) {
-  .composer-expand {
-    opacity: 1;
-    pointer-events: auto;
   }
 }
 
