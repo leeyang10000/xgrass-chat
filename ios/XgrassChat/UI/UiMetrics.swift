@@ -63,6 +63,8 @@ enum UiMetrics {
     static let chatLineRatio: CGFloat = 1.7
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
+    static let composerShadow: CGFloat = 12
+    static let composerShadowY: CGFloat = 4
     static let settingsInset: CGFloat = 16
     static let settingsGroupGap: CGFloat = 24
     static let settingsRowMinHeight: CGFloat = 52

@@ -385,6 +385,8 @@ struct TaskDetailScreen: View {
                     .clipShape(RoundedRectangle(cornerRadius: UiMetrics.composerRadius, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: UiMetrics.composerRadius, style: .continuous)
                         .stroke(c.borderStrong, lineWidth: 1))
+                    .shadow(color: Color.black.opacity(c.dark ? 0.45 : 0.16),
+                            radius: UiMetrics.composerShadow, y: UiMetrics.composerShadowY)
                 Button { controller.sendDraft() } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))

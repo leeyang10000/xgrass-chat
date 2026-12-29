@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -78,6 +79,7 @@ import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
+import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XType
@@ -399,9 +401,19 @@ private fun TaskComposer(state: TaskDetailState, controller: TaskDetailControlle
                 )
             }
         }
+        val shape = RoundedCornerShape(UiRadius.composer)
         Row(
-            Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(UiRadius.composer))
-                .border(1.dp, c.borderStrong, RoundedCornerShape(UiRadius.composer)).padding(6.dp),
+            Modifier.fillMaxWidth()
+                .shadow(
+                    UiMetrics.composerShadow.dp,
+                    shape,
+                    clip = false,
+                    ambientColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = if (c.dark) 0.45f else 0.16f),
+                    spotColor = androidx.compose.ui.graphics.Color.Black.copy(alpha = if (c.dark) 0.45f else 0.16f),
+                )
+                .background(c.surface, shape)
+                .border(1.dp, c.borderStrong, shape)
+                .padding(6.dp),
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {

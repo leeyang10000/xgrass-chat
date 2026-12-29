@@ -193,6 +193,22 @@ enum ComposerCommands {
 
     static func chatComposerDraftKey(nodeId: String) -> String { "chat:\(nodeId)" }
     static func taskComposerDraftKey(nodeId: String, taskId: Int) -> String { "task:\(nodeId):\(taskId)" }
+
+    static func encodeDraft(_ snapshot: ComposerDraftSnapshot) -> String {
+        if snapshot.isEmpty { return "" }
+        guard let data = try? JSONEncoder().encode(snapshot),
+              let raw = String(data: data, encoding: .utf8) else { return snapshot.text }
+        return raw
+    }
+
+    static func decodeDraft(_ raw: String) -> ComposerDraftSnapshot {
+        if raw.isEmpty { return ComposerDraftSnapshot() }
+        if let data = raw.data(using: .utf8),
+           let snapshot = try? JSONDecoder().decode(ComposerDraftSnapshot.self, from: data) {
+            return snapshot
+        }
+        return ComposerDraftSnapshot(text: raw)
+    }
 }
 
 /// Persisted composer draft snapshot (text, mentions, quotes).

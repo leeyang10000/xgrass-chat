@@ -73,6 +73,16 @@ class ComposerHelpersTest {
     }
 
     @Test
+    fun draftSnapshotRoundTripsJsonAndFallsBackToPlainText() {
+        val snapshot = ComposerDraftSnapshot("hello", quotes = listOf("q"))
+        val raw = ComposerCommands.encodeDraft(snapshot)
+        assertEquals("hello", ComposerCommands.decodeDraft(raw).text)
+        assertEquals(listOf("q"), ComposerCommands.decodeDraft(raw).quotes)
+        assertEquals("plain leftover", ComposerCommands.decodeDraft("plain leftover").text)
+        assertTrue(ComposerCommands.encodeDraft(ComposerDraftSnapshot()).isEmpty())
+    }
+
+    @Test
     fun filterSkillsDropsDisabledAndMatchesPrefix() {
         val skills = listOf(
             ComposerSkill("review", "Review the diff"),

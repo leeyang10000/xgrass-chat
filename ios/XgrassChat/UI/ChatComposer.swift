@@ -246,8 +246,8 @@ struct ChatComposerView: View {
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
             .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))
-        .shadow(color: glow ? c.green.opacity(0.22) : Color.black.opacity(c.dark ? 0 : 0.04),
-                radius: glow ? 10 : 2, y: glow ? 0 : 1)
+        .shadow(color: glow ? c.green.opacity(0.22) : Color.black.opacity(c.dark ? 0.45 : 0.16),
+                radius: glow ? 10 : UiMetrics.composerShadow, y: glow ? 0 : UiMetrics.composerShadowY)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: fieldFocused)
         .padding(.horizontal, UiMetrics.composerInset)
     }

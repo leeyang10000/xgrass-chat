@@ -358,7 +358,9 @@ enum ChatReducer {
                 }
                 let assistant = AssistantEntry(
                     id: stableId(item, "assistant"), timestamp: roundStart ?? ts,
-                    thinking: item.str("thinking"), text: item.str("text"), tools: tools,
+                    thinking: item.str("thinking"),
+                    text: report == nil ? item.str("text") : "",
+                    tools: report == nil ? tools : tools.filter { $0.name != "present" },
                     planCards: planCards, taskCards: taskCards, taskReports: report.map { [$0] } ?? [],
                     presented: presented, cards: schedules, error: item.strOrNull("error"),
                     stopReason: historyStopReason(item),

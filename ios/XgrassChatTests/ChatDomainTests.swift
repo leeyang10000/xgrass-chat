@@ -272,7 +272,7 @@ final class ChatDomainTests: XCTestCase {
         ]
         let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
         guard case .assistant(let a) = state.entries.last else { return XCTFail() }
-        XCTAssertEqual(a.text, "## 凡人修仙传\n\n灵界。")
+        XCTAssertEqual(a.text, "")
         XCTAssertEqual(a.taskReports.first?.summary.contains("凡人修仙传"), true)
         XCTAssertFalse(TurnActions.deriveTurnFooters(state.entries).isEmpty)
     }
@@ -304,13 +304,10 @@ final class ChatDomainTests: XCTestCase {
         ]
         let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
         let assistants = state.entries.compactMap(\.assistant)
-        XCTAssertEqual(assistants.count, 2)
+        XCTAssertEqual(assistants.count, 1)
         XCTAssertEqual(assistants[0].text, "已创建 任务 #14 · cards，正在处理「修复BGM」。")
-        XCTAssertTrue(assistants[0].taskReports.isEmpty)
-        XCTAssertEqual(assistants[1].text, "任务 #14 已被停止。")
-        XCTAssertEqual(assistants[1].taskReports.first?.taskId, 14)
-        let footers = TurnActions.deriveTurnFooters(state.entries)
-        XCTAssertEqual(Array(footers.keys), [assistants[0].id])
+        XCTAssertEqual(assistants[0].taskCards.first?.taskId, 14)
+        XCTAssertEqual(assistants[0].taskReports.first?.taskId, 14)
     }
 
     func testReportOnlyThenShortAnswerFoldsIntoTheStopTurn() {
@@ -340,6 +337,39 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(assistants[0].text, "已创建 任务 #14")
         XCTAssertEqual(assistants[1].text, "任务 #14 已被停止。")
         XCTAssertEqual(assistants[1].taskReports.first?.taskId, 14)
+    }
+
+    func testReportLongTextThenShortAnswerKeepsOnlyTheShortBody() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object(["role": "assistant", "seq": 1, "timestamp": .number(1), "text": "现在是早上。"]),
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2),
+                    "text": "devicePixel 下的 320-1440 尺寸；Safari 音频解锁。",
+                    "taskReport": .object([
+                        "taskId": .number(13), "subAgentName": "cards", "task": "fix",
+                        "title": "fix", "summary": "devicePixel 下的 320-1440 尺寸；Safari 音频解锁。",
+                        "status": "completed",
+                    ]),
+                    "tools": .array([.object([
+                        "id": "p1", "name": "present",
+                        "details": .object(["files": .array([.object(["path": "guji.html"])])]),
+                    ])]),
+                ]),
+                .object([
+                    "role": "assistant", "seq": 3, "timestamp": .number(3),
+                    "text": "任务 #13 · cards 已完成，角色说话气泡不再排在底部输入框上方。",
+                ]),
+            ]),
+        ]
+        let assistants = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1).entries.compactMap(\.assistant)
+        XCTAssertEqual(assistants.count, 2)
+        XCTAssertEqual(assistants[0].text, "现在是早上。")
+        XCTAssertEqual(assistants[1].text, "任务 #13 · cards 已完成，角色说话气泡不再排在底部输入框上方。")
+        XCTAssertEqual(assistants[1].taskReports.first?.taskId, 13)
+        XCTAssertEqual(assistants[1].presented.first?.path, "guji.html")
+        XCTAssertFalse(assistants[1].tools.contains(where: { $0.name == "present" }))
+        XCTAssertFalse(assistants[1].text.contains("devicePixel"))
     }
 
     func testLiveSnapshotHydratesAndTurnStartSettlesPreviousLive() {
@@ -906,6 +936,11 @@ final class ComposerHelpersTests: XCTestCase {
         XCTAssertEqual(ComposerCommands.formatBodyWithQuotes(["q1", "q2"], body: " body "), "> q1\n\n> q2\n\nbody")
         XCTAssertEqual(ComposerCommands.chatComposerDraftKey(nodeId: "n"), "chat:n")
         XCTAssertEqual(ComposerCommands.taskComposerDraftKey(nodeId: "n", taskId: 7), "task:n:7")
+        let raw = ComposerCommands.encodeDraft(ComposerDraftSnapshot(text: "hello", quotes: ["q"]))
+        XCTAssertEqual(ComposerCommands.decodeDraft(raw).text, "hello")
+        XCTAssertEqual(ComposerCommands.decodeDraft(raw).quotes, ["q"])
+        XCTAssertEqual(ComposerCommands.decodeDraft("plain leftover").text, "plain leftover")
+        XCTAssertEqual(ComposerCommands.encodeDraft(ComposerDraftSnapshot()), "")
     }
 
     func testFilterSkillsDropsDisabledAndMatchesPrefix() {

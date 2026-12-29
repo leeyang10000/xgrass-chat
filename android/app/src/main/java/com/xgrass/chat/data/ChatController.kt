@@ -60,24 +60,10 @@ class ChatController(
         val session = nodeManager.current() ?: return
         if (session.generation != activeGeneration || next.streamGeneration != activeGeneration) return
         val snapshot = ComposerDraftSnapshot(next.draft, next.draftMentions, next.draftQuotes)
-        val raw = if (snapshot.isEmpty) "" else Json.obj(
-            "text" to snapshot.text,
-            "mentions" to snapshot.mentions.map { Json.obj("path" to it.path, "kind" to it.kind) },
-            "quotes" to snapshot.quotes,
-        ).toString()
+        val raw = ComposerCommands.encodeDraft(snapshot)
         if (raw == savedDraftRaw) return
         savedDraftRaw = raw
         store.setPref(ComposerCommands.chatComposerDraftKey(session.harnessId), raw)
-    }
-
-    private fun decodeDraft(raw: String): ComposerDraftSnapshot {
-        if (raw.isBlank()) return ComposerDraftSnapshot()
-        val obj = Json.parseObject(raw) ?: return ComposerDraftSnapshot()
-        val mentions = obj.arr("mentions").objects().mapNotNull { entry ->
-            val path = entry.str("path")
-            if (path.isBlank()) null else WorkspaceEntry(path, if (entry.str("kind", "file") == "dir") "dir" else "file")
-        }
-        return ComposerDraftSnapshot(obj.str("text"), mentions, obj.strList("quotes"))
     }
 
     /** Called by NodeSessionManager whenever generation changes (switch/disconnect/auth loss). */
@@ -96,7 +82,7 @@ class ChatController(
                 val key = ComposerCommands.chatComposerDraftKey(session.harnessId)
                 val raw = store.getPref(key)
                 savedDraftRaw = raw
-                val draft = decodeDraft(raw)
+                val draft = ComposerCommands.decodeDraft(raw)
                 fresh = fresh.copy(draft = draft.text, draftMentions = draft.mentions, draftQuotes = draft.quotes)
             } else {
                 savedDraftRaw = ""

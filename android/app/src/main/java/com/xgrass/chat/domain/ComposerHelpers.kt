@@ -1,5 +1,12 @@
 package com.xgrass.chat.domain
 
+import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.WorkspaceEntry
+import com.xgrass.chat.data.arr
+import com.xgrass.chat.data.objects
+import com.xgrass.chat.data.str
+import com.xgrass.chat.data.strList
+
 /** Built-in slash command that always takes priority over same-named skills. */
 data class BuiltinSlashCommand(
     val name: String,
@@ -133,6 +140,28 @@ object ComposerCommands {
 
     fun chatComposerDraftKey(nodeId: String): String = "chat:$nodeId"
     fun taskComposerDraftKey(nodeId: String, taskId: Long): String = "task:$nodeId:$taskId"
+
+    fun encodeDraft(snapshot: ComposerDraftSnapshot): String {
+        if (snapshot.isEmpty) return ""
+        return Json.obj(
+            "text" to snapshot.text,
+            "mentions" to snapshot.mentions.map { Json.obj("path" to it.path, "kind" to it.kind) },
+            "quotes" to snapshot.quotes,
+        ).toString()
+    }
+
+    fun decodeDraft(raw: String): ComposerDraftSnapshot {
+        if (raw.isBlank()) return ComposerDraftSnapshot()
+        val obj = Json.parseObject(raw)
+        if (obj != null && (obj.has("text") || obj.has("mentions") || obj.has("quotes"))) {
+            val mentions = obj.arr("mentions").objects().mapNotNull { entry ->
+                val path = entry.str("path")
+                if (path.isBlank()) null else WorkspaceEntry(path, if (entry.str("kind", "file") == "dir") "dir" else "file")
+            }
+            return ComposerDraftSnapshot(obj.str("text"), mentions, obj.strList("quotes"))
+        }
+        return ComposerDraftSnapshot(text = raw)
+    }
 }
 
 /** Persisted composer draft snapshot (text, mentions, quotes). */

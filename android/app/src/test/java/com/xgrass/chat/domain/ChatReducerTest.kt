@@ -61,7 +61,7 @@ class ChatReducerTest {
         assertEquals("running", card.status)
         val report = state.entries[3] as AssistantEntry
         assertEquals(41, report.taskReports.single().taskId)
-        assertEquals("汇总结果", report.text)
+        assertEquals("", report.text)
         assertTrue(state.entries[4] is ReminderEntry)
         assertEquals("该喝水了", (state.entries[4] as ReminderEntry).prompt)
         assertEquals(1, state.schedules.size)
@@ -227,7 +227,7 @@ class ChatReducerTest {
     }
 
     @Test
-    fun dispatchThenStopReportStayTwoTurnsLikeTauri() {
+    fun trailingStopReportFoldsIntoDispatchTurnLikeTauri() {
         val payload = history(
             """
             {"messages":[
@@ -242,13 +242,36 @@ class ChatReducerTest {
         )
         val state = ChatReducer.fromHistory(payload, generation = 1)
         val assistants = state.entries.filterIsInstance<AssistantEntry>()
-        assertEquals(2, assistants.size)
+        assertEquals(1, assistants.size)
         assertEquals("已创建 任务 #14 · cards，正在处理「修复BGM」。", assistants[0].text)
-        assertTrue(assistants[0].taskReports.isEmpty())
         assertEquals(14, assistants[0].taskCards.single().taskId)
-        assertEquals("任务 #14 已被停止。", assistants[1].text)
-        assertEquals(14, assistants[1].taskReports.single().taskId)
-        assertEquals(setOf(assistants[0].id), deriveTurnFooters(state.entries).keys)
+        assertEquals(14, assistants[0].taskReports.single().taskId)
+    }
+
+    @Test
+    fun reportLongTextThenShortAnswerKeepsOnlyTheShortBody() {
+        val payload = history(
+            """
+            {"messages":[
+              {"role":"assistant","text":"现在是早上。","timestamp":1},
+              {"role":"assistant","text":"devicePixel 下的 320-1440 尺寸；Safari 音频解锁。","timestamp":2,
+               "taskReport":{"taskId":13,"subAgentName":"cards","task":"fix","title":"fix",
+                 "summary":"devicePixel 下的 320-1440 尺寸；Safari 音频解锁。","status":"completed"},
+               "tools":[{"id":"p1","name":"present","args":{},"content":"ok",
+                 "details":{"files":[{"path":"guji.html","description":"单文件"}]}}]},
+              {"role":"assistant","text":"任务 #13 · cards 已完成，角色说话气泡不再排在底部输入框上方。","timestamp":3}
+            ]}
+            """.trimIndent(),
+        )
+        val assistants = ChatReducer.fromHistory(payload, generation = 1).entries.filterIsInstance<AssistantEntry>()
+        assertEquals(2, assistants.size)
+        assertEquals("现在是早上。", assistants[0].text)
+        assertTrue(assistants[0].taskReports.isEmpty())
+        assertEquals("任务 #13 · cards 已完成，角色说话气泡不再排在底部输入框上方。", assistants[1].text)
+        assertEquals(13, assistants[1].taskReports.single().taskId)
+        assertEquals("guji.html", assistants[1].presented.single().path)
+        assertTrue(assistants[1].tools.none { it.name == "present" })
+        assertFalse(assistants[1].text.contains("devicePixel"))
     }
 
     @Test

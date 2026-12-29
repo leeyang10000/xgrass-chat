@@ -22,6 +22,7 @@ import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.ComposerCommands
+import com.xgrass.chat.domain.ComposerDraftSnapshot
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.data.WorkerSummaryCard
@@ -95,14 +96,27 @@ class TaskDetailController(
     private val turnCache = HashMap<Int, TaskPreviewTurnPayload>()
     private val turnJobs = HashMap<Int, Job>()
 
-    private fun draftKey(): String = ComposerCommands.taskComposerDraftKey(
-        container.nodeManager.current()?.harnessId.orEmpty(),
-        taskId.toLong(),
-    )
+    private fun draftKey(): String {
+        val nodeId = container.nodeManager.current()?.harnessId.orEmpty()
+        if (nodeId.isBlank()) return ""
+        return ComposerCommands.taskComposerDraftKey(nodeId, taskId.toLong())
+    }
 
     fun updateDraft(text: String) {
-        container.store.setPref(draftKey(), text)
+        persistDraft(text)
         publish(state.copy(draft = text))
+    }
+
+    private fun persistDraft(text: String) {
+        val key = draftKey()
+        if (key.isBlank()) return
+        container.store.setPref(key, ComposerCommands.encodeDraft(ComposerDraftSnapshot(text)))
+    }
+
+    private fun restoreDraft(): String {
+        val key = draftKey()
+        if (key.isBlank()) return ""
+        return ComposerCommands.decodeDraft(container.store.getPref(key, "")).text
     }
 
     fun sendDraft() {
@@ -149,7 +163,7 @@ class TaskDetailController(
                 subAgentId = hint?.subAgentId ?: 0,
                 status = hint?.payload?.status.orEmpty(),
                 loading = hint == null,
-                draft = container.store.getPref(draftKey(), ""),
+                draft = restoreDraft(),
             ),
         )
         scope.launch {

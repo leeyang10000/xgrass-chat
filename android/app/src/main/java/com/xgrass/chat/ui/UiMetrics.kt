@@ -115,6 +115,9 @@ object UiMetrics {
     const val composerMaxLinesMax: Int = 6
     const val composerMaxHeightFraction: Float = 0.4f
     const val composerAttachmentMaxWidth: Float = 220f
+    /** Drop shadow under the floating composer, matching the chat pill. */
+    const val composerShadow: Float = 12f
+    const val composerShadowY: Float = 4f
 
     /** Settings. */
     const val settingsInset: Float = 16f

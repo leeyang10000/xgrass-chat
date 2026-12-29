@@ -50,14 +50,7 @@ final class ChatController: ObservableObject {
               let session = nodeManager.current, session.generation == activeGeneration else { return }
         let key = ComposerCommands.chatComposerDraftKey(nodeId: session.harnessId)
         let snapshot = ComposerDraftSnapshot(text: next.draft, mentions: next.draftMentions, quotes: next.draftQuotes)
-        let raw: String
-        if snapshot.isEmpty {
-            raw = ""
-        } else if let data = try? JSONEncoder().encode(snapshot), let encoded = String(data: data, encoding: .utf8) {
-            raw = encoded
-        } else {
-            return
-        }
+        let raw = ComposerCommands.encodeDraft(snapshot)
         if raw == savedDraftRaw { return }
         savedDraftRaw = raw
         store.setPref(key, raw)
@@ -67,11 +60,7 @@ final class ChatController: ObservableObject {
         let key = ComposerCommands.chatComposerDraftKey(nodeId: harnessId)
         let stored = store.getPref(key, default: "")
         savedDraftRaw = stored
-        guard !stored.isEmpty, let data = stored.data(using: .utf8),
-              let snapshot = try? JSONDecoder().decode(ComposerDraftSnapshot.self, from: data) else {
-            return ComposerDraftSnapshot()
-        }
-        return snapshot
+        return ComposerCommands.decodeDraft(stored)
     }
 
     private func isActive(_ gen: Int64) -> Bool {

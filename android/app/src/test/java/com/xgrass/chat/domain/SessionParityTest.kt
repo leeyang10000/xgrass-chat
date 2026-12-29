@@ -111,8 +111,8 @@ class SessionParityTest {
         val payload = history("""{"messages":[{"role":"assistant","seq":2,"text":"summary",
             "taskReport":{"taskId":4,"title":"Title","summary":"summary"}}]}""")
         val state = ChatReducer.fromHistory(payload, 1)
-        assertEquals("summary", (state.entries.single() as AssistantEntry).text)
-        assertEquals("summary\n\nTitle", deriveTurnFooters(state.entries).values.single().text)
+        assertEquals("", (state.entries.single() as AssistantEntry).text)
+        assertEquals("Title\n\nsummary", deriveTurnFooters(state.entries).values.single().text)
     }
 
     @Test

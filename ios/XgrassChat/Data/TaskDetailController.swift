@@ -67,19 +67,24 @@ final class TaskDetailController: ObservableObject {
         self.repository = repository
         self.nodeManager = nodeManager
         self.store = store
-        let key = ComposerCommands.taskComposerDraftKey(
-            nodeId: nodeManager.current?.harnessId ?? "", taskId: taskId)
-        self.state = State(taskId: taskId, draft: store.getPref(key, default: ""))
+        self.state = State(taskId: taskId, draft: Self.restoreDraft(store: store, nodeId: nodeManager.current?.harnessId, taskId: taskId))
     }
 
     private var draftKey: String {
-        ComposerCommands.taskComposerDraftKey(
-            nodeId: nodeManager.current?.harnessId ?? "", taskId: taskId)
+        guard let nodeId = nodeManager.current?.harnessId, !nodeId.isEmpty else { return "" }
+        return ComposerCommands.taskComposerDraftKey(nodeId: nodeId, taskId: taskId)
+    }
+
+    private static func restoreDraft(store: SecureStore, nodeId: String?, taskId: Int) -> String {
+        guard let nodeId, !nodeId.isEmpty else { return "" }
+        let key = ComposerCommands.taskComposerDraftKey(nodeId: nodeId, taskId: taskId)
+        return ComposerCommands.decodeDraft(store.getPref(key, default: "")).text
     }
 
     func updateDraft(_ text: String) {
         state.draft = text
-        store.setPref(draftKey, text)
+        guard !draftKey.isEmpty else { return }
+        store.setPref(draftKey, ComposerCommands.encodeDraft(ComposerDraftSnapshot(text: text)))
     }
 
     func sendDraft() {
@@ -139,6 +144,9 @@ final class TaskDetailController: ObservableObject {
         state.status = hint?.status ?? state.status
         state.full = false
         state.loading = hint == nil
+        if state.draft.isEmpty {
+            state.draft = Self.restoreDraft(store: store, nodeId: nodeManager.current?.harnessId, taskId: taskId)
+        }
         listenerId = chat.addEventListener { [weak self] eventGen, event in
             guard let self, eventGen == self.nodeManager.currentGeneration() else { return }
             guard self.matches(event) else { return }

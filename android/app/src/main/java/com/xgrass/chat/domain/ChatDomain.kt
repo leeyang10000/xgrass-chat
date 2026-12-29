@@ -345,7 +345,10 @@ object ChatReducer {
                 }
                 "assistant" -> {
                     val ts = item.long("timestamp")
-                    val tools = item.arr("tools").objects().map { t ->
+                    val report = item.obj("taskReport")?.let { TaskReportCard.fromJson(it) }
+                    val tools = item.arr("tools").objects().mapNotNull { t ->
+                        // Worker `present` rebuilds file cards; it is not a process row on a report.
+                        if (report != null && t.str("name") == "present") return@mapNotNull null
                         val details = t.obj("details")
                         ToolUi(
                             id = t.str("id").ifEmpty { "${item.intOrNull("seq") ?: ordinal}-tool" },
@@ -383,7 +386,6 @@ object ChatReducer {
                         }
                         details.obj("schedule")?.let { schedules.add(ScheduleRecord.fromJson(it)) }
                     }
-                    val report = item.obj("taskReport")?.let { TaskReportCard.fromJson(it) }
                     val usageRaw = item.obj("usage")
                     val metrics = TurnMetrics.fromHistory(usageRaw) ?: AssistantMetrics()
                     val usageDuration = TurnMetrics.historyDurationMs(usageRaw)
@@ -421,7 +423,8 @@ object ChatReducer {
                         id = stableId(item, "assistant"),
                         timestamp = roundStart ?: ts,
                         thinking = item.str("thinking"),
-                        text = item.str("text"),
+                        // Completion rows stay compact: report `text` is task-detail data, not a second markdown body.
+                        text = if (report == null) item.str("text") else "",
                         tools = tools,
                         planCards = planCards,
                         taskCards = taskCards,
