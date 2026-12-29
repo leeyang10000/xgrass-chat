@@ -86,6 +86,38 @@ fun mentionedTaskIds(text: String, tasks: List<TaskMentionRef>): Set<Int> {
     return ids
 }
 
+/** Href used in Markdown so Markwon can style and open the task chip. */
+const val TASK_MENTION_HREF_PREFIX = "xgrass-task://"
+
+/**
+ * Replace known `任务 #id` runs with Markdown links so the rest of the
+ * paragraph still goes through Markwon (`code`, emphasis, lists).
+ */
+fun withTaskMentionMarkdown(text: String, tasks: List<TaskMentionRef>, locale: String): String {
+    if (text.isEmpty() || tasks.isEmpty()) return text
+    val parts = splitTaskMentions(text, tasks)
+    if (parts.none { it is TaskMentionPart.Task }) return text
+    return buildString {
+        for (part in parts) {
+            when (part) {
+                is TaskMentionPart.Text -> append(part.value)
+                is TaskMentionPart.Task -> {
+                    val label = taskMentionLabel(part.task, locale)
+                    append('[')
+                    append(escapeMarkdownLinkText(label))
+                    append("](")
+                    append(TASK_MENTION_HREF_PREFIX)
+                    append(part.task.taskId)
+                    append(')')
+                }
+            }
+        }
+    }
+}
+
+private fun escapeMarkdownLinkText(value: String): String =
+    value.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
 fun taskMentionLabel(task: TaskMentionRef, locale: String): String {
     val en = locale == "en"
     return if (task.subAgentName.isNotBlank()) {

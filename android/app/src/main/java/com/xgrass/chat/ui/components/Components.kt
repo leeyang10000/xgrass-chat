@@ -86,6 +86,7 @@ import com.xgrass.chat.data.TaskReportCard
 import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.ui.LocalOpenPreview
+import com.xgrass.chat.ui.LocalOpenTask
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
@@ -159,6 +160,9 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     val collapsedFlow = container?.settingsRepository?.codeBlockCollapsed ?: fallbackCollapsed
     val defaultCollapsed by collapsedFlow.collectAsState()
     val openPreview = LocalOpenPreview.current
+    val openTask = LocalOpenTask.current
+    val openTaskRef = remember { java.util.concurrent.atomic.AtomicReference(openTask) }
+    openTaskRef.set(openTask)
     val expansionState = remember(defaultCollapsed) { MarkdownPreviewState(defaultCollapsed) }
     val version = remember(expansionState) { androidx.compose.runtime.mutableIntStateOf(0) }
     val styleKey = listOf(
@@ -216,6 +220,13 @@ internal fun rememberMarkwon(): MarkdownRenderer {
         )
         previewPlugin.onStateChanged = { version.intValue += 1 }
         builder.usePlugin(previewPlugin)
+        builder.usePlugin(
+            MarkdownTaskMentionPlugin(
+                textColor = colors.blue.toArgb(),
+                backgroundColor = colors.blueSoft.toArgb(),
+                onOpenTask = { id -> openTaskRef.get().invoke(id) },
+            ),
+        )
         MarkdownRenderer(builder.build(), previewPlugin, styleKey, version)
     }
 }

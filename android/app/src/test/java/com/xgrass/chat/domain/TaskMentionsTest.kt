@@ -75,6 +75,15 @@ class TaskMentionsTest {
     }
 
     @Test
+    fun withTaskMentionMarkdownKeepsInlineCode() {
+        val source = "任务 #13 · researcher 成品在 `guji.html`，已完成。"
+        val md = withTaskMentionMarkdown(source, listOf(researcher), "zh")
+        assertTrue(md.contains("[任务 #13 · researcher](xgrass-task://13)"))
+        assertTrue(md.contains("`guji.html`"))
+        assertEquals(source, withTaskMentionMarkdown(source, emptyList(), "zh"))
+    }
+
+    @Test
     fun mentionLabelUsesMiddleDotAndAgentName() {
         assertEquals("任务 #13 · researcher", taskMentionLabel(researcher, "zh"))
         assertEquals("Task #13 · researcher", taskMentionLabel(researcher, "en"))

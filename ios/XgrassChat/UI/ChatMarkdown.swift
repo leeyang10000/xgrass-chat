@@ -178,10 +178,10 @@ struct ChatMarkdownView: View {
     }
 
     private func inlineText(_ text: String) -> AttributedString {
-        guard !tasks.isEmpty else { return inlineMarkdown(text) }
+        guard !tasks.isEmpty else { return styleInlineMarkdown(inlineMarkdown(text)) }
         let parts = TaskMentions.split(text, tasks: tasks)
         if !parts.contains(where: { if case .task = $0 { return true }; return false }) {
-            return inlineMarkdown(text)
+            return styleInlineMarkdown(inlineMarkdown(text))
         }
         var result = AttributedString()
         for part in parts {
@@ -197,7 +197,18 @@ struct ChatMarkdownView: View {
                 result += chip
             }
         }
-        return result
+        return styleInlineMarkdown(result)
+    }
+
+    private func styleInlineMarkdown(_ text: AttributedString) -> AttributedString {
+        var styled = text
+        let codeSize = (compact ? 12 : 13) * scale
+        for run in styled.runs {
+            guard run.inlinePresentationIntent?.contains(.code) == true else { continue }
+            styled[run.range].font = .system(size: codeSize, design: .monospaced)
+            styled[run.range].backgroundColor = c.codeBg
+        }
+        return styled
     }
 
     @ViewBuilder
@@ -242,7 +253,7 @@ struct ChatMarkdownView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(inlineMarkdown(cell))
+                                Text(styleInlineMarkdown(inlineMarkdown(cell)))
                                     .font(.system(size: 13 * scale, weight: rowIndex == 0 ? .semibold : .regular))
                                     .foregroundStyle(c.text)
                                     .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
