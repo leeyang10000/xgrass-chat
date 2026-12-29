@@ -231,7 +231,7 @@ export function CompactRow({ entry }: { entry: CompactEntry }) {
           <CompactLabel label={label} live={entry.live} />
         </summary>
         <div className="compact-summary">
-          <Markdown text={body} variant="compact" />
+          <Markdown text={body} />
         </div>
       </details>
     </div>
