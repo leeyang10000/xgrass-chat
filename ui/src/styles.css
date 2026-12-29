@@ -50,7 +50,7 @@
   --chat-line-height: 20px;
   --chat-code-size: 12px;
   --bubble-padding: 10px 14px;
-  --chat-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+  --chat-sans: "Geist", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
     "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
     sans-serif;
   --mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas,
@@ -2570,8 +2570,7 @@ html.dialog-open .topbar {
   margin-top: 16px;
 }
 
-/* The settled Turn's fold: shrink-wrap status, counts and chevron. The reply
-   stays below; no full-width hairline row. */
+/* The settled Turn's fold: caption type, smaller and muted than the reply. */
 .turn-process {
   display: inline-flex;
   align-items: center;
@@ -2579,15 +2578,16 @@ html.dialog-open .topbar {
   width: auto;
   max-width: 100%;
   min-width: 0;
-  min-height: 24px;
-  margin-bottom: 6px;
+  min-height: 20px;
+  margin-bottom: 8px;
   padding: 0;
   border: 0;
   background: none;
-  color: var(--tertiary);
+  color: var(--caption);
   font-family: var(--chat-sans);
-  font-size: 14px;
-  line-height: 24px;
+  font-size: calc(var(--chat-font-size) - 1px);
+  font-weight: 400;
+  line-height: 20px;
   text-align: left;
   cursor: pointer;
   transition: color 100ms ease;
@@ -2607,7 +2607,7 @@ html.dialog-open .topbar {
 /* Verbose keeps the completed row visible but non-collapsible. */
 .turn-process.is-static,
 .turn-process.is-static:hover {
-  color: var(--tertiary);
+  color: var(--caption);
   cursor: default;
 }
 
@@ -2622,7 +2622,7 @@ html.dialog-open .topbar {
 .turn-process-label {
   min-width: 0;
   overflow: hidden;
-  line-height: 24px;
+  line-height: inherit;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2671,13 +2671,15 @@ html.dialog-open .topbar {
   display: flex;
   align-items: center;
   max-width: 100%;
-  min-height: 24px;
+  min-height: 20px;
   padding: 0;
   border: 0;
   background: none;
-  color: var(--tertiary);
-  font-size: 14px;
-  line-height: 24px;
+  color: var(--caption);
+  font-family: var(--chat-sans);
+  font-size: calc(var(--chat-font-size) - 1px);
+  font-weight: 400;
+  line-height: 20px;
   text-align: left;
   cursor: pointer;
   transition: color 100ms ease;
@@ -3198,10 +3200,16 @@ html.dialog-open .topbar {
 .process-group-head .process-counts {
   flex: 0 0 auto;
   margin-left: 8px;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
 }
 
 .turn-process .process-counts {
   flex: 0 1 auto;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
 }
 
 .running-status[hidden] {
@@ -3230,10 +3238,10 @@ html.dialog-open .topbar {
 .assistant-content {
   min-width: 0;
   margin-top: 12px;
-  color: var(--chat-foreground);
+  color: var(--chat-foreground-strong);
   font-family: var(--chat-sans);
   font-size: var(--chat-font-size);
-  line-height: var(--chat-line-height);
+  line-height: 1.65;
   word-break: break-word;
   user-select: text;
 }
@@ -8278,20 +8286,21 @@ html.dark :is(.slash-item-active, .model-option-active) {
 .compact-row details,
 .compact-row .compact-label,
 .compact-row .compact-error-text {
-  max-width: min(100%, 640px);
+  max-width: 100%;
   width: max-content;
 }
 
 .compact-row details,
 .compact-row .compact-label {
-  color: var(--tertiary);
+  color: var(--caption);
   font-family: var(--chat-sans);
-  font-size: var(--chat-font-size);
-  line-height: var(--chat-line-height);
+  font-size: calc(var(--chat-font-size) - 1px);
+  font-weight: 400;
+  line-height: 20px;
 }
 
 .compact-row details[open] {
-  width: min(100%, 640px);
+  width: 100%;
 }
 
 .compact-row details[open] summary {
@@ -8368,10 +8377,10 @@ html.dark :is(.slash-item-active, .model-option-active) {
   border: 0.5px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--surface);
-  color: var(--chat-foreground);
+  color: var(--chat-foreground-strong);
   font-family: var(--chat-sans);
   font-size: var(--chat-font-size);
-  line-height: var(--chat-line-height);
+  line-height: 1.65;
 }
 
 @media (pointer: coarse) {
