@@ -864,3 +864,57 @@ final class ComposerHelpersTests: XCTestCase {
         XCTAssertEqual(items[1].preview, "（附件）")
     }
 }
+
+final class TaskMentionsTests: XCTestCase {
+    private let researcher = TaskMentionRef(
+        taskId: 13,
+        subAgentName: "researcher",
+        task: "look up prices",
+        status: "running",
+        subAgentId: 2
+    )
+
+    func testSplitHighlightsTaskHash() {
+        let parts = TaskMentions.split("已派发 任务 #13 去查价", tasks: [researcher])
+        XCTAssertEqual(parts.count, 3)
+        XCTAssertEqual(parts[0], .text("已派发 "))
+        if case .task(let task) = parts[1] {
+            XCTAssertEqual(task.subAgentName, "researcher")
+        } else {
+            XCTFail("expected task mention")
+        }
+        XCTAssertEqual(parts[2], .text(" 去查价"))
+        let english = TaskMentions.split("See Task #13 next.", tasks: [researcher])
+        if case .task = english[1] {} else { XCTFail("expected Task #13") }
+    }
+
+    func testTrailingAgentNameIsConsumed() {
+        let parts = TaskMentions.split("已创建 任务 #13 · researcher，正在处理。", tasks: [researcher])
+        XCTAssertEqual(parts[0], .text("已创建 "))
+        XCTAssertEqual(parts[2], .text("，正在处理。"))
+        let bullet = TaskMentions.split("已创建 任务 #13 • researcher。", tasks: [researcher])
+        XCTAssertEqual(bullet[2], .text("。"))
+    }
+
+    func testBareHashOnlyMatchesKnownTask() {
+        let parts = TaskMentions.split("follow #13 not #99 or ##13", tasks: [researcher])
+        let ids = parts.compactMap { part -> Int? in
+            if case .task(let task) = part { return task.taskId }
+            return nil
+        }
+        XCTAssertEqual(ids, [13])
+    }
+
+    func testProcessDurationMatchesTauri() {
+        XCTAssertEqual(TurnActions.formatProcessDuration(0), "")
+        XCTAssertEqual(TurnActions.formatProcessDuration(500), "500ms")
+        XCTAssertEqual(TurnActions.formatProcessDuration(12_000), "12s")
+        XCTAssertEqual(
+            TurnActions.processStatus(
+                live: false, thinkingRunning: false, toolsRunning: false,
+                stopReason: "stop", hasError: false, durationMs: 12_000
+            ),
+            "已完成 12s"
+        )
+    }
+}

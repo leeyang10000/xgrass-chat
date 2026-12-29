@@ -99,7 +99,6 @@ struct ChatTimelineView: View {
     @State private var lastEntryCount = 0
     @State private var metrics: [String: AssistantMetrics] = [:]
     @State private var usageMetrics: UsageBox? = nil
-    @State private var showJump = false
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -268,29 +267,7 @@ struct ChatTimelineView: View {
                 .sheet(item: $usageMetrics) { box in
                     UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
                 }
-                .sheet(isPresented: $showJump) {
-                    JumpToTurnSheet(items: TurnJump.items(state.entries)) { id in
-                        showJump = false
-                        following = false
-                        reader.scrollTo(id, anchor: .top)
-                    }
-                }
-
                 HStack(spacing: 10) {
-                    if TurnJump.items(state.entries).count >= 2 {
-                        Button { showJump = true } label: {
-                            Image(systemName: "list.bullet")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(c.text)
-                                .frame(width: 44, height: 44)
-                                .background(c.surface)
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
-                                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("跳到轮次")
-                    }
                     if !following && distanceToBottom > 80 {
                         Button {
                             pinToBottom(reader, animated: true)
@@ -470,23 +447,7 @@ struct ChatTimelineView: View {
     }
 
     private func compactRow(_ compact: CompactEntry) -> some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: compact.live ? "arrow.triangle.2.circlepath" : "archivebox")
-                Text(compact.live ? "正在压缩上下文…" : "已压缩 \(compact.count) 条上下文").font(.system(size: 12 * scale, weight: .medium))
-            }
-            .foregroundStyle(c.tertiary)
-            if !compact.summary.isEmpty {
-                Text(compact.summary)
-                    .font(.system(size: 12 * scale, design: .monospaced))
-                    .foregroundStyle(c.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 8)
-        .frame(maxWidth: .infinity)
-        .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
+        CompactSummaryRow(entry: compact)
     }
 
     private func reminderRow(_ reminder: ReminderEntry) -> some View {
@@ -593,12 +554,23 @@ struct AssistantRow: View {
                 Label(retry, systemImage: "arrow.clockwise").font(.system(size: 12 * scale))
                     .foregroundStyle(c.amber)
             }
-            if !assistant.text.isEmpty && assistant.taskReports.isEmpty {
+            if !assistant.text.isEmpty {
                 AssistantMarkdownBubble(text: assistant.text, defaultCollapseCode: codeCollapsed,
-                                        onPreviewFence: onPreviewFence)
+                                        onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask)
                     .contextMenu {
                         Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
                     }
+                ForEach(unmentionedReports, id: \.taskId) { report in
+                    TaskReportMentionLine(report: report, onOpen: { onOpenTask(report.taskId) })
+                }
+            } else if !mentions.isEmpty {
+                ForEach(mentions, id: \.taskId) { task in
+                    if let report = assistant.taskReports.first(where: { $0.taskId == task.taskId }) {
+                        TaskReportMentionLine(report: report, onOpen: { onOpenTask(task.taskId) })
+                    } else {
+                        TaskMentionChip(task: task, onOpen: { onOpenTask(task.taskId) })
+                    }
+                }
             }
             if let error = assistant.error {
                 XBanner(text: error, kind: .error)
@@ -619,20 +591,6 @@ struct AssistantRow: View {
                                 onPreviewFence((card.title.isEmpty ? "计划" : card.title) + ".md", plan)
                             }
                         }
-                    }
-                }
-            }
-            if !assistant.taskCards.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(assistant.taskCards) { card in
-                        TaskCardRow(card: card) { onOpenTask(card.taskId) }
-                    }
-                }
-            }
-            if !assistant.taskReports.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(assistant.taskReports, id: \.taskId) { report in
-                        TaskReportCardView(report: report) { onOpenTask(report.taskId) }
                     }
                 }
             }
@@ -731,6 +689,19 @@ struct AssistantRow: View {
 
     private var copyColor: Color { copied ? c.green : c.tertiary }
 
+    private var mentions: [TaskMentionRef] {
+        TaskMentions.from(cards: assistant.taskCards, reports: assistant.taskReports)
+    }
+
+    private var unmentionedReports: [TaskReportCard] {
+        let mentioned = TaskMentions.mentionedIds(assistant.text, tasks: mentions)
+        var seen = Set<Int>()
+        return assistant.taskReports.filter { report in
+            if mentioned.contains(report.taskId) { return false }
+            return seen.insert(report.taskId).inserted
+        }
+    }
+
     private var processArea: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button { withAnimation(.easeInOut(duration: 0.15)) { processToggled = !processExpanded } } label: {
@@ -745,18 +716,13 @@ struct AssistantRow: View {
                             .foregroundStyle(c.tertiary)
                             .lineLimit(1)
                     }
-                    Spacer(minLength: 8)
-                    Text(processExpanded
-                         ? (locale == "en" ? "Collapse" : "折叠")
-                         : (locale == "en" ? "Expand" : "展开"))
-                        .font(.system(size: 11 * scale, weight: .medium))
-                        .foregroundStyle(c.secondary)
-                        .frame(minHeight: 32)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(processStatusColor)
+                        .rotationEffect(.degrees(processExpanded ? 180 : 0))
                 }
-                .frame(minHeight: 33)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(c.border).frame(height: 0.5)
-                }
+                .frame(minHeight: 32, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1534,44 +1500,111 @@ struct ScheduleCardRow: View {
     }
 }
 
-struct JumpToTurnSheet: View {
-    let items: [TurnJumpItem]
-    var onPick: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
+private struct CompactSummaryRow: View {
+    let entry: CompactEntry
+    @State private var expanded = false
     @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    private var label: String {
+        let en = locale == "en"
+        if entry.count > 0 { return en ? "Compacted \(entry.count) messages" : "已压缩 \(entry.count) 条历史" }
+        if entry.live { return en ? "Background compaction submitted; you can keep chatting." : "已提交后台压缩，可继续聊天。" }
+        return en ? "Compacted history" : "已压缩历史"
+    }
+
+    var body: some View {
+        let body = entry.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 0) {
+            Button {
+                guard !body.isEmpty else { return }
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: entry.live ? "arrow.triangle.2.circlepath" : "archivebox")
+                        .font(.system(size: 12))
+                    Text(label).font(.system(size: 12 * scale))
+                    if entry.live {
+                        Text(locale == "en" ? "Compacting context…" : "正在压缩上下文")
+                            .font(.system(size: 12 * scale))
+                            .foregroundStyle(c.blue)
+                    }
+                    if !body.isEmpty {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                    }
+                }
+                .foregroundStyle(c.caption)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(expanded
+                                ? (locale == "en" ? "Collapse compacted history" : "折叠压缩摘要")
+                                : (locale == "en" ? "Expand compacted history" : "展开压缩摘要"))
+            if expanded, !body.isEmpty {
+                ScrollView {
+                    ChatMarkdownView(text: body, compact: true)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                }
+                .frame(maxHeight: 320)
+                .background(c.surface)
+                .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))
+                .padding(.top, 6)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct TaskMentionChip: View {
+    let task: TaskMentionRef
+    var onOpen: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     var body: some View {
-        NavigationStack {
-            List(items) { item in
-                Button {
-                    onPick(item.id)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(locale == "en" ? "Turn \(item.index)" : "轮次 \(item.index)")
-                            .font(XTheme.chromeFont(13, weight: .semibold))
-                            .foregroundStyle(c.text)
-                        if !item.preview.isEmpty {
-                            Text(item.preview).font(.system(size: 13)).foregroundStyle(c.secondary).lineLimit(2)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                }
-                .listRowBackground(c.surface)
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(c.bg)
-            .navigationTitle(locale == "en" ? "Jump to turn" : "跳到轮次")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(locale == "en" ? "Close" : "关闭") { dismiss() }
-                }
-            }
+        let label = TaskMentions.label(task, locale: locale)
+        Button(action: onOpen) {
+            Text(label)
+                .font(.system(size: UiMetrics.chatTextSize * scale, weight: .semibold))
+                .foregroundStyle(c.blue)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(c.blueSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .buttonStyle(.plain)
+        .accessibilityLabel(locale == "en" ? "Open \(label)" : "打开\(label)")
+    }
+}
+
+private struct TaskReportMentionLine: View {
+    let report: TaskReportCard
+    var onOpen: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        let task = TaskMentionRef(
+            taskId: report.taskId,
+            subAgentName: report.subAgentName,
+            task: report.task,
+            title: report.shortTitle,
+            status: report.status
+        )
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            TaskMentionChip(task: task, onOpen: onOpen)
+            Text(TaskMentions.reportFollowOn(report.status, locale: locale))
+                .font(.system(size: UiMetrics.chatTextSize * scale))
+                .foregroundStyle(c.text)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minHeight: 32)
     }
 }

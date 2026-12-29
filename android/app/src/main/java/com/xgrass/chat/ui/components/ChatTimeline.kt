@@ -21,6 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.rotate
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -71,7 +74,13 @@ import com.xgrass.chat.domain.PreviewKindClassifier
 import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.TurnFooterTarget
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.domain.TaskMentionRef
 import com.xgrass.chat.domain.deriveTurnFooters
+import com.xgrass.chat.domain.mentionedTaskIds
+import com.xgrass.chat.domain.taskMentionLabel
+import com.xgrass.chat.domain.taskMentionsFromEntry
+import com.xgrass.chat.domain.taskReportFollowOn
+import com.xgrass.chat.data.TaskReportCard
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
@@ -194,26 +203,132 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
 private fun CompactSummary(entry: CompactEntry) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
-    Column(
-        Modifier.fillMaxWidth().background(c.bgSoft, RoundedCornerShape(UiRadius.md)).padding(horizontal = 14.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
+    val body = entry.summary.trim()
+    var expanded by rememberSaveable(entry.id) { mutableStateOf(false) }
+    val label = when {
+        entry.count > 0 -> if (en) "Compacted ${entry.count} messages" else "已压缩 ${entry.count} 条历史"
+        entry.live -> if (en) "Background compaction submitted; you can keep chatting." else "已提交后台压缩，可继续聊天。"
+        else -> if (en) "Compacted history" else "已压缩历史"
+    }
+    val action = if (expanded) (if (en) "Collapse compacted history" else "折叠压缩摘要") else (if (en) "Expand compacted history" else "展开压缩摘要")
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
+            Modifier
+                .heightIn(min = 32.dp)
+                .then(
+                    if (body.isNotBlank()) {
+                        Modifier.clickable(role = Role.Button, onClickLabel = action) { expanded = !expanded }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Icon(if (entry.live) Icons.Outlined.Sync else Icons.Outlined.Archive, null, tint = c.tertiary, modifier = Modifier.size(16.dp))
-            Text(
-                if (entry.live) (if (en) "Compacting context…" else "正在压缩上下文…")
-                else (if (en) "Compacted ${entry.count} messages" else "已压缩 ${entry.count} 条上下文"),
-                color = c.tertiary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium,
+            Icon(
+                if (entry.live) Icons.Outlined.Sync else Icons.Outlined.Archive,
+                contentDescription = null,
+                tint = c.caption,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(label, color = c.caption, style = XType.base(12f * chatFontScale(), 1.35f))
+            if (entry.live) {
+                Text(
+                    if (en) "Compacting context…" else "正在压缩上下文",
+                    color = c.blue,
+                    style = XType.base(12f * chatFontScale(), 1.35f),
+                )
+            }
+            if (body.isNotBlank()) {
+                Icon(
+                    Icons.Outlined.ExpandMore,
+                    contentDescription = null,
+                    tint = c.caption,
+                    modifier = Modifier.size(14.dp).rotate(if (expanded) 180f else 0f),
+                )
+            }
+        }
+        if (expanded && body.isNotBlank()) {
+            ChatMarkdownText(
+                text = body,
+                messageKey = "${entry.id}#compact",
+                compact = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState())
+                    .background(c.surface, RoundedCornerShape(UiRadius.md))
+                    .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.md))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             )
         }
-        if (entry.summary.isNotBlank()) {
-            SelectionContainer { Text(entry.summary, color = c.secondary, style = XType.mono(12f, chatFontScale()), modifier = Modifier.fillMaxWidth()) }
+    }
+}
+
+@Composable
+private fun AssistantTaskMentionLines(
+    mentions: List<TaskMentionRef>,
+    reports: List<TaskReportCard>,
+    onOpenTask: (Int) -> Unit,
+) {
+    val reportsById = remember(reports) { reports.associateBy { it.taskId } }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (task in mentions) {
+            val report = reportsById[task.taskId]
+            if (report != null) TaskReportMentionLine(report, onOpenTask)
+            else TaskMentionLine(task, onOpenTask)
         }
     }
+}
+
+@Composable
+private fun TaskReportMentionLine(report: TaskReportCard, onOpenTask: (Int) -> Unit) {
+    val locale = LocalAppLocale.current
+    val follow = taskReportFollowOn(report.status, locale)
+    val task = TaskMentionRef(
+        taskId = report.taskId,
+        subAgentName = report.subAgentName,
+        task = report.task,
+        title = report.shortTitle,
+        status = report.status,
+    )
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 32.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TaskMentionChip(task, onClick = { onOpenTask(task.taskId) })
+        if (follow.isNotEmpty()) {
+            Text(follow, color = LocalXColors.current.text, style = XType.chatBody(chatFontScale()))
+        }
+    }
+}
+
+@Composable
+private fun TaskMentionLine(task: TaskMentionRef, onOpenTask: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+        TaskMentionChip(task, onClick = { onOpenTask(task.taskId) })
+    }
+}
+
+@Composable
+internal fun TaskMentionChip(task: TaskMentionRef, onClick: () -> Unit) {
+    val c = LocalXColors.current
+    val locale = LocalAppLocale.current
+    val label = taskMentionLabel(task, locale)
+    val open = if (locale == "en") "Open $label" else "打开$label"
+    Text(
+        label,
+        color = c.blue,
+        fontWeight = FontWeight.SemiBold,
+        style = XType.chatBody(chatFontScale()),
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(c.blueSoft)
+            .clickable(role = Role.Button, onClickLabel = open, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    )
 }
 
 @Composable
@@ -253,10 +368,18 @@ private fun AssistantMessage(
                 Text(it, color = c.amber, style = MaterialTheme.typography.bodySmall)
             }
         }
-        if (entry.text.isNotBlank() && entry.taskReports.isEmpty()) {
+        val mentions = remember(entry.taskCards, entry.taskReports) {
+            taskMentionsFromEntry(entry.taskCards, entry.taskReports)
+        }
+        if (entry.text.isNotBlank()) {
             var menu by remember { mutableStateOf(false) }
             Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
-                AssistantMarkdownBubble(entry.text, messageKey = entry.id)
+                AssistantMarkdownBubble(
+                    entry.text,
+                    messageKey = entry.id,
+                    tasks = mentions,
+                    onOpenTask = onOpenTask,
+                )
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
                         text = { Text(if (en) "Quote" else "引用") },
@@ -264,6 +387,8 @@ private fun AssistantMessage(
                     )
                 }
             }
+        } else if (mentions.isNotEmpty()) {
+            AssistantTaskMentionLines(mentions, entry.taskReports, onOpenTask)
         }
         entry.error?.let { ErrorBanner(it) }
         for (card in entry.planCards) {
@@ -274,8 +399,15 @@ private fun AssistantMessage(
                 onOpenPreview(PreviewRequest(source))
             }
         }
-        for (card in entry.taskCards) TaskCardView(card, onOpenTask)
-        for (report in entry.taskReports) key(report.taskId) { TaskReportCardView(report, onOpenTask) }
+        if (entry.text.isNotBlank()) {
+            val mentioned = remember(entry.text, mentions) { mentionedTaskIds(entry.text, mentions) }
+            for (report in entry.taskReports.distinctBy { it.taskId }) {
+                if (report.taskId in mentioned) continue
+                key("report-line-${report.taskId}") {
+                    TaskReportMentionLine(report, onOpenTask)
+                }
+            }
+        }
         for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
         if (entry.presented.isNotEmpty()) {
             PresentedFiles(entry.presented, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }

@@ -43,17 +43,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ToolUi
-import com.xgrass.chat.domain.formatTurnDuration
+import com.xgrass.chat.domain.formatProcessDuration
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXChatFontScale
 import com.xgrass.chat.ui.LocalXColors
@@ -175,7 +175,7 @@ internal fun processStatus(entry: AssistantEntry, locale: String): String {
         entry.stopReason == "aborted" -> if (en) "Stopped" else "已停止"
         entry.stopReason == "interrupted" -> if (en) "Paused" else "已暂停"
         entry.stopReason == "error" || (entry.error != null && entry.text.isBlank()) -> if (en) "Failed" else "处理失败"
-        entry.durationMs > 0 -> (if (en) "Completed in " else "已完成，用时 ") + formatTurnDuration(entry.durationMs, locale)
+        entry.durationMs > 0 -> (if (en) "Completed " else "已完成 ") + formatProcessDuration(entry.durationMs)
         else -> if (en) "Completed" else "已完成"
     }
 }
@@ -217,21 +217,36 @@ internal fun ChatProcess(
     val action = if (expanded) (if (en) "Collapse process" else "折叠过程") else (if (en) "Expand process" else "展开过程")
     Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 33.dp)
+            Modifier.heightIn(min = 32.dp)
                 .then(if (canExpand) Modifier.clickable(role = Role.Button, onClickLabel = action) { expanded = !expanded } else Modifier),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(processStatus(entry, locale), style = XType.base(14f * scale, 1.3f), color = statusColor,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(counts, color = c.tertiary, style = XType.base(13f * scale, 1.35f),
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Text(
+                processStatus(entry, locale),
+                style = XType.base(14f * scale, 1.3f),
+                color = statusColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (counts.isNotEmpty()) {
+                Text(
+                    counts,
+                    color = c.tertiary,
+                    style = XType.base(13f * scale, 1.35f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (canExpand) {
-                Text(if (expanded) (if (en) "Collapse" else "折叠") else (if (en) "Expand" else "展开"),
-                    color = c.secondary, style = XType.micro(scale), fontWeight = FontWeight.Medium)
+                Icon(
+                    Icons.Outlined.ExpandMore,
+                    contentDescription = action,
+                    tint = statusColor,
+                    modifier = Modifier.size(16.dp).rotate(if (expanded) 180f else 0f),
+                )
             }
         }
-        Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
         if (expanded && canExpand) {
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 if (entry.thinking.isNotBlank()) {

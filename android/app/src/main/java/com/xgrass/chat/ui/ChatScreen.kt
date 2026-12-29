@@ -1,7 +1,6 @@
 @file:OptIn(
     androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
     androidx.compose.foundation.ExperimentalFoundationApi::class,
-    androidx.compose.material3.ExperimentalMaterial3Api::class,
 )
 
 package com.xgrass.chat.ui
@@ -22,7 +21,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -48,10 +46,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.FormatListBulleted
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,7 +70,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -88,7 +81,6 @@ import com.xgrass.chat.ui.components.ApprovalCardView
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
 import com.xgrass.chat.ui.components.ChatCodeBlockState
-import com.xgrass.chat.domain.turnJumpItems
 import com.xgrass.chat.ui.components.ChatTimeline
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
@@ -145,8 +137,6 @@ fun ChatScreen(
     var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
     var followBottom by remember(session?.generation) { mutableStateOf(true) }
     var showBackToBottom by remember(session?.generation) { mutableStateOf(false) }
-    var showJump by remember(session?.generation) { mutableStateOf(false) }
-    val jumpItems = remember(chat.entries) { turnJumpItems(chat.entries) }
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -368,60 +358,27 @@ fun ChatScreen(
                             onQuote = { container.chatController.addQuote(it) },
                         )
                     }
-                    Row(
-                        Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (jumpItems.size >= 2) {
-                            Box(
-                                Modifier.size(44.dp).shadow(3.dp, CircleShape, clip = false)
-                                    .background(c.surface, CircleShape)
-                                    .border(UiRadius.hairline, c.borderStrong, CircleShape)
-                                    .clickable { showJump = true },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    Icons.Outlined.FormatListBulleted,
-                                    contentDescription = L("跳到轮次", "Jump to turn"),
-                                    tint = c.secondary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
+                    if (showBackToBottom) {
+                        Box(
+                            Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
+                                .size(44.dp)
+                                .shadow(3.dp, CircleShape, clip = false)
+                                .background(c.surface, CircleShape)
+                                .border(UiRadius.hairline, c.borderStrong, CircleShape)
+                                .clickable {
+                                    followBottom = true
+                                    showBackToBottom = false
+                                    scope.launch { alignLastEnd() }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.ArrowDownward,
+                                contentDescription = L("回到底部", "Back to bottom"),
+                                tint = c.secondary,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                        if (showBackToBottom) {
-                            Box(
-                                Modifier.size(44.dp)
-                                    .shadow(3.dp, CircleShape, clip = false)
-                                    .background(c.surface, CircleShape)
-                                    .border(UiRadius.hairline, c.borderStrong, CircleShape)
-                                    .clickable {
-                                        followBottom = true
-                                        showBackToBottom = false
-                                        scope.launch { alignLastEnd() }
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    Icons.Outlined.ArrowDownward,
-                                    contentDescription = L("回到底部", "Back to bottom"),
-                                    tint = c.secondary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                    }
-                    if (showJump) {
-                        JumpToTurnSheet(
-                            items = jumpItems,
-                            onPick = { id ->
-                                showJump = false
-                                followBottom = false
-                                val index = chat.entries.indexOfFirst { it.id == id }
-                                if (index >= 0) scope.launch { listState.scrollToItem(index) }
-                            },
-                            onDismiss = { showJump = false },
-                        )
                     }
                 }
                 if (historyError != null) {
@@ -554,38 +511,5 @@ private fun readAttachment(context: Context, uri: Uri): Result<PendingAttachment
         } ?: throw IllegalArgumentException("无法读取文件：$name")
         val mime = context.contentResolver.getType(uri)
         PendingAttachment(name = name, bytes = bytes, mime = mime, uri = uri.toString())
-    }
-}
-
-@Composable
-private fun JumpToTurnSheet(
-    items: List<com.xgrass.chat.domain.TurnJumpItem>,
-    onPick: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val c = LocalXColors.current
-    val en = LocalAppLocale.current == "en"
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = c.surface) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
-            Text(
-                if (en) "Jump to turn" else "跳到轮次",
-                color = c.text,
-                style = XType.title16(),
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            items.forEach { item ->
-                Column(
-                    Modifier.fillMaxWidth().clickable { onPick(item.id) }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                ) {
-                    Text(if (en) "Turn ${item.index}" else "轮次 ${item.index}", color = c.text, fontWeight = FontWeight.SemiBold)
-                    if (item.preview.isNotBlank()) {
-                        Text(item.preview, color = c.secondary, style = XType.caption(), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-            }
-        }
     }
 }

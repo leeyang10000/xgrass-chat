@@ -126,11 +126,13 @@ struct AssistantMarkdownBubble: View {
     let text: String
     var defaultCollapseCode: Bool = true
     var onPreviewFence: ((String, String) -> Void)? = nil
+    var tasks: [TaskMentionRef] = []
+    var onOpenTask: ((Int) -> Void)? = nil
     @Environment(\.xColors) private var c
 
     var body: some View {
         ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
-                         onPreviewFence: onPreviewFence)
+                         onPreviewFence: onPreviewFence, tasks: tasks, onOpenTask: onOpenTask)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -147,8 +149,11 @@ struct ChatMarkdownView: View {
     var defaultCollapseCode: Bool = true
     var compact: Bool = false
     var onPreviewFence: ((String, String) -> Void)? = nil
+    var tasks: [TaskMentionRef] = []
+    var onOpenTask: ((Int) -> Void)? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
 
     private var bodySize: CGFloat { (compact ? 13 : UiMetrics.chatTextSize) * scale }
     private var bodyColor: Color { compact ? c.secondary : c.text }
@@ -161,18 +166,50 @@ struct ChatMarkdownView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            guard url.scheme == "xgrass-task" else { return .systemAction }
+            let raw = url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let id = Int(raw) {
+                onOpenTask?(id)
+                return .handled
+            }
+            return .systemAction
+        })
+    }
+
+    private func inlineText(_ text: String) -> AttributedString {
+        guard !tasks.isEmpty else { return inlineMarkdown(text) }
+        let parts = TaskMentions.split(text, tasks: tasks)
+        if !parts.contains(where: { if case .task = $0 { return true }; return false }) {
+            return inlineMarkdown(text)
+        }
+        var result = AttributedString()
+        for part in parts {
+            switch part {
+            case .text(let value):
+                result += inlineMarkdown(value)
+            case .task(let task):
+                var chip = AttributedString(TaskMentions.label(task, locale: locale))
+                chip.link = URL(string: "xgrass-task://\(task.taskId)")
+                chip.foregroundColor = c.blue
+                chip.backgroundColor = c.blueSoft
+                chip.inlinePresentationIntent = .stronglyEmphasized
+                result += chip
+            }
+        }
+        return result
     }
 
     @ViewBuilder
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let text):
-            Text(inlineMarkdown(text))
+            Text(inlineText(text))
                 .font(.system(size: headingSize(level) * scale, weight: .semibold))
                 .foregroundStyle(bodyColor)
                 .padding(.top, compact ? 0 : 2)
         case .paragraph(let text):
-            Text(inlineMarkdown(text))
+            Text(inlineText(text))
                 .font(.system(size: bodySize))
                 .foregroundStyle(bodyColor)
                 .lineSpacing(compact ? 2 : 4)
@@ -185,7 +222,7 @@ struct ChatMarkdownView: View {
                     .font(.system(size: bodySize, weight: ordered ? .medium : .bold))
                     .foregroundStyle(c.tertiary)
                     .frame(minWidth: compact ? 14 : 18, alignment: .trailing)
-                Text(inlineMarkdown(text))
+                Text(inlineText(text))
                     .font(.system(size: bodySize))
                     .foregroundStyle(bodyColor)
                     .lineSpacing(compact ? 2 : 3)
@@ -193,7 +230,7 @@ struct ChatMarkdownView: View {
         case .quote(let text):
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
                 Rectangle().fill(c.borderStrong).frame(width: 3)
-                Text(inlineMarkdown(text))
+                Text(inlineText(text))
                     .font(.system(size: bodySize))
                     .foregroundStyle(c.secondary)
                     .lineSpacing(compact ? 2 : 3)

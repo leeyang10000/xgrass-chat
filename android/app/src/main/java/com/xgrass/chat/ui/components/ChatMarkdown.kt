@@ -37,9 +37,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.PreviewSource
@@ -180,6 +183,8 @@ fun ChatMarkdownText(
     modifier: Modifier = Modifier,
     selectable: Boolean = true,
     compact: Boolean = false,
+    tasks: List<com.xgrass.chat.domain.TaskMentionRef> = emptyList(),
+    onOpenTask: ((Int) -> Unit)? = null,
 ) {
     val segments = remember(text) { splitChatMarkdown(text) }
     val renderer = rememberMarkwon()
@@ -191,13 +196,26 @@ fun ChatMarkdownText(
         for (segment in segments) {
             when (segment) {
                 is ChatMarkdownSegment.Prose -> {
-                    MarkdownText(
-                        text = segment.text,
-                        modifier = Modifier.fillMaxWidth(),
-                        selectable = selectable,
-                        renderer = renderer,
-                        compact = compact,
-                    )
+                    val parts = remember(segment.text, tasks) {
+                        com.xgrass.chat.domain.splitTaskMentions(segment.text, tasks)
+                    }
+                    val hasMention = onOpenTask != null && parts.any { it is com.xgrass.chat.domain.TaskMentionPart.Task }
+                    if (hasMention) {
+                        TaskMentionProse(
+                            parts = parts,
+                            onOpenTask = onOpenTask!!,
+                            selectable = selectable,
+                            compact = compact,
+                        )
+                    } else {
+                        MarkdownText(
+                            text = segment.text,
+                            modifier = Modifier.fillMaxWidth(),
+                            selectable = selectable,
+                            renderer = renderer,
+                            compact = compact,
+                        )
+                    }
                 }
                 is ChatMarkdownSegment.Code -> {
                     val key = "$messageKey#$codeIndex"
@@ -223,6 +241,8 @@ fun AssistantMarkdownBubble(
     messageKey: String,
     modifier: Modifier = Modifier,
     selectable: Boolean = true,
+    tasks: List<com.xgrass.chat.domain.TaskMentionRef> = emptyList(),
+    onOpenTask: ((Int) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
@@ -230,6 +250,8 @@ fun AssistantMarkdownBubble(
         text = text,
         messageKey = messageKey,
         selectable = selectable,
+        tasks = tasks,
+        onOpenTask = onOpenTask,
         modifier = modifier
             .fillMaxWidth()
             .background(c.surfaceStrong, shape)
@@ -238,6 +260,53 @@ fun AssistantMarkdownBubble(
                 vertical = UiMetrics.userBubblePaddingV.dp,
             ),
     )
+}
+
+@Composable
+internal fun TaskMentionProse(
+    parts: List<com.xgrass.chat.domain.TaskMentionPart>,
+    onOpenTask: (Int) -> Unit,
+    selectable: Boolean,
+    compact: Boolean,
+) {
+    val c = LocalXColors.current
+    val locale = LocalAppLocale.current
+    val textColor = if (compact) c.secondary else c.text
+    val spSize = (if (compact) 13f else UiMetrics.chatTextSize) * chatFontScale()
+    val lineRatio = if (compact) 1.4f else UiMetrics.chatLineRatio
+    val annotated = buildAnnotatedString {
+        for (part in parts) {
+            when (part) {
+                is com.xgrass.chat.domain.TaskMentionPart.Text -> append(part.value)
+                is com.xgrass.chat.domain.TaskMentionPart.Task -> {
+                    val label = com.xgrass.chat.domain.taskMentionLabel(part.task, locale)
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            "task-${part.task.taskId}",
+                            TextLinkStyles(
+                                style = SpanStyle(
+                                    color = c.blue,
+                                    fontWeight = FontWeight.SemiBold,
+                                    background = c.blueSoft,
+                                ),
+                            ),
+                        ) { onOpenTask(part.task.taskId) },
+                    ) {
+                        append(label)
+                    }
+                }
+            }
+        }
+    }
+    val body: @Composable () -> Unit = {
+        Text(
+            annotated,
+            modifier = Modifier.fillMaxWidth(),
+            color = textColor,
+            style = XType.base(spSize, lineRatio, fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif),
+        )
+    }
+    if (selectable) SelectionContainer { body() } else body()
 }
 
 private val knownLanguageFamilies = setOf(

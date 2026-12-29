@@ -155,11 +155,30 @@ enum TurnActions {
         if stopReason == "aborted" { return en ? "Stopped" : "已停止" }
         if stopReason == "interrupted" { return en ? "Paused" : "已暂停" }
         if stopReason == "error" || hasError { return en ? "Failed" : "处理失败" }
-        let duration = formatDuration(durationMs, locale: locale)
+        let duration = formatProcessDuration(durationMs)
         if !duration.isEmpty {
-            return en ? "Completed in \(duration)" : "已完成，用时 \(duration)"
+            return en ? "Completed \(duration)" : "已完成 \(duration)"
         }
         return en ? "Completed" : "已完成"
+    }
+
+    /// Compact wall-clock duration used on the Tauri process fold (`12s`, `500ms`).
+    static func formatProcessDuration(_ ms: Int64) -> String {
+        if ms <= 0 { return "" }
+        if ms < 1000 { return "\(ms)ms" }
+        var remaining = (ms + 500) / 1000
+        let days = remaining / 86_400
+        remaining %= 86_400
+        let hours = remaining / 3_600
+        remaining %= 3_600
+        let minutes = remaining / 60
+        let seconds = remaining % 60
+        var parts: [String] = []
+        if days > 0 { parts.append("\(days)d") }
+        if hours > 0 { parts.append("\(hours)h") }
+        if minutes > 0 { parts.append("\(minutes)m") }
+        if seconds > 0 || parts.isEmpty { parts.append("\(seconds)s") }
+        return parts.joined(separator: " ")
     }
 
     static func processCountsLabel(_ summary: String, locale: String = "zh") -> String {
