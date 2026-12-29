@@ -6,6 +6,9 @@
 //                            persistent preferences on the host; tasks and
 //                            knowledge do not need it)
 //
+// After changing theme.css / theme.js, bump every built-in app.json version
+// so seed upgrades $XGRASS_HOME copies, then run this script.
+//
 //   node scripts/sync-builtin-theme.mjs          # copy
 //   node scripts/sync-builtin-theme.mjs --check  # exit 1 when a copy has drifted
 import { copyFileSync, readFileSync } from "node:fs";

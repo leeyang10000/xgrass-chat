@@ -21,6 +21,12 @@ Any task that designs, redesigns, critiques, or exports a logo, wordmark, monogr
 
 Skip it for work that does not involve a logo or brand mark.
 
+## Built-in apps: bump `app.json` version
+
+Any change under `built-in-apps/{id}/app/` **must** bump that app's `app.json` `version` (patch is enough). Seed only replaces `$XGRASS_HOME/apps/{id}/app/` when the bundled version is newer; same version leaves the installed copy stale.
+
+Shared `theme.css` / `theme.js` / `hoststate.js`: bump **every** built-in `app.json` that receives the copy, then run `node scripts/sync-builtin-theme.mjs`.
+
 ## Cargo `target/`
 
 Use the default workspace `target/` directory. Do not pass `--target-dir`, do not set `CARGO_TARGET_DIR`, and do not create extra trees such as `target-http`, `target-tests`, or `target-agent`.

@@ -9,8 +9,9 @@
  * Load synchronously from <head> (before style.css paints) so the cached
  * appearance is applied before first paint.
  *
- * This file is identical in every built-in app. Edit one copy and run
- * `node scripts/sync-builtin-theme.mjs`.
+ * This file is identical in every built-in app. Edit knowledge's copy,
+ * bump every built-in `app.json` version so seed upgrades $XGRASS_HOME
+ * copies, then run `node scripts/sync-builtin-theme.mjs`.
  */
 (function (root, factory) {
   var api = factory(root);
