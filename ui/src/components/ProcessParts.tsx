@@ -779,7 +779,7 @@ export function RunningStatus({
   now: number;
 }) {
   const { t } = useLocale();
-  const seconds = Math.max(1, Math.round((now - startedAt) / 1000));
+  const duration = formatDuration(Math.max(1000, now - startedAt));
   const title = liveGroupTitle(steps, t);
   return (
     <div className="running-status">
@@ -788,7 +788,7 @@ export function RunningStatus({
         <span className="running-glyph" aria-hidden="true" />
         <span className="running-status-title">
           <TextShimmer active>
-            {t("running.status", { title, seconds })}
+            {t("running.status", { title, duration })}
           </TextShimmer>
         </span>
       </div>
@@ -846,7 +846,7 @@ export function formatRunSummary(
   if (durationMs && durationMs > 0) {
     return {
       prefix: t("run.doneWithDuration"),
-      duration: formatDuration(durationMs, t),
+      duration: formatDuration(durationMs),
     };
   }
   return { prefix: t("run.done") };

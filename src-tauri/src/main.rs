@@ -21,9 +21,12 @@ mod desktop_prefs;
 mod diagnostics;
 mod lan;
 mod lan_cert;
+mod round_notify;
 mod screenshot;
 mod secure_store;
 mod sidecar;
+
+use round_notify::{apply_activity_event, notice_body, ActivityTracker};
 
 use sidecar::{SidecarInfo, SidecarManager};
 
@@ -1402,19 +1405,6 @@ fn log_tray_rect(
     }
 }
 
-/// What the lead and its workers are doing right now, so a system
-/// notification fires only once the whole round has settled.
-#[derive(Default)]
-struct ActivityTracker {
-    /// The lead has an open run (`turn-start` seen, `done` not yet).
-    main_running: bool,
-    /// Task ids of workers that are still running.
-    workers: std::collections::HashSet<i64>,
-    /// Bumped by every activity event; a pending notification is dropped when
-    /// the counter moved while it waited.
-    generation: u64,
-}
-
 /// A quiet period after the last settling event. A worker report or a queued
 /// message can start the next run right away, and that must not notify.
 const NOTIFY_QUIET_MS: u64 = 2000;
@@ -1433,14 +1423,11 @@ fn window_needs_attention(app: &tauri::AppHandle) -> bool {
     }
 }
 
-fn notify_round_done(app: &tauri::AppHandle) {
+fn notify_round_done(app: &tauri::AppHandle, pending: Option<String>) {
     let english = crate::desktop_prefs::get_pref(app, "locale")
         .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("en"));
-    let (title, body) = if english {
-        ("Xgrass Chat", "The reply is ready.")
-    } else {
-        ("Xgrass Chat", "回复已完成")
-    };
+    let title = "Xgrass Chat";
+    let body = notice_body(english, pending);
     set_unread(
         app,
         UNREAD_DONE.load(std::sync::atomic::Ordering::SeqCst) + 1,
@@ -1492,65 +1479,28 @@ fn observe_activity(
     activity: &Arc<std::sync::Mutex<ActivityTracker>>,
     event: &Value,
 ) {
-    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-    let agent = event.get("agent");
-    let task_id = agent
-        .and_then(|agent| agent.get("taskId"))
-        .and_then(Value::as_i64);
-    let status = agent
-        .and_then(|agent| agent.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let mut settled = false;
-    let generation;
-    {
+    let generation = {
         let mut state = activity.lock().unwrap_or_else(|error| error.into_inner());
-        match kind {
-            "turn-start" => state.main_running = true,
-            "done" => {
-                state.main_running = false;
-                settled = true;
-            }
-            "subagent" => {
-                if let Some(id) = task_id {
-                    match status {
-                        "working" => {
-                            state.workers.insert(id);
-                        }
-                        "interrupted" => {
-                            state.workers.remove(&id);
-                        }
-                        // `sleeping` also appears between a worker's own turns.
-                        _ => {}
-                    }
-                }
-            }
-            "subagent-settled" => {
-                if let Some(id) = task_id {
-                    state.workers.remove(&id);
-                }
-                settled = true;
-            }
-            "subagent-report" => settled = true,
-            _ => return,
-        }
-        state.generation += 1;
-        generation = state.generation;
-    }
-    if !settled {
+        apply_activity_event(&mut state, event)
+    };
+    let Some(generation) = generation else {
         return;
-    }
+    };
     let app = app.clone();
     let activity = Arc::clone(activity);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(NOTIFY_QUIET_MS)).await;
-        let idle = {
-            let state = activity.lock().unwrap_or_else(|error| error.into_inner());
-            state.generation == generation && !state.main_running && state.workers.is_empty()
-        };
-        if idle && window_needs_attention(&app) {
-            notify_round_done(&app);
+        if !window_needs_attention(&app) {
+            return;
         }
+        let pending = {
+            let mut state = activity.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.is_idle(generation) {
+                return;
+            }
+            state.take_pending_body()
+        };
+        notify_round_done(&app, pending);
     });
 }
 

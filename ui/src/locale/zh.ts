@@ -65,7 +65,7 @@ export const zh = {
   "history.refreshFailed": "刷新对话失败（已保留当前内容）：{message}",
   "history.retry": "重试",
 
-  "running.status": "{title}，用时 {seconds}秒 ···",
+  "running.status": "{title}，用时 {duration} ···",
 
   "duration.seconds": "{seconds}秒",
   "duration.minutes": "{minutes}分",

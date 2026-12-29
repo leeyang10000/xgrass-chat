@@ -1,5 +1,6 @@
 import type { IconName } from "./icons";
 import type { Translator } from "./locale/translate";
+import { formatWallDuration } from "./metrics.ts";
 import { fileBasename } from "./present.ts";
 import {
   editFilePreview,
@@ -118,17 +119,9 @@ export function formatExactDateTime(
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hms}`;
 }
 
-export function formatDuration(
-  milliseconds: number,
-  t: Translator,
-): string {
-  const seconds = Math.max(1, Math.round(milliseconds / 1000));
-  if (seconds < 60) return t("duration.seconds", { seconds });
-  const minutes = Math.floor(seconds / 60);
-  const rest = seconds % 60;
-  return rest
-    ? t("duration.minutesSeconds", { minutes, seconds: rest })
-    : t("duration.minutes", { minutes });
+/** Fold/live elapsed time: the same compact `d` / `h` / `m` / `s` as 总耗时. */
+export function formatDuration(milliseconds: number): string {
+  return formatWallDuration(milliseconds);
 }
 
 export function shortText(value: unknown, limit = 110): string {

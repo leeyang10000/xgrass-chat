@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatDuration,
   formatExactDateTime,
   formatRelativeTime,
   parseJsonResult,
@@ -256,4 +257,11 @@ test("relative timestamps use 刚刚 / 今天 / 昨天 and toggle to exact secon
     formatRelativeTime(new Date(2026, 11, 27, 9, 8, 0).getTime(), now, "en"),
     "Today 09:08",
   );
+});
+
+test("fold elapsed time uses compact d h m s units", () => {
+  assert.equal(formatDuration(1000), "1s");
+  assert.equal(formatDuration(3230), "3s");
+  assert.equal(formatDuration(65_000), "1m 5s");
+  assert.equal(formatDuration(7_200_000), "2h");
 });

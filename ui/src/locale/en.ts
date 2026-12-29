@@ -69,7 +69,7 @@ export const en: Record<LocaleKey, string> = {
   "history.refreshFailed": "Could not refresh conversation (current content kept): {message}",
   "history.retry": "Retry",
 
-  "running.status": "{title}, {seconds}s ···",
+  "running.status": "{title}, {duration} ···",
 
   "duration.seconds": "{seconds}s",
   "duration.minutes": "{minutes}m",
