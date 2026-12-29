@@ -8519,9 +8519,73 @@ html.dark :is(.slash-item-active, .model-option-active) {
 }
 
 .composer-chip > svg,
-.composer-chip-open > svg {
+.composer-chip-open > svg,
+.composer-chip-glyph-rest svg {
   flex: none;
   color: var(--blue);
+}
+
+.composer-chip-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.composer-chip-glyph {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+}
+
+.composer-chip-glyph-rest,
+.composer-chip-glyph-close {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 120ms ease;
+}
+
+.composer-chip-glyph-close {
+  opacity: 0;
+  color: var(--red);
+}
+
+.composer-chip:hover .composer-chip-glyph-rest,
+.composer-chip-icon-btn:focus-visible .composer-chip-glyph-rest {
+  opacity: 0;
+}
+
+.composer-chip:hover .composer-chip-glyph-close,
+.composer-chip-icon-btn:focus-visible .composer-chip-glyph-close {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .composer-chip-glyph-rest {
+    opacity: 0;
+  }
+
+  .composer-chip-glyph-close {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-chip-glyph-rest,
+  .composer-chip-glyph-close {
+    transition: none;
+  }
 }
 
 .composer-chip-open {
@@ -8608,46 +8672,11 @@ html.dark :is(.slash-item-active, .model-option-active) {
   }
 }
 
-.composer-chip-remove {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 15px;
-  height: 15px;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--tertiary);
-  cursor: pointer;
-  opacity: 0;
-  transition:
-    opacity 110ms ease,
-    background-color 110ms ease,
-    color 110ms ease;
-}
-
-.composer-chip:hover .composer-chip-remove,
-.composer-chip:focus-within .composer-chip-remove {
-  opacity: 1;
-}
-
-.composer-chip-remove:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
 .composer-chip-plan:focus-visible,
 .composer-chip-open:focus-visible,
-.composer-chip-remove:focus-visible {
+.composer-chip-icon-btn:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
-}
-
-@media (hover: none) {
-  .composer-chip-remove {
-    opacity: 1;
-  }
 }
 
 .settings-check-inline {

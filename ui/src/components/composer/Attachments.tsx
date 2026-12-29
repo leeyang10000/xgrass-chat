@@ -93,8 +93,8 @@ function ImageAttachment({
 
 /**
  * Pending files on the composer's chip row: images keep their thumbnail tiles,
- * everything else becomes a compact chip. Clicking opens the same preview as
- * before; the remove control appears on hover.
+ * everything else becomes a compact chip. Clicking the name opens preview;
+ * hovering the chip morphs the file glyph into a remove control.
  */
 export function Attachments({
   files,
@@ -132,22 +132,30 @@ export function Attachments({
         >
           <button
             type="button"
+            className="composer-chip-icon-btn"
+            aria-label={t("attachment.removeName", { name: file.name })}
+            title={t("common.remove")}
+            onClick={() => onRemove(file)}
+          >
+            <span className="composer-chip-glyph" aria-hidden="true">
+              <span className="composer-chip-glyph-rest">
+                <FileGlyph file={file} />
+              </span>
+              <X
+                className="composer-chip-glyph-close"
+                size={12}
+                strokeWidth={2.2}
+              />
+            </span>
+          </button>
+          <button
+            type="button"
             className="composer-chip-open"
             title={t("attachment.previewName", { name: file.name })}
             aria-label={t("attachment.previewName", { name: file.name })}
             onClick={() => setPreview({ file, url: "" })}
           >
-            <FileGlyph file={file} />
             <span className="composer-chip-name">{file.name}</span>
-          </button>
-          <button
-            type="button"
-            className="composer-chip-remove"
-            aria-label={t("attachment.removeName", { name: file.name })}
-            title={t("common.remove")}
-            onClick={() => onRemove(file)}
-          >
-            <X size={11} strokeWidth={2.2} aria-hidden="true" />
           </button>
         </span>
       ))}

@@ -935,23 +935,31 @@ export function Composer({
                       className="composer-chip"
                       title={mention.path}
                     >
-                      {mention.kind === "dir" ? (
-                        <Folder size={12} strokeWidth={1.75} aria-hidden="true" />
-                      ) : (
-                        <FileText size={12} strokeWidth={1.75} aria-hidden="true" />
-                      )}
-                      <span className="composer-chip-name">
-                        {baseName(mention.path)}
-                      </span>
                       <button
                         type="button"
-                        className="composer-chip-remove"
+                        className="composer-chip-icon-btn"
                         aria-label={t("composer.removeReference", { path: mention.path })}
                         title={t("common.remove")}
                         onClick={() => removeMention(mention)}
                       >
-                        <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                        <span className="composer-chip-glyph" aria-hidden="true">
+                          <span className="composer-chip-glyph-rest">
+                            {mention.kind === "dir" ? (
+                              <Folder size={12} strokeWidth={1.75} />
+                            ) : (
+                              <FileText size={12} strokeWidth={1.75} />
+                            )}
+                          </span>
+                          <X
+                            className="composer-chip-glyph-close"
+                            size={12}
+                            strokeWidth={2.2}
+                          />
+                        </span>
                       </button>
+                      <span className="composer-chip-name">
+                        {baseName(mention.path)}
+                      </span>
                     </span>
                   ))}
                 </span>
