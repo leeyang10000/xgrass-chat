@@ -80,7 +80,6 @@ import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XDialogActionButton
 import com.xgrass.chat.ui.components.XDialogShell
 import com.xgrass.chat.ui.components.XInlineIconButton
-import com.xgrass.chat.ui.components.XNoticeBanner
 import com.xgrass.chat.ui.components.XStatusPane
 import com.xgrass.chat.ui.components.showAppToast
 
@@ -259,6 +258,63 @@ internal fun SettingsAction(label: String, enabled: Boolean, danger: Boolean = f
 }
 
 @Composable
+internal fun SettingsActionRow(
+    title: String,
+    hint: String,
+    action: String,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val c = LocalXColors.current
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            Text(hint, color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+        }
+        SettingsAction(action, enabled = enabled, danger = danger, onClick = onClick)
+    }
+}
+
+@Composable
+internal fun SettingsSectionHeader(
+    title: String,
+    action: String? = null,
+    enabled: Boolean = true,
+    onAction: (() -> Unit)? = null,
+) {
+    val c = LocalXColors.current
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), color = c.text)
+        if (action != null && onAction != null) {
+            Text(
+                action,
+                color = if (enabled) c.blue else c.caption,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .clickable(enabled = enabled, role = Role.Button, onClick = onAction)
+                    .padding(horizontal = 4.dp, vertical = 12.dp),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsEmptyState(title: String, hint: String) {
+    val c = LocalXColors.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        Text(hint, color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
 internal fun LoadingPane(error: String?, onRetry: () -> Unit) {
     val c = LocalXColors.current
     if (error == null) {
@@ -417,7 +473,7 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
 
     SettingsSubScaffold("外观", null, onBack) {
         SettingsPageScroll {
-            XNoticeBanner("外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。")
+            Text("外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             SettingsGroup {
                 SettingsSelectRow(
                     title = "主题",
@@ -427,14 +483,7 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     onSelect = { set("theme", it) },
                     onSelectAt = { value, center -> set("theme", value, center) },
                 )
-            }
-            SettingsGroup {
-                Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                    FieldLabel("配色")
-                    PaletteGrid(appearance.palette, !busy) { palette, center -> set("palette", palette.wire, center) }
-                }
-            }
-            SettingsGroup {
+                XCardRowDivider(14.dp)
                 SettingsSelectRow(
                     title = "语言",
                     options = listOf("zh" to "中文", "en" to "English"),
@@ -442,19 +491,17 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     enabled = !busy,
                     onSelect = { set("locale", it) },
                 )
-            }
-            SettingsGroup {
-                Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                XCardRowDivider(14.dp)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("界面字号", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = c.text)
+                    Text("界面字号", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = c.text)
                     XInlineIconButton(Icons.Outlined.Remove, "减小界面字号", { set("fontSize", appearance.fontSize - 1) },
                         enabled = !busy && appearance.fontSize > 12, visualSize = 44.dp, tint = c.text, fill = c.bgSoft)
                     Text("${appearance.fontSize}", Modifier.widthIn(min = 28.dp), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium, color = c.text)
                     XInlineIconButton(Icons.Outlined.Add, "增大界面字号", { set("fontSize", appearance.fontSize + 1) },
                         enabled = !busy && appearance.fontSize < 20, visualSize = 44.dp, tint = c.text, fill = c.bgSoft)
                 }
-            }
-            SettingsGroup {
+                XCardRowDivider(14.dp)
                 SettingsSelectRow(
                     title = "聊天字号",
                     hint = "调整对话正文与内置应用的文字大小。",
@@ -463,6 +510,12 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     enabled = !busy,
                     onSelect = { set("chatFontSize", it.toInt()) },
                 )
+            }
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("配色", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    PaletteGrid(appearance.palette, !busy) { palette, center -> set("palette", palette.wire, center) }
+                }
             }
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -483,13 +536,8 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
                     )
                 }
             }
-            SettingsGroup {
-                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("关于字号", style = MaterialTheme.typography.bodySmall, color = c.secondary)
-                    Text("界面字号控制顶部栏、设置与内置应用（12–20）。聊天字号只影响对话正文（12–18，默认 15）。",
-                        style = MaterialTheme.typography.bodySmall, color = c.tertiary)
-                }
-            }
+            Text("界面字号控制顶部栏、设置与内置应用（12–20）。聊天字号只影响对话正文（12–18，默认 15）。",
+                style = MaterialTheme.typography.bodySmall, color = c.tertiary)
         }
     }
 }

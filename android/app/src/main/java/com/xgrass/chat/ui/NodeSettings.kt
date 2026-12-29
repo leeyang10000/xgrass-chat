@@ -1,10 +1,8 @@
 package com.xgrass.chat.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -16,9 +14,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.google.gson.JsonObject
@@ -32,7 +31,7 @@ import com.xgrass.chat.data.str
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.XCardRowDivider
-import com.xgrass.chat.ui.components.XNoticeBanner
+import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -70,6 +69,7 @@ private class NodeSettingsState(private val container: AppContainer, private val
         updateMeta: Boolean = false,
         message: String = "已保存",
         onSaved: (JsonObject) -> Unit = {},
+        onError: () -> Unit = {},
     ) {
         if (busy) return
         val previous = settings ?: return
@@ -89,6 +89,7 @@ private class NodeSettingsState(private val container: AppContainer, private val
                 throw e
             } catch (e: Exception) {
                 error = e.message ?: "保存失败"
+                onError()
             } finally {
                 busy = false
             }
@@ -151,60 +152,107 @@ internal fun searchSettingsPatch(provider: String, mode: String, key: String? = 
         if (provider != "duckduckgo" && provider != "off" && !key.isNullOrBlank()) addProperty("webSearchApiKey", key.trim())
     }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SearchPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val state = rememberNodeSettings(container, session)
     val c = LocalXColors.current
     var confirmClear by remember { mutableStateOf(false) }
+    var apiKey by remember { mutableStateOf("") }
+    var keyFocused by remember { mutableStateOf(false) }
     SettingsSubScaffold("搜索", session, onBack) {
         state.Content { raw ->
             val provider = raw.str("webSearchProvider").ifEmpty { "off" }
             val mode = raw.str("webSearchMode").ifEmpty { "balanced" }
             val hasKey = raw.bool("webSearchHasKey")
-            var apiKey by remember(provider) { mutableStateOf("") }
+            fun commitKey() {
+                val trimmed = apiKey.trim()
+                if (trimmed.isEmpty() || state.busy) return
+                state.save(searchSettingsPatch(provider, mode, trimmed), message = "密钥已保存") { apiKey = "" }
+            }
             Text("模型用这里的服务搜索公开网页。密钥只存在节点，不会发给模型。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             SettingsGroup {
                 SelectRow("搜索服务", listOf("off" to "关闭", "bocha" to "博查", "brave" to "Brave", "deepseek" to "DeepSeek", "duckduckgo" to "DuckDuckGo"), provider, !state.busy) {
-                    state.save(searchSettingsPatch(it, mode))
+                    state.save(searchSettingsPatch(it, mode, apiKey)) { apiKey = "" }
                 }
-            }
-            if (provider != "off") {
-                SettingsGroup {
+                if (provider != "off") {
+                    XCardRowDivider(14.dp)
                     SelectRow(
                         "搜索档位",
                         listOf("speed" to "speed · 速度优先", "balanced" to "balanced · 均衡（默认）", "quality" to "quality · 质量优先"),
                         mode,
                         !state.busy,
-                        hint = "speed 只问第一个服务；balanced 失败才换下一个；quality 合并多个服务。",
+                        hint = "speed 只问第一个服务；balanced 失败才换下一个，并跟抓前两条正文；quality 合并多个服务，跟抓前四条。",
                     ) {
                         state.save(searchSettingsPatch(provider, it))
                     }
+                    if (provider == "duckduckgo") {
+                        Text(
+                            "DuckDuckGo 不需要密钥。它没有官方搜索接口，验证页或国内网络都可能导致搜不到。",
+                            color = c.tertiary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                        )
+                    } else {
+                        XCardRowDivider(14.dp)
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("API 密钥", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            if (provider == "deepseek") {
+                                Text(
+                                    "使用 DeepSeek 官方 Search / Fetch。密钥只存在节点，不会发给模型。",
+                                    color = c.tertiary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            XTextField(
+                                value = apiKey,
+                                onValueChange = { apiKey = it },
+                                placeholder = if (hasKey) "已保存，输入新密钥后自动更新" else "输入密钥",
+                                password = true,
+                                enabled = !state.busy,
+                                modifier = Modifier.fillMaxWidth(),
+                                imeAction = ImeAction.Done,
+                                onImeAction = { commitKey() },
+                                onFocusChanged = { focused ->
+                                    if (keyFocused && !focused) commitKey()
+                                    keyFocused = focused
+                                },
+                            )
+                            Text(
+                                if (hasKey) "已保存密钥；留空保持不变。" else "尚未配置密钥。",
+                                color = c.tertiary,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
                 }
-                if (provider == "duckduckgo") {
-                    XNoticeBanner("DuckDuckGo 不需要 API Key。")
-                } else {
-                    FieldLabel("API Key")
-                    XTextField(value = apiKey, onValueChange = { apiKey = it }, placeholder = if (hasKey) "已配置，留空不变" else "输入 API Key",
-                        password = true, enabled = !state.busy, modifier = Modifier.fillMaxWidth())
-                    XNoticeBanner(if (hasKey) "已配置密钥；留空保持不变" else "尚未配置密钥")
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        XButton("保存", onClick = { state.save(searchSettingsPatch(provider, mode, apiKey)) { apiKey = "" } },
-                            enabled = !state.busy && apiKey.isNotBlank())
-                        if (hasKey) XButton("清除密钥", onClick = { confirmClear = true }, primary = false, danger = true, enabled = !state.busy)
-                    }
-                    if (confirmClear) {
-                        ConfirmDialog("清除搜索密钥？", "将明确清除节点保存的联网搜索 API Key。", "清除", danger = true,
-                            onConfirm = {
-                                confirmClear = false
-                                state.save(Json.obj("webSearchClearKey" to true)) { apiKey = "" }
-                            }, onDismiss = { confirmClear = false })
-                    }
+                if (hasKey) {
+                    XCardRowDivider(14.dp)
+                    RowAction("清除密钥", danger = true, enabled = !state.busy) { confirmClear = true }
                 }
             }
-            XButton("刷新", onClick = state::reload, primary = false, enabled = !state.busy)
+            if (confirmClear) {
+                ConfirmDialog("清除搜索密钥？", "将明确清除节点保存的联网搜索 API Key。", "清除", danger = true,
+                    onConfirm = {
+                        confirmClear = false
+                        state.save(Json.obj("webSearchClearKey" to true), message = "密钥已清除") { apiKey = "" }
+                    }, onDismiss = { confirmClear = false })
+            }
         }
     }
+}
+
+@Composable
+private fun RowAction(label: String, danger: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+    val c = LocalXColors.current
+    Text(
+        label,
+        color = if (!enabled) c.caption else if (danger) c.red else c.blue,
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+    )
 }
 
 private data class GeneralChoice(
@@ -334,50 +382,88 @@ internal fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack:
     }
 }
 
-private enum class ProxyConfirmation { Discard, Clear }
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ProxyPage(container: AppContainer, session: SessionInfo?, onBack: () -> Unit) {
     val state = rememberNodeSettings(container, session)
     val c = LocalXColors.current
+    val context = LocalContext.current
     val saved = state.settings?.str("httpProxy").orEmpty().trim()
-    var draft by remember(saved) { mutableStateOf(saved) }
-    val dirty = draft.trim() != saved
-    var confirmation by remember { mutableStateOf<ProxyConfirmation?>(null) }
-    fun save(value: String) {
-        val trimmed = value.trim()
-        state.save(Json.obj("httpProxy" to trimmed), message = if (trimmed.isEmpty()) "已恢复直连" else "已保存节点代理") {
-            draft = it.str("httpProxy", trimmed).trim()
+    var enabled by remember { mutableStateOf(saved.isNotEmpty()) }
+    var address by remember { mutableStateOf(saved) }
+    var addressFocused by remember { mutableStateOf(false) }
+    LaunchedEffect(saved) {
+        enabled = saved.isNotEmpty()
+        if (saved.isNotEmpty()) address = saved
+    }
+    fun persist(nextEnabled: Boolean, nextAddress: String) {
+        val trimmed = nextAddress.trim()
+        if (nextEnabled && trimmed.isEmpty()) {
+            showAppToast(context, "启用代理时请填写地址。")
+            return
         }
+        val value = if (nextEnabled) trimmed else ""
+        if (value == saved) return
+        state.save(
+            Json.obj("httpProxy" to value),
+            message = if (value.isEmpty()) "已恢复直连" else "已保存节点代理",
+            onSaved = {
+                val stored = it.str("httpProxy", value).trim()
+                enabled = stored.isNotEmpty()
+                if (stored.isNotEmpty()) address = stored
+            },
+            onError = {
+                enabled = saved.isNotEmpty()
+                if (saved.isNotEmpty()) address = saved
+            },
+        )
     }
-    fun goBack() {
-        if (dirty) confirmation = ProxyConfirmation.Discard else onBack()
+    fun commitAddress() {
+        if (!enabled) return
+        persist(true, address)
     }
-    SettingsSubScaffold("代理", session, ::goBack) {
+    SettingsSubScaffold("代理", session, onBack) {
         state.Content {
             Text("配置的是节点访问外网时使用的 HTTP 代理，不会修改手机的网络设置。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
-            XNoticeBanner(if (saved.isEmpty()) "当前：直连（未使用代理）" else "当前已保存代理：$saved")
-            FieldLabel("代理地址", "例如 http://127.0.0.1:7890；留空表示直连")
-            XTextField(value = draft, onValueChange = { draft = it }, placeholder = "http://host:port", enabled = !state.busy,
-                modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
-            if (dirty) Text("有未保存的更改，返回前会确认放弃。", color = c.amber, style = MaterialTheme.typography.bodySmall)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                XButton(if (state.busy) "保存中…" else "保存代理", onClick = {
-                    if (draft.isBlank()) confirmation = ProxyConfirmation.Clear else save(draft)
-                }, enabled = !state.busy && dirty)
-                XButton("清空并使用直连", onClick = {
-                    if (saved.isNotEmpty()) confirmation = ProxyConfirmation.Clear else draft = ""
-                }, primary = false, danger = true, enabled = !state.busy && (saved.isNotEmpty() || draft.isNotEmpty()))
+            SettingsGroup {
+                SectionSwitchRow(
+                    "启用代理",
+                    "模型请求、联网搜索和模型列表共用这个代理；沙箱里的命令不经过它。",
+                    enabled,
+                    enabled = !state.busy,
+                ) { next ->
+                    enabled = next
+                    if (next) {
+                        if (address.trim().isNotEmpty()) persist(true, address)
+                    } else {
+                        persist(false, address)
+                    }
+                }
             }
-            XButton("重置为已保存值", onClick = { draft = saved }, primary = false, enabled = dirty && !state.busy)
+            SettingsGroup {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("代理地址", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    XTextField(
+                        value = address,
+                        onValueChange = { address = it },
+                        placeholder = "http://127.0.0.1:7890",
+                        enabled = enabled && !state.busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Done,
+                        onImeAction = { commitAddress() },
+                        onFocusChanged = { focused ->
+                            if (addressFocused && !focused) commitAddress()
+                            addressFocused = focused
+                        },
+                    )
+                    Text("支持 http:// 和 socks5://。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Text(
+                "国内访问 DuckDuckGo 或部分推理网关时填写；关闭表示直连。进程环境里的 HTTP_PROXY 只在从未设置过代理时作为缺省。",
+                color = c.tertiary,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
-    }
-    when (confirmation) {
-        ProxyConfirmation.Discard -> ConfirmDialog("放弃未保存的更改？", "返回将丢弃当前输入，不会修改节点代理。", "放弃",
-            onConfirm = { confirmation = null; onBack() }, onDismiss = { confirmation = null })
-        ProxyConfirmation.Clear -> ConfirmDialog("清空代理并恢复直连？", "将清除节点保存的代理设置，节点之后直接访问网络。", "清空并直连",
-            danger = true, onConfirm = { confirmation = null; save("") }, onDismiss = { confirmation = null })
-        null -> Unit
     }
 }

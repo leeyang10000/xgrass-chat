@@ -1,10 +1,8 @@
 package com.xgrass.chat.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -60,6 +58,7 @@ import com.xgrass.chat.data.NodeKeyMeta
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.NoticeTone
+import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XGroupTitle
 import com.xgrass.chat.ui.components.XNoticeBanner
 import kotlinx.coroutines.launch
@@ -83,16 +82,21 @@ fun AuthContent(
         Spacer(Modifier.height(8.dp))
         NoticeBanner("节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。")
         Spacer(Modifier.height(12.dp))
+        XGroupTitle("账号")
         SettingsGroup {
-            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Account", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                if (user != null) {
-                    Text(user.email, color = c.secondary, style = MaterialTheme.typography.bodySmall)
-                    Text(account.serverUrl, color = c.muted, style = MaterialTheme.typography.bodySmall)
-                } else {
-                    Text("未登录 Server 账号；节点直连仍可管理本机节点 Key。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+            if (user != null) {
+                SettingsInfoLine("邮箱", user.email)
+                XCardRowDivider(14.dp)
+                SettingsInfoLine("服务器", account.serverUrl)
+            } else {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("未登录", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("节点直连仍可管理本机节点 Key。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                 }
-                session?.let { Text("当前节点：${it.label}", color = c.muted, style = MaterialTheme.typography.bodySmall) }
+            }
+            session?.let {
+                XCardRowDivider(14.dp)
+                SettingsInfoLine("当前节点", it.label)
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -199,10 +203,11 @@ private fun NodeKeysSection(container: AppContainer) {
                     )
                 }
             } else {
+                FieldLabel("密钥名称", "例如 Android")
                 XTextField(
                     value = newName,
                     onValueChange = { newName = it },
-                    placeholder = "密钥名称（例如 Android）",
+                    placeholder = "密钥名称",
                     enabled = !createBusy,
                     modifier = Modifier.fillMaxWidth(),
                     imeAction = ImeAction.Done,
@@ -211,6 +216,10 @@ private fun NodeKeysSection(container: AppContainer) {
                     text = if (createBusy) "创建中…" else "创建 API Key",
                     onClick = {
                         if (createBusy) return@XButton
+                        if (newName.trim().isEmpty()) {
+                            error = "请填写密钥名称"
+                            return@XButton
+                        }
                         createBusy = true
                         error = null
                         val generation = session?.generation
@@ -229,7 +238,7 @@ private fun NodeKeysSection(container: AppContainer) {
                             )
                         }
                     },
-                    enabled = !createBusy && newName.trim().isNotEmpty(),
+                    enabled = !createBusy,
                 )
             }
         }
@@ -240,19 +249,15 @@ private fun NodeKeysSection(container: AppContainer) {
         Text("读取节点 Key…", color = c.muted, style = MaterialTheme.typography.bodySmall)
     } else if (keys.isEmpty()) {
         SettingsGroup {
-            Text(
-                "暂无节点 Key 或无法读取列表。",
-                color = c.muted,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(14.dp),
-            )
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("暂无节点 Key", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text("创建后会出现在这里。若无法读取列表，请检查当前节点凭据权限。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+            }
         }
     } else {
         SettingsGroup {
             keys.forEachIndexed { index, key ->
-                if (index > 0) {
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(c.border))
-                }
+                if (index > 0) XCardRowDivider(14.dp)
                 SettingsRow(
                     title = key.name,
                     subtitle = buildString {

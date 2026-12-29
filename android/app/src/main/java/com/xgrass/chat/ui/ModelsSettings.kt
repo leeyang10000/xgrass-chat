@@ -61,6 +61,7 @@ import com.xgrass.chat.data.intOrNull
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
+import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
@@ -263,38 +264,28 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             return@SettingsSubScaffold
         }
         SettingsPageScroll {
+            Text("选择当前对话模型，并管理节点上的提供商、工作目录与上下文大小。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             SettingsGroup {
                 val active = data.providers.firstOrNull { it.id == data.activeProvider }
                 SettingsInfoLine("当前提供商", active?.displayName ?: data.activeProvider ?: "未设置") { showModelPicker = true }
+                XCardRowDivider(14.dp)
                 SettingsInfoLine("当前模型", data.activeModel.orEmpty().ifBlank { "—" }) { showModelPicker = true }
+                XCardRowDivider(14.dp)
                 SettingsInfoLine("推理等级", data.thinking.ifEmpty { "自动" }) { showThinkingPicker = true }
+                XCardRowDivider(14.dp)
                 val workerCount = data.workerModels.size()
                 SettingsInfoLine("子任务路由", if (workerCount == 0) "仅当前模型" else "$workerCount 条路由") { showWorkerModels = true }
             }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("提供商管理", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Row(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .clickable { openEditor(null) }
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(Icons.Outlined.Add, contentDescription = null, tint = c.blue, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("添加提供商", color = c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
-                }
-            }
+            SettingsSectionHeader("提供商", "添加", enabled = !busy) { openEditor(null) }
             SettingsGroup {
                 if (data.providers.isEmpty()) {
-                    Text("还没有配置提供商。添加一个提供商并配置模型后即可开始对话。", color = c.secondary,
-                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(14.dp))
+                    SettingsEmptyState("还没有配置提供商", "添加一个提供商并配置模型后即可开始对话。")
                 }
                 data.providers.forEachIndexed { index, provider ->
-                    if (index > 0) DividerLine()
+                    if (index > 0) XCardRowDivider(14.dp)
                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).clickable(enabled = !busy) { openEditor(provider) }) {
-                            Text(provider.displayName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(provider.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             val source = when (provider.source) {
                                 "builtin" -> "内置"
                                 "catalog" -> "目录"
@@ -302,8 +293,8 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                             }
                             Text(listOf(source, provider.baseUrl.ifEmpty { "使用默认接口地址" }, "${provider.models.size} 个模型",
                                 if (provider.hasApiKey) "密钥已配置" else "未配置密钥").joinToString(" · "),
-                                color = c.secondary, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (!provider.ready) Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, style = MaterialTheme.typography.labelSmall)
+                                color = c.secondary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (!provider.ready) Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, style = MaterialTheme.typography.bodySmall)
                         }
                         SettingsAction("编辑", enabled = !busy) { openEditor(provider) }
                         SettingsAction("删除", enabled = !busy, danger = true) { deleteTarget = provider }
@@ -318,7 +309,8 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             var contextInvalid by remember { mutableStateOf(false) }
             SettingsGroup {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FieldLabel("上下文大小", "填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。")
+                    Text("上下文大小", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                    Text("填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         XTextField(
                             value = contextDraft,
@@ -343,7 +335,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 }
             }
             Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。",
-                color = c.tertiary, style = MaterialTheme.typography.labelSmall)
+                color = c.tertiary, style = MaterialTheme.typography.bodySmall)
         }
     }
 

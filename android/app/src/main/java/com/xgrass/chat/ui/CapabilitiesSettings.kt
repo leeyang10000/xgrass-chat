@@ -54,6 +54,7 @@ import com.xgrass.chat.data.NodeMeta
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.arr
 import com.xgrass.chat.data.bool
+import com.xgrass.chat.data.int
 import com.xgrass.chat.data.obj
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
@@ -125,42 +126,42 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
         if (dirty) confirmDiscard = true else onBack()
     }
 
+    fun recheck() {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val raw = container.settingsRepository.getSettings()
+                settings = raw
+                if (!dirty) pathDraft = raw.str("browserExecutablePath", "")
+                showAppToast(context, "已刷新引擎检测")
+            } catch (e: Throwable) {
+                showAppToast(context, e.message ?: "检测失败")
+            } finally {
+                busy = false
+            }
+        }
+    }
+
     SettingsSubScaffold("浏览器", session, ::goBack) {
         if (loading || loadError != null) {
             LoadingPane(loadError) { scope.launch { load() } }
             return@SettingsSubScaffold
         }
         val status = settings.obj("browserStatus")
+        val enabled = settings.bool("browserEnabled")
+        val persistLogin = settings.bool("browserPersistLogin", true)
         SettingsPageScroll {
-            XGroupTitle("节点浏览器状态")
-            if (status != null) {
-                SettingsGroup {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val ready = status.bool("ready")
-                        val state = status.str("state", "unknown")
-                        Text((if (ready) "可用" else "不可用") + " · $state" + (status.strOrNull("brand")?.let { " · $it" } ?: ""),
-                            color = if (ready) c.green else c.warn, style = MaterialTheme.typography.bodySmall)
-                        status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let {
-                            Text("受限原因：$it", color = c.warn, style = MaterialTheme.typography.bodySmall)
-                        }
-                        status.strOrNull("executablePath")?.takeIf { it.isNotBlank() }?.let {
-                            Text("引擎：$it", color = c.secondary, style = MaterialTheme.typography.bodySmall)
-                        }
-                        status.strOrNull("headlessNote")?.takeIf { it.isNotBlank() }?.let {
-                            Text(it, color = c.secondary, style = MaterialTheme.typography.bodySmall)
-                        }
-                        if (status.bool("busy")) Text("浏览器资料当前正被任务占用。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
-                        if (settings.bool("browserRestartRequired")) Text("已保存的路径或无头模式与正在运行的引擎不同，需要重启任务/节点后生效。", color = c.warn, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            } else {
-                XNoticeBanner("节点未返回浏览器状态。")
-            }
+            Text(
+                "使用节点上已安装的 Microsoft Edge 或 Google Chrome。浏览器运行在节点机器上，不在手机上运行。",
+                color = c.secondary,
+                style = MaterialTheme.typography.bodySmall,
+            )
             SettingsGroup {
-                SectionSwitchRow("启用工作子智能体浏览器", "浏览器运行在节点机器上，不在手机上运行", settings.bool("browserEnabled"), enabled = !busy) {
+                SectionSwitchRow("浏览器", "允许子智能体在节点上打开和操作网页", enabled, enabled = !busy) {
                     save(Json.obj("browserEnabled" to it))
                 }
-                if (settings.bool("browserEnabled")) {
+                if (enabled) {
                     XCardRowDivider(14.dp)
                     SettingsSelectRow(
                         title = "网页操作授权",
@@ -174,28 +175,108 @@ internal fun BrowserPage(container: AppContainer, session: SessionInfo?, onBack:
                     if (origins.isNotEmpty()) {
                         Text(
                             "已记住来源：${origins.joinToString(", ")}",
-                            color = c.muted,
-                            style = MaterialTheme.typography.labelSmall,
+                            color = c.tertiary,
+                            style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
                         )
                     }
                     XCardRowDivider(14.dp)
-                    SectionSwitchRow("无头模式", "在节点上无窗口运行浏览器", settings.bool("browserHeadless", true), enabled = !busy) {
+                    SectionSwitchRow("无头运行", "推荐开启。关闭后可显示真实浏览器窗口，便于登录或观察任务。", settings.bool("browserHeadless", true), enabled = !busy) {
                         save(Json.obj("browserHeadless" to it))
                     }
                     XCardRowDivider(14.dp)
-                    SectionSwitchRow("保留登录状态", "在节点浏览器资料中保存登录 Cookie", settings.bool("browserPersistLogin", true), enabled = !busy) {
+                    SectionSwitchRow(
+                        "记住 worker 浏览器登录",
+                        if (persistLogin) "所有 worker 任务共用一份仅属于 xgrass 的浏览器资料。" else "每个任务使用隔离的临时浏览器上下文，任务结束即销毁。",
+                        persistLogin,
+                        enabled = !busy,
+                    ) {
                         save(Json.obj("browserPersistLogin" to it))
+                    }
+                    XCardRowDivider(14.dp)
+                    SettingsActionRow(
+                        title = "清除 worker 浏览器资料",
+                        hint = "删除 xgrass worker 专用资料、记住的登录和旧回写残留。有任务正在使用时会拒绝清除。",
+                        action = "清除",
+                        danger = true,
+                        enabled = !busy && !settings.bool("browserProfileBusy") && status?.bool("busy") != true,
+                        onClick = { confirmClear = true },
+                    )
+                }
+            }
+            if (enabled) {
+                SettingsGroup {
+                    val ready = status?.bool("ready") == true
+                    val stateLabel = browserStateLabel(status?.str("state").orEmpty())
+                    SettingsActionRow(
+                        title = "本机浏览器引擎",
+                        hint = buildString {
+                            append(stateLabel)
+                            status?.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let { append(" — $it") }
+                            if (ready) {
+                                status?.strOrNull("executablePath")?.takeIf { it.isNotBlank() }?.let { path ->
+                                    append("\n当前引擎：$path")
+                                    append("（${browserSourceLabel(status.strOrNull("source"))}")
+                                    status.strOrNull("brand")?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                                    append("）")
+                                }
+                            }
+                            append("\n实际模式：${browserModeLabel(status)}")
+                            status?.strOrNull("headlessNote")?.takeIf { it.isNotBlank() }?.let { append(" — $it") }
+                            append("\n引擎状态：${if (status?.bool("running") == true) "运行中" else "未运行"}")
+                            append(" · ${status?.int("activeTasks") ?: 0} 个活动任务，${status?.int("userTabs") ?: 0} 个用户标签，${status?.int("workerTabs") ?: 0} 个 Agent 标签")
+                        },
+                        action = "重新检测",
+                        enabled = !busy,
+                        onClick = { recheck() },
+                    )
+                    if (settings.bool("browserRestartRequired") || status?.bool("restartRequired") == true) {
+                        Text(
+                            "浏览器路径或无头模式已更改。请重启节点或关闭 Browser 后再使用新设置；已打开的标签不会被自动丢弃。",
+                            color = c.warn,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp),
+                        )
+                    }
+                    val candidates = status?.arr("candidates")?.objects().orEmpty()
+                    if (candidates.isNotEmpty()) {
+                        XCardRowDivider(14.dp)
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("检测到的本机引擎", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            candidates.forEach { candidate ->
+                                val available = candidate.bool("available")
+                                Text(
+                                    "${browserSourceLabel(candidate.strOrNull("source"))} · ${candidate.str("path")} · ${if (available) "有效" else "不可用"}",
+                                    color = if (available) c.secondary else c.warn,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+                }
+                SettingsGroup {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("浏览器可执行文件（可选覆盖）", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("msedge.exe 或 chrome.exe 的完整路径；留空按 Edge → Chrome 自动检测。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+                        XTextField(
+                            value = pathDraft,
+                            onValueChange = { pathDraft = it },
+                            placeholder = "自动检测",
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Done,
+                            onImeAction = { if (dirty) save(Json.obj("browserExecutablePath" to pathDraft.trim())) },
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            XButton("应用", onClick = { save(Json.obj("browserExecutablePath" to pathDraft.trim())) }, enabled = !busy && dirty)
+                            if (savedPath.isNotEmpty()) {
+                                XButton("自动检测", onClick = { save(Json.obj("browserExecutablePath" to "")) }, primary = false, enabled = !busy)
+                            }
+                        }
                     }
                 }
             }
-            XGroupTitle("引擎与资料")
-            FieldLabel("浏览器引擎路径", "节点上的可执行文件路径；留空自动检测")
-            XTextField(value = pathDraft, onValueChange = { pathDraft = it }, placeholder = "自动检测", enabled = !busy,
-                modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done)
-            XButton("保存引擎路径", onClick = { save(Json.obj("browserExecutablePath" to pathDraft.trim())) }, primary = false, enabled = !busy && dirty)
-            XButton("清理浏览器资料", onClick = { confirmClear = true }, primary = false, danger = true, enabled = !busy)
-            Text("清除节点上浏览器资料的 Cookie、缓存与登录状态；正在运行的任务可能占用资料。", color = c.muted, style = MaterialTheme.typography.bodySmall)
         }
     }
     if (confirmClear) {
@@ -280,39 +361,15 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
             return@SettingsSubScaffold
         }
         SettingsPageScroll {
-            Text("桌面控制（CUA）在节点机器上操作应用与系统输入，手机上不运行本地 CUA。", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            XGroupTitle("节点桌面控制状态")
+            Text("允许子智能体观察并操作节点桌面应用。桌面控制运行在节点机器上，手机上不运行本地 CUA。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             val status = cuaStatus
-            Column(
-                Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(16.dp))
-                    .border(UiRadius.hairline, c.border, RoundedCornerShape(16.dp)).padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (status == null) {
-                    Text("尚未检测。点击下方「检查授权」。", color = c.muted, style = MaterialTheme.typography.bodySmall)
-                } else {
-                    val ready = status.bool("ready")
-                    Text(
-                        (if (ready) "可用" else "不可用") + " · ${status.str("state", "unknown")}" +
-                            (status.strOrNull("version")?.let { " · v$it" } ?: "") +
-                            (status.strOrNull("platform")?.let { " · $it" } ?: ""),
-                        color = if (ready) c.green else c.warn, style = MaterialTheme.typography.bodySmall,
-                    )
-                    status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let {
-                        Text("受限原因：$it", color = c.warn, style = MaterialTheme.typography.bodySmall)
-                    }
-                    for (note in status.strList("notes").filter { it.isNotBlank() }) {
-                        Text(note, color = c.muted, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                val allowed = settings.strList("cuaAlwaysAllowApps")
-                if (allowed.isNotEmpty()) Text("已允许应用：${allowed.joinToString(", ")}", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            }
+            val enabled = settings.bool("cuaEnabled")
+            val allowed = settings.strList("cuaAlwaysAllowApps")
             SettingsGroup {
-                SectionSwitchRow("启用桌面控制", "允许任务在节点桌面操作应用", settings.bool("cuaEnabled"), enabled = !busy) { next ->
+                SectionSwitchRow("桌面", "允许子智能体观察并操作桌面应用。桌面同一时刻只交给一个任务。", enabled, enabled = !busy) { next ->
                     save(Json.obj("cuaEnabled" to next))
                 }
-                if (settings.bool("cuaEnabled")) {
+                if (enabled) {
                     XCardRowDivider(14.dp)
                     SettingsSelectRow(
                         title = "桌面操作授权",
@@ -323,37 +380,66 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
                         onSelect = { save(Json.obj("cuaAutoApprove" to it)) },
                     )
                     XCardRowDivider(14.dp)
-                    SectionSwitchRow("允许系统级输入", "允许节点控制键盘、鼠标等系统输入（更高权限）", settings.bool("cuaAllowSystemInput"), enabled = !busy) { next ->
+                    SectionSwitchRow("允许真实键盘和鼠标", "默认关闭。只有任务确实需要真实输入时才打开；它会直接影响节点的真实桌面。", settings.bool("cuaAllowSystemInput"), enabled = !busy) { next ->
                         if (next) confirmSystemInput = true else save(Json.obj("cuaAllowSystemInput" to false))
+                    }
+                    XCardRowDivider(14.dp)
+                    SettingsActionRow(
+                        title = "驱动状态",
+                        hint = buildString {
+                            if (status == null) {
+                                append("尚未检测。")
+                            } else {
+                                append(cuaStateLabel(status.str("state")))
+                                status.strOrNull("version")?.takeIf { it.isNotBlank() }?.let { append(" · v$it") }
+                                status.strOrNull("platform")?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                                status.strOrNull("reason")?.takeIf { it.isNotBlank() }?.let { append(" — $it") }
+                                status.strList("notes").filter { it.isNotBlank() }.forEach { append("\n$it") }
+                            }
+                        },
+                        action = "检查",
+                        enabled = !busy,
+                        onClick = {
+                            if (busy) return@SettingsActionRow
+                            busy = true
+                            scope.launch {
+                                try {
+                                    val result = container.settingsRepository.checkCua()
+                                    cuaStatus = result
+                                    showAppToast(context, "已检查节点桌面授权状态")
+                                } catch (e: com.xgrass.chat.data.HarnessError) {
+                                    if (e.status == 404) {
+                                        runCatching { container.settingsRepository.getSettings() }.onSuccess { raw ->
+                                            settings = raw; cuaStatus = raw.obj("cuaStatus")
+                                            showAppToast(context, "已读取节点缓存的桌面状态")
+                                        }.onFailure { showAppToast(context, it.message ?: "检查失败") }
+                                    } else showAppToast(context, e.message ?: "检查失败")
+                                } catch (e: Throwable) {
+                                    showAppToast(context, e.message ?: "检查失败")
+                                } finally { busy = false }
+                            }
+                        },
+                    )
+                    if (allowed.isNotEmpty()) {
+                        XCardRowDivider(14.dp)
+                        SettingsActionRow(
+                            title = "已授权的应用",
+                            hint = allowed.joinToString("、"),
+                            action = "全部撤销",
+                            danger = true,
+                            enabled = !busy,
+                            onClick = { confirmRevoke = true },
+                        )
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth()) {
-                XButton("检查授权", onClick = {
-                    if (busy) return@XButton
-                    busy = true
-                    scope.launch {
-                        try {
-                            val result = container.settingsRepository.checkCua()
-                            cuaStatus = result
-                            showAppToast(context, "已检查节点桌面授权状态")
-                        } catch (e: com.xgrass.chat.data.HarnessError) {
-                            if (e.status == 404) {
-                                runCatching { container.settingsRepository.getSettings() }.onSuccess { raw ->
-                                    settings = raw; cuaStatus = raw.obj("cuaStatus")
-                                    showAppToast(context, "已读取节点缓存的桌面状态")
-                                }.onFailure { showAppToast(context, it.message ?: "检查失败") }
-                            } else showAppToast(context, e.message ?: "检查失败")
-                        } catch (e: Throwable) {
-                            showAppToast(context, e.message ?: "检查失败")
-                        } finally { busy = false }
-                    }
-                }, primary = false, enabled = !busy)
-                Spacer(Modifier.width(8.dp))
-                XButton("撤销授权", onClick = { confirmRevoke = true }, primary = false, danger = true, enabled = !busy)
+            if (enabled) {
+                Text(
+                    "支持 Windows 10/11、macOS 14+、以及 X11/XWayland 的 Linux。原生 Wayland 通常能读无障碍树，但截图或输入可能被拒绝。",
+                    color = c.tertiary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-            Text("撤销授权会清除节点上已记住的桌面应用许可，但不更改当前启用开关。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
-            Spacer(Modifier.height(24.dp))
         }
     }
     if (confirmSystemInput) {
@@ -390,6 +476,41 @@ internal fun DesktopPage(container: AppContainer, session: SessionInfo?, onBack:
             onDismiss = { confirmRevoke = false },
         )
     }
+}
+
+private fun browserStateLabel(state: String) = when (state) {
+    "ready" -> "就绪"
+    "not-installed" -> "未找到"
+    else -> state.ifBlank { "未知" }
+}
+
+private fun browserSourceLabel(source: String?) = when (source) {
+    "explicit" -> "手动路径"
+    "edge" -> "自动检测 Edge"
+    "chrome" -> "自动检测 Chrome"
+    "none", null, "" -> "无"
+    else -> source
+}
+
+private fun browserModeLabel(status: JsonObject?): String {
+    if (status == null) return "未知"
+    val headless = status.bool("headless", true)
+    val displayAvailable = if (status.has("displayAvailable")) status.bool("displayAvailable", true) else true
+    return when {
+        headless && !displayAvailable -> "无头（无显示环境，强制）"
+        headless -> "无头"
+        else -> "可见窗口"
+    }
+}
+
+private fun cuaStateLabel(state: String) = when (state) {
+    "not-installed" -> "未安装"
+    "installing" -> "正在安装…"
+    "ready" -> "就绪"
+    "limited" -> "可用但受限"
+    "failed" -> "安装失败"
+    "unavailable" -> "此系统不可用"
+    else -> state.ifBlank { "未知" }
 }
 
 // ------------------------------------------------------------------ 技能
@@ -545,27 +666,24 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
             )
         }
         val diagnostics = raw.arr("skillDiagnostics").objects()
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+        SettingsPageScroll {
             Text(
                 "工作区 .xgrass-chat/skills 下的 SKILL.md。模型按目录按需加载；可导入 zip / Markdown，或粘贴 npx skills add 命令，也可对模型隐藏。",
-                color = c.muted,
+                color = c.secondary,
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            XButton(
-                "导入技能",
-                onClick = { importOpen = true },
-                enabled = !busy,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            SettingsGroup(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            SettingsGroup {
+                SettingsActionRow(
+                    title = "导入技能",
+                    hint = "上传 zip / Markdown，或粘贴 npx skills add 命令。",
+                    action = "导入",
+                    enabled = !busy,
+                    onClick = { importOpen = true },
+                )
+            }
+            SettingsGroup {
                 if (skills.isEmpty() && diagnostics.isEmpty()) {
-                    Text(
-                        "还没有技能。导入 zip / Markdown 或粘贴 npx skills add 命令，或把 SKILL.md 放进 .xgrass-chat/skills。",
-                        color = c.muted,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(14.dp),
-                    )
+                    SettingsEmptyState("还没有技能", "导入 zip / Markdown 或粘贴 npx skills add 命令，或把 SKILL.md 放进 .xgrass-chat/skills。")
                 }
                 skills.forEachIndexed { index, skill ->
                     if (index > 0) XCardRowDivider(14.dp)
@@ -834,50 +952,32 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
             )
         }
         val tools = mcp.strList("tools")
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-            Text("MCP 配置在节点上；应用提供的服务器为只读，不会打开节点远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        SettingsPageScroll {
+            Text("MCP 配置在节点上；应用提供的服务器为只读，不会打开节点远端目录。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             mcp.strOrNull("configPath")?.takeIf { it.isNotBlank() }?.let {
-                Text("配置文件（仅显示）：$it", color = c.muted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+                Text("配置文件（仅显示）：$it", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
             }
             val mcpConfigError = mcp.strOrNull("error")?.takeIf { it.isNotBlank() }
             if (mcpConfigError != null) {
-                XNoticeBanner("MCP 配置错误：$mcpConfigError", Modifier.padding(16.dp), NoticeTone.Warn)
+                XNoticeBanner("MCP 配置错误：$mcpConfigError", tone = NoticeTone.Warn)
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("MCP 服务器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Row(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .clickable(enabled = !busy) {
-                            editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
-                        }
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    androidx.compose.material3.Icon(
-                        androidx.compose.material.icons.Icons.Outlined.Add,
-                        contentDescription = null,
-                        tint = if (busy) c.caption else c.blue,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("添加服务器", color = if (busy) c.caption else c.blue, style = XType.base(13f, 1.4f, FontWeight.Medium))
-                }
+            SettingsSectionHeader("MCP 服务器", "添加", enabled = !busy) {
+                editing = McpDraft(null, "", "stdio", true, "", "", "", "", "", "")
             }
-            SettingsGroup(Modifier.padding(horizontal = 16.dp)) {
-                if (servers.isEmpty()) Text("暂无 MCP 服务器", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(14.dp))
+            SettingsGroup {
+                if (servers.isEmpty()) SettingsEmptyState("暂无 MCP 服务器", "添加服务器后，节点上的任务即可调用这些工具。")
                 servers.forEachIndexed { index, item ->
                     if (index > 0) XCardRowDivider(14.dp)
                     val readOnly = item.source == "app"
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Column(Modifier.weight(1f)) {
-                                Text(item.name, style = MaterialTheme.typography.titleSmall)
+                                Text(item.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                                 val source = if (readOnly) "应用只读 · ${item.appName.orEmpty()}" else "配置"
-                                Text("$source · ${item.transport}", color = c.tertiary, style = MaterialTheme.typography.labelSmall)
+                                Text("$source · ${item.transport}", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                             }
                             if (readOnly) {
-                                Text(if (item.enabled) "已启用" else "已停用", color = c.muted, style = MaterialTheme.typography.bodySmall)
+                                Text(if (item.enabled) "已启用" else "已停用", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                             } else {
                                 XSwitch(checked = item.enabled, onCheckedChange = { toggle(item) }, enabled = !busy)
                             }
@@ -885,7 +985,7 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
                         Text(if (item.transport == "stdio") (listOf(item.command) + item.args).joinToString(" ") else item.url,
                             color = c.secondary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         if (item.error != null) Text("错误：${item.error}", color = c.red, style = MaterialTheme.typography.bodySmall)
-                        if (!item.enabled && !readOnly) Text("已停用", color = c.warn, style = MaterialTheme.typography.labelSmall)
+                        if (!item.enabled && !readOnly) Text("已停用", color = c.warn, style = MaterialTheme.typography.bodySmall)
                         if (!readOnly) {
                             Row {
                                 SettingsAction("编辑", enabled = !busy) {
@@ -903,12 +1003,9 @@ internal fun McpPage(container: AppContainer, session: SessionInfo?, onBack: () 
                 }
             }
             if (tools.isNotEmpty()) {
-                Column(Modifier.padding(16.dp)) {
-                    XGroupTitle("已暴露工具（${tools.size}）")
-                    SettingsGroup { Text(tools.joinToString(", "), modifier = Modifier.padding(14.dp), color = c.secondary, style = MaterialTheme.typography.bodySmall) }
-                }
+                XGroupTitle("已暴露工具（${tools.size}）")
+                SettingsGroup { Text(tools.joinToString(" · "), modifier = Modifier.padding(14.dp), color = c.secondary, style = MaterialTheme.typography.bodySmall) }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
