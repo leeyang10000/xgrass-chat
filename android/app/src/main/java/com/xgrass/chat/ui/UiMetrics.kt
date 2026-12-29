@@ -120,12 +120,12 @@ object UiMetrics {
     const val composerMaxHeightFraction: Float = 0.4f
     const val composerAttachmentMaxWidth: Float = 220f
     /** Doubao-like floating pill: large soft halo, not a tight Material blob. */
-    const val composerShadow: Float = 20f
+    const val composerShadow: Float = 22f
     const val composerShadowY: Float = 6f
-    const val composerShadowAlphaLight: Float = 0.10f
-    const val composerShadowAlphaDark: Float = 0.30f
+    const val composerShadowAlphaLight: Float = 0.22f
+    const val composerShadowAlphaDark: Float = 0.42f
     const val composerPadTop: Float = 12f
-    const val composerPadBottom: Float = 16f
+    const val composerPadBottom: Float = 20f
 
     fun composerShadowAlpha(dark: Boolean): Float =
         if (dark) composerShadowAlphaDark else composerShadowAlphaLight

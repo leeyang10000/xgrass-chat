@@ -275,13 +275,13 @@ struct ChatComposerView: View {
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
             .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))
         .shadow(
-            color: glow ? c.green.opacity(0.18) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark) * 0.55),
-            radius: glow ? 6 : 8,
+            color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark) * 0.55),
+            radius: glow ? 6 : 10,
             y: glow ? 0 : 2
         )
         .shadow(
-            color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
-            radius: glow ? 10 : UiMetrics.composerShadow,
+            color: glow ? c.green.opacity(0.28) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
+            radius: glow ? 12 : UiMetrics.composerShadow,
             y: glow ? 0 : UiMetrics.composerShadowY
         )
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: fieldFocused)
@@ -610,18 +610,6 @@ struct ChatComposerView: View {
                 applySetMode(true)
             } label: {
                 Label(locale == "en" ? "Plan" : "计划", systemImage: "list.bullet.clipboard")
-            }
-            Button {
-                let next = appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now" ? "queue" : "now"
-                appearance.setStringPref("busy_send", next)
-            } label: {
-                let now = appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now"
-                Label(
-                    locale == "en"
-                        ? (now ? "While running: steer now (tap to queue)" : "While running: queue (tap to steer now)")
-                        : (now ? "运行中发送：插话（点按改为排队）" : "运行中发送：排队（点按改为插话）"),
-                    systemImage: "arrow.up.circle"
-                )
             }
         } label: {
             actionCircle(systemName: "plus", fill: c.surfaceStrong, icon: c.text,

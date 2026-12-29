@@ -340,16 +340,23 @@ fun ChatComposer(
         }
 
         val glow = inputFocused && !reduceMotion
-        val shadowAlpha = if (glow) 0.22f else UiMetrics.composerShadowAlpha(c.dark)
-        val shadowColor = if (glow) c.green.copy(alpha = shadowAlpha) else androidx.compose.ui.graphics.Color.Black.copy(alpha = shadowAlpha)
+        val shadowAlpha = if (glow) 0.28f else UiMetrics.composerShadowAlpha(c.dark)
+        val shadowTint = if (glow) c.green else androidx.compose.ui.graphics.Color.Black
         Column(
             Modifier.fillMaxWidth()
                 .shadow(
-                    if (glow) 10.dp else UiMetrics.composerShadow.dp,
+                    if (glow) 6.dp else 10.dp,
                     panelShape,
                     clip = false,
-                    ambientColor = shadowColor,
-                    spotColor = shadowColor.copy(alpha = shadowAlpha * 0.85f),
+                    ambientColor = shadowTint.copy(alpha = shadowAlpha * 0.55f),
+                    spotColor = shadowTint.copy(alpha = shadowAlpha * 0.45f),
+                )
+                .shadow(
+                    if (glow) 12.dp else UiMetrics.composerShadow.dp,
+                    panelShape,
+                    clip = false,
+                    ambientColor = shadowTint.copy(alpha = shadowAlpha),
+                    spotColor = shadowTint.copy(alpha = shadowAlpha * 0.85f),
                 )
                 .background(c.surface, panelShape)
                 .border(
@@ -387,11 +394,6 @@ fun ChatComposer(
                         canPick = chat.draftAttachments.size < 8,
                         onPlan = { onSetMode(true) },
                         en = en,
-                        busySendPref = container.store.getPref(ChatController.KEY_BUSY_SEND, "queue"),
-                        onToggleBusySend = {
-                            val current = container.store.getPref(ChatController.KEY_BUSY_SEND, "queue")
-                            container.store.setPref(ChatController.KEY_BUSY_SEND, if (current == "now") "queue" else "now")
-                        },
                     )
                 }
                 BasicTextField(
@@ -633,8 +635,6 @@ private fun ComposerAddMenu(
     canPick: Boolean,
     onPlan: () -> Unit,
     en: Boolean,
-    busySendPref: String,
-    onToggleBusySend: () -> Unit,
 ) {
     val c = LocalXColors.current
     var open by remember { mutableStateOf(false) }
@@ -671,19 +671,6 @@ private fun ComposerAddMenu(
                 text = { Text(if (en) "Plan" else "计划") },
                 leadingIcon = { Icon(Icons.Outlined.Assignment, null) },
                 onClick = { open = false; onPlan() },
-            )
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        if (en) {
-                            if (busySendPref == "now") "While running: steer now (tap to queue)" else "While running: queue (tap to steer now)"
-                        } else {
-                            if (busySendPref == "now") "运行中发送：插话（点按改为排队）" else "运行中发送：排队（点按改为插话）"
-                        },
-                    )
-                },
-                leadingIcon = { Icon(Icons.Outlined.Send, null) },
-                onClick = { onToggleBusySend(); open = false },
             )
         }
     }

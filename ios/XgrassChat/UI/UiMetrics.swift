@@ -71,12 +71,12 @@ enum UiMetrics {
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
     /// Doubao-like floating pill: large soft halo, not a tight drop.
-    static let composerShadow: CGFloat = 20
+    static let composerShadow: CGFloat = 22
     static let composerShadowY: CGFloat = 6
-    static let composerShadowAlphaLight: CGFloat = 0.10
-    static let composerShadowAlphaDark: CGFloat = 0.30
+    static let composerShadowAlphaLight: CGFloat = 0.22
+    static let composerShadowAlphaDark: CGFloat = 0.42
     static let composerPadTop: CGFloat = 12
-    static let composerPadBottom: CGFloat = 16
+    static let composerPadBottom: CGFloat = 20
 
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
