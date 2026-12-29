@@ -49,6 +49,8 @@ import {
   hintToPayload,
   type TaskPreviewHint,
 } from "../lib/taskPreview";
+import { taskComposerDraftKey } from "../lib/composerDraft";
+import { useComposerDraft } from "../lib/useComposerDraft";
 import { extractDraft } from "../mentions";
 import { formatBodyWithQuotes } from "../quotes";
 import { parseCompactCommand, parseModeCommand } from "../skills";
@@ -275,6 +277,20 @@ export function TaskPreview({
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [quotes, setQuotes] = useState<string[]>([]);
+  const nodeId = transport.getConnection()?.id ?? null;
+  useComposerDraft({
+    storageKey: nodeId ? taskComposerDraftKey(nodeId, taskId) : null,
+    value: draft,
+    files,
+    mentions,
+    quotes,
+    onRestore: (snapshot) => {
+      setDraft(snapshot.text);
+      setFiles(snapshot.files);
+      setMentions(snapshot.mentions);
+      setQuotes(snapshot.quotes);
+    },
+  });
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const queueRef = useRef<QueuedMessage[]>([]);
   const commitQueue = useCallback((next: QueuedMessage[]) => {

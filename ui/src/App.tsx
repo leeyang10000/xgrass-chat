@@ -120,6 +120,8 @@ import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
 import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
+import { chatComposerDraftKey } from "./lib/composerDraft";
+import { useComposerDraft } from "./lib/useComposerDraft";
 import { useFollowScroll } from "./lib/useFollowScroll";
 import { Icon } from "./icons";
 import { BrandMark } from "./brand/BrandMark";
@@ -393,6 +395,22 @@ export default function App() {
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [quotes, setQuotes] = useState<string[]>([]);
+  useComposerDraft({
+    storageKey:
+      connectionReady && connection?.id
+        ? chatComposerDraftKey(connection.id)
+        : null,
+    value: draft,
+    files,
+    mentions,
+    quotes,
+    onRestore: (snapshot) => {
+      setDraft(snapshot.text);
+      setFiles(snapshot.files);
+      setMentions(snapshot.mentions);
+      setQuotes(snapshot.quotes);
+    },
+  });
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
   const [sidebarTasks, setSidebarTasks] = useState<TaskCard[]>([]);
   const [sidebarTotal, setSidebarTotal] = useState(0);
@@ -2192,10 +2210,6 @@ export default function App() {
     setEntries([]);
     setSchedules([]);
     setSessionStats(EMPTY_SESSION_STATS);
-    setDraft("");
-    setFiles([]);
-    setMentions([]);
-    setQuotes([]);
     commitQueue([]);
     setRunning(false);
     setApprovalQueue([]);
