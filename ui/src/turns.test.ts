@@ -22,6 +22,8 @@ import {
   dropEmptyLiveAssistants,
   newAssistant,
   reopenLiveAssistant,
+  settleAssistant,
+  settleLiveAssistants,
   settleQuestionAsk,
   settleSubagent,
   startContinuedTurn,
@@ -910,10 +912,9 @@ test("live-snapshot hydrates the live assistant and ignores idle snapshots", () 
   assert.equal(assistantText(assistant), "final answer");
   const steps = assistantSteps(assistant);
   assert.equal(steps.filter((step) => step.kind === "thinking").length, 1);
-  assert.equal(
-    steps.find((step) => step.kind === "thinking")?.text,
-    "weighing options",
-  );
+  const thinking = steps.find((step) => step.kind === "thinking");
+  assert.equal(thinking?.text, "weighing options");
+  assert.equal(thinking?.kind === "thinking" && thinking.running, false);
   const tools = steps.filter((step) => step.kind === "tool");
   assert.equal(tools.length, 2);
   assert.equal(tools[0].id, "t1");
@@ -929,4 +930,58 @@ test("live-snapshot hydrates the live assistant and ignores idle snapshots", () 
     tools: [],
   });
   assert.equal(idle, hydrated);
+});
+
+test("a busy snapshot with only thinking keeps the live timer running", () => {
+  const hydrated = applyLiveSnapshot([], {
+    type: "live-snapshot",
+    busy: true,
+    turn: 1,
+    thinking: "still going",
+    text: "",
+    tools: [],
+    approvals: [],
+    questions: [],
+    plan_reviews: [],
+    compaction: false,
+  });
+  const step = assistantSteps(assistantAt(hydrated, 0))[0];
+  assert.equal(step?.kind, "thinking");
+  if (step?.kind === "thinking") assert.equal(step.running, true);
+});
+
+test("settling a finished turn stops running thinking so the timer cannot keep going", () => {
+  let assistant = startThinking(newAssistant());
+  assistant = appendThinking(assistant, "halfway");
+  const settled = settleAssistant(assistant, "interrupted");
+  assert.equal(settled.live, false);
+  assert.equal(settled.finalized, true);
+  assert.equal(settled.stopReason, "interrupted");
+  const step = assistantSteps(settled)[0];
+  assert.equal(step?.kind, "thinking");
+  if (step?.kind === "thinking") assert.equal(step.running, false);
+});
+
+test("a new thinking row closes the previous running thought", () => {
+  let assistant = startThinking(newAssistant());
+  assistant = appendThinking(assistant, "first");
+  assistant = startThinking(assistant);
+  assistant = appendThinking(assistant, "second");
+  const thoughts = assistantSteps(assistant).filter(
+    (step) => step.kind === "thinking",
+  );
+  assert.equal(thoughts.length, 2);
+  if (thoughts[0]?.kind === "thinking") assert.equal(thoughts[0].running, false);
+  if (thoughts[1]?.kind === "thinking") assert.equal(thoughts[1].running, true);
+});
+
+test("settleLiveAssistants freezes every still-live row", () => {
+  const live = appendThinking(startThinking(newAssistant()), "open");
+  const settled = { ...newAssistant(), live: false, finalized: true };
+  const next = settleLiveAssistants([settled, live], "aborted");
+  const closed = assistantAt(next, 1);
+  assert.equal(closed.live, false);
+  assert.equal(closed.stopReason, "aborted");
+  const step = assistantSteps(closed)[0];
+  if (step?.kind === "thinking") assert.equal(step.running, false);
 });

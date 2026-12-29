@@ -397,7 +397,7 @@ export function startTurn(assistant: AssistantEntry): AssistantEntry {
 
 /** Open a thinking row in the current process group. */
 export function startThinking(assistant: AssistantEntry): AssistantEntry {
-  return withProcess(assistant, (steps) => [
+  return withProcess(finishThinking(assistant), (steps) => [
     ...steps,
     { kind: "thinking", id: uid("thinking"), text: "", running: true },
   ]);
@@ -443,6 +443,70 @@ export function finishThinking(assistant: AssistantEntry): AssistantEntry {
     }
   }
   return found ? { ...assistant, blocks } : assistant;
+}
+
+/** Mark every in-flight thinking/tool row settled so a finished turn cannot keep timing. */
+export function closeRunningSteps(assistant: AssistantEntry): AssistantEntry {
+  let changed = false;
+  const blocks = assistant.blocks.map((block) => {
+    if (block.kind !== "process") return block;
+    let blockChanged = false;
+    const steps: typeof block.steps = [];
+    for (const step of block.steps) {
+      if (step.kind === "thinking" && step.running) {
+        blockChanged = true;
+        if (step.text.trim()) steps.push({ ...step, running: false });
+        continue;
+      }
+      if (step.kind === "tool" && step.running) {
+        blockChanged = true;
+        steps.push({ ...step, running: false });
+        continue;
+      }
+      steps.push(step);
+    }
+    if (!blockChanged) return block;
+    changed = true;
+    return { ...block, steps };
+  });
+  return changed ? { ...assistant, blocks } : assistant;
+}
+
+/** Freeze a live assistant: duration, stop reason, and any still-running steps. */
+export function settleAssistant(
+  assistant: AssistantEntry,
+  stopReason: string,
+  durationMs?: number,
+): AssistantEntry {
+  const closed = closeRunningSteps(assistant);
+  const reason =
+    assistant.stopReason === "aborted" || assistant.stopReason === "interrupted"
+      ? assistant.stopReason
+      : stopReason;
+  return {
+    ...closed,
+    live: false,
+    finalized: true,
+    durationMs:
+      durationMs ?? closed.durationMs ?? Math.max(1, Date.now() - closed.startedAt),
+    stopReason: reason,
+  };
+}
+
+/** Settle every still-live assistant row (stop, idle snapshot, a new send). */
+export function settleLiveAssistants(
+  entries: Entry[],
+  stopReason = "interrupted",
+): Entry[] {
+  let changed = false;
+  const next = entries.map((entry) => {
+    if (entry.kind !== "assistant" || !entry.live || entry.finalized) {
+      return entry;
+    }
+    changed = true;
+    return settleAssistant(entry, stopReason);
+  });
+  return changed ? next : entries;
 }
 
 /** Add a context injection row to the current process group. */
@@ -933,6 +997,9 @@ export function applyLiveSnapshot(
     hydrated = startThinking(hydrated);
     hydrated = appendThinking(hydrated, snapshot.thinking);
   }
+  const hasFollowOn =
+    (snapshot.tools?.length ?? 0) > 0 || Boolean(snapshot.text);
+  if (hasFollowOn) hydrated = finishThinking(hydrated);
   for (const tool of snapshot.tools ?? []) {
     hydrated = startTool(hydrated, {
       kind: "tool",

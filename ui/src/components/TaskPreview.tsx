@@ -72,6 +72,8 @@ import {
   latestAssistantIndex,
   newAssistant,
   reopenLiveAssistant,
+  settleAssistant,
+  settleLiveAssistants,
   settleQuestionAsk,
   startTurn,
   startTool,
@@ -543,16 +545,14 @@ export function TaskPreview({
             : current,
         );
         setEntries((previous) =>
-          withLatestAssistant(previous, (assistant) => ({
-            ...assistant,
-            live: false,
-            finalized: true,
-            stopReason:
+          withLatestAssistant(previous, (assistant) =>
+            settleAssistant(
+              assistant,
               typeof event.agent.stopReason === "string"
                 ? event.agent.stopReason
                 : "stop",
-            durationMs: Math.max(1, Date.now() - assistant.startedAt),
-          })),
+            ),
+          ),
         );
         return;
       }
@@ -634,13 +634,9 @@ export function TaskPreview({
         setQuestion(null);
         setPlanReview(null);
         setEntries((previous) =>
-          withLatestAssistant(previous, (assistant) => ({
-            ...assistant,
-            live: false,
-            finalized: true,
-            stopReason: "interrupted",
-            durationMs: Math.max(1, Date.now() - assistant.startedAt),
-          })),
+          withLatestAssistant(previous, (assistant) =>
+            settleAssistant(assistant, "interrupted"),
+          ),
         );
         return;
       }
@@ -709,15 +705,7 @@ export function TaskPreview({
             // off, then show the message as its own user turn so the next turn
             // opens a fresh reply below it.
             const settled = withLatestAssistant(previous, (assistant) =>
-              assistant.live
-                ? {
-                    ...assistant,
-                    live: false,
-                    finalized: true,
-                    stopReason: "aborted",
-                    durationMs: Math.max(1, Date.now() - assistant.startedAt),
-                  }
-                : assistant,
+              assistant.live ? settleAssistant(assistant, "aborted") : assistant,
             );
             return [
               ...settled,
@@ -826,12 +814,10 @@ export function TaskPreview({
           }
           case "turn-end": {
             return withLatestAssistant(previous, (assistant) => ({
-              ...assistant,
-              live: false,
-              finalized: true,
-              stopReason:
+              ...settleAssistant(
+                assistant,
                 typeof agent.reason === "string" ? agent.reason : "stop",
-              durationMs: Math.max(1, Date.now() - assistant.startedAt),
+              ),
               turnCount: Math.max(1, turn),
             }));
           }
@@ -1107,13 +1093,7 @@ export function TaskPreview({
       if (options.settleLive) {
         base = withLatestAssistant(base, (assistant) =>
           assistant.live && !assistant.finalized
-            ? {
-                ...assistant,
-                live: false,
-                finalized: true,
-                stopReason: "aborted",
-                durationMs: Math.max(1, Date.now() - assistant.startedAt),
-              }
+            ? settleAssistant(assistant, "aborted")
             : assistant,
         );
       }
@@ -1136,14 +1116,9 @@ export function TaskPreview({
           ? tRef.current("task.sendFailed", { message: raw })
           : tRef.current("task.sendFailedUnknown");
         setEntries((previous) =>
-          withLatestAssistant(previous, (assistant) => ({
-            ...assistant,
-            live: false,
-            finalized: true,
-            error: message,
-            stopReason: "error",
-            durationMs: Math.max(1, Date.now() - assistant.startedAt),
-          })),
+          withLatestAssistant(previous, (assistant) =>
+            settleAssistant({ ...assistant, error: message }, "error"),
+          ),
         );
         // A failed send keeps the draft so the user can retry without retyping.
         setDraft((current) => (current ? current : text));
@@ -1171,13 +1146,7 @@ export function TaskPreview({
     setEntries((previous) => {
       const base = withLatestAssistant(previous, (assistant) =>
         assistant.live && !assistant.finalized
-          ? {
-              ...assistant,
-              live: false,
-              finalized: true,
-              stopReason: "aborted",
-              durationMs: Math.max(1, Date.now() - assistant.startedAt),
-            }
+          ? settleAssistant(assistant, "aborted")
           : assistant,
       );
       return [...base, ...rows, newAssistant()];
@@ -1400,6 +1369,7 @@ export function TaskPreview({
     stopRequestedRef.current = true;
     setQuestion(null);
     setPlanReview(null);
+    setEntries((previous) => settleLiveAssistants(previous, "aborted"));
     void transport.interruptSubagent(subAgentId).catch(() => {
       // The task may already have settled.
     });

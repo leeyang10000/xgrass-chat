@@ -178,6 +178,8 @@ import {
   jobToolStep,
   liveAssistantIndex,
   newAssistant,
+  settleAssistant,
+  settleLiveAssistants,
   pushInject,
   settleQuestionAsk,
   settleSubagent,
@@ -338,13 +340,10 @@ function closeLiveTurn(assistant: AssistantEntry): AssistantEntry {
   if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
     return assistant;
   }
-  return {
-    ...assistant,
-    live: false,
-    finalized: true,
-    durationMs: Math.max(1, Date.now() - assistant.startedAt),
-    stopReason: assistant.error ? "error" : "stop",
-  };
+  return settleAssistant(
+    assistant,
+    assistant.error ? "error" : "stop",
+  );
 }
 
 function resolveAppRecord(record: AppOpenRecord): AppOpenRecord {
@@ -1244,7 +1243,7 @@ export default function App() {
           for (const chunk of pending) {
             next =
               chunk.kind === "text"
-                ? appendText(next, chunk.delta)
+                ? appendText(finishThinking(next), chunk.delta)
                 : appendThinking(next, chunk.delta);
           }
           return next;
@@ -1286,11 +1285,14 @@ export default function App() {
       // Paint the turn immediately so a send failure has a row to land on. An
       // immediate send already painted the user row while aborting; reuse it by
       // id instead of appending a duplicate bubble.
-      setEntries((previous) =>
-        previous.some((item) => item.id === entry.id)
-          ? [...previous, newAssistant()]
-          : [...previous, entry, newAssistant()],
-      );
+      setEntries((previous) => {
+        const settled = dropEmptyLiveAssistants(
+          settleLiveAssistants(previous, "interrupted"),
+        );
+        return settled.some((item) => item.id === entry.id)
+          ? [...settled, newAssistant()]
+          : [...settled, entry, newAssistant()];
+      });
       if (!options.entry && !options.keepDraft) {
         setDraft("");
         setFiles([]);
@@ -1309,13 +1311,9 @@ export default function App() {
         const message = (error as Error).message || String(error);
         setRunning(false);
         setEntries((previous) =>
-          withLiveAssistant(previous, (assistant) => ({
-            ...assistant,
-            live: false,
-            finalized: true,
-            error: message,
-            stopReason: "error",
-          })),
+          withLiveAssistant(previous, (assistant) =>
+            settleAssistant({ ...assistant, error: message }, "error"),
+          ),
         );
       });
     },
@@ -1554,13 +1552,10 @@ export default function App() {
             // Never drop the interrupted row: even when it has no blocks yet,
             // keeping it makes the interruption explicit instead of silently
             // swallowing whatever the previous turn had already produced.
-            next[liveIndex] = {
-              ...live,
-              live: false,
-              finalized: true,
-              durationMs: Math.max(1, Date.now() - live.startedAt),
-              stopReason: live.error ? "error" : "stop",
-            };
+            next[liveIndex] = settleAssistant(
+              live,
+              live.error ? "error" : "stop",
+            );
             return [...next, startTurn(newAssistant())];
           });
           break;
@@ -1856,7 +1851,7 @@ export default function App() {
             withLiveAssistant(
               previous,
               (assistant) =>
-                startTool(assistant, {
+                startTool(finishThinking(assistant), {
                   kind: "tool",
                   id: event.tool_call_id,
                   name: event.tool_name,
@@ -1939,10 +1934,12 @@ export default function App() {
             return liveAssistantIndex(previous) !== -1
               ? withLiveAssistant(
                   previous,
-                  (assistant) => startTool(assistant, step),
+                  (assistant) => startTool(finishThinking(assistant), step),
                   false,
                 )
-              : withLatestAssistant(previous, (assistant) => startTool(assistant, step));
+              : withLatestAssistant(previous, (assistant) =>
+                  startTool(finishThinking(assistant), step),
+                );
           });
           break;
 
@@ -1962,13 +1959,10 @@ export default function App() {
                 if (!assistantText(assistant).trim() && assistantSteps(assistant).length === 0) {
                   return assistant;
                 }
-                return {
-                  ...assistant,
-                  live: false,
-                  finalized: true,
-                  durationMs: Math.max(1, Date.now() - assistant.startedAt),
-                  stopReason: assistant.error ? "error" : "stop",
-                };
+                return settleAssistant(
+                  assistant,
+                  assistant.error ? "error" : "stop",
+                );
               },
               false,
             );
@@ -2000,40 +1994,38 @@ export default function App() {
           setSessionStats((stats) =>
             foldDoneStats(stats, event, runUsageSeenRef.current),
           );
-          setEntries((previous) =>
-            withLiveAssistant(
-              dropEmptyLiveAssistants(previous),
-              (assistant) => {
-                const produced =
-                  assistantText(assistant).trim().length > 0 ||
-                  assistantSteps(assistant).some((step) => step.kind === "tool");
-                const aborted =
-                  abortedRef.current ||
-                  assistant.stopReason === "aborted" ||
-                  Boolean(assistant.error && /abort/i.test(assistant.error));
-                const settled: AssistantEntry = {
-                  ...assistant,
-                  live: false,
-                  finalized: true,
-                  durationMs:
-                    event.duration_ms ?? Math.max(1, Date.now() - assistant.startedAt),
-                  stopReason:
-                    assistant.stopReason === "aborted" ||
-                    assistant.stopReason === "interrupted"
-                      ? assistant.stopReason
-                      : aborted
-                        ? "aborted"
-                        : produced || !assistant.error
-                          ? "stop"
-                          : "error",
-                };
-                // A backend that puts usage on `done` still gets a metrics row
-                // when the per-call `context` note was skipped.
-                return applyDoneUsage(settled, event);
-              },
-              false,
-            ),
-          );
+          setEntries((previous) => {
+            const dropped = dropEmptyLiveAssistants(previous);
+            const settleDone = (assistant: AssistantEntry) => {
+              const produced =
+                assistantText(assistant).trim().length > 0 ||
+                assistantSteps(assistant).some((step) => step.kind === "tool");
+              const aborted =
+                abortedRef.current ||
+                assistant.stopReason === "aborted" ||
+                Boolean(assistant.error && /abort/i.test(assistant.error));
+              const stopReason =
+                assistant.stopReason === "aborted" ||
+                assistant.stopReason === "interrupted"
+                  ? assistant.stopReason
+                  : aborted
+                    ? "aborted"
+                    : produced || !assistant.error
+                      ? "stop"
+                      : "error";
+              // A backend that puts usage on `done` still gets a metrics row
+              // when the per-call `context` note was skipped.
+              return applyDoneUsage(
+                settleAssistant(assistant, stopReason, event.duration_ms),
+                event,
+              );
+            };
+            const live = liveAssistantIndex(dropped);
+            if (live !== -1) {
+              return withLiveAssistant(dropped, settleDone, false);
+            }
+            return withLatestAssistant(dropped, settleDone);
+          });
           setRunning(false);
           setFocusSignal((value) => value + 1);
           setApprovalQueue([]);
@@ -2584,6 +2576,7 @@ export default function App() {
     if (!running) return;
     abortedRef.current = true;
     setQuestionQueue([]);
+    setEntries((previous) => settleLiveAssistants(previous, "aborted"));
     void transport.abort();
   };
 
