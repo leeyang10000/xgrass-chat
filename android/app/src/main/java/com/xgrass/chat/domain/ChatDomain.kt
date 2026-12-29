@@ -110,15 +110,19 @@ data class ProcessCountBuckets(
         tools + other.tools,
     )
 
-    fun formatted(): String {
+    fun formatted(locale: String = "zh"): String {
+        val en = locale == "en"
+        fun part(n: Int, zh: String, singular: String): String {
+            val word = if (en) if (n == 1) singular else "${singular}s" else zh
+            return "$n $word"
+        }
         val parts = ArrayList<String>()
-        if (thoughts > 0) parts.add("$thoughts 次思考")
-        if (reads > 0) parts.add("$reads 次读取")
-        if (edits > 0) parts.add("$edits 次修改")
-        if (commands > 0) parts.add("$commands 条命令")
-        val other = tools - reads - edits - commands
-        if (other > 0) parts.add("$other 个工具")
-        return if (parts.isEmpty()) "" else "+ " + parts.joinToString("，")
+        if (commands > 0) parts.add(part(commands, "条命令", "command"))
+        if (edits > 0) parts.add(part(edits, "次修改", "edit"))
+        if (thoughts > 0) parts.add(part(thoughts, "次思考", "thought"))
+        if (reads > 0) parts.add(part(reads, "次读取", "read"))
+        if (tools > 0) parts.add(part(tools, "个工具", "tool"))
+        return if (parts.isEmpty()) "" else parts.joinToString(if (en) ", " else "，", prefix = "+ ")
     }
 
     companion object {

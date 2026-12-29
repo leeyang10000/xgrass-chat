@@ -91,15 +91,19 @@ struct ProcessCountBuckets: Equatable, Sendable {
         thoughts == 0 && reads == 0 && edits == 0 && commands == 0 && tools == 0
     }
 
-    func formatted() -> String {
+    func formatted(locale: String = "zh") -> String {
+        let en = locale == "en"
+        func part(_ n: Int, zh: String, singular: String) -> String {
+            let word = en ? (n == 1 ? singular : "\(singular)s") : zh
+            return "\(n) \(word)"
+        }
         var parts: [String] = []
-        if thoughts > 0 { parts.append("\(thoughts) 次思考") }
-        if reads > 0 { parts.append("\(reads) 次读取") }
-        if edits > 0 { parts.append("\(edits) 次修改") }
-        if commands > 0 { parts.append("\(commands) 条命令") }
-        let other = tools - reads - edits - commands
-        if other > 0 { parts.append("\(other) 个工具") }
-        return parts.isEmpty ? "" : "+ " + parts.joined(separator: "，")
+        if commands > 0 { parts.append(part(commands, zh: "条命令", singular: "command")) }
+        if edits > 0 { parts.append(part(edits, zh: "次修改", singular: "edit")) }
+        if thoughts > 0 { parts.append(part(thoughts, zh: "次思考", singular: "thought")) }
+        if reads > 0 { parts.append(part(reads, zh: "次读取", singular: "read")) }
+        if tools > 0 { parts.append(part(tools, zh: "个工具", singular: "tool")) }
+        return parts.isEmpty ? "" : "+ " + parts.joined(separator: en ? ", " : "，")
     }
 }
 

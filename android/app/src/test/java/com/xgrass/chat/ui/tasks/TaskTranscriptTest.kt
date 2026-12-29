@@ -46,8 +46,8 @@ class TaskTranscriptTest {
             draft = "follow up",
             planModeActive = true,
         )
-        val chat = state.toChatState(skipDuplicateTaskUser(state.entries, "fix bug"))
-        assertEquals(listOf(assistant.id), chat.entries.map { it.id })
+        val chat = state.toChatState(state.entries)
+        assertEquals(listOf(user.id, assistant.id), chat.entries.map { it.id })
         assertEquals(true, chat.busy)
         assertEquals("open", chat.streamStatus)
         assertEquals("follow up", chat.draft)

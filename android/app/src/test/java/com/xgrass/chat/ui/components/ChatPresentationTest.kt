@@ -41,11 +41,11 @@ class ChatPresentationTest {
     fun liveAndMergedHistoryCountsUseTheSameCategories() {
         val names = listOf("read_image", "read_file", "apply_patch", "pwsh", "web_fetch", "job")
         val live = entry.copy(thinking = "thinking", tools = names.map { ToolUi(it, it) })
-        val buckets = ProcessCountBuckets(thoughts = 1, reads = 2, edits = 1, commands = 1, tools = 5)
+        val buckets = ProcessCountBuckets(thoughts = 1, reads = 2, edits = 1, commands = 1, tools = 1)
         val history = entry.copy(processCounts = buckets, processSummary = buckets.formatted())
-        assertEquals("+ 1 thought, 2 reads, 1 edit, 1 command, 1 tool", processCounts(live, true))
-        assertEquals("+ 1 次思考，2 次读取，1 次修改，1 条命令，1 个工具", processCounts(history, false))
-        assertEquals(processCounts(history, false), processCounts(history, true))
+        assertEquals("+ 1 command, 1 edit, 1 thought, 2 reads, 1 tool", processCounts(live, true))
+        assertEquals("+ 1 条命令，1 次修改，1 次思考，2 次读取，1 个工具", processCounts(history, false))
+        assertEquals("+ 1 command, 1 edit, 1 thought, 2 reads, 1 tool", processCounts(history, true))
         assertEquals("", processCounts(entry, false))
     }
 

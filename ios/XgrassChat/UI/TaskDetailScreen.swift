@@ -43,26 +43,13 @@ struct TaskDetailScreen: View {
         VStack(spacing: 0) {
             XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
                           onBack: onBack,
-                          trailing: AnyView(Menu {
-                              Button { controller.togglePlanMode() } label: {
-                                  Label(state.planModeActive ? (en ? "Exit Plan mode" : "退出 Plan 模式") : (en ? "Enter Plan mode" : "进入 Plan 模式"),
-                                        systemImage: "list.bullet.clipboard")
-                              }
-                              Button { controller.compactTask() } label: {
-                                  Label(en ? "Compact context" : "压缩上下文", systemImage: "archivebox")
-                              }
-                              if (payload?.subAgentId ?? 0) > 0 {
-                                  Button(role: .destructive) { controller.interruptSubAgent() } label: {
-                                      Label(en ? "Interrupt sub-agent" : "中断子代理", systemImage: "stop.circle")
-                                  }
-                              }
-                          } label: {
-                              Image(systemName: "ellipsis.circle")
-                                  .font(.system(size: 18, weight: .medium))
-                                  .frame(width: 44, height: 44)
-                                  .contentShape(Rectangle())
-                          }
-                          .accessibilityLabel(en ? "Task actions" : "任务操作")))
+                          trailing: (payload?.subAgentId ?? 0) > 0
+                          ? AnyView(XIconButton(
+                              systemName: "stop.circle",
+                              label: en ? "Interrupt sub-agent" : "中断子代理",
+                              tint: c.red,
+                              action: { controller.interruptSubAgent() }))
+                          : nil)
             if state.loading && payload == nil {
                 LoadingPane(text: en ? "Loading task…" : "加载任务详情…")
                 Spacer()

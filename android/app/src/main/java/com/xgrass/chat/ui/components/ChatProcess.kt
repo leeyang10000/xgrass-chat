@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.ProcessCountBuckets
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.formatProcessDuration
 import com.xgrass.chat.ui.LocalAppLocale
@@ -136,35 +137,26 @@ private fun toolIcon(name: String) = when (name) {
 }
 
 internal fun processCounts(entry: AssistantEntry, en: Boolean): String {
+    val locale = if (en) "en" else "zh"
+    if (!entry.processCounts.isEmpty) return entry.processCounts.formatted(locale)
+    val live = liveProcessCounts(entry)
+    if (!live.isEmpty) return live.formatted(locale)
     val summary = entry.processSummary.trim()
+    if (summary.isEmpty()) return ""
     if (summary.startsWith('+')) return summary
-    val counts = IntArray(5)
-    if (summary.isNotEmpty()) {
-        val keys = listOf("思考", "读取", "编辑", "命令", "工具")
-        for (part in summary.split(" · ")) {
-            val index = keys.indexOf(part.substringBefore(' '))
-            val n = part.substringAfter(' ').toIntOrNull()
-            if (index < 0 || n == null) return "+ " + summary.replace(" · ", if (en) ", " else "，")
-            counts[index] += n
-        }
-    } else {
-        if (entry.thinking.isNotBlank()) counts[0]++
-        for (tool in entry.tools) {
-            when (tool.name) {
-                in reads -> counts[1]++
-                in writes, in edits -> counts[2]++
-                in commands -> counts[3]++
-                "", "job" -> Unit
-                else -> counts[4]++
-            }
-        }
-    }
-    val words = if (en) listOf("thought", "read", "edit", "command", "tool") else listOf("次思考", "次读取", "次修改", "条命令", "个工具")
-    val parts = counts.indices.filter { counts[it] > 0 }.map { i ->
-        "${counts[i]} ${words[i]}" + if (en && counts[i] > 1) "s" else ""
-    }
-    return if (parts.isEmpty()) "" else parts.joinToString(if (en) ", " else "，", prefix = "+ ")
+    return "+ " + summary.replace(" · ", if (en) ", " else "，")
 }
+
+private fun liveProcessCounts(entry: AssistantEntry) = ProcessCountBuckets(
+    thoughts = if (entry.thinking.isNotBlank()) 1 else 0,
+    reads = entry.tools.count { it.name in reads },
+    edits = entry.tools.count { it.name in writes || it.name in edits },
+    commands = entry.tools.count { it.name in commands },
+    tools = entry.tools.count { tool ->
+        val name = tool.name
+        name.isNotBlank() && name != "job" && name !in reads && name !in writes && name !in edits && name !in commands
+    },
+)
 
 internal fun processStatus(entry: AssistantEntry, locale: String): String {
     val en = locale == "en"

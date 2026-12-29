@@ -883,8 +883,9 @@ struct AssistantRow: View {
     }
 
     private var processCounts: String {
-        let labeled = TurnActions.processCountsLabel(assistant.processSummary, locale: locale)
-        if !labeled.isEmpty { return labeled }
+        if !assistant.processCounts.isEmpty {
+            return assistant.processCounts.formatted(locale: locale)
+        }
         return ProcessPresentation.counts(thinking: assistant.thinking, tools: assistant.tools, locale: locale)
     }
 

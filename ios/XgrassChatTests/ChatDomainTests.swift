@@ -57,7 +57,7 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(a.processCounts.commands, 2)
         XCTAssertEqual(a.processCounts.reads, 3)
         XCTAssertEqual(a.processCounts.thoughts, 1)
-        XCTAssertEqual(a.processSummary, "+ 1 次思考，3 次读取，2 条命令")
+        XCTAssertEqual(a.processSummary, "+ 2 条命令，1 次思考，3 次读取")
         XCTAssertTrue(a.hasProcessBar)
     }
 

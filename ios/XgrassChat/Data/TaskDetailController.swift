@@ -42,7 +42,7 @@ final class TaskDetailController: ObservableObject {
         }
 
         func asChatState() -> ChatState {
-            let transcript = TaskDetailController.skipDuplicateTaskUser(entries, taskText: payload?.taskText ?? "")
+            let transcript = entries
             let loadingTranscript = (loading && payload == nil) || (!full && error == nil && transcript.isEmpty)
             var chat = ChatState()
             chat.entries = transcript

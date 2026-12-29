@@ -143,25 +143,9 @@ enum ProcessPresentation {
                 other += 1
             }
         }
-        var parts: [String] = []
-        let en = locale == "en"
-        if thoughts > 0 {
-            parts.append(en ? (thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") : "\(thoughts) 次思考")
-        }
-        if reads > 0 {
-            parts.append(en ? (reads == 1 ? "1 read" : "\(reads) reads") : "\(reads) 次读取")
-        }
-        if edits > 0 {
-            parts.append(en ? (edits == 1 ? "1 edit" : "\(edits) edits") : "\(edits) 次修改")
-        }
-        if commands > 0 {
-            parts.append(en ? (commands == 1 ? "1 command" : "\(commands) commands") : "\(commands) 条命令")
-        }
-        if other > 0 {
-            parts.append(en ? (other == 1 ? "1 tool" : "\(other) tools") : "\(other) 个工具")
-        }
-        guard !parts.isEmpty else { return "" }
-        return "+ " + parts.joined(separator: en ? ", " : "，")
+        let buckets = ProcessCountBuckets(
+            thoughts: thoughts, reads: reads, edits: edits, commands: commands, tools: other)
+        return buckets.formatted(locale: locale)
     }
 
     static func firstLine(_ text: String) -> String {

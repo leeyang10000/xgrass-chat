@@ -26,9 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.ArrowDownward
-import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -132,19 +130,6 @@ fun TaskDetailScreen(
             subtitle = status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) },
             onBack = onBack,
             actions = {
-                XInlineIconButton(
-                    icon = Icons.Outlined.Assignment,
-                    contentDescription = if (state.planModeActive) (if (en) "Exit Plan mode" else "退出 Plan 模式")
-                    else (if (en) "Enter Plan mode" else "进入 Plan 模式"),
-                    onClick = controller::togglePlanMode,
-                    tint = if (state.planModeActive) c.blue else c.secondary,
-                )
-                XInlineIconButton(
-                    icon = Icons.Outlined.Archive,
-                    contentDescription = if (en) "Compact context" else "压缩上下文",
-                    onClick = controller::compactTask,
-                    tint = c.secondary,
-                )
                 if (state.subAgentId > 0) {
                     XInlineIconButton(
                         icon = Icons.Outlined.StopCircle,
@@ -199,10 +184,7 @@ private fun TaskChatPane(
     val en = LocalAppLocale.current == "en"
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val transcript = remember(state.entries, payload.taskText) {
-        skipDuplicateTaskUser(state.entries, payload.taskText)
-    }
-    val chat = remember(state, transcript) { state.toChatState(transcript) }
+    val chat = remember(state) { state.toChatState(state.entries) }
     val chatState = rememberUpdatedState(chat)
     val listState = androidx.compose.runtime.key(state.generation) {
         rememberLazyListState(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f))

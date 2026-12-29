@@ -222,7 +222,7 @@ class ChatReducerTest {
         assertEquals(1, assistant.processCounts.thoughts)
         assertEquals(1, assistant.processCounts.reads)
         assertEquals(1, assistant.processCounts.commands)
-        assertEquals("+ 1 次思考，1 次读取，1 条命令", assistant.processSummary)
+        assertEquals("+ 1 条命令，1 次思考，1 次读取", assistant.processSummary)
         assertEquals("a\nb", assistant.text)
     }
 
