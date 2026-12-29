@@ -294,7 +294,7 @@ val LocalXColors = staticCompositionLocalOf { buildColors(false, PaletteId.Neutr
 val LocalAppLocale = staticCompositionLocalOf { "zh" }
 /** Chrome font scale: host font size (12–20, default 13) / 13. */
 val LocalXFontScale = staticCompositionLocalOf { 1f }
-/** Transcript font scale: chat font size (12/13/14/15/16/18, default 15) / 15. */
+/** Transcript font scale: chat font size / [UiMetrics.chatTextSize] (Doubao-like 16). */
 val LocalXChatFontScale = staticCompositionLocalOf { 1f }
 
 private fun Context.findActivity(): Activity? = when (this) {
@@ -346,7 +346,7 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         surface = colors.surface, onSurface = colors.text, outline = colors.border, error = colors.danger,
     )
     val scale = state.fontSize.coerceIn(12, 20) / 13f
-    val chatScale = AppearanceDefaults.normalizeChatFontSize(state.chatFontSize) / 15f
+    val chatScale = AppearanceDefaults.normalizeChatFontSize(state.chatFontSize) / UiMetrics.chatTextSize
     val typography = MaterialTheme.typography.copy(
         headlineLarge = XType.base(26f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
         headlineMedium = XType.base(22f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),

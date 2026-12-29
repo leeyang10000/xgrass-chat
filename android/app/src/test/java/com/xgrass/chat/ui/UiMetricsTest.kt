@@ -78,11 +78,12 @@ class UiMetricsTest {
         for (size in com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES) {
             val body = XType.chatBody(size / UiMetrics.chatTextSize)
             assertEquals(size.toFloat(), body.fontSize.value, 0.001f)
-            assertEquals(size * 1.7f, body.lineHeight.value, 0.001f)
+            assertEquals(size * 1.5f, body.lineHeight.value, 0.001f)
         }
         assertEquals(listOf(12, 13, 14, 15, 16, 18), com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES)
-        assertEquals(15, com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZE)
-        assertEquals(15f, UiMetrics.chatTextSize)
+        assertEquals(16, com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZE)
+        assertEquals(16f, UiMetrics.chatTextSize)
+        assertEquals(1.5f, UiMetrics.chatLineRatio)
     }
 
     @Test

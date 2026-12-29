@@ -64,7 +64,7 @@ struct RootView: View {
         }
         .environment(\.xColors, colors)
         .environment(\.xFontScale, fontScale)
-        .environment(\.xChatFontScale, CGFloat(appearance.state.chatFontSize) / 15)
+        .environment(\.xChatFontScale, CGFloat(appearance.state.chatFontSize) / UiMetrics.chatTextSize)
         .environment(\.xLocale, appearance.state.locale)
         .environment(\.font, XTheme.chromeFont(13 * fontScale))
         .environment(\.xAppLogos, container.appLogoLoader)

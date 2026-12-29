@@ -1,5 +1,6 @@
 package com.xgrass.chat.ui
 
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -108,8 +109,9 @@ object UiMetrics {
     const val composerNoLeadingInset: Float = 18f
     const val composerInputMinHeight: Float = 48f
     const val composerKey: Float = 34f
-    const val chatTextSize: Float = 15f
-    const val chatLineRatio: Float = 1.7f
+    /** Doubao-like chat body: 16sp / 24px line, system UI face, no extra tracking. */
+    const val chatTextSize: Float = 16f
+    const val chatLineRatio: Float = 1.5f
     const val composerAttachmentHeight: Float = 64f
     const val composerMaxLinesMin: Int = 2
     const val composerMaxLinesMax: Int = 6
@@ -161,8 +163,8 @@ object UiMetrics {
         return lines.coerceIn(composerMaxLinesMin, composerMaxLinesMax)
     }
 
-    const val userBubblePaddingH: Float = 15f
-    const val userBubblePaddingV: Float = 11f
+    const val userBubblePaddingH: Float = 12f
+    const val userBubblePaddingV: Float = 8f
     const val userBubbleRadius: Float = 12f
     const val userBubbleAttachmentGap: Float = 8f
 }
@@ -263,7 +265,15 @@ object XType {
         ),
     )
 
-    fun chatBody(scale: Float = 1f) = base(UiMetrics.chatTextSize * scale, UiMetrics.chatLineRatio, fontFamily = FontFamily.SansSerif)
+    fun chatBody(scale: Float = 1f) = base(
+        UiMetrics.chatTextSize * scale,
+        UiMetrics.chatLineRatio,
+        FontWeight.Normal,
+        FontFamily.Default,
+    ).copy(
+        letterSpacing = 0.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+    )
     fun body(scale: Float = 1f) = base(14f * scale, 1.55f)
     fun caption(scale: Float = 1f) = base(12f * scale, 1.5f)
     fun micro(scale: Float = 1f) = base(11f * scale, 1.35f)

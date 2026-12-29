@@ -70,7 +70,7 @@ class AppearanceControllerTest {
         val store = MemorySecureStore()
         val controller = AppearanceController(store)
         assertEquals(13, controller.state.value.fontSize)
-        assertEquals(15, controller.state.value.chatFontSize)
+        assertEquals(16, controller.state.value.chatFontSize)
         store.setPref(AppearanceController.PREF_FONT_SIZE, "14")
         store.setPref(AppearanceController.PREF_CHAT_FONT_SIZE, "18")
         val reloaded = AppearanceController(store)
@@ -78,7 +78,7 @@ class AppearanceControllerTest {
         assertEquals(18, reloaded.state.value.chatFontSize)
         // Only the six desktop chat sizes are accepted.
         store.setPref(AppearanceController.PREF_CHAT_FONT_SIZE, "17")
-        assertEquals(15, AppearanceController(store).state.value.chatFontSize)
+        assertEquals(16, AppearanceController(store).state.value.chatFontSize)
     }
 
     @Test

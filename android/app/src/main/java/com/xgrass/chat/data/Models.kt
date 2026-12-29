@@ -662,7 +662,7 @@ object AppearanceDefaults {
     const val PALETTE = "neutral"
     const val LOCALE = "zh"
     const val FONT_SIZE = 13
-    const val CHAT_FONT_SIZE = 15
+    const val CHAT_FONT_SIZE = 16
     val CHAT_FONT_SIZES = listOf(12, 13, 14, 15, 16, 18)
     fun normalizeChatFontSize(value: Int?): Int = value?.takeIf { it in CHAT_FONT_SIZES } ?: CHAT_FONT_SIZE
     const val BUSY_SEND = "queue"

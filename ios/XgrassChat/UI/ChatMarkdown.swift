@@ -160,7 +160,7 @@ struct ChatMarkdownView: View {
 
     var body: some View {
         let blocks = MarkdownBlocks.parse(text)
-        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+        VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
@@ -217,34 +217,38 @@ struct ChatMarkdownView: View {
         case .heading(let level, let text):
             Text(inlineText(text))
                 .font(.system(size: headingSize(level) * scale, weight: .semibold))
+                .tracking(0)
                 .foregroundStyle(bodyColor)
                 .padding(.top, compact ? 0 : 2)
         case .paragraph(let text):
             Text(inlineText(text))
-                .font(.system(size: bodySize))
+                .font(.system(size: bodySize, weight: .regular))
+                .tracking(0)
                 .foregroundStyle(bodyColor)
-                .lineSpacing(compact ? 2 : 4)
+                .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
                 .textSelection(.enabled)
         case .code(let lang, let text):
             CodeBlockView(lang: lang, code: text, defaultCollapsed: defaultCollapseCode, onPreview: onPreviewFence)
         case .listItem(let ordered, let number, let text):
             HStack(alignment: .top, spacing: compact ? 6 : 8) {
                 Text(ordered ? "\(number)." : "•")
-                    .font(.system(size: bodySize, weight: ordered ? .medium : .bold))
+                    .font(.system(size: bodySize, weight: .regular))
                     .foregroundStyle(c.tertiary)
-                    .frame(minWidth: compact ? 14 : 18, alignment: .trailing)
+                    .frame(minWidth: compact ? 14 : 16, alignment: .trailing)
                 Text(inlineText(text))
-                    .font(.system(size: bodySize))
+                    .font(.system(size: bodySize, weight: .regular))
+                    .tracking(0)
                     .foregroundStyle(bodyColor)
-                    .lineSpacing(compact ? 2 : 3)
+                    .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
             }
         case .quote(let text):
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
                 Rectangle().fill(c.borderStrong).frame(width: 3)
                 Text(inlineText(text))
-                    .font(.system(size: bodySize))
+                    .font(.system(size: bodySize, weight: .regular))
+                    .tracking(0)
                     .foregroundStyle(c.secondary)
-                    .lineSpacing(compact ? 2 : 3)
+                    .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
             }
             .padding(.vertical, compact ? 0 : 2)
         case .table(let rows):

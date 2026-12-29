@@ -424,8 +424,9 @@ struct ChatTimelineView: View {
                                 .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.blue)
                         }
                         Text(user.text)
-                            .font(.system(size: UiMetrics.chatTextSize * scale))
-                            .lineSpacing(4 * scale)
+                            .font(.system(size: UiMetrics.chatTextSize * scale, weight: .regular))
+                            .tracking(0)
+                            .lineSpacing(UiMetrics.chatLineSpacing(for: UiMetrics.chatTextSize * scale))
                             .foregroundStyle(c.text)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)

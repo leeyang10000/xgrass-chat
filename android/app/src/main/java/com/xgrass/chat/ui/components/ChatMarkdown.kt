@@ -214,7 +214,7 @@ private fun ChatMarkdownTextBody(
     val onOpenPreview = LocalOpenPreview.current
     val locale = LocalAppLocale.current
     var codeIndex = 0
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)) {
         for (segment in segments) {
             when (segment) {
                 is ChatMarkdownSegment.Prose -> {

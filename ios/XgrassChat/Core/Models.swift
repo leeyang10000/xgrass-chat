@@ -642,9 +642,9 @@ enum AppearanceDefaults {
     static let palette = PaletteId.neutral
     static let locale = "zh"
     static let fontSize = 13
-    /// Transcript body sizes mirror desktop CHAT_FONT_SIZES; default 15.
+    /// Transcript body sizes mirror desktop CHAT_FONT_SIZES; mobile default 16 (Doubao).
     static let chatFontSizes = [12, 13, 14, 15, 16, 18]
-    static let chatFontSize = 15
+    static let chatFontSize = 16
     static func normalizeChatFontSize(_ value: Int?) -> Int {
         guard let value, chatFontSizes.contains(value) else { return chatFontSize }
         return value

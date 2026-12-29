@@ -59,8 +59,13 @@ enum UiMetrics {
     static let composerFieldMinHeight: CGFloat = 48
     static let composerVerticalInset: CGFloat = 12
     static let composerExpandAfterLines = 2
-    static let chatTextSize: CGFloat = 15
-    static let chatLineRatio: CGFloat = 1.7
+    /// Doubao-like chat body: 16pt / 1.5 line, PingFang SC via `.system`.
+    static let chatTextSize: CGFloat = 16
+    static let chatLineRatio: CGFloat = 1.5
+
+    static func chatLineSpacing(for size: CGFloat) -> CGFloat {
+        max(0, size * chatLineRatio - UIFont.systemFont(ofSize: size).lineHeight)
+    }
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
     static let composerShadow: CGFloat = 12

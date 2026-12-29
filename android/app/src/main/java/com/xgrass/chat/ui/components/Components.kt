@@ -1,7 +1,11 @@
 package com.xgrass.chat.ui.components
 
 import android.content.Context
+import android.graphics.Typeface
+import android.os.Build
+import android.text.TextPaint
 import android.text.method.LinkMovementMethod
+import android.text.style.MetricAffectingSpan
 import android.util.TypedValue
 import android.widget.TextView
 import android.widget.Toast
@@ -191,9 +195,10 @@ internal fun rememberMarkwon(): MarkdownRenderer {
             .usePlugin(TaskListPlugin.create(context))
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
+                    val density = context.resources.displayMetrics.density
                     builder
                         .linkColor(colors.blue.toArgb())
-                        .isLinkUnderlined(true)
+                        .isLinkUnderlined(false)
                         .codeTextColor(colors.text.toArgb())
                         .codeBackgroundColor(colors.codeBg.toArgb())
                         .codeBlockTextColor(colors.text.toArgb())
@@ -201,6 +206,20 @@ internal fun rememberMarkwon(): MarkdownRenderer {
                         .blockQuoteColor(colors.borderStrong.toArgb())
                         .thematicBreakColor(colors.border.toArgb())
                         .listItemColor(colors.tertiary.toArgb())
+                        .blockMargin((6f * density + 0.5f).toInt())
+                        .headingBreakHeight((4f * density + 0.5f).toInt())
+                        .headingTextSizeMultipliers(floatArrayOf(1.125f, 1.075f, 1.04f, 1f, 1f, 1f))
+                }
+
+                override fun configureSpansFactory(builder: io.noties.markwon.MarkwonSpansFactory.Builder) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+                    val strong = Typeface.create(Typeface.DEFAULT, 600, false)
+                    builder.setFactory(org.commonmark.node.StrongEmphasis::class.java) { _, _ ->
+                        object : MetricAffectingSpan() {
+                            override fun updateDrawState(tp: TextPaint) { tp.typeface = strong }
+                            override fun updateMeasureState(textPaint: TextPaint) { textPaint.typeface = strong }
+                        }
+                    }
                 }
             })
         if (nodeManager != null) {
@@ -276,6 +295,11 @@ fun MarkdownText(
                     setTextIsSelectable(selectable)
                     movementMethod = LinkMovementMethod.getInstance()
                     includeFontPadding = false
+                    typeface = Typeface.DEFAULT
+                    letterSpacing = 0f
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        isFallbackLineSpacing = false
+                    }
                 }
             },
             update = { tv ->

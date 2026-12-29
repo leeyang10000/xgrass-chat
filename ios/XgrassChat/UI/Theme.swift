@@ -217,7 +217,7 @@ extension EnvironmentValues {
         get { self[XFontScaleKey.self] }
         set { self[XFontScaleKey.self] = newValue }
     }
-    /// Transcript font scale: chat font size (12/13/14/15/16/18, default 15) / 15.
+    /// Transcript font scale: chat font size / `UiMetrics.chatTextSize` (Doubao-like 16).
     var xChatFontScale: CGFloat {
         get { self[XChatFontScaleKey.self] }
         set { self[XChatFontScaleKey.self] = newValue }
