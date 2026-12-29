@@ -1461,6 +1461,12 @@ export const transport = {
     await desktop.resumeScreenshotShortcut();
   },
 
+  /** Open the desktop screenshot overlay (same path as the global hotkey). */
+  async startScreenshot(): Promise<void> {
+    if (!isTauri) throw new Error("Screenshots require the desktop app");
+    return desktop.startScreenshot();
+  },
+
   // ---------------------------------------------------------- node mgmt
 
   managementToken(): string | null {

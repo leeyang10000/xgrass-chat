@@ -179,6 +179,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.screenshot"), "截图快捷键");
   assert.equal(translate("en", "settings.screenshot"), "Screenshot shortcut");
   assert.equal(translate("zh", "screenshot.hint"), "拖动框选区域 · Esc 取消 · Enter 复制并添加");
+  assert.equal(translate("zh", "composer.menuScreenshot"), "截图");
+  assert.equal(translate("en", "composer.menuScreenshotHint"), "Capture a screen region");
   assert.equal(
     translate("en", "screenshot.copy"),
     "Copy to clipboard and attach to chat",

@@ -1118,7 +1118,15 @@ export function Composer({
 
         <div className="composer-toolbar">
           <div className="toolbar-left">
-            <AddMenu onAddFiles={pickFiles} onAddPlan={startPlan} />
+            <AddMenu
+              onAddFiles={pickFiles}
+              onAddScreenshot={
+                transport.capabilities().screenshotHotkey
+                  ? () => void transport.startScreenshot()
+                  : undefined
+              }
+              onAddPlan={startPlan}
+            />
             {planActive ? planChip : null}
           </div>
           <div className="toolbar-right">

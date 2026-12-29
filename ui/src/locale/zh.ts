@@ -491,6 +491,8 @@ export const zh = {
   "composer.addFiles": "添加文件",
   "composer.menuFile": "文件",
   "composer.menuFileHint": "图片或文档",
+  "composer.menuScreenshot": "截图",
+  "composer.menuScreenshotHint": "框选屏幕区域",
   "composer.menuPlan": "计划",
   "composer.menuPlanHint": "先列步骤再执行",
   "composer.planPlaceholder": "描述你的任务以生成计划",

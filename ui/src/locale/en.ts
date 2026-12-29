@@ -495,6 +495,8 @@ export const en: Record<LocaleKey, string> = {
   "composer.addFiles": "Add files",
   "composer.menuFile": "File",
   "composer.menuFileHint": "Images or documents",
+  "composer.menuScreenshot": "Screenshot",
+  "composer.menuScreenshotHint": "Capture a screen region",
   "composer.menuPlan": "Plan",
   "composer.menuPlanHint": "Draft steps before acting",
   "composer.planPlaceholder": "Describe your task to generate a plan",

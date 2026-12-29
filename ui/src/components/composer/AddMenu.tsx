@@ -1,14 +1,16 @@
 import { useCallback, useRef, useState } from "react";
-import { File, ListTodo, Plus } from "lucide-react";
+import { Crop, File, ListTodo, Plus } from "lucide-react";
 import { useLocale } from "../../lib/locale";
 import { useDismiss } from "./useDismiss";
 
-/** The composer's round + button and its file/plan menu. */
+/** The composer's round + button and its file / screenshot / plan menu. */
 export function AddMenu({
   onAddFiles,
+  onAddScreenshot,
   onAddPlan,
 }: {
   onAddFiles: () => void;
+  onAddScreenshot?: () => void;
   onAddPlan: () => void;
 }) {
   const { t } = useLocale();
@@ -52,6 +54,26 @@ export function AddMenu({
             <span className="add-menu-id">file</span>
             <span className="add-menu-desc">{t("composer.menuFileHint")}</span>
           </button>
+          {onAddScreenshot ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="composer-menu-item add-menu-item"
+              onMouseDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onClick={() => {
+                close();
+                onAddScreenshot();
+              }}
+            >
+              <Crop size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span className="add-menu-name">{t("composer.menuScreenshot")}</span>
+              <span className="add-menu-id">screenshot</span>
+              <span className="add-menu-desc">{t("composer.menuScreenshotHint")}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             role="menuitem"

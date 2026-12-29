@@ -97,6 +97,11 @@ export async function resumeScreenshotShortcut(): Promise<void> {
   await invoke("resume_screenshot_shortcut");
 }
 
+export async function startScreenshot(): Promise<void> {
+  requireTauri();
+  await invoke("start_screenshot");
+}
+
 export async function windowChrome(): Promise<{
   radius: number;
   squareWhenMaximized: boolean;
