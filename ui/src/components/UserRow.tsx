@@ -2,7 +2,7 @@ import { useState } from "react";
 import { FileCode2, FileImage, FileText, ListTodo } from "lucide-react";
 import type { AttachmentRef, CompactEntry, ReminderEntry, UserEntry } from "../types";
 import { TimestampToggle } from "./TimestampToggle";
-import { Icon } from "../icons";
+import { Chevron, Icon } from "../icons";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
@@ -181,9 +181,11 @@ export function UserRow({
 function CompactLabel({
   label,
   live,
+  chevron,
 }: {
   label: string;
   live?: boolean;
+  chevron?: boolean;
 }) {
   const { t } = useLocale();
   return (
@@ -191,6 +193,7 @@ function CompactLabel({
       <Icon name="context" size={14} />
       <span>{label}</span>
       {live ? <span className="compact-live">{t("process.live.compact")}</span> : null}
+      {chevron ? <Chevron className="compact-chevron" /> : null}
     </>
   );
 }
@@ -228,7 +231,7 @@ export function CompactRow({ entry }: { entry: CompactEntry }) {
     <div className="compact-row">
       <details>
         <summary>
-          <CompactLabel label={label} live={entry.live} />
+          <CompactLabel label={label} live={entry.live} chevron />
         </summary>
         <div className="compact-summary">
           <Markdown text={body} />

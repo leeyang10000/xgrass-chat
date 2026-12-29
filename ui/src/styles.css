@@ -8314,40 +8314,34 @@ html.dark :is(.slash-item-active, .model-option-active) {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 28px;
-  padding: 4px 8px;
+  min-height: 20px;
+  padding: 0;
   border-radius: var(--radius-sm);
   list-style: none;
 }
 
 .compact-row summary {
   cursor: pointer;
-  transition: color 150ms ease, background-color 150ms ease;
+  transition: color 100ms ease;
 }
 
 .compact-row summary::-webkit-details-marker {
   display: none;
 }
 
-.compact-row summary::before {
-  content: "";
-  width: 0;
-  height: 0;
-  border-style: solid;
-  border-width: 4px 0 4px 6px;
-  border-color: transparent transparent transparent currentColor;
+.compact-row .compact-chevron {
   flex: none;
-  transform-origin: 40% 50%;
-  transition: transform 150ms ease;
+  display: inline-flex;
+  color: inherit;
+  transition: transform 100ms ease;
 }
 
-.compact-row details[open] summary::before {
-  transform: rotate(90deg);
+.compact-row details[open] .compact-chevron {
+  transform: rotate(180deg);
 }
 
 .compact-row summary:hover {
   color: var(--secondary);
-  background: var(--hover);
 }
 
 .compact-row summary:focus-visible {
@@ -8392,7 +8386,7 @@ html.dark :is(.slash-item-active, .model-option-active) {
 
 @media (prefers-reduced-motion: reduce) {
   .compact-row summary,
-  .compact-row summary::before {
+  .compact-row .compact-chevron {
     transition: none;
   }
 }
