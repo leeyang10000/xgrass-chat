@@ -93,23 +93,54 @@ struct ChatComposerView: View {
     @ObservedObject var chat: ChatController
     @ObservedObject var appearance: AppearanceController
     var onPreviewAttachment: (PendingAttachment) -> Void
+    var enableSkills: Bool = false
+    var skills: [ComposerSkill] = []
     @AppStorage("composerFocusTick") private var focusTick = 0
     @StateObject private var voice = VoiceInputController()
     @State private var showFiles = false
     @State private var showPhotos = false
+    @State private var showCamera = false
+    @State private var markupImage: UIImage? = nil
     @State private var photoItems: [PhotosPickerItem] = []
+    @State private var composing = false
     @State private var fileError: String? = nil
     @State private var expanded = false
     @State private var lineCount = 1
+    @State private var fieldFocused = false
+    @State private var mentionItems: [WorkspaceEntry] = []
+    @State private var mentionLoading = false
+    @State private var editingQueueId: String? = nil
+    @State private var editingQueueText = ""
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var slashQuery: String? { ComposerCommands.slashQuery(chat.state.draft) }
+    private var slashItems: [BuiltinSlashCommand] {
+        guard let slashQuery else { return [] }
+        return ComposerCommands.filterBuiltinCommands(slashQuery)
+    }
+    private var skillItems: [ComposerSkill] {
+        guard enableSkills, let slashQuery else { return [] }
+        return ComposerCommands.filterSkills(skills, query: slashQuery)
+    }
+    private var seats: ComposerSeats {
+        composerSeats(busy: chat.state.busy, canSend: canSend, speechAvailable: speechAvailable, recording: voice.recording)
+    }
+    private var mentionRange: MentionQuery? {
+        guard slashQuery == nil else { return nil }
+        return ComposerCommands.mentionQuery(chat.state.draft, caret: chat.state.draft.utf16.count)
+    }
 
     private var draftBinding: Binding<String> {
         Binding(get: { chat.state.draft }, set: { chat.updateDraft($0) })
     }
     private var canSend: Bool {
-        !chat.state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chat.state.draftAttachments.isEmpty
+        !chat.state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !chat.state.draftAttachments.isEmpty
+            || !chat.state.draftMentions.isEmpty
+            || !chat.state.draftQuotes.isEmpty
     }
     private var busySendNow: Bool {
         appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now"
@@ -120,10 +151,6 @@ struct ChatComposerView: View {
     private var showExpand: Bool {
         !chat.state.draft.isEmpty && composerShowsExpand(lineCount: lineCount, expanded: expanded)
     }
-    private var action: ComposerAction {
-        composerAction(busy: chat.state.busy, canSend: canSend, speechAvailable: speechAvailable)
-    }
-
     var body: some View {
         VStack(spacing: 6) {
             if let error = chat.state.submitError ?? voice.error ?? fileError {
@@ -137,30 +164,25 @@ struct ChatComposerView: View {
                 .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 10))
                 .padding(.horizontal, 12)
             }
-            if !chat.state.queued.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(chat.state.queued) { item in
-                            HStack(spacing: 6) {
-                                Text("排队：\(item.text.isEmpty ? "附件" : String(item.text.prefix(24)))")
-                                    .font(.system(size: 12 * scale)).foregroundStyle(c.secondary).lineLimit(1)
-                                Button { chat.removeQueued(item.id) } label: {
-                                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(c.tertiary)
-                                }.buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(c.surface).clipShape(Capsule())
-                            .overlay(Capsule().stroke(c.border, lineWidth: 0.5))
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-            }
+            if !chat.state.queued.isEmpty { queuePanel }
+            if slashQuery != nil { slashMenu }
+            if mentionRange != nil { mentionMenu }
             if chat.state.planModeActive { planChipRow }
+            if !chat.state.draftMentions.isEmpty || !chat.state.draftQuotes.isEmpty { chipRow }
             composerCard
         }
         .frame(maxWidth: UiMetrics.composerMaxWidth)
         .padding(.vertical, 8)
+        .task(id: mentionRange?.query) {
+            guard let range = mentionRange else {
+                mentionItems = []
+                mentionLoading = false
+                return
+            }
+            mentionLoading = true
+            mentionItems = await chat.fetchWorkspaceEntries(query: range.query, limit: 30)
+            mentionLoading = false
+        }
         .onChange(of: chat.state.draft.isEmpty) { _, empty in
             if empty { expanded = false }
         }
@@ -175,6 +197,29 @@ struct ChatComposerView: View {
             photoItems = []
             Task { await ingestPhotoItems(items) }
         }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker(
+                onImage: { image in
+                    showCamera = false
+                    markupImage = image
+                },
+                onCancel: { showCamera = false }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: Binding(
+            get: { markupImage != nil },
+            set: { if !$0 { markupImage = nil } }
+        )) {
+            if let image = markupImage {
+                ImageMarkupSheet(image: image, locale: locale) { next in
+                    markupImage = nil
+                    addCapturedImage(next)
+                } onCancel: {
+                    markupImage = nil
+                }
+            }
+        }
     }
 
     private var compactLine: Bool {
@@ -183,21 +228,27 @@ struct ChatComposerView: View {
 
     private var composerCard: some View {
         let radius = compactLine ? UiMetrics.composerRadius : UiMetrics.composerMultilineRadius
+        let glow = fieldFocused && !reduceMotion
         return VStack(spacing: 0) {
             draftAttachmentRow
             HStack(alignment: compactLine ? .center : .bottom, spacing: 4) {
                 if chat.state.draft.isEmpty { addMenu }
                 composerField
                     .padding(.leading, chat.state.draft.isEmpty ? 0 : 12)
-                primaryAction
+                seatActions
             }
             .overlay(alignment: .topTrailing) {
                 if showExpand { expandButton }
             }
         }
         .padding(6)
-        .xSurface(c, radius: radius, strong: true)
-        .shadow(color: Color.black.opacity(c.dark ? 0 : 0.04), radius: 2, y: 1)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))
+        .shadow(color: glow ? c.green.opacity(0.22) : Color.black.opacity(c.dark ? 0 : 0.04),
+                radius: glow ? 10 : 2, y: glow ? 0 : 1)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: fieldFocused)
         .padding(.horizontal, UiMetrics.composerInset)
     }
 
@@ -205,8 +256,243 @@ struct ChatComposerView: View {
         ComposerField(text: draftBinding, lineCount: $lineCount,
                       expanded: expanded, placeholder: "发消息…",
                       fontSize: UiMetrics.chatTextSize * scale,
-                      textColor: UIColor(c.text), placeholderColor: UIColor(c.tertiary))
+                      textColor: UIColor(c.text), placeholderColor: UIColor(c.tertiary),
+                      onFocusChange: { fieldFocused = $0 },
+                      onComposingChange: { composing = $0 },
+                      onDeleteOnEmpty: {
+                          if let last = chat.state.draftMentions.last {
+                              chat.removeMention(last)
+                          }
+                      })
             .frame(maxWidth: .infinity)
+    }
+
+    private var slashMenu: some View {
+        let items = slashItems
+        let skillRows = skillItems
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(locale == "en" ? "Commands" : "内置命令")
+                .font(XTheme.chromeFont(11 * scale, weight: .semibold))
+                .foregroundStyle(c.tertiary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            if items.isEmpty && skillRows.isEmpty {
+                Text(locale == "en" ? "No matching commands" : "没有匹配的命令")
+                    .font(XTheme.chromeFont(12 * scale)).foregroundStyle(c.tertiary)
+                    .padding(.horizontal, 12).padding(.vertical, 12)
+            } else {
+                ForEach(items, id: \.name) { command in
+                    Button { chooseBuiltin(command) } label: {
+                        HStack(spacing: 8) {
+                            Text("/\(command.name)")
+                                .font(XTheme.chromeFont(14 * scale, weight: .medium))
+                                .foregroundStyle(c.text)
+                            Text(locale == "en" ? command.descriptionEn : command.descriptionZh)
+                                .font(XTheme.chromeFont(12 * scale))
+                                .foregroundStyle(c.secondary)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                if !skillRows.isEmpty {
+                    Text(locale == "en" ? "Skills" : "技能")
+                        .font(XTheme.chromeFont(11 * scale, weight: .semibold))
+                        .foregroundStyle(c.tertiary)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                    ForEach(skillRows) { skill in
+                        Button { chooseSkill(skill) } label: {
+                            HStack(spacing: 8) {
+                                Text("/\(skill.name)")
+                                    .font(XTheme.chromeFont(14 * scale, weight: .medium))
+                                    .foregroundStyle(c.text)
+                                Text(skill.description)
+                                    .font(XTheme.chromeFont(12 * scale))
+                                    .foregroundStyle(c.secondary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
+        .padding(.horizontal, UiMetrics.composerInset)
+    }
+
+    private var mentionMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(locale == "en" ? "References" : "引用工作区文件或文件夹")
+                .font(.system(size: 11 * scale, weight: .semibold))
+                .foregroundStyle(c.tertiary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            if mentionLoading {
+                Text(locale == "en" ? "Searching…" : "正在搜索…")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                    .padding(.horizontal, 12).padding(.vertical, 12)
+            } else if mentionItems.isEmpty {
+                Text(locale == "en" ? "No matching files or folders" : "没有匹配的文件或文件夹")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                    .padding(.horizontal, 12).padding(.vertical, 12)
+            } else {
+                ForEach(Array(mentionItems.enumerated()), id: \.offset) { _, entry in
+                    Button { chooseMention(entry) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: entry.kind == "dir" ? "folder" : "doc")
+                                .font(.system(size: 13)).foregroundStyle(c.tertiary)
+                            Text(entry.kind == "dir" ? "\(entry.path)/" : entry.path)
+                                .font(.system(size: 14 * scale))
+                                .foregroundStyle(c.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous).stroke(c.borderStrong, lineWidth: 0.5))
+        .padding(.horizontal, UiMetrics.composerInset)
+    }
+
+    private var chipRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(chat.state.draftQuotes.enumerated()), id: \.offset) { index, quote in
+                    let firstLine = quote.split(separator: "\n").first.map(String.init) ?? ""
+                    let label = firstLine.isEmpty
+                        ? (locale == "en" ? "Quote" : "引用")
+                        : String(firstLine.prefix(24))
+                    composerChip(
+                        symbol: "text.quote",
+                        label: label,
+                        removeLabel: locale == "en" ? "Remove quote" : "移除引用"
+                    ) { chat.removeQuote(at: index) }
+                }
+                ForEach(Array(chat.state.draftMentions.enumerated()), id: \.offset) { _, entry in
+                    composerChip(
+                        symbol: entry.kind == "dir" ? "folder" : "doc",
+                        label: "@\(entry.path)",
+                        removeLabel: locale == "en" ? "Remove reference" : "移除引用"
+                    ) { chat.removeMention(entry) }
+                }
+            }
+            .padding(.horizontal, UiMetrics.composerInset)
+        }
+    }
+
+    private func composerChip(symbol: String, label: String, removeLabel: String, onRemove: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(c.tertiary)
+            Text(label).font(.system(size: 12 * scale)).foregroundStyle(c.text).lineLimit(1)
+            Button(action: onRemove) {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(c.tertiary)
+                    .frame(width: 32, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(removeLabel)
+        }
+        .padding(.leading, 10)
+        .frame(minHeight: 44)
+        .background(c.surface)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(c.borderStrong, lineWidth: 0.5))
+    }
+
+    private var queuePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(locale == "en" ? "Queued (\(chat.state.queued.count))" : "排队（\(chat.state.queued.count)）")
+                .font(.system(size: 11 * scale, weight: .semibold))
+                .foregroundStyle(c.tertiary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            ForEach(chat.state.queued) { item in
+                let editing = editingQueueId == item.id
+                HStack(spacing: 4) {
+                    if editing {
+                        TextField("", text: $editingQueueText)
+                            .font(.system(size: 14 * scale))
+                            .foregroundStyle(c.text)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 4)
+                        Button {
+                            chat.updateQueued(item.id, text: editingQueueText)
+                            editingQueueId = nil
+                            editingQueueText = ""
+                        } label: {
+                            Image(systemName: "checkmark").frame(width: 44, height: 44).foregroundStyle(c.blue)
+                        }.buttonStyle(.plain).accessibilityLabel(locale == "en" ? "Save queued message" : "保存排队消息")
+                        Button { editingQueueId = nil; editingQueueText = "" } label: {
+                            Image(systemName: "xmark").frame(width: 44, height: 44).foregroundStyle(c.tertiary)
+                        }.buttonStyle(.plain).accessibilityLabel(locale == "en" ? "Cancel edit" : "取消编辑")
+                    } else {
+                        Text(item.text.isEmpty ? (locale == "en" ? "(attachments)" : "（附件）") : item.text)
+                            .font(.system(size: 14 * scale))
+                            .foregroundStyle(c.text)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button { editingQueueId = item.id; editingQueueText = item.text } label: {
+                            Image(systemName: "pencil").frame(width: 44, height: 44).foregroundStyle(c.secondary)
+                        }.buttonStyle(.plain).accessibilityLabel(locale == "en" ? "Edit queued message" : "编辑排队消息")
+                        Button {
+                            if editingQueueId == item.id { editingQueueId = nil }
+                            chat.removeQueued(item.id)
+                        } label: {
+                            Image(systemName: "trash").frame(width: 44, height: 44).foregroundStyle(c.red)
+                        }.buttonStyle(.plain).accessibilityLabel(locale == "en" ? "Delete queued message" : "删除排队消息")
+                        Button { chat.sendQueuedNow(item.id) } label: {
+                            Image(systemName: "arrow.up.circle").frame(width: 44, height: 44).foregroundStyle(c.blue)
+                        }.buttonStyle(.plain).accessibilityLabel(locale == "en" ? "Send queued message now" : "立即发送")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
+            }
+        }
+        .padding(.vertical, 4)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: UiRadius.group, style: .continuous).stroke(c.border, lineWidth: 0.5))
+        .padding(.horizontal, UiMetrics.composerInset)
+    }
+
+    private func chooseBuiltin(_ command: BuiltinSlashCommand) {
+        if command.name == "compact" {
+            chat.updateDraft("")
+            chat.compact()
+            return
+        }
+        let rest = ComposerCommands.stripSlashToken(chat.state.draft)
+        chat.updateDraft(rest)
+        chat.setMode(active: command.name == "plan")
+    }
+
+    private func chooseSkill(_ skill: ComposerSkill) {
+        chat.updateDraft("/\(skill.name)")
+        _ = chat.sendCurrentDraft()
+    }
+
+    private func chooseMention(_ entry: WorkspaceEntry) {
+        guard let range = mentionRange else { return }
+        let stripped = ComposerCommands.stripMentionQuery(chat.state.draft, range: range)
+        chat.updateDraft(stripped.text)
+        chat.addMention(WorkspaceEntry(path: entry.path, kind: entry.kind))
+        mentionItems = []
     }
 
     private var expandButton: some View {
@@ -270,6 +556,11 @@ struct ChatComposerView: View {
                 Label(locale == "en" ? "Photos & Videos" : "照片与视频", systemImage: "photo.on.rectangle")
             }
             Button {
+                openCamera()
+            } label: {
+                Label(locale == "en" ? "Camera" : "拍照", systemImage: "camera")
+            }
+            Button {
                 showFiles = true
             } label: {
                 Label(locale == "en" ? "Files" : "文件", systemImage: "doc")
@@ -278,6 +569,18 @@ struct ChatComposerView: View {
                 chat.setMode(active: true)
             } label: {
                 Label(locale == "en" ? "Plan" : "计划", systemImage: "list.bullet.clipboard")
+            }
+            Button {
+                let next = appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now" ? "queue" : "now"
+                appearance.setStringPref("busy_send", next)
+            } label: {
+                let now = appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now"
+                Label(
+                    locale == "en"
+                        ? (now ? "While running: steer now (tap to queue)" : "While running: queue (tap to steer now)")
+                        : (now ? "运行中发送：插话（点按改为排队）" : "运行中发送：排队（点按改为插话）"),
+                    systemImage: "arrow.up.circle"
+                )
             }
         } label: {
             actionCircle(systemName: "plus", fill: c.surfaceStrong, icon: c.text,
@@ -325,38 +628,49 @@ struct ChatComposerView: View {
     }
 
     @ViewBuilder
-    private var primaryAction: some View {
-        if voice.recording {
-            Button { voice.stop() } label: {
-                actionCircle(systemName: "stop.fill", fill: c.red, icon: c.onDanger, accessibility: "停止语音输入")
-            }.buttonStyle(.plain)
-        } else {
-            switch action {
-            case .stop:
-                Button { chat.abort() } label: {
-                    actionCircle(systemName: "stop.fill", fill: c.red, icon: c.onDanger, accessibility: "停止")
-                }.buttonStyle(.plain)
-            case .voice:
+    private var seatActions: some View {
+        HStack(spacing: 2) {
+            if seats.showMic {
                 Button {
                     voice.toggle(locale: locale) { text in chat.updateDraft(text) }
                 } label: {
-                    actionCircle(systemName: "waveform", fill: c.primary, icon: c.primaryForeground,
-                                 font: .system(size: 16, weight: .medium), accessibility: "语音输入")
+                    if seats.micPrimary {
+                        actionCircle(systemName: voice.recording ? "stop.fill" : "waveform",
+                                     fill: voice.recording ? c.red : c.primary,
+                                     icon: voice.recording ? c.onDanger : c.primaryForeground,
+                                     font: .system(size: 16, weight: .medium),
+                                     accessibility: voice.recording ? "停止语音输入" : "语音输入")
+                    } else {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(c.text)
+                            .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
+                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 1))
+                            .frame(width: UiMetrics.touchTarget, height: UiMetrics.composerFieldMinHeight)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel("语音输入")
+                    }
                 }.buttonStyle(.plain)
-            case .send:
-                let enabled = composerSendEnabled(canSend: canSend, submitting: chat.state.submitting)
-                let label = chat.state.busy ? (busySendNow ? "插话" : "排队") : "发送"
+            }
+            if seats.showSend {
+                let enabled = !seats.sendIsStop && composerSendEnabled(canSend: canSend, submitting: chat.state.submitting) || seats.sendIsStop
+                let label = seats.sendIsStop ? "停止" : (chat.state.busy ? (busySendNow ? "插话" : "排队") : "发送")
                 Button {
-                    if chat.sendCurrentDraft() {
+                    if composing { return }
+                    if seats.sendIsStop {
+                        chat.abort()
+                    } else if chat.sendCurrentDraft() {
                         expanded = false
                         dismissKeyboard()
                     }
                 } label: {
-                    actionCircle(systemName: "arrow.up", fill: enabled ? c.primary : c.surfaceStrong,
-                                 icon: enabled ? c.primaryForeground : c.caption, accessibility: label)
+                    actionCircle(systemName: seats.sendIsStop ? "stop.fill" : "arrow.up",
+                                 fill: seats.sendIsStop ? c.red : (enabled ? c.primary : c.surfaceStrong),
+                                 icon: seats.sendIsStop ? c.onDanger : (enabled ? c.primaryForeground : c.caption),
+                                 accessibility: label)
                 }
                 .buttonStyle(.plain)
-                .disabled(!enabled)
+                .disabled(seats.sendIsStop ? false : !composerSendEnabled(canSend: canSend, submitting: chat.state.submitting))
             }
         }
     }
@@ -377,6 +691,23 @@ struct ChatComposerView: View {
         if let index = chat.state.draftAttachments.firstIndex(where: { $0.id == file.id }) {
             chat.removeAttachment(at: index)
         }
+    }
+
+    private func openCamera() {
+        if chat.state.draftAttachments.count >= 8 {
+            fileError = "最多添加 8 个附件"
+            return
+        }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            fileError = locale == "en" ? "Camera is not available" : "当前设备没有可用相机"
+            return
+        }
+        showCamera = true
+    }
+
+    private func addCapturedImage(_ image: UIImage) {
+        let data = image.jpegData(compressionQuality: 0.9) ?? Data()
+        addFile(name: "image-\(UUID().uuidString.prefix(8)).jpg", data: data, mime: "image/jpeg")
     }
 
     private func openPhotoPicker() {
@@ -497,6 +828,9 @@ private struct ComposerField: UIViewRepresentable {
     var fontSize: CGFloat
     var textColor: UIColor
     var placeholderColor: UIColor
+    var onFocusChange: ((Bool) -> Void)? = nil
+    var onComposingChange: ((Bool) -> Void)? = nil
+    var onDeleteOnEmpty: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -580,7 +914,25 @@ private struct ComposerField: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             parent.text = textView.text ?? ""
+            parent.onComposingChange?(textView.markedTextRange != nil)
             syncPlaceholder(in: textView)
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.onFocusChange?(true)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onFocusChange?(false)
+        }
+
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            parent.onComposingChange?(textView.markedTextRange != nil)
+            if text.isEmpty, textView.text.isEmpty, range.length > 0 {
+                parent.onDeleteOnEmpty?()
+                return false
+            }
+            return true
         }
 
         func syncPlaceholder(in view: UITextView) {

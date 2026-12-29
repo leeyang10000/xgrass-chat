@@ -31,8 +31,74 @@ internal data class TaskDetailResponse(
  * - turn (`view=turn&seq=…`): one expanded process row's thinking and tool bodies.
  * The default full fetch is no longer used by the app.
  */
+data class TaskListPage(
+    val tasks: List<TaskCard> = emptyList(),
+    val hasMore: Boolean = false,
+    val beforeId: Int? = null,
+    val total: Int = 0,
+)
+
 class TaskRepository(private val nodeManager: NodeSessionManager) {
+    suspend fun listTasks(beforeId: Int? = null): TaskListPage {
+        val path = if (beforeId != null) "/api/tasks?beforeId=$beforeId" else "/api/tasks"
+        val raw = getRawJson(path)
+        return TaskListPage(
+            tasks = raw.arr("tasks").objects().map { TaskCard.fromJson(it) },
+            hasMore = raw.bool("hasMore", false),
+            beforeId = raw.intOrNull("beforeId"),
+            total = raw.int("total", 0).coerceAtLeast(0),
+        )
+    }
+
     suspend fun load(taskId: Int): TaskPreviewPayload = loadView(taskId, "full")
+
+    suspend fun sendTaskMessage(
+        taskId: Int,
+        text: String,
+        mentions: List<WorkspaceEntry> = emptyList(),
+        plan: Boolean = false,
+        now: Boolean = false,
+    ) {
+        if (taskId <= 0) throw HarnessError("任务 ID 无效", code = "invalid_task")
+        postRaw("/api/tasks/$taskId/message", Json.obj(
+            "text" to text,
+            "mentions" to mentions.map { Json.obj("path" to it.path, "kind" to it.kind) },
+            "plan" to plan,
+            "now" to now,
+        ))
+    }
+
+    suspend fun setTaskMode(taskId: Int, active: Boolean): JsonObject {
+        if (taskId <= 0) throw HarnessError("任务 ID 无效", code = "invalid_task")
+        return postRaw("/api/tasks/$taskId/mode", Json.obj("active" to active)) ?: JsonObject()
+    }
+
+    suspend fun compactTask(taskId: Int) {
+        if (taskId <= 0) throw HarnessError("任务 ID 无效", code = "invalid_task")
+        postRaw("/api/tasks/$taskId/compact", JsonObject())
+    }
+
+    suspend fun interruptSubAgent(subAgentId: Int) {
+        if (subAgentId <= 0) return
+        postRaw("/api/sub-agents/$subAgentId/interrupt", JsonObject())
+    }
+
+    private suspend fun postRaw(path: String, body: JsonObject): JsonObject? {
+        val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
+        val gen = session.generation
+        try {
+            val payload = session.api.postJson(path, body)
+            if (!nodeManager.isCurrent(gen)) {
+                throw HarnessError("连接已切换，旧响应已丢弃", code = "stale_connection", stale = true, aborted = true)
+            }
+            return payload
+        } catch (e: HarnessError) {
+            if (e.isNodeAuthRejected && nodeManager.isCurrent(gen)) {
+                nodeManager.reportAuthFailure(gen, 401, source = e.source, phase = e.phase, code = e.code, message = e.message)
+            }
+            throw e
+        }
+    }
 
     suspend fun loadOutline(taskId: Int): TaskPreviewPayload = loadView(taskId, "outline")
 
@@ -52,11 +118,15 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
 
     private suspend fun getTaskJson(taskId: Int, path: String): JsonObject {
         if (taskId <= 0) throw HarnessError("任务 ID 无效", code = "invalid_task")
+        return getRawJson(path, notFoundMessage = "任务不存在或已删除")
+    }
+
+    private suspend fun getRawJson(path: String, notFoundMessage: String = "响应为空"): JsonObject {
         val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
         val gen = session.generation
         try {
             val payload = session.api.getJson(path)
-                ?: throw HarnessError("任务不存在或已删除", status = 404, code = "not_found")
+                ?: throw HarnessError(notFoundMessage, status = 404, code = "not_found")
             if (!nodeManager.isCurrent(gen)) {
                 throw HarnessError("连接已切换，旧响应已丢弃", code = "stale_connection", stale = true, aborted = true)
             }

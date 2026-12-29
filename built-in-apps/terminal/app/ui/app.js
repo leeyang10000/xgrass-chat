@@ -1154,6 +1154,17 @@
     if (session) scheduleFit(session);
   }
 
+  // Touch/mouse: tapping outside the terminal releases xterm focus so the soft
+  // keyboard can hide; tapping the terminal still focuses it as before.
+  document.addEventListener("pointerdown", function (event) {
+    var target = event.target;
+    if (target && target.closest && target.closest(".xterm")) return;
+    var active = document.activeElement;
+    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.closest && active.closest(".xterm")) {
+      active.blur();
+    }
+  }, true);
+
   function focusTerminal() {
     var session = activeSession();
     if (session && session.term && session.alive) session.term.focus();

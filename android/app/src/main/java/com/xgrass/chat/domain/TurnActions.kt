@@ -101,3 +101,23 @@ fun turnFootnoteLabel(durationMs: Long, toolSteps: Int, locale: String = "zh"): 
     if (toolSteps > 0) parts.add(if (locale == "en") "$toolSteps steps" else "$toolSteps 步")
     return parts.joinToString(" · ")
 }
+
+data class TurnJumpItem(val id: String, val index: Int, val preview: String)
+
+/** User turns as a pick list, replacing desktop TurnRail hover. */
+fun turnJumpItems(entries: List<ChatEntry>): List<TurnJumpItem> {
+    val out = ArrayList<TurnJumpItem>()
+    var n = 0
+    for (entry in entries) {
+        val user = entry as? UserEntry ?: continue
+        n += 1
+        val trimmed = user.text.trim()
+        val preview = when {
+            trimmed.isNotEmpty() -> trimmed.take(80)
+            user.attachments.isNotEmpty() -> "（附件）"
+            else -> ""
+        }
+        out.add(TurnJumpItem(user.id, n, preview))
+    }
+    return out
+}

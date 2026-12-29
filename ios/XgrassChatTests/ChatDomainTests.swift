@@ -426,6 +426,18 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(TurnMetrics.cacheHitPercent(cacheRead: 9999, prompt: 10000), "99.99")
     }
 
+    func testSessionStatsExposeLlmMsAndContextSegments() {
+        let stats = SessionStats(history: [
+            "turns": 2, "steps": 5, "llmMs": 1500, "ttftMs": 300, "ttftSteps": 3,
+            "systemTokens": 10, "toolsTokens": 20, "contextWindow": 200, "pressureTokens": 20,
+        ])
+        XCTAssertEqual(stats.llmMs, 1500)
+        XCTAssertEqual(stats.contextPercent, 10)
+        XCTAssertEqual(stats.contextRows().map(\.key), ["system", "tools"])
+        XCTAssertEqual(stats.contextSegments(occupancy: 10).map(\.key), ["system", "tools"])
+        XCTAssertEqual(SessionStats(history: ["pressureTokens": 30, "contextWindow": 100]).contextSegments(occupancy: 30).map(\.key), ["fill"])
+    }
+
     func testHistoryKeepsAbortedAndInterruptedStopReasons() {
         XCTAssertEqual(historyStopReason(.object(["stopReason": .string("aborted")])), "aborted")
         XCTAssertEqual(historyStopReason(.object(["interrupted": .bool(true)])), "aborted")
@@ -567,6 +579,14 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(UiMetrics.composerMaxWidth, 696)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 400, lineHeight: 22), 6)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 100, lineHeight: 22), 2)
+        let idleEmpty = composerSeats(busy: false, canSend: false, speechAvailable: true, recording: false)
+        XCTAssertTrue(idleEmpty.showMic && idleEmpty.micPrimary && !idleEmpty.showSend)
+        let idleDraft = composerSeats(busy: false, canSend: true, speechAvailable: true, recording: false)
+        XCTAssertTrue(!idleDraft.showMic && idleDraft.showSend && !idleDraft.sendIsStop)
+        let runningEmpty = composerSeats(busy: true, canSend: false, speechAvailable: true, recording: false)
+        XCTAssertTrue(runningEmpty.showMic && !runningEmpty.micPrimary && runningEmpty.showSend && runningEmpty.sendIsStop)
+        let runningDraft = composerSeats(busy: true, canSend: true, speechAvailable: true, recording: false)
+        XCTAssertTrue(runningDraft.showMic && !runningDraft.micPrimary && runningDraft.showSend && !runningDraft.sendIsStop)
         XCTAssertEqual(composerAction(busy: true, canSend: false, speechAvailable: true), .stop)
         XCTAssertEqual(composerAction(busy: false, canSend: false, speechAvailable: true), .voice)
         XCTAssertEqual(composerAction(busy: false, canSend: false, speechAvailable: false), .voice)
@@ -628,26 +648,77 @@ final class UiMetricsAndThemeTests: XCTestCase {
         )
     }
 
-    func testRetiredPalettesResolveToTheSingleOrcaCanvas() throws {
-        for wire in ["neutral", "warm", "forest", "ocean", "dusk", "graphite", "nope"] {
-            XCTAssertEqual(PaletteId.fromWire(wire), .neutral)
+    func testSixPalettesResolveDesktopTokensAndKeepPrimary() throws {
+        for wire in ["neutral", "warm", "forest", "ocean", "dusk", "graphite"] {
+            XCTAssertEqual(PaletteId.fromWire(wire), PaletteId(rawValue: wire))
             let data = try JSONEncoder().encode(wire)
-            XCTAssertEqual(try JSONDecoder().decode(PaletteId.self, from: data), .neutral)
+            XCTAssertEqual(try JSONDecoder().decode(PaletteId.self, from: data), PaletteId(rawValue: wire))
         }
-        XCTAssertEqual(PaletteId.fromWire(nil), .neutral)
-        let dark = XTheme.colors(dark: true, palette: .neutral)
-        XCTAssertEqual(dark.bg, XTheme.color("#0A0A0A"))
-        XCTAssertEqual(dark.primary, XTheme.color("#E5E5E5"))
-        XCTAssertEqual(dark.primaryForeground, XTheme.color("#171717"))
-        XCTAssertEqual(dark.onDanger, XTheme.color("#450A0A"))
-        let light = XTheme.colors(dark: false, palette: .neutral)
-        XCTAssertEqual(light.bg, XTheme.color("#FFFFFF"))
-        XCTAssertEqual(light.primaryForeground, XTheme.color("#FAFAFA"))
-        XCTAssertEqual(light.text, XTheme.color("#0A0A0A"))
-        XCTAssertEqual(light.blue, XTheme.color("#0969DA"))
-        XCTAssertEqual(light.primary, XTheme.color("#171717"))
-        XCTAssertEqual(light.brand, XTheme.color("#07C160"))
+        for wire in [nil, "nope", ""] as [String?] {
+            XCTAssertEqual(PaletteId.fromWire(wire), .neutral)
+        }
+        XCTAssertEqual(PaletteId.allCases.count, 6)
+        XCTAssertEqual(PaletteId.warm.labelZh, "暖纸")
+        XCTAssertEqual(PaletteId.forest.labelZh, "森绿")
+        XCTAssertEqual(PaletteId.ocean.labelZh, "海青")
+        XCTAssertEqual(PaletteId.dusk.labelZh, "暮色")
+        XCTAssertEqual(PaletteId.graphite.labelZh, "石墨")
+
+        let expected: [(PaletteId, Bool, String, String, String, String)] = [
+            (.neutral, false, "#FFFFFF", "#0A0A0A", "#0969DA", "#F0F0F0"),
+            (.neutral, true, "#0A0A0A", "#F0F0F0", "#4493F8", "#2C2C2C"),
+            (.warm, false, "#F6EFDF", "#251D14", "#8A5A2B", "#E9E2D3"),
+            (.warm, true, "#221B15", "#F2E9DC", "#E0B07A", "#403932"),
+            (.forest, false, "#E9EFE4", "#16201A", "#3F6B47", "#DCE3D8"),
+            (.forest, true, "#171F18", "#E8F0E8", "#9ECBA4", "#353D36"),
+            (.ocean, false, "#E4EEF2", "#102026", "#2F6473", "#D7E2E6"),
+            (.ocean, true, "#131E23", "#E5F0F4", "#8CC8DC", "#323C41"),
+            (.dusk, false, "#F2E9EE", "#241820", "#7C4A62", "#E6DCE2"),
+            (.dusk, true, "#211A20", "#F2E8F0", "#DDA6C6", "#3F383E"),
+            (.graphite, false, "#E7EAEF", "#141A22", "#3C4658", "#DADEE3"),
+            (.graphite, true, "#171B20", "#E9EEF4", "#9DB4D4", "#363A3F"),
+        ]
+        var signatures = Set<String>()
+        for (palette, dark, bg, text, blue, bubble) in expected {
+            let tokens = XTheme.tokens(dark: dark, palette: palette)
+            XCTAssertEqual(tokens.bg, bg, "\(dark) \(palette) bg")
+            XCTAssertEqual(tokens.text, text, "\(dark) \(palette) text")
+            XCTAssertEqual(tokens.blue, blue, "\(dark) \(palette) blue")
+            XCTAssertEqual(tokens.bubble, bubble, "\(dark) \(palette) bubble")
+            let colors = XTheme.colors(dark: dark, palette: palette)
+            XCTAssertEqual(colors.bg, XTheme.color(bg))
+            XCTAssertEqual(colors.blue, XTheme.color(blue))
+            XCTAssertEqual(colors.bubble, XTheme.color(bubble))
+            XCTAssertEqual(colors.dark, dark)
+            signatures.insert(bg + text + tokens.surface)
+        }
+        XCTAssertEqual(signatures.count, 12, "six palettes × light/dark must resolve distinct token sets")
+
+        // --primary stays Orca in every palette so filled buttons keep contrast.
+        for dark in [false, true] {
+            let neutral = XTheme.colors(dark: dark, palette: .neutral)
+            for palette in PaletteId.allCases {
+                let colors = XTheme.colors(dark: dark, palette: palette)
+                XCTAssertEqual(colors.primary, neutral.primary, "\(dark) \(palette) primary")
+                XCTAssertEqual(colors.primaryForeground, neutral.primaryForeground)
+                XCTAssertEqual(colors.onDanger, neutral.onDanger)
+                XCTAssertEqual(colors.red, neutral.red)
+                XCTAssertEqual(colors.green, neutral.green)
+                XCTAssertEqual(colors.amber, neutral.amber)
+            }
+        }
+        XCTAssertEqual(XTheme.colors(dark: false, palette: .neutral).brand, XTheme.color("#07C160"))
         XCTAssertEqual(AppearanceDefaults.fontSize, 13)
+        XCTAssertEqual(AppearanceDefaults.chatFontSize, 15)
+        XCTAssertEqual(AppearanceDefaults.chatFontSizes, [12, 13, 14, 15, 16, 18])
+        XCTAssertEqual(AppearanceDefaults.normalizeChatFontSize(17), 15)
+        XCTAssertEqual(AppearanceDefaults.normalizeChatFontSize(18), 18)
+        XCTAssertEqual(UiMetrics.chatTextSize, 15)
+        XCTAssertEqual(UiMetrics.chatLineRatio, 1.7)
+        XCTAssertEqual(UiRadius.sm, 6)
+        XCTAssertEqual(UiRadius.md, 8)
+        XCTAssertEqual(UiRadius.lg, 10)
+        XCTAssertEqual(UiRadius.xl, 14)
     }
 
     func testTaskPreviewHintAndTranscriptHelpers() {
@@ -698,5 +769,81 @@ final class UiMetricsAndThemeTests: XCTestCase {
         let skipped = TaskDetailController.skipDuplicateTaskUser(settled, taskText: "fix bug")
         XCTAssertEqual(skipped.count, 1)
         XCTAssertEqual(skipped.first?.assistant?.text, "working")
+    }
+}
+
+final class ComposerHelpersTests: XCTestCase {
+    func testSlashMenuStaysOpenWhileDraftStartsWithACommandToken() {
+        XCTAssertEqual(ComposerCommands.slashQuery("/"), "")
+        XCTAssertEqual(ComposerCommands.slashQuery("/rev"), "rev")
+        XCTAssertEqual(ComposerCommands.slashQuery("/review the diff"), "review")
+        XCTAssertEqual(ComposerCommands.slashQuery("/plan 改一下2D版本的那个"), "plan")
+        XCTAssertNil(ComposerCommands.slashQuery("/usr/bin"))
+        XCTAssertNil(ComposerCommands.slashQuery("hello /rev"))
+        XCTAssertNil(ComposerCommands.slashQuery("https://example.com"))
+        XCTAssertEqual(ComposerCommands.stripSlashToken("/plan 改一下"), "改一下")
+        XCTAssertEqual(ComposerCommands.stripSlashToken("/agent"), "")
+    }
+
+    func testBuiltinCommandsFilterAndModeParsingMatchDesktop() {
+        XCTAssertEqual(ComposerCommands.filterBuiltinCommands("").map(\.name), ["plan", "agent", "compact"])
+        XCTAssertEqual(ComposerCommands.filterBuiltinCommands("pl").map(\.name), ["plan"])
+        XCTAssertEqual(ComposerCommands.parseModeCommand("/plan"), ModeCommand(active: true, text: ""))
+        XCTAssertEqual(ComposerCommands.parseModeCommand("/plan off"), ModeCommand(active: false, text: ""))
+        XCTAssertEqual(ComposerCommands.parseModeCommand("/plan fix it"), ModeCommand(active: true, text: "fix it"))
+        XCTAssertEqual(ComposerCommands.parseModeCommand("/agent"), ModeCommand(active: false, text: ""))
+        XCTAssertNil(ComposerCommands.parseModeCommand("/agent extra"))
+        XCTAssertNil(ComposerCommands.parseModeCommand("hello"))
+        XCTAssertEqual(ComposerCommands.parseCompactCommand("/compact"), CompactCommand(usage: false))
+        XCTAssertEqual(ComposerCommands.parseCompactCommand("/compact now"), CompactCommand(usage: true))
+        XCTAssertNil(ComposerCommands.parseCompactCommand("/plan"))
+        XCTAssertTrue(ComposerCommands.isComposerCommand("/plan hi"))
+        XCTAssertFalse(ComposerCommands.isComposerCommand("plain text"))
+    }
+
+    func testMentionQueryAndStrippingMatchDesktop() {
+        XCTAssertEqual(ComposerCommands.mentionQuery("@src", caret: 4), MentionQuery(start: 0, end: 4, query: "src"))
+        XCTAssertEqual(ComposerCommands.mentionQuery("look @src/ma", caret: 12), MentionQuery(start: 5, end: 12, query: "src/ma"))
+        XCTAssertEqual(ComposerCommands.mentionQuery("look @src/ma", caret: 9), MentionQuery(start: 5, end: 12, query: "src"))
+        XCTAssertNil(ComposerCommands.mentionQuery("mail a@b.com", caret: 12))
+        XCTAssertNil(ComposerCommands.mentionQuery("look @src done", caret: 14))
+        XCTAssertNil(ComposerCommands.mentionQuery("", caret: 0))
+        XCTAssertEqual(ComposerCommands.stripMentionQuery("see @cr now", range: MentionQuery(start: 4, end: 7, query: "cr")),
+                       StrippedMention(text: "see now", caret: 3))
+        XCTAssertEqual(ComposerCommands.stripMentionQuery("@src", range: MentionQuery(start: 0, end: 4, query: "src")),
+                       StrippedMention(text: "", caret: 0))
+        XCTAssertEqual(ComposerCommands.stripMentionQuery("look @src", range: MentionQuery(start: 5, end: 9, query: "src")),
+                       StrippedMention(text: "look", caret: 4))
+    }
+
+    func testQuotesPrependBlockquotesBeforeDraftBody() {
+        XCTAssertEqual(ComposerCommands.formatQuoteText("one\r\ntwo"), "> one\n> two")
+        XCTAssertEqual(ComposerCommands.formatBodyWithQuotes([], body: "plain"), "plain")
+        XCTAssertEqual(ComposerCommands.formatBodyWithQuotes(["quoted"], body: "  "), "> quoted")
+        XCTAssertEqual(ComposerCommands.formatBodyWithQuotes(["q1", "q2"], body: " body "), "> q1\n\n> q2\n\nbody")
+        XCTAssertEqual(ComposerCommands.chatComposerDraftKey(nodeId: "n"), "chat:n")
+        XCTAssertEqual(ComposerCommands.taskComposerDraftKey(nodeId: "n", taskId: 7), "task:n:7")
+    }
+
+    func testFilterSkillsDropsDisabledAndMatchesPrefix() {
+        let skills = [
+            ComposerSkill(name: "review", description: "Review the diff", disableModelInvocation: false),
+            ComposerSkill(name: "plan", description: "User-only", disableModelInvocation: true),
+            ComposerSkill(name: "release", description: "Ship it", disableModelInvocation: false),
+        ]
+        XCTAssertEqual(ComposerCommands.filterSkills(skills, query: "").map(\.name), ["review", "release"])
+        XCTAssertEqual(ComposerCommands.filterSkills(skills, query: "rev").map(\.name), ["review"])
+    }
+
+    func testTurnJumpListsUserTurns() {
+        let items = TurnJump.items([
+            .user(UserEntry(id: "u1", text: "hello", timestamp: 1)),
+            .assistant(AssistantEntry(id: "a1", timestamp: 2)),
+            .user(UserEntry(id: "u2", text: "  ", timestamp: 3, attachments: [AttachmentRef(name: "a.png", path: "a.png", size: 1)])),
+        ])
+        XCTAssertEqual(items.map(\.id), ["u1", "u2"])
+        XCTAssertEqual(items.map(\.index), [1, 2])
+        XCTAssertEqual(items[0].preview, "hello")
+        XCTAssertEqual(items[1].preview, "（附件）")
     }
 }

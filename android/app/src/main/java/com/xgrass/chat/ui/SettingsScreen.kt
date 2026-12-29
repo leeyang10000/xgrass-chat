@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Info
@@ -74,6 +75,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.HarnessApi
+import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.PaletteId
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XDialogActionButton
@@ -96,6 +99,7 @@ internal enum class SettingsPage(val title: String, val icon: ImageVector, val r
     Mcp("MCP", Icons.Outlined.Build),
     Notifications("后台提醒", Icons.Outlined.Notifications, false),
     About("关于", Icons.Outlined.Info, false),
+    Opensource("开源", Icons.Outlined.Description, false),
 }
 
 @Composable
@@ -169,6 +173,34 @@ fun SettingsScreen(container: AppContainer, onClose: () -> Unit) {
             SettingsPage.Mcp -> McpPage(container, session, back)
             SettingsPage.Notifications -> NotificationsPage(container, back)
             SettingsPage.About -> AboutPage(container, session, back)
+            SettingsPage.Opensource -> OpensourcePage(back)
+        }
+    }
+}
+
+@Composable
+private fun OpensourcePage(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val text = remember {
+        runCatching {
+            context.assets.open("THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
+        }.getOrDefault("Third-party notices unavailable.")
+    }
+    SettingsSubScaffold("开源许可", null, onBack) {
+        SettingsPageScroll {
+            SettingsGroup {
+                Text(
+                    text,
+                    color = LocalXColors.current.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(14.dp),
+                )
+            }
+            Text(
+                "Geist 字体按 SIL OFL 1.1 分发；许可证全文与第三方声明随安装包打包。",
+                color = LocalXColors.current.tertiary,
+                style = MaterialTheme.typography.labelSmall,
+            )
         }
     }
 }
@@ -199,7 +231,7 @@ internal fun SettingsPageScroll(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 internal fun SettingsGroup(
     modifier: Modifier = Modifier,
-    radius: Dp = UiRadius.lg,
+    radius: Dp = UiRadius.group,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalXColors.current
@@ -271,10 +303,10 @@ internal fun ChoiceChips(
                         }
                     }.heightIn(min = 48.dp), contentAlignment = Alignment.Center,
             ) {
-                Text(label, color = if (active) c.text else c.secondary, style = MaterialTheme.typography.bodyMedium,
+                Text(label, color = if (active) c.blue else c.secondary, style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    modifier = Modifier.background(if (active) c.surfaceStrong else c.bgSoft, CircleShape)
-                        .border(UiRadius.hairline, if (active) c.ring else c.border, CircleShape)
+                    modifier = Modifier.background(if (active) c.blueSoft else c.bgSoft, CircleShape)
+                        .border(UiRadius.hairline, if (active) c.blueBorder else c.border, CircleShape)
                         .padding(horizontal = 12.dp, vertical = 8.dp))
             }
         }
@@ -342,7 +374,19 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
             field = field, value = value, originWindow = origin?.let { RevealPoint(it.x, it.y) }, systemDark = systemDark,
             write = {
                 busy = true
-                try { container.appearance.setAppearance(field, value) } finally { busy = false }
+                try {
+                    container.appearance.setAppearance(field, value)
+                } finally {
+                    busy = false
+                }
+                // Mirror visual appearance to the connected node so built-in apps follow the host snapshot.
+                if (field == "theme" || field == "palette" || field == "locale" || field == "fontSize") {
+                    val wire: Any = if (value is PaletteId) value.wire else value
+                    runCatching {
+                        container.settingsRepository.applyAppearance(Json.obj(field to wire))
+                    }
+                }
+                null
             },
             reportError = { message -> showAppToast(context, message) },
         )
@@ -350,11 +394,17 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
 
     SettingsSubScaffold("外观", null, onBack) {
         SettingsPageScroll {
-            XNoticeBanner("外观仅保存在本机，换节点不变。")
+            XNoticeBanner("外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。")
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 FieldLabel("主题")
                 ChoiceChips(listOf("system" to "跟随系统", "light" to "亮色", "dark" to "暗色"), appearance.theme,
                     { set("theme", it) }, enabled = !busy, onSelectAt = { value, center -> set("theme", value, center) })
+            }
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    FieldLabel("配色")
+                    PaletteGrid(appearance.palette, !busy) { palette, center -> set("palette", palette.wire, center) }
+                }
             }
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 FieldLabel("语言")
@@ -363,31 +413,86 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
             SettingsGroup {
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("字号", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = c.text)
-                    XInlineIconButton(Icons.Outlined.Remove, "减小字号", { set("fontSize", appearance.fontSize - 1) },
+                    Text("界面字号", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = c.text)
+                    XInlineIconButton(Icons.Outlined.Remove, "减小界面字号", { set("fontSize", appearance.fontSize - 1) },
                         enabled = !busy && appearance.fontSize > 12, visualSize = 44.dp, tint = c.text, fill = c.bgSoft)
                     Text("${appearance.fontSize}", Modifier.widthIn(min = 28.dp), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium, color = c.text)
-                    XInlineIconButton(Icons.Outlined.Add, "增大字号", { set("fontSize", appearance.fontSize + 1) },
+                    XInlineIconButton(Icons.Outlined.Add, "增大界面字号", { set("fontSize", appearance.fontSize + 1) },
                         enabled = !busy && appearance.fontSize < 20, visualSize = 44.dp, tint = c.text, fill = c.bgSoft)
                 }
+            }
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                FieldLabel("聊天字号")
+                ChoiceChips(
+                    com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES.map { it.toString() to it.toString() },
+                    appearance.chatFontSize.toString(),
+                    { set("chatFontSize", it.toInt()) },
+                    enabled = !busy,
+                )
             }
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("预览", color = c.tertiary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                    Text("示例消息随设置实时预览", style = MaterialTheme.typography.bodyLarge, color = c.text,
-                        modifier = Modifier.align(Alignment.End).background(c.bubble, RoundedCornerShape(UiRadius.lg)).padding(horizontal = 16.dp, vertical = 9.dp))
+                    Text("示例消息随设置实时预览", style = XType.chatBody(appearance.chatFontSize / 15f), color = c.text,
+                        modifier = Modifier.align(Alignment.End).background(c.bubble, RoundedCornerShape(UiRadius.bubble)).padding(horizontal = 16.dp, vertical = 9.dp))
                     Text(
                         "Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。",
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = XType.chatBody(appearance.chatFontSize / 15f),
                         color = c.text,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(c.surfaceStrong, RoundedCornerShape(UiMetrics.userBubbleRadius.dp))
+                            .background(c.surfaceStrong, RoundedCornerShape(UiRadius.bubble))
                             .padding(
                                 horizontal = UiMetrics.userBubblePaddingH.dp,
                                 vertical = UiMetrics.userBubblePaddingV.dp,
                             ),
                     )
+                }
+            }
+            SettingsGroup {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("关于字号", style = MaterialTheme.typography.bodySmall, color = c.secondary)
+                    Text("界面字号控制顶部栏、设置与内置应用（12–20）。聊天字号只影响对话正文（12–18，默认 15）。",
+                        style = MaterialTheme.typography.bodySmall, color = c.tertiary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PaletteGrid(selected: PaletteId, enabled: Boolean, onSelect: (PaletteId, Offset?) -> Unit) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.group)
+    val swatch = RoundedCornerShape(UiRadius.xs)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = ((maxWidth + 10.dp) / 98.dp).toInt().coerceIn(1, PaletteId.entries.size)
+        Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (row in PaletteId.entries.chunked(columns)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    for (palette in row) {
+                        var coordinates by remember(palette) { mutableStateOf<LayoutCoordinates?>(null) }
+                        val active = selected == palette
+                        Column(
+                            Modifier.weight(1f).onGloballyPositioned { coordinates = it }.clip(shape)
+                                .background(if (active) c.blueSoft else c.bgSoft)
+                                .border(UiRadius.hairline, if (active) c.blueBorder else c.border, shape)
+                                .selectable(active, enabled, Role.RadioButton) { if (!active) onSelect(palette, coordinates.windowCenter()) }
+                                .padding(vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                for (dark in listOf(false, true)) {
+                                    val colors = remember(palette, dark) { buildColors(dark, palette) }
+                                    Box(Modifier.size(26.dp).background(colors.bg, swatch).border(UiRadius.hairline, c.border, swatch)
+                                        .padding(6.dp).background(colors.blue.copy(alpha = 0.85f), swatch))
+                                }
+                            }
+                            Text(palette.labelZh, color = if (active) c.blue else c.secondary, style = MaterialTheme.typography.bodySmall,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }

@@ -172,4 +172,38 @@ final class SettingsRepository: ObservableObject {
             return try HarnessAPI.validateMeta(payload)
         }
     }
+
+    /// Relay and host full-body limit is 64 MB; base64 grows 33%, so raw zips stay under 48 MB.
+    static let maxSkillZipBytes = 48 * 1024 * 1024
+
+    func importSkillZip(data: Data, fileName: String) async throws -> NodeMeta {
+        guard data.count <= Self.maxSkillZipBytes else {
+            throw XgrassError.node("压缩包超过 48 MB 上限（中继 64 MB base64 限制）", code: "zip_too_large")
+        }
+        return try await call { session in
+            guard let payload = try await session.api.postJSON("/api/skills/import",
+                body: [
+                    "data": .string(data.base64EncodedString()),
+                    "fileName": .string(fileName),
+                    "source": .string("mobile"),
+                ]) else {
+                throw XgrassError.node("技能导入响应为空")
+            }
+            return try HarnessAPI.validateMeta(payload)
+        }
+    }
+
+    func importSkillMarkdown(_ markdown: String, fileName: String) async throws -> NodeMeta {
+        try await call { session in
+            guard let payload = try await session.api.postJSON("/api/skills/import",
+                body: [
+                    "markdown": .string(markdown),
+                    "fileName": .string(fileName),
+                    "source": .string("mobile"),
+                ]) else {
+                throw XgrassError.node("技能导入响应为空")
+            }
+            return try HarnessAPI.validateMeta(payload)
+        }
+    }
 }

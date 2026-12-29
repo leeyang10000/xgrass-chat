@@ -476,6 +476,7 @@ data class TaskPreviewPayload(
     val classId: Int,
     val className: String,
     val classDescription: String,
+    val skills: List<com.xgrass.chat.domain.ComposerSkill> = emptyList(),
     val messages: List<JsonObject>,
     val summary: String?,
     val summaryTitle: String?,
@@ -499,6 +500,13 @@ data class TaskPreviewPayload(
                 classId = task.int("classId"),
                 className = clazz.str("name"),
                 classDescription = clazz.str("description"),
+                skills = clazz.arr("skills").objects().map {
+                    com.xgrass.chat.domain.ComposerSkill(
+                        name = it.str("name"),
+                        description = it.str("description"),
+                        disableModelInvocation = it.bool("disableModelInvocation"),
+                    )
+                },
                 messages = o.arr("messages").objects(),
                 summary = summaryObj?.strOrNull("summary"),
                 summaryTitle = summaryObj?.strOrNull("title"),
@@ -635,12 +643,17 @@ data class NodeConnection(
 
 enum class ThemeMode(val wire: String) { System("system"), Light("light"), Dark("dark") }
 
-enum class PaletteId(val wire: String) {
-    Neutral("neutral");
+enum class PaletteId(val wire: String, val labelZh: String) {
+    Neutral("neutral", "中性"),
+    Warm("warm", "暖纸"),
+    Forest("forest", "森绿"),
+    Ocean("ocean", "海青"),
+    Dusk("dusk", "暮色"),
+    Graphite("graphite", "石墨");
 
     companion object {
-        /** Palette presets are retired: legacy stored/wire ids resolve to Neutral. */
-        fun fromWire(value: String?): PaletteId = Neutral
+        /** Unknown or missing wire ids fall back to Neutral. */
+        fun fromWire(value: String?): PaletteId = entries.firstOrNull { it.wire == value } ?: Neutral
     }
 }
 
@@ -649,6 +662,9 @@ object AppearanceDefaults {
     const val PALETTE = "neutral"
     const val LOCALE = "zh"
     const val FONT_SIZE = 13
+    const val CHAT_FONT_SIZE = 15
+    val CHAT_FONT_SIZES = listOf(12, 13, 14, 15, 16, 18)
+    fun normalizeChatFontSize(value: Int?): Int = value?.takeIf { it in CHAT_FONT_SIZES } ?: CHAT_FONT_SIZE
     const val BUSY_SEND = "queue"
     const val AFTER_DISPATCH = "wait"
     const val MULTI_TASK = "parallel"

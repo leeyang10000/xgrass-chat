@@ -21,6 +21,7 @@ import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.ChatReducer
+import com.xgrass.chat.domain.ComposerCommands
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.data.WorkerSummaryCard
@@ -59,6 +60,8 @@ data class TaskDetailState(
     val full: Boolean = false,
     val subAgentId: Int = 0,
     val subAgentStatus: String = "",
+    val draft: String = "",
+    val planModeActive: Boolean = false,
 ) {
     val latestFailure: String?
         get() = entries.asReversed().asSequence().filterIsInstance<AssistantEntry>()
@@ -92,6 +95,48 @@ class TaskDetailController(
     private val turnCache = HashMap<Int, TaskPreviewTurnPayload>()
     private val turnJobs = HashMap<Int, Job>()
 
+    private fun draftKey(): String = ComposerCommands.taskComposerDraftKey(
+        container.nodeManager.current()?.harnessId.orEmpty(),
+        taskId.toLong(),
+    )
+
+    fun updateDraft(text: String) {
+        container.store.setPref(draftKey(), text)
+        publish(state.copy(draft = text))
+    }
+
+    fun sendDraft() {
+        val text = state.draft.trim()
+        if (text.isEmpty()) return
+        val plan = state.planModeActive
+        updateDraft("")
+        scope.launch {
+            runCatching { container.taskRepository.sendTaskMessage(taskId, text, plan = plan) }
+                .onFailure { error ->
+                    publish(state.copy(error = error.message ?: "发送失败"))
+                    if (state.draft.isEmpty()) updateDraft(text)
+                }
+        }
+    }
+
+    fun togglePlanMode() {
+        val next = !state.planModeActive
+        scope.launch {
+            val result = runCatching { container.taskRepository.setTaskMode(taskId, next) }.getOrNull()
+            publish(state.copy(planModeActive = result?.bool("active", next) ?: next))
+        }
+    }
+
+    fun compactTask() {
+        scope.launch { runCatching { container.taskRepository.compactTask(taskId) } }
+    }
+
+    fun interruptSubAgent() {
+        val id = state.subAgentId
+        if (id <= 0) return
+        scope.launch { runCatching { container.taskRepository.interruptSubAgent(id) } }
+    }
+
     fun start() {
         if (started) return
         started = true
@@ -104,6 +149,7 @@ class TaskDetailController(
                 subAgentId = hint?.subAgentId ?: 0,
                 status = hint?.payload?.status.orEmpty(),
                 loading = hint == null,
+                draft = container.store.getPref(draftKey(), ""),
             ),
         )
         scope.launch {

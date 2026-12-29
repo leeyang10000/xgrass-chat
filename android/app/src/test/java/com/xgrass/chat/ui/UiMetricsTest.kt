@@ -8,10 +8,20 @@ import org.junit.Test
 
 class UiMetricsTest {
     @Test
-    fun recordingKeepsStopVisibleEvenAfterPartialResults() {
+    fun composerSeatsMatchDesktopMicAndSendLayout() {
+        val idleEmpty = composerSeats(busy = false, canSend = false, speechAvailable = true, recording = false)
+        assertTrue(idleEmpty.showMic && idleEmpty.micPrimary && !idleEmpty.showSend)
+        val idleDraft = composerSeats(busy = false, canSend = true, speechAvailable = true, recording = false)
+        assertTrue(!idleDraft.showMic && idleDraft.showSend && !idleDraft.sendIsStop)
+        val runningEmpty = composerSeats(busy = true, canSend = false, speechAvailable = true, recording = false)
+        assertTrue(runningEmpty.showMic && !runningEmpty.micPrimary && runningEmpty.showSend && runningEmpty.sendIsStop)
+        val runningDraft = composerSeats(busy = true, canSend = true, speechAvailable = true, recording = false)
+        assertTrue(runningDraft.showMic && !runningDraft.micPrimary && runningDraft.showSend && !runningDraft.sendIsStop)
+        val recording = composerSeats(busy = false, canSend = true, speechAvailable = true, recording = true)
+        assertTrue(recording.showMic && recording.micPrimary && !recording.showSend)
         assertEquals(ComposerAction.Stop, composerAction(busy = true, canSend = false, recording = false))
         assertEquals(ComposerAction.Voice, composerAction(busy = false, canSend = false, recording = false))
-        assertEquals(ComposerAction.Stop, composerAction(busy = false, canSend = true, recording = true))
+        assertEquals(ComposerAction.Voice, composerAction(busy = false, canSend = true, recording = true))
         assertEquals(ComposerAction.Send, composerAction(busy = true, canSend = true, recording = false))
         assertTrue(composerSendEnabled(canSend = true, submitting = false))
         assertFalse(composerSendEnabled(canSend = true, submitting = true))
@@ -64,11 +74,26 @@ class UiMetricsTest {
 
     @Test
     fun chatBodyUsesTheSelectedSize() {
-        for (size in listOf(12, 13, 14, 15, 16, 18, 20)) {
+        for (size in com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES) {
             val body = XType.chatBody(size / UiMetrics.chatTextSize)
             assertEquals(size.toFloat(), body.fontSize.value, 0.001f)
-            assertEquals(size * 20f / 13f, body.lineHeight.value, 0.001f)
+            assertEquals(size * 1.7f, body.lineHeight.value, 0.001f)
         }
+        assertEquals(listOf(12, 13, 14, 15, 16, 18), com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZES)
+        assertEquals(15, com.xgrass.chat.data.AppearanceDefaults.CHAT_FONT_SIZE)
+        assertEquals(15f, UiMetrics.chatTextSize)
+    }
+
+    @Test
+    fun radiiMatchDesktopTokens() {
+        assertEquals(4f, UiRadius.xs.value)
+        assertEquals(6f, UiRadius.sm.value)
+        assertEquals(8f, UiRadius.md.value)
+        assertEquals(10f, UiRadius.lg.value)
+        assertEquals(14f, UiRadius.xl.value)
+        assertEquals(12f, UiRadius.group.value)
+        assertEquals(12f, UiRadius.bubble.value)
+        assertEquals(16f, UiRadius.composer.value)
     }
 
     @Test

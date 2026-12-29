@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -56,7 +57,7 @@ import com.xgrass.chat.domain.TurnMetrics
 import com.xgrass.chat.domain.replyTimestamp
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
-import com.xgrass.chat.ui.LocalXFontScale
+import com.xgrass.chat.ui.LocalXChatFontScale
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
 import kotlinx.coroutines.delay
@@ -90,7 +91,7 @@ fun ReplyActionRow(target: TurnFooterTarget, modifier: Modifier = Modifier) {
                 val text = remember(target.timestamp, locale, exact) { replyTimestamp(target.timestamp, locale, exact) }
                 Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button) { exact = !exact }.padding(horizontal = 4.dp),
                     contentAlignment = Alignment.CenterStart) {
-                    Text(text, color = c.tertiary, style = XType.micro(LocalXFontScale.current))
+                    Text(text, color = c.tertiary, style = XType.micro(LocalXChatFontScale.current))
                 }
             }
         }
@@ -102,16 +103,21 @@ fun ReplyActionRow(target: TurnFooterTarget, modifier: Modifier = Modifier) {
                 .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Storage, null, tint = c.tertiary, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text(TurnMetrics.formatCompactTokens(total), color = c.tertiary, style = XType.micro(LocalXFontScale.current), fontWeight = FontWeight.Medium)
+                Text(TurnMetrics.formatCompactTokens(total), color = c.tertiary, style = XType.micro(LocalXChatFontScale.current), fontWeight = FontWeight.Medium)
             }
-            if (usageOpen) UsageSheet(metrics) { usageOpen = false }
+            if (usageOpen) UsageSheet(metrics, durationMs = target.durationMs) { usageOpen = false }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun UsageSheet(metrics: AssistantMetrics, session: SessionStats? = null, onDismiss: () -> Unit) {
+internal fun UsageSheet(
+    metrics: AssistantMetrics,
+    session: SessionStats? = null,
+    durationMs: Long = 0L,
+    onDismiss: () -> Unit,
+) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     fun L(zh: String, english: String) = if (en) english else zh
@@ -134,7 +140,7 @@ internal fun UsageSheet(metrics: AssistantMetrics, session: SessionStats? = null
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(if (session == null) L("本轮性能", "Turn performance") else L("会话用量", "Session usage"),
                         style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-                    if (subtitle.isNotEmpty()) Text(subtitle.joinToString(" · "), color = c.secondary, style = XType.base(13 * LocalXFontScale.current, 1.4f))
+                    if (subtitle.isNotEmpty()) Text(subtitle.joinToString(" · "), color = c.secondary, style = XType.base(13 * LocalXChatFontScale.current, 1.4f))
                 }
                 XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), onDismiss, fill = c.surfaceStrong,
                     visualSize = 30.dp, iconSize = 16.dp, tint = c.secondary)
@@ -150,7 +156,18 @@ internal fun UsageSheet(metrics: AssistantMetrics, session: SessionStats? = null
                         Text("~${TurnMetrics.formatCompactTokens(session.pressureTokens ?: 0)} / ${TurnMetrics.formatCompactTokens(session.contextWindow)}",
                             style = MaterialTheme.typography.bodySmall, color = c.secondary)
                     }
-                    UsageBar(percent / 100f, if (percent > 85) c.amber else c.blue, c.borderStrong)
+                    UsageSegmentBar(session, percent)
+                    val rows = session.contextRows()
+                    if (rows.isNotEmpty()) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        rows.forEach { row ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(Modifier.size(8.dp).background(contextSegmentColor(row.key), CircleShape))
+                                Text(contextRowLabel(row.key, en), style = MaterialTheme.typography.bodyMedium, color = c.secondary)
+                                Spacer(Modifier.weight(1f))
+                                Text("~${TurnMetrics.formatCompactTokens(row.tokens)}", style = MaterialTheme.typography.bodyMedium, color = c.text)
+                            }
+                        }
+                    }
                 }
             } else if (session == null) {
                 val timings = buildList {
@@ -160,14 +177,43 @@ internal fun UsageSheet(metrics: AssistantMetrics, session: SessionStats? = null
                         add(L("生成速度", "Speed") to "${TurnMetrics.formatTokensPerSecond(metrics.outputTokens * 1000.0 / it)} tok/s")
                     }
                 }
-                if (timings.isNotEmpty()) Row(panel, verticalAlignment = Alignment.CenterVertically) {
-                    timings.forEachIndexed { index, (label, value) ->
-                        if (index > 0) Box(Modifier.width(UiRadius.hairline).height(38.dp).background(c.border))
-                        Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(label, style = MaterialTheme.typography.bodySmall, color = c.secondary)
-                            Text(value, style = MaterialTheme.typography.titleMedium)
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (timings.isNotEmpty()) Row(panel, verticalAlignment = Alignment.CenterVertically) {
+                        timings.forEachIndexed { index, (label, value) ->
+                            if (index > 0) Box(Modifier.width(UiRadius.hairline).height(38.dp).background(c.border))
+                            Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(label, style = MaterialTheme.typography.bodySmall, color = c.secondary)
+                                Text(value, style = MaterialTheme.typography.titleMedium)
+                            }
                         }
                     }
+                    Column(panel, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        metrics.provider?.takeIf { it.isNotBlank() }?.let { UsageDetailRow(L("提供方", "Provider"), it) }
+                        metrics.model?.takeIf { it.isNotBlank() }?.let { UsageDetailRow(L("模型", "Model"), it) }
+                        UsageDetailRow(L("总耗时", "Total time"), if (durationMs > 0) TurnMetrics.formatWallDuration(durationMs) else "—")
+                        UsageDetailRow(L("首字延迟", "First token"), metrics.firstTokenMs?.let { TurnMetrics.formatDuration(it) } ?: "—")
+                        UsageDetailRow(L("解码耗时", "Decode time"), metrics.decodeMs?.takeIf { it > 0 }?.let { TurnMetrics.formatDuration(it) } ?: "—")
+                        val rate = when {
+                            (metrics.decodeMs ?: 0) > 0 -> metrics.outputTokens * 1000.0 / metrics.decodeMs!!
+                            durationMs > 0 -> metrics.outputTokens * 1000.0 / durationMs
+                            else -> null
+                        }
+                        UsageDetailRow(L("生成速度", "Speed"), rate?.let { "${TurnMetrics.formatTokensPerSecond(it)} tok/s" } ?: "—")
+                    }
+                }
+            } else {
+                val firstToken = session.firstTokenMs
+                val rate = session.tokensPerSecond
+                Column(panel, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    UsageDetailRow(L("轮 / 步", "Turns / steps"), "${session.turns} / ${session.steps}")
+                    if (session.llmMs > 0) UsageDetailRow(L("LLM 耗时", "LLM time"), TurnMetrics.formatWallDuration(session.llmMs))
+                    firstToken?.let { UsageDetailRow(L("首字延迟", "First token"), TurnMetrics.formatDuration(it.toLong())) }
+                    rate?.let { UsageDetailRow(L("生成速度", "Speed"), "${TurnMetrics.formatTokensPerSecond(it)} tok/s") }
+                    UsageDetailRow(L("缓存命中", "Cache hit"), hit?.let { "$it%" } ?: "—")
+                    UsageDetailRow(L("未命中缓存", "Uncached input"), TurnMetrics.formatExactTokens(metrics.inputTokens))
+                    UsageDetailRow(L("缓存读取", "Cache read"), TurnMetrics.formatExactTokens(metrics.cacheReadTokens))
+                    if (metrics.cacheWriteTokens > 0) UsageDetailRow(L("缓存写入", "Cache write"), TurnMetrics.formatExactTokens(metrics.cacheWriteTokens))
+                    UsageDetailRow(L("输出", "Output"), TurnMetrics.formatExactTokens(metrics.outputTokens))
                 }
             }
             if (total > 0) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -204,6 +250,58 @@ internal fun UsageSheet(metrics: AssistantMetrics, session: SessionStats? = null
 private fun UsageBar(fraction: Float, color: Color, track: Color) {
     Box(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(track)) {
         Box(Modifier.fillMaxHeight().fillMaxWidth(fraction.coerceIn(0f, 1f)).background(color))
+    }
+}
+
+@Composable
+private fun contextSegmentColor(key: String): Color {
+    val c = LocalXColors.current
+    return when (key) {
+        "system" -> c.tertiary
+        "tools" -> c.blue
+        "skills" -> c.amber
+        "mcp" -> c.green
+        "subagent" -> c.blueStrong
+        "messages" -> c.red
+        else -> c.caption
+    }
+}
+
+private fun contextRowLabel(key: String, en: Boolean): String = when (key) {
+    "system" -> if (en) "System" else "系统"
+    "tools" -> if (en) "Tools" else "工具"
+    "skills" -> if (en) "Skills" else "技能"
+    "mcp" -> "MCP"
+    "subagent" -> if (en) "Subagents" else "子智能体"
+    "messages" -> if (en) "Messages" else "消息"
+    else -> key
+}
+
+@Composable
+private fun UsageSegmentBar(session: SessionStats, occupancy: Int) {
+    val c = LocalXColors.current
+    val segments = session.contextSegments(occupancy)
+    Box(
+        Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(c.caption.copy(alpha = 0.18f)),
+    ) {
+        Row(Modifier.fillMaxSize()) {
+            segments.filter { it.width > 0f }.forEach { segment ->
+                Box(Modifier.weight(segment.width).fillMaxHeight().background(contextSegmentColor(segment.key)))
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageDetailRow(label: String, value: String) {
+    val c = LocalXColors.current
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = c.secondary, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.labelLarge, color = c.text)
     }
 }
 

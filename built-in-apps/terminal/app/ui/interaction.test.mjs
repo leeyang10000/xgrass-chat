@@ -162,8 +162,8 @@ test('ANSI palette reaches 4.5:1 on both host surfaces in theme.css (light, dark
     surfaces.push(m[1]);
     m = re.exec(css);
   }
-  assert.equal(surfaces.length, 2, 'found ' + surfaces.length + ' surfaces');
-  for (const bg of surfaces) {
+  assert.ok(surfaces.length >= 2, 'found ' + surfaces.length + ' surfaces');
+  for (const bg of new Set(surfaces)) {
     const dark = I.contrastRatio(bg, '#ffffff') > I.contrastRatio(bg, '#000000');
     const palette = I.buildAnsiPalette(dark, bg, 4.5);
     for (const name of I.ANSI_KEYS) {

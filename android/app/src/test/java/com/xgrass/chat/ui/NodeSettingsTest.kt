@@ -12,7 +12,7 @@ import org.junit.Test
 class NodeSettingsTest {
     @Test
     fun onlyLocalPagesCanOpenWithoutANode() {
-        assertEquals(listOf("鉴权", "外观", "后台提醒", "关于"), SettingsPage.entries.filterNot { it.requiresNode }.map { it.title })
+        assertEquals(listOf("鉴权", "外观", "后台提醒", "关于", "开源"), SettingsPage.entries.filterNot { it.requiresNode }.map { it.title })
     }
 
     @Test

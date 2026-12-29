@@ -83,6 +83,7 @@ struct ChatTimelineView: View {
     var onOpenTask: (Int) -> Void
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
+    var onQuote: (String) -> Void = { _ in }
     var onRetryHistory: () -> Void
     var onLoadOlder: () -> Void
     var loadImage: ((String) async -> Data?)? = nil
@@ -97,9 +98,10 @@ struct ChatTimelineView: View {
     @State private var lastEntryId: String? = nil
     @State private var lastEntryCount = 0
     @State private var metrics: [String: AssistantMetrics] = [:]
-    @State private var usageMetrics: AssistantMetrics? = nil
+    @State private var usageMetrics: UsageBox? = nil
+    @State private var showJump = false
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
     private let bottomId = "xgrass-timeline-bottom"
     private var turnFooters: [String: TurnFooterTarget] { TurnActions.deriveTurnFooters(state.entries) }
     private var lastToolFingerprint: Int {
@@ -259,32 +261,52 @@ struct ChatTimelineView: View {
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
                     if following { pinToBottom(reader, animated: false, settle: false) }
                 }
-                .sheet(item: Binding(
-                    get: { usageMetrics.map { UsageBox(metrics: $0) } },
-                    set: { if $0 == nil { usageMetrics = nil } }
-                )) { box in
-                    UsageSheet(metrics: box.metrics)
+                .sheet(item: $usageMetrics) { box in
+                    UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
+                }
+                .sheet(isPresented: $showJump) {
+                    JumpToTurnSheet(items: TurnJump.items(state.entries)) { id in
+                        showJump = false
+                        following = false
+                        reader.scrollTo(id, anchor: .top)
+                    }
                 }
 
-                if !following && distanceToBottom > 80 {
-                    Button {
-                        pinToBottom(reader, animated: true)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(c.text)
-                            .frame(width: 44, height: 44)
-                            .background(c.surface)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
-                            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                HStack(spacing: 10) {
+                    if TurnJump.items(state.entries).count >= 2 {
+                        Button { showJump = true } label: {
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(c.text)
+                                .frame(width: 44, height: 44)
+                                .background(c.surface)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
+                                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("跳到轮次")
                     }
-                    .buttonStyle(.plain)
-                    .contentShape(Circle())
-                    .padding(.bottom, 10)
-                    .zIndex(20)
-                    .accessibilityLabel("回到底部")
+                    if !following && distanceToBottom > 80 {
+                        Button {
+                            pinToBottom(reader, animated: true)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(c.text)
+                                .frame(width: 44, height: 44)
+                                .background(c.surface)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
+                                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .contentShape(Circle())
+                        .accessibilityLabel("回到底部")
+                    }
                 }
+                .padding(.bottom, 10)
+                .zIndex(20)
                 }
                 .frame(width: outer.size.width, height: outer.size.height)
                 .clipped()
@@ -354,7 +376,8 @@ struct ChatTimelineView: View {
                              onOpenTask: onOpenTask,
                              onOpenPreview: onOpenPreview,
                              onPreviewFence: onPreviewFence,
-                             onUsage: { usageMetrics = $0 },
+                             onQuote: onQuote,
+                             onUsage: { usageMetrics = UsageBox(metrics: $0, durationMs: $1) },
                              autoExpandProcess: true)
             case .compact(let compact):
                 compactRow(compact)
@@ -406,6 +429,12 @@ struct ChatTimelineView: View {
                             .foregroundStyle(c.text)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = user.text
+                                } label: { Label("复制", systemImage: "doc.on.doc") }
+                                Button { onQuote(user.text) } label: { Label("引用", systemImage: "quote.opening") }
+                            }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(c.bubble)
@@ -502,6 +531,7 @@ private struct FlowAttachments: View {
 private struct UsageBox: Identifiable {
     let id = UUID()
     let metrics: AssistantMetrics
+    let durationMs: Int64
 }
 
 struct AssistantRow: View {
@@ -512,7 +542,8 @@ struct AssistantRow: View {
     var onOpenTask: (Int) -> Void
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
-    var onUsage: (AssistantMetrics) -> Void
+    var onQuote: (String) -> Void = { _ in }
+    var onUsage: (AssistantMetrics, Int64) -> Void
     var autoExpandProcess: Bool = false
     var showWorkerSummary: Bool = true
     var loadingProcess: Set<Int> = []
@@ -523,7 +554,7 @@ struct AssistantRow: View {
     @State private var processToggled: Bool? = nil
     @State private var copied = false
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     private var processExpanded: Bool { processToggled ?? (autoExpandProcess && assistant.live) }
@@ -542,6 +573,9 @@ struct AssistantRow: View {
             if !assistant.text.isEmpty && assistant.taskReports.isEmpty {
                 AssistantMarkdownBubble(text: assistant.text, defaultCollapseCode: codeCollapsed,
                                         onPreviewFence: onPreviewFence)
+                    .contextMenu {
+                        Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
+                    }
             }
             if let error = assistant.error {
                 XBanner(text: error, kind: .error)
@@ -576,6 +610,13 @@ struct AssistantRow: View {
                 VStack(spacing: 8) {
                     ForEach(assistant.taskReports, id: \.taskId) { report in
                         TaskReportCardView(report: report) { onOpenTask(report.taskId) }
+                    }
+                }
+            }
+            if !assistant.cards.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(assistant.cards) { schedule in
+                        ScheduleCardRow(schedule: schedule)
                     }
                 }
             }
@@ -649,7 +690,7 @@ struct AssistantRow: View {
                     }
                     Spacer()
                     if let metrics = footer.metrics ?? assistant.metrics, TurnMetrics.hasMetrics(metrics) {
-                        Button { onUsage(metrics) } label: {
+                        Button { onUsage(metrics, footer.durationMs > 0 ? footer.durationMs : assistant.durationMs) } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "cylinder.split.1x2").font(.system(size: 11))
                                 Text(TurnMetrics.compactTokens(TurnMetrics.totalTokens(metrics)))
@@ -827,7 +868,7 @@ private struct ProcessDisclosureRow<Detail: View>: View {
 
     @State private var open = false
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -892,7 +933,7 @@ struct ChatFileCardRow: View {
     var chrome: Bool = true
     var onClick: () -> Void
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
 
     var body: some View {
         Button(action: onClick) {
@@ -1042,7 +1083,7 @@ struct WorkerSummaryCardView: View {
     var onPreviewFence: (String, String) -> Void
     var onOpenPreview: (String, String, String) -> Void
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1113,21 +1154,24 @@ func statusColor(_ status: String, _ c: XColors) -> Color {
 struct UsageSheet: View {
     private let metrics: AssistantMetrics
     private let session: SessionStats?
+    private let durationMs: Int64
 
-    init(metrics: AssistantMetrics) {
+    init(metrics: AssistantMetrics, durationMs: Int64 = 0) {
         self.metrics = metrics
+        self.durationMs = max(0, durationMs)
         session = nil
     }
 
     init(session: SessionStats) {
         metrics = session.metrics
         self.session = session
+        durationMs = 0
     }
 
     @Environment(\.xLocale) private var locale
     private var en: Bool { locale == "en" }
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
     @Environment(\.dismiss) private var dismiss
 
     private var billed: Int64 { TurnMetrics.billedInputTokens(metrics) }
@@ -1140,16 +1184,19 @@ struct UsageSheet: View {
                 header
                 if let session {
                     if let percent = session.contextPercent, let pressure = session.pressureTokens {
-                        contextSummary(percent: percent, pressure: pressure, window: session.contextWindow)
+                        contextSummary(session: session, percent: percent, pressure: pressure, window: session.contextWindow)
                     }
+                    sessionDetails(session)
                 } else {
                     timingSummary
+                    turnDetails
                 }
                 if total > 0 { tokenSummary }
                 if let hit = TurnMetrics.cacheHitPercent(cacheRead: metrics.cacheReadTokens, prompt: billed) {
                     Divider()
                     inputDetails(hit: hit)
                 }
+                if let session { if total > 0 || metrics.outputTokens > 0 { sessionUsageDetails(session) } }
             }
             .foregroundStyle(c.text)
             .padding(.horizontal, 22)
@@ -1201,7 +1248,7 @@ struct UsageSheet: View {
         }
     }
 
-    private func contextSummary(percent: Int, pressure: Int64, window: Int64) -> some View {
+    private func contextSummary(session: SessionStats, percent: Int, pressure: Int64, window: Int64) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(en ? "Context used" : "上下文已用")
@@ -1214,13 +1261,130 @@ struct UsageSheet: View {
             }
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            ProgressView(value: Double(percent), total: 100)
-                .tint(percent > 85 ? c.amber : c.blue)
-                .accessibilityHidden(true)
+            let segments = session.contextSegments(occupancy: percent)
+            GeometryReader { geo in
+                HStack(spacing: 0) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        Rectangle()
+                            .fill(segmentColor(segment.key))
+                            .frame(width: geo.size.width * CGFloat(segment.width) / 100)
+                    }
+                }
+            }
+            .frame(height: 7)
+            .background(c.caption.opacity(0.18))
+            .clipShape(Capsule())
+            .accessibilityHidden(true)
+            let rows = session.contextRows()
+            if !rows.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(rows, id: \.key) { row in
+                        HStack(spacing: 8) {
+                            Circle().fill(segmentColor(row.key)).frame(width: 8, height: 8)
+                            Text(contextRowLabel(row.key)).foregroundStyle(c.secondary)
+                            Spacer()
+                            Text("~\(TurnMetrics.compactTokens(row.tokens))").fontWeight(.medium).monospacedDigit()
+                        }
+                        .font(.system(size: 13 * scale))
+                    }
+                }
+            }
         }
         .padding(16)
         .background(c.bgSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+
+    private func segmentColor(_ key: String) -> Color {
+        switch key {
+        case "system": return c.tertiary
+        case "tools": return c.blue
+        case "skills": return c.amber
+        case "mcp": return c.green
+        case "subagent": return c.blueStrong
+        case "messages": return c.red
+        default: return c.caption
+        }
+    }
+
+    private func contextRowLabel(_ key: String) -> String {
+        switch key {
+        case "system": return en ? "System" : "系统"
+        case "tools": return en ? "Tools" : "工具"
+        case "skills": return en ? "Skills" : "技能"
+        case "mcp": return "MCP"
+        case "subagent": return en ? "Subagents" : "子智能体"
+        case "messages": return en ? "Messages" : "消息"
+        default: return key
+        }
+    }
+
+    private func detailRows(_ rows: [(String, String)]) -> some View {
+        VStack(spacing: 8) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 8) {
+                    Text(row.0).foregroundStyle(c.secondary)
+                    Spacer()
+                    Text(row.1).fontWeight(.medium).monospacedDigit()
+                }
+                .font(.system(size: 14 * scale))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(16)
+        .background(c.bgSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var turnDetails: some View {
+        var rows: [(String, String)] = []
+        if let provider = metrics.provider, !provider.trimmingCharacters(in: .whitespaces).isEmpty {
+            rows.append((en ? "Provider" : "提供方", provider))
+        }
+        if let model = metrics.model, !model.trimmingCharacters(in: .whitespaces).isEmpty {
+            rows.append((en ? "Model" : "模型", model))
+        }
+        rows.append((en ? "Total time" : "总耗时",
+                     durationMs > 0 ? TurnMetrics.wallDuration(durationMs) : "—"))
+        rows.append((en ? "First token" : "首字延迟",
+                     metrics.firstTokenMs.map { TurnMetrics.duration($0) } ?? "—"))
+        rows.append((en ? "Decode time" : "解码耗时",
+                     metrics.decodeMs.map { TurnMetrics.duration($0) } ?? "—"))
+        let rate: Double? = {
+            if let decode = metrics.decodeMs, decode > 0 { return Double(metrics.outputTokens) * 1000 / Double(decode) }
+            if durationMs > 0 { return Double(metrics.outputTokens) * 1000 / Double(durationMs) }
+            return nil
+        }()
+        rows.append((en ? "Speed" : "生成速度", rate.map { "\(TurnMetrics.tokensPerSecond($0)) tok/s" } ?? "—"))
+        return detailRows(rows)
+    }
+
+    private func sessionDetails(_ session: SessionStats) -> some View {
+        var rows: [(String, String)] = []
+        rows.append((en ? "Turns / steps" : "轮 / 步", "\(session.turns) / \(session.steps)"))
+        if session.llmMs > 0 { rows.append((en ? "LLM time" : "LLM 耗时", TurnMetrics.wallDuration(session.llmMs))) }
+        if let first = session.firstTokenMs { rows.append((en ? "First token" : "首字延迟", TurnMetrics.duration(Int64(first)))) }
+        if let speed = session.tokensPerSecond {
+            rows.append((en ? "Speed" : "生成速度", "\(TurnMetrics.tokensPerSecond(speed)) tok/s"))
+        }
+        if let hit = TurnMetrics.cacheHitPercent(cacheRead: metrics.cacheReadTokens, prompt: billed) {
+            rows.append((en ? "Cache hit" : "缓存命中", "\(hit)%"))
+        }
+        rows.append((en ? "Uncached input" : "未命中缓存", TurnMetrics.exactTokens(metrics.inputTokens)))
+        rows.append((en ? "Cache read" : "缓存读取", TurnMetrics.exactTokens(metrics.cacheReadTokens)))
+        if metrics.cacheWriteTokens > 0 {
+            rows.append((en ? "Cache write" : "缓存写入", TurnMetrics.exactTokens(metrics.cacheWriteTokens)))
+        }
+        rows.append((en ? "Output" : "输出", TurnMetrics.exactTokens(metrics.outputTokens)))
+        return detailRows(rows)
+    }
+
+    private func sessionUsageDetails(_ session: SessionStats) -> some View {
+        let rows: [(String, String)] = [
+            (en ? "Input" : "输入", TurnMetrics.exactTokens(billed)),
+            (en ? "Output" : "输出", TurnMetrics.exactTokens(metrics.outputTokens)),
+            (en ? "Total" : "总计", TurnMetrics.exactTokens(total)),
+        ]
+        return detailRows(rows)
     }
 
     @ViewBuilder
@@ -1315,5 +1479,76 @@ struct UsageSheet: View {
         .lineLimit(1)
         .minimumScaleFactor(0.75)
         .accessibilityElement(children: .combine)
+    }
+}
+
+struct ScheduleCardRow: View {
+    let schedule: ScheduleRecord
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "clock").foregroundStyle(c.amber).font(.system(size: 16))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(schedule.title.isEmpty ? (locale == "en" ? "Reminder" : "自动提醒") : schedule.title)
+                    .font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                if !schedule.prompt.isEmpty {
+                    Text(schedule.prompt).font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+                }
+                let meta = [schedule.frequency, schedule.timeZone].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !meta.isEmpty {
+                    Text(meta).font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                }
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(c.border, lineWidth: 0.5))
+    }
+}
+
+struct JumpToTurnSheet: View {
+    let items: [TurnJumpItem]
+    var onPick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.xColors) private var c
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        NavigationStack {
+            List(items) { item in
+                Button {
+                    onPick(item.id)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(locale == "en" ? "Turn \(item.index)" : "轮次 \(item.index)")
+                            .font(XTheme.chromeFont(13, weight: .semibold))
+                            .foregroundStyle(c.text)
+                        if !item.preview.isEmpty {
+                            Text(item.preview).font(.system(size: 13)).foregroundStyle(c.secondary).lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                }
+                .listRowBackground(c.surface)
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(c.bg)
+            .navigationTitle(locale == "en" ? "Jump to turn" : "跳到轮次")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(locale == "en" ? "Close" : "关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

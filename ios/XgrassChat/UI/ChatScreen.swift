@@ -8,6 +8,7 @@ struct ChatScreen: View {
     @ObservedObject var apps: AppsController
     @ObservedObject var connections: ConnectionController
     let session: SessionInfo
+    @ObservedObject var taskRepository: TaskRepository
     @Binding var drawerOpen: Bool
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
@@ -39,6 +40,7 @@ struct ChatScreen: View {
                 // including the status-bar and home-indicator regions.
                 if drawerOpen {
                     DrawerView(connections: connections, session: session, state: chat.state,
+                               repository: taskRepository,
                                safeInsets: insets,
                                onClose: { closeDrawer() },
                                onOpenConnection: { closeDrawer(); onOpenConnection() },
@@ -140,6 +142,7 @@ struct ChatScreen: View {
                              onOpenTask: onOpenTask,
                              onOpenPreview: onOpenNodePreview,
                              onPreviewFence: { name, code in onPreviewInline(name, code) },
+                             onQuote: { chat.addQuote($0) },
                              onRetryHistory: { chat.retryHistory() },
                              onLoadOlder: { chat.loadOlder() },
                              loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
@@ -447,6 +450,7 @@ struct DrawerView: View {
     @ObservedObject var connections: ConnectionController
     let session: SessionInfo
     let state: ChatState
+    @ObservedObject var repository: TaskRepository
     var safeInsets: EdgeInsets = EdgeInsets()
     var onClose: () -> Void
     var onOpenConnection: () -> Void
@@ -457,8 +461,52 @@ struct DrawerView: View {
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
+    @State private var taskQuery = ""
+    @State private var taskItems: [TaskCard] = []
+    @State private var taskHasMore = false
+    @State private var taskBeforeId: Int? = nil
+    @State private var taskTotal = 0
+    @State private var taskLoading = false
 
     private var en: Bool { locale == "en" }
+
+    private var baseTasks: [TaskCard] { taskItems.isEmpty ? state.recentTasks : taskItems }
+
+    private var visibleTasks: [TaskCard] {
+        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if needle.isEmpty { return baseTasks }
+        return baseTasks.filter { task in
+            [task.title, task.task, task.subAgentName, task.className, "#\(task.taskId)", task.status,
+             statusLabel(task.status, locale: locale)]
+                .joined(separator: "\n").lowercased().contains(needle)
+        }
+    }
+
+    @MainActor
+    private func loadFirstTasks() async {
+        taskLoading = true
+        if let page = try? await repository.listTasks(beforeId: nil) {
+            taskItems = page.tasks
+            taskHasMore = page.hasMore
+            taskBeforeId = page.beforeId
+            taskTotal = page.total
+        }
+        taskLoading = false
+    }
+
+    @MainActor
+    private func loadOlderTasks() async {
+        guard taskHasMore, let before = taskBeforeId, !taskLoading else { return }
+        taskLoading = true
+        if let page = try? await repository.listTasks(beforeId: before) {
+            let known = Set(taskItems.map(\.taskId))
+            taskItems += page.tasks.filter { !known.contains($0.taskId) }
+            taskHasMore = page.hasMore
+            taskBeforeId = page.beforeId
+            taskTotal = page.total
+        }
+        taskLoading = false
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -522,24 +570,51 @@ struct DrawerView: View {
         .padding(.leading, safeInsets.leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(c.bg)
+        .task(id: session.generation) { await loadFirstTasks() }
     }
 
     @ViewBuilder
     private var recentTasks: some View {
-        let tasks = state.recentTasks
-        let canLoadOlder = state.hasMore && state.beforeSeq != nil
-        Text(en ? "Recent tasks" : "最近任务")
-            .font(.system(size: 13 * scale, weight: .medium))
-            .foregroundStyle(c.secondary)
-            .padding(.horizontal, UiSpace.lg)
-            .padding(.top, UiSpace.xxl)
-            .padding(.bottom, UiSpace.sm)
-            .accessibilityAddTraits(.isHeader)
+        let tasks = visibleTasks
+        let running = baseTasks.filter { ["pending", "running", "waiting_user", "sleeping"].contains($0.status) }.count
+        let total = max(taskTotal, baseTasks.count)
+        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        HStack {
+            Text(en ? "Tasks" : "任务")
+                .font(.system(size: 13 * scale, weight: .medium))
+                .foregroundStyle(c.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Text(en ? "\(running) running · \(total) total" : "运行中 \(running) · 共 \(total)")
+                .font(.system(size: 11 * scale))
+                .foregroundStyle(c.tertiary)
+        }
+        .padding(.horizontal, UiSpace.lg)
+        .padding(.top, UiSpace.xxl)
+        .padding(.bottom, UiSpace.sm)
+
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(c.tertiary)
+            TextField(en ? "Search tasks" : "搜索任务", text: $taskQuery)
+                .font(.system(size: 13 * scale)).foregroundStyle(c.text)
+            if !taskQuery.isEmpty {
+                Button { taskQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(c.tertiary)
+                        .frame(width: 32, height: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(en ? "Clear search" : "清空搜索")
+            }
+        }
+        .padding(.horizontal, 10).frame(minHeight: 44)
+        .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+        .padding(.horizontal, UiSpace.sm)
+        .padding(.bottom, UiSpace.xs)
 
         ForEach(tasks) { task in
             Button { onOpenTask(task.taskId) } label: {
                 VStack(alignment: .leading, spacing: UiSpace.xs) {
-                    Text(task.task.isEmpty ? (en ? "Task #\(task.taskId)" : "任务 #\(task.taskId)") : task.task)
+                    Text((task.title.isEmpty ? task.task : task.title).isEmpty
+                         ? (en ? "Task #\(task.taskId)" : "任务 #\(task.taskId)")
+                         : (task.title.isEmpty ? task.task : task.title))
                         .font(.system(size: 15 * scale))
                         .foregroundStyle(c.text)
                         .lineLimit(1)
@@ -561,11 +636,11 @@ struct DrawerView: View {
             .buttonStyle(.plain)
         }
 
-        if state.loadingOlder || state.loadingHistory {
+        if taskLoading {
             ProgressView().frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
-        } else if canLoadOlder {
-            Button(action: onLoadOlder) {
-                Text(en ? "Load earlier history" : "加载更早的记录")
+        } else if taskHasMore && taskBeforeId != nil {
+            Button { Task { await loadOlderTasks() } } label: {
+                Text(en ? "Load more tasks" : "加载更多任务")
                     .font(.system(size: 14 * scale))
                     .foregroundStyle(c.blueStrong)
                     .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
@@ -573,7 +648,9 @@ struct DrawerView: View {
             }
             .buttonStyle(.plain)
         } else if tasks.isEmpty {
-            Text(en ? "No tasks yet" : "暂无任务")
+            Text(needle.isEmpty
+                 ? (en ? "No tasks yet" : "暂无任务")
+                 : (en ? "No matching tasks" : "没有匹配的任务"))
                 .font(.system(size: 14 * scale))
                 .foregroundStyle(c.secondary)
                 .padding(.horizontal, UiSpace.lg)

@@ -366,6 +366,44 @@ final class AppsRepository {
         _ = try await session.api.postJSON("/api/apps/close", body: ["key": .string(key)])
     }
 
+    /// Relay/host body limit is 64 MB; base64 grows 33%, so raw zips stay under 48 MB.
+    static let maxAppZipUploadBytes = 48 * 1024 * 1024
+
+    func installZip(_ session: NodeSession, data: Data, taskId: Int64? = nil) async throws -> AppSummary {
+        guard data.count <= Self.maxAppZipUploadBytes else {
+            throw AppFailure(message: "应用压缩包超过 48 MB 上限（中继 64 MB base64 限制）", code: "zip_too_large")
+        }
+        var body: JSONValue = ["data": .string(data.base64EncodedString())]
+        if let taskId, taskId > 0 { body.set("taskId", .number(Double(taskId))) }
+        guard let payload = try await session.api.postJSON("/api/apps/install-zip", body: body) else {
+            throw AppFailure(message: "应用安装响应为空", code: "invalid_response")
+        }
+        let summary = AppsParser.parseSummary(payload)
+        guard !summary.key.isEmpty else { throw AppFailure(message: "应用安装响应无效", code: "invalid_response") }
+        return summary
+    }
+
+    func exportZip(_ session: NodeSession, key: String) async throws -> (fileName: String, data: Data) {
+        guard let payload = try await session.api.postJSON("/api/apps/export-zip", body: ["key": .string(key)]) else {
+            throw AppFailure(message: "应用导出响应为空", code: "invalid_response")
+        }
+        let fileName = payload.str("fileName", "app.zip")
+        guard let raw = Data(base64Encoded: payload.str("data")), !raw.isEmpty else {
+            throw AppFailure(message: "应用导出数据无效", code: "invalid_response")
+        }
+        return (fileName.isEmpty ? "app.zip" : fileName, raw)
+    }
+
+    func uninstallApp(_ session: NodeSession, key: String, purgeData: Bool) async throws -> AppSummary {
+        guard let payload = try await session.api.postJSON("/api/apps/uninstall",
+                                                           body: ["key": .string(key), "purgeData": .bool(purgeData)]) else {
+            throw AppFailure(message: "应用卸载响应为空", code: "invalid_response")
+        }
+        let summary = AppsParser.parseSummary(payload)
+        guard !summary.key.isEmpty else { throw AppFailure(message: "应用卸载响应无效", code: "invalid_response") }
+        return summary
+    }
+
     private func postSummary(_ session: NodeSession, _ path: String, key: String) async throws -> AppSummary {
         guard let payload = try await session.api.postJSON(path, body: ["key": .string(key)]) else {
             throw AppFailure(message: "应用操作响应为空", code: "invalid_response")

@@ -31,6 +31,7 @@ struct RootView: View {
     @State private var appReturnGeneration: Int64? = nil
     @State private var mismatchTarget: NotificationTarget? = nil
     @State private var didInitialRoute = false
+    @StateObject private var reveal = ThemeRevealController()
 
     init(container: AppContainer) {
         self.container = container
@@ -45,7 +46,8 @@ struct RootView: View {
 
     private var dark: Bool { PaletteResolver.isDark(mode: appearance.state.theme, system: systemScheme) }
     private var colors: XColors { XTheme.colors(dark: dark, palette: appearance.state.palette) }
-    private var fontScale: CGFloat { CGFloat(appearance.state.fontSize) / UiMetrics.chatTextSize }
+    /// Chrome follows host font size (default 13).
+    private var fontScale: CGFloat { CGFloat(appearance.state.fontSize) / 13 }
 
     private var session: SessionInfo? { nodeManager.info }
     private var appViewerOpen: Bool { apps.viewerState.isOpen }
@@ -62,7 +64,9 @@ struct RootView: View {
         }
         .environment(\.xColors, colors)
         .environment(\.xFontScale, fontScale)
+        .environment(\.xChatFontScale, CGFloat(appearance.state.chatFontSize) / 15)
         .environment(\.xLocale, appearance.state.locale)
+        .environment(\.font, XTheme.chromeFont(13 * fontScale))
         .environment(\.xAppLogos, container.appLogoLoader)
         .preferredColorScheme(appearance.state.theme == .system ? nil : (dark ? .dark : .light))
         .onChange(of: scenePhase) { _, phase in
@@ -211,7 +215,7 @@ struct RootView: View {
     private func chatRoot(_ session: SessionInfo) -> some View {
         ChatScreen(
             chat: chat, appearance: appearance, settings: settings, apps: apps, connections: connections,
-            session: session, drawerOpen: $drawerOpen,
+            session: session, taskRepository: container.taskRepository, drawerOpen: $drawerOpen,
             onOpenConnection: { connectPanelOpen = true },
             onOpenSettings: { settingsOpen = true },
             onOpenApps: { launchpadOpen = true; appReturnTarget = "chat"; appReturnGeneration = nil },
@@ -259,13 +263,13 @@ struct RootView: View {
                 if settingsOpen {
                     FullScreenOverlay(colors: colors) {
                         SettingsScreen(connections: connections, appearance: appearance, settings: settings,
-                                       pushManager: push, session: session, onClose: { settingsOpen = false })
+                                       pushManager: push, session: session, reveal: reveal, onClose: { settingsOpen = false })
                     }
                 }
                 if let id = taskId {
                     FullScreenOverlay(colors: colors) {
                         TaskDetailScreen(repository: container.taskRepository, chat: chat, nodeManager: nodeManager,
-                                         settings: settings, taskId: id,
+                                         store: container.store, settings: settings, taskId: id,
                                          onBack: { taskId = nil },
                                          onOpenPreview: { path, name, mime in
                             openNodePreview(path: path, name: name, mime: mime)
@@ -295,6 +299,32 @@ struct RootView: View {
                 ImageLightboxView(item: lightbox) {
                     self.lightbox = nil
                 }
+            }
+            if let snapshot = reveal.snapshot {
+                GeometryReader { geo in
+                    let maxR = hypot(max(reveal.origin.x, geo.size.width - reveal.origin.x),
+                                     max(reveal.origin.y, geo.size.height - reveal.origin.y))
+                    let radius = maxR * reveal.progress
+                    Image(uiImage: snapshot)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                        .mask(
+                            ZStack {
+                                Rectangle().fill(Color.black)
+                                Circle()
+                                    .frame(width: radius * 2, height: radius * 2)
+                                    .position(x: reveal.origin.x, y: reveal.origin.y)
+                                    .blendMode(.destinationOut)
+                            }
+                            .compositingGroup()
+                        )
+                        .ignoresSafeArea()
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }

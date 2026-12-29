@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 // MARK: - 3 Models
@@ -956,6 +957,8 @@ struct SkillsSettingsPage: View {
     @State private var skills: [JSONValue] = []
     @State private var diagnostics: [JSONValue] = []
     @State private var newName = ""
+    @State private var showImportZip = false
+    @State private var showImportMarkdown = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
@@ -968,6 +971,12 @@ struct SkillsSettingsPage: View {
             } else {
                 Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                HStack(spacing: 8) {
+                    XButton(text: "导入 ZIP", kind: .secondary, enabled: !busy) { showImportZip = true }
+                    XButton(text: "导入 Markdown", kind: .secondary, enabled: !busy) { showImportMarkdown = true }
+                }
+                Text("不会在节点上打开技能目录；需要改文件请到桌面客户端。")
+                    .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
                 HStack(spacing: 8) {
                     XTextField(placeholder: "新工作区技能名称", text: $newName)
                     XButton(text: "创建", kind: .primary, enabled: !busy && !newName.trimmingCharacters(in: .whitespaces).isEmpty) {
@@ -1028,6 +1037,39 @@ struct SkillsSettingsPage: View {
             }
         }
         .task { await load() }
+        .fileImporter(isPresented: $showImportZip, allowedContentTypes: [.zip, .data], allowsMultipleSelection: false) { result in
+            importPicked(result, markdown: false)
+        }
+        .fileImporter(isPresented: $showImportMarkdown, allowedContentTypes: [.plainText, .text], allowsMultipleSelection: false) { result in
+            importPicked(result, markdown: true)
+        }
+    }
+
+    private func importPicked(_ result: Result<[URL], Error>, markdown: Bool) {
+        switch result {
+        case .failure(let error):
+            self.error = friendlyError(error)
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            busy = true
+            Task {
+                defer { busy = false }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let name = url.lastPathComponent
+                    if markdown {
+                        let text = String(data: data, encoding: .utf8) ?? ""
+                        _ = try await settings.importSkillMarkdown(text, fileName: name)
+                    } else {
+                        _ = try await settings.importSkillZip(data: data, fileName: name)
+                    }
+                    notice = "已导入 \(name)"
+                    await load()
+                } catch { self.error = friendlyError(error) }
+            }
+        }
     }
 
     private func load() async {
@@ -1381,7 +1423,7 @@ struct AboutSettingsPage: View {
                     SettingsInfoLine(label: "应用包名", value: Bundle.main.bundleIdentifier ?? "com.xgrass.chat.ios")
                     SettingsInfoLine(label: "构建类型", value: AppConfig.isDebug ? "Debug" : "Release")
                     SettingsInfoLine(label: "Server 地址", value: connections.effectiveServerURL)
-                    SettingsInfoLine(label: "外观", value: "\(appearance.state.theme.label) · \(appearance.state.fontSize)")
+                    SettingsInfoLine(label: "外观", value: "\(appearance.state.palette.labelZh) · \(appearance.state.theme.label) · 界面 \(appearance.state.fontSize) · 聊天 \(appearance.state.chatFontSize)")
                     SettingsInfoLine(label: "推送提供方", value: pushManager.registeredProvider)
                 }
             }

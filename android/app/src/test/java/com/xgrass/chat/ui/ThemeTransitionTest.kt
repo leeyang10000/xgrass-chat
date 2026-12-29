@@ -76,7 +76,7 @@ class ThemeTransitionTest {
     }
 
     @Test
-    fun themeChangesRevealNewLookAndRetiredPaletteIsIgnored() {
+    fun themeAndPaletteChangesRevealNewLook() {
         val dark = decideSelection(
             committed = light,
             pending = emptyMap(),
@@ -92,13 +92,12 @@ class ThemeTransitionTest {
             committed = light,
             pending = emptyMap(),
             field = "palette",
-            value = "warm",
+            value = PaletteId.Warm.wire,
             systemDark = false,
             canAnimate = true,
         )
-        assertEquals(SelectionAction.Ignore, warm.action)
-        assertNull(warm.targetLook)
-        assertEquals(PaletteId.Neutral, warm.nextState.palette)
+        assertEquals(SelectionAction.Reveal, warm.action)
+        assertEquals(Look(dark = false, palette = PaletteId.Warm), warm.targetLook)
 
         val followDark = decideSelection(
             committed = light.copy(theme = "system"),
@@ -125,18 +124,42 @@ class ThemeTransitionTest {
         assertEquals(SelectionAction.Reveal, reverse.action)
         assertEquals(Look(dark = false, palette = PaletteId.Neutral), reverse.targetLook)
 
-        val merged = mergePendingSelection(pendingTheme, "locale", "en")
-        assertEquals(mapOf("theme" to "dark", "locale" to "en"), merged)
-        assertEquals(light.copy(theme = "dark", locale = "en"), effectiveAppearance(light, merged))
+        val merged = mergePendingSelection(
+            mergePendingSelection(emptyMap(), "theme", "dark"),
+            "palette",
+            PaletteId.Warm.wire,
+        )
+        assertEquals(mapOf("theme" to "dark", "palette" to PaletteId.Warm.wire), merged)
+        assertEquals(
+            AppearanceState(theme = "dark", palette = PaletteId.Warm),
+            effectiveAppearance(light, merged),
+        )
 
-        val duplicate = decideSelection(light, merged, "locale", "en", systemDark = false, canAnimate = true)
-        assertEquals(SelectionAction.Ignore, duplicate.action)
-        val next = decideSelection(light, merged, "locale", "zh", systemDark = false, canAnimate = true)
-        assertEquals(SelectionAction.PreferenceOnly, next.action)
-        assertNull(next.targetLook)
+        val duplicatePalette = decideSelection(
+            committed = light,
+            pending = merged,
+            field = "palette",
+            value = PaletteId.Warm.wire,
+            systemDark = false,
+            canAnimate = true,
+        )
+        assertEquals(SelectionAction.Ignore, duplicatePalette.action)
+
+        val nextPalette = decideSelection(
+            committed = light,
+            pending = merged,
+            field = "palette",
+            value = PaletteId.Forest.wire,
+            systemDark = false,
+            canAnimate = true,
+        )
+        assertEquals(SelectionAction.Reveal, nextPalette.action)
+        assertEquals(Look(dark = true, palette = PaletteId.Forest), nextPalette.targetLook)
 
         val reversedField = mergePendingSelection(merged, "theme", "light")
-        assertEquals(mapOf("theme" to "light", "locale" to "en"), reversedField)
+        assertEquals(2, reversedField.size)
+        assertEquals("light", reversedField["theme"])
+        assertEquals(PaletteId.Warm.wire, reversedField["palette"])
     }
 
     @Test

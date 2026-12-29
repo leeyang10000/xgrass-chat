@@ -826,6 +826,13 @@
   user-select: none;
 }
 
+/* Touch: keep a vertical swipe scrolling the page instead of panning the map. */
+@media (pointer: coarse) {
+  .tk-map-wrap {
+    touch-action: pan-y;
+  }
+}
+
 .tk-map-wrap[data-dragging="true"] {
   cursor: grabbing;
 }

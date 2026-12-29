@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case auth, appearance, models, search, general, browser, desktop, proxy, skills, mcp, notifications, about
+    case auth, appearance, models, search, general, browser, desktop, proxy, skills, mcp, notifications, about, opensource
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -17,6 +17,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .mcp: return "MCP"
         case .notifications: return "后台提醒"
         case .about: return "关于"
+        case .opensource: return "开源"
         }
     }
     var icon: String {
@@ -33,11 +34,12 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .mcp: return "wrench.and.screwdriver"
         case .notifications: return "bell"
         case .about: return "info.circle"
+        case .opensource: return "doc.text"
         }
     }
     var requiresNode: Bool {
         switch self {
-        case .auth, .appearance, .notifications, .about: return false
+        case .auth, .appearance, .notifications, .about, .opensource: return false
         default: return true
         }
     }
@@ -49,6 +51,7 @@ struct SettingsScreen: View {
     @ObservedObject var settings: SettingsRepository
     @ObservedObject var pushManager: PushManager
     let session: SessionInfo?
+    @ObservedObject var reveal: ThemeRevealController
     let onClose: () -> Void
 
     @State private var page: SettingsPage? = nil
@@ -83,7 +86,7 @@ struct SettingsScreen: View {
                             }
                             Spacer()
                         }
-                        .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
                     }
                     VStack(spacing: 0) {
                         ForEach(Array(SettingsPage.allCases.enumerated()), id: \.element.id) { index, item in
@@ -104,8 +107,8 @@ struct SettingsScreen: View {
                             .opacity(item.requiresNode && session == nil ? 0.55 : 1)
                         }
                     }
-                    .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 20))
-                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(c.border, lineWidth: 0.5))
+                    .background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+                    .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
                     Text(session == nil ? "鉴权、外观、后台提醒与关于可离线查看；其余设置需要连接节点。" : "这些设置保存在节点「\(session?.label ?? "")」上，会影响使用同一节点的其他客户端。")
                         .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
                 }
@@ -126,7 +129,7 @@ struct SettingsScreen: View {
             } else {
                 switch page {
                 case .auth: AuthSettingsPage(connections: connections, session: session)
-                case .appearance: AppearanceSettingsPage(appearance: appearance, settings: settings)
+                case .appearance: AppearanceSettingsPage(appearance: appearance, settings: settings, reveal: reveal)
                 case .models: ModelsSettingsPage(settings: settings)
                 case .search: SearchSettingsPage(settings: settings)
                 case .general: GeneralSettingsPage(settings: settings, appearance: appearance)
@@ -137,6 +140,7 @@ struct SettingsScreen: View {
                 case .mcp: McpSettingsPage(settings: settings)
                 case .notifications: NotificationsSettingsPage(pushManager: pushManager)
                 case .about: AboutSettingsPage(connections: connections, session: session, pushManager: pushManager, appearance: appearance)
+                case .opensource: OpensourceSettingsPage()
                 }
             }
         }
@@ -144,6 +148,35 @@ struct SettingsScreen: View {
 }
 
 // MARK: - Shared page helpers
+
+struct OpensourceSettingsPage: View {
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    private var notices: String {
+        guard let url = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "md"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "Third-party notices unavailable."
+        }
+        return text
+    }
+
+    var body: some View {
+        SettingsPageScroll {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(notices)
+                    .font(.system(size: 12 * scale))
+                    .foregroundStyle(c.text)
+                    .textSelection(.enabled)
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
+            Text("Geist 字体按 SIL OFL 1.1 分发；许可证全文与第三方声明随安装包打包。")
+                .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+        }
+    }
+}
 
 struct SettingsPageScroll<Content: View>: View {
     @ViewBuilder var content: Content
@@ -160,8 +193,8 @@ struct SettingsGroup<Content: View>: View {
     var body: some View {
         VStack(spacing: 0) { content }
             .background(c.surface)
-            .clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
-            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
+            .clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
     }
 }
 
@@ -407,54 +440,150 @@ struct CreatedKeyView: View {
 struct AppearanceSettingsPage: View {
     @ObservedObject var appearance: AppearanceController
     @ObservedObject var settings: SettingsRepository
+    @ObservedObject var reveal: ThemeRevealController
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
 
     private func persist(_ field: String, _ value: JSONValue) {
         Task { _ = try? await settings.applyAppearance([field: value]) }
     }
 
+    private func triggerReveal() {
+        reveal.capture()
+    }
+
     var body: some View {
         SettingsPageScroll {
-            XBanner(text: "外观仅保存在本机，换节点不变。", kind: .info)
+            XBanner(text: "外观保存在本机，并同步到当前节点，内置应用会跟随主题、配色与字号。", kind: .info)
             XSelectRow(label: "主题", options: [("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
                        value: appearance.state.theme.rawValue) { next in
-                appearance.setTheme(ThemeMode(rawValue: next) ?? AppearanceDefaults.theme)
+                triggerReveal()
+                let theme = ThemeMode(rawValue: next) ?? AppearanceDefaults.theme
+                appearance.setTheme(theme)
+                persist("theme", .string(theme.rawValue))
             }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("配色").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 10)], spacing: 10) {
+                    ForEach(PaletteId.allCases, id: \.self) { palette in
+                        let selected = appearance.state.palette == palette
+                        let light = XTheme.colors(dark: false, palette: palette)
+                        let dark = XTheme.colors(dark: true, palette: palette)
+                        Button {
+                            guard !selected else { return }
+                            triggerReveal()
+                            appearance.setPalette(palette)
+                            persist("palette", .string(palette.rawValue))
+                        } label: {
+                            VStack(spacing: 6) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: UiRadius.xs)
+                                        .fill(light.bg)
+                                        .frame(width: 26, height: 26)
+                                        .overlay(RoundedRectangle(cornerRadius: UiRadius.xs).fill(light.blue.opacity(0.85)).padding(6))
+                                        .overlay(RoundedRectangle(cornerRadius: UiRadius.xs).stroke(c.border, lineWidth: 0.5))
+                                    RoundedRectangle(cornerRadius: UiRadius.xs)
+                                        .fill(dark.bg)
+                                        .frame(width: 26, height: 26)
+                                        .overlay(RoundedRectangle(cornerRadius: UiRadius.xs).fill(dark.blue.opacity(0.85)).padding(6))
+                                        .overlay(RoundedRectangle(cornerRadius: UiRadius.xs).stroke(c.border, lineWidth: 0.5))
+                                        .offset(x: 8, y: 4)
+                                }
+                                .frame(width: 44, height: 36)
+                                Text(locale == "en" ? palette.labelEn : palette.labelZh)
+                                    .font(.system(size: 12 * scale, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? c.blue : c.secondary)
+                            }
+                            .padding(.vertical, 8).frame(maxWidth: .infinity)
+                            .background(selected ? c.blueSoft : c.bgSoft)
+                            .clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+                            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
+                        }.buttonStyle(.plain)
+                          .accessibilityLabel(locale == "en" ? palette.labelEn : palette.labelZh)
+                          .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
 
             XSelectRow(label: "语言", options: [("zh", "中文"), ("en", "English")], value: appearance.state.locale) { next in
                 appearance.setLocale(next)
+                persist("locale", .string(next))
             }
             HStack(spacing: 12) {
-                Text("字号").font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text)
+                Text("界面字号").font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text)
                 Spacer()
-                Button { appearance.setFontSize(appearance.state.fontSize - 1) } label: {
+                Button {
+                    let next = appearance.state.fontSize - 1
+                    appearance.setFontSize(next)
+                    persist("fontSize", .number(Double(appearance.state.fontSize)))
+                } label: {
                     Image(systemName: "minus").frame(width: 44, height: 44).background(c.bgSoft).clipShape(Circle())
                 }.buttonStyle(.plain).disabled(appearance.state.fontSize <= 12)
+                    .accessibilityLabel("减小界面字号")
                 Text("\(appearance.state.fontSize)").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text).frame(minWidth: 28)
-                Button { appearance.setFontSize(appearance.state.fontSize + 1) } label: {
+                Button {
+                    let next = appearance.state.fontSize + 1
+                    appearance.setFontSize(next)
+                    persist("fontSize", .number(Double(appearance.state.fontSize)))
+                } label: {
                     Image(systemName: "plus").frame(width: 44, height: 44).background(c.bgSoft).clipShape(Circle())
                 }.buttonStyle(.plain).disabled(appearance.state.fontSize >= 20)
+                    .accessibilityLabel("增大界面字号")
             }
-            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
-            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
+            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("聊天字号").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
+                HStack(spacing: 8) {
+                    ForEach(AppearanceDefaults.chatFontSizes, id: \.self) { size in
+                        let selected = appearance.state.chatFontSize == size
+                        Button {
+                            guard !selected else { return }
+                            appearance.setChatFontSize(size)
+                        } label: {
+                            Text("\(size)")
+                                .font(.system(size: 14 * scale, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? c.blue : c.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(selected ? c.blueSoft : c.bgSoft)
+                                .clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+                                .overlay(RoundedRectangle(cornerRadius: UiRadius.group)
+                                    .stroke(selected ? c.blueBorder : c.border, lineWidth: 0.5))
+                        }.buttonStyle(.plain)
+                            .accessibilityLabel("聊天字号 \(size)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            .padding(12).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("预览").font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
                 HStack {
                     Spacer()
-                    Text("示例消息随设置实时预览").font(.system(size: UiMetrics.chatTextSize * scale)).foregroundStyle(c.text)
-                        .padding(.horizontal, 16).padding(.vertical, 9)
-                        .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius))
+                    Text("示例消息随设置实时预览")
+                        .font(.system(size: CGFloat(appearance.state.chatFontSize)))
+                        .foregroundStyle(c.text)
+                        .padding(.horizontal, 15).padding(.vertical, 11)
+                        .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: UiRadius.bubble))
                 }
                 Text("Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。")
-                    .font(.system(size: UiMetrics.chatTextSize * scale)).foregroundStyle(c.text)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .font(.system(size: CGFloat(appearance.state.chatFontSize)))
+                    .foregroundStyle(c.text)
+                    .padding(.horizontal, 15).padding(.vertical, 11)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(c.surfaceStrong)
-                    .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: UiRadius.bubble, style: .continuous))
             }
-            .padding(14).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.lg))
-            .overlay(RoundedRectangle(cornerRadius: UiRadius.lg).stroke(c.border, lineWidth: 0.5))
+            .padding(14).background(c.surface).clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+            .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.border, lineWidth: 0.5))
+            Text("界面字号控制顶部栏、设置与内置应用（12–20）。聊天字号只影响对话正文（12–18，默认 15）。")
+                .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
         }
     }
 }

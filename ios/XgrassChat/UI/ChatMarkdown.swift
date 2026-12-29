@@ -148,7 +148,7 @@ struct ChatMarkdownView: View {
     var compact: Bool = false
     var onPreviewFence: ((String, String) -> Void)? = nil
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
 
     private var bodySize: CGFloat { (compact ? 13 : UiMetrics.chatTextSize) * scale }
     private var bodyColor: Color { compact ? c.secondary : c.text }
@@ -270,7 +270,7 @@ struct CollapsibleMarkdownView: View {
     var onPreviewFence: ((String, String) -> Void)? = nil
     @State private var collapsed: Bool
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     init(text: String, defaultCollapseCode: Bool = true, compact: Bool = false,
@@ -341,7 +341,7 @@ struct CodeBlockView: View {
     @State private var collapsed: Bool
     @State private var copied = false
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.xChatFontScale) private var scale
 
     init(lang: String, code: String, defaultCollapsed: Bool, onPreview: ((String, String) -> Void)?) {
         self.lang = lang

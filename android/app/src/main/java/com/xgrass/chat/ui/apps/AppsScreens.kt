@@ -58,6 +58,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreHoriz
@@ -88,6 +91,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -99,6 +103,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewFeature
 import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.AppExportZip
 import com.xgrass.chat.data.AppSummary
 import com.xgrass.chat.data.AppUrlPolicy
 import com.xgrass.chat.data.AppViewerState
@@ -114,7 +119,10 @@ import com.xgrass.chat.ui.XType
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
+import com.xgrass.chat.ui.components.XDialogActionButton
+import com.xgrass.chat.ui.components.XDialogShell
 import com.xgrass.chat.ui.components.XInlineIconButton
+import com.xgrass.chat.ui.components.showAppToast
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -244,6 +252,36 @@ fun AppsLaunchpadScreen(
     var category by rememberSaveable(session?.generation) { mutableStateOf("") }
     var detailKey by rememberSaveable(session?.generation) { mutableStateOf<String?>(null) }
     var diagnosticsOpen by rememberSaveable(session?.generation) { mutableStateOf(true) }
+    val context = LocalContext.current
+    var pendingExport by remember { mutableStateOf<AppExportZip?>(null) }
+    val createZip = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val export = pendingExport
+        pendingExport = null
+        if (uri != null && export != null) {
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { it.write(export.bytes) }
+                    ?: error("no output stream")
+            }.isSuccess
+            showAppToast(context, if (ok) L("已导出 ${export.fileName}", "Exported ${export.fileName}")
+            else L("导出文件写入失败", "Failed to save exported file"))
+        }
+    }
+    val openZip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val bytes = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null) {
+                showAppToast(context, L("读取压缩包失败", "Failed to read zip"))
+            } else {
+                val name = uri.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "app.zip" }
+                controller.installZip(bytes, name)
+            }
+        }
+    }
+    LaunchedEffect(pendingExport) {
+        pendingExport?.let { export -> createZip.launch(export.fileName) }
+    }
 
     BackHandler { onClose() }
     LaunchedEffect(session?.generation) {
@@ -289,6 +327,8 @@ fun AppsLaunchpadScreen(
             onDismiss = { detailKey = null },
             onOpen = { detailKey = null; onOpenApp(detail.key) },
             onToggle = { controller.toggleApp(detail.key) },
+            onExport = { controller.exportZip(detail.key) { result -> result.getOrNull()?.let { pendingExport = it } } },
+            onUninstall = { purge -> detailKey = null; controller.uninstallApp(detail.key, purge) },
         )
     }
     Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
@@ -297,6 +337,13 @@ fun AppsLaunchpadScreen(
             subtitle = L("${list.apps.size} 个应用", if (list.apps.size == 1) "1 app" else "${list.apps.size} apps"),
             onBack = onClose,
             actions = {
+                XInlineIconButton(
+                    icon = Icons.Outlined.FileUpload,
+                    contentDescription = L("导入应用压缩包", "Import app zip"),
+                    onClick = { openZip.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                    enabled = session != null && !busy,
+                    tint = c.secondary,
+                )
                 XInlineIconButton(
                     icon = Icons.Outlined.Refresh,
                     contentDescription = L("刷新列表", "Refresh apps"),
@@ -515,10 +562,37 @@ private fun AppDetailSheet(
     onDismiss: () -> Unit,
     onOpen: () -> Unit,
     onToggle: () -> Unit,
+    onExport: () -> Unit,
+    onUninstall: (Boolean) -> Unit,
 ) {
     val c = LocalXColors.current
     val locale = LocalAppLocale.current
     val zh = locale != "en"
+    var confirmUninstall by remember { mutableStateOf(false) }
+    if (confirmUninstall) {
+        XDialogShell(
+            title = if (zh) "卸载应用" else "Uninstall app",
+            onDismiss = { confirmUninstall = false },
+            actions = {
+                XDialogActionButton(text = if (zh) "取消" else "Cancel", onClick = { confirmUninstall = false })
+                XDialogActionButton(text = if (zh) "保留数据卸载" else "Uninstall, keep data", primary = false, onClick = {
+                    confirmUninstall = false
+                    onUninstall(false)
+                })
+                XDialogActionButton(text = if (zh) "连同数据卸载" else "Uninstall and delete data", danger = true, onClick = {
+                    confirmUninstall = false
+                    onUninstall(true)
+                })
+            },
+        ) {
+            Text(
+                if (zh) "卸载会移除节点上的应用文件；选择「连同数据卸载」还会永久删除该应用数据，且无法恢复。"
+                else "Uninstalling removes the app files on the node. “Delete data” also permanently removes the app's data.",
+                color = c.secondary,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = c.bg, contentColor = c.text) {
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -545,6 +619,29 @@ private fun AppDetailSheet(
                 XButton(if (zh) "打开" else "Open", onOpen, enabled = enabled)
                 XButton(app.toggleLabel(zh), onToggle, primary = false, danger = app.isRunning, enabled = enabled)
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = c.blue, strokeWidth = 2.dp)
+            }
+            if (!app.builtin) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    XButton(
+                        if (zh) "导出 zip" else "Export zip",
+                        onClick = onExport,
+                        primary = false,
+                        enabled = enabled,
+                    )
+                    XButton(
+                        if (zh) "卸载" else "Uninstall",
+                        onClick = { confirmUninstall = true },
+                        primary = false,
+                        danger = true,
+                        enabled = enabled,
+                    )
+                }
+            } else {
+                Text(
+                    if (zh) "内置应用不可卸载。" else "Built-in apps cannot be uninstalled.",
+                    color = c.tertiary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
     }

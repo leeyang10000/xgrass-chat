@@ -2,7 +2,11 @@ package com.xgrass.chat.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -91,6 +95,7 @@ internal fun rowKind(entry: ChatEntry): TimelineRowKind = when (entry) {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 fun ChatTimeline(
     entries: List<ChatEntry>,
     chat: ChatState,
@@ -98,6 +103,7 @@ fun ChatTimeline(
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenApp: (String) -> Unit = {},
+    onQuote: (String) -> Unit = {},
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     LazyColumn(
@@ -114,7 +120,7 @@ fun ChatTimeline(
                         .padding(top = gap).padding(horizontal = UiMetrics.readingGutter.dp),
                 ) {
                     when (entry) {
-                        is UserEntry -> UserMessage(entry, onOpenPreview)
+                        is UserEntry -> UserMessage(entry, onOpenPreview, onQuote)
                         is ReminderEntry -> ReminderCard(entry.schedule, entry.occurrenceAt, entry.prompt, chatStyle = true)
                         is CompactEntry -> CompactSummary(entry)
                         is JobEntry -> JobMessage(entry)
@@ -125,6 +131,7 @@ fun ChatTimeline(
                             onOpenTask = onOpenTask,
                             onOpenPreview = onOpenPreview,
                             onOpenApp = onOpenApp,
+                            onQuote = onQuote,
                         )
                     }
                 }
@@ -134,7 +141,8 @@ fun ChatTimeline(
 }
 
 @Composable
-private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Unit, onQuote: (String) -> Unit) {
     val c = LocalXColors.current
     val scale = chatFontScale()
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopEnd) {
@@ -150,8 +158,11 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
             }
             if (entry.text.isNotBlank()) {
                 val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
+                var menu by remember { mutableStateOf(false) }
                 Column(
-                    Modifier.background(c.bubble, shape).padding(horizontal = UiMetrics.userBubblePaddingH.dp, vertical = UiMetrics.userBubblePaddingV.dp),
+                    Modifier.background(c.bubble, shape)
+                        .combinedClickable(onClick = {}, onLongClick = { menu = true })
+                        .padding(horizontal = UiMetrics.userBubblePaddingH.dp, vertical = UiMetrics.userBubblePaddingV.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (entry.plan) {
@@ -162,6 +173,12 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
                         }
                     }
                     SelectionContainer { Text(entry.text, color = c.text, style = XType.chatBody(scale)) }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (LocalAppLocale.current == "en") "Quote" else "引用") },
+                            onClick = { menu = false; onQuote(entry.text) },
+                        )
+                    }
                 }
             }
         }
@@ -209,6 +226,7 @@ private fun JobMessage(entry: JobEntry) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantMessage(
     entry: AssistantEntry,
@@ -217,6 +235,7 @@ private fun AssistantMessage(
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
+    onQuote: (String) -> Unit = {},
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -230,7 +249,16 @@ private fun AssistantMessage(
             }
         }
         if (entry.text.isNotBlank() && entry.taskReports.isEmpty()) {
-            AssistantMarkdownBubble(entry.text, messageKey = entry.id)
+            var menu by remember { mutableStateOf(false) }
+            Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
+                AssistantMarkdownBubble(entry.text, messageKey = entry.id)
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (en) "Quote" else "引用") },
+                        onClick = { menu = false; onQuote(entry.text) },
+                    )
+                }
+            }
         }
         entry.error?.let { ErrorBanner(it) }
         for (card in entry.planCards) {
@@ -243,6 +271,7 @@ private fun AssistantMessage(
         }
         for (card in entry.taskCards) TaskCardView(card, onOpenTask)
         for (report in entry.taskReports) key(report.taskId) { TaskReportCardView(report, onOpenTask) }
+        for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
         if (entry.presented.isNotEmpty()) {
             PresentedFiles(entry.presented, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
         }

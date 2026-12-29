@@ -151,6 +151,7 @@ enum ChatEntry: Equatable, Sendable {
         }
     }
     var isUser: Bool { if case .user = self { return true }; return false }
+    var user: UserEntry? { if case .user(let e) = self { return e }; return nil }
     var assistant: AssistantEntry? { if case .assistant(let e) = self { return e }; return nil }
 }
 
@@ -175,6 +176,8 @@ struct ChatState: Equatable, Sendable {
     var historyError: String? = nil
     var draft: String = ""
     var draftAttachments: [PendingAttachment] = []
+    var draftMentions: [WorkspaceEntry] = []
+    var draftQuotes: [String] = []
     var submitting: Bool = false
     var submitError: String? = nil
     var notice: String? = nil
@@ -405,6 +408,8 @@ enum ChatReducer {
         var next = fresh
         next.draft = preserved.draft
         next.draftAttachments = preserved.draftAttachments
+        next.draftMentions = preserved.draftMentions
+        next.draftQuotes = preserved.draftQuotes
         next.submitting = preserved.submitting
         next.submitError = preserved.submitError
         next.queued = preserved.queued

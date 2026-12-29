@@ -5,6 +5,8 @@ package com.xgrass.chat.data
  * [NodeSession] (origin, key, relay access and generation) and never re-reads
  * the current session from async callbacks.
  */
+data class AppExportZip(val fileName: String, val bytes: ByteArray)
+
 interface AppsDataSource {
     suspend fun listApps(session: NodeSession): AppListPayload
     suspend fun startApp(session: NodeSession, key: String): AppSummary
@@ -16,6 +18,9 @@ interface AppsDataSource {
         record: AppOpenRecord,
         expectedKey: String? = null,
     ): AppLaunchExchange
+    suspend fun installZip(session: NodeSession, bytes: ByteArray, taskId: Long? = null): AppSummary
+    suspend fun exportZip(session: NodeSession, key: String): AppExportZip
+    suspend fun uninstallApp(session: NodeSession, key: String, purgeData: Boolean): AppSummary
 }
 
 class AppsRepository(
@@ -36,6 +41,42 @@ class AppsRepository(
 
     override suspend fun closeApp(session: NodeSession, key: String) {
         session.api.postJson("/api/apps/close", Json.obj("key" to key))
+    }
+
+    override suspend fun installZip(session: NodeSession, bytes: ByteArray, taskId: Long?): AppSummary {
+        MAX_APP_ZIP_UPLOAD_BYTES.let { limit ->
+            if (bytes.size > limit) {
+                throw AppFailure("应用压缩包超过 48 MB 上限（中继 64 MB base64 限制）", "zip_too_large")
+            }
+        }
+        val body = Json.obj(
+            "data" to java.util.Base64.getEncoder().encodeToString(bytes),
+        )
+        if (taskId != null && taskId > 0) body.addProperty("taskId", taskId)
+        val payload = session.api.postJson("/api/apps/install-zip", body)
+            ?: throw AppFailure("应用安装响应为空", "invalid_response")
+        return runCatching { AppsParser.parseSummary(payload) }.getOrNull()
+            ?: throw AppFailure("应用安装响应无效", "invalid_response")
+    }
+
+    override suspend fun exportZip(session: NodeSession, key: String): AppExportZip {
+        val payload = session.api.postJson("/api/apps/export-zip", Json.obj("key" to key))
+            ?: throw AppFailure("应用导出响应为空", "invalid_response")
+        val fileName = payload.str("fileName").ifBlank { "app.zip" }
+        val encoded = payload.str("data")
+        if (encoded.isBlank()) throw AppFailure("应用导出响应缺少文件数据", "invalid_response")
+        val bytes = runCatching { java.util.Base64.getDecoder().decode(encoded) }.getOrNull()
+            ?: throw AppFailure("应用导出数据无效", "invalid_response")
+        return AppExportZip(fileName, bytes)
+    }
+
+    override suspend fun uninstallApp(session: NodeSession, key: String, purgeData: Boolean): AppSummary {
+        val payload = session.api.postJson(
+            "/api/apps/uninstall",
+            Json.obj("key" to key, "purgeData" to purgeData),
+        ) ?: throw AppFailure("应用卸载响应为空", "invalid_response")
+        return runCatching { AppsParser.parseSummary(payload) }.getOrNull()
+            ?: throw AppFailure("应用卸载响应无效", "invalid_response")
     }
 
     private suspend fun postSummary(session: NodeSession, path: String, key: String): AppSummary {
@@ -146,5 +187,7 @@ class AppsRepository(
 
     companion object {
         const val DEFAULT_RELAY_WEB_ORIGIN = "https://chat.example.com"
+        /** Relay/host body limit is 64 MB; base64 grows 33%, so raw zips stay under 48 MB. */
+        const val MAX_APP_ZIP_UPLOAD_BYTES = 48 * 1024 * 1024
     }
 }

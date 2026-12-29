@@ -15,6 +15,33 @@ struct TurnFooterTarget: Equatable, Sendable {
     let timestamp: Int64
 }
 
+struct TurnJumpItem: Equatable, Identifiable, Sendable {
+    let id: String
+    let index: Int
+    let preview: String
+}
+
+enum TurnJump {
+    /// User turns as a pick list, replacing desktop TurnRail hover.
+    static func items(_ entries: [ChatEntry]) -> [TurnJumpItem] {
+        var out: [TurnJumpItem] = []
+        var n = 0
+        for entry in entries {
+            guard let user = entry.user else { continue }
+            n += 1
+            let trimmed = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview: String
+            if trimmed.isEmpty {
+                preview = user.attachments.isEmpty ? "" : "（附件）"
+            } else {
+                preview = String(trimmed.prefix(80))
+            }
+            out.append(TurnJumpItem(id: user.id, index: n, preview: preview))
+        }
+        return out
+    }
+}
+
 enum TurnActions {
     /// Copy payload matching Tauri `AssistantView` `copyText`: reply, then each
     /// task-report title+summary, then the worker summary.

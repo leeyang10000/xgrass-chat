@@ -4,6 +4,8 @@ import com.google.gson.JsonObject
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.ChatState
+import com.xgrass.chat.domain.ComposerCommands
+import com.xgrass.chat.domain.ComposerDraftSnapshot
 import com.xgrass.chat.domain.QueuedMessage
 import com.xgrass.chat.domain.UserEntry
 import kotlinx.coroutines.Job
@@ -39,6 +41,7 @@ class ChatController(
     private var refreshJob: Job? = null
     /** Cursor currently being fetched; the same cursor allows only one request. */
     private var olderCursorInFlight: Int? = null
+    private var savedDraftRaw = ""
 
     /** (kind, harnessId, eventId) for local notification fan-out. */
     var onNotification: ((String, String, String) -> Unit)? = null
@@ -49,6 +52,32 @@ class ChatController(
     private fun publish(next: ChatState) {
         state = next
         _state.value = next
+        persistDraftIfNeeded(next)
+    }
+
+    /** Per-node composer draft (text, mentions, quotes). */
+    private fun persistDraftIfNeeded(next: ChatState) {
+        val session = nodeManager.current() ?: return
+        if (session.generation != activeGeneration || next.streamGeneration != activeGeneration) return
+        val snapshot = ComposerDraftSnapshot(next.draft, next.draftMentions, next.draftQuotes)
+        val raw = if (snapshot.isEmpty) "" else Json.obj(
+            "text" to snapshot.text,
+            "mentions" to snapshot.mentions.map { Json.obj("path" to it.path, "kind" to it.kind) },
+            "quotes" to snapshot.quotes,
+        ).toString()
+        if (raw == savedDraftRaw) return
+        savedDraftRaw = raw
+        store.setPref(ComposerCommands.chatComposerDraftKey(session.harnessId), raw)
+    }
+
+    private fun decodeDraft(raw: String): ComposerDraftSnapshot {
+        if (raw.isBlank()) return ComposerDraftSnapshot()
+        val obj = Json.parseObject(raw) ?: return ComposerDraftSnapshot()
+        val mentions = obj.arr("mentions").objects().mapNotNull { entry ->
+            val path = entry.str("path")
+            if (path.isBlank()) null else WorkspaceEntry(path, if (entry.str("kind", "file") == "dir") "dir" else "file")
+        }
+        return ComposerDraftSnapshot(obj.str("text"), mentions, obj.strList("quotes"))
     }
 
     /** Called by NodeSessionManager whenever generation changes (switch/disconnect/auth loss). */
@@ -61,7 +90,18 @@ class ChatController(
             olderCursorInFlight = null
             refreshJob = null
             streamJob = null
-            publish(ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting"))
+            var fresh = ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting")
+            val session = nodeManager.current()
+            if (session != null && session.generation == generation) {
+                val key = ComposerCommands.chatComposerDraftKey(session.harnessId)
+                val raw = store.getPref(key)
+                savedDraftRaw = raw
+                val draft = decodeDraft(raw)
+                fresh = fresh.copy(draft = draft.text, draftMentions = draft.mentions, draftQuotes = draft.quotes)
+            } else {
+                savedDraftRaw = ""
+            }
+            publish(fresh)
         }
         val session = nodeManager.current()
         if (session != null && session.generation == generation) synchronized(lock) {
@@ -254,39 +294,169 @@ class ChatController(
 
     fun removeQueued(id: String) = updateState { s -> s.copy(queued = s.queued.filterNot { it.id == id }) }
 
+    fun updateQueued(id: String, text: String) = updateState { s ->
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) s.copy(queued = s.queued.filterNot { it.id == id })
+        else s.copy(queued = s.queued.map { if (it.id == id) it.copy(text = trimmed) else it })
+    }
+
+    /** Send one queued message immediately: stop the live turn, then launch it. */
+    fun sendQueuedNow(id: String) {
+        val session = nodeManager.current() ?: return
+        val item = synchronized(lock) {
+            val found = state.queued.firstOrNull { it.id == id } ?: return
+            publish(state.copy(queued = state.queued.filterNot { it.id == id }))
+            found
+        }
+        session.scope.launch {
+            if (stateFlow.value.busy) runCatching { session.api.postJson("/api/abort", JsonObject()) }
+            sendInternal(session, item.text, item.attachments, item.mentions, false, item.plan, steer = false)
+        }
+    }
+
+    fun addMention(entry: WorkspaceEntry) = updateState { s ->
+        s.copy(draftMentions = s.draftMentions.filterNot { it.path == entry.path && it.kind == entry.kind } + entry)
+    }
+
+    fun removeMention(entry: WorkspaceEntry) = updateState { s ->
+        s.copy(draftMentions = s.draftMentions.filterNot { it.path == entry.path && it.kind == entry.kind })
+    }
+
+    fun addQuote(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        updateState { it.copy(draftQuotes = it.draftQuotes + trimmed) }
+    }
+
+    fun removeQuote(index: Int) = updateState { s ->
+        if (index !in s.draftQuotes.indices) s else s.copy(draftQuotes = s.draftQuotes.toMutableList().also { it.removeAt(index) })
+    }
+
+    suspend fun fetchWorkspaceEntries(query: String, limit: Int = 30): List<WorkspaceEntry> {
+        val session = nodeManager.current() ?: return emptyList()
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val payload = runCatching {
+            session.api.getJson("/api/workspace-entries?q=$encoded&limit=$limit")
+        }.getOrNull() ?: return emptyList()
+        return payload.arr("entries").objects().mapNotNull { entry ->
+            val path = entry.str("path")
+            if (path.isBlank()) null else WorkspaceEntry(path, if (entry.str("kind", "file") == "dir") "dir" else "file")
+        }
+    }
+
     fun clearSubmitError() = updateState { it.copy(submitError = null) }
 
     fun setNotice(text: String?) = updateState { it.copy(notice = text) }
 
     fun updateStreamStatus(status: String) = updateState { it.copy(streamStatus = status) }
 
+    private suspend fun applyModeAwait(session: NodeSession, active: Boolean) {
+        val result = runCatching { session.api.postJson("/api/mode", Json.obj("active" to active)) }.getOrNull() ?: return
+        if (!isActive(session.generation)) return
+        synchronized(lock) {
+            if (session.generation == activeGeneration) updateState {
+                if (it.streamGeneration != session.generation) it else it.copy(
+                    planModeActive = result.bool("active", active),
+                    planModePending = result.bool("pending", false),
+                )
+            }
+        }
+    }
+
     fun sendCurrentDraft(now: Boolean = false): Boolean {
         val session = nodeManager.current() ?: return false
         val busySendNow = store.getPref(KEY_BUSY_SEND, AppearanceDefaults.BUSY_SEND) == "now"
-        val prepared = synchronized(lock) {
+        var runCompact = false
+        var afterLock: (() -> Unit)? = null
+        val handled = synchronized(lock) {
             if (session.generation != activeGeneration || state.submitting) return false
-            val text = state.draft.trim()
+            val raw = state.draft
+            val compact = ComposerCommands.parseCompactCommand(raw)
+            if (compact != null) {
+                publish(state.copy(
+                    draft = "",
+                    draftMentions = emptyList(),
+                    draftQuotes = emptyList(),
+                    submitError = null,
+                    notice = if (compact.usage) "压缩命令不接受参数" else state.notice,
+                ))
+                if (!compact.usage) runCompact = true
+                return true
+            }
+            val command = ComposerCommands.parseModeCommand(raw)
+            if (command != null) {
+                val files = state.draftAttachments
+                val mentions = state.draftMentions
+                val quotes = state.draftQuotes
+                val busy = state.busy
+                val wasPlan = state.planModeActive
+                publish(state.copy(
+                    draft = "",
+                    draftMentions = emptyList(),
+                    draftQuotes = emptyList(),
+                    draftAttachments = emptyList(),
+                    submitError = null,
+                ))
+                val body = command.text.trim()
+                if (body.isEmpty()) {
+                    if (wasPlan != command.active) afterLock = { setMode(command.active) }
+                    return true
+                }
+                val text = ComposerCommands.formatBodyWithQuotes(quotes, body)
+                afterLock = {
+                    session.scope.launch {
+                        if (wasPlan != command.active) applyModeAwait(session, command.active)
+                        sendInternal(session, text, files, mentions, now, command.active, steer = busy)
+                    }
+                }
+                return true
+            }
+            val body = raw.trim()
             val files = state.draftAttachments
+            val mentions = state.draftMentions
+            val quotes = state.draftQuotes
             val plan = state.planModeActive
-            if (text.isEmpty() && files.isEmpty()) return false
-            if (state.busy && !busySendNow) {
-                val queued = QueuedMessage(UUID.randomUUID().toString(), text, files, emptyList(), plan)
-                publish(state.copy(queued = state.queued + queued, draft = "", draftAttachments = emptyList(), submitError = null))
+            val text = ComposerCommands.formatBodyWithQuotes(quotes, body)
+            if (text.isEmpty() && files.isEmpty() && mentions.isEmpty()) return false
+            if (state.busy && !busySendNow && !now) {
+                val queued = QueuedMessage(UUID.randomUUID().toString(), text, files, mentions, plan)
+                publish(state.copy(
+                    queued = state.queued + queued,
+                    draft = "",
+                    draftAttachments = emptyList(),
+                    draftMentions = emptyList(),
+                    draftQuotes = emptyList(),
+                    submitError = null,
+                ))
                 return true
             }
             val steer = state.busy
-            publish(state.copy(draft = "", draftAttachments = emptyList(), submitting = true, submitError = null))
-            SendPrepared(text, files, plan, steer)
+            val shouldNow = now || (state.busy && busySendNow)
+            publish(state.copy(
+                draft = "",
+                draftAttachments = emptyList(),
+                draftMentions = emptyList(),
+                draftQuotes = emptyList(),
+                submitting = true,
+                submitError = null,
+            ))
+            afterLock = {
+                session.scope.launch {
+                    sendInternal(session, text, files, mentions, shouldNow, plan, steer = steer)
+                }
+            }
+            true
         }
-        session.scope.launch {
-            sendInternal(session, prepared.text, prepared.files, emptyList(), now, prepared.plan, steer = prepared.steer)
-        }
+        if (!handled) return false
+        if (runCompact) compact()
+        afterLock?.invoke()
         return true
     }
 
     private data class SendPrepared(
         val text: String,
         val files: List<PendingAttachment>,
+        val mentions: List<WorkspaceEntry>,
         val plan: Boolean,
         val steer: Boolean,
     )

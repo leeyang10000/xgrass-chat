@@ -274,6 +274,95 @@ class AppsController(
         }
     }
 
+    fun installZip(bytes: ByteArray, fileName: String) {
+        val session = nodeManager.current() ?: return
+        val generation = session.generation
+        synchronized(stateLock) {
+            if (_listState.value.busyKey != null) return
+            if (bytes.size > AppsRepository.MAX_APP_ZIP_UPLOAD_BYTES) {
+                _listState.value = _listState.value.copy(actionError = "应用压缩包超过 48 MB 上限（中继 64 MB base64 限制）")
+                return
+            }
+            _listState.value = _listState.value.copy(busyKey = "zip:install", actionError = null, notice = null)
+        }
+        scope.launch {
+            try {
+                val summary = repository.installZip(session, bytes)
+                if (!isCurrentGeneration(generation)) return@launch
+                synchronized(stateLock) {
+                    _listState.value = _listState.value.copy(
+                        busyKey = null,
+                        notice = "已安装 ${summary.name.ifBlank { fileName }}",
+                    )
+                }
+                refreshList()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!isCurrentGeneration(generation)) return@launch
+                synchronized(stateLock) {
+                    _listState.value = _listState.value.copy(
+                        busyKey = null,
+                        actionError = friendlyMessage(e),
+                    )
+                }
+            }
+        }
+    }
+
+    fun uninstallApp(key: String, purgeData: Boolean) {
+        val session = nodeManager.current() ?: return
+        val generation = session.generation
+        synchronized(stateLock) {
+            if (_listState.value.busyKey != null) return
+            _listState.value = _listState.value.copy(busyKey = key, actionError = null, notice = null)
+        }
+        scope.launch {
+            try {
+                repository.uninstallApp(session, key, purgeData)
+                if (!isCurrentGeneration(generation)) return@launch
+                synchronized(stateLock) {
+                    _listState.value = _listState.value.copy(busyKey = null, notice = "已卸载应用")
+                }
+                refreshList()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!isCurrentGeneration(generation)) return@launch
+                synchronized(stateLock) {
+                    _listState.value = _listState.value.copy(busyKey = null, actionError = friendlyMessage(e))
+                }
+            }
+        }
+    }
+
+    /** Fetch zip bytes; [onReady] runs on the controller dispatcher (Main by default). */
+    fun exportZip(key: String, onReady: (Result<AppExportZip>) -> Unit) {
+        val session = nodeManager.current() ?: return
+        val generation = session.generation
+        synchronized(stateLock) {
+            if (_listState.value.busyKey != null) return
+            _listState.value = _listState.value.copy(busyKey = key, actionError = null, notice = null)
+        }
+        scope.launch {
+            val result = try {
+                Result.success(repository.exportZip(session, key))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+            if (!isCurrentGeneration(generation)) return@launch
+            synchronized(stateLock) {
+                _listState.value = _listState.value.copy(
+                    busyKey = null,
+                    actionError = result.exceptionOrNull()?.let(::friendlyMessage),
+                )
+            }
+            if (result.isSuccess) onReady(result)
+        }
+    }
+
     fun openLibraryForTask(taskId: Int) {
         if (taskId <= 0) return
         val session = nodeManager.current() ?: return

@@ -1,7 +1,7 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "Built-in read-only Tasks: an attention-first inbox with smart groups (needs you, running, retry/interrupted, failed, done today), a time-sectioned task stream, a task inspector, filter chips and a command palette (Ctrl/Cmd+K). List, board and a local mind map centred on the selected task share the same filters. Workers can only ask the host to focus a task.",
   "i18n": {
     "zh": {

@@ -1,6 +1,8 @@
 package com.xgrass.chat.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -44,6 +46,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.HarnessApi
+import com.xgrass.chat.data.HarnessError
 import com.xgrass.chat.data.Json
 import com.xgrass.chat.data.NodeMeta
 import com.xgrass.chat.data.SessionInfo
@@ -392,6 +395,45 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
     var newName by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
 
+    fun applyMeta(hostRaw: JsonObject) {
+        meta = hostRaw
+        runCatching { container.nodeManager.updateMeta(HarnessApi.validateMeta(hostRaw)) }
+    }
+
+    val pickZip = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalArgumentException("无法读取文件")
+                container.settingsRepository.validateSkillZipSize(bytes.size)?.let { throw HarnessError(it) }
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "skills.zip"
+                val updated = container.settingsRepository.importSkillZip(bytes, name)
+                applyMeta(updated.raw)
+                showAppToast(context, "已导入 $name")
+            } catch (e: Throwable) {
+                showAppToast(context, e.message ?: "导入失败")
+            } finally { busy = false }
+        }
+    }
+    val pickMarkdown = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val text = context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    ?: throw IllegalArgumentException("无法读取文件")
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "skill.md"
+                val updated = container.settingsRepository.importSkillMarkdown(text, name)
+                applyMeta(updated.raw)
+                showAppToast(context, "已导入 $name")
+            } catch (e: Throwable) {
+                showAppToast(context, e.message ?: "导入失败")
+            } finally { busy = false }
+        }
+    }
+
     suspend fun load() {
         loading = true; loadError = null
         try {
@@ -403,11 +445,6 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
         } finally { loading = false }
     }
     LaunchedEffect(session?.generation) { load() }
-
-    fun applyMeta(hostRaw: JsonObject) {
-        meta = hostRaw
-        runCatching { container.nodeManager.updateMeta(HarnessApi.validateMeta(hostRaw)) }
-    }
 
     fun create() {
         val name = newName.trim()
@@ -458,7 +495,11 @@ internal fun SkillsPage(container: AppContainer, session: SessionInfo?, onBack: 
         }
         val diagnostics = raw.arr("skillDiagnostics").objects()
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-            Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建与切换。不会打开远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Text("技能列表来自节点 /api/meta；内置与应用提供的技能为只读，工作区技能可以创建、导入与切换。不会打开远端目录。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                XButton("导入 ZIP", onClick = { pickZip.launch("application/zip") }, enabled = !busy, primary = false, modifier = Modifier.weight(1f))
+                XButton("导入 Markdown", onClick = { pickMarkdown.launch("text/*") }, enabled = !busy, primary = false, modifier = Modifier.weight(1f))
+            }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 XTextField(
                     value = newName, onValueChange = { newName = it },

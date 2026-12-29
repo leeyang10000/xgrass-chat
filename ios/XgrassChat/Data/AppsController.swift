@@ -8,6 +8,12 @@ protocol AppViewHost: AnyObject {
     func writeCookies(contextURL: String, setCookies: [String]) async -> Bool
 }
 
+struct AppExportFile: Identifiable, Equatable {
+    let id = UUID()
+    let fileName: String
+    let data: Data
+}
+
 struct AppsListState: Equatable {
     var loading = false
     var loaded = false
@@ -34,6 +40,7 @@ enum AppViewerState: Equatable {
 final class AppsController: ObservableObject {
     @Published private(set) var listState = AppsListState()
     @Published private(set) var viewerState: AppViewerState = .closed
+    @Published var exportFile: AppExportFile?
 
     private let nodeManager: NodeSessionManager
     private let repository: AppsRepository
@@ -88,6 +95,7 @@ final class AppsController: ObservableObject {
     }
 
     func clearActionError() { listState.actionError = nil }
+    func reportActionError(_ message: String) { listState.actionError = message }
     func dismissNotice() { listState.notice = nil }
 
     func toggleApp(_ key: String) {
@@ -109,6 +117,69 @@ final class AppsController: ObservableObject {
                 self.listState.notice = running ? "已停止应用" : "已启动应用"
             } catch {
                 guard self.nodeManager.isCurrent(session.generation) else { return }
+                self.listState.busyKey = nil
+                self.listState.actionError = self.friendly(error)
+            }
+        }
+    }
+
+    func installZip(data: Data, fileName: String) {
+        guard let session = nodeManager.current, listState.busyKey == nil else { return }
+        guard data.count <= AppsRepository.maxAppZipUploadBytes else {
+            listState.actionError = "应用压缩包超过 48 MB 上限（中继 64 MB base64 限制）"
+            return
+        }
+        let generation = session.generation
+        listState.busyKey = "zip:install"
+        listState.actionError = nil
+        Task {
+            do {
+                let summary = try await repository.installZip(session, data: data)
+                guard self.nodeManager.isCurrent(generation) else { return }
+                self.listState.busyKey = nil
+                self.listState.notice = "已安装 \(summary.name.isEmpty ? fileName : summary.name)"
+                self.refreshList()
+            } catch {
+                guard self.nodeManager.isCurrent(generation) else { return }
+                self.listState.busyKey = nil
+                self.listState.actionError = self.friendly(error)
+            }
+        }
+    }
+
+    func exportZip(_ key: String) {
+        guard let session = nodeManager.current, listState.busyKey == nil else { return }
+        let generation = session.generation
+        listState.busyKey = key
+        listState.actionError = nil
+        Task {
+            do {
+                let result = try await repository.exportZip(session, key: key)
+                guard self.nodeManager.isCurrent(generation) else { return }
+                self.listState.busyKey = nil
+                self.exportFile = AppExportFile(fileName: result.fileName, data: result.data)
+            } catch {
+                guard self.nodeManager.isCurrent(generation) else { return }
+                self.listState.busyKey = nil
+                self.listState.actionError = self.friendly(error)
+            }
+        }
+    }
+
+    func uninstallApp(_ key: String, purgeData: Bool) {
+        guard let session = nodeManager.current, listState.busyKey == nil else { return }
+        let generation = session.generation
+        listState.busyKey = key
+        listState.actionError = nil
+        Task {
+            do {
+                _ = try await repository.uninstallApp(session, key: key, purgeData: purgeData)
+                guard self.nodeManager.isCurrent(generation) else { return }
+                self.listState.busyKey = nil
+                self.listState.notice = "已卸载应用"
+                self.refreshList()
+            } catch {
+                guard self.nodeManager.isCurrent(generation) else { return }
                 self.listState.busyKey = nil
                 self.listState.actionError = self.friendly(error)
             }

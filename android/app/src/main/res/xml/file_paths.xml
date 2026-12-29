@@ -2,4 +2,5 @@
 <paths>
     <files-path name="preview_files" path="preview/" />
     <cache-path name="preview_cache" path="preview/" />
+    <cache-path name="camera_cache" path="camera/" />
 </paths>

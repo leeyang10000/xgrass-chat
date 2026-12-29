@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 // MARK: - Trusted built-in bridge policy (pure, unit-testable)
@@ -92,6 +93,19 @@ enum AppWebTLS {
 
 // MARK: - Apps launchpad
 
+struct ZipDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.zip] }
+    var data: Data
+
+    init(data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
 struct AppsLaunchpadScreen: View {
     @ObservedObject var apps: AppsController
     @ObservedObject var appearance: AppearanceController
@@ -99,6 +113,10 @@ struct AppsLaunchpadScreen: View {
     @State private var query = ""
     @State private var category: String? = nil
     @State private var detailApp: AppSummary? = nil
+    @State private var showZipImporter = false
+    @State private var exportDocument: ZipDocument? = nil
+    @State private var exportName = "app.zip"
+    @State private var showZipExporter = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -120,7 +138,11 @@ struct AppsLaunchpadScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             XScreenHeader(title: "应用中心", subtitle: "\(apps.listState.apps.count) 个应用", onBack: onClose,
-                          trailing: AnyView(XIconButton(systemName: "arrow.clockwise", label: "刷新列表", action: { apps.refreshList() })))
+                          trailing: AnyView(HStack(spacing: 2) {
+                              XIconButton(systemName: "square.and.arrow.down", label: "导入应用压缩包",
+                                          action: { showZipImporter = true })
+                              XIconButton(systemName: "arrow.clockwise", label: "刷新列表", action: { apps.refreshList() })
+                          }))
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if let notice = apps.listState.notice { XBanner(text: notice, kind: .success) }
@@ -170,11 +192,37 @@ struct AppsLaunchpadScreen: View {
         }
         .background(c.bg.ignoresSafeArea())
         .onAppear { apps.refreshList() }
+        .onChange(of: apps.exportFile) { _, file in
+            guard let file else { return }
+            exportName = file.fileName
+            exportDocument = ZipDocument(data: file.data)
+            showZipExporter = true
+        }
+        .fileImporter(isPresented: $showZipImporter, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let data = try? Data(contentsOf: url)
+            if let data {
+                apps.installZip(data: data, fileName: url.lastPathComponent)
+            } else {
+                apps.reportActionError("读取压缩包失败")
+            }
+        }
+        .fileExporter(isPresented: $showZipExporter,
+                      document: exportDocument,
+                      contentType: .zip,
+                      defaultFilename: exportName) { _ in
+            exportDocument = nil
+            apps.exportFile = nil
+        }
         .sheet(item: $detailApp) { item in
             let live = apps.listState.apps.first { $0.key == item.key } ?? item
             AppDetailSheet(app: live, busy: apps.listState.busyKey == live.key,
                            onOpen: { detailApp = nil; apps.openApp(live.key) },
-                           onToggle: { apps.toggleApp(live.key) })
+                           onToggle: { apps.toggleApp(live.key) },
+                           onExport: { detailApp = nil; apps.exportZip(live.key) },
+                           onUninstall: { purge in detailApp = nil; apps.uninstallApp(live.key, purgeData: purge) })
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -429,6 +477,9 @@ struct AppDetailSheet: View {
     let busy: Bool
     let onOpen: () -> Void
     let onToggle: () -> Void
+    var onExport: () -> Void = {}
+    var onUninstall: (Bool) -> Void = { _ in }
+    @State private var confirmUninstall = false
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -479,10 +530,27 @@ struct AppDetailSheet: View {
                     if busy { ProgressView().tint(c.blue) }
                     Spacer(minLength: 0)
                 }
+                if !app.builtin {
+                    HStack(spacing: 10) {
+                        XButton(text: "导出 zip", kind: .secondary, enabled: !busy) { onExport() }
+                        XButton(text: "卸载", kind: .danger, enabled: !busy) { confirmUninstall = true }
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    Text("内置应用不可卸载。")
+                        .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
+                }
             }
             .padding(20)
         }
         .background(c.bg.ignoresSafeArea())
+        .confirmationDialog("卸载应用", isPresented: $confirmUninstall, titleVisibility: .visible) {
+            Button("保留数据卸载") { onUninstall(false) }
+            Button("连同数据卸载", role: .destructive) { onUninstall(true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("卸载会移除节点上的应用文件；「连同数据卸载」还会永久删除该应用数据，且无法恢复。")
+        }
     }
 
     @ViewBuilder

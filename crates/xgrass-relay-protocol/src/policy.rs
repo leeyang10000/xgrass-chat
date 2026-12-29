@@ -212,6 +212,17 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/models/list"
         | "/api/env-status"
         | "/api/appearance"
+        | "/api/browser-profile/clear"
+        | "/api/cua/check"
+        | "/api/cua/revoke"
+        | "/api/mcp"
+        | "/api/mcp/toggle"
+        | "/api/skills"
+        | "/api/skills/import"
+        | "/api/skills/toggle"
+        | "/api/apps/install-zip"
+        | "/api/apps/export-zip"
+        | "/api/apps/uninstall"
         | "/api/keys" => Some(POST),
         "/api/workspace-entries"
         | "/api/history"
@@ -233,7 +244,11 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
             Some(POST)
         }
         _ if dynamic_api_route(path, "/api/sub-agents/", "/interrupt", false) => Some(POST),
-        _ if dynamic_api_route(path, "/api/providers/", "", false) => Some(DELETE),
+        _ if dynamic_api_route(path, "/api/providers/", "", false)
+            || dynamic_api_route(path, "/api/mcp/", "", false) =>
+        {
+            Some(DELETE)
+        }
         _ => None,
     }
 }
@@ -652,17 +667,35 @@ mod tests {
             ("POST", "/api/models/list"),
             ("POST", "/api/env-status"),
             ("POST", "/api/appearance"),
+            ("POST", "/api/browser-profile/clear"),
+            ("POST", "/api/cua/check"),
+            ("POST", "/api/cua/revoke"),
+            ("POST", "/api/mcp"),
+            ("POST", "/api/mcp/toggle"),
+            ("DELETE", "/api/mcp/my-server"),
+            ("POST", "/api/skills"),
+            ("POST", "/api/skills/import"),
+            ("POST", "/api/skills/toggle"),
+            ("POST", "/api/apps/install-zip"),
+            ("POST", "/api/apps/export-zip"),
+            ("POST", "/api/apps/uninstall"),
         ] {
             assert!(is_allowed_api_request(method, path), "{method} {path}");
         }
         for (method, path) in [
             ("GET", "/api/keys"),
+            ("GET", "/api/mcp"),
+            ("POST", "/api/mcp/my-server"),
+            ("GET", "/api/mcp/my-server"),
+            ("GET", "/api/skills"),
+            ("GET", "/api/skills/import"),
+            ("POST", "/api/apps/uninstall/extra"),
             ("POST", "/api/node/keys"),
-            ("POST", "/api/apps/install-zip"),
             ("GET", "/api/node"),
             ("GET", "/api/node/keys"),
+            ("POST", "/api/node/shutdown"),
             ("GET", "/api/cua/check"),
-            ("GET", "/api/mcp"),
+            ("POST", "/api/skills/open-dir"),
             ("GET", "/internal/caddy/ask"),
             ("GET", "/health"),
             ("GET", "/v1/keys"),
@@ -672,6 +705,40 @@ mod tests {
             ("PUT", "/api/meta"),
             ("DELETE", "/api/providers"),
             ("GET", "/api/providers/select"),
+        ] {
+            assert!(!is_allowed_api_request(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn new_remote_writes_are_allowed_only_for_their_methods() {
+        // Remote-allowed write surface used by mobile settings and Launchpad.
+        for (method, path) in [
+            ("POST", "/api/mcp"),
+            ("POST", "/api/mcp/toggle"),
+            ("DELETE", "/api/mcp/example"),
+            ("POST", "/api/skills"),
+            ("POST", "/api/skills/toggle"),
+            ("POST", "/api/skills/import"),
+            ("POST", "/api/apps/install-zip"),
+            ("POST", "/api/apps/export-zip"),
+            ("POST", "/api/apps/uninstall"),
+            ("POST", "/api/browser-profile/clear"),
+            ("POST", "/api/cua/check"),
+            ("POST", "/api/cua/revoke"),
+        ] {
+            assert!(is_allowed_api_request(method, path), "{method} {path}");
+        }
+        // Local-only management and removed desktop helpers stay unreachable.
+        for (method, path) in [
+            ("GET", "/api/node/keys"),
+            ("POST", "/api/node/keys"),
+            ("POST", "/api/node/keys/k1/reveal"),
+            ("GET", "/api/node/status"),
+            ("PATCH", "/api/node/name"),
+            ("POST", "/api/node/shutdown"),
+            ("POST", "/api/skills/open-dir"),
+            ("GET", "/api/skills/open-dir"),
         ] {
             assert!(!is_allowed_api_request(method, path), "{method} {path}");
         }

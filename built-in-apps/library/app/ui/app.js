@@ -2384,7 +2384,15 @@
   function onContentClick(event) {
     var node = event.target.closest ? event.target.closest(".opt") : null;
     if (!node) return;
-    selectItem(node.getAttribute("data-id"), {});
+    var id = node.getAttribute("data-id");
+    var coarse = window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
+    if (coarse && id) {
+      // Touch: a single tap opens the preview instead of relying on Space/double-click.
+      selectItem(id, {});
+      openQuickLook(id);
+      return;
+    }
+    selectItem(id, {});
   }
 
   function onContentDblClick(event) {

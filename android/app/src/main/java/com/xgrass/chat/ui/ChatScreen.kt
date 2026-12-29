@@ -1,6 +1,7 @@
 @file:OptIn(
     androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
     androidx.compose.foundation.ExperimentalFoundationApi::class,
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
 )
 
 package com.xgrass.chat.ui
@@ -11,6 +12,11 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import android.Manifest
+import android.content.pm.PackageManager
+import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,9 +30,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -45,6 +48,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,6 +76,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -80,6 +88,7 @@ import com.xgrass.chat.ui.components.ApprovalCardView
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
 import com.xgrass.chat.ui.components.ChatCodeBlockState
+import com.xgrass.chat.domain.turnJumpItems
 import com.xgrass.chat.ui.components.ChatTimeline
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
@@ -135,6 +144,8 @@ fun ChatScreen(
     var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
     var followBottom by remember(session?.generation) { mutableStateOf(true) }
     var showBackToBottom by remember(session?.generation) { mutableStateOf(false) }
+    var showJump by remember(session?.generation) { mutableStateOf(false) }
+    val jumpItems = remember(chat.entries) { turnJumpItems(chat.entries) }
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -279,6 +290,32 @@ fun ChatScreen(
     }
     val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), ::ingest)
     val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8), ::ingest)
+    var cameraFile by remember { mutableStateOf<File?>(null) }
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val file = cameraFile
+        cameraFile = null
+        if (ok && file != null && file.exists()) ingest(listOf(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)))
+    }
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            attachError = L("未授予相机权限", "Camera permission denied")
+            return@rememberLauncherForActivityResult
+        }
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "capture-${System.currentTimeMillis()}.jpg")
+        cameraFile = file
+        pickingFor = chat.streamGeneration
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        takePicture.launch(uri)
+    }
+    fun launchCamera() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+            // already granted: the callback still runs? RequestPermission with granted still invokes callback.
+        } else {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
     val (recording, toggleVoice) = rememberVoiceInput(
         generation = chat.streamGeneration,
         enabled = focused && chat.approvals.isEmpty() && chat.questions.isEmpty() && chat.planReviews.isEmpty(),
@@ -325,12 +362,33 @@ fun ChatScreen(
                             onOpenTask = onOpenTask,
                             onOpenPreview = onOpenPreview,
                             onOpenApp = { key -> container.appsController.openApp(key) },
+                            onQuote = { container.chatController.addQuote(it) },
                         )
                     }
-                    if (showBackToBottom) {
+                    Row(
+                        Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (jumpItems.size >= 2) {
                             Box(
-                                Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
-                                    .size(44.dp)
+                                Modifier.size(44.dp).shadow(3.dp, CircleShape, clip = false)
+                                    .background(c.surface, CircleShape)
+                                    .border(UiRadius.hairline, c.borderStrong, CircleShape)
+                                    .clickable { showJump = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Outlined.FormatListBulleted,
+                                    contentDescription = L("跳到轮次", "Jump to turn"),
+                                    tint = c.secondary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        if (showBackToBottom) {
+                            Box(
+                                Modifier.size(44.dp)
                                     .shadow(3.dp, CircleShape, clip = false)
                                     .background(c.surface, CircleShape)
                                     .border(UiRadius.hairline, c.borderStrong, CircleShape)
@@ -348,6 +406,19 @@ fun ChatScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
+                        }
+                    }
+                    if (showJump) {
+                        JumpToTurnSheet(
+                            items = jumpItems,
+                            onPick = { id ->
+                                showJump = false
+                                followBottom = false
+                                val index = chat.entries.indexOfFirst { it.id == id }
+                                if (index >= 0) scope.launch { listState.scrollToItem(index) }
+                            },
+                            onDismiss = { showJump = false },
+                        )
                     }
                 }
                 if (historyError != null) {
@@ -396,9 +467,6 @@ fun ChatScreen(
                             }, iconSize = 16.dp)
                         }
                     }
-                    if (approval == null && question == null && planReview == null && chat.queued.isNotEmpty()) {
-                        QueuePanel(chat.queued, container.chatController::removeQueued)
-                    }
                     when {
                         approval != null -> {
                             Box(Modifier.padding(horizontal = 12.dp)) {
@@ -441,32 +509,12 @@ fun ChatScreen(
                                 pickingFor = chat.streamGeneration
                                 pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             },
+                            onPickCamera = { launchCamera() },
                             onSpeech = { attachError = null; toggleVoice() },
                             onOpenPreview = onOpenPreview,
                         )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QueuePanel(
-    queued: List<com.xgrass.chat.domain.QueuedMessage>,
-    onRemove: (String) -> Unit,
-) {
-    val c = LocalXColors.current
-    val en = LocalAppLocale.current == "en"
-    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(queued, key = { it.id }) { item ->
-            Row(Modifier.background(c.surface, CircleShape).border(UiRadius.hairline, c.border, CircleShape)
-                .padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                val label = item.text.ifBlank { if (en) "Attachment" else "附件" }.take(24)
-                Text(if (en) "Queued: $label" else "排队：$label", style = XType.caption(LocalXFontScale.current),
-                    color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 240.dp))
-                XInlineIconButton(Icons.Outlined.Close, if (en) "Remove queued message" else "移除排队消息",
-                    { onRemove(item.id) }, iconSize = 14.dp)
             }
         }
     }
@@ -503,5 +551,38 @@ private fun readAttachment(context: Context, uri: Uri): Result<PendingAttachment
         } ?: throw IllegalArgumentException("无法读取文件：$name")
         val mime = context.contentResolver.getType(uri)
         PendingAttachment(name = name, bytes = bytes, mime = mime, uri = uri.toString())
+    }
+}
+
+@Composable
+private fun JumpToTurnSheet(
+    items: List<com.xgrass.chat.domain.TurnJumpItem>,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = c.surface) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+            Text(
+                if (en) "Jump to turn" else "跳到轮次",
+                color = c.text,
+                style = XType.title16(),
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            items.forEach { item ->
+                Column(
+                    Modifier.fillMaxWidth().clickable { onPick(item.id) }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text(if (en) "Turn ${item.index}" else "轮次 ${item.index}", color = c.text, fontWeight = FontWeight.SemiBold)
+                    if (item.preview.isNotBlank()) {
+                        Text(item.preview, color = c.secondary, style = XType.caption(), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
     }
 }

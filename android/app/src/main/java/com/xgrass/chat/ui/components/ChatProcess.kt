@@ -55,13 +55,14 @@ import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ToolUi
 import com.xgrass.chat.domain.formatTurnDuration
 import com.xgrass.chat.ui.LocalAppLocale
+import com.xgrass.chat.ui.LocalXChatFontScale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
 
 @Composable
-internal fun chatFontScale() = LocalXFontScale.current
+internal fun chatFontScale() = LocalXChatFontScale.current
 
 private val commands = setOf("bash", "powershell", "pwsh", "shell", "exec", "run_command", "terminal")
 private val reads = setOf("read", "read_file", "read_image")

@@ -1,6 +1,7 @@
 package com.xgrass.chat.ui
 
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -40,20 +41,29 @@ object UiSpace {
 }
 
 object UiRadius {
-    /** Inline code / badges. */
+    /** Inline code / badges (4). */
     val xs: Dp = 4.dp
 
-    /** Tags, small buttons. */
-    val sm: Dp = 8.dp
+    /** Tags, small buttons, inputs (6). */
+    val sm: Dp = 6.dp
 
-    /** Cards, forms, code blocks. */
-    val md: Dp = 10.dp
+    /** Cards, forms, code blocks, buttons (8). */
+    val md: Dp = 8.dp
 
-    /** User bubbles, approvals, settings groups. */
-    val lg: Dp = 12.dp
+    /** Lists, tabs, setting rows (10). */
+    val lg: Dp = 10.dp
 
-    /** Composer, dialogs, bottom sheet top corners. */
-    val xl: Dp = 16.dp
+    /** Sheet/dialog cards (14). */
+    val xl: Dp = 14.dp
+
+    /** Setting groups (12). */
+    val group: Dp = 12.dp
+
+    /** User bubbles and approval cards (12). */
+    val bubble: Dp = 12.dp
+
+    /** Composer card (16). */
+    val composer: Dp = 16.dp
 
     val pill: Dp = 999.dp
 
@@ -98,8 +108,8 @@ object UiMetrics {
     const val composerNoLeadingInset: Float = 18f
     const val composerInputMinHeight: Float = 48f
     const val composerKey: Float = 34f
-    const val chatTextSize: Float = 14f
-    const val chatLineRatio: Float = 20f / 13f
+    const val chatTextSize: Float = 15f
+    const val chatLineRatio: Float = 1.7f
     const val composerAttachmentHeight: Float = 64f
     const val composerMaxLinesMin: Int = 2
     const val composerMaxLinesMax: Int = 6
@@ -148,8 +158,8 @@ object UiMetrics {
         return lines.coerceIn(composerMaxLinesMin, composerMaxLinesMax)
     }
 
-    const val userBubblePaddingH: Float = 12f
-    const val userBubblePaddingV: Float = 8f
+    const val userBubblePaddingH: Float = 15f
+    const val userBubblePaddingV: Float = 11f
     const val userBubbleRadius: Float = 12f
     const val userBubbleAttachmentGap: Float = 8f
 }
@@ -157,10 +167,39 @@ object UiMetrics {
 /** Composer primary action resolved from chat state (pure, unit tested). */
 enum class ComposerAction { Stop, Voice, Send }
 
-fun composerAction(busy: Boolean, canSend: Boolean, recording: Boolean): ComposerAction = when {
-    recording || (busy && !canSend) -> ComposerAction.Stop
-    !canSend -> ComposerAction.Voice
-    else -> ComposerAction.Send
+/** Desktop seats: idle empty = mic; idle draft = send; running empty =
+ * secondary mic + stop; running draft = secondary mic + send (queue/now). */
+data class ComposerSeats(
+    val showMic: Boolean,
+    val micPrimary: Boolean,
+    val showSend: Boolean,
+    val sendIsStop: Boolean,
+)
+
+fun composerSeats(
+    busy: Boolean,
+    canSend: Boolean,
+    speechAvailable: Boolean,
+    recording: Boolean,
+): ComposerSeats {
+    if (recording) {
+        return ComposerSeats(showMic = true, micPrimary = true, showSend = false, sendIsStop = false)
+    }
+    return ComposerSeats(
+        showMic = speechAvailable && (!canSend || busy),
+        micPrimary = !busy && !canSend,
+        showSend = canSend || busy,
+        sendIsStop = busy && !canSend,
+    )
+}
+
+fun composerAction(busy: Boolean, canSend: Boolean, recording: Boolean, speechAvailable: Boolean = true): ComposerAction {
+    val seats = composerSeats(busy, canSend, speechAvailable, recording)
+    return when {
+        seats.sendIsStop -> ComposerAction.Stop
+        seats.showSend -> ComposerAction.Send
+        else -> ComposerAction.Voice
+    }
 }
 
 fun composerSendEnabled(canSend: Boolean, submitting: Boolean): Boolean = canSend && !submitting
@@ -190,10 +229,24 @@ fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Flo
     }
 }
 
-/** Reference typography helpers (system sans, 400 regular / 600 semibold). */
+/** Bundled Geist for chrome; transcript body falls back to the system UI font. */
+val GeistFamily: FontFamily = FontFamily(
+    Font(com.xgrass.chat.R.font.geist_regular, FontWeight.Normal),
+    Font(com.xgrass.chat.R.font.geist_medium, FontWeight.Medium),
+    Font(com.xgrass.chat.R.font.geist_semibold, FontWeight.SemiBold),
+    Font(com.xgrass.chat.R.font.geist_bold, FontWeight.Bold),
+)
+
+/** Reference typography helpers (Geist chrome, system sans for chat body, 400/600). */
 object XType {
     private const val LINE_TRIM = 1f
-    fun base(size: Float, lineHeightRatio: Float, weight: FontWeight = FontWeight.Normal) = TextStyle(
+    fun base(
+        size: Float,
+        lineHeightRatio: Float,
+        weight: FontWeight = FontWeight.Normal,
+        fontFamily: FontFamily = GeistFamily,
+    ) = TextStyle(
+        fontFamily = fontFamily,
         fontSize = size.sp,
         lineHeight = (size * lineHeightRatio).sp,
         fontWeight = weight,
@@ -203,7 +256,7 @@ object XType {
         ),
     )
 
-    fun chatBody(scale: Float = 1f) = base(UiMetrics.chatTextSize * scale, UiMetrics.chatLineRatio)
+    fun chatBody(scale: Float = 1f) = base(UiMetrics.chatTextSize * scale, UiMetrics.chatLineRatio, fontFamily = FontFamily.SansSerif)
     fun body(scale: Float = 1f) = base(14f * scale, 1.55f)
     fun caption(scale: Float = 1f) = base(12f * scale, 1.5f)
     fun micro(scale: Float = 1f) = base(11f * scale, 1.35f)

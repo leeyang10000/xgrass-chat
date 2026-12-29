@@ -24,6 +24,8 @@ final class TaskDetailController: ObservableObject {
         var full = false
         var loadingProcess: Set<Int> = []
         var processErrors: [Int: String] = [:]
+        var draft: String = ""
+        var planModeActive = false
 
         var latestTodos: [TodoItem] {
             entries.compactMap(\.assistant).flatMap(\.tools)
@@ -46,6 +48,7 @@ final class TaskDetailController: ObservableObject {
     private let chat: ChatController
     private let repository: TaskRepository
     private let nodeManager: NodeSessionManager
+    private let store: SecureStore
     private var listenerId: UUID?
     private var loadingInitial = true
     private var buffered: [ChatEvent] = []
@@ -57,12 +60,73 @@ final class TaskDetailController: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var metaTask: Task<Void, Never>?
 
-    init(taskId: Int, chat: ChatController, repository: TaskRepository, nodeManager: NodeSessionManager) {
+    init(taskId: Int, chat: ChatController, repository: TaskRepository,
+         nodeManager: NodeSessionManager, store: SecureStore) {
         self.taskId = taskId
         self.chat = chat
         self.repository = repository
         self.nodeManager = nodeManager
-        self.state = State(taskId: taskId)
+        self.store = store
+        let key = ComposerCommands.taskComposerDraftKey(
+            nodeId: nodeManager.current?.harnessId ?? "", taskId: taskId)
+        self.state = State(taskId: taskId, draft: store.getPref(key, default: ""))
+    }
+
+    private var draftKey: String {
+        ComposerCommands.taskComposerDraftKey(
+            nodeId: nodeManager.current?.harnessId ?? "", taskId: taskId)
+    }
+
+    func updateDraft(_ text: String) {
+        state.draft = text
+        store.setPref(draftKey, text)
+    }
+
+    func sendDraft() {
+        let text = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let plan = state.planModeActive
+        updateDraft("")
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.repository.sendTaskMessage(self.taskId, text: text, plan: plan)
+            } catch {
+                self.state.error = Self.friendly(error)
+                if self.state.draft.isEmpty { self.updateDraft(text) }
+            }
+        }
+    }
+
+    func togglePlanMode() {
+        let next = !state.planModeActive
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let raw = try await self.repository.setTaskMode(self.taskId, active: next)
+                self.state.planModeActive = raw.bool("active", next)
+            } catch {
+                self.state.error = Self.friendly(error)
+            }
+        }
+    }
+
+    func compactTask() {
+        Task { [weak self] in
+            guard let self else { return }
+            do { try await self.repository.compactTask(self.taskId) }
+            catch { self.state.error = Self.friendly(error) }
+        }
+    }
+
+    func interruptSubAgent() {
+        let id = state.payload?.subAgentId ?? 0
+        guard id > 0 else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do { try await self.repository.interruptSubAgent(id) }
+            catch { self.state.error = Self.friendly(error) }
+        }
     }
 
     func start() {

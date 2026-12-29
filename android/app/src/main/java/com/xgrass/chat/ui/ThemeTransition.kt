@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.xgrass.chat.data.AppearanceDefaults
 import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.data.PaletteId
 import java.util.LinkedHashMap
@@ -78,11 +79,26 @@ data class HostBounds(val origin: RevealPoint, val size: RevealSize) {
 
 fun applyAppearanceField(state: AppearanceState, field: String, value: Any): AppearanceState = when (field) {
     "theme" -> state.copy(theme = value.toString())
+    "palette" -> state.copy(
+        palette = if (value is PaletteId) value else PaletteId.fromWire(value.toString()),
+    )
     "locale" -> state.copy(locale = value.toString())
     "fontSize" -> state.copy(
         fontSize = value.toString().toIntOrNull()?.coerceIn(12, 20) ?: state.fontSize,
     )
+    "chatFontSize" -> state.copy(
+        chatFontSize = AppearanceDefaults.normalizeChatFontSize(value.toString().toIntOrNull()),
+    )
     else -> state
+}
+
+private fun appearanceFieldValue(state: AppearanceState, field: String): Any? = when (field) {
+    "theme" -> state.theme
+    "palette" -> state.palette.wire
+    "locale" -> state.locale
+    "fontSize" -> state.fontSize
+    "chatFontSize" -> state.chatFontSize
+    else -> null
 }
 
 fun effectiveAppearance(committed: AppearanceState, pending: Map<String, Any>): AppearanceState {
@@ -113,14 +129,17 @@ fun decideSelection(
     canAnimate: Boolean,
 ): SelectionDecision {
     val effective = effectiveAppearance(committed, pending)
-    val next = applyAppearanceField(effective, field, value)
-    if (next == effective) {
+    val current = appearanceFieldValue(effective, field)
+    val valueText = if (field == "palette" && value is PaletteId) value.wire else value.toString()
+    if (current != null && current.toString() == valueText) {
         return SelectionDecision(SelectionAction.Ignore, nextState = effective)
     }
     val oldLook = lookOf(effective, systemDark)
+    val next = applyAppearanceField(effective, field, value)
     val newLook = lookOf(next, systemDark)
+    val visualField = field == "theme" || field == "palette"
     val action = when {
-        oldLook == newLook -> SelectionAction.PreferenceOnly
+        !visualField || oldLook == newLook -> SelectionAction.PreferenceOnly
         canAnimate -> SelectionAction.Reveal
         else -> SelectionAction.ApplyDirect
     }

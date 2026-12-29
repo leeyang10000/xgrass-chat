@@ -285,6 +285,7 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
     var classId: Int = 0
     var className: String = ""
     var task: String = ""
+    var title: String = ""
     var status: String = "pending"
     var capability: String? = nil
     var capabilityApp: String? = nil
@@ -296,7 +297,7 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
                  subAgentName: o.str("subAgentName", o.str("sub_agent_name")),
                  classId: o.int("classId", o.int("class_id")),
                  className: o.str("className", o.str("class_name")),
-                 task: o.str("task"), status: o.str("status", "pending"),
+                 task: o.str("task"), title: o.str("title"), status: o.str("status", "pending"),
                  capability: o.strOrNull("capability"), capabilityApp: o.strOrNull("capabilityApp"))
     }
 }
@@ -481,6 +482,7 @@ struct TaskPreviewPayload: Equatable {
     var classId: Int = 0
     var className: String = ""
     var classDescription: String = ""
+    var skills: [ComposerSkill] = []
     var messages: [JSONValue] = []
     var summary: String? = nil
     var summaryTitle: String? = nil
@@ -500,6 +502,12 @@ struct TaskPreviewPayload: Equatable {
             subAgentName: subAgent.str("name"), subAgentStatus: subAgent.str("status"),
             classId: clazz.int("id", task.int("classId")),
             className: clazz.str("name"), classDescription: clazz.str("description"),
+            skills: clazz.objects("skills").map {
+                ComposerSkill(
+                    name: $0.str("name"),
+                    description: $0.str("description"),
+                    disableModelInvocation: $0.bool("disableModelInvocation"))
+            },
             messages: o.objects("messages"),
             summary: summary?.strOrNull("summary"), summaryTitle: summary?.strOrNull("title"),
             summaryFiles: summary?.objects("files").map { PresentedFile(path: $0.str("path"), description: $0.strOrNull("description")) } ?? [],
@@ -596,15 +604,37 @@ enum ThemeMode: String, Codable, CaseIterable, Sendable {
     var label: String { switch self { case .system: return "跟随系统"; case .light: return "浅色"; case .dark: return "深色" } }
 }
 
-enum PaletteId: String, Codable, Sendable {
-    case neutral
+enum PaletteId: String, Codable, CaseIterable, Sendable {
+    case neutral, warm, forest, ocean, dusk, graphite
+    var labelZh: String {
+        switch self {
+        case .neutral: return "中性"
+        case .warm: return "暖纸"
+        case .forest: return "森绿"
+        case .ocean: return "海青"
+        case .dusk: return "暮色"
+        case .graphite: return "石墨"
+        }
+    }
+    var labelEn: String {
+        switch self {
+        case .neutral: return "Neutral"
+        case .warm: return "Warm paper"
+        case .forest: return "Forest"
+        case .ocean: return "Ocean"
+        case .dusk: return "Dusk"
+        case .graphite: return "Graphite"
+        }
+    }
 
     init(from decoder: Decoder) throws {
         self = Self.fromWire(try decoder.singleValueContainer().decode(String.self))
     }
 
-    /// Palette presets are retired: every stored or wire id resolves to Neutral.
-    static func fromWire(_ value: String?) -> PaletteId { .neutral }
+    /// Unknown or missing stored/wire ids resolve to Neutral.
+    static func fromWire(_ value: String?) -> PaletteId {
+        value.flatMap(PaletteId.init(rawValue:)) ?? .neutral
+    }
 }
 
 enum AppearanceDefaults {
@@ -612,6 +642,13 @@ enum AppearanceDefaults {
     static let palette = PaletteId.neutral
     static let locale = "zh"
     static let fontSize = 13
+    /// Transcript body sizes mirror desktop CHAT_FONT_SIZES; default 15.
+    static let chatFontSizes = [12, 13, 14, 15, 16, 18]
+    static let chatFontSize = 15
+    static func normalizeChatFontSize(_ value: Int?) -> Int {
+        guard let value, chatFontSizes.contains(value) else { return chatFontSize }
+        return value
+    }
     static let busySend = "queue"
     static let afterDispatch = "wait"
     static let multiTask = "parallel"
@@ -627,7 +664,10 @@ struct AppearanceState: Equatable {
     var theme: ThemeMode = AppearanceDefaults.theme
     var palette: PaletteId = AppearanceDefaults.palette
     var locale: String = AppearanceDefaults.locale
+    /// Host/chrome font size (12–20, default 13).
     var fontSize: Int = AppearanceDefaults.fontSize
+    /// Transcript body size (12/13/14/15/16/18, default 15).
+    var chatFontSize: Int = AppearanceDefaults.chatFontSize
 }
 
 enum AppConfig {

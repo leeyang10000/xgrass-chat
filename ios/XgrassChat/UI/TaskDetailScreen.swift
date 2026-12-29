@@ -14,11 +14,11 @@ struct TaskDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
 
     init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
-         settings: SettingsRepository, taskId: Int, onBack: @escaping () -> Void,
+         store: SecureStore, settings: SettingsRepository, taskId: Int, onBack: @escaping () -> Void,
          onOpenPreview: @escaping (String, String, String) -> Void,
          onPreviewFence: @escaping (String, String) -> Void) {
         _controller = StateObject(wrappedValue: TaskDetailController(
-            taskId: taskId, chat: chat, repository: repository, nodeManager: nodeManager))
+            taskId: taskId, chat: chat, repository: repository, nodeManager: nodeManager, store: store))
         self.settings = settings
         self.taskId = taskId
         self.onBack = onBack
@@ -33,7 +33,27 @@ struct TaskDetailScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
-                          onBack: onBack)
+                          onBack: onBack,
+                          trailing: AnyView(Menu {
+                              Button { controller.togglePlanMode() } label: {
+                                  Label(state.planModeActive ? (en ? "Exit Plan mode" : "退出 Plan 模式") : (en ? "Enter Plan mode" : "进入 Plan 模式"),
+                                        systemImage: "list.bullet.clipboard")
+                              }
+                              Button { controller.compactTask() } label: {
+                                  Label(en ? "Compact context" : "压缩上下文", systemImage: "archivebox")
+                              }
+                              if (payload?.subAgentId ?? 0) > 0 {
+                                  Button(role: .destructive) { controller.interruptSubAgent() } label: {
+                                      Label(en ? "Interrupt sub-agent" : "中断子代理", systemImage: "stop.circle")
+                                  }
+                              }
+                          } label: {
+                              Image(systemName: "ellipsis.circle")
+                                  .font(.system(size: 18, weight: .medium))
+                                  .frame(width: 44, height: 44)
+                                  .contentShape(Rectangle())
+                          }
+                          .accessibilityLabel(en ? "Task actions" : "任务操作")))
             if state.loading && payload == nil {
                 LoadingPane(text: en ? "Loading task…" : "加载任务详情…")
                 Spacer()
@@ -64,6 +84,7 @@ struct TaskDetailScreen: View {
                     }
                     .padding(16).padding(.bottom, 30)
                 }
+                taskComposer
             }
         }
         .background(c.bg.ignoresSafeArea())
@@ -241,7 +262,7 @@ struct TaskDetailScreen: View {
                          onOpenTask: { _ in },
                          onOpenPreview: onOpenPreview,
                          onPreviewFence: onPreviewFence,
-                         onUsage: { _ in },
+                         onUsage: { _, _ in },
                          autoExpandProcess: false,
                          showWorkerSummary: true,
                          loadingProcess: state.loadingProcess,
@@ -271,6 +292,115 @@ struct TaskDetailScreen: View {
                     .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
             }
         }
+    }
+
+    private var slashQuery: String? { ComposerCommands.slashQuery(controller.state.draft) }
+    private var slashItems: [BuiltinSlashCommand] {
+        guard let slashQuery else { return [] }
+        return ComposerCommands.filterBuiltinCommands(slashQuery)
+    }
+    private var skillItems: [ComposerSkill] {
+        guard let slashQuery else { return [] }
+        return ComposerCommands.filterSkills(payload?.skills ?? [], query: slashQuery)
+    }
+
+    private var taskComposer: some View {
+        VStack(spacing: 6) {
+            if slashQuery != nil {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(en ? "Commands" : "内置命令")
+                        .font(XTheme.chromeFont(11 * scale, weight: .semibold))
+                        .foregroundStyle(c.tertiary)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                    ForEach(slashItems, id: \.name) { command in
+                        Button {
+                            if command.name == "compact" {
+                                controller.updateDraft("")
+                                controller.compactTask()
+                            } else {
+                                controller.updateDraft(ComposerCommands.stripSlashToken(controller.state.draft))
+                                if command.name == "plan" { if !state.planModeActive { controller.togglePlanMode() } }
+                                if command.name == "agent" { if state.planModeActive { controller.togglePlanMode() } }
+                            }
+                        } label: {
+                            HStack {
+                                Text("/\(command.name)").font(XTheme.chromeFont(14 * scale, weight: .medium)).foregroundStyle(c.text)
+                                Text(en ? command.descriptionEn : command.descriptionZh)
+                                    .font(XTheme.chromeFont(12 * scale)).foregroundStyle(c.secondary).lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                        }.buttonStyle(.plain)
+                    }
+                    if !skillItems.isEmpty {
+                        Text(en ? "Skills" : "技能")
+                            .font(XTheme.chromeFont(11 * scale, weight: .semibold))
+                            .foregroundStyle(c.tertiary)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                        ForEach(skillItems) { skill in
+                            Button {
+                                controller.updateDraft("/\(skill.name)")
+                                controller.sendDraft()
+                            } label: {
+                                HStack {
+                                    Text("/\(skill.name)").font(XTheme.chromeFont(14 * scale, weight: .medium)).foregroundStyle(c.text)
+                                    Text(skill.description).font(XTheme.chromeFont(12 * scale)).foregroundStyle(c.secondary).lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12).frame(minHeight: 44)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+                .background(c.surface)
+                .clipShape(RoundedRectangle(cornerRadius: UiRadius.group))
+                .overlay(RoundedRectangle(cornerRadius: UiRadius.group).stroke(c.borderStrong, lineWidth: 0.5))
+                .padding(.horizontal, 12)
+            }
+            if state.planModeActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.clipboard").font(.system(size: 13))
+                    Text("Plan").font(.system(size: 13 * scale, weight: .medium))
+                    Button { controller.togglePlanMode() } label: {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .bold))
+                            .frame(width: 44, height: 32)
+                    }.buttonStyle(.plain).accessibilityLabel(en ? "Exit Plan mode" : "退出 Plan 模式")
+                }
+                .foregroundStyle(c.text)
+                .padding(.leading, 12)
+                .background(c.surface).clipShape(Capsule())
+                .overlay(Capsule().stroke(c.borderStrong, lineWidth: 1))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(en ? "Message task…" : "给任务发消息…",
+                          text: Binding(get: { controller.state.draft }, set: { controller.updateDraft($0) }),
+                          axis: .vertical)
+                    .lineLimit(2...5)
+                    .font(.system(size: 15 * scale))
+                    .foregroundStyle(c.text)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(c.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: UiMetrics.composerRadius, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: UiMetrics.composerRadius, style: .continuous)
+                        .stroke(c.borderStrong, lineWidth: 1))
+                Button { controller.sendDraft() } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(c.primaryForeground)
+                        .frame(width: 44, height: 44)
+                        .background(c.primary, in: Circle())
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .opacity(controller.state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.5 : 1)
+                .accessibilityLabel(en ? "Send task message" : "发送任务消息")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        .background(c.bg)
     }
 
     private func metaAgent(_ payload: TaskPreviewPayload) -> String {

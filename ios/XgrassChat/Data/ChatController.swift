@@ -17,6 +17,7 @@ final class ChatController: ObservableObject {
     private var olderCursorInFlight: Int?
     private var sseTask: Task<Void, Never>?
     private var eventListeners: [UUID: (Int64, ChatEvent) -> Void] = [:]
+    private var savedDraftRaw: String = ""
     var onNotification: ((String, String, String) -> Void)?
     var onEvent: ((Int64, ChatEvent) -> Void)?
 
@@ -37,7 +38,41 @@ final class ChatController: ObservableObject {
         self.store = store
     }
 
-    private func publish(_ next: ChatState) { state = next }
+    private func publish(_ next: ChatState) {
+        state = next
+        persistDraftIfNeeded(next)
+    }
+
+    /// Per-node composer draft (text, mentions, quotes). Attachments live only
+    /// in memory; switching nodes drops the draft of the previous node.
+    private func persistDraftIfNeeded(_ next: ChatState) {
+        guard next.streamGeneration == activeGeneration,
+              let session = nodeManager.current, session.generation == activeGeneration else { return }
+        let key = ComposerCommands.chatComposerDraftKey(nodeId: session.harnessId)
+        let snapshot = ComposerDraftSnapshot(text: next.draft, mentions: next.draftMentions, quotes: next.draftQuotes)
+        let raw: String
+        if snapshot.isEmpty {
+            raw = ""
+        } else if let data = try? JSONEncoder().encode(snapshot), let encoded = String(data: data, encoding: .utf8) {
+            raw = encoded
+        } else {
+            return
+        }
+        if raw == savedDraftRaw { return }
+        savedDraftRaw = raw
+        store.setPref(key, raw)
+    }
+
+    private func restoreDraft(harnessId: String) -> ComposerDraftSnapshot {
+        let key = ComposerCommands.chatComposerDraftKey(nodeId: harnessId)
+        let stored = store.getPref(key, default: "")
+        savedDraftRaw = stored
+        guard !stored.isEmpty, let data = stored.data(using: .utf8),
+              let snapshot = try? JSONDecoder().decode(ComposerDraftSnapshot.self, from: data) else {
+            return ComposerDraftSnapshot()
+        }
+        return snapshot
+    }
 
     private func isActive(_ gen: Int64) -> Bool {
         gen == activeGeneration && nodeManager.isCurrent(gen)
@@ -70,7 +105,16 @@ final class ChatController: ObservableObject {
         buffering = false
         historyLoaded = false
         olderCursorInFlight = nil
-        publish(ChatState(streamStatus: "connecting", streamGeneration: generation, loadingHistory: true))
+        var fresh = ChatState(streamStatus: "connecting", streamGeneration: generation, loadingHistory: true)
+        if let session = nodeManager.current, session.generation == generation {
+            let draft = restoreDraft(harnessId: session.harnessId)
+            fresh.draft = draft.text
+            fresh.draftMentions = draft.mentions
+            fresh.draftQuotes = draft.quotes
+        } else {
+            savedDraftRaw = ""
+        }
+        publish(fresh)
         guard let session = nodeManager.current, session.generation == generation else { return }
         startStream(session)
     }
@@ -264,34 +308,154 @@ final class ChatController: ObservableObject {
         publish(next)
     }
 
+    func updateQueued(_ id: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = state
+        if trimmed.isEmpty {
+            next.queued.removeAll { $0.id == id }
+        } else if let index = next.queued.firstIndex(where: { $0.id == id }) {
+            next.queued[index].text = trimmed
+        }
+        publish(next)
+    }
+
+    /// Send one queued message immediately: stop the live turn, then launch it.
+    func sendQueuedNow(_ id: String) {
+        guard let session = nodeManager.current,
+              let item = state.queued.first(where: { $0.id == id }) else { return }
+        var next = state
+        next.queued.removeAll { $0.id == id }
+        publish(next)
+        Task { [weak self] in
+            guard let self else { return }
+            if self.state.busy { _ = try? await session.api.postJSON("/api/abort") }
+            await self.sendInternal(session, text: item.text, files: item.attachments,
+                                    mentions: item.mentions, now: false, plan: item.plan, steer: false)
+        }
+    }
+
+    func addMention(_ entry: WorkspaceEntry) {
+        var next = state
+        next.draftMentions.removeAll { $0.path == entry.path && $0.kind == entry.kind }
+        next.draftMentions.append(entry)
+        publish(next)
+    }
+
+    func removeMention(_ entry: WorkspaceEntry) {
+        var next = state
+        next.draftMentions.removeAll { $0.path == entry.path && $0.kind == entry.kind }
+        publish(next)
+    }
+
+    func addQuote(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var next = state
+        next.draftQuotes.append(trimmed)
+        publish(next)
+    }
+
+    func removeQuote(at index: Int) {
+        guard state.draftQuotes.indices.contains(index) else { return }
+        var next = state
+        next.draftQuotes.remove(at: index)
+        publish(next)
+    }
+
+    func fetchWorkspaceEntries(query: String, limit: Int = 30) async -> [WorkspaceEntry] {
+        guard let session = nodeManager.current else { return [] }
+        let encoded = ServerAPI.encodeComponent(query)
+        guard let raw = try? await session.api.getJSON("/api/workspace-entries?q=\(encoded)&limit=\(limit)") else { return [] }
+        return raw.objects("entries").map { entry in
+            let kind = entry.str("kind", "file")
+            return WorkspaceEntry(path: entry.str("path"), kind: kind == "dir" ? "dir" : "file")
+        }.filter { !$0.path.isEmpty }
+    }
+
     func clearSubmitError() { var next = state; next.submitError = nil; publish(next) }
 
     func setNotice(_ text: String?) { var next = state; next.notice = text; publish(next) }
+
+    private func clearDraft(_ next: inout ChatState, attachments: Bool) {
+        next.draft = ""
+        next.draftMentions = []
+        next.draftQuotes = []
+        next.submitError = nil
+        if attachments { next.draftAttachments = [] }
+    }
+
+    private func applyMode(_ session: NodeSession, active: Bool) async {
+        guard let result = try? await session.api.postJSON("/api/mode", body: ["active": .bool(active)]) else { return }
+        guard nodeManager.isCurrent(session.generation) else { return }
+        var next = state
+        next.planModeActive = result.bool("active", active)
+        next.planModePending = result.bool("pending")
+        publish(next)
+    }
 
     func sendCurrentDraft(now: Bool = false) -> Bool {
         guard let session = nodeManager.current else { return false }
         guard !state.submitting else { return false }
         let busySendNow = store.getPref("busy_send", default: AppearanceDefaults.busySend) == "now"
-        let text = state.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let files = state.draftAttachments
-        let plan = state.planModeActive
-        if text.isEmpty && files.isEmpty { return false }
-        if state.busy && !busySendNow {
+        let raw = state.draft
+        // `/compact` is a background composer command, never a user message.
+        if let compact = ComposerCommands.parseCompactCommand(raw) {
             var next = state
-            next.queued.append(QueuedMessage(id: UUID().uuidString, text: text, attachments: files, plan: plan))
-            next.draft = ""
-            next.draftAttachments = []
-            next.submitError = nil
+            clearDraft(&next, attachments: false)
+            if compact.usage {
+                next.notice = "压缩命令不接受参数"
+                publish(next)
+            } else {
+                publish(next)
+                compact()
+            }
+            return true
+        }
+        // `/plan`, `/plan off` and `/agent` are composer gestures.
+        if let command = ComposerCommands.parseModeCommand(raw) {
+            let files = state.draftAttachments
+            let mentions = state.draftMentions
+            let quotes = state.draftQuotes
+            let busy = state.busy
+            let wasPlan = state.planModeActive
+            var next = state
+            clearDraft(&next, attachments: true)
+            publish(next)
+            let body = command.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.isEmpty {
+                if wasPlan != command.active { setMode(active: command.active) }
+                return true
+            }
+            let text = ComposerCommands.formatBodyWithQuotes(quotes, body: body)
+            Task { [weak self] in
+                guard let self else { return }
+                if wasPlan != command.active { await self.applyMode(session, active: command.active) }
+                await self.sendInternal(session, text: text, files: files, mentions: mentions,
+                                        now: now, plan: command.active, steer: busy)
+            }
+            return true
+        }
+        let body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = state.draftAttachments
+        let mentions = state.draftMentions
+        let quotes = state.draftQuotes
+        let plan = state.planModeActive
+        let text = ComposerCommands.formatBodyWithQuotes(quotes, body: body)
+        if text.isEmpty && files.isEmpty && mentions.isEmpty { return false }
+        if state.busy && !busySendNow && !now {
+            var next = state
+            next.queued.append(QueuedMessage(id: UUID().uuidString, text: text, attachments: files,
+                                             mentions: mentions, plan: plan))
+            clearDraft(&next, attachments: true)
             publish(next)
             return true
         }
         let steer = state.busy
         var next = state
-        next.draft = ""
-        next.draftAttachments = []
-        next.submitError = nil
+        clearDraft(&next, attachments: true)
         publish(next)
-        Task { await sendInternal(session, text: text, files: files, mentions: [], now: now, plan: plan, steer: steer) }
+        Task { await sendInternal(session, text: text, files: files, mentions: mentions,
+                                  now: now || (state.busy && busySendNow), plan: plan, steer: steer) }
         return true
     }
 

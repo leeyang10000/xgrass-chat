@@ -149,6 +149,23 @@ enum TurnMetrics {
         return scaled(Double(count) / 1_000_000) + "M"
     }
 
+    /// Wall-clock time converted into compact `d` / `h` / `m` / `s` units.
+    static func wallDuration(_ ms: Int64) -> String {
+        let rounded = max(0, ms)
+        if rounded < 1000 { return "\(rounded)ms" }
+        var remaining = Int((Double(rounded) / 1000).rounded())
+        let days = remaining / 86_400; remaining %= 86_400
+        let hours = remaining / 3_600; remaining %= 3_600
+        let minutes = remaining / 60
+        let seconds = remaining % 60
+        var parts: [String] = []
+        if days > 0 { parts.append("\(days)d") }
+        if hours > 0 { parts.append("\(hours)h") }
+        if minutes > 0 { parts.append("\(minutes)m") }
+        if seconds > 0 || parts.isEmpty { parts.append("\(seconds)s") }
+        return parts.joined(separator: " ")
+    }
+
     static func duration(_ ms: Int64) -> String {
         let rounded = max(0, ms)
         if rounded < 1000 { return "\(rounded) ms" }

@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -23,10 +25,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Assignment
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -60,6 +68,7 @@ import com.xgrass.chat.data.TaskPreviewPayload
 import com.xgrass.chat.data.WorkerSummaryCard
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
+import com.xgrass.chat.domain.ComposerCommands
 import com.xgrass.chat.domain.CompactEntry
 import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.UserEntry
@@ -71,6 +80,8 @@ import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
+import com.xgrass.chat.ui.XType
+import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.AssistantMarkdownBubble
 import com.xgrass.chat.ui.components.ChatMarkdownText
@@ -132,6 +143,29 @@ fun TaskDetailScreen(
             title = if (en) "Task #$taskId" else "任务 #$taskId",
             subtitle = status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) },
             onBack = onBack,
+            actions = {
+                XInlineIconButton(
+                    icon = Icons.Outlined.Assignment,
+                    contentDescription = if (state.planModeActive) (if (en) "Exit Plan mode" else "退出 Plan 模式")
+                    else (if (en) "Enter Plan mode" else "进入 Plan 模式"),
+                    onClick = controller::togglePlanMode,
+                    tint = if (state.planModeActive) c.blue else c.secondary,
+                )
+                XInlineIconButton(
+                    icon = Icons.Outlined.Archive,
+                    contentDescription = if (en) "Compact context" else "压缩上下文",
+                    onClick = controller::compactTask,
+                    tint = c.secondary,
+                )
+                if (state.subAgentId > 0) {
+                    XInlineIconButton(
+                        icon = Icons.Outlined.StopCircle,
+                        contentDescription = if (en) "Interrupt sub-agent" else "中断子代理",
+                        onClick = controller::interruptSubAgent,
+                        tint = c.red,
+                    )
+                }
+            },
         )
         DividerLine()
         if (payload == null) {
@@ -283,6 +317,120 @@ private fun TaskContent(
                 SelectionContainer { Text(lastFailure, color = c.red) }
             }
         }
+        item {
+            TaskComposer(state, controller, state.payload)
+        }
+    }
+}
+
+@Composable
+private fun TaskComposer(state: TaskDetailState, controller: TaskDetailController, payload: TaskPreviewPayload?) {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val slashQuery = ComposerCommands.slashQuery(state.draft)
+    val slashItems = slashQuery?.let { ComposerCommands.filterBuiltinCommands(it) }
+    val skillItems = if (slashQuery != null) ComposerCommands.filterSkills(payload?.skills.orEmpty(), slashQuery) else emptyList()
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (slashItems != null) {
+            Column(
+                Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(UiRadius.group))
+                    .border(UiRadius.hairline, c.borderStrong, RoundedCornerShape(UiRadius.group)),
+            ) {
+                Text(if (en) "Commands" else "内置命令", color = c.tertiary, style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                for (command in slashItems) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                            when (command.name) {
+                                "compact" -> { controller.updateDraft(""); controller.compactTask() }
+                                "plan" -> {
+                                    controller.updateDraft(ComposerCommands.stripSlashToken(state.draft))
+                                    if (!state.planModeActive) controller.togglePlanMode()
+                                }
+                                "agent" -> {
+                                    controller.updateDraft(ComposerCommands.stripSlashToken(state.draft))
+                                    if (state.planModeActive) controller.togglePlanMode()
+                                }
+                            }
+                        }.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("/${command.name}", color = c.text, fontWeight = FontWeight.Medium)
+                        Text(if (en) command.descriptionEn else command.descriptionZh, color = c.secondary,
+                            style = XType.caption(), maxLines = 1, modifier = Modifier.weight(1f))
+                    }
+                }
+                if (skillItems.isNotEmpty()) {
+                    Text(if (en) "Skills" else "技能", color = c.tertiary, style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                    for (skill in skillItems) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                                controller.updateDraft("/${skill.name}")
+                                controller.sendDraft()
+                            }.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("/${skill.name}", color = c.text, fontWeight = FontWeight.Medium)
+                            Text(skill.description, color = c.secondary, style = XType.caption(), maxLines = 1, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+        if (state.planModeActive) {
+            Row(
+                Modifier.clip(RoundedCornerShape(16.dp)).background(c.surface)
+                    .border(UiRadius.hairline, c.borderStrong, RoundedCornerShape(16.dp))
+                    .padding(start = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Plan", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                XInlineIconButton(
+                    icon = Icons.Outlined.Close,
+                    contentDescription = if (en) "Exit Plan mode" else "退出 Plan 模式",
+                    onClick = controller::togglePlanMode,
+                    iconSize = 14.dp,
+                    visualSize = 40.dp,
+                    tint = c.tertiary,
+                )
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().background(c.surface, RoundedCornerShape(UiRadius.composer))
+                .border(1.dp, c.borderStrong, RoundedCornerShape(UiRadius.composer)).padding(6.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.weight(1f).heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
+                if (state.draft.isEmpty()) {
+                    Text(if (en) "Message task…" else "给任务发消息…", color = c.tertiary, style = XType.chatBody())
+                }
+                BasicTextField(
+                    value = state.draft,
+                    onValueChange = controller::updateDraft,
+                    textStyle = XType.chatBody().copy(color = c.text),
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(c.primary),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .background(if (state.draft.isNotBlank()) c.primary else c.surfaceStrong, CircleShape)
+                    .clickable(enabled = state.draft.isNotBlank(), role = Role.Button, onClick = controller::sendDraft),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Outlined.Send,
+                    contentDescription = if (en) "Send task message" else "发送任务消息",
+                    tint = if (state.draft.isNotBlank()) c.primaryForeground else c.caption,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
     }
 }
 
@@ -350,6 +498,9 @@ private fun TaskEntryView(entry: ChatEntry, state: TaskDetailState, controller: 
                     Text(report.title ?: "#${report.taskId} · ${statusLabel(report.status, en)}", style = MaterialTheme.typography.labelMedium)
                     if (report.summary.isNotBlank()) ChatMarkdownText(report.summary, "${entry.id}#report-${report.taskId}")
                 }
+            }
+            for (schedule in entry.cards) {
+                ReminderCard(schedule, schedule.nextAt, schedule.prompt)
             }
             if (entry.presented.isNotEmpty()) {
                 PresentedFiles(entry.presented, chatStyle = true) { open(PreviewRequest(PreviewSource.NodeFile(it.path))) }

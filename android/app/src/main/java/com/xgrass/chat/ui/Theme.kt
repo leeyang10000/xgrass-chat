@@ -83,14 +83,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xgrass.chat.data.AppearanceDefaults
 import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.data.PaletteId
 
 /**
- * Semantic color tokens resolved from the Orca light/dark canvas mirrored in
- * the Web `styles.css`. Palette presets were retired: every PaletteId maps to
- * the single neutral canvas. Legacy names (`muted`, `inputBg`, `danger`,
+ * Semantic color tokens resolved from the Web `styles.css` cascade for all
+ * 6 palettes x light/dark. Legacy names (`muted`, `inputBg`, `danger`,
  * `warn`) are derived aliases so existing call sites keep compiling.
+ * `primary` / `primaryForeground` stay Orca in every palette.
  */
 data class XColors(
     val bg: Color,
@@ -167,8 +168,102 @@ private fun orcaTokens(dark: Boolean): PaletteTokens = if (dark) PaletteTokens(
     green = "#147638", amber = "#CA8A04", red = "#E40014", codeBg = "#F6F6F6", overlay = "#8C000000",
 )
 
-/** Palette presets are retired; every id resolves to the single Orca canvas. */
-fun paletteTokens(dark: Boolean, palette: PaletteId): PaletteTokens = orcaTokens(dark)
+fun paletteTokens(dark: Boolean, palette: PaletteId): PaletteTokens {
+    val base = orcaTokens(dark)
+    val overrides = if (dark) darkPaletteOverrides[palette] else lightPaletteOverrides[palette]
+    return if (overrides == null) base else mergeTokens(base, overrides)
+}
+
+private fun mergeTokens(base: PaletteTokens, overrides: Map<String, String>): PaletteTokens {
+    fun pick(key: String, fallback: String) = overrides[key] ?: fallback
+    return base.copy(
+        bg = pick("bg", base.bg), bgSoft = pick("bg-soft", base.bgSoft), surface = pick("surface", base.surface),
+        surfaceStrong = pick("surface-strong", base.surfaceStrong), text = pick("text", base.text),
+        secondary = pick("secondary", base.secondary), tertiary = pick("tertiary", base.tertiary),
+        caption = pick("caption", base.caption), border = pick("border", base.border),
+        borderStrong = pick("border-strong", base.borderStrong), hover = pick("hover", base.hover),
+        bubble = pick("bubble", base.bubble), blue = pick("blue", base.blue),
+        blueStrong = pick("blue-strong", base.blueStrong), blueSoft = pick("blue-soft", base.blueSoft),
+        blueBorder = pick("blue-border", base.blueBorder), green = pick("green", base.green),
+        amber = pick("amber", base.amber), red = pick("red", base.red), codeBg = pick("code-bg", base.codeBg),
+    )
+}
+
+private val lightPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
+    PaletteId.Warm to mapOf(
+        "bg" to "#F6EFDF", "bg-soft" to "#F1E8D6", "surface" to "#FFFCF4", "surface-strong" to "#EDE1CC",
+        "text" to "#251D14", "secondary" to "#6C5A45", "tertiary" to "#8A7863", "caption" to "#A4937C",
+        "border" to "#E6DBC7", "border-strong" to "#D9CCB4", "hover" to "#EFE4CF", "bubble" to "#E9E2D3",
+        "blue" to "#8A5A2B", "blue-strong" to "#6F4520", "blue-soft" to "#F3E6D1", "blue-border" to "#DDC7A3",
+        "code-bg" to "#F5EEDF",
+    ),
+    PaletteId.Forest to mapOf(
+        "bg" to "#E9EFE4", "bg-soft" to "#E2EAD9", "surface" to "#FBFDF8", "surface-strong" to "#D8E4CE",
+        "text" to "#16201A", "secondary" to "#4F6054", "tertiary" to "#718076", "caption" to "#8B998F",
+        "border" to "#D8E2CF", "border-strong" to "#C6D4BB", "hover" to "#DFE8D6", "bubble" to "#DCE3D8",
+        "blue" to "#3F6B47", "blue-strong" to "#315438", "blue-soft" to "#E2EFDF", "blue-border" to "#BCD3B9",
+        "code-bg" to "#EEF3E9",
+    ),
+    PaletteId.Ocean to mapOf(
+        "bg" to "#E4EEF2", "bg-soft" to "#DCE9EE", "surface" to "#FAFDFE", "surface-strong" to "#D3E4EA",
+        "text" to "#102026", "secondary" to "#47616A", "tertiary" to "#6B838C", "caption" to "#869BA3",
+        "border" to "#D2E0E6", "border-strong" to "#BFD2DA", "hover" to "#D9E7EC", "bubble" to "#D7E2E6",
+        "blue" to "#2F6473", "blue-strong" to "#244F5B", "blue-soft" to "#DCEEF4", "blue-border" to "#B4D3DE",
+        "code-bg" to "#EBF2F5",
+    ),
+    PaletteId.Dusk to mapOf(
+        "bg" to "#F2E9EE", "bg-soft" to "#EBDFE6", "surface" to "#FDF9FB", "surface-strong" to "#E4D3DD",
+        "text" to "#241820", "secondary" to "#65505C", "tertiary" to "#826D79", "caption" to "#998793",
+        "border" to "#E3D5DD", "border-strong" to "#D2C0CB", "hover" to "#E9DCE4", "bubble" to "#E6DCE2",
+        "blue" to "#7C4A62", "blue-strong" to "#633A4E", "blue-soft" to "#F4E3EC", "blue-border" to "#DFBFD0",
+        "code-bg" to "#F5EDF2",
+    ),
+    PaletteId.Graphite to mapOf(
+        "bg" to "#E7EAEF", "bg-soft" to "#DFE4EA", "surface" to "#FAFBFC", "surface-strong" to "#D6DDE6",
+        "text" to "#141A22", "secondary" to "#4C5966", "tertiary" to "#6C7987", "caption" to "#87939F",
+        "border" to "#D7DDE4", "border-strong" to "#C4CDD8", "hover" to "#DCE2E9", "bubble" to "#DADEE3",
+        "blue" to "#3C4658", "blue-strong" to "#2E3746", "blue-soft" to "#E2E8EF", "blue-border" to "#C2CCD9",
+        "code-bg" to "#EEF1F5",
+    ),
+)
+
+private val darkPaletteOverrides: Map<PaletteId, Map<String, String>> = mapOf(
+    PaletteId.Warm to mapOf(
+        "bg" to "#221B15", "bg-soft" to "#2A2119", "surface" to "#2B221A", "surface-strong" to "#3A2E22",
+        "text" to "#F2E9DC", "secondary" to "#B8A891", "tertiary" to "#A08F79", "caption" to "#857663",
+        "border" to "#3B2F24", "border-strong" to "#4A3C2D", "hover" to "#31271E", "bubble" to "#403932",
+        "blue" to "#E0B07A", "blue-strong" to "#EFC593", "blue-soft" to "#3A2B1C", "blue-border" to "#5A452C",
+        "code-bg" to "#2D241B",
+    ),
+    PaletteId.Forest to mapOf(
+        "bg" to "#171F18", "bg-soft" to "#1D261D", "surface" to "#1D271E", "surface-strong" to "#2A362C",
+        "text" to "#E8F0E8", "secondary" to "#A7B8A9", "tertiary" to "#87988A", "caption" to "#74867A",
+        "border" to "#2B362D", "border-strong" to "#3A483B", "hover" to "#222D24", "bubble" to "#353D36",
+        "blue" to "#9ECBA4", "blue-strong" to "#B6DDB9", "blue-soft" to "#223528", "blue-border" to "#36533C",
+        "code-bg" to "#20291F",
+    ),
+    PaletteId.Ocean to mapOf(
+        "bg" to "#131E23", "bg-soft" to "#18252B", "surface" to "#18262C", "surface-strong" to "#22323A",
+        "text" to "#E5F0F4", "secondary" to "#A2B8C0", "tertiary" to "#8298A1", "caption" to "#70868F",
+        "border" to "#26363D", "border-strong" to "#324750", "hover" to "#1D2C32", "bubble" to "#323C41",
+        "blue" to "#8CC8DC", "blue-strong" to "#A9DBEA", "blue-soft" to "#16303A", "blue-border" to "#2B4A56",
+        "code-bg" to "#1A262B",
+    ),
+    PaletteId.Dusk to mapOf(
+        "bg" to "#211A20", "bg-soft" to "#281F26", "surface" to "#281F26", "surface-strong" to "#382C34",
+        "text" to "#F2E8F0", "secondary" to "#BDA9B7", "tertiary" to "#9C8996", "caption" to "#857281",
+        "border" to "#362B33", "border-strong" to "#493A45", "hover" to "#2D242B", "bubble" to "#3F383E",
+        "blue" to "#DDA6C6", "blue-strong" to "#ECC0D8", "blue-soft" to "#35212F", "blue-border" to "#533349",
+        "code-bg" to "#2B2229",
+    ),
+    PaletteId.Graphite to mapOf(
+        "bg" to "#171B20", "bg-soft" to "#1D2329", "surface" to "#1D232A", "surface-strong" to "#2A323C",
+        "text" to "#E9EEF4", "secondary" to "#A7B2C0", "tertiary" to "#8793A2", "caption" to "#727F8E",
+        "border" to "#2A323B", "border-strong" to "#374252", "hover" to "#222932", "bubble" to "#363A3F",
+        "blue" to "#9DB4D4", "blue-strong" to "#B8CBE6", "blue-soft" to "#1E2A3A", "blue-border" to "#34465E",
+        "code-bg" to "#1F262E",
+    ),
+)
 
 private fun colorOf(hex: String): Color {
     val raw = hex.removePrefix("#")
@@ -192,7 +287,10 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
 
 val LocalXColors = staticCompositionLocalOf { buildColors(false, PaletteId.Neutral) }
 val LocalAppLocale = staticCompositionLocalOf { "zh" }
+/** Chrome font scale: host font size (12–20, default 13) / 13. */
 val LocalXFontScale = staticCompositionLocalOf { 1f }
+/** Transcript font scale: chat font size (12/13/14/15/16/18, default 15) / 15. */
+val LocalXChatFontScale = staticCompositionLocalOf { 1f }
 
 private fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -228,7 +326,8 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         primary = colors.primary, onPrimary = colors.primaryForeground, background = colors.bg, onBackground = colors.text,
         surface = colors.surface, onSurface = colors.text, outline = colors.border, error = colors.danger,
     )
-    val scale = state.fontSize.coerceIn(12, 20) / UiMetrics.chatTextSize
+    val scale = state.fontSize.coerceIn(12, 20) / 13f
+    val chatScale = AppearanceDefaults.normalizeChatFontSize(state.chatFontSize) / 15f
     val typography = MaterialTheme.typography.copy(
         headlineLarge = XType.base(26f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
         headlineMedium = XType.base(22f * scale, 1.3f, FontWeight.SemiBold).copy(color = colors.text),
@@ -236,14 +335,19 @@ fun XgrassTheme(state: AppearanceState, content: @Composable () -> Unit) {
         titleLarge = XType.title18(scale).copy(color = colors.text),
         titleMedium = XType.title16(scale).copy(color = colors.text),
         titleSmall = XType.title14(scale).copy(color = colors.text),
-        bodyLarge = XType.chatBody(scale).copy(color = colors.text),
+        bodyLarge = XType.chatBody(chatScale).copy(color = colors.text),
         bodyMedium = XType.body(scale).copy(color = colors.text),
         bodySmall = XType.caption(scale).copy(color = colors.tertiary),
         labelLarge = XType.base(14f * scale, 1.4f, FontWeight.SemiBold).copy(color = colors.text, letterSpacing = 0.1.sp),
         labelMedium = XType.base(12f * scale, 1.35f, FontWeight.SemiBold).copy(color = colors.text, letterSpacing = 0.2.sp),
         labelSmall = XType.micro(scale).copy(color = colors.tertiary, letterSpacing = 0.2.sp),
     )
-    CompositionLocalProvider(LocalXColors provides colors, LocalAppLocale provides state.locale, LocalXFontScale provides scale) {
+    CompositionLocalProvider(
+        LocalXColors provides colors,
+        LocalAppLocale provides state.locale,
+        LocalXFontScale provides scale,
+        LocalXChatFontScale provides chatScale,
+    ) {
         MaterialTheme(colorScheme = scheme, typography = typography) {
             Surface(color = colors.bg, modifier = Modifier.fillMaxSize()) {
                 ThemeRevealHost(window, state, systemDark, look) {

@@ -20,10 +20,16 @@ enum UiSpace {
 
 enum UiRadius {
     static let xs: CGFloat = 4
-    static let sm: CGFloat = 8
-    static let md: CGFloat = 10
-    static let lg: CGFloat = 12
-    static let xl: CGFloat = 16
+    static let sm: CGFloat = 6
+    static let md: CGFloat = 8
+    static let lg: CGFloat = 10
+    static let xl: CGFloat = 14
+    /// Setting groups (12).
+    static let group: CGFloat = 12
+    /// User bubbles and approval cards (12).
+    static let bubble: CGFloat = 12
+    /// Composer card (16).
+    static let composer: CGFloat = 16
 }
 
 enum UiMetrics {
@@ -38,7 +44,7 @@ enum UiMetrics {
     static let drawerCardScale: CGFloat = 0.88
     static let drawerCardRadius: CGFloat = 16
     static let userBubbleMaxFraction: CGFloat = 0.70
-    static let userBubbleRadius = UiRadius.lg
+    static let userBubbleRadius: CGFloat = 12
     static let userImageThumb: CGFloat = 132
     static let composerImageThumb: CGFloat = 64
     static let processLead: CGFloat = 24
@@ -53,7 +59,8 @@ enum UiMetrics {
     static let composerFieldMinHeight: CGFloat = 48
     static let composerVerticalInset: CGFloat = 12
     static let composerExpandAfterLines = 2
-    static let chatTextSize: CGFloat = 14
+    static let chatTextSize: CGFloat = 15
+    static let chatLineRatio: CGFloat = 1.7
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
     static let settingsInset: CGFloat = 16
@@ -96,10 +103,32 @@ enum UiMetrics {
 
 enum ComposerAction { case stop, voice, send }
 
-func composerAction(busy: Bool, canSend: Bool, speechAvailable _: Bool) -> ComposerAction {
-    if busy && !canSend { return .stop }
-    if !canSend { return .voice }
-    return .send
+/// Desktop seats: idle empty = mic; idle draft = send; running empty =
+/// secondary mic + stop; running draft = secondary mic + send (queue/now).
+struct ComposerSeats: Equatable {
+    var showMic: Bool
+    var micPrimary: Bool
+    var showSend: Bool
+    var sendIsStop: Bool
+}
+
+func composerSeats(busy: Bool, canSend: Bool, speechAvailable: Bool, recording: Bool) -> ComposerSeats {
+    if recording {
+        return ComposerSeats(showMic: true, micPrimary: true, showSend: false, sendIsStop: false)
+    }
+    return ComposerSeats(
+        showMic: speechAvailable && (!canSend || busy),
+        micPrimary: !busy && !canSend,
+        showSend: canSend || busy,
+        sendIsStop: busy && !canSend
+    )
+}
+
+func composerAction(busy: Bool, canSend: Bool, speechAvailable: Bool, recording: Bool = false) -> ComposerAction {
+    let seats = composerSeats(busy: busy, canSend: canSend, speechAvailable: speechAvailable, recording: recording)
+    if seats.sendIsStop { return .stop }
+    if seats.showSend { return .send }
+    return .voice
 }
 
 func composerSendEnabled(canSend: Bool, submitting: Bool) -> Bool { canSend && !submitting }

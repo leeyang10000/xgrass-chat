@@ -56,6 +56,12 @@ private class FakeAppsDataSource : AppsDataSource {
         launchCalls.add(session.generation to record)
         return launchHandler(session, record, expectedKey)
     }
+    override suspend fun installZip(session: NodeSession, bytes: ByteArray, taskId: Long?): AppSummary =
+        throw AppFailure("not used", "test")
+    override suspend fun exportZip(session: NodeSession, key: String): AppExportZip =
+        AppExportZip("test.zip", ByteArray(0))
+    override suspend fun uninstallApp(session: NodeSession, key: String, purgeData: Boolean): AppSummary =
+        testSummary(key, status = "uninstalled")
 }
 
 private class FakeAppViewHost : AppViewHost {

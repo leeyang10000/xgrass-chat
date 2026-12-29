@@ -27,12 +27,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Assignment
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -53,29 +60,36 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
+import android.provider.Settings
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.ChatController
 import com.xgrass.chat.data.PreviewSource
+import com.xgrass.chat.data.WorkspaceEntry
 import com.xgrass.chat.domain.ChatState
-import com.xgrass.chat.ui.ComposerAction
+import com.xgrass.chat.domain.ComposerCommands
+import com.xgrass.chat.domain.ComposerSkill
+import com.xgrass.chat.domain.QueuedMessage
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
-import com.xgrass.chat.ui.composerAction
+import com.xgrass.chat.ui.composerSeats
 import com.xgrass.chat.ui.composerSendEnabled
 
 internal fun composerShowsExpand(lineCount: Int, expanded: Boolean): Boolean = expanded || lineCount > 2
@@ -89,17 +103,35 @@ fun ChatComposer(
     onSpeech: () -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     onPickMedia: () -> Unit,
+    onPickCamera: () -> Unit = {},
+    enableSkills: Boolean = false,
+    skills: List<ComposerSkill> = emptyList(),
+    onChooseSkill: (ComposerSkill) -> Unit = {},
+    onCompact: () -> Unit = { container.chatController.compact() },
+    onSetMode: (Boolean) -> Unit = { container.chatController.setMode(it) },
+    onSend: () -> Boolean = { container.chatController.sendCurrentDraft() },
+    onAbort: () -> Unit = { container.chatController.abort() },
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val controller = container.chatController
-    val canSend = chat.draft.isNotBlank() || chat.draftAttachments.isNotEmpty()
-    val action = composerAction(chat.busy, canSend, recording)
+    val canSend = chat.draft.isNotBlank() || chat.draftAttachments.isNotEmpty() ||
+        chat.draftMentions.isNotEmpty() || chat.draftQuotes.isNotEmpty()
+    val seats = composerSeats(chat.busy, canSend, speechAvailable = true, recording = recording)
     var inputFocused by remember { mutableStateOf(false) }
+    var fieldValue by remember(chat.streamGeneration) { mutableStateOf(TextFieldValue(chat.draft)) }
+    val composing = fieldValue.composition != null
+    val context = LocalContext.current
+    val reduceMotion = remember(context) {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
     var expanded by rememberSaveable(chat.streamGeneration) { mutableStateOf(false) }
     var lineCount by remember { mutableIntStateOf(1) }
+    var editingQueueId by remember { mutableStateOf<String?>(null) }
+    var editingQueueText by remember { mutableStateOf("") }
     val showExpand = chat.draft.isNotEmpty() && composerShowsExpand(lineCount, expanded)
-    val compactLine = !expanded && lineCount <= 1 && chat.draftAttachments.isEmpty()
+    val compactLine = !expanded && lineCount <= 1 && chat.draftAttachments.isEmpty() &&
+        chat.draftMentions.isEmpty() && chat.draftQuotes.isEmpty()
     val panelShape = RoundedCornerShape(if (compactLine) UiMetrics.composerRadius.dp else UiMetrics.composerMultilineRadius.dp)
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -107,12 +139,39 @@ fun ChatComposer(
     val windowHeight = with(density) { LocalWindowInfo.current.containerSize.height.toDp() }
     val imeHeight = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     val available = windowHeight - imeHeight - 160.dp -
-        (if (chat.draftAttachments.isEmpty()) 0.dp else 74.dp) - (if (chat.planModeActive) 54.dp else 0.dp)
+        (if (chat.draftAttachments.isEmpty()) 0.dp else 74.dp) -
+        (if (chat.planModeActive) 54.dp else 0.dp) -
+        (if (chat.draftMentions.isEmpty() && chat.draftQuotes.isEmpty()) 0.dp else 54.dp)
     val fieldStyle = XType.chatBody(chatFontScale()).copy(color = c.text)
     val lineHeight = with(density) { fieldStyle.lineHeight.toDp() }
     val maxLines = UiMetrics.composerMaxLines(available.value, lineHeight.value)
     val expandedHeight = minOf(if (windowHeight < 500.dp) 180.dp else 248.dp, available.coerceAtLeast(96.dp))
     val placeholder = if (en) "Message…" else "发消息…"
+
+    LaunchedEffect(chat.draft) {
+        if (fieldValue.text != chat.draft) {
+            fieldValue = TextFieldValue(chat.draft, TextRange(chat.draft.length))
+        }
+    }
+
+    val slashQuery = ComposerCommands.slashQuery(chat.draft)
+    val slashItems = slashQuery?.let { ComposerCommands.filterBuiltinCommands(it) }
+    val skillItems = if (enableSkills && slashQuery != null) ComposerCommands.filterSkills(skills, slashQuery) else emptyList()
+    val mention = if (slashQuery == null) ComposerCommands.mentionQuery(chat.draft, chat.draft.length) else null
+    var mentionItems by remember { mutableStateOf<List<WorkspaceEntry>>(emptyList()) }
+    var mentionLoading by remember { mutableStateOf(false) }
+    LaunchedEffect(mention?.query) {
+        val active = mention
+        if (active == null) {
+            mentionItems = emptyList()
+            mentionLoading = false
+        } else {
+            mentionLoading = true
+            mentionItems = controller.fetchWorkspaceEntries(active.query, 30)
+            mentionLoading = false
+        }
+    }
+
     LaunchedEffect(chat.draft.isEmpty()) {
         if (chat.draft.isEmpty()) {
             expanded = false
@@ -125,6 +184,110 @@ fun ChatComposer(
             .padding(horizontal = UiMetrics.readingGutter.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        if (chat.queued.isNotEmpty()) {
+            QueuedPanel(
+                messages = chat.queued,
+                editingId = editingQueueId,
+                editingText = editingQueueText,
+                onEditingText = { editingQueueText = it },
+                onStartEdit = { message ->
+                    editingQueueId = message.id
+                    editingQueueText = message.text
+                },
+                onCancelEdit = { editingQueueId = null; editingQueueText = "" },
+                onCommitEdit = { id ->
+                    controller.updateQueued(id, editingQueueText)
+                    editingQueueId = null
+                    editingQueueText = ""
+                },
+                onRemove = { id ->
+                    if (editingQueueId == id) editingQueueId = null
+                    controller.removeQueued(id)
+                },
+                onSendNow = { id -> controller.sendQueuedNow(id) },
+            )
+        }
+
+        // Anchored above the input (never covering the field): `/` and `@` pickers.
+        if (slashItems != null) {
+            PickerCard {
+                PickerHead(if (en) "Commands" else "内置命令")
+                if (slashItems.isEmpty() && skillItems.isEmpty()) {
+                    PickerEmpty(if (en) "No matching commands" else "没有匹配的命令")
+                } else {
+                    for (command in slashItems) {
+                        PickerRow(onClick = {
+                            val rest = ComposerCommands.stripSlashToken(chat.draft)
+                            when (command.name) {
+                                "compact" -> {
+                                    controller.updateDraft("")
+                                    onCompact()
+                                }
+                                "plan" -> {
+                                    controller.updateDraft(rest)
+                                    onSetMode(true)
+                                }
+                                "agent" -> {
+                                    controller.updateDraft(rest)
+                                    onSetMode(false)
+                                }
+                            }
+                        }) {
+                            Text("/${command.name}", color = c.text, style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium)
+                            Text(if (en) command.descriptionEn else command.descriptionZh,
+                                color = c.secondary, style = XType.caption(),
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        }
+                    }
+                    if (skillItems.isNotEmpty()) {
+                        PickerHead(if (en) "Skills" else "技能")
+                        for (skill in skillItems) {
+                            PickerRow(onClick = { onChooseSkill(skill) }) {
+                                Text("/${skill.name}", color = c.text, style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium)
+                                Text(skill.description, color = c.secondary, style = XType.caption(),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (mention != null) {
+            PickerCard {
+                PickerHead(if (en) "References" else "引用工作区文件或文件夹")
+                if (mentionLoading) {
+                    PickerEmpty(if (en) "Searching…" else "正在搜索…")
+                } else if (mentionItems.isEmpty()) {
+                    PickerEmpty(if (en) "No matching files or folders" else "没有匹配的文件或文件夹")
+                } else {
+                    for (entry in mentionItems) {
+                        PickerRow(onClick = {
+                            val stripped = ComposerCommands.stripMentionQuery(chat.draft, mention)
+                            controller.updateDraft(stripped.text)
+                            controller.addMention(WorkspaceEntry(entry.path, entry.kind))
+                        }) {
+                            Icon(
+                                if (entry.kind == "dir") Icons.Outlined.Folder else Icons.Outlined.Description,
+                                contentDescription = null,
+                                tint = c.tertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                if (entry.kind == "dir") "${entry.path}/" else entry.path,
+                                color = c.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (chat.planModeActive) {
             val chip = RoundedCornerShape(16.dp)
             val exitLabel = if (en) "Exit plan mode" else "退出计划模式"
@@ -141,10 +304,53 @@ fun ChatComposer(
                 Icon(Icons.Outlined.Close, null, tint = c.tertiary, modifier = Modifier.size(14.dp))
             }
         }
+
+        if (chat.draftMentions.isNotEmpty() || chat.draftQuotes.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                chat.draftQuotes.forEachIndexed { index, quote ->
+                    ComposerChip(
+                        icon = { Icon(Icons.Outlined.FormatQuote, null, tint = c.tertiary, modifier = Modifier.size(14.dp)) },
+                        label = quote.lineSequence().firstOrNull().orEmpty().take(24).ifEmpty { if (en) "Quote" else "引用" },
+                        removeLabel = if (en) "Remove quote" else "移除引用",
+                        onRemove = { controller.removeQuote(index) },
+                    )
+                }
+                chat.draftMentions.forEach { entry ->
+                    ComposerChip(
+                        icon = {
+                            Icon(
+                                if (entry.kind == "dir") Icons.Outlined.Folder else Icons.Outlined.Description,
+                                null, tint = c.blue, modifier = Modifier.size(14.dp),
+                            )
+                        },
+                        label = "@${entry.path}",
+                        removeLabel = if (en) "Remove reference" else "移除引用",
+                        onRemove = { controller.removeMention(entry) },
+                    )
+                }
+            }
+        }
+
+        val glow = inputFocused && !reduceMotion
         Column(
-            Modifier.fillMaxWidth().shadow(if (c.dark) 0.dp else 1.dp, panelShape, clip = false)
+            Modifier.fillMaxWidth()
+                .shadow(
+                    if (glow) 10.dp else if (c.dark) 0.dp else 1.dp,
+                    panelShape,
+                    clip = false,
+                    ambientColor = if (glow) c.green.copy(alpha = 0.22f) else androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.04f),
+                    spotColor = if (glow) c.green.copy(alpha = 0.22f) else androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.04f),
+                )
                 .background(c.surface, panelShape)
-                .border(1.dp, if (inputFocused) c.ring else c.borderStrong, panelShape)
+                .border(
+                    1.dp,
+                    if (inputFocused) c.green.copy(alpha = 0.45f) else c.borderStrong,
+                    panelShape,
+                )
                 .padding(UiMetrics.composerInnerPadding.dp),
         ) {
             if (chat.draftAttachments.isNotEmpty()) {
@@ -171,13 +377,27 @@ fun ChatComposer(
                     ComposerAddMenu(
                         onPickFiles = onPickFiles,
                         onPickMedia = onPickMedia,
+                        onPickCamera = onPickCamera,
                         canPick = chat.draftAttachments.size < 8,
-                        onPlan = { controller.setMode(true) },
+                        onPlan = { onSetMode(true) },
+                        en = en,
+                        busySendPref = container.store.getPref(ChatController.KEY_BUSY_SEND, "queue"),
+                        onToggleBusySend = {
+                            val current = container.store.getPref(ChatController.KEY_BUSY_SEND, "queue")
+                            container.store.setPref(ChatController.KEY_BUSY_SEND, if (current == "now") "queue" else "now")
+                        },
                     )
                 }
                 BasicTextField(
-                    value = chat.draft,
-                    onValueChange = { controller.updateDraft(it, chat.streamGeneration) },
+                    value = fieldValue,
+                    onValueChange = { next ->
+                        fieldValue = next
+                        if (next.text.isEmpty() && chat.draftMentions.isNotEmpty() && chat.draft.isEmpty()) {
+                            controller.removeMention(chat.draftMentions.last())
+                        } else {
+                            controller.updateDraft(next.text, chat.streamGeneration)
+                        }
+                    },
                     modifier = Modifier.weight(1f)
                         .padding(start = if (chat.draft.isEmpty()) 0.dp else 12.dp)
                         .then(if (expanded) Modifier.height(expandedHeight) else Modifier.heightIn(min = 48.dp))
@@ -213,26 +433,185 @@ fun ChatComposer(
                         Spacer(Modifier.height((fieldHeight - 96.dp).coerceAtLeast(0.dp)))
                     }
                     val busyNow = chat.busy && container.store.getPref(ChatController.KEY_BUSY_SEND, "queue") == "now"
-                    ComposerPrimaryAction(
-                        action = action,
+                    ComposerSeatActions(
+                        seats = seats,
                         recording = recording,
-                        enabled = action != ComposerAction.Send || composerSendEnabled(canSend, chat.submitting),
+                        sendEnabled = composerSendEnabled(canSend, chat.submitting),
                         sendLabel = when {
+                            seats.sendIsStop -> if (en) "Stop" else "停止"
                             !chat.busy -> if (en) "Send" else "发送"
                             busyNow -> if (en) "Steer now" else "插话"
                             else -> if (en) "Add to queue" else "排队"
                         },
-                        onClick = {
-                            when (action) {
-                                ComposerAction.Stop -> if (recording) onSpeech() else controller.abort()
-                                ComposerAction.Voice -> onSpeech()
-                                ComposerAction.Send -> if (controller.sendCurrentDraft()) {
-                                    expanded = false
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
-                                }
+                        onMic = onSpeech,
+                        onSend = {
+                            if (composing) return@ComposerSeatActions
+                            if (seats.sendIsStop) {
+                                onAbort()
+                            } else if (onSend()) {
+                                expanded = false
+                                focusManager.clearFocus()
+                                keyboard?.hide()
                             }
                         },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PickerCard(content: @Composable () -> Unit) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.group)
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(c.surface)
+            .border(UiRadius.hairline, c.borderStrong, shape),
+    ) { content() }
+}
+
+@Composable
+private fun PickerHead(text: String) {
+    val c = LocalXColors.current
+    Text(
+        text,
+        color = c.tertiary,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun PickerEmpty(text: String) {
+    val c = LocalXColors.current
+    Text(text, color = c.tertiary, style = XType.caption(),
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp))
+}
+
+@Composable
+private fun PickerRow(onClick: () -> Unit, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun ComposerChip(
+    icon: @Composable () -> Unit,
+    label: String,
+    removeLabel: String,
+    onRemove: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val shape = RoundedCornerShape(UiRadius.pill)
+    Row(
+        Modifier.heightIn(min = 48.dp).clip(shape).background(c.surface)
+            .border(UiRadius.hairline, c.borderStrong, shape)
+            .padding(start = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        icon()
+        Text(label, color = c.text, style = XType.caption(), maxLines = 1,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
+        Box(
+            Modifier.size(48.dp).clickable(role = Role.Button, onClick = onRemove)
+                .semantics { contentDescription = removeLabel },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(Icons.Outlined.Close, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun QueuedPanel(
+    messages: List<QueuedMessage>,
+    editingId: String?,
+    editingText: String,
+    onEditingText: (String) -> Unit,
+    onStartEdit: (QueuedMessage) -> Unit,
+    onCancelEdit: () -> Unit,
+    onCommitEdit: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onSendNow: (String) -> Unit,
+) {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    val shape = RoundedCornerShape(UiRadius.group)
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(c.surface)
+            .border(UiRadius.hairline, c.border, shape).padding(vertical = 4.dp),
+    ) {
+        Text(
+            if (en) "Queued (${messages.size})" else "排队（${messages.size}）",
+            color = c.tertiary,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+        messages.forEach { message ->
+            val editing = editingId == message.id
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (editing) {
+                    BasicTextField(
+                        value = editingText,
+                        onValueChange = onEditingText,
+                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.text),
+                        cursorBrush = SolidColor(c.primary),
+                        maxLines = 3,
+                        decorationBox = { inner -> Box(Modifier.padding(vertical = 8.dp)) { inner() } },
+                    )
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Check,
+                        contentDescription = if (en) "Save queued message" else "保存排队消息",
+                        onClick = { onCommitEdit(message.id) },
+                        iconSize = 18.dp, visualSize = 44.dp, tint = c.blue,
+                    )
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Close,
+                        contentDescription = if (en) "Cancel edit" else "取消编辑",
+                        onClick = onCancelEdit,
+                        iconSize = 18.dp, visualSize = 44.dp, tint = c.tertiary,
+                    )
+                } else {
+                    Text(
+                        message.text.ifBlank { if (en) "(attachments)" else "（附件）" },
+                        color = c.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Edit,
+                        contentDescription = if (en) "Edit queued message" else "编辑排队消息",
+                        onClick = { onStartEdit(message) },
+                        iconSize = 18.dp, visualSize = 44.dp, tint = c.secondary,
+                    )
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Delete,
+                        contentDescription = if (en) "Delete queued message" else "删除排队消息",
+                        onClick = { onRemove(message.id) },
+                        iconSize = 18.dp, visualSize = 44.dp, tint = c.red,
+                    )
+                    XInlineIconButton(
+                        icon = Icons.Outlined.Send,
+                        contentDescription = if (en) "Send queued message now" else "立即发送",
+                        onClick = { onSendNow(message.id) },
+                        iconSize = 18.dp, visualSize = 44.dp, tint = c.blue,
                     )
                 }
             }
@@ -244,11 +623,14 @@ fun ChatComposer(
 private fun ComposerAddMenu(
     onPickFiles: () -> Unit,
     onPickMedia: () -> Unit,
+    onPickCamera: () -> Unit,
     canPick: Boolean,
     onPlan: () -> Unit,
+    en: Boolean,
+    busySendPref: String,
+    onToggleBusySend: () -> Unit,
 ) {
     val c = LocalXColors.current
-    val en = LocalAppLocale.current == "en"
     var open by remember { mutableStateOf(false) }
     Box {
         XInlineIconButton(
@@ -268,6 +650,12 @@ private fun ComposerAddMenu(
                 onClick = { open = false; onPickMedia() },
             )
             DropdownMenuItem(
+                text = { Text(if (en) "Camera" else "拍照") },
+                leadingIcon = { Icon(Icons.Outlined.CameraAlt, null) },
+                enabled = canPick,
+                onClick = { open = false; onPickCamera() },
+            )
+            DropdownMenuItem(
                 text = { Text(if (en) "Files" else "文件") },
                 leadingIcon = { Icon(Icons.Outlined.Description, null) },
                 enabled = canPick,
@@ -278,47 +666,92 @@ private fun ComposerAddMenu(
                 leadingIcon = { Icon(Icons.Outlined.Assignment, null) },
                 onClick = { open = false; onPlan() },
             )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        if (en) {
+                            if (busySendPref == "now") "While running: steer now (tap to queue)" else "While running: queue (tap to steer now)"
+                        } else {
+                            if (busySendPref == "now") "运行中发送：插话（点按改为排队）" else "运行中发送：排队（点按改为插话）"
+                        },
+                    )
+                },
+                leadingIcon = { Icon(Icons.Outlined.Send, null) },
+                onClick = { onToggleBusySend(); open = false },
+            )
         }
     }
 }
 
 @Composable
-private fun ComposerPrimaryAction(
-    action: ComposerAction,
+private fun ComposerSeatActions(
+    seats: com.xgrass.chat.ui.ComposerSeats,
     recording: Boolean,
-    enabled: Boolean,
+    sendEnabled: Boolean,
     sendLabel: String,
-    onClick: () -> Unit,
+    onMic: () -> Unit,
+    onSend: () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
-    val label = when (action) {
-        ComposerAction.Stop -> if (recording) (if (en) "Stop voice input" else "停止语音输入") else (if (en) "Stop" else "停止")
-        ComposerAction.Voice -> if (en) "Voice input" else "语音输入"
-        ComposerAction.Send -> sendLabel
-    }
-    val fill = when {
-        !enabled -> c.surfaceStrong
-        action == ComposerAction.Stop -> c.red
-        else -> c.primary
-    }
-    val tint = when {
-        !enabled -> c.caption
-        action == ComposerAction.Stop -> c.onDanger
-        else -> c.primaryForeground
-    }
-    Box(
-        Modifier.size(48.dp).clip(CircleShape).clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(Modifier.size(UiMetrics.composerKey.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
-            val icon = when (action) {
-                ComposerAction.Stop -> Icons.Outlined.Stop
-                ComposerAction.Voice -> Icons.Outlined.GraphicEq
-                ComposerAction.Send -> Icons.Outlined.ArrowUpward
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (seats.showMic) {
+            val micLabel = if (recording) (if (en) "Stop voice input" else "停止语音输入") else (if (en) "Voice input" else "语音输入")
+            Box(
+                Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onMic)
+                    .semantics { contentDescription = micLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (seats.micPrimary) {
+                    Box(
+                        Modifier.size(UiMetrics.composerKey.dp)
+                            .background(if (recording) c.red else c.primary, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            if (recording) Icons.Outlined.Stop else Icons.Outlined.GraphicEq,
+                            contentDescription = null,
+                            tint = if (recording) c.onDanger else c.primaryForeground,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier.size(UiMetrics.composerKey.dp)
+                            .border(1.dp, c.borderStrong, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))
+                    }
+                }
             }
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        }
+        if (seats.showSend) {
+            val fill = when {
+                seats.sendIsStop -> c.red
+                sendEnabled -> c.primary
+                else -> c.surfaceStrong
+            }
+            val tint = when {
+                seats.sendIsStop -> c.onDanger
+                sendEnabled -> c.primaryForeground
+                else -> c.caption
+            }
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .clickable(enabled = seats.sendIsStop || sendEnabled, role = Role.Button, onClick = onSend)
+                    .semantics { contentDescription = sendLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(UiMetrics.composerKey.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (seats.sendIsStop) Icons.Outlined.Stop else Icons.Outlined.ArrowUpward,
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
         }
     }
 }

@@ -194,6 +194,8 @@ data class ChatState(
     val historyError: String? = null,
     val draft: String = "",
     val draftAttachments: List<com.xgrass.chat.data.PendingAttachment> = emptyList(),
+    val draftMentions: List<com.xgrass.chat.data.WorkspaceEntry> = emptyList(),
+    val draftQuotes: List<String> = emptyList(),
     val submitting: Boolean = false,
     val submitError: String? = null,
     val notice: String? = null,
@@ -496,6 +498,8 @@ object ChatReducer {
     fun adoptLocalSession(fresh: ChatState, preserved: ChatState): ChatState = fresh.copy(
         draft = preserved.draft,
         draftAttachments = preserved.draftAttachments,
+        draftMentions = preserved.draftMentions,
+        draftQuotes = preserved.draftQuotes,
         submitting = preserved.submitting,
         submitError = preserved.submitError,
         queued = preserved.queued,

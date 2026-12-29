@@ -190,6 +190,23 @@ object TurnMetrics {
         return String.format(Locale.US, "%.2f s", rounded / 1000.0)
     }
 
+    /** Wall-clock time converted into compact d / h / m / s units. */
+    fun formatWallDuration(milliseconds: Long): String {
+        val rounded = nonNegative(milliseconds)
+        if (rounded < 1000) return "${rounded}ms"
+        var remaining = Math.round(rounded / 1000.0)
+        val days = remaining / 86_400; remaining %= 86_400
+        val hours = remaining / 3_600; remaining %= 3_600
+        val minutes = remaining / 60
+        val seconds = remaining % 60
+        val parts = ArrayList<String>()
+        if (days > 0) parts.add("${days}d")
+        if (hours > 0) parts.add("${hours}h")
+        if (minutes > 0) parts.add("${minutes}m")
+        if (seconds > 0 || parts.isEmpty()) parts.add("${seconds}s")
+        return parts.joinToString(" ")
+    }
+
     /**
      * Cache-read share without rounding a partial hit to 100%, mirroring
      * `formatCacheHitPercent(cacheRead, prompt, 0)`.

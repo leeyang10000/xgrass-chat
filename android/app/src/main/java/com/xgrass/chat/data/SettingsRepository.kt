@@ -2,6 +2,7 @@ package com.xgrass.chat.data
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import java.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -124,5 +125,37 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
         HarnessApi.validateMeta(payload)
     }
 
+    fun maxSkillZipBytes(): Long = MAX_SKILL_ZIP_BYTES
+
+    fun validateSkillZipSize(bytes: Int): String? =
+        if (bytes > MAX_SKILL_ZIP_BYTES) "压缩包超过 48 MB 上限（中继 64 MB base64 限制）" else null
+
+    suspend fun importSkillZip(bytes: ByteArray, fileName: String): NodeMeta {
+        validateSkillZipSize(bytes.size)?.let { throw HarnessError(it, code = "zip_too_large") }
+        val encoded = Base64.getEncoder().encodeToString(bytes)
+        val payload = call { _, api ->
+            api.postJson(
+                "/api/skills/import",
+                Json.obj("data" to encoded, "fileName" to fileName, "source" to "mobile"),
+            ) ?: throw HarnessError("技能导入响应为空")
+        }
+        return HarnessApi.validateMeta(payload)
+    }
+
+    suspend fun importSkillMarkdown(markdown: String, fileName: String): NodeMeta {
+        val payload = call { _, api ->
+            api.postJson(
+                "/api/skills/import",
+                Json.obj("markdown" to markdown, "fileName" to fileName, "source" to "mobile"),
+            ) ?: throw HarnessError("技能导入响应为空")
+        }
+        return HarnessApi.validateMeta(payload)
+    }
+
     private fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    companion object {
+        /** Base64 expands by 33%; relay/host body limit is 64 MB. */
+        const val MAX_SKILL_ZIP_BYTES = 48L * 1024 * 1024
+    }
 }
