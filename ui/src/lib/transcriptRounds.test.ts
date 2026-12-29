@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  activeTranscriptRound,
   flyoutNeedsOlder,
   transcriptRoundMarkers,
   TURN_RAIL_VISIBLE,
@@ -62,4 +63,55 @@ test("flyout loads older rounds near the top of a long list", () => {
     flyoutNeedsOlder({ scrollTop: 80, scrollHeight: 800, clientHeight: 220 }),
     false,
   );
+});
+
+test("a transcript pinned at the bottom keeps the latest round", () => {
+  const rounds = [
+    { id: "u1", label: "first" },
+    { id: "u2", label: "second" },
+    { id: "u3", label: "third" },
+  ];
+  const root = {
+    scrollHeight: 2000,
+    scrollTop: 1600,
+    clientHeight: 400,
+    getBoundingClientRect() {
+      return { top: 0 };
+    },
+    querySelector() {
+      return null;
+    },
+  } as unknown as HTMLElement;
+  assert.equal(activeTranscriptRound(root, rounds), "u3");
+});
+
+test("a mid-scroll transcript stays on the round at the probe line", () => {
+  const rounds = [
+    { id: "u1", label: "first" },
+    { id: "u2", label: "second" },
+    { id: "u3", label: "third" },
+  ];
+  const tops = new Map([
+    ["u1", 10],
+    ["u2", 40],
+    ["u3", 400],
+  ]);
+  const root = {
+    scrollHeight: 2000,
+    scrollTop: 200,
+    clientHeight: 400,
+    getBoundingClientRect() {
+      return { top: 0 };
+    },
+    querySelector(selector: string) {
+      const id = /data-entry-id="([^"]+)"/.exec(selector)?.[1];
+      if (!id) return null;
+      return {
+        getBoundingClientRect() {
+          return { top: tops.get(id) ?? 999 };
+        },
+      };
+    },
+  } as unknown as HTMLElement;
+  assert.equal(activeTranscriptRound(root, rounds), "u2");
 });

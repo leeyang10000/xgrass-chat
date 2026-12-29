@@ -36,18 +36,32 @@ export function flyoutNeedsOlder(node: {
   return node.scrollTop < FLYOUT_OLDER_SLACK;
 }
 
+const BOTTOM_SLACK = 4;
+
+function transcriptAtBottom(root: HTMLElement): boolean {
+  return root.scrollHeight - root.scrollTop - root.clientHeight <= BOTTOM_SLACK;
+}
+
 /** The round whose user row sits at or above the viewport probe line. */
 export function activeTranscriptRound(
   root: HTMLElement,
   rounds: TranscriptRound[],
 ): string | null {
   if (rounds.length === 0) return null;
+  // Stick to the latest round once the transcript is pinned at the end;
+  // the last prompt may still sit above the probe while its reply fills
+  // the viewport.
+  if (transcriptAtBottom(root)) return rounds[rounds.length - 1].id;
   const probe = root.getBoundingClientRect().top + 48;
   let active = rounds[0].id;
   for (const round of rounds) {
     const node = root.querySelector(`[data-entry-id="${cssEscape(round.id)}"]`);
-    if (!(node instanceof HTMLElement)) continue;
-    if (node.getBoundingClientRect().top <= probe + 8) active = round.id;
+    if (!node || typeof (node as HTMLElement).getBoundingClientRect !== "function") {
+      continue;
+    }
+    if ((node as HTMLElement).getBoundingClientRect().top <= probe + 8) {
+      active = round.id;
+    }
     else break;
   }
   return active;
