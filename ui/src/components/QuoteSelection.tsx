@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocale } from "../lib/locale";
+import { ingestTaskQuote } from "../lib/taskQuoteSink";
 
 /**
  * Slim DOM selection helper: only a range wholly inside one settled
  * `[data-text-interaction-source]` is admitted. It is document-wide so text in
- * portaled overlays (TaskPreview) is quote-capable too. The floating pill stays
+ * portaled overlays (TaskPreview) is quote-capable too; quotes taken inside a
+ * task card go to that overlay composer, not the main-agent draft. The floating pill stays
  * above the first selected line and keeps the highlight alive via preventDefault.
  */
 
@@ -460,7 +462,11 @@ export function QuoteSelection({
       dismiss();
       return;
     }
-    onQuoteRef.current(current.text);
+    if (current.source.closest(".task-preview-card")) {
+      ingestTaskQuote(current.text);
+    } else {
+      onQuoteRef.current(current.text);
+    }
     document.getSelection()?.removeAllRanges();
     dismiss();
   };

@@ -50,6 +50,7 @@ import {
   type TaskPreviewHint,
 } from "../lib/taskPreview";
 import { taskComposerDraftKey } from "../lib/composerDraft";
+import { registerTaskQuoteSink } from "../lib/taskQuoteSink";
 import { useComposerDraft } from "../lib/useComposerDraft";
 import { extractDraft } from "../mentions";
 import { formatBodyWithQuotes } from "../quotes";
@@ -318,6 +319,12 @@ export function TaskPreview({
   const [question, setQuestion] = useState<QuestionAsk | null>(null);
   const [planReview, setPlanReview] = useState<PlanReviewAsk | null>(null);
   const [focusSignal, setFocusSignal] = useState(1);
+  useEffect(() => {
+    return registerTaskQuoteSink((text) => {
+      setQuotes((current) => [...current, text]);
+      setFocusSignal((value) => value + 1);
+    });
+  }, []);
   const modeRequestRef = useRef<Promise<void> | null>(null);
   const answeredQuestionRef = useRef<string | null>(null);
   const optimisticSendsRef = useRef<Array<{ text: string; at: number }>>([]);
