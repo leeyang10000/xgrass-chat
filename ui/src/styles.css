@@ -9206,6 +9206,7 @@ html.tauri .attachment-preview-overlay {
 
 .quote-preview-close {
   opacity: 0;
+  color: var(--red);
 }
 
 .quote-preview[data-removable]:focus-within .quote-preview-mark {

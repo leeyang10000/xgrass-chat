@@ -32,6 +32,7 @@ import {
   type BuiltinSlashCommand,
 } from "../skills";
 import { mentionQuery, stripMentionQuery } from "../mentions";
+import { isImageFile } from "../preview";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
@@ -643,6 +644,26 @@ export function Composer({
         (file) => !(file.name === target.name && file.size === target.size),
       ),
     );
+    requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));
+  };
+
+  /** Chips sit before the draft. Backspace at caret 0 pops the rightmost one.
+   * Image thumbs stay until their overlay close is clicked. */
+  const removeChipBeforeCaret = () => {
+    if (mentions.length > 0) {
+      removeMention(mentions[mentions.length - 1]);
+      return true;
+    }
+    const documents = files.filter((file) => !isImageFile(file));
+    if (documents.length > 0) {
+      removeFile(documents[documents.length - 1]);
+      return true;
+    }
+    if (quotes.length > 0) {
+      removeQuote(quotes.length - 1);
+      return true;
+    }
+    return false;
   };
 
   const pickFiles = () => picker.current?.click();
@@ -1012,16 +1033,15 @@ export function Composer({
                     !event.altKey
                   ) {
                     const node = event.currentTarget;
-                    // Mention chips live outside the draft, so Backspace at
-                    // the start removes the last reference. Attached images
-                    // stay until the chip close button is clicked.
+                    // File, quote, and mention chips live outside the draft, so
+                    // Backspace at the start removes the chip just before the
+                    // caret — the rightmost chip in the row.
                     if (
                       node.selectionStart === node.selectionEnd &&
                       node.selectionStart === 0 &&
-                      mentions.length > 0
+                      removeChipBeforeCaret()
                     ) {
                       event.preventDefault();
-                      removeMention(mentions[mentions.length - 1]);
                       return;
                     }
                   }
