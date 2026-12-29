@@ -360,9 +360,10 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
             "For an interrupted task: the user or host already stopped it. Write one short sentence starting with `任务 #<id>` (English: `Task #<id>`) that it was stopped. Do not call send_subagent, dispatch_task, or otherwise resume, retry, or replace it. Only continue that task if the user's latest message explicitly asks to resume it.\n",
         );
     }
-    if notices.iter().any(|notice| {
-        notice.summary.is_some() && notice.kind != PoolNoticeKind::TaskInterrupted
-    }) {
+    if notices
+        .iter()
+        .any(|notice| notice.summary.is_some() && notice.kind != PoolNoticeKind::TaskInterrupted)
+    {
         text.push_str(
             "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`), then for a completed task give the answer in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give a short failure line from the summary.\n",
         );
@@ -2102,6 +2103,7 @@ impl ChatService {
             });
         let mut messages = Value::Array(Vec::new());
         let mut summary = Value::Null;
+        let mut stats = Value::Null;
         if !matches!(transcript, PreviewTranscript::Meta) {
             if let Some(session_id) = task.session_id.as_deref() {
                 let (store, cwd) = {
@@ -2119,7 +2121,13 @@ impl ChatService {
                 };
                 messages = loaded.messages;
                 summary = loaded.summary;
+                stats = loaded.stats;
             }
+            let window = {
+                let runtime = self.inner.runtime.read().expect("runtime lock");
+                runtime.subagents.task_route(&task).1.context_window
+            };
+            crate::history::ensure_stats_context_window(&mut stats, window);
         }
         let pending = self.inner.subagent_questions.snapshot().filter(|pending| {
             pending.task_id == task_id && pending.sub_agent_id == task.sub_agent_id
@@ -2202,6 +2210,9 @@ impl ChatService {
             "skills": skills,
             "mode": mode,
         });
+        if !stats.is_null() {
+            payload["stats"] = stats;
+        }
         if let Some(pending) = pending {
             payload["pendingQuestion"] = json!({
                 "requestId": pending.request_id,

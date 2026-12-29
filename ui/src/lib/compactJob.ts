@@ -1,5 +1,6 @@
 import type { CompactEntry, CompactionJobView, Entry } from "../types";
 import type { Translator } from "../locale/translate";
+import { liveAssistantIndex } from "../turns.ts";
 
 const CODE_HEAD = /^[A-Z][A-Z0-9_]*$/;
 
@@ -66,12 +67,77 @@ function jobSummary(job: CompactionJobView): string {
   return typeof job.summary === "string" ? job.summary.trim() : "";
 }
 
+function compactSignature(entry: CompactEntry): string {
+  return `${entry.count}\0${(entry.summary ?? "").trim()}`;
+}
+
+function sameCompactFold(
+  entry: CompactEntry,
+  count: number,
+  summary: string,
+): boolean {
+  if (entry.error) return false;
+  if (entry.count !== count) return false;
+  const existing = (entry.summary ?? "").trim();
+  if (summary && existing && existing !== summary) return false;
+  return true;
+}
+
+/** Drop adjacent compact rows that show the same fold. */
+export function dedupeAdjacentCompacts(entries: Entry[]): Entry[] {
+  const next: Entry[] = [];
+  for (const entry of entries) {
+    const previous = next[next.length - 1];
+    if (
+      entry.kind === "compact" &&
+      !entry.error &&
+      previous?.kind === "compact" &&
+      !previous.error &&
+      compactSignature(entry) === compactSignature(previous)
+    ) {
+      if (entry.jobId && !previous.jobId) {
+        next[next.length - 1] = { ...previous, jobId: entry.jobId };
+      }
+      continue;
+    }
+    next.push(entry);
+  }
+  return next.length === entries.length ? entries : next;
+}
+
+/**
+ * Compact rows that landed after the live assistant belong with the folded
+ * history, not under the running reply.
+ */
+export function placeCompactsBeforeLive(entries: Entry[]): Entry[] {
+  const live = liveAssistantIndex(entries);
+  if (live === -1) return entries;
+  let end = live + 1;
+  while (end < entries.length && entries[end]?.kind === "compact") {
+    end += 1;
+  }
+  if (end === live + 1) return entries;
+  const trailing = entries.slice(live + 1, end);
+  return [
+    ...entries.slice(0, live),
+    ...trailing,
+    entries[live],
+    ...entries.slice(end),
+  ];
+}
+
+/** Dedupe identical compact rows and keep them in front of the live reply. */
+export function normalizeCompactRows(entries: Entry[]): Entry[] {
+  return placeCompactsBeforeLive(dedupeAdjacentCompacts(entries));
+}
+
 /**
  * Upsert one background compaction job row by job id (dedupe on reconnect).
  *
  * Automatic passes only appear once they fold history (or already have a
  * row). Manual jobs show every state. The fold body is the checkpoint
- * summary, never a placeholder ellipsis.
+ * summary, never a placeholder ellipsis. An applied job that matches a
+ * history checkpoint (no jobId) merges into that row instead of stacking.
  */
 export function applyCompactJob(
   previous: Entry[],
@@ -103,7 +169,29 @@ export function applyCompactJob(
       error,
       summary: summary || current.summary,
     };
-    return next;
+    return normalizeCompactRows(next);
+  }
+  const historyIndex =
+    appliedFold && !error
+      ? previous.findIndex(
+          (entry) =>
+            entry.kind === "compact" &&
+            !entry.jobId &&
+            sameCompactFold(entry, count, summary),
+        )
+      : -1;
+  if (historyIndex !== -1) {
+    const next = [...previous];
+    const current = next[historyIndex] as CompactEntry;
+    next[historyIndex] = {
+      ...current,
+      jobId: job.id,
+      count,
+      live,
+      error,
+      summary: summary || current.summary,
+    };
+    return normalizeCompactRows(next);
   }
   const entry: CompactEntry = {
     kind: "compact",
@@ -115,8 +203,8 @@ export function applyCompactJob(
     live,
     error,
   };
-  if (insertBeforeIndex === -1) return [...previous, entry];
   const next = [...previous];
-  next.splice(insertBeforeIndex, 0, entry);
-  return next;
+  if (insertBeforeIndex === -1) next.push(entry);
+  else next.splice(insertBeforeIndex, 0, entry);
+  return normalizeCompactRows(next);
 }

@@ -31,7 +31,10 @@ pub use forget::{
     AppliedForget, ForgetArchive, ForgetHints, ForgetPlan, ForgetPolicy, ForgetTrigger, LocalIndex,
     PruneOp, INDEX_TOKEN_BUDGET, LOCAL_STRATEGY,
 };
-pub use region::{measure, select_compactable_range, select_manual_range, Range};
+pub use region::{
+    measure, pressure_fold_worthwhile, select_compactable_range, select_manual_range, Range,
+    MIN_PRESSURE_FOLD_TOKENS,
+};
 pub use route::{answered_route, AnsweredRoute, SummaryRoute, SummaryRouteResolver};
 pub use snapshot::SessionSnapshot;
 pub use spec::{resolve_compact_spec, CompactSpec};

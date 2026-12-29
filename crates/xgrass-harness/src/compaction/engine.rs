@@ -312,6 +312,9 @@ impl<'a> CompactionEngine<'a> {
         if measurement.total_tokens < spec.threshold_tokens {
             return Ok(None);
         }
+        if !region::pressure_fold_worthwhile(&measurement, spec, None) {
+            return Ok(None);
+        }
 
         let mut last: Option<CompactionOutcome> = None;
         for _ in 0..=spec.compaction_retries {
@@ -320,6 +323,9 @@ impl<'a> CompactionEngine<'a> {
             else {
                 break;
             };
+            if !region::pressure_fold_worthwhile(&measurement, spec, Some(&range)) {
+                break;
+            }
             last = Some(self.compact_range(range, spec).await?);
             measurement = self.measure();
             if measurement.total_tokens < spec.threshold_tokens {

@@ -930,6 +930,7 @@ impl SubAgentRuntime {
             sub.id,
             task.id,
             session_id.clone(),
+            profile.context_window,
         );
         let capability_prompt = {
             let settings = self.settings.read().expect("settings lock");
@@ -2535,6 +2536,18 @@ fn worker_usage_payload(usage: &xgrass_harness::llm::TokenUsage) -> Value {
     Value::Object(payload)
 }
 
+fn attach_occupancy(payload: &mut Value, window: Option<u64>, pressure: Option<u64>) {
+    let Some(object) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(window) = window {
+        object.insert("context_window".into(), json!(window));
+    }
+    if let Some(pressure) = pressure {
+        object.insert("pressure_tokens".into(), json!(pressure));
+    }
+}
+
 /// Sum the child session's per-message usage across routes into one usage
 /// note shaped like the lead `context` event (snake_case token buckets).
 fn summarize_child_usage(events: &[xgrass_harness::session::SessionEvent]) -> Value {
@@ -2605,8 +2618,10 @@ fn worker_sink(
     sub_agent_id: i64,
     task_id: i64,
     child_id: String,
+    context_window: Option<u64>,
 ) -> EventSink {
     let events = events.into();
+    let last_pressure = Mutex::new(None::<u64>);
     Arc::new(move |event: AgentEvent| {
         let base = json!({
             "name": name,
@@ -2716,7 +2731,13 @@ fn worker_sink(
             AgentEvent::WorkspaceChanges { summary } => {
                 json!({ "status": "working", "event": "workspace-changes", "workspaceChanges": summary })
             }
-            AgentEvent::Usage { usage } => worker_usage_payload(&usage),
+            AgentEvent::Usage { usage } => {
+                let pressure = usage.billed_input();
+                *last_pressure.lock().expect("worker pressure lock") = Some(pressure);
+                let mut payload = worker_usage_payload(&usage);
+                attach_occupancy(&mut payload, context_window, Some(pressure));
+                payload
+            }
             AgentEvent::Timing {
                 first_token_ms,
                 decode_ms,
@@ -2741,7 +2762,38 @@ fn worker_sink(
                 if !model.is_empty() {
                     payload.insert("model".into(), json!(model));
                 }
-                Value::Object(payload)
+                let mut payload = Value::Object(payload);
+                attach_occupancy(
+                    &mut payload,
+                    context_window,
+                    *last_pressure.lock().expect("worker pressure lock"),
+                );
+                payload
+            }
+            AgentEvent::ContextBreakdown {
+                system_tokens,
+                tools_tokens,
+                message_tokens,
+                skills_tokens,
+                mcp_tokens,
+                subagent_tokens,
+            } => {
+                let mut payload = json!({
+                    "status": "working",
+                    "event": "context",
+                    "system_tokens": system_tokens,
+                    "tools_tokens": tools_tokens,
+                    "message_tokens": message_tokens,
+                    "skills_tokens": skills_tokens,
+                    "mcp_tokens": mcp_tokens,
+                    "subagent_tokens": subagent_tokens,
+                });
+                attach_occupancy(
+                    &mut payload,
+                    context_window,
+                    *last_pressure.lock().expect("worker pressure lock"),
+                );
+                payload
             }
             AgentEvent::Error { message } => {
                 json!({ "status": "working", "event": "error", "message": message })
@@ -3719,7 +3771,7 @@ mod tests {
     #[test]
     fn worker_sink_forwards_retry_events_as_retrying() {
         let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
-        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), None);
         sink(AgentEvent::Retry {
             turn: 1,
             step: 2,
@@ -3744,7 +3796,7 @@ mod tests {
     #[test]
     fn worker_sink_forwards_usage_as_context_events() {
         let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
-        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), None);
         sink(AgentEvent::Usage {
             usage: xgrass_harness::llm::TokenUsage {
                 input_tokens: 12,
@@ -3766,12 +3818,57 @@ mod tests {
         assert_eq!(agent["cache_write_tokens"], 1);
         assert_eq!(agent["total_tokens"], 20);
         assert_eq!(agent["taskId"], 9);
+        assert!(agent.get("context_window").is_none());
+        assert_eq!(agent["pressure_tokens"], 16);
+    }
+
+    #[test]
+    fn worker_sink_usage_carries_context_occupancy() {
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), Some(128_000));
+        sink(AgentEvent::Usage {
+            usage: xgrass_harness::llm::TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                total_tokens: Some(20),
+                cache_read_tokens: Some(3),
+                cache_write_tokens: Some(1),
+                reasoning_tokens: None,
+            },
+        });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("subagent event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["context_window"], 128_000);
+        assert_eq!(agent["pressure_tokens"], 16);
+    }
+
+    #[test]
+    fn worker_sink_forwards_context_breakdown() {
+        let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), Some(32_000));
+        sink(AgentEvent::ContextBreakdown {
+            system_tokens: 1_600,
+            tools_tokens: 8_200,
+            message_tokens: 700,
+            skills_tokens: 0,
+            mcp_tokens: 0,
+            subagent_tokens: 0,
+        });
+        let ChatEvent::Subagent { agent } = rx.try_recv().expect("subagent event") else {
+            panic!("expected subagent event");
+        };
+        assert_eq!(agent["event"], "context");
+        assert_eq!(agent["context_window"], 32_000);
+        assert_eq!(agent["system_tokens"], 1_600);
+        assert_eq!(agent["tools_tokens"], 8_200);
+        assert_eq!(agent["message_tokens"], 700);
     }
 
     #[test]
     fn worker_sink_forwards_timing_as_context_events() {
         let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
-        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), None);
         sink(AgentEvent::Timing {
             turn: 1,
             step: 0,
@@ -4052,7 +4149,7 @@ mod tests {
     #[test]
     fn worker_sink_forwards_mode_and_step_events() {
         let (tx, mut rx) = crate::events::ChatEventBus::channel(4);
-        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into());
+        let sink = worker_sink(tx, "worker-1".into(), 7, 9, "child-1".into(), None);
         sink(AgentEvent::Mode {
             active: true,
             pending: false,

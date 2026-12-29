@@ -8,6 +8,7 @@ import {
   hasActivityStats,
   hasContextBreakdown,
   hasUsageStats,
+  normalizeSessionStats,
   statsBilledInput,
   statsContextRows,
   statsContextSegments,
@@ -157,6 +158,19 @@ test("occupancy rounds, caps at 100 and waits for both sides", () => {
     statsOccupancyPercent({ ...EMPTY_SESSION_STATS, pressureTokens: 100 }),
     null,
   );
+});
+
+test("a seeded window still yields occupancy when later usage omits it", () => {
+  const seeded = normalizeSessionStats({ contextWindow: 128000 });
+  const stats = foldSessionStats(seeded, {
+    type: "context",
+    input_tokens: 67700,
+    cache_read_tokens: 0,
+    output_tokens: 40,
+  });
+  assert.equal(stats.contextWindow, 128000);
+  assert.equal(stats.pressureTokens, 67700);
+  assert.equal(statsOccupancyPercent(stats), 53);
 });
 
 test("context breakdown last-wins and lists every non-empty row", () => {

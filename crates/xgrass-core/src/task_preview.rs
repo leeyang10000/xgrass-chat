@@ -73,6 +73,7 @@ impl CacheInner {
 pub(crate) struct LoadedPreview {
     pub messages: Value,
     pub summary: Value,
+    pub stats: Value,
 }
 
 pub(crate) struct TaskPreviewCache {
@@ -123,6 +124,11 @@ impl TaskPreviewCache {
                     Some(LoadedPreview {
                         messages: entry.messages.clone(),
                         summary: entry.summary.clone(),
+                        stats: entry
+                            .events
+                            .as_ref()
+                            .map(|events| crate::history::child_session_stats(events))
+                            .unwrap_or(Value::Null),
                     })
                 } else {
                     None
@@ -138,12 +144,21 @@ impl TaskPreviewCache {
             Ok((_header, events)) => {
                 self.parse_count.fetch_add(1, Ordering::SeqCst);
                 let (messages, summary) = crate::history::build_task_preview(&events);
-                (LoadedPreview { messages, summary }, Some(Arc::new(events)))
+                let stats = crate::history::child_session_stats(&events);
+                (
+                    LoadedPreview {
+                        messages,
+                        summary,
+                        stats,
+                    },
+                    Some(Arc::new(events)),
+                )
             }
             Err(_) => (
                 LoadedPreview {
                     messages: Value::Array(Vec::new()),
                     summary: Value::Null,
+                    stats: Value::Null,
                 },
                 None,
             ),
@@ -199,6 +214,11 @@ impl TaskPreviewCache {
                     entry.full.clone().map(|messages| LoadedPreview {
                         messages,
                         summary: entry.summary.clone(),
+                        stats: entry
+                            .events
+                            .as_ref()
+                            .map(|events| crate::history::child_session_stats(events))
+                            .unwrap_or(Value::Null),
                     })
                 } else {
                     None
@@ -218,11 +238,13 @@ impl TaskPreviewCache {
                 return LoadedPreview {
                     messages: Value::Array(Vec::new()),
                     summary: Value::Null,
+                    stats: Value::Null,
                 };
             }
         };
         let (full_messages, summary) = crate::history::build_task_preview_full(&events);
         let (outline, _) = crate::history::build_task_preview(&events);
+        let stats = crate::history::child_session_stats(&events);
         let stamp_after = file_stamp(&path);
         if stamp.is_some() && stamp_after == stamp {
             let mut guard = self.inner.lock().expect("preview cache lock");
@@ -248,6 +270,7 @@ impl TaskPreviewCache {
         LoadedPreview {
             messages: full_messages,
             summary,
+            stats,
         }
     }
 

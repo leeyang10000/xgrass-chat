@@ -5,9 +5,16 @@ import {
   compactCommandError,
   compactFailureMessage,
   compactJobErrorMessage,
+  normalizeCompactRows,
 } from "./compactJob.ts";
 import { translate } from "../locale/translate.ts";
-import type { CompactEntry, CompactionJobView, Entry } from "../types.ts";
+import type {
+  AssistantEntry,
+  CompactEntry,
+  CompactionJobView,
+  Entry,
+} from "../types.ts";
+import { newAssistant } from "../turns.ts";
 
 function job(partial: Partial<CompactionJobView> = {}): CompactionJobView {
   return {
@@ -80,4 +87,58 @@ test("unknown compaction failures stay generic and hide the raw code", () => {
     "压缩未能完成，请稍后重试。",
   );
   assert.equal(compactCommandError(t, "no-history"), "暂无可压缩的历史记录。");
+});
+
+function historyCompact(partial: Partial<CompactEntry> = {}): CompactEntry {
+  return {
+    kind: "compact",
+    id: "history-compact-0",
+    timestamp: 1,
+    count: 5,
+    summary: "Earlier work on the weather report.",
+    ...partial,
+  };
+}
+
+function liveAssistant(): AssistantEntry {
+  return { ...newAssistant(2), live: true, finalized: false };
+}
+
+test("an applied job merges into a matching history compact row", () => {
+  const entries = applyCompactJob([historyCompact()], job({ shadowed: 5 }));
+  assert.equal(entries.length, 1);
+  const compact = compactAt(entries);
+  assert.equal(compact.id, "history-compact-0");
+  assert.equal(compact.jobId, "job-1");
+  assert.equal(compact.count, 5);
+  assert.equal(compact.summary, "Earlier work on the weather report.");
+});
+
+test("adjacent identical compact rows collapse to one", () => {
+  const entries = normalizeCompactRows([
+    historyCompact(),
+    historyCompact({ id: "history-compact-1" }),
+  ]);
+  assert.equal(entries.length, 1);
+  assert.equal(compactAt(entries).id, "history-compact-0");
+});
+
+test("compact rows after the live assistant move in front of it", () => {
+  const assistant = liveAssistant();
+  const entries = normalizeCompactRows([assistant, historyCompact()]);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0]?.kind, "compact");
+  assert.equal(entries[1]?.kind, "assistant");
+  if (entries[1]?.kind === "assistant") {
+    assert.equal(entries[1].id, assistant.id);
+    assert.equal(entries[1].live, true);
+  }
+});
+
+test("a job inserted after a live assistant still lands in front of it", () => {
+  const assistant = liveAssistant();
+  const entries = applyCompactJob([assistant], job({ shadowed: 5 }), undefined, -1);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0]?.kind, "compact");
+  assert.equal(entries[1]?.kind, "assistant");
 });

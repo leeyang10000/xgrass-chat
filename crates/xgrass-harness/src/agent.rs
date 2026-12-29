@@ -2445,11 +2445,7 @@ mod tests {
     #[async_trait]
     impl Tool for ConcludeDispatch {
         fn schema(&self) -> ToolSchema {
-            ToolSchema::new(
-                "dispatch_task",
-                "Give work.",
-                json!({ "type": "object" }),
-            )
+            ToolSchema::new("dispatch_task", "Give work.", json!({ "type": "object" }))
         }
 
         async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {

@@ -12,6 +12,12 @@ use crate::llm::estimate::{estimate_message, estimate_system_prompt, estimate_to
 use crate::llm::{ContentBlock, Message, ToolSchema};
 use crate::session::{Session, SessionEvent};
 
+use super::spec::CompactSpec;
+
+/// Same floor as local forgetting: a model fold that cannot save this many
+/// tokens is not worth a summary call.
+pub const MIN_PRESSURE_FOLD_TOKENS: u64 = 1_024;
+
 /// One surface node with its heuristic token price.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurfaceNode {
@@ -257,6 +263,34 @@ pub fn select_manual_range_parts(
     measurement: &Measurement,
 ) -> Option<Range> {
     select_range(events, surface, measurement, 0, true)
+}
+
+/// Whether a model-written pressure fold can actually free space.
+///
+/// System prompt and tool JSON cannot be compacted, so a static prefix that
+/// already sits on the trigger would only chew a tiny message span. A span
+/// smaller than [`MIN_PRESSURE_FOLD_TOKENS`], or messages that already fit in
+/// the verbatim tail, is not worth a summary call.
+pub fn pressure_fold_worthwhile(
+    measurement: &Measurement,
+    spec: &CompactSpec,
+    range: Option<&Range>,
+) -> bool {
+    let static_prefix = measurement
+        .system_tokens
+        .saturating_add(measurement.tools_tokens);
+    if static_prefix >= spec.threshold_tokens {
+        return false;
+    }
+    if measurement.message_tokens <= spec.retain_tokens {
+        return false;
+    }
+    if let Some(range) = range {
+        if range.shadowed_tokens < MIN_PRESSURE_FOLD_TOKENS {
+            return false;
+        }
+    }
+    true
 }
 
 fn select_range(
@@ -558,5 +592,59 @@ mod tests {
         session
             .append_surface(kind, value, SurfaceOp::Append)
             .unwrap()
+    }
+
+    fn pressure_spec() -> CompactSpec {
+        crate::compaction::resolve_compact_spec(32_000, Some(8_192))
+    }
+
+    fn measurement(system: u64, tools: u64, messages: u64) -> Measurement {
+        Measurement {
+            total_tokens: system + tools + messages,
+            system_tokens: system,
+            tools_tokens: tools,
+            message_tokens: messages,
+            nodes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pressure_fold_skips_when_static_prefix_already_over_threshold() {
+        let spec = pressure_spec();
+        let measured = measurement(spec.threshold_tokens, 100, 2_000);
+        assert!(!pressure_fold_worthwhile(&measured, &spec, None));
+    }
+
+    #[test]
+    fn pressure_fold_skips_when_messages_fit_in_the_retain_tail() {
+        let spec = pressure_spec();
+        let measured = measurement(100, 100, spec.retain_tokens);
+        assert!(!pressure_fold_worthwhile(&measured, &spec, None));
+    }
+
+    #[test]
+    fn pressure_fold_skips_a_span_below_the_saving_floor() {
+        let spec = pressure_spec();
+        let measured = measurement(1_000, 1_000, spec.retain_tokens + 5_000);
+        let range = Range {
+            start: 1,
+            end: 2,
+            shadowed: vec![1],
+            shadowed_tokens: MIN_PRESSURE_FOLD_TOKENS - 1,
+        };
+        assert!(!pressure_fold_worthwhile(&measured, &spec, Some(&range)));
+    }
+
+    #[test]
+    fn pressure_fold_allows_a_large_message_span() {
+        let spec = pressure_spec();
+        let measured = measurement(1_000, 1_000, spec.retain_tokens + 8_000);
+        let range = Range {
+            start: 1,
+            end: 4,
+            shadowed: vec![1, 2, 3],
+            shadowed_tokens: MIN_PRESSURE_FOLD_TOKENS + 500,
+        };
+        assert!(pressure_fold_worthwhile(&measured, &spec, Some(&range)));
     }
 }

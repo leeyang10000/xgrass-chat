@@ -42,6 +42,7 @@ import {
   applyCompactJob,
   compactCommandError,
   compactJobErrorMessage,
+  normalizeCompactRows,
 } from "../lib/compactJob";
 import {
   createPreviewLoader,
@@ -51,7 +52,11 @@ import {
 import { extractDraft } from "../mentions";
 import { formatBodyWithQuotes } from "../quotes";
 import { parseCompactCommand, parseModeCommand } from "../skills";
-import { EMPTY_SESSION_STATS, foldSessionStats } from "../session-stats";
+import {
+  EMPTY_SESSION_STATS,
+  foldSessionStats,
+  normalizeSessionStats,
+} from "../session-stats";
 import { transport } from "../transport";
 import {
   addPresentedFiles,
@@ -129,8 +134,10 @@ function latestTodos(entries: Entry[]): TodoItem[] {
 
 /** A still-running task's last reply is live; history replay marks every row settled. */
 function resumeIfRunning(entries: Entry[], status: string): Entry[] {
-  if (status !== "running" && status !== "waiting_user") return entries;
-  return withLatestAssistant(entries, reopenLiveAssistant);
+  if (status !== "running" && status !== "waiting_user") {
+    return normalizeCompactRows(entries);
+  }
+  return normalizeCompactRows(withLatestAssistant(entries, reopenLiveAssistant));
 }
 
 function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
@@ -822,6 +829,9 @@ export function TaskPreview({
       setSkills(skillsFromPayload(data));
       if (data.mode) setPlanMode(data.mode);
       sessionIdRef.current = data.task.sessionId ?? null;
+      if (incomingFull && data.stats) {
+        setStats(normalizeSessionStats(data.stats));
+      }
       return incomingFull;
     };
 

@@ -305,6 +305,9 @@ pub async fn compute_auto(request: AutoForgetRequest, cancel: CancellationToken)
     let Some(range) = snapshot.select_compactable_range(&measurement, spec.retain_tokens) else {
         return JobProduct::Noop;
     };
+    if !region::pressure_fold_worthwhile(&measurement, &spec, Some(&range)) {
+        return JobProduct::Noop;
+    }
     let messages = snapshot.replay_range_input(&range, &request.system_prompt);
     let target = summary_target(
         &snapshot,

@@ -896,11 +896,8 @@ mod tests {
 
     #[test]
     fn created_task_notice_writes_a_chinese_sentence() {
-        let notice = created_task_notice(
-            &[json!({ "taskId": 12, "title": "查深圳实时天气" })],
-            "",
-        )
-        .unwrap();
+        let notice =
+            created_task_notice(&[json!({ "taskId": 12, "title": "查深圳实时天气" })], "").unwrap();
         assert!(notice.contains("任务 #12"));
         assert!(notice.contains("查深圳实时天气"));
         assert!(notice.starts_with("已创建"));
@@ -929,11 +926,9 @@ mod tests {
 
     #[test]
     fn created_task_notice_uses_english_when_the_title_is_latin() {
-        let notice = created_task_notice(
-            &[json!({ "taskId": 8, "title": "Check the weather" })],
-            "",
-        )
-        .unwrap();
+        let notice =
+            created_task_notice(&[json!({ "taskId": 8, "title": "Check the weather" })], "")
+                .unwrap();
         assert!(notice.contains("Task #8"));
         assert!(notice.contains("Check the weather"));
         assert!(notice.starts_with("Created"));

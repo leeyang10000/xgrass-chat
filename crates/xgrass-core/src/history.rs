@@ -570,6 +570,32 @@ pub fn build_latest(
     })
 }
 
+/// Whole-log occupancy for the task overlay footer, same buckets as the lead.
+pub fn child_session_stats(events: &[xgrass_harness::session::SessionEvent]) -> Value {
+    json!(session_stats(events))
+}
+
+/// Fill the overlay occupancy denominator when the child log has usage but no
+/// `request/context` window, or the session is still empty.
+pub fn ensure_stats_context_window(stats: &mut Value, window: Option<u64>) {
+    let Some(window) = window else {
+        return;
+    };
+    if stats.is_null() {
+        *stats = json!({ "contextWindow": window });
+        return;
+    }
+    let Some(object) = stats.as_object_mut() else {
+        return;
+    };
+    match object.get("contextWindow").and_then(Value::as_u64) {
+        Some(existing) if existing > 0 => {}
+        _ => {
+            object.insert("contextWindow".into(), json!(window));
+        }
+    }
+}
+
 /// Child-session overlay outline: last [`HISTORY_PAGE`] rounds plus the newest
 /// worker summary. Assistant rows keep final replies and process-count buckets,
 /// not tool bodies. The overlay paints this first, then loads one process row.
@@ -2761,6 +2787,49 @@ mod tests {
         assert_eq!(messages[4]["role"], "compact");
         assert_eq!(messages[4]["count"], 6);
         assert_eq!(messages[4]["summary"], "summary");
+    }
+
+    #[test]
+    fn child_session_stats_include_occupancy() {
+        let events = vec![
+            event(
+                0,
+                "assistant/message",
+                json!({
+                    "usage": {
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cacheReadTokens": 0,
+                        "cacheWriteTokens": 0,
+                    },
+                }),
+            ),
+            event(
+                1,
+                "request/context",
+                json!({ "contextWindow": 128000, "systemTokens": 50 }),
+            ),
+        ];
+        let stats = child_session_stats(&events);
+        assert_eq!(stats["pressureTokens"], 100);
+        assert_eq!(stats["contextWindow"], 128000);
+        assert_eq!(stats["systemTokens"], 50);
+    }
+
+    #[test]
+    fn ensure_stats_context_window_fills_missing_or_null_stats() {
+        let mut stats = Value::Null;
+        ensure_stats_context_window(&mut stats, Some(128_000));
+        assert_eq!(stats["contextWindow"], 128_000);
+
+        let mut stats = json!({ "pressureTokens": 100 });
+        ensure_stats_context_window(&mut stats, Some(32_000));
+        assert_eq!(stats["pressureTokens"], 100);
+        assert_eq!(stats["contextWindow"], 32_000);
+
+        let mut stats = json!({ "contextWindow": 64_000 });
+        ensure_stats_context_window(&mut stats, Some(32_000));
+        assert_eq!(stats["contextWindow"], 64_000);
     }
 
     #[test]

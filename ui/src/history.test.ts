@@ -1551,6 +1551,20 @@ test("a compact checkpoint becomes a folded transcript entry", () => {
   assert.equal(entries[2]?.kind, "assistant");
 });
 
+test("duplicate compact checkpoints on the same fold collapse to one row", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "compact", timestamp: 2, count: 5, summary: "same fold" },
+      { role: "compact", timestamp: 3, count: 5, summary: "same fold" },
+    ]),
+  );
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.kind, "compact");
+  if (entries[0]?.kind === "compact") {
+    assert.equal(entries[0].count, 5);
+  }
+});
+
 test("an older page prepends in order without colliding ids", () => {
   const olderPage = historyToEntries(
     {

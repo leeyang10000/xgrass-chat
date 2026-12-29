@@ -1177,6 +1177,8 @@ export interface TaskPreviewPayload {
   skills?: SkillInfo[];
   /** Worker-owned Plan mode projection. */
   mode?: PlanModeState;
+  /** Child-session occupancy for the composer footer. */
+  stats?: SessionStats;
 }
 
 /** One expanded process row from `GET /api/tasks/{id}/preview?view=turn`. */
