@@ -26,7 +26,7 @@ mod screenshot;
 mod secure_store;
 mod sidecar;
 
-use round_notify::{apply_activity_event, notice_body, ActivityTracker};
+use round_notify::{apply_activity_event, notice_body, ActivityTracker, PendingNotice};
 
 use sidecar::{SidecarInfo, SidecarManager};
 
@@ -1423,7 +1423,7 @@ fn window_needs_attention(app: &tauri::AppHandle) -> bool {
     }
 }
 
-fn notify_round_done(app: &tauri::AppHandle, pending: Option<String>) {
+fn notify_round_done(app: &tauri::AppHandle, pending: Option<PendingNotice>) {
     let english = crate::desktop_prefs::get_pref(app, "locale")
         .is_some_and(|locale| locale.to_ascii_lowercase().starts_with("en"));
     let title = "Xgrass Chat";
@@ -1498,7 +1498,7 @@ fn observe_activity(
             if !state.is_idle(generation) {
                 return;
             }
-            state.take_pending_body()
+            state.take_pending()
         };
         notify_round_done(&app, pending);
     });

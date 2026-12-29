@@ -1,5 +1,5 @@
-//! Pick the desktop toast body after a round settles: the completed turn's
-//! user question, or the task title when the settling event is a worker report.
+//! Pick the desktop toast body after a round settles: a lead reply cites the
+//! user's question; a worker report cites the task id and agent name.
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -18,7 +18,14 @@ pub struct ActivityTracker {
     /// the counter moved while it waited.
     pub generation: u64,
     last_user_text: Option<String>,
-    pending_body: Option<String>,
+    pending: Option<PendingNotice>,
+}
+
+/// One toast payload, formatted with locale only when it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingNotice {
+    Reply(String),
+    Task { id: i64, agent: String },
 }
 
 impl ActivityTracker {
@@ -26,24 +33,51 @@ impl ActivityTracker {
         self.generation == generation && !self.main_running && self.workers.is_empty()
     }
 
-    pub fn take_pending_body(&mut self) -> Option<String> {
-        self.pending_body.take()
+    pub fn take_pending(&mut self) -> Option<PendingNotice> {
+        self.pending.take()
     }
 }
 
 pub fn fallback_notice_body(english: bool) -> &'static str {
     if english {
-        "The reply is ready."
+        "Replied"
     } else {
-        "回复已完成"
+        "已回复"
     }
 }
 
-pub fn notice_body(english: bool, pending: Option<String>) -> String {
-    pending
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| fallback_notice_body(english).to_string())
+pub fn notice_body(english: bool, pending: Option<PendingNotice>) -> String {
+    match pending {
+        Some(PendingNotice::Reply(question)) => reply_notice(english, &question),
+        Some(PendingNotice::Task { id, agent }) => task_notice_body(english, id, &agent),
+        None => fallback_notice_body(english).to_string(),
+    }
+}
+
+fn reply_notice(english: bool, question: &str) -> String {
+    let question = collapse_notice(question, NOTICE_LIMIT);
+    if question.is_empty() {
+        return fallback_notice_body(english).to_string();
+    }
+    if english {
+        format!("Replied to {question}")
+    } else {
+        format!("已回复 {question}")
+    }
+}
+
+fn task_notice_body(english: bool, id: i64, agent: &str) -> String {
+    let head = if english {
+        format!("Completed task #{id}")
+    } else {
+        format!("已完成任务 #{id}")
+    };
+    let name = collapse_notice(agent, NOTICE_LIMIT);
+    if name.is_empty() {
+        head
+    } else {
+        format!("{head} · {name}")
+    }
 }
 
 /// Apply one chat event. Returns the generation to wait on when this event
@@ -62,7 +96,9 @@ pub fn apply_activity_event(state: &mut ActivityTracker, event: &Value) -> Optio
         }
         "done" => {
             state.main_running = false;
-            state.pending_body = state.last_user_text.clone();
+            state.pending = Some(PendingNotice::Reply(
+                state.last_user_text.clone().unwrap_or_default(),
+            ));
             Some(bump(state))
         }
         "subagent" => {
@@ -77,9 +113,8 @@ pub fn apply_activity_event(state: &mut ActivityTracker, event: &Value) -> Optio
             Some(bump(state))
         }
         "subagent-report" => {
-            let title = task_notice_title(event.get("task_report").unwrap_or(&Value::Null));
-            if !title.is_empty() {
-                state.pending_body = Some(title);
+            if let Some(notice) = task_pending(event) {
+                state.pending = Some(notice);
             }
             Some(bump(state))
         }
@@ -149,20 +184,19 @@ fn collapse_notice(text: &str, limit: usize) -> String {
     out
 }
 
-/// Dispatch short title, else the worker summary heading, else the first
-/// line of the full instruction — the same label the completion card uses
-/// without the `#id` prefix.
-fn task_notice_title(report: &Value) -> String {
-    for key in ["shortTitle", "title"] {
-        if let Some(value) = report.get(key).and_then(Value::as_str) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return collapse_notice(trimmed, NOTICE_LIMIT);
-            }
-        }
-    }
-    let task = report.get("task").and_then(Value::as_str).unwrap_or("");
-    collapse_notice(&first_nonempty_line(task), NOTICE_LIMIT)
+fn task_pending(event: &Value) -> Option<PendingNotice> {
+    let report = event.get("task_report").unwrap_or(&Value::Null);
+    let id = event
+        .get("task_id")
+        .and_then(Value::as_i64)
+        .or_else(|| report.get("taskId").and_then(Value::as_i64))?;
+    let agent = report
+        .get("subAgentName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(PendingNotice::Task { id, agent })
 }
 
 #[cfg(test)]
@@ -175,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_reply_uses_the_turns_user_question() {
+    fn a_finished_reply_cites_the_users_question() {
         let mut state = ActivityTracker::default();
         assert!(apply(
             &mut state,
@@ -186,12 +220,17 @@ mod tests {
         let generation = apply(&mut state, json!({ "type": "done" }));
         assert_eq!(generation, Some(2));
         assert!(state.is_idle(2));
-        assert_eq!(state.take_pending_body().as_deref(), Some("写周报"));
-        assert_eq!(notice_body(false, Some("写周报".into())), "写周报");
+        let pending = state.take_pending();
+        assert_eq!(pending, Some(PendingNotice::Reply("写周报".into())));
+        assert_eq!(notice_body(false, pending), "已回复 写周报");
+        assert_eq!(
+            notice_body(true, Some(PendingNotice::Reply("写周报".into()))),
+            "Replied to 写周报"
+        );
     }
 
     #[test]
-    fn a_task_report_uses_the_task_title() {
+    fn a_task_report_cites_the_id_and_agent_name() {
         let mut state = ActivityTracker::default();
         apply(
             &mut state,
@@ -203,7 +242,7 @@ mod tests {
             &mut state,
             json!({
                 "type": "subagent",
-                "agent": { "taskId": 2, "status": "working" }
+                "agent": { "taskId": 13, "status": "working" }
             }),
         );
         assert!(!state.workers.is_empty());
@@ -211,16 +250,17 @@ mod tests {
             &mut state,
             json!({
                 "type": "subagent-settled",
-                "agent": { "taskId": 2, "status": "completed" }
+                "agent": { "taskId": 13, "status": "completed" }
             }),
         );
         let generation = apply(
             &mut state,
             json!({
                 "type": "subagent-report",
-                "task_id": 2,
+                "task_id": 13,
                 "task_report": {
-                    "taskId": 2,
+                    "taskId": 13,
+                    "subAgentName": "writer",
                     "shortTitle": "修改贪吃蛇",
                     "title": "贪吃蛇已改好",
                     "task": "in /tmp/snake.html 原地修改"
@@ -228,27 +268,52 @@ mod tests {
             }),
         );
         assert!(state.is_idle(generation.unwrap()));
-        assert_eq!(state.take_pending_body().as_deref(), Some("修改贪吃蛇"));
+        let pending = state.take_pending();
+        assert_eq!(
+            pending,
+            Some(PendingNotice::Task {
+                id: 13,
+                agent: "writer".into()
+            })
+        );
+        assert_eq!(notice_body(false, pending), "已完成任务 #13 · writer");
+        assert_eq!(
+            notice_body(
+                true,
+                Some(PendingNotice::Task {
+                    id: 13,
+                    agent: "writer".into()
+                })
+            ),
+            "Completed task #13 · writer"
+        );
     }
 
     #[test]
-    fn a_task_report_falls_back_to_the_instruction_when_untitled() {
+    fn a_task_report_without_agent_name_keeps_the_id() {
         let mut state = ActivityTracker::default();
         apply(
             &mut state,
             json!({
                 "type": "subagent-report",
-                "task_report": { "task": "  写夜班安排\n详细列出" }
+                "task_id": 4,
+                "task_report": { "taskId": 4, "task": "  写夜班安排\n详细列出" }
             }),
         );
-        assert_eq!(state.take_pending_body().as_deref(), Some("写夜班安排"));
+        assert_eq!(
+            notice_body(false, state.take_pending()),
+            "已完成任务 #4"
+        );
     }
 
     #[test]
     fn empty_user_text_falls_back_to_the_stock_copy() {
-        assert_eq!(notice_body(false, None), "回复已完成");
-        assert_eq!(notice_body(true, None), "The reply is ready.");
-        assert_eq!(notice_body(false, Some("  ".into())), "回复已完成");
+        assert_eq!(notice_body(false, None), "已回复");
+        assert_eq!(notice_body(true, None), "Replied");
+        assert_eq!(
+            notice_body(false, Some(PendingNotice::Reply("  ".into()))),
+            "已回复"
+        );
     }
 
     #[test]
@@ -257,8 +322,11 @@ mod tests {
         let long = "问".repeat(200);
         apply(&mut state, json!({ "type": "user", "text": long }));
         apply(&mut state, json!({ "type": "done" }));
-        let body = state.take_pending_body().unwrap();
+        let PendingNotice::Reply(body) = state.take_pending().unwrap() else {
+            panic!("expected a reply notice");
+        };
         assert!(body.ends_with('…'));
         assert_eq!(body.chars().count(), NOTICE_LIMIT);
+        assert!(notice_body(false, Some(PendingNotice::Reply(body))).starts_with("已回复 "));
     }
 }
