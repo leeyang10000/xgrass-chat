@@ -147,19 +147,6 @@ struct ChatScreen: View {
                              onLoadOlder: { chat.loadOlder() },
                              loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) {
-                    if !chat.state.awaitingSessionData && !chat.state.entries.isEmpty {
-                        LinearGradient(
-                            colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(maxWidth: UiMetrics.composerMaxWidth)
-                        .frame(height: UiMetrics.transcriptBottomFade)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
-                }
                 .transaction { $0.animation = nil }
             if let notice = chat.state.notice {
                 HStack(spacing: 8) {

@@ -77,6 +77,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
@@ -357,47 +358,52 @@ fun ChatScreen(
             // ---------------------------------------------------------- transcript
             val transcriptFade = !chat.awaitingSessionData && chat.entries.isNotEmpty()
             val canvas = c.bg
-            Box(
-                Modifier.weight(1f).fillMaxWidth().then(
-                    if (transcriptFade) Modifier.drawWithContent {
-                        drawContent()
-                        val fadeH = UiMetrics.transcriptBottomFade.dp.toPx()
-                        val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
-                        val left = (size.width - w) / 2f
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                0f to Color.Transparent,
-                                0.4f to canvas.copy(alpha = 0.55f),
-                                1f to canvas,
-                                startY = size.height - fadeH,
-                                endY = size.height,
-                            ),
-                            topLeft = Offset(left, size.height - fadeH),
-                            size = Size(w, fadeH),
-                        )
-                    } else Modifier
-                ),
-            ) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
                 val historyError = chat.historyError
                 if (chat.awaitingSessionData) {
                     LoadingChatState()
                 } else if (chat.entries.isEmpty()) {
                     EmptyChatState()
                 } else {
-                    CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
-                        ChatTimeline(
-                            entries = chat.entries,
-                            chat = chat,
-                            listState = listState,
-                            onOpenTask = onOpenTask,
-                            onOpenPreview = onOpenPreview,
-                            onOpenApp = { key -> container.appsController.openApp(key) },
-                            onQuote = { container.chatController.addQuote(it) },
-                        )
+                    Box(
+                        Modifier.fillMaxSize().then(
+                            if (transcriptFade) Modifier.drawWithContent {
+                                drawContent()
+                                val fadeH = UiMetrics.transcriptBottomFade.dp.toPx()
+                                val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
+                                val left = (size.width - w) / 2f
+                                drawRect(
+                                    brush = Brush.verticalGradient(
+                                        0f to Color.Transparent,
+                                        0.4f to canvas.copy(alpha = 0.55f),
+                                        1f to canvas,
+                                        startY = size.height - fadeH,
+                                        endY = size.height,
+                                    ),
+                                    topLeft = Offset(left, size.height - fadeH),
+                                    size = Size(w, fadeH),
+                                )
+                            } else Modifier
+                        ),
+                    ) {
+                        CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
+                            ChatTimeline(
+                                entries = chat.entries,
+                                chat = chat,
+                                listState = listState,
+                                onOpenTask = onOpenTask,
+                                onOpenPreview = onOpenPreview,
+                                onOpenApp = { key -> container.appsController.openApp(key) },
+                                onQuote = { container.chatController.addQuote(it) },
+                            )
+                        }
                     }
                     if (showBackToBottom) {
                         Box(
-                            Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = UiMetrics.transcriptBottomFade.dp)
+                                .zIndex(1f)
                                 .size(44.dp)
                                 .shadow(3.dp, CircleShape, clip = false)
                                 .background(c.surface, CircleShape)

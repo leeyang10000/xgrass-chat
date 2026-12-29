@@ -7480,7 +7480,8 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   left: 0;
   right: 0;
   bottom: 160px;
-  z-index: 2;
+  /* Above composer-wrap::before fade (wrap is z-index 3). */
+  z-index: 4;
   display: flex;
   justify-content: center;
   pointer-events: none;

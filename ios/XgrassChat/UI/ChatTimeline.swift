@@ -300,6 +300,17 @@ struct ChatTimelineView: View {
                 .sheet(item: $usageMetrics) { box in
                     UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
                 }
+                if !state.awaitingSessionData && !state.entries.isEmpty {
+                    LinearGradient(
+                        colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(maxWidth: UiMetrics.composerMaxWidth)
+                    .frame(height: UiMetrics.transcriptBottomFade)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
                 HStack(spacing: 10) {
                     if !following && lastTurnOffscreen {
                         Button {
@@ -319,7 +330,7 @@ struct ChatTimelineView: View {
                         .accessibilityLabel("回到底部")
                     }
                 }
-                .padding(.bottom, 10)
+                .padding(.bottom, UiMetrics.transcriptBottomFade)
                 .zIndex(20)
                 }
                 .frame(width: outer.size.width, height: outer.size.height)
