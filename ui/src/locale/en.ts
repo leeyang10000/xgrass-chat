@@ -689,6 +689,7 @@ export const en: Record<LocaleKey, string> = {
   "image.preview": "Image preview",
 
   "settings.nav.about": "About",
+  "settings.nav.opensource": "Open source",
   "about.name": "Application",
   "about.version": "Version",
   "about.description": "Xgrass Chat is a local-first desktop chat client that keeps models, tools, and files on your computer.",

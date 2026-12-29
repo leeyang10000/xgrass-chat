@@ -684,6 +684,7 @@ export const zh = {
   "image.preview": "图片预览",
 
   "settings.nav.about": "关于",
+  "settings.nav.opensource": "开源库声明",
   "about.name": "应用",
   "about.version": "版本",
   "about.description": "Xgrass Chat 是一个本地优先的桌面聊天客户端，把模型、工具和文件留在你的电脑上。",

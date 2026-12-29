@@ -12,6 +12,7 @@ import {
   Moon,
   Network,
   Plug,
+  Scale,
   Search,
   SlidersHorizontal,
   Sun,
@@ -35,6 +36,7 @@ import { isAppearanceTransitioning, useTheme } from "../lib/theme";
 import type { ThemePreference, ThemeTransitionOrigin } from "../lib/theme";
 import { transport } from "../transport";
 import { BrandMark } from "../brand/BrandMark";
+import { OPEN_SOURCE_LIBRARIES } from "../lib/openSourceLibraries";
 import type { ProvidersPayload, SettingsView } from "../types";
 import { ModelsSection } from "./ModelsSection";
 import { SearchSection } from "./models/SearchSection";
@@ -68,7 +70,8 @@ export type SettingsSection =
   | "skills"
   | "mcp"
   | "auth"
-  | "about";
+  | "about"
+  | "opensource";
 
 export function SettingsDialog({
   open,
@@ -207,6 +210,7 @@ export function SettingsDialog({
     activeSection !== "auth" &&
     activeSection !== "appearance" &&
     activeSection !== "about" &&
+    activeSection !== "opensource" &&
     activeSection !== "skills" &&
     activeSection !== "mcp";
 
@@ -266,6 +270,7 @@ export function SettingsDialog({
             {sectionButton("skills", t("settings.nav.skills"), BookOpen)}
             {sectionButton("mcp", t("settings.nav.mcp"), Plug)}
             {sectionButton("about", t("settings.nav.about"), Info)}
+            {sectionButton("opensource", t("settings.nav.opensource"), Scale)}
           </nav>
 
           <div className="dialog-panel">
@@ -278,6 +283,11 @@ export function SettingsDialog({
             {visited.has("about") ? (
               <div className="settings-pane" hidden={!showPane("about")}>
                 <AboutPane />
+              </div>
+            ) : null}
+            {visited.has("opensource") ? (
+              <div className="settings-pane" hidden={!showPane("opensource")}>
+                <OpenSourcePane />
               </div>
             ) : null}
             {visited.has("skills") ? (
@@ -408,6 +418,35 @@ function AboutPane() {
         </div>
       </div>
       <p className="about-description">{t("about.description")}</p>
+    </div>
+  );
+}
+
+function OpenSourcePane() {
+  const { t } = useLocale();
+
+  return (
+    <div
+      className="open-source-panel"
+      role="list"
+      aria-label={t("settings.nav.opensource")}
+    >
+      {OPEN_SOURCE_LIBRARIES.map((library) => (
+        <div key={library.name} className="open-source-item" role="listitem">
+          <a
+            href={library.url}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(event) => {
+              event.preventDefault();
+              void transport.openUrl(library.url).catch(() => {});
+            }}
+          >
+            {library.name}
+          </a>
+          <span title={library.license}>{library.license}</span>
+        </div>
+      ))}
     </div>
   );
 }

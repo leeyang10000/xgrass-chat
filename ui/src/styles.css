@@ -721,6 +721,8 @@ html.dialog-open .topbar {
   flex-direction: column;
   gap: 2px;
   width: 148px;
+  max-height: 100%;
+  overflow-y: auto;
   padding: 10px 8px;
   border-right: 0.5px solid var(--border);
   background: color-mix(in srgb, var(--bg-soft) 55%, transparent);
@@ -5858,6 +5860,59 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   line-height: 1.65;
 }
 
+.open-source-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 28px;
+  padding: 2px 0 8px;
+}
+
+.open-source-item {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 0.5px solid var(--border);
+  font-size: 13px;
+}
+
+.open-source-item a {
+  flex: none;
+  color: var(--blue);
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 150ms ease;
+}
+
+.open-source-item a:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.open-source-item a:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.open-source-item span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 700px) {
+  .open-source-panel {
+    grid-template-columns: 1fr;
+  }
+}
+
 .input-wrap {
   display: flex;
   flex-wrap: wrap;
@@ -8963,7 +9018,7 @@ html.tauri .attachment-preview-overlay {
   transition: background-color 120ms ease;
 }
 
-.task-sidebar:hover .task-sidebar-resizer::after,
+.task-sidebar-resizer:hover::after,
 .task-sidebar-resizer:focus-visible::after,
 .task-sidebar[data-dragging="true"] .task-sidebar-resizer::after {
   background: var(--blue);
@@ -9184,7 +9239,7 @@ html.tauri .attachment-preview-overlay {
   transition: background-color 120ms ease;
 }
 
-.app-pane-wrap:hover .app-pane-resizer::after,
+.app-pane-resizer:hover::after,
 .app-pane-resizer:focus-visible::after,
 .app-pane-wrap[data-dragging="true"] .app-pane-resizer::after {
   background: var(--blue);
