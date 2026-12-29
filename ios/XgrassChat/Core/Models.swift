@@ -558,17 +558,33 @@ struct ProviderView: Equatable, Sendable, Identifiable {
     }
 }
 
+struct ReasoningEffortView: Equatable, Sendable {
+    let id: String
+    let name: String
+}
+
+struct ModelReasoning: Equatable, Sendable {
+    let efforts: [ReasoningEffortView]
+}
+
 struct ProvidersPayload: Equatable {
     let providers: [ProviderView]
     let activeProvider: String?
     let activeModel: String?
     let workerModels: [JSONValue]
     let thinking: String
+    let reasoning: ModelReasoning?
     let raw: JSONValue
     static func from(_ o: JSONValue) -> ProvidersPayload {
-        ProvidersPayload(providers: o.objects("providers").map { ProviderView.from($0) },
+        let reasoning = o.obj("reasoning").map { item in
+            ModelReasoning(efforts: item.objects("efforts").map {
+                ReasoningEffortView(id: $0.str("id"), name: $0.str("name", $0.str("id")))
+            })
+        }
+        return ProvidersPayload(providers: o.objects("providers").map { ProviderView.from($0) },
                          activeProvider: o.strOrNull("activeProvider"), activeModel: o.strOrNull("activeModel"),
-                         workerModels: o.arr("workerModels"), thinking: o.str("thinking"), raw: o)
+                         workerModels: o.arr("workerModels"), thinking: o.str("thinking"),
+                         reasoning: reasoning, raw: o)
     }
 }
 

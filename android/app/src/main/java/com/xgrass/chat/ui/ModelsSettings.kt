@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -36,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -65,6 +67,38 @@ import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.showAppToast
 import kotlinx.coroutines.launch
 
+private const val DEFAULT_CONTEXT_SIZE_K = 262
+private const val CONTEXT_SIZE_K_MIN = 8
+private const val CONTEXT_SIZE_K_MAX = 1024
+private val THINKING_LEVELS = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+private val LEVEL_LABELS = mapOf(
+    "off" to "Off",
+    "minimal" to "Minimal",
+    "low" to "Low",
+    "medium" to "Medium",
+    "high" to "High",
+    "xhigh" to "XHigh",
+    "max" to "Max",
+)
+private val WORD_CASES = mapOf(
+    "deepseek" to "DeepSeek",
+    "minimax" to "MiniMax",
+    "openai" to "OpenAI",
+    "xai" to "xAI",
+    "github" to "GitHub",
+    "glm" to "GLM",
+    "gpt" to "GPT",
+    "ai" to "AI",
+)
+
+private data class WorkerRoute(val provider: String, val model: String, val thinking: String? = null) {
+    val key: String get() = "$provider\u0000$model"
+}
+
+private data class CatalogRoute(val provider: ProviderView, val model: ProviderModel) {
+    val key: String get() = "${provider.id}\u0000${model.id}"
+}
+
 private data class ProviderEditForm(
     val id: String?,
     val displayName: String,
@@ -92,9 +126,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     var payload by remember { mutableStateOf<ProvidersPayload?>(null) }
     var settings by remember { mutableStateOf(JsonObject()) }
     var busy by remember { mutableStateOf(false) }
-    var showModelPicker by remember { mutableStateOf(false) }
-    var showThinkingPicker by remember { mutableStateOf(false) }
-    var showWorkerModels by remember { mutableStateOf(false) }
+    var addWorkerKey by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<ProviderEditForm?>(null) }
     var workdirDraft by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<ProviderView?>(null) }
@@ -131,24 +163,23 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     fun selectModel(provider: String, model: String) = withBusy {
         payload = container.settingsRepository.selectModel(provider, model)
         refreshMeta(container)
-        showModelPicker = false
-        showAppToast(context, "已切换当前模型")
     }
 
     fun chooseThinking(effort: String?) = withBusy {
         val body = if (effort.isNullOrEmpty()) Json.obj("thinkingClear" to true) else Json.obj("thinking" to effort)
-        container.settingsRepository.applySettings(body)
+        settings = container.settingsRepository.applySettings(body)
         payload = container.settingsRepository.getProviders()
         refreshMeta(container)
-        showThinkingPicker = false
-        showAppToast(context, if (effort.isNullOrEmpty()) "推理等级已恢复自动" else "已保存推理等级")
     }
 
-    fun saveWorkerModels(models: JsonArray) = withBusy {
-        payload = container.settingsRepository.setWorkerModels(models)
+    fun saveWorkerModels(models: List<WorkerRoute>) = withBusy {
+        payload = container.settingsRepository.setWorkerModels(workersJson(models))
         refreshMeta(container)
-        showWorkerModels = false
-        showAppToast(context, "已保存子任务模型")
+    }
+
+    fun saveContext(patch: JsonObject) = withBusy {
+        settings = container.settingsRepository.applySettings(patch)
+        refreshMeta(container)
     }
 
     fun openEditor(provider: ProviderView?) {
@@ -263,38 +294,39 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             LoadingPane("没有模型数据") { scope.launch { load() } }
             return@SettingsSubScaffold
         }
+        val routes = catalogRoutes(data)
+        val workers = parseWorkers(data.workerModels)
+        val selectedWorkers = workers.map { it.key }.toSet()
+        val available = routes.filter { it.key !in selectedWorkers }
+        val chatKey = if (!data.activeProvider.isNullOrBlank() && !data.activeModel.isNullOrBlank()) {
+            "${data.activeProvider}\u0000${data.activeModel}"
+        } else ""
+        val chatContextK = settings.intOrNull("contextSizeK") ?: DEFAULT_CONTEXT_SIZE_K
+        val workerContextK = settings.intOrNull("workerContextSizeK") ?: chatContextK
+        val multiProvider = data.providers.count { it.models.isNotEmpty() } > 1
         SettingsPageScroll {
-            Text("选择当前对话模型，并管理节点上的提供商、工作目录与上下文大小。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
-            SettingsGroup {
-                val active = data.providers.firstOrNull { it.id == data.activeProvider }
-                SettingsInfoLine("当前提供商", active?.displayName ?: data.activeProvider ?: "未设置") { showModelPicker = true }
-                XCardRowDivider(14.dp)
-                SettingsInfoLine("当前模型", data.activeModel.orEmpty().ifBlank { "—" }) { showModelPicker = true }
-                XCardRowDivider(14.dp)
-                SettingsInfoLine("推理等级", data.thinking.ifEmpty { "自动" }) { showThinkingPicker = true }
-                XCardRowDivider(14.dp)
-                val workerCount = data.workerModels.size()
-                SettingsInfoLine("子任务路由", if (workerCount == 0) "仅当前模型" else "$workerCount 条路由") { showWorkerModels = true }
-            }
-            SettingsSectionHeader("提供商", "添加", enabled = !busy) { openEditor(null) }
+            Text("添加提供商后即可使用其模型。API 密钥可选。", color = c.secondary, style = MaterialTheme.typography.bodySmall)
             SettingsGroup {
                 if (data.providers.isEmpty()) {
                     SettingsEmptyState("还没有配置提供商", "添加一个提供商并配置模型后即可开始对话。")
                 }
                 data.providers.forEachIndexed { index, provider ->
                     if (index > 0) XCardRowDivider(14.dp)
+                    val active = provider.id == data.activeProvider
                     Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f).clickable(enabled = !busy) { openEditor(provider) }) {
-                            Text(provider.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val source = when (provider.source) {
-                                "builtin" -> "内置"
-                                "catalog" -> "目录"
-                                else -> "自定义"
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(provider.displayName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                if (provider.source == "custom") {
+                                    Text("自定义", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (provider.ready) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(c.green))
+                                }
+                                if (active) {
+                                    Text("使用中", color = c.blue, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                }
                             }
-                            Text(listOf(source, provider.baseUrl.ifEmpty { "使用默认接口地址" }, "${provider.models.size} 个模型",
-                                if (provider.hasApiKey) "密钥已配置" else "未配置密钥").joinToString(" · "),
-                                color = c.secondary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            if (!provider.ready) Text("当前不可直接请求（可能缺少密钥或环境变量）", color = c.warn, style = MaterialTheme.typography.bodySmall)
                         }
                         SettingsAction("编辑", enabled = !busy) { openEditor(provider) }
                         SettingsAction("删除", enabled = !busy, danger = true) { deleteTarget = provider }
@@ -302,153 +334,144 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                 }
             }
             SettingsGroup {
-                SettingsInfoLine("工作目录", settings.str("workdir").ifBlank { "未设置" }) { workdirDraft = settings.str("workdir") }
+                SettingsActionRow(
+                    title = "添加模型提供商",
+                    hint = "从目录或自定义接口添加后即可选用模型。",
+                    action = "添加",
+                    enabled = !busy,
+                    onClick = { openEditor(null) },
+                )
             }
-            val contextLimit = settings.intOrNull("contextSizeK") ?: 128
-            var contextDraft by remember(contextLimit) { mutableStateOf(contextLimit.toString()) }
-            var contextInvalid by remember { mutableStateOf(false) }
-            SettingsGroup {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("上下文大小", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                    Text("填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        XTextField(
-                            value = contextDraft,
-                            onValueChange = { contextDraft = it.filter(Char::isDigit).take(4); contextInvalid = false },
-                            placeholder = "128",
-                            modifier = Modifier.weight(1f),
-                            keyboardType = KeyboardType.Number,
-                            enabled = !busy,
-                            error = contextInvalid,
-                        )
-                        XButton("保存", onClick = {
-                            val value = contextDraft.toIntOrNull()
-                            if (value == null || value !in 8..1024) contextInvalid = true
-                            else withBusy {
-                                settings = container.settingsRepository.applySettings(Json.obj("contextSizeK" to value))
-                                refreshMeta(container)
-                                showAppToast(context, "已保存上下文大小")
-                            }
-                        }, enabled = !busy, primary = false)
+            Text("模型分配", color = c.text, style = MaterialTheme.typography.titleMedium)
+            Text("对话与后台 worker 使用同一份模型目录，但可以分别指定。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+            if (routes.isEmpty()) {
+                Text("先在上方添加模型提供商。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+            } else {
+                SettingsGroup {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("对话模型", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text("主智能体在对话中使用的模型。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
                     }
-                    if (contextInvalid) Text("上下文大小需为 8–1024 之间的整数", color = c.red, style = MaterialTheme.typography.bodySmall)
+                    XCardRowDivider(14.dp)
+                    SettingsSelectRow(
+                        title = "对话模型",
+                        options = routes.map { it.key to routeLabel(it, multiProvider) },
+                        value = chatKey,
+                        enabled = !busy,
+                        onSelect = { key ->
+                            val parts = key.split("\u0000")
+                            if (parts.size == 2) selectModel(parts[0], parts[1])
+                        },
+                    )
+                    val chatEfforts = data.reasoning?.efforts.orEmpty()
+                    if (chatEfforts.isNotEmpty()) {
+                        XCardRowDivider(14.dp)
+                        SettingsSelectRow(
+                            title = "思考强度",
+                            options = listOf("" to "模型默认") + chatEfforts.map { it.id to it.name },
+                            value = data.thinking,
+                            enabled = !busy,
+                            onSelect = { chooseThinking(it.ifEmpty { null }) },
+                        )
+                    }
+                    XCardRowDivider(14.dp)
+                    ContextSizeRow(
+                        label = "对话上下文大小",
+                        hint = "主对话使用的上限，填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者；超过后自动压缩较早的历史。",
+                        value = chatContextK,
+                        saving = busy,
+                        onCommit = { saveContext(Json.obj("contextSizeK" to it)) },
+                    )
                 }
+                SettingsGroup {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Worker 模型", color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            if (workers.isNotEmpty()) {
+                                Text("已启用 ${workers.size} 个", color = c.secondary, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        Text("主智能体会在分发任务时按难度和速度从中选择。未添加时，对话模型是唯一可用的 worker 模型。", color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+                    }
+                    XCardRowDivider(14.dp)
+                    SettingsSelectRow(
+                        title = "选择要启用的模型",
+                        options = listOf("" to "选择要启用的模型") + available.map { it.key to routeLabel(it, multiProvider) },
+                        value = addWorkerKey,
+                        enabled = !busy && available.isNotEmpty(),
+                        onSelect = { addWorkerKey = it },
+                    )
+                    XCardRowDivider(14.dp)
+                    SettingsActionRow(
+                        title = "添加 Worker 模型",
+                        hint = if (addWorkerKey.isBlank()) "先选择要启用的模型。" else "加入后台 worker 可用目录。",
+                        action = "添加",
+                        enabled = !busy && addWorkerKey.isNotBlank(),
+                        onClick = {
+                            val parts = addWorkerKey.split("\u0000")
+                            if (parts.size == 2) {
+                                saveWorkerModels(workers + WorkerRoute(parts[0], parts[1]))
+                                addWorkerKey = ""
+                            }
+                        },
+                    )
+                    if (workers.isEmpty()) {
+                        Text(
+                            "未添加，使用对话模型",
+                            color = c.tertiary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        )
+                    } else {
+                        workers.forEach { worker ->
+                            XCardRowDivider(14.dp)
+                            val route = routes.firstOrNull { it.key == worker.key }
+                            val name = route?.let { modelLabel(it.model) } ?: worker.model
+                            val efforts = route?.let { modelEffortOptions(it.provider.id, it.model, data) }.orEmpty()
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(name, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (worker.key == chatKey) {
+                                    Text("对话模型", color = c.blue, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(end = 8.dp))
+                                }
+                                SettingsAction("移除", enabled = !busy, danger = true) {
+                                    saveWorkerModels(workers.filter { it.key != worker.key })
+                                }
+                            }
+                            if (efforts.isNotEmpty()) {
+                                SettingsSelectRow(
+                                    title = "思考强度",
+                                    options = listOf("" to "模型默认") + efforts,
+                                    value = worker.thinking.orEmpty(),
+                                    enabled = !busy,
+                                    onSelect = { level ->
+                                        saveWorkerModels(workers.map {
+                                            if (it.key != worker.key) it
+                                            else if (level.isBlank()) WorkerRoute(it.provider, it.model)
+                                            else it.copy(thinking = level)
+                                        })
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    XCardRowDivider(14.dp)
+                    ContextSizeRow(
+                        label = "Worker 上下文大小",
+                        hint = "后台 worker 任务使用的上限，填写 K（千 tokens），范围 8–1024。未单独设置时跟随对话上下文大小。",
+                        value = workerContextK,
+                        saving = busy,
+                        onCommit = { saveContext(Json.obj("workerContextSizeK" to it)) },
+                    )
+                }
+            }
+            SettingsGroup {
+                SettingsInfoLine("工作目录", settings.str("workdir").ifBlank { "未设置" }) { workdirDraft = settings.str("workdir") }
             }
             Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。",
                 color = c.tertiary, style = MaterialTheme.typography.bodySmall)
-        }
-    }
-
-    if (showModelPicker) {
-        XDialog(title = "选择模型", onDismiss = { if (!busy) showModelPicker = false }) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
-                val data = payload
-                if (data == null || data.providers.isEmpty()) {
-                    Text("暂无提供商，请先添加提供商。", color = c.muted)
-                }
-                for (provider in data?.providers.orEmpty()) {
-                    Text(
-                        provider.displayName,
-                        color = c.muted, fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
-                    )
-                    for (model in provider.models) {
-                        val active = provider.id == data?.activeProvider && model.id == data?.activeModel
-                        Row(
-                            Modifier.fillMaxWidth().clickable(enabled = !busy) { selectModel(provider.id, model.id) }.padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(if (active) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(model.name.ifEmpty { model.id }, style = MaterialTheme.typography.bodyMedium)
-                                if (model.name.isNotEmpty() && model.name != model.id) Text(model.id, color = c.muted, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (showThinkingPicker) {
-        val data = payload
-        XDialog(title = "推理等级", onDismiss = { if (!busy) showThinkingPicker = false }) {
-            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                val current = data?.thinking.orEmpty()
-                Row(
-                    Modifier.fillMaxWidth().clickable(enabled = !busy) { chooseThinking(null) }.padding(vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(if (current.isEmpty()) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
-                    Text("自动（模型默认）", style = MaterialTheme.typography.bodyMedium)
-                }
-                for (effort in data?.reasoning?.efforts.orEmpty()) {
-                    Row(
-                        Modifier.fillMaxWidth().clickable(enabled = !busy) { chooseThinking(effort.wire ?: effort.id) }.padding(vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(if (current == effort.id || current == effort.wire) "✓" else "", color = c.blue, modifier = Modifier.width(24.dp))
-                        Column {
-                            Text(effort.name, style = MaterialTheme.typography.bodyMedium)
-                            if (effort.wire != null && effort.wire != effort.id) Text(effort.wire, color = c.muted, fontSize = 11.sp)
-                        }
-                    }
-                }
-                if (data?.reasoning?.efforts.isNullOrEmpty()) {
-                    Text("当前模型没有声明可选推理等级；可保持自动。", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
-                }
-            }
-        }
-    }
-
-    if (showWorkerModels) {
-        val data = payload
-        XDialog(title = "子任务模型", onDismiss = { if (!busy) showWorkerModels = false }) {
-            val key = remember(showWorkerModels) {
-                val initial = LinkedHashSet<String>()
-                data?.workerModels?.objects()?.forEach { o ->
-                    val p = o.str("provider"); val m = o.str("model")
-                    if (p.isNotEmpty() && m.isNotEmpty()) initial.add("$p\u0000$m")
-                }
-                mutableStateOf<MutableSet<String>>(initial)
-            }
-            val selected = key
-            Text("选择主对话可以派发给子任务的路由；不选则仅使用当前对话模型。", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(6.dp))
-            Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                for (provider in data?.providers.orEmpty()) {
-                    Text(provider.displayName, color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp, bottom = 2.dp))
-                    for (model in provider.models) {
-                        val key = "${provider.id}\u0000${model.id}"
-                        val checked = key in selected.value
-                        Row(
-                            Modifier.fillMaxWidth().clickable(enabled = !busy) {
-                                val next = selected.value.toMutableSet()
-                                if (checked) next.remove(key) else next.add(key)
-                                selected.value = next
-                            }.padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(if (checked) "☑" else "□", color = if (checked) c.blue else c.muted, modifier = Modifier.width(24.dp))
-                            Text(model.name.ifEmpty { model.id }, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                }
-                if (data?.providers.isNullOrEmpty()) Text("暂无可用提供商", color = c.muted)
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                XButton("取消", onClick = { showWorkerModels = false }, primary = false, enabled = !busy)
-                Spacer(Modifier.width(8.dp))
-                XButton("保存", onClick = {
-                    val array = JsonArray()
-                    for (key in selected.value) {
-                        val parts = key.split("\u0000")
-                        if (parts.size == 2) array.add(Json.obj("provider" to parts[0], "model" to parts[1]))
-                    }
-                    saveWorkerModels(array)
-                }, enabled = !busy)
-            }
         }
     }
 
@@ -495,6 +518,120 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             }
         }
     }
+}
+
+@Composable
+private fun ContextSizeRow(
+    label: String,
+    hint: String,
+    value: Int,
+    saving: Boolean,
+    onCommit: (Int) -> Unit,
+) {
+    val c = LocalXColors.current
+    var draft by remember(value) { mutableStateOf(value.toString()) }
+    fun commit() {
+        val parsed = draft.trim().toIntOrNull()
+        if (parsed == null) {
+            draft = value.toString()
+            return
+        }
+        val next = parsed.coerceIn(CONTEXT_SIZE_K_MIN, CONTEXT_SIZE_K_MAX)
+        draft = next.toString()
+        if (next != value && !saving) onCommit(next)
+    }
+    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(label, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Text(hint, color = c.tertiary, style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            XTextField(
+                value = draft,
+                onValueChange = { draft = it.filter(Char::isDigit).take(4) },
+                placeholder = DEFAULT_CONTEXT_SIZE_K.toString(),
+                modifier = Modifier.weight(1f),
+                keyboardType = KeyboardType.Number,
+                enabled = !saving,
+                imeAction = ImeAction.Done,
+                onImeAction = { commit() },
+                onFocusChanged = { focused -> if (!focused) commit() },
+            )
+            Text("K", color = c.secondary, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+private fun catalogRoutes(payload: ProvidersPayload): List<CatalogRoute> =
+    payload.providers.flatMap { provider -> provider.models.map { CatalogRoute(provider, it) } }
+
+private fun parseWorkers(models: JsonArray): List<WorkerRoute> =
+    models.objects().mapNotNull { row ->
+        val provider = row.str("provider")
+        val model = row.str("model")
+        if (provider.isEmpty() || model.isEmpty()) null
+        else WorkerRoute(provider, model, row.strOrNull("thinking")?.takeIf { it.isNotBlank() })
+    }
+
+private fun workersJson(models: List<WorkerRoute>): JsonArray {
+    val array = JsonArray()
+    for (item in models) {
+        val row = Json.obj("provider" to item.provider, "model" to item.model)
+        if (!item.thinking.isNullOrBlank()) row.addProperty("thinking", item.thinking)
+        array.add(row)
+    }
+    return array
+}
+
+private fun routeLabel(route: CatalogRoute, multiProvider: Boolean): String {
+    val name = modelLabel(route.model)
+    return if (multiProvider) "${route.provider.displayName} · $name" else name
+}
+
+private fun modelLabel(model: ProviderModel): String {
+    val name = model.name.trim()
+    return if (name.isNotEmpty() && name != model.id) name else formatModelName(model.id)
+}
+
+private fun formatModelName(id: String): String {
+    val base = id.split("/").filter { it.isNotBlank() }.lastOrNull() ?: id
+    val tokens = base.split(Regex("[-_\\s]+")).filter { it.isNotBlank() }
+    if (tokens.isEmpty()) return id
+    val cased = tokens.map(::caseToken)
+    if (tokens.any { Regex("\\d\\.\\d").containsMatchIn(it) || Regex("^v\\d", RegexOption.IGNORE_CASE).containsMatchIn(it) }) {
+        return cased.joinToString("-")
+    }
+    val parts = mutableListOf<String>()
+    for (token in cased) {
+        val previous = parts.lastOrNull()
+        if (previous != null && previous.all(Char::isDigit) && token.all(Char::isDigit)) {
+            parts[parts.lastIndex] = "$previous.$token"
+        } else {
+            parts.add(token)
+        }
+    }
+    return parts.joinToString(" ")
+}
+
+private fun caseToken(token: String): String {
+    WORD_CASES[token.lowercase()]?.let { return it }
+    if (Regex("^v\\d", RegexOption.IGNORE_CASE).containsMatchIn(token)) return "V${token.drop(1)}"
+    if (token.firstOrNull()?.isDigit() == true) return token
+    return token.replaceFirstChar { it.uppercase() }
+}
+
+private fun modelEffortOptions(providerId: String, model: ProviderModel, payload: ProvidersPayload): List<Pair<String, String>> {
+    val stored = model.reasoningEfforts
+    if (stored != null && stored.isJsonPrimitive && stored.asJsonPrimitive.isBoolean && !stored.asBoolean) {
+        return emptyList()
+    }
+    if (stored != null && stored.isJsonObject) {
+        return THINKING_LEVELS.mapNotNull { id ->
+            if (stored.asJsonObject.has(id)) id to (LEVEL_LABELS[id] ?: id) else null
+        }
+    }
+    if (payload.activeProvider == providerId && payload.activeModel == model.id) {
+        return payload.reasoning?.efforts.orEmpty().map { it.id to it.name }
+    }
+    return emptyList()
 }
 
 @Composable

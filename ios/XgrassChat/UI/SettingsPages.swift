@@ -15,9 +15,8 @@ struct ModelsSettingsPage: View {
     @State private var notice: String? = nil
     @State private var editorTarget: JSONValue? = nil
     @State private var showEditor = false
-    @State private var showModelPicker = false
+    @State private var addWorkerKey = ""
     @State private var workdirDraft: String? = nil
-    @State private var contextDraft = "128"
     @State private var deleteTarget: ProviderView? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
@@ -29,34 +28,16 @@ struct ModelsSettingsPage: View {
             if loading && providers == nil {
                 LoadingPane(text: "加载模型设置…")
             } else if let providers {
-                let activeProvider = providers.providers.first { $0.id == providers.activeProvider }
-                Text("选择当前对话模型，并管理节点上的提供商、工作目录与上下文大小。")
+                let routes = catalogRoutes(providers)
+                let workers = parseWorkers(providers.workerModels)
+                let selected = Set(workers.map(\.key))
+                let available = routes.filter { !selected.contains($0.key) }
+                let chatKey = routeKey(provider: providers.activeProvider, model: providers.activeModel)
+                let chatContextK = settingsValue.intOrNull("contextSizeK") ?? defaultContextSizeK
+                let workerContextK = settingsValue.intOrNull("workerContextSizeK") ?? chatContextK
+                let multiProvider = providers.providers.filter { !$0.models.isEmpty }.count > 1
+                Text("添加提供商后即可使用其模型。API 密钥可选。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                SettingsGroup {
-                    Button { showModelPicker = true } label: {
-                        SettingsInfoLine(label: "当前提供商", value: activeProvider?.displayName ?? providers.activeProvider ?? "未设置", chevron: true)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                    }.buttonStyle(.plain)
-                    XDivider()
-                    Button { showModelPicker = true } label: {
-                        SettingsInfoLine(label: "当前模型", value: providers.activeModel ?? "—", chevron: true)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                    }.buttonStyle(.plain)
-                    XDivider()
-                    SettingsInfoLine(label: "推理等级", value: providers.thinking.isEmpty ? "自动" : providers.thinking)
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                    XDivider()
-                    SettingsInfoLine(label: "子任务路由", value: providers.workerModels.isEmpty ? "仅当前模型" : "\(providers.workerModels.count) 条路由")
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                }
-                HStack {
-                    Text("提供商").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
-                    Spacer()
-                    Button("添加") {
-                        editorTarget = nil
-                        showEditor = true
-                    }.font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.blue)
-                }
                 SettingsGroup {
                     if providers.providers.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
@@ -68,13 +49,23 @@ struct ModelsSettingsPage: View {
                         ForEach(Array(providers.providers.enumerated()), id: \.element.id) { index, provider in
                             if index > 0 { XDivider() }
                             HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(provider.displayName).font(.system(size: 15 * scale, weight: .medium)).foregroundStyle(c.text)
-                                    Text(providerSummary(provider)).font(.system(size: 12 * scale)).foregroundStyle(c.secondary).lineLimit(2)
-                                    if !provider.ready {
-                                        Text("当前不可直接请求（可能缺少密钥或环境变量）").font(.system(size: 12 * scale)).foregroundStyle(c.amber)
+                                Button {
+                                    editorTarget = providerJSON(provider)
+                                    showEditor = true
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(provider.displayName).font(.system(size: 15 * scale, weight: .medium)).foregroundStyle(c.text)
+                                        if provider.source == "custom" {
+                                            Text("自定义").font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                                        }
+                                        if provider.ready {
+                                            Circle().fill(c.green).frame(width: 8, height: 8)
+                                        }
+                                        if provider.id == providers.activeProvider {
+                                            Text("使用中").font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.blue)
+                                        }
                                     }
-                                }
+                                }.buttonStyle(.plain)
                                 Spacer()
                                 Button("编辑") {
                                     editorTarget = providerJSON(provider)
@@ -87,39 +78,146 @@ struct ModelsSettingsPage: View {
                         }
                     }
                 }
-                if let workdir = settingsValue.strOrNull("workdir") {
-                    SettingsGroup {
-                        Button {
-                            workdirDraft = workdir
-                        } label: {
-                            SettingsInfoLine(label: "工作目录", value: workdir.isEmpty ? "未设置" : workdir, chevron: true)
-                                .padding(.horizontal, 14).padding(.vertical, 10)
-                        }.buttonStyle(.plain)
+                SettingsGroup {
+                    settingsActionRow(title: "添加模型提供商", hint: "从目录或自定义接口添加后即可选用模型。", action: "添加", enabled: !busy) {
+                        editorTarget = nil
+                        showEditor = true
                     }
                 }
-                SettingsGroup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("上下文大小").font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
-                        Text("填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者。")
-                            .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
-                        HStack(spacing: 8) {
-                            XTextField(placeholder: "128", text: $contextDraft, keyboard: .numberPad)
-                            XButton(text: "保存", kind: .secondary, enabled: !busy) {
-                                guard let value = Int(contextDraft), (8...1024).contains(value) else {
-                                    error = "上下文大小需为 8–1024 之间的整数"; return
+                Text("模型分配").font(.system(size: 15 * scale, weight: .semibold)).foregroundStyle(c.text)
+                Text("对话与后台 worker 使用同一份模型目录，但可以分别指定。")
+                    .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                if routes.isEmpty {
+                    Text("先在上方添加模型提供商。").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                } else {
+                    SettingsGroup {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("对话模型").font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                            Text("主智能体在对话中使用的模型。").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        XDivider()
+                        XSelectRow(
+                            label: "对话模型",
+                            options: routes.map { ($0.key, routeLabel($0, multiProvider: multiProvider)) },
+                            value: chatKey,
+                            enabled: !busy
+                        ) { key in
+                            let parts = key.split(separator: "\0", maxSplits: 1).map(String.init)
+                            if parts.count == 2 { Task { await selectChat(provider: parts[0], model: parts[1]) } }
+                        }
+                        if let efforts = providers.reasoning?.efforts, !efforts.isEmpty {
+                            XDivider()
+                            XSelectRow(
+                                label: "思考强度",
+                                options: [("", "模型默认")] + efforts.map { ($0.id, $0.name) },
+                                value: providers.thinking,
+                                enabled: !busy
+                            ) { level in
+                                Task { await chooseThinking(level.isEmpty ? nil : level) }
+                            }
+                        }
+                        XDivider()
+                        ContextSizeField(
+                            label: "对话上下文大小",
+                            hint: "主对话使用的上限，填写 K（千 tokens），范围 8–1024。实际上限取模型窗口与此值的较小者；超过后自动压缩较早的历史。",
+                            value: chatContextK,
+                            saving: busy
+                        ) { next in
+                            Task { await saveContext(["contextSizeK": .number(Double(next))]) }
+                        }
+                    }
+                    SettingsGroup {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text("Worker 模型").font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                                Spacer()
+                                if !workers.isEmpty {
+                                    Text("已启用 \(workers.count) 个").font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
                                 }
-                                busy = true
-                                Task {
-                                    defer { busy = false }
-                                    do {
-                                        settingsValue = try await settings.applySettings(["contextSizeK": .number(Double(value))])
-                                        notice = "已保存上下文大小"
-                                    } catch { self.error = friendlyError(error) }
+                            }
+                            Text("主智能体会在分发任务时按难度和速度从中选择。未添加时，对话模型是唯一可用的 worker 模型。")
+                                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        XDivider()
+                        XSelectRow(
+                            label: "选择要启用的模型",
+                            options: [("", "选择要启用的模型")] + available.map { ($0.key, routeLabel($0, multiProvider: multiProvider)) },
+                            value: addWorkerKey,
+                            enabled: !busy && !available.isEmpty
+                        ) { addWorkerKey = $0 }
+                        XDivider()
+                        settingsActionRow(
+                            title: "添加 Worker 模型",
+                            hint: addWorkerKey.isEmpty ? "先选择要启用的模型。" : "加入后台 worker 可用目录。",
+                            action: "添加",
+                            enabled: !busy && !addWorkerKey.isEmpty
+                        ) {
+                            let parts = addWorkerKey.split(separator: "\0", maxSplits: 1).map(String.init)
+                            if parts.count == 2 {
+                                Task { await saveWorkers(workers + [WorkerRoute(provider: parts[0], model: parts[1], thinking: nil)]) }
+                                addWorkerKey = ""
+                            }
+                        }
+                        if workers.isEmpty {
+                            Text("未添加，使用对话模型")
+                                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                                .padding(.horizontal, 14).padding(.vertical, 12)
+                        } else {
+                            ForEach(workers) { worker in
+                                XDivider()
+                                let route = routes.first { $0.key == worker.key }
+                                let name = route.map { modelLabel($0.model) } ?? worker.model
+                                let efforts = route.map { modelEffortOptions(providerId: $0.provider.id, model: $0.model, payload: providers) } ?? []
+                                HStack {
+                                    Text(name).font(.system(size: 14 * scale, weight: .medium)).foregroundStyle(c.text).lineLimit(1)
+                                    if worker.key == chatKey {
+                                        Text("对话模型").font(.system(size: 12 * scale)).foregroundStyle(c.blue)
+                                    }
+                                    Spacer()
+                                    Button("移除") {
+                                        Task { await saveWorkers(workers.filter { $0.key != worker.key }) }
+                                    }
+                                    .font(.system(size: 12 * scale)).foregroundStyle(c.red)
+                                    .disabled(busy)
+                                }
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                if !efforts.isEmpty {
+                                    XSelectRow(
+                                        label: "思考强度",
+                                        options: [("", "模型默认")] + efforts,
+                                        value: worker.thinking ?? "",
+                                        enabled: !busy
+                                    ) { level in
+                                        Task {
+                                            await saveWorkers(workers.map { item in
+                                                guard item.key == worker.key else { return item }
+                                                return WorkerRoute(provider: item.provider, model: item.model, thinking: level.isEmpty ? nil : level)
+                                            })
+                                        }
+                                    }
                                 }
                             }
                         }
+                        XDivider()
+                        ContextSizeField(
+                            label: "Worker 上下文大小",
+                            hint: "后台 worker 任务使用的上限，填写 K（千 tokens），范围 8–1024。未单独设置时跟随对话上下文大小。",
+                            value: workerContextK,
+                            saving: busy
+                        ) { next in
+                            Task { await saveContext(["workerContextSizeK": .number(Double(next))]) }
+                        }
                     }
-                    .padding(14)
+                }
+                SettingsGroup {
+                    Button {
+                        workdirDraft = settingsValue.str("workdir")
+                    } label: {
+                        SettingsInfoLine(label: "工作目录", value: settingsValue.str("workdir").isEmpty ? "未设置" : settingsValue.str("workdir"), chevron: true)
+                            .padding(.horizontal, 14).padding(.vertical, 10)
+                    }.buttonStyle(.plain)
                 }
                 Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
@@ -132,13 +230,6 @@ struct ModelsSettingsPage: View {
         .sheet(isPresented: $showEditor) {
             ProviderEditorView(settings: settings, editing: editorTarget) {
                 showEditor = false
-                Task { await load() }
-            }
-        }
-        .sheet(isPresented: $showModelPicker) {
-            ModelPickerView(settings: settings, payload: providers) { message in
-                notice = message
-                showModelPicker = false
                 Task { await load() }
             }
         }
@@ -168,12 +259,6 @@ struct ModelsSettingsPage: View {
         }
     }
 
-    private func providerSummary(_ provider: ProviderView) -> String {
-        let source = provider.source == "builtin" ? "内置" : (provider.source == "catalog" ? "目录" : "自定义")
-        return [source, provider.baseUrl.isEmpty ? "默认接口地址" : provider.baseUrl,
-                "\(provider.models.count) 个模型", provider.hasApiKey ? "密钥已配置" : "未配置密钥"].joined(separator: " · ")
-    }
-
     private func providerJSON(_ provider: ProviderView) -> JSONValue {
         var obj: JSONValue = ["id": .string(provider.id), "displayName": .string(provider.displayName),
                               "baseUrl": .string(provider.baseUrl), "source": .string(provider.source),
@@ -195,7 +280,6 @@ struct ModelsSettingsPage: View {
             let (sv, pv) = try await (s, p)
             settingsValue = sv
             providers = pv
-            contextDraft = "\(sv.intOrNull("contextSizeK") ?? 128)"
         } catch { self.error = friendlyError(error) }
     }
 
@@ -207,6 +291,192 @@ struct ModelsSettingsPage: View {
             notice = "已删除提供商"
         } catch { self.error = friendlyError(error) }
     }
+
+    private func selectChat(provider: String, model: String) async {
+        busy = true
+        defer { busy = false }
+        do {
+            providers = try await settings.selectModel(provider: provider, model: model)
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func chooseThinking(_ effort: String?) async {
+        busy = true
+        defer { busy = false }
+        do {
+            let patch: JSONValue = effort == nil ? ["thinkingClear": true] : ["thinking": .string(effort!)]
+            settingsValue = try await settings.applySettings(patch)
+            providers = try await settings.getProviders()
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func saveWorkers(_ models: [WorkerRoute]) async {
+        busy = true
+        defer { busy = false }
+        do {
+            providers = try await settings.setWorkerModels(models.map { $0.json })
+        } catch { self.error = friendlyError(error) }
+    }
+
+    private func saveContext(_ patch: JSONValue) async {
+        busy = true
+        defer { busy = false }
+        do {
+            settingsValue = try await settings.applySettings(patch)
+        } catch { self.error = friendlyError(error) }
+    }
+}
+
+private let defaultContextSizeK = 262
+private let thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+private let levelLabels: [String: String] = [
+    "off": "Off", "minimal": "Minimal", "low": "Low", "medium": "Medium",
+    "high": "High", "xhigh": "XHigh", "max": "Max",
+]
+private let wordCases: [String: String] = [
+    "deepseek": "DeepSeek", "minimax": "MiniMax", "openai": "OpenAI",
+    "xai": "xAI", "github": "GitHub", "glm": "GLM", "gpt": "GPT", "ai": "AI",
+]
+
+private struct WorkerRoute: Identifiable, Equatable {
+    let provider: String
+    let model: String
+    let thinking: String?
+    var key: String { "\(provider)\u{0}\(model)" }
+    var id: String { key }
+    var json: JSONValue {
+        var obj: JSONValue = ["provider": .string(provider), "model": .string(model)]
+        if let thinking, !thinking.isEmpty { obj.set("thinking", .string(thinking)) }
+        return obj
+    }
+}
+
+private struct CatalogRoute {
+    let provider: ProviderView
+    let model: ProviderModel
+    var key: String { "\(provider.id)\u{0}\(model.id)" }
+}
+
+private struct ContextSizeField: View {
+    let label: String
+    let hint: String
+    let value: Int
+    let saving: Bool
+    let onCommit: (Int) -> Void
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(label).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+            Text(hint).font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+            HStack(spacing: 8) {
+                TextField("\(defaultContextSizeK)", text: $draft)
+                    .keyboardType(.numberPad)
+                    .focused($focused)
+                    .disabled(saving)
+                    .font(.system(size: 14 * scale))
+                    .foregroundStyle(c.text)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 46)
+                    .background(c.bgSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+                    .onSubmit { commit() }
+                Text("K").font(.system(size: 14 * scale)).foregroundStyle(c.secondary)
+            }
+        }
+        .padding(14)
+        .onAppear { draft = "\(value)" }
+        .onChange(of: value) { _, next in draft = "\(next)" }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused { commit() }
+        }
+    }
+
+    private func commit() {
+        let parsed = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let parsed else {
+            draft = "\(value)"
+            return
+        }
+        let next = min(1024, max(8, parsed))
+        draft = "\(next)"
+        if next != value && !saving { onCommit(next) }
+    }
+}
+
+private func catalogRoutes(_ payload: ProvidersPayload) -> [CatalogRoute] {
+    payload.providers.flatMap { provider in provider.models.map { CatalogRoute(provider: provider, model: $0) } }
+}
+
+private func parseWorkers(_ models: [JSONValue]) -> [WorkerRoute] {
+    models.compactMap { row in
+        let provider = row.str("provider")
+        let model = row.str("model")
+        guard !provider.isEmpty, !model.isEmpty else { return nil }
+        let thinking = row.strOrNull("thinking")
+        return WorkerRoute(provider: provider, model: model, thinking: thinking?.isEmpty == false ? thinking : nil)
+    }
+}
+
+private func routeKey(provider: String?, model: String?) -> String {
+    guard let provider, let model, !provider.isEmpty, !model.isEmpty else { return "" }
+    return "\(provider)\u{0}\(model)"
+}
+
+private func routeLabel(_ route: CatalogRoute, multiProvider: Bool) -> String {
+    let name = modelLabel(route.model)
+    return multiProvider ? "\(route.provider.displayName) · \(name)" : name
+}
+
+private func modelLabel(_ model: ProviderModel) -> String {
+    let name = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (!name.isEmpty && name != model.id) ? name : formatModelName(model.id)
+}
+
+private func formatModelName(_ id: String) -> String {
+    let base = id.split(separator: "/").last.map(String.init) ?? id
+    let tokens = base.split { "-_ ".contains($0) }.map(String.init).filter { !$0.isEmpty }
+    if tokens.isEmpty { return id }
+    let cased = tokens.map(caseToken)
+    if tokens.contains(where: { $0.range(of: #"\d\.\d"#, options: .regularExpression) != nil || $0.range(of: #"^v\d"#, options: [.regularExpression, .caseInsensitive]) != nil }) {
+        return cased.joined(separator: "-")
+    }
+    var parts: [String] = []
+    for token in cased {
+        if let previous = parts.last, previous.allSatisfy(\.isNumber), token.allSatisfy(\.isNumber) {
+            parts[parts.count - 1] = "\(previous).\(token)"
+        } else {
+            parts.append(token)
+        }
+    }
+    return parts.joined(separator: " ")
+}
+
+private func caseToken(_ token: String) -> String {
+    if let known = wordCases[token.lowercased()] { return known }
+    if token.range(of: #"^v\d"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        return "V" + token.dropFirst()
+    }
+    if token.first?.isNumber == true { return token }
+    return token.prefix(1).uppercased() + token.dropFirst()
+}
+
+private func modelEffortOptions(providerId: String, model: ProviderModel, payload: ProvidersPayload) -> [(String, String)] {
+    if let stored = model.reasoningEfforts {
+        if stored.boolValue == false { return [] }
+        if let object = stored.objectValue {
+            return thinkingLevels.compactMap { id in
+                object[id] == nil ? nil : (id, levelLabels[id] ?? id)
+            }
+        }
+    }
+    if payload.activeProvider == providerId && payload.activeModel == model.id {
+        return (payload.reasoning?.efforts ?? []).map { ($0.id, $0.name) }
+    }
+    return []
 }
 
 struct SettingsInfoLine: View {
