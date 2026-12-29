@@ -407,7 +407,7 @@ final class ChatController: ObservableObject {
                 publish(next)
             } else {
                 publish(next)
-                compact()
+                self.compact()
             }
             return true
         }
