@@ -637,7 +637,7 @@ export function TaskPreview({
       }
       if (kind === "interrupted") {
         commitLiveStream(settleLiveMeter(liveStreamRef.current));
-        setPayload((current) => {
+        setPayload((current) =>
           current
             ? {
                 ...current,
