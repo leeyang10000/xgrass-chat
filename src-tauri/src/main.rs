@@ -1524,6 +1524,12 @@ fn main() {
         // Serves the frozen screenshot BMP to the overlay without a 33MB IPC
         // payload; see `screenshot::protocol_response`.
         .register_uri_scheme_protocol(screenshot::PROTOCOL, |ctx, request| {
+            if ctx.webview_label() != screenshot::WINDOW_LABEL {
+                return tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::FORBIDDEN)
+                    .body(Vec::new())
+                    .unwrap();
+            }
             screenshot::protocol_response(ctx.app_handle(), &request)
         })
         .setup(|app| {

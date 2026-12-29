@@ -2,6 +2,8 @@
   color-scheme: dark;
   --ss-danger: #ff6568;
   --ss-on-danger: #450a0a;
+  --ss-ok: #16a34a;
+  --ss-on-ok: #ffffff;
   --ss-primary: #e5e5e5;
   --ss-primary-foreground: #171717;
 }
@@ -19,9 +21,7 @@ body,
   background: #000;
 }
 
-/* Windows: Rust already blitted the frozen desktop onto the overlay window, so
-   the webview has to stay transparent and only float the mask and tools above
-   it. Off Windows the canvas paints the BMP, which needs the opaque backdrop. */
+/* The frozen desktop sits behind the webview on Windows and macOS. */
 html.ss-native,
 html.ss-native body,
 html.ss-native #root {
@@ -170,12 +170,17 @@ body {
 }
 
 .ss-done {
-  background: var(--ss-primary);
-  color: var(--ss-primary-foreground);
+  background: var(--ss-ok);
+  color: var(--ss-on-ok);
 }
 
 .ss-done:hover {
-  background: color-mix(in srgb, var(--ss-primary) 88%, transparent);
+  background: color-mix(in srgb, var(--ss-ok) 86%, #052e16);
+}
+
+.ss-done:focus-visible {
+  outline: 2px solid var(--ss-ok);
+  outline-offset: 2px;
 }
 
 .ss-divider {

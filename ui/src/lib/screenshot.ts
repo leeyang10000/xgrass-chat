@@ -1,12 +1,10 @@
 /**
  * Desktop screenshot IPC for the overlay page.
  *
- * The frozen frame is the monitor under the cursor. Rust wraps it as a BMP and
- * serves it through the `screenshot://` protocol. On Windows Rust also blits
- * the frame onto the overlay window before revealing it and keeps the page
- * transparent above it, so the 4K BMP is only fetched when a mosaic stroke
- * needs pixels. Confirming or saving sends the crop rectangle plus the
- * annotation layer's raw RGBA; Rust crops the BMP it already holds and returns
+ * Windows and macOS show the frozen desktop behind the transparent overlay.
+ * Only mosaic sampling and the non-native fallback need the protocol BMP.
+ * Confirming or saving sends the crop rectangle plus the annotation layer's
+ * raw RGBA; Rust crops the native frame it already holds and returns
  * the encoded PNG as binary IPC, so no base64 and no second decode.
  */
 import { invoke } from "@tauri-apps/api/core";
@@ -31,6 +29,8 @@ export interface ScreenshotFrame {
   /** Cursor on this monitor, so the first frame can highlight a window. */
   cursorX: number;
   cursorY: number;
+  /** False if the native surface is unavailable and the page must paint the frame. */
+  native: boolean;
   /** Custom-protocol URL serving the frozen BMP. */
   url: string;
 }

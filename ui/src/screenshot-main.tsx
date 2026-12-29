@@ -17,7 +17,7 @@ if (transport.isTauri && import.meta.env.PROD) {
   );
 }
 
-// Windows blits the frozen desktop onto the window before showing it, so the
+// Windows and macOS display the frozen desktop behind the webview, so the
 // page must not paint an opaque backdrop over it. The flag comes from the
 // window's init script, set before this module runs.
 if (
