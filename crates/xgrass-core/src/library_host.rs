@@ -135,6 +135,21 @@ impl LibraryHost {
                 let id = id.to_string();
                 run_blocking(move || store.download(&workdir, &id).map_err(artifact_to_app)).await
             }
+            ("POST", ["artifacts", id, "reveal"]) => {
+                let store = self.artifacts()?;
+                let workdir = self.workdir();
+                let id = id.to_string();
+                run_blocking(move || {
+                    let (_relative, absolute, _info) = store
+                        .resolve_artifact(&workdir, &id)
+                        .map_err(artifact_to_app)?;
+                    crate::chat::reveal_in_file_manager(&absolute).map_err(|error| {
+                        AppError::new(xgrass_app::codes::SERVICE_FAILED, error)
+                    })?;
+                    Ok(json!({ "ok": true }))
+                })
+                .await
+            }
             _ => Err(AppError::new(
                 xgrass_app::codes::NOT_FOUND,
                 "library route not found",
@@ -383,6 +398,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(download["filename"], "report.md");
+        let reveal_missing = host
+            .dispatch(LibraryHostRequest {
+                path: "POST artifacts/missing-id/reveal".into(),
+                query: vec![],
+                body: Value::Null,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(reveal_missing.code, xgrass_app::codes::NOT_FOUND);
         // Missing file is reported as missing rather than an index failure.
         std::fs::remove_file(work.join("tasks/1/report.md")).unwrap();
         let missing = host

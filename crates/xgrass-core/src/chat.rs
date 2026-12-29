@@ -4441,7 +4441,7 @@ fn open_in_file_manager(dir: &Path) -> Result<(), String> {
 
 /// Reveal a file by opening its containing folder. Keeping this beside
 /// [`open_in_file_manager`] lets the UI use one cross-platform entry point.
-fn reveal_in_file_manager(file: &Path) -> Result<(), String> {
+pub(crate) fn reveal_in_file_manager(file: &Path) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         return std::process::Command::new("open")
             .arg("-R")

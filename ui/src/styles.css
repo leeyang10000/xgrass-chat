@@ -3953,6 +3953,54 @@ button.action-time:hover {
   padding: 8px 12px;
 }
 
+.presented-file-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.presented-file-reveal {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0.5px solid var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: border-color 100ms ease, color 100ms ease, background 100ms ease;
+}
+
+.presented-files .plan-file-card:hover .presented-file-reveal {
+  border-color: var(--blue-border);
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.presented-file-reveal:hover {
+  border-color: var(--blue-border);
+  color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.presented-file-reveal:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (pointer: coarse) {
+  .presented-file-reveal {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 .presented-file-meta-row {
   display: flex;
   align-items: center;

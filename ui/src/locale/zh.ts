@@ -550,6 +550,8 @@ export const zh = {
 
   "presented.all": "查看全部 {count} 个文件",
   "presented.collapse": "收起文件",
+  "presented.preview": "预览 {name}",
+  "presented.reveal": "打开文件所在目录",
 
   "changes.title": "改动了 {count} 个文件",
   "changes.view": "查看",

@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { ChevronDown, ChevronUp, FileText } from "lucide-react";
+import { ChevronDown, ChevronUp, FileText, FolderOpen } from "lucide-react";
 import type { PresentedFile } from "../types";
 import type { TaskMentionRef } from "../lib/taskMentions";
 import { useLocale } from "../lib/locale";
 import { fileBasename, presentedTypeLabel } from "../present";
+import { transport } from "../transport";
 import { FilePreview } from "./FilePreview";
 import { TaskMention } from "./TaskMention";
 
@@ -20,8 +21,8 @@ function cardDescription(description: string | undefined, fallback: string): str
 
 /**
  * The turn-tail file cards for `present`. Each file is its own row in the
- * reply column. A card opens the existing preview overlay instead of a
- * bespoke viewer.
+ * reply column. Clicking the card opens the existing preview overlay; the
+ * folder control reveals the file in the OS file manager.
  */
 function mentionForFile(
   file: PresentedFile,
@@ -52,6 +53,7 @@ export function PresentedFiles({
   const collapsible = files.length > COLLAPSED_PRESENTED_COUNT;
   const visible =
     collapsible && !expanded ? files.slice(0, COLLAPSED_PRESENTED_COUNT) : files;
+  const canReveal = transport.capabilities().revealLocalPath;
 
   return (
     <>
@@ -70,36 +72,51 @@ export function PresentedFiles({
                 key={`${file.path}-${index}`}
                 className="plan-file-card presented-file-card"
                 data-has-task={task ? true : undefined}
+                title={file.path}
+                role="button"
+                tabIndex={0}
+                aria-label={t("presented.preview", { name })}
                 onClick={openFile}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openFile();
+                  }
+                }}
               >
-                <span className="plan-file-icon" aria-hidden="true">
-                  <FileText size={20} strokeWidth={1.7} />
-                </span>
-                <span className="plan-file-body">
-                  <span className="plan-file-title">{name}</span>
-                  <span className="presented-file-meta-row">
-                    {task ? (
-                      <span
-                        className="presented-file-task"
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        <TaskMention task={task} quiet />
-                      </span>
-                    ) : null}
-                    <span className="plan-file-meta">{meta}</span>
+                <span className="presented-file-main">
+                  <span className="plan-file-icon" aria-hidden="true">
+                    <FileText size={20} strokeWidth={1.7} />
+                  </span>
+                  <span className="plan-file-body">
+                    <span className="plan-file-title">{name}</span>
+                    <span className="presented-file-meta-row">
+                      {task ? (
+                        <span
+                          className="presented-file-task"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <TaskMention task={task} quiet />
+                        </span>
+                      ) : null}
+                      <span className="plan-file-meta">{meta}</span>
+                    </span>
                   </span>
                 </span>
-                <button
-                  type="button"
-                  className="plan-file-open"
-                  title={file.path}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    openFile();
-                  }}
-                >
-                  {t("plan.open")}
-                </button>
+                {canReveal ? (
+                  <button
+                    type="button"
+                    className="presented-file-reveal"
+                    title={t("presented.reveal")}
+                    aria-label={t("presented.reveal")}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void transport.revealPath(file.path).catch(() => {});
+                    }}
+                  >
+                    <FolderOpen size={15} strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                ) : null}
               </div>
             );
           })}

@@ -170,6 +170,7 @@
   var lookSeq = 0;
   var lastStacked = null;
   var downloading = false;
+  var revealing = false;
   var SOURCE_MAX_CHARS = 40000;
   var lookSession = null;
   var inspectorSession = null;
@@ -983,6 +984,7 @@
       el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(requestSaveToKnowledge) }, [ic("book"), el("span", { text: t("actSave") })]),
       withHints ? el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(function (item) { openQuickLook(item.id); }) }, [ic("eye"), el("span", { text: t("actQuickLook") })]) : null,
       el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(downloadArtifact) }, [ic("download"), el("span", { text: t("actDownload") })]),
+      el("button", { type: "button", className: "btn", disabled: disabled, onClick: act(revealArtifact) }, [ic("folder"), el("span", { text: t("actReveal") })]),
     ];
   }
 
@@ -1737,6 +1739,16 @@
       .then(function () { downloading = false; });
   }
 
+  function revealArtifact(artifact) {
+    if (!artifact || revealing) return;
+    revealing = true;
+    api("POST", "/artifacts/" + encodeURIComponent(artifact.id) + "/reveal")
+      .catch(function (error) {
+        toast(t("toastRevealFailed", { message: Lib.errorMessage(error) }), { tone: "error" });
+      })
+      .then(function () { revealing = false; });
+  }
+
   function setView(view) {
     if (view === state.view) return;
     state.view = view;
@@ -2014,6 +2026,7 @@
       add("actions", "task", t("cmdOpenTask"), { icon: "task", keywords: "source task 来源 任务", hint: "O", run: function () { openSourceTask(target); } });
       add("actions", "save", t("cmdSave"), { icon: "book", keywords: "knowledge import 知识库 保存", hint: "S", run: function () { requestSaveToKnowledge(target); } });
       add("actions", "download", t("cmdDownload"), { icon: "download", keywords: "save file 下载", hint: "D", run: function () { downloadArtifact(target); } });
+      add("actions", "reveal", t("cmdReveal"), { icon: "folder", keywords: "folder directory explorer 打开 目录 文件夹", run: function () { revealArtifact(target); } });
     }
     if (state.filters.kind) add("filters", "kind-all", t("cmdKindAll"), { icon: "filter", keywords: "type all 类型 全部", run: function () { updateFilters({ kind: "" }); } });
     Lib.KINDS.forEach(function (kind) {

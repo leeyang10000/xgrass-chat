@@ -554,6 +554,8 @@ export const en: Record<LocaleKey, string> = {
 
   "presented.all": "Show all {count} files",
   "presented.collapse": "Collapse files",
+  "presented.preview": "Preview {name}",
+  "presented.reveal": "Open containing folder",
 
   "changes.title": "Changed {count} files",
   "changes.view": "View",
