@@ -56,6 +56,91 @@ fn task_usage_view(value: &Value) -> Option<UsageView> {
     })
 }
 
+fn collect_timings(
+    events: &[xgrass_harness::session::SessionEvent],
+) -> BTreeMap<(u64, u64), Value> {
+    let mut timings = BTreeMap::new();
+    for event in events {
+        if event.kind != "xgrass/timing" {
+            continue;
+        }
+        let Some(turn) = event.data.get("turn").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(step) = event.data.get("step").and_then(Value::as_u64) else {
+            continue;
+        };
+        timings.insert((turn, step), event.data.clone());
+    }
+    timings
+}
+
+fn assistant_route(data: &Value) -> (Option<String>, Option<String>) {
+    let Some(value) = data.get("message") else {
+        return (None, None);
+    };
+    let Ok(message) = serde_json::from_value::<Message>(value.clone()) else {
+        return (None, None);
+    };
+    match message {
+        Message::Assistant { source, .. } => (source.provider, source.model),
+        _ => (None, None),
+    }
+}
+
+fn overlay_timing(usage: &mut UsageView, data: &Value, timings: &BTreeMap<(u64, u64), Value>) {
+    let turn = data.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    let step = data.get("step").and_then(Value::as_u64).unwrap_or(0);
+    let Some(timing) = timings.get(&(turn, step)) else {
+        return;
+    };
+    usage.first_token_ms = timing.get("firstTokenMs").and_then(Value::as_u64);
+    usage.decode_ms = timing.get("decodeMs").and_then(Value::as_u64);
+    usage.duration_ms = timing.get("durationMs").and_then(Value::as_u64);
+    if usage.provider.is_none() {
+        usage.provider = timing
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    if usage.model.is_none() {
+        usage.model = timing
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+}
+
+/// Same usage object the main-agent transcript paints: billed buckets, route,
+/// and the `xgrass/timing` overlay. Worker-report `taskUsage` is already
+/// complete, so it is not overwritten by the parent turn's timing.
+fn usage_view_from_event(data: &Value, timings: &BTreeMap<(u64, u64), Value>) -> Option<UsageView> {
+    if let Some(task_usage) = data.get("taskUsage") {
+        return task_usage_view(task_usage);
+    }
+    let usage = data.get("usage").and_then(|usage| {
+        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone()).ok()
+    })?;
+    let total = usage
+        .total_tokens
+        .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
+    let (provider, model) = assistant_route(data);
+    let mut view = UsageView {
+        input_tokens: usage.input_tokens,
+        cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
+        cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
+        total_tokens: total,
+        output_tokens: usage.output_tokens,
+        provider,
+        model,
+        first_token_ms: None,
+        decode_ms: None,
+        duration_ms: None,
+    };
+    overlay_timing(&mut view, data, timings);
+    Some(view)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolItem {
@@ -642,6 +727,7 @@ fn transcript_outline(
 ) -> Vec<TranscriptItem> {
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_round_assistant: Option<usize> = None;
+    let timings = collect_timings(events);
     let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
     let first_surface = surface.iter().min().copied();
     let page_end = surface
@@ -739,30 +825,7 @@ fn transcript_outline(
                     process.pending = true;
                 }
                 let stop_reason = assistant_stop_reason_from_message(&event.data);
-                let usage = event
-                    .data
-                    .get("usage")
-                    .and_then(|usage| {
-                        serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
-                            .ok()
-                    })
-                    .map(|usage| {
-                        let total = usage
-                            .total_tokens
-                            .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
-                        UsageView {
-                            input_tokens: usage.input_tokens,
-                            cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
-                            cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
-                            total_tokens: total,
-                            output_tokens: usage.output_tokens,
-                            provider: None,
-                            model: None,
-                            first_token_ms: None,
-                            decode_ms: None,
-                            duration_ms: None,
-                        }
-                    });
+                let usage = usage_view_from_event(&event.data, &timings);
                 items.push(TranscriptItem::Assistant {
                     seq: event.seq,
                     text,
@@ -981,18 +1044,7 @@ fn transcript_items(
     let mut last_assistant: Option<usize> = None;
     let mut last_round_assistant: Option<usize> = None;
     let mut last_assistant_by_turn: HashMap<u64, usize> = HashMap::new();
-    let mut timings: std::collections::BTreeMap<(u64, u64), Value> =
-        std::collections::BTreeMap::new();
-    for event in events {
-        if event.kind == "xgrass/timing" {
-            if let (Some(turn), Some(step)) = (
-                event.data.get("turn").and_then(Value::as_u64),
-                event.data.get("step").and_then(Value::as_u64),
-            ) {
-                timings.insert((turn, step), event.data.clone());
-            }
-        }
-    }
+    let timings = collect_timings(events);
 
     let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
     let first_surface = surface.iter().min().copied();
@@ -1128,10 +1180,7 @@ fn transcript_items(
                 let Ok(message) = serde_json::from_value::<Message>(value.clone()) else {
                     continue;
                 };
-                let Message::Assistant {
-                    content, source, ..
-                } = &message
-                else {
+                let Message::Assistant { content, .. } = &message else {
                     continue;
                 };
                 let mut text = String::new();
@@ -1156,48 +1205,8 @@ fn transcript_items(
                         _ => {}
                     }
                 }
-                let usage = if let Some(task_usage) = event.data.get("taskUsage") {
-                    task_usage_view(task_usage)
-                } else {
-                    event
-                        .data
-                        .get("usage")
-                        .and_then(|usage| {
-                            serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone())
-                                .ok()
-                        })
-                        .map(|usage| {
-                            let total = usage
-                                .total_tokens
-                                .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
-                            UsageView {
-                                input_tokens: usage.input_tokens,
-                                cache_read_tokens: usage
-                                    .cache_read_tokens
-                                    .filter(|value| *value > 0),
-                                cache_write_tokens: usage
-                                    .cache_write_tokens
-                                    .filter(|value| *value > 0),
-                                total_tokens: total,
-                                output_tokens: usage.output_tokens,
-                                provider: source.provider.clone(),
-                                model: source.model.clone(),
-                                first_token_ms: None,
-                                decode_ms: None,
-                                duration_ms: None,
-                            }
-                        })
-                };
+                let usage = usage_view_from_event(&event.data, &timings);
                 let turn = event.data.get("turn").and_then(Value::as_u64).unwrap_or(0);
-                let step = event.data.get("step").and_then(Value::as_u64).unwrap_or(0);
-                let mut usage = usage;
-                if let Some(timing) = timings.get(&(turn, step)) {
-                    if let Some(usage) = usage.as_mut() {
-                        usage.first_token_ms = timing.get("firstTokenMs").and_then(Value::as_u64);
-                        usage.decode_ms = timing.get("decodeMs").and_then(Value::as_u64);
-                        usage.duration_ms = timing.get("durationMs").and_then(Value::as_u64);
-                    }
-                }
                 let stop_reason = assistant_stop_reason_from_message(&event.data);
                 items.push(TranscriptItem::Assistant {
                     seq: event.seq,
@@ -2108,6 +2117,69 @@ mod tests {
         assert_eq!(usage["provider"], "p");
         assert_eq!(usage["model"], "m");
         assert_eq!(usage["durationMs"], 3_200);
+        let (outline, _) = build_task_preview(&events);
+        let outline_usage = &outline[0]["usage"];
+        assert_eq!(outline_usage["provider"], "p");
+        assert_eq!(outline_usage["model"], "m");
+        assert_eq!(outline_usage["durationMs"], 3_200);
+        assert_eq!(outline_usage["inputTokens"], 12);
+        assert_eq!(outline_usage["outputTokens"], 4);
+    }
+
+    #[test]
+    fn task_preview_outline_keeps_route_and_timing_on_usage() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("go")).unwrap(),
+            ),
+            event(
+                1,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "stopReason": "stop",
+                    "message": Message::assistant(
+                        vec![ContentBlock::text("done")],
+                        "deepseek",
+                        "deepseek-chat",
+                    ),
+                    "usage": {
+                        "inputTokens": 12,
+                        "outputTokens": 4,
+                        "cacheReadTokens": 3
+                    },
+                }),
+            ),
+            event(
+                2,
+                "xgrass/timing",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "provider": "deepseek",
+                    "model": "deepseek-chat",
+                    "firstTokenMs": 198,
+                    "decodeMs": 1200,
+                    "durationMs": 3230
+                }),
+            ),
+        ];
+        let (outline, _) = build_task_preview(&events);
+        let usage = &outline[1]["usage"];
+        assert_eq!(usage["inputTokens"], 12);
+        assert_eq!(usage["cacheReadTokens"], 3);
+        assert_eq!(usage["outputTokens"], 4);
+        assert_eq!(usage["provider"], "deepseek");
+        assert_eq!(usage["model"], "deepseek-chat");
+        assert_eq!(usage["firstTokenMs"], 198);
+        assert_eq!(usage["decodeMs"], 1200);
+        assert_eq!(usage["durationMs"], 3230);
+        let built = build(&events, &[1], &[]);
+        assert_eq!(built["messages"][0]["usage"]["durationMs"], 3230);
+        assert_eq!(built["messages"][0]["usage"]["provider"], "deepseek");
     }
 
     #[test]

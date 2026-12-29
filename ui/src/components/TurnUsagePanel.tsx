@@ -9,6 +9,7 @@ import {
   formatExactTokens,
   formatMetricsDuration,
   formatTokensPerSecond,
+  formatWallDuration,
   metricsTotalTokens,
 } from "../metrics";
 import type { AssistantMetrics } from "../types";
@@ -175,7 +176,7 @@ export function TurnUsagePanel({
                 <dt>{t("usage.total")}</dt>
                 <dd>{formatExactTokens(total)}</dd>
                 <dt>{t("usage.totalTime")}</dt>
-                <dd>{totalMs !== null ? formatMetricsDuration(totalMs) : "—"}</dd>
+                <dd>{totalMs !== null ? formatWallDuration(totalMs) : "—"}</dd>
                 <dt>{t("usage.firstToken")}</dt>
                 <dd>
                   {typeof metrics.firstTokenMs === "number"

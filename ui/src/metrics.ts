@@ -128,6 +128,28 @@ export function formatMetricsDuration(milliseconds: number): string {
   return `${(rounded / 1000).toFixed(2)} s`;
 }
 
+/**
+ * Wall-clock time converted into compact `d` / `h` / `m` / `s` units.
+ * Sub-second stays in `ms`; zero units are omitted (`2h`, `1m 5s`).
+ */
+export function formatWallDuration(milliseconds: number): string {
+  const rounded = nonNegative(milliseconds);
+  if (rounded < 1000) return `${rounded}ms`;
+  let remaining = Math.round(rounded / 1000);
+  const days = Math.floor(remaining / 86_400);
+  remaining %= 86_400;
+  const hours = Math.floor(remaining / 3_600);
+  remaining %= 3_600;
+  const minutes = Math.floor(remaining / 60);
+  const seconds = remaining % 60;
+  const parts: string[] = [];
+  if (days) parts.push(`${days}d`);
+  if (hours) parts.push(`${hours}h`);
+  if (minutes) parts.push(`${minutes}m`);
+  if (seconds || parts.length === 0) parts.push(`${seconds}s`);
+  return parts.join(" ");
+}
+
 /** Round a cache-read ratio to exact percentage units, ties rounded up. */
 function roundedPercentUnits(
   cacheReadTokens: number,

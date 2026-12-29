@@ -8,6 +8,7 @@ import {
   formatExactTokens,
   formatMetricsDuration,
   formatTokensPerSecond,
+  formatWallDuration,
   hasContextUsage,
   hasMetrics,
   metricsTotalTokens,
@@ -33,6 +34,19 @@ test("durations stay in milliseconds until one second", () => {
   assert.equal(formatMetricsDuration(999), "999 ms");
   assert.equal(formatMetricsDuration(1000), "1.00 s");
   assert.equal(formatMetricsDuration(1970), "1.97 s");
+});
+
+test("wall duration converts into compact d h m s units", () => {
+  assert.equal(formatWallDuration(198), "198ms");
+  assert.equal(formatWallDuration(999), "999ms");
+  assert.equal(formatWallDuration(1000), "1s");
+  assert.equal(formatWallDuration(3230), "3s");
+  assert.equal(formatWallDuration(65_000), "1m 5s");
+  assert.equal(formatWallDuration(3_600_000), "1h");
+  assert.equal(formatWallDuration(3_723_000), "1h 2m 3s");
+  assert.equal(formatWallDuration(7_200_000), "2h");
+  assert.equal(formatWallDuration(86_400_000), "1d");
+  assert.equal(formatWallDuration(90_061_000), "1d 1h 1m 1s");
 });
 
 test("cache hit percent never rounds a partial hit to 100", () => {
