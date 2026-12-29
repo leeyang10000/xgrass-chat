@@ -51,6 +51,7 @@
   --chat-line-height: 26px;
   --chat-code-size: 13px;
   --bubble-padding: 11px 15px;
+  --chat-column-max: 780px;
   /* Chat body is system UI, CJK first. Geist stays on --sans for chrome only. */
   --chat-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
     "Microsoft YaHei", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui,
@@ -2301,7 +2302,7 @@ html.dialog-open .topbar {
   overflow-y: auto;
   overflow-x: clip;
   overscroll-behavior-y: none;
-  scrollbar-gutter: stable;
+  scrollbar-gutter: stable both-edges;
   /* Top padding lives on `.column` so a sticky code-block banner can pin at
      `top: 0` flush under the topbar. Padding on this scroller would inset
      sticky and leave source lines in the gap above the bar. */
@@ -2328,7 +2329,7 @@ html.dialog-open .topbar {
 .column {
   font: 400 var(--chat-font-size)/var(--chat-line-height) var(--chat-sans);
   width: 100%;
-  max-width: 760px;
+  max-width: var(--chat-column-max);
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -3854,7 +3855,8 @@ button.action-time:hover {
   overscroll-behavior: contain;
 }
 
-.task-preview-chat:has(.turn-rail) .task-preview-body {
+.task-preview-chat:has(.turn-rail) .task-preview-body,
+.task-preview-chat:has(.turn-rail) .task-preview-composer .composer-wrap {
   padding-right: 32px;
 }
 
@@ -3863,14 +3865,14 @@ button.action-time:hover {
   flex-direction: column;
   gap: 10px;
   width: 100%;
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   min-width: 0;
   margin: 0 auto;
 }
 
 .task-preview-note {
   width: 100%;
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   margin: 0 auto;
 }
 
@@ -3899,7 +3901,7 @@ button.action-time:hover {
 }
 
 .task-preview-composer .composer-wrap {
-  padding: 8px 16px 10px;
+  padding: 8px 20px 10px;
   background: transparent;
 }
 
@@ -3907,7 +3909,7 @@ button.action-time:hover {
 .task-preview-composer .queue-panel,
 .task-preview-composer .composer-dock,
 .task-preview-composer .composer-dock-caption {
-  max-width: 780px;
+  max-width: var(--chat-column-max);
 }
 
 .task-preview-composer .queue-panel {
@@ -4704,7 +4706,7 @@ button.action-time:hover {
 .composer {
   position: relative;
   width: 100%;
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   margin: 0 auto;
   border: 1px solid var(--composer-border);
   border-radius: 12px;
@@ -7108,14 +7110,14 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   min-height: 22px;
   margin: 7px auto 0;
   user-select: none;
 }
 
 .composer-dock-caption {
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   margin: 3px auto 0;
   text-align: center;
   color: var(--caption);
@@ -7128,7 +7130,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 
 .queue-panel {
   width: 100%;
-  max-width: 780px;
+  max-width: var(--chat-column-max);
   margin: 0 auto 8px;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -7591,7 +7593,8 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   bottom: 168px;
 }
 
-.chat-pane:has(.turn-rail) .transcript {
+.chat-pane:has(.turn-rail) .transcript,
+.chat-pane:has(.turn-rail) .composer-wrap {
   padding-right: 36px;
 }
 
@@ -7697,7 +7700,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     padding: 0 14px 8px;
   }
   .composer-wrap {
-    padding: 0 12px calc(8px + env(safe-area-inset-bottom));
+    padding: 0 14px calc(8px + env(safe-area-inset-bottom));
   }
   .composer-stacked {
     border-radius: 12px;
