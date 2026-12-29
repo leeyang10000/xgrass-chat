@@ -66,7 +66,7 @@ import {
   newAssistant,
   reopenLiveAssistant,
   settleQuestionAsk,
-  startContinuedTurn,
+  startTurn,
   startTool,
   uid,
   updateTool,
@@ -701,8 +701,11 @@ export function TaskPreview({
             ];
           }
           case "turn-start":
+            // Match the lead transcript: only split after a text reply.
+            // Worker rounds without a reply stay in the current process group
+            // so "正在思考" stays the live head and finished work folds inside.
             return continueLatestAssistant(previous, (assistant) =>
-              startContinuedTurn(assistant),
+              startTurn(assistant),
             );
           case "text-delta": {
             const delta = typeof agent.text === "string" ? agent.text : "";

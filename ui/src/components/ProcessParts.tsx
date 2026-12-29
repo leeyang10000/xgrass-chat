@@ -747,9 +747,7 @@ export function ProcessGroupHeader({
         >
           {previewText}
         </span>
-      ) : (
-        <span className={css.groupPreviewSpacer} aria-hidden="true" />
-      )}
+      ) : null}
       {onToggle ? <Chevron className="process-group-chevron" /> : null}
     </button>
   );

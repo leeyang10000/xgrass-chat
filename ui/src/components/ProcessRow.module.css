@@ -87,20 +87,16 @@
 /* The live group-head tail preview: one line that scrolls with the newest
    output instead of truncating to an ellipsis. */
 .groupPreview {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
-  margin-left: 8px;
+  max-width: 28ch;
+  margin-left: 6px;
   overflow: hidden;
   color: var(--tertiary);
-  font-size: 13px;
+  font-size: inherit;
   font-weight: 400;
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+  line-height: inherit;
   white-space: nowrap;
-}
-
-.groupPreviewSpacer {
-  flex: 1 1 auto;
-  min-width: 0;
 }
 
 .groupPreview[data-overflow] {

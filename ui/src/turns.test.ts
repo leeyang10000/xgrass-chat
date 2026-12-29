@@ -575,6 +575,39 @@ test("preview live events create a row when the overlay has none", () => {
   assert.equal(assistantAt(next, 0).live, true);
 });
 
+test("a later lead round without a reply stays in the same process group", () => {
+  let assistant = startTool(newAssistant(), {
+    kind: "tool",
+    id: "t1",
+    name: "bash",
+    args: { command: "date" },
+    content: "done",
+    isError: false,
+    running: false,
+    details: null,
+  });
+  assistant = {
+    ...assistant,
+    live: false,
+    finalized: true,
+  };
+  const next = continueLatestAssistant([assistant], (current) =>
+    appendThinking(startTurn(current), "下一轮"),
+  );
+  const resumed = assistantAt(next, 0);
+  assert.deepEqual(
+    resumed.blocks.map((block) => block.kind),
+    ["process"],
+  );
+  const process = resumed.blocks[0];
+  assert.equal(process?.kind, "process");
+  if (process?.kind === "process") {
+    assert.equal(process.steps.length, 2);
+    assert.equal(process.steps[0]?.kind, "tool");
+    assert.equal(process.steps[1]?.kind, "thinking");
+  }
+});
+
 test("a later preview round opens a new process group after tools", () => {
   let assistant = startTool(newAssistant(), {
     kind: "tool",

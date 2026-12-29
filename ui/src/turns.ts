@@ -754,10 +754,9 @@ export function continueLatestAssistant(
 }
 
 /**
- * A later worker round should not append thinking/tools onto the previous
- * process group. `startTurn` only inserts a separator after a text reply;
- * a process-only round needs the same empty text so the next step opens a
- * new group (empty text is already dropped when rendering).
+ * Force a new process group even when the previous round had no text reply.
+ * The lead transcript and task overlay use `startTurn` instead, so finished
+ * tools stay inside the live "正在思考" group until a real reply lands.
  */
 export function startContinuedTurn(assistant: AssistantEntry): AssistantEntry {
   const started = startTurn(assistant);

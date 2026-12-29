@@ -243,12 +243,13 @@ export const AssistantView = memo(function AssistantView({
   const { t } = useLocale();
   const policy = usePresentationPolicy();
   const [processOpen, setProcessOpen] = useState(() => {
+    if (!policy.foldCompletedTurns) return true;
     const liveNow = entry.live && !entry.finalized;
-    return policy.foldCompletedTurns
-      ? policy.collapseTiming === "completion"
-        ? liveNow
-        : (latest ?? true)
-      : true;
+    // Live turns keep the current group outside this fold; earlier groups
+    // start collapsed behind "已完成" like the lead transcript.
+    if (liveNow) return false;
+    if (policy.collapseTiming === "completion") return false;
+    return latest ?? true;
   });
   const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({});
   const [processLoading, setProcessLoading] = useState(false);
@@ -284,8 +285,6 @@ export const AssistantView = memo(function AssistantView({
     stepCount > 0
       ? processCounts(steps, t)
       : formatCountBuckets(entry.processCounts, t);
-  const showProcessBar =
-    !live && (stepCount > 0 || Boolean(counts) || Boolean(entry.processPending));
   // Empty process groups (a thinking row that was dropped) and blank text
   // blocks should not consume a block position in the interleaved layout.
   const blocks = entry.blocks.filter((block) =>
@@ -295,6 +294,16 @@ export const AssistantView = memo(function AssistantView({
     (last, block, index) => (block.kind === "process" ? index : last),
     -1,
   );
+  const earlierSteps = live
+    ? blocks.flatMap((block, index) =>
+        block.kind === "process" && index < lastProcessIndex ? block.steps : [],
+      )
+    : [];
+  const earlierCounts =
+    earlierSteps.length > 0 ? processCounts(earlierSteps, t) : "";
+  const showProcessBar = live
+    ? earlierSteps.length > 0
+    : stepCount > 0 || Boolean(counts) || Boolean(entry.processPending);
   const lastTextIndex = blocks.reduce(
     (last, block, index) => (block.kind === "text" ? index : last),
     -1,
@@ -356,12 +365,13 @@ export const AssistantView = memo(function AssistantView({
 
   // Verbose keeps the process open. Completion folds as soon as the answer
   // settles; next-input keeps the latest completed turn open until the next
-  // message arrives. Historical turns fold under both timings.
+  // message arrives. Historical turns fold under both timings. Live turns
+  // keep earlier groups folded so the running row can sit above them.
   useEffect(() => {
     if (!policy.foldCompletedTurns) {
       setProcessOpen(true);
     } else if (live) {
-      setProcessOpen(true);
+      setProcessOpen(false);
     } else if (wasLive.current) {
       setProcessOpen(false);
     } else if (policy.collapseTiming === "completion") {
@@ -389,10 +399,11 @@ export const AssistantView = memo(function AssistantView({
   }, [processOpen, entry, entry.processPending, processSeqKey, onRevealProcess]);
 
   const renderProcess = (block: ProcessBlock, index: number) => {
-    // During streaming every group keeps its head: earlier ones read as
-    // settled, the current one stays live. Once folded, the group right under
-    // "已完成" drops its head; groups behind a reply keep it to say what ran.
-    const showHeader = grouped && (live || index > 0);
+    const current = live && index === lastProcessIndex;
+    // Live current group keeps the running head ("正在思考"). Earlier groups
+    // fold under "已完成" with no extra title, matching the lead transcript.
+    // After settle, only groups behind a reply keep their own head.
+    const showHeader = grouped && (current || (!live && index > 0));
     // Settled answers live inside the `ask_user_question` row, so a group
     // that holds one opens by default instead of hiding them behind a
     // collapsed header. The live card is the composer overlay.
@@ -402,23 +413,24 @@ export const AssistantView = memo(function AssistantView({
         step.name === "ask_user_question" &&
         !step.running,
     );
-    // The headless settled group is the one directly under "已完成", so its
-    // body is exactly what that row expands and folds.
+    // Headless groups fold with the "已完成" bar. The live current group
+    // starts open so thinking can stream; the user can still fold it.
     const open = showHeader
-      ? (groupOpen[block.id] ?? (hasQuestion || defaultGroupOpen))
+      ? (groupOpen[block.id] ?? (hasQuestion || current || defaultGroupOpen))
       : processOpen || !policy.foldCompletedTurns;
     const toggle = () =>
-      setGroupOpen((current) => ({ ...current, [block.id]: !open }));
+      setGroupOpen((currentOpen) => ({ ...currentOpen, [block.id]: !open }));
     // Keep every settled process section mounted and fold it with `hidden`, so
     // expanding a finished turn cannot remount rows and replay `row-in`.
-    const visible = live || processOpen || !policy.foldCompletedTurns;
+    // During a live turn, earlier groups stay folded behind the top bar.
+    const visible = current || processOpen || !policy.foldCompletedTurns;
     return (
       <Fragment key={block.id}>
         <div className="process-section" hidden={!visible}>
           {showHeader ? (
             <ProcessGroupHeader
               steps={block.steps}
-              live={live && index === lastProcessIndex}
+              live={current}
               open={open}
               onToggle={toggle}
             />
@@ -452,13 +464,53 @@ export const AssistantView = memo(function AssistantView({
     <>
       <span className="turn-process-label">
         {summary.prefix}
-        {summary.duration ? (
+        {live ? null : summary.duration ? (
           <span className="duration-number">{summary.duration}</span>
         ) : null}
       </span>
-      {counts ? <span className="process-counts">{counts}</span> : null}
+      {(live ? earlierCounts : counts) ? (
+        <span className="process-counts">{live ? earlierCounts : counts}</span>
+      ) : null}
     </>
   );
+
+  const processBar = showProcessBar ? (
+    policy.foldCompletedTurns ? (
+      <button
+        type="button"
+        className="turn-process"
+        data-state={aborted ? "aborted" : failed ? "error" : "done"}
+        data-open={processOpen || undefined}
+        aria-expanded={processOpen}
+        onClick={() => setProcessOpen((value) => !value)}
+      >
+        {settledBar}
+        <Chevron className="turn-process-chevron" />
+      </button>
+    ) : (
+      // Verbose keeps the completed bar expanded and non-collapsible.
+      <div
+        className="turn-process is-static"
+        data-state={aborted ? "aborted" : failed ? "error" : "done"}
+        data-open
+      >
+        {settledBar}
+      </div>
+    )
+  ) : null;
+
+  // When a live turn has earlier process groups and no reply between them,
+  // keep "正在思考" above the "已完成" fold.
+  const liveHeadFirst =
+    live &&
+    lastProcessIndex >= 0 &&
+    !blocks
+      .slice(0, lastProcessIndex)
+      .some((block) => block.kind === "text");
+  const currentProcess =
+    liveHeadFirst && blocks[lastProcessIndex]?.kind === "process"
+      ? renderProcess(blocks[lastProcessIndex] as ProcessBlock, lastProcessIndex)
+      : null;
 
   return (
     <TaskMentionHost>
@@ -467,30 +519,8 @@ export const AssistantView = memo(function AssistantView({
       data-entry-id={entry.id}
       data-history={history || undefined}
     >
-      {showProcessBar ? (
-        policy.foldCompletedTurns ? (
-          <button
-            type="button"
-            className="turn-process"
-            data-state={aborted ? "aborted" : failed ? "error" : "done"}
-            data-open={processOpen || undefined}
-            aria-expanded={processOpen}
-            onClick={() => setProcessOpen((value) => !value)}
-          >
-            {settledBar}
-            <Chevron className="turn-process-chevron" />
-          </button>
-        ) : (
-          // Verbose keeps the completed bar expanded and non-collapsible.
-          <div
-            className="turn-process is-static"
-            data-state={aborted ? "aborted" : failed ? "error" : "done"}
-            data-open
-          >
-            {settledBar}
-          </div>
-        )
-      ) : null}
+      {currentProcess}
+      {processBar}
 
       {processOpen &&
       (processLoading || entry.processPending) &&
@@ -498,8 +528,11 @@ export const AssistantView = memo(function AssistantView({
         <div className="attachment-preview-note">{t("task.loadingProcess")}</div>
       ) : null}
 
-      {blocks.map((block, index) =>
-        block.kind === "process" ? (
+      {blocks.map((block, index) => {
+        if (liveHeadFirst && index === lastProcessIndex && block.kind === "process") {
+          return null;
+        }
+        return block.kind === "process" ? (
           renderProcess(block, index)
         ) : processOwnedText.has(index) ||
           (finalReplyOnly && index !== lastTextIndex) ? null : (
@@ -511,8 +544,8 @@ export const AssistantView = memo(function AssistantView({
               tasks={taskMentions}
             />
           </div>
-        ),
-      )}
+        );
+      })}
 
       {lastProcessIndex === -1 ? cards : null}
 
