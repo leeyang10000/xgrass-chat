@@ -44,6 +44,7 @@
   --radius-xl: 14px;
   --window-chrome-radius: 0px;
   --window-radius: 0px;
+  --overlay-gutter: 16px;
   --dialog-mask: rgba(0, 0, 0, 0.55);
   --media-scrim: rgb(242 242 245 / 0.72);
   --chat-font-size: 13px;
@@ -630,7 +631,7 @@ html.dialog-open .topbar {
   z-index: 1250;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: var(--overlay-gutter);
   background: var(--dialog-mask);
   animation: overlay-in 140ms ease both;
 }
@@ -645,7 +646,7 @@ html.dialog-open .topbar {
   right: 0;
   bottom: 0;
   left: 0;
-  padding-top: 25px;
+  padding-top: calc(var(--overlay-gutter) + 1px);
 }
 
 /* Full-screen preview layers share the same topbar-covering portal contract. */
@@ -657,10 +658,13 @@ html.dialog-open .topbar {
 .dialog-card {
   display: flex;
   flex-direction: column;
+  align-self: stretch;
+  justify-self: center;
   width: clamp(40rem, 72vw, 56rem);
-  height: clamp(28rem, 86dvh, 48rem);
-  max-width: calc(100vw - 48px);
-  max-height: calc(100dvh - 48px);
+  max-width: 100%;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
   overflow: hidden;
   border: 0.5px solid var(--border);
   border-radius: var(--radius);
@@ -3691,13 +3695,8 @@ button.action-time:hover {
   color: var(--red);
 }
 
-.attachment-preview-overlay:has(.task-preview-card) {
-  padding: 16px;
-}
-
 .attachment-preview-card.task-preview-card {
-  width: min(calc(100vw - 32px), 1120px);
-  height: min(calc(100dvh - 32px), 980px);
+  width: min(100%, 1120px);
 }
 
 /* The main-chat green glow reads as a coloured drop shadow on the dialog. */
@@ -5287,7 +5286,7 @@ button.action-time:hover {
   z-index: 40;
   display: grid;
   place-items: center;
-  padding: 32px;
+  padding: var(--overlay-gutter);
   overflow: visible;
   background: transparent;
 }
@@ -5310,17 +5309,16 @@ button.action-time:hover {
   z-index: 1;
 }
 
-.attachment-preview-overlay:has(.file-diff-card) {
-  padding: 16px;
-}
-
 .attachment-preview-card {
   display: flex;
   flex-direction: column;
-  width: min(92vw, 980px);
-  height: min(88vh, 860px);
+  align-self: stretch;
+  justify-self: center;
+  width: min(100%, 980px);
   max-width: 100%;
+  height: 100%;
   max-height: 100%;
+  min-height: 0;
   overflow: hidden;
   border: 0.5px solid var(--border);
   border-radius: var(--radius-xl);
@@ -5333,9 +5331,7 @@ button.action-time:hover {
   /* Sidebar + two panes. Each pane is 80 mono chars + line gutter. */
   --file-diff-gutter: 3.5em;
   --file-diff-pane: calc(80ch + var(--file-diff-gutter) + 24px);
-  width: min(98vw, calc(260px + var(--file-diff-pane) * 2 + 1px));
-  max-width: calc(100vw - 32px);
-  height: min(92vh, 960px);
+  width: min(100%, calc(260px + var(--file-diff-pane) * 2 + 1px));
 }
 
 .attachment-preview-head {
@@ -7711,13 +7707,12 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     max-width: 88%;
   }
   .dialog-overlay {
-    padding: 12px;
+    --overlay-gutter: 12px;
   }
   .dialog-card {
     width: clamp(18rem, 96vw, 44rem);
-    height: clamp(24rem, 88dvh, 48rem);
-    max-width: calc(100vw - 24px);
-    max-height: calc(100dvh - 24px);
+    max-width: 100%;
+    max-height: 100%;
     border-radius: 16px;
   }
   .dialog-body {
@@ -7992,8 +7987,10 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .settings-confirm-card {
+  align-self: center;
   width: min(90vw, 24rem);
   height: auto;
+  max-height: 100%;
   gap: 16px;
   padding: 20px;
 }
@@ -10080,8 +10077,7 @@ html.tauri .attachment-preview-overlay {
 
 .apps-launchpad {
   position: relative;
-  width: min(94vw, 48rem);
-  height: min(88dvh, 40rem);
+  width: min(100%, 48rem);
 }
 
 .apps-launchpad-head {
@@ -10963,7 +10959,7 @@ html.tauri .attachment-preview-overlay {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--overlay-gutter);
   background-color: var(--xg-login-bg);
   background-image:
     linear-gradient(to right, var(--xg-login-grid) 1px, transparent 1px),
@@ -10989,7 +10985,7 @@ html.tauri .attachment-preview-overlay {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--overlay-gutter);
   background: var(--dialog-mask);
 }
 
@@ -11000,7 +10996,7 @@ html.tauri .attachment-preview-overlay {
 
 .connection-panel {
   width: min(420px, 100%);
-  max-height: min(86vh, 820px);
+  max-height: calc(100dvh - 2 * var(--overlay-gutter));
   overflow: auto;
   border-radius: var(--radius);
   padding: 24px 22px 20px;
@@ -11880,7 +11876,7 @@ html.tauri .attachment-preview-overlay {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: var(--overlay-gutter);
   background: var(--dialog-mask, rgba(0, 0, 0, 0.45));
 }
 
@@ -11895,7 +11891,7 @@ html.tauri .attachment-preview-overlay {
   --xg-login-secondary-border: var(--border);
   --xg-login-secondary-hover: var(--hover);
   width: min(440px, 100%);
-  max-height: min(86vh, 760px);
+  max-height: calc(100dvh - 2 * var(--overlay-gutter));
   overflow: auto;
   display: flex;
   flex-direction: column;
@@ -12044,12 +12040,6 @@ html.tauri .attachment-preview-overlay {
 }
 
 @media (max-width: 420px) {
-  .connection-gate,
-  .connection-overlay,
-  .connection-subdialog-overlay {
-    padding: 16px;
-  }
-
   .connection-panel {
     padding: 20px 16px 16px;
     border-radius: 14px;
@@ -12238,13 +12228,13 @@ html.tauri .attachment-preview-overlay {
 
 @media (max-width: 480px) {
   .connection-gate,
-  .connection-overlay {
-    padding: 12px;
+  .connection-overlay,
+  .connection-subdialog-overlay {
+    --overlay-gutter: 12px;
   }
 
   .connection-panel {
     padding: 18px 16px 16px;
-    max-height: calc(100vh - 24px);
   }
 }
 
