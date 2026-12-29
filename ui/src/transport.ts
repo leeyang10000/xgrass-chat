@@ -57,7 +57,7 @@ import {
   type SseStatus,
   type SubscribeSseOptions,
 } from "./harnessClient.ts";
-import { parseTaskListPayload } from "./lib/taskList";
+import { parseTaskListPayload } from "./lib/taskList.ts";
 import {
   diagRequest,
   jsonTopType,
@@ -70,6 +70,12 @@ import {
   getAttachmentUrl,
   legacyAttachmentUrl,
 } from "./attachments.ts";
+import {
+  assignTabBlob,
+  blobForTab,
+  openPlaceholderTab,
+  type TabFileSource,
+} from "./lib/openInTab.ts";
 import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
@@ -908,6 +914,53 @@ export const transport = {
       throw new Error("只有本机节点可以在本机打开文件");
     }
     await desktop.openLocalPath(path);
+  },
+
+  /**
+   * Open a presented/attachment file outside the overlay. Local Tauri uses the
+   * OS handler; the web shell (and remote Tauri) fetch bytes and open a new tab.
+   * The placeholder tab is opened before any await so popup blockers allow it.
+   */
+  async openInNewTab(source: TabFileSource): Promise<void> {
+    if (this.capabilities().openLocalPath && source.path) {
+      await this.openPath(source.path);
+      return;
+    }
+    const tab = openPlaceholderTab();
+    if (!tab) {
+      throw new HarnessError("浏览器拦截了新标签页", { code: "popup_blocked" });
+    }
+    try {
+      let bytes = source.bytes;
+      let text = source.text;
+      if (bytes == null && text == null && source.file) {
+        bytes = await source.file.arrayBuffer();
+      }
+      if (bytes == null && text == null && source.path) {
+        try {
+          bytes = await loadAttachmentBytes(source.path);
+        } catch (error) {
+          if (source.text == null) throw error;
+          text = source.text;
+        }
+      }
+      assignTabBlob(
+        tab,
+        blobForTab({
+          name: source.name,
+          mime: source.mime,
+          bytes,
+          text: bytes == null ? text : undefined,
+        }),
+      );
+    } catch (error) {
+      try {
+        tab.close();
+      } catch {
+        // ignore
+      }
+      throw error;
+    }
   },
 
   /** Reveal a local workspace/uploads file in the platform file manager. */

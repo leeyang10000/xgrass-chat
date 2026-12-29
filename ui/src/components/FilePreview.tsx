@@ -11,7 +11,9 @@ import {
   Video,
   X,
 } from "lucide-react";
+import { HarnessError } from "../harnessClient";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
 import {
   grammarLoadCount,
@@ -576,37 +578,59 @@ export function FilePreview({
               </button>
             </div>
           ) : null}
+          {path || file || content !== undefined ? (
+            <button
+              type="button"
+              className="attachment-preview-action"
+              aria-label={
+                transport.capabilities().openLocalPath && path
+                  ? t("attachment.openExternal")
+                  : t("attachment.openTab")
+              }
+              title={
+                transport.capabilities().openLocalPath && path
+                  ? t("attachment.openExternal")
+                  : t("attachment.openTab")
+              }
+              onClick={() => {
+                void transport
+                  .openInNewTab({ path, file, text: content, name, mime })
+                  .catch((error: unknown) => {
+                    const blocked =
+                      error instanceof HarnessError && error.code === "popup_blocked";
+                    toast.error(
+                      blocked
+                        ? t("attachment.popupBlocked")
+                        : error instanceof Error
+                          ? error.message
+                          : t("attachment.unreadable"),
+                    );
+                  });
+              }}
+            >
+              <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+              <span>
+                {transport.capabilities().openLocalPath && path
+                  ? t("attachment.openExternal")
+                  : t("attachment.openTab")}
+              </span>
+            </button>
+          ) : null}
           {path ? (
-            <>
-              {transport.capabilities().openLocalPath ? (
-                <button
-                  type="button"
-                  className="attachment-preview-action"
-                  aria-label={t("attachment.openExternal")}
-                  title={t("attachment.openExternal")}
-                  onClick={() => {
-                    void transport.openPath(path).catch(() => {});
-                  }}
-                >
-                  <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-                  <span>{t("attachment.openExternal")}</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="attachment-preview-action"
-                aria-label={copied ? t("common.copied") : t("plan.copyPath")}
-                title={copied ? t("common.copied") : t("plan.copyPath")}
-                onClick={onCopy}
-              >
-                {copied ? (
-                  <Check size={14} strokeWidth={1.9} aria-hidden="true" />
-                ) : (
-                  <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
-                )}
-                <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
-              </button>
-            </>
+            <button
+              type="button"
+              className="attachment-preview-action"
+              aria-label={copied ? t("common.copied") : t("plan.copyPath")}
+              title={copied ? t("common.copied") : t("plan.copyPath")}
+              onClick={onCopy}
+            >
+              {copied ? (
+                <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+              ) : (
+                <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+              )}
+              <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
+            </button>
           ) : null}
           <button
             ref={closeRef}

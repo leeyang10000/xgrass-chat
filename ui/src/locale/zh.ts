@@ -552,6 +552,7 @@ export const zh = {
   "presented.collapse": "收起文件",
   "presented.preview": "预览 {name}",
   "presented.reveal": "打开文件所在目录",
+  "presented.openTab": "在新标签页打开",
 
   "changes.title": "改动了 {count} 个文件",
   "changes.view": "查看",
@@ -636,6 +637,8 @@ export const zh = {
   "attachment.pending": "待发送附件",
   "attachment.closePreview": "关闭预览",
   "attachment.openExternal": "外部打开",
+  "attachment.openTab": "在新标签页打开",
+  "attachment.popupBlocked": "浏览器拦截了新标签页，请允许弹出窗口后重试",
   "attachment.reading": "正在读取…",
   "attachment.unreadable": "无法读取此文件",
   "attachment.loading": "正在加载预览…",

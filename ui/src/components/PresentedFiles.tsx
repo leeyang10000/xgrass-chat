@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { ChevronDown, ChevronUp, FileText, FolderOpen } from "lucide-react";
+import { ChevronDown, ChevronUp, ExternalLink, FileText, FolderOpen } from "lucide-react";
 import type { PresentedFile } from "../types";
 import type { TaskMentionRef } from "../lib/taskMentions";
+import { HarnessError } from "../harnessClient";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { fileBasename, presentedTypeLabel } from "../present";
 import { transport } from "../transport";
 import { FilePreview } from "./FilePreview";
@@ -66,7 +68,20 @@ export function PresentedFiles({
               presentedTypeLabel(name, t("common.file")),
             );
             const task = mentionForFile(file, tasks);
-            const openFile = () => setOpenPath(file.path);
+            const openPreview = () => setOpenPath(file.path);
+            const openTab = () => {
+              void transport.openInNewTab({ path: file.path, name }).catch((error: unknown) => {
+                const blocked =
+                  error instanceof HarnessError && error.code === "popup_blocked";
+                toast.error(
+                  blocked
+                    ? t("attachment.popupBlocked")
+                    : error instanceof Error
+                      ? error.message
+                      : t("attachment.unreadable"),
+                );
+              });
+            };
             return (
               <div
                 key={`${file.path}-${index}`}
@@ -76,11 +91,25 @@ export function PresentedFiles({
                 role="button"
                 tabIndex={0}
                 aria-label={t("presented.preview", { name })}
-                onClick={openFile}
+                onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey) {
+                    event.preventDefault();
+                    openTab();
+                    return;
+                  }
+                  openPreview();
+                }}
+                onAuxClick={(event) => {
+                  if (event.button === 1) {
+                    event.preventDefault();
+                    openTab();
+                  }
+                }}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    openFile();
+                    if (event.metaKey || event.ctrlKey) openTab();
+                    else openPreview();
                   }
                 }}
               >
@@ -103,20 +132,34 @@ export function PresentedFiles({
                     </span>
                   </span>
                 </span>
-                {canReveal ? (
+                <span className="presented-file-actions">
                   <button
                     type="button"
                     className="presented-file-reveal"
-                    title={t("presented.reveal")}
-                    aria-label={t("presented.reveal")}
+                    title={t("presented.openTab")}
+                    aria-label={t("presented.openTab")}
                     onClick={(event) => {
                       event.stopPropagation();
-                      void transport.revealPath(file.path).catch(() => {});
+                      openTab();
                     }}
                   >
-                    <FolderOpen size={15} strokeWidth={1.8} aria-hidden="true" />
+                    <ExternalLink size={15} strokeWidth={1.8} aria-hidden="true" />
                   </button>
-                ) : null}
+                  {canReveal ? (
+                    <button
+                      type="button"
+                      className="presented-file-reveal"
+                      title={t("presented.reveal")}
+                      aria-label={t("presented.reveal")}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void transport.revealPath(file.path).catch(() => {});
+                      }}
+                    >
+                      <FolderOpen size={15} strokeWidth={1.8} aria-hidden="true" />
+                    </button>
+                  ) : null}
+                </span>
               </div>
             );
           })}

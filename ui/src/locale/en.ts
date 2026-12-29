@@ -556,6 +556,7 @@ export const en: Record<LocaleKey, string> = {
   "presented.collapse": "Collapse files",
   "presented.preview": "Preview {name}",
   "presented.reveal": "Open containing folder",
+  "presented.openTab": "Open in new tab",
 
   "changes.title": "Changed {count} files",
   "changes.view": "View",
@@ -640,6 +641,8 @@ export const en: Record<LocaleKey, string> = {
   "attachment.pending": "Pending attachments",
   "attachment.closePreview": "Close preview",
   "attachment.openExternal": "Open externally",
+  "attachment.openTab": "Open in new tab",
+  "attachment.popupBlocked": "The browser blocked the new tab. Allow pop-ups and try again.",
   "attachment.reading": "Reading…",
   "attachment.unreadable": "Could not read this file",
   "attachment.loading": "Loading preview…",

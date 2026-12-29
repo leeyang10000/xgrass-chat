@@ -342,6 +342,80 @@ test("attachment bytes are fetched with auth and Blob URLs are revoked on switch
   assert.equal(transport.attachmentSrc(path), "");
 });
 
+test("openInNewTab fetches an HTML artifact and navigates a new tab", async () => {
+  const tab = {
+    location: {
+      href: "about:blank",
+      replace(url: string) {
+        this.href = url;
+      },
+    },
+    close() {
+      this.closed = true;
+    },
+    opener: {} as unknown,
+    closed: false,
+  };
+  const previousWindow = globalThis.window;
+  (globalThis as { window: { open: (url: string, target: string) => typeof tab } }).window = {
+    open(url: string, target: string) {
+      assert.equal(url, "about:blank");
+      assert.equal(target, "_blank");
+      return tab;
+    },
+  };
+  const types: string[] = [];
+  const originalCreate = URL.createObjectURL;
+  const originalRevoke = URL.revokeObjectURL;
+  URL.createObjectURL = ((blob: Blob) => {
+    types.push(blob.type);
+    return "blob:tab-html";
+  }) as typeof URL.createObjectURL;
+  URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+  restoreUrl = () => {
+    URL.createObjectURL = originalCreate;
+    URL.revokeObjectURL = originalRevoke;
+    if (previousWindow) globalThis.window = previousWindow;
+    else delete (globalThis as { window?: unknown }).window;
+  };
+
+  installFetch((call) => {
+    if (call.url.endsWith("/api/meta")) return jsonResponse(metaFor("h_web"));
+    if (call.url.includes("/api/attachment?path=")) {
+      assert.equal(call.headers.authorization, "Bearer xg_web");
+      return new Response("<html>ok</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return jsonResponse({ code: "not_found", message: "no route" }, 404);
+  });
+
+  await transport.configureNode({
+    origin: "http://127.0.0.1:4590",
+    token: "xg_web",
+    local: false,
+  });
+  await transport.openInNewTab({ path: "/tmp/work/page.html", name: "page.html" });
+  assert.equal(tab.location.href, "blob:tab-html");
+  assert.equal(tab.opener, null);
+  assert.deepEqual(types, ["text/html;charset=utf-8"]);
+});
+
+test("openInNewTab reports a blocked popup before fetching", async () => {
+  const previousWindow = globalThis.window;
+  (globalThis as { window: { open: () => null } }).window = { open: () => null };
+  restoreUrl = () => {
+    if (previousWindow) globalThis.window = previousWindow;
+    else delete (globalThis as { window?: unknown }).window;
+  };
+  await assert.rejects(
+    () => transport.openInNewTab({ name: "page.html", text: "<p>hi</p>" }),
+    (error: unknown) =>
+      error instanceof HarnessError && error.code === "popup_blocked",
+  );
+});
+
 test("Windows attachment queries use forward slashes for every previewable type", () => {
   for (const name of [
     "photo.jpg",

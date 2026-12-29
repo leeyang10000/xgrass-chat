@@ -3962,6 +3962,13 @@ button.action-time:hover {
   gap: 10px;
 }
 
+.presented-file-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .presented-file-reveal {
   flex: none;
   width: 28px;

@@ -38,6 +38,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "agent.skills"), "技能");
   assert.equal(translate("zh", "agent.skillImport"), "导入技能");
   assert.equal(translate("zh", "agent.skillImportZip"), "选择 zip 或 Markdown");
+  assert.equal(translate("zh", "presented.openTab"), "在新标签页打开");
+  assert.equal(translate("en", "attachment.openTab"), "Open in new tab");
+  assert.equal(translate("zh", "attachment.popupBlocked"), "浏览器拦截了新标签页，请允许弹出窗口后重试");
   assert.equal(translate("en", "agent.skillImportSubmit"), "Import");
   assert.equal(translate("en", "agent.skillImportZip"), "Choose zip or Markdown");
   assert.equal(translate("en", "agent.mcp"), "MCP servers");
