@@ -216,7 +216,8 @@ func timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind) -> 
     case .reminder, .compact: return 16
     case .taskOrReport: return previous == .taskOrReport ? 8 : 12
     case .assistantProcess: return previous == .assistantProcess ? 0 : 8
-    case .assistantBody: return 8
+    case .assistantBody:
+        return previous == .assistantBody || previous == .turnActions ? UiSpace.betweenTurns : 8
     case .assistantCard: return previous == .assistantCard ? 8 : 12
     }
 }

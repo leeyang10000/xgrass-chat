@@ -272,9 +272,74 @@ final class ChatDomainTests: XCTestCase {
         ]
         let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
         guard case .assistant(let a) = state.entries.last else { return XCTFail() }
-        XCTAssertTrue(a.text.isEmpty)
+        XCTAssertEqual(a.text, "## 凡人修仙传\n\n灵界。")
         XCTAssertEqual(a.taskReports.first?.summary.contains("凡人修仙传"), true)
         XCTAssertFalse(TurnActions.deriveTurnFooters(state.entries).isEmpty)
+    }
+
+    func testDispatchThenStopReportStayTwoTurns() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object(["role": "user", "seq": 1, "text": "go", "timestamp": .number(1)]),
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2),
+                    "text": "已创建 任务 #14 · cards，正在处理「修复BGM」。",
+                    "tools": .array([.object([
+                        "id": "t1", "name": "dispatch_task",
+                        "details": .object(["taskCards": .array([.object([
+                            "taskId": .number(14), "subAgentName": "cards",
+                            "task": "修复BGM", "status": "running",
+                        ])])]),
+                    ])]),
+                ]),
+                .object([
+                    "role": "assistant", "seq": 3, "timestamp": .number(3),
+                    "text": "任务 #14 已被停止。",
+                    "taskReport": .object([
+                        "taskId": .number(14), "subAgentName": "cards", "task": "修复BGM",
+                        "title": "修复BGM", "summary": "stopped", "status": "interrupted",
+                    ]),
+                ]),
+            ]),
+        ]
+        let state = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1)
+        let assistants = state.entries.compactMap(\.assistant)
+        XCTAssertEqual(assistants.count, 2)
+        XCTAssertEqual(assistants[0].text, "已创建 任务 #14 · cards，正在处理「修复BGM」。")
+        XCTAssertTrue(assistants[0].taskReports.isEmpty)
+        XCTAssertEqual(assistants[1].text, "任务 #14 已被停止。")
+        XCTAssertEqual(assistants[1].taskReports.first?.taskId, 14)
+        let footers = TurnActions.deriveTurnFooters(state.entries)
+        XCTAssertEqual(Array(footers.keys), [assistants[0].id])
+    }
+
+    func testReportOnlyThenShortAnswerFoldsIntoTheStopTurn() {
+        let raw: JSONValue = [
+            "messages": .array([
+                .object([
+                    "role": "assistant", "seq": 1, "timestamp": .number(1),
+                    "text": "已创建 任务 #14",
+                    "tools": .array([.object([
+                        "id": "d", "name": "dispatch_task",
+                        "details": .object(["taskCards": .array([.object([
+                            "taskId": .number(14), "task": "fix", "status": "running",
+                        ])])]),
+                    ])]),
+                ]),
+                .object([
+                    "role": "assistant", "seq": 2, "timestamp": .number(2), "text": "",
+                    "taskReport": .object([
+                        "taskId": .number(14), "title": "fix", "summary": "done", "status": "interrupted",
+                    ]),
+                ]),
+                .object(["role": "assistant", "seq": 3, "timestamp": .number(3), "text": "任务 #14 已被停止。"]),
+            ]),
+        ]
+        let assistants = ChatReducer.fromHistory(HistoryPayload.from(raw), generation: 1).entries.compactMap(\.assistant)
+        XCTAssertEqual(assistants.count, 2)
+        XCTAssertEqual(assistants[0].text, "已创建 任务 #14")
+        XCTAssertEqual(assistants[1].text, "任务 #14 已被停止。")
+        XCTAssertEqual(assistants[1].taskReports.first?.taskId, 14)
     }
 
     func testLiveSnapshotHydratesAndTurnStartSettlesPreviousLive() {
@@ -631,6 +696,7 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(timelineGapBefore(previous: .user, current: .user), 32)
         XCTAssertEqual(timelineGapBefore(previous: .assistantProcess, current: .assistantProcess), 0)
         XCTAssertEqual(timelineGapBefore(previous: .assistantBody, current: .turnActions), 4)
+        XCTAssertEqual(timelineGapBefore(previous: .assistantBody, current: .assistantBody), 32)
         XCTAssertTrue(needsOlderHistoryBuffer(contentMinY: 0, viewportHeight: 400))
         XCTAssertTrue(needsOlderHistoryBuffer(contentMinY: -100, viewportHeight: 400))
         XCTAssertFalse(needsOlderHistoryBuffer(contentMinY: -900, viewportHeight: 400))

@@ -63,6 +63,7 @@ class UiMetricsTest {
         assertEquals(8f, timelineGapBefore(TimelineRowKind.User, TimelineRowKind.AssistantBody))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.User, TimelineRowKind.AssistantProcess))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.AssistantProcess, TimelineRowKind.AssistantBody))
+        assertEquals(32f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.AssistantBody))
         assertEquals(0f, timelineGapBefore(TimelineRowKind.AssistantProcess, TimelineRowKind.AssistantProcess))
         assertEquals(4f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.TurnActions))
         assertEquals(12f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.AssistantCard))

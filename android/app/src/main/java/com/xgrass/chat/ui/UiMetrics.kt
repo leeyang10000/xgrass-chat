@@ -209,8 +209,9 @@ enum class TimelineRowKind { HistoryEdge, User, AssistantBody, AssistantProcess,
 
 /**
  * Vertical gap before [current] given the previous row kind. Returns dp.
- * Gap rules: new turn 32; same-turn body/process 8; consecutive process 0;
- * card/card-like 12; turn actions 4 after body/card; first row / history edge 8.
+ * Gap rules: new turn 32 (user, or consecutive assistant bodies); same-turn
+ * body/process 8; consecutive process 0; card/card-like 12; turn actions 4
+ * after body/card; first row / history edge 8.
  */
 fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Float {
     if (previous == null || previous == TimelineRowKind.HistoryEdge) return 8f
@@ -224,7 +225,10 @@ fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Flo
             TimelineRowKind.AssistantProcess -> 0f
             else -> 8f
         }
-        TimelineRowKind.AssistantBody -> 8f
+        TimelineRowKind.AssistantBody -> when (previous) {
+            TimelineRowKind.AssistantBody, TimelineRowKind.TurnActions -> UiSpace.betweenTurns.value
+            else -> 8f
+        }
         TimelineRowKind.AssistantCard -> if (previous == TimelineRowKind.AssistantCard) 8f else 12f
     }
 }

@@ -601,24 +601,12 @@ struct AssistantRow: View {
                     }
                 }
             }
-            if !assistant.presented.isEmpty {
-                PresentedFilesRow(files: assistant.presented, onOpenPreview: onOpenPreview)
-            }
             if showWorkerSummary, let worker = assistant.workerSummary {
                 WorkerSummaryCardView(worker: worker, codeCollapsed: codeCollapsed,
                                       onPreviewFence: onPreviewFence, onOpenPreview: onOpenPreview)
             }
-            ForEach(Array(assistant.appMessages.enumerated()), id: \.offset) { _, message in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        AppMessageIcon(appKey: message.appKey, icon: message.appIcon, size: 18)
-                        Text(message.appName.isEmpty ? "应用消息" : message.appName)
-                            .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
-                    }
-                    ChatMarkdownView(text: message.markdown?.isEmpty == false ? message.markdown! : message.text,
-                                     defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
-                }
-                .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
+            if !assistant.presented.isEmpty {
+                PresentedFilesRow(files: assistant.presented, onOpenPreview: onOpenPreview)
             }
             if !assistant.workspaceChanges.isEmpty {
                 ForEach(Array(assistant.workspaceChanges.enumerated()), id: \.offset) { _, change in
@@ -639,6 +627,18 @@ struct AssistantRow: View {
                     }
                     .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
                 }
+            }
+            ForEach(Array(assistant.appMessages.enumerated()), id: \.offset) { _, message in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        AppMessageIcon(appKey: message.appKey, icon: message.appIcon, size: 18)
+                        Text(message.appName.isEmpty ? "应用消息" : message.appName)
+                            .font(.system(size: 11 * scale, weight: .semibold)).foregroundStyle(c.tertiary)
+                    }
+                    ChatMarkdownView(text: message.markdown?.isEmpty == false ? message.markdown! : message.text,
+                                     defaultCollapseCode: codeCollapsed, onPreviewFence: onPreviewFence)
+                }
+                .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
             }
             if assistant.stopReason == "aborted" || assistant.stopReason == "interrupted" {
                 Text(assistant.stopReason == "interrupted" ? "已暂停" : "已停止")

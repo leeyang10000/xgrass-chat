@@ -556,9 +556,24 @@ export const AssistantView = memo(function AssistantView({
 
       {lastProcessIndex === -1 ? cards : null}
 
-      {entry.presented.length > 0 ? (
+      {entry.workerSummary ? (
+        <div className="assistant-content">
+          {entry.workerSummary.title ? <h5>{entry.workerSummary.title}</h5> : null}
+          <Markdown
+            text={entry.workerSummary.summary}
+            citations={citations}
+            tasks={taskMentions}
+            textInteractionSource
+          />
+        </div>
+      ) : null}
+
+      {entry.presented.length > 0 || workerSummaryFiles.length > 0 ? (
         <div className="card-row card-row-stretch">
-          <PresentedFiles files={entry.presented} tasks={taskMentions} />
+          <PresentedFiles
+            files={[...entry.presented, ...workerSummaryFiles]}
+            tasks={taskMentions}
+          />
         </div>
       ) : null}
 
@@ -570,22 +585,6 @@ export const AssistantView = memo(function AssistantView({
           <ChangedFiles changes={changes} />
         </div>
       ))}
-
-      {entry.workerSummary ? (
-        <div className="task-preview-summary">
-          {entry.workerSummary.title ? <h5>{entry.workerSummary.title}</h5> : null}
-          <Markdown
-            text={entry.workerSummary.summary}
-            citations={citations}
-            textInteractionSource
-          />
-          {workerSummaryFiles.length > 0 ? (
-            <div className="task-preview-files">
-              <PresentedFiles files={workerSummaryFiles} tasks={taskMentions} />
-            </div>
-          ) : null}
-        </div>
-      ) : null}
 
       {(entry.appMessages?.length ?? 0) > 0 ? (
         <div className="app-message-cards">

@@ -61,6 +61,7 @@ class ChatReducerTest {
         assertEquals("running", card.status)
         val report = state.entries[3] as AssistantEntry
         assertEquals(41, report.taskReports.single().taskId)
+        assertEquals("汇总结果", report.text)
         assertTrue(state.entries[4] is ReminderEntry)
         assertEquals("该喝水了", (state.entries[4] as ReminderEntry).prompt)
         assertEquals(1, state.schedules.size)
@@ -223,5 +224,50 @@ class ChatReducerTest {
         assertEquals(1, assistant.processCounts.commands)
         assertEquals("+ 1 次思考，1 次读取，1 条命令", assistant.processSummary)
         assertEquals("a\nb", assistant.text)
+    }
+
+    @Test
+    fun dispatchThenStopReportStayTwoTurnsLikeTauri() {
+        val payload = history(
+            """
+            {"messages":[
+              {"role":"user","text":"go","timestamp":1},
+              {"role":"assistant","text":"已创建 任务 #14 · cards，正在处理「修复BGM」。","timestamp":2,
+               "tools":[{"id":"t1","name":"dispatch_task","args":{},"content":"ok",
+                 "details":{"taskCards":[{"taskId":14,"subAgentName":"cards","task":"修复BGM","status":"running"}]}}]},
+              {"role":"assistant","text":"任务 #14 已被停止。","timestamp":3,
+               "taskReport":{"taskId":14,"subAgentName":"cards","task":"修复BGM","title":"修复BGM","summary":"stopped","status":"interrupted"}}
+            ]}
+            """.trimIndent(),
+        )
+        val state = ChatReducer.fromHistory(payload, generation = 1)
+        val assistants = state.entries.filterIsInstance<AssistantEntry>()
+        assertEquals(2, assistants.size)
+        assertEquals("已创建 任务 #14 · cards，正在处理「修复BGM」。", assistants[0].text)
+        assertTrue(assistants[0].taskReports.isEmpty())
+        assertEquals(14, assistants[0].taskCards.single().taskId)
+        assertEquals("任务 #14 已被停止。", assistants[1].text)
+        assertEquals(14, assistants[1].taskReports.single().taskId)
+        assertEquals(setOf(assistants[0].id), deriveTurnFooters(state.entries).keys)
+    }
+
+    @Test
+    fun reportOnlyThenShortAnswerFoldsIntoTheStopTurn() {
+        val payload = history(
+            """
+            {"messages":[
+              {"role":"assistant","text":"已创建 任务 #14","timestamp":1,
+               "tools":[{"id":"d","name":"dispatch_task","details":{"taskCards":[{"taskId":14,"task":"fix","status":"running"}]}}]},
+              {"role":"assistant","text":"","timestamp":2,
+               "taskReport":{"taskId":14,"title":"fix","summary":"done","status":"interrupted"}},
+              {"role":"assistant","text":"任务 #14 已被停止。","timestamp":3}
+            ]}
+            """.trimIndent(),
+        )
+        val assistants = ChatReducer.fromHistory(payload, generation = 1).entries.filterIsInstance<AssistantEntry>()
+        assertEquals(2, assistants.size)
+        assertEquals("已创建 任务 #14", assistants[0].text)
+        assertEquals("任务 #14 已被停止。", assistants[1].text)
+        assertEquals(14, assistants[1].taskReports.single().taskId)
     }
 }

@@ -409,12 +409,12 @@ private fun AssistantMessage(
             }
         }
         for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
+        entry.workerSummary?.let { WorkerSummaryCardView(it, entry.id, onOpenPreview) }
         if (entry.presented.isNotEmpty()) {
             PresentedFiles(entry.presented, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
         }
-        entry.workerSummary?.let { WorkerSummaryCardView(it, entry.id, onOpenPreview) }
-        for (message in entry.appMessages) key(message.id) { AppMessageCardView(message, entry.id) }
         for (changes in entry.workspaceChanges) WorkspaceChangesCardView(changes, onOpenPreview)
+        for (message in entry.appMessages) key(message.id) { AppMessageCardView(message, entry.id) }
         if (entry.stopReason == "aborted" || entry.stopReason == "interrupted") {
             val shape = RoundedCornerShape(UiRadius.pill)
             Text(

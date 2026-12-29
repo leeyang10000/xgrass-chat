@@ -356,11 +356,9 @@ enum ChatReducer {
                                    appChannel: m.str("appChannel", "release"), text: m.str("text"),
                                    markdown: m.strOrNull("markdown"), timestamp: m.long("timestamp"))
                 }
-                // A worker report owns its summary inside the completion card;
-                // repeating it as this row's reply is how Tauri used to double-render.
                 let assistant = AssistantEntry(
                     id: stableId(item, "assistant"), timestamp: roundStart ?? ts,
-                    thinking: item.str("thinking"), text: report == nil ? item.str("text") : "", tools: tools,
+                    thinking: item.str("thinking"), text: item.str("text"), tools: tools,
                     planCards: planCards, taskCards: taskCards, taskReports: report.map { [$0] } ?? [],
                     presented: presented, cards: schedules, error: item.strOrNull("error"),
                     stopReason: historyStopReason(item),
@@ -368,40 +366,17 @@ enum ChatReducer {
                     finalized: true, metrics: metrics, processSeqs: processSeqs,
                     processPending: processPending, processCounts: processCounts, processSummary: processSummary,
                     workerSummary: workerSummary, workspaceChanges: workspaceChanges, appMessages: appMessages)
-                if let prev = entries.last?.assistant, report == nil && prev.taskReports.isEmpty {
-                    let groupWall = max(0, ts - prev.timestamp)
-                    var merged = prev
-                    merged.thinking = [prev.thinking, assistant.thinking].filter { !$0.isEmpty }.joined(separator: "\n")
-                    merged.text = [prev.text, assistant.text].filter { !$0.isEmpty }.joined(separator: "\n")
-                    merged.tools = prev.tools + assistant.tools
-                    merged.planCards = assistant.planCards.isEmpty ? prev.planCards : assistant.planCards
-                    merged.taskCards = mergeTaskCards(prev.taskCards, assistant.taskCards)
-                    merged.taskReports = prev.taskReports + assistant.taskReports
-                    merged.presented = prev.presented + assistant.presented
-                    merged.cards = mergeSchedules(prev.cards, assistant.cards)
-                    merged.error = assistant.error ?? prev.error
-                    merged.stopReason = preferStopReason(prev.stopReason, assistant.stopReason)
-                    if groupWall > 0 { merged.durationMs = groupWall }
-                    else if usageDuration != nil { merged.durationMs = usageDuration! }
-                    merged.metrics = TurnMetrics.addMetrics(prev.metrics, assistant.metrics ?? AssistantMetrics())
-                    merged.processSeqs = prev.processSeqs + assistant.processSeqs.filter { !prev.processSeqs.contains($0) }
-                    merged.processPending = prev.processPending || assistant.processPending
-                    merged.processCounts = prev.processCounts.adding(assistant.processCounts)
-                    merged.processSummary = merged.processCounts.formatted()
-                    merged.workerSummary = assistant.workerSummary ?? prev.workerSummary
-                    var seenWorkspace = Set<String>()
-                    merged.workspaceChanges = (prev.workspaceChanges + assistant.workspaceChanges).filter {
-                        seenWorkspace.insert("\($0.turn)|\($0.cwd)|\($0.added)|\($0.deleted)|\($0.files.count)").inserted
-                    }
-                    var seenApps = Set<String>()
-                    merged.appMessages = (prev.appMessages + assistant.appMessages).filter { seenApps.insert($0.id).inserted }
-                    entries[entries.count - 1] = .assistant(merged)
+                if let prev = entries.last?.assistant, isReportOnlyAssistant(prev) {
+                    entries[entries.count - 1] = .assistant(foldReportIntoReply(prev, assistant))
+                } else if let prev = entries.last?.assistant, report == nil {
+                    entries[entries.count - 1] = .assistant(mergeHistoryAssistants(prev, assistant, ts: ts, usageDuration: usageDuration))
                 } else {
                     entries.append(.assistant(assistant))
                 }
             default: break
             }
         }
+        foldTrailingReportOnly(&entries)
         if let live = keepLive, live.live { entries.append(.assistant(live)) }
         return ChatState(entries: entries, schedules: payload.schedules, streamGeneration: generation,
                          stats: SessionStats(history: payload.raw["stats"]),
@@ -966,6 +941,81 @@ enum ChatReducer {
         var copy = entries
         copy[index] = .assistant(next)
         return copy
+    }
+
+    /// Settled worker completion with no lead reply yet. Continue-mode reports
+    /// land here until the following short answer folds them in.
+    private static func isReportOnlyAssistant(_ assistant: AssistantEntry) -> Bool {
+        !assistant.taskReports.isEmpty &&
+            assistant.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            assistant.thinking.isEmpty &&
+            assistant.tools.isEmpty &&
+            assistant.taskCards.isEmpty &&
+            assistant.planCards.isEmpty &&
+            assistant.cards.isEmpty &&
+            assistant.appMessages.isEmpty &&
+            assistant.workerSummary == nil
+    }
+
+    /// Keep the lead reply's process, metrics and text; take the completion card.
+    private static func foldReportIntoReply(_ reportRow: AssistantEntry, _ reply: AssistantEntry) -> AssistantEntry {
+        var next = reply
+        next.taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports)
+        next.presented = reportRow.presented + reply.presented.filter { file in
+            !reportRow.presented.contains(where: { $0.path == file.path })
+        }
+        next.workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges
+        return next
+    }
+
+    private static func foldTrailingReportOnly(_ entries: inout [ChatEntry]) {
+        guard let last = entries.last?.assistant, isReportOnlyAssistant(last),
+              entries.count >= 2, let prior = entries[entries.count - 2].assistant,
+              last.taskReports.contains(where: { report in prior.taskCards.contains(where: { $0.taskId == report.taskId }) })
+        else { return }
+        entries.removeLast()
+        entries[entries.count - 1] = .assistant(foldReportIntoReply(last, prior))
+    }
+
+    private static func mergeHistoryAssistants(_ prev: AssistantEntry, _ incoming: AssistantEntry,
+                                              ts: Int64, usageDuration: Int64?) -> AssistantEntry {
+        let groupWall = max(0, ts - prev.timestamp)
+        var merged = prev
+        merged.thinking = [prev.thinking, incoming.thinking].filter { !$0.isEmpty }.joined(separator: "\n")
+        merged.text = [prev.text, incoming.text].filter { !$0.isEmpty }.joined(separator: "\n")
+        merged.tools = prev.tools + incoming.tools
+        merged.planCards = incoming.planCards.isEmpty ? prev.planCards : incoming.planCards
+        merged.taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards)
+        merged.taskReports = mergeTaskReports(prev.taskReports, incoming.taskReports)
+        merged.presented = prev.presented + incoming.presented.filter { file in
+            !prev.presented.contains(where: { $0.path == file.path })
+        }
+        merged.cards = mergeSchedules(prev.cards, incoming.cards)
+        merged.error = incoming.error ?? prev.error
+        merged.stopReason = preferStopReason(prev.stopReason, incoming.stopReason)
+        if groupWall > 0 { merged.durationMs = groupWall }
+        else if let usageDuration { merged.durationMs = usageDuration }
+        merged.metrics = TurnMetrics.addMetrics(prev.metrics, incoming.metrics ?? AssistantMetrics())
+        merged.processSeqs = prev.processSeqs + incoming.processSeqs.filter { !prev.processSeqs.contains($0) }
+        merged.processPending = prev.processPending || incoming.processPending
+        merged.processCounts = prev.processCounts.adding(incoming.processCounts)
+        merged.processSummary = merged.processCounts.formatted()
+        merged.workerSummary = incoming.workerSummary ?? prev.workerSummary
+        var seenWorkspace = Set<String>()
+        merged.workspaceChanges = (prev.workspaceChanges + incoming.workspaceChanges).filter {
+            seenWorkspace.insert("\($0.turn)|\($0.cwd)|\($0.added)|\($0.deleted)|\($0.files.count)").inserted
+        }
+        var seenApps = Set<String>()
+        merged.appMessages = (prev.appMessages + incoming.appMessages).filter { seenApps.insert($0.id).inserted }
+        return merged
+    }
+
+    private static func mergeTaskReports(_ old: [TaskReportCard], _ incoming: [TaskReportCard]) -> [TaskReportCard] {
+        var result = old
+        for report in incoming where !result.contains(where: { $0.taskId == report.taskId }) {
+            result.append(report)
+        }
+        return result
     }
 
     private static func mergeTaskCards(_ old: [TaskCard], _ incoming: [TaskCard]) -> [TaskCard] {

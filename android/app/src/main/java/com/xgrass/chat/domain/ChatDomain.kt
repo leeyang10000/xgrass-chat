@@ -421,7 +421,7 @@ object ChatReducer {
                         id = stableId(item, "assistant"),
                         timestamp = roundStart ?: ts,
                         thinking = item.str("thinking"),
-                        text = if (report == null) item.str("text") else "",
+                        text = item.str("text"),
                         tools = tools,
                         planCards = planCards,
                         taskCards = taskCards,
@@ -442,43 +442,21 @@ object ChatReducer {
                         workspaceChanges = workspaceChanges,
                         appMessages = appMessages,
                     )
-                    val prev = entries.lastOrNull()
-                    if (prev is AssistantEntry && report == null && prev.taskReports.isEmpty()) {
-                        // Merge consecutive assistant log rows into one turn row.
-                        val groupWall = (ts - prev.timestamp).coerceAtLeast(0)
-                        entries[entries.size - 1] = prev.copy(
-                            thinking = listOf(prev.thinking, assistant.thinking).filter { it.isNotBlank() }.joinToString("\n"),
-                            text = listOf(prev.text, assistant.text).filter { it.isNotBlank() }.joinToString("\n"),
-                            tools = prev.tools + assistant.tools,
-                            planCards = if (assistant.planCards.isNotEmpty()) assistant.planCards else prev.planCards,
-                            taskCards = mergeTaskCards(prev.taskCards, assistant.taskCards),
-                            taskReports = prev.taskReports + assistant.taskReports,
-                            presented = prev.presented + assistant.presented,
-                            cards = mergeSchedules(prev.cards, assistant.cards),
-                            error = assistant.error ?: prev.error,
-                            stopReason = preferStopReason(prev.stopReason, assistant.stopReason),
-                            durationMs = when {
-                                groupWall > 0 -> groupWall
-                                usageDuration != null -> usageDuration
-                                else -> prev.durationMs
-                            },
-                            metrics = TurnMetrics.addMetrics(prev.metrics, metrics),
-                            processSeqs = (prev.processSeqs + assistant.processSeqs).distinct(),
-                            processPending = prev.processPending || assistant.processPending,
-                            processCounts = prev.processCounts.adding(assistant.processCounts),
-                            processSummary = prev.processCounts.adding(assistant.processCounts).formatted(),
-                            workerSummary = assistant.workerSummary ?: prev.workerSummary,
-                            workspaceChanges = (prev.workspaceChanges + assistant.workspaceChanges)
-                                .distinctBy { "${it.turn}|${it.cwd}|${it.added}|${it.deleted}|${it.files.size}" },
-                            appMessages = (prev.appMessages + assistant.appMessages).distinctBy { it.id },
-                        )
-                    } else {
-                        entries.add(assistant)
+                    val prev = entries.lastOrNull() as? AssistantEntry
+                    when {
+                        prev != null && isReportOnlyAssistant(prev) -> {
+                            entries[entries.lastIndex] = foldReportIntoReply(prev, assistant)
+                        }
+                        prev != null && report == null -> {
+                            entries[entries.lastIndex] = mergeHistoryAssistants(prev, assistant, ts, usageDuration)
+                        }
+                        else -> entries.add(assistant)
                     }
                 }
                 else -> Unit
             }
         }
+        foldTrailingReportOnly(entries)
         val live = keepLive?.takeIf { it.live }
         if (live != null) entries.add(live)
         val stats = payload.raw.obj("stats")
@@ -1053,6 +1031,86 @@ object ChatReducer {
         val idx = entries.indexOfLast { it is AssistantEntry && it.live }.let { if (it >= 0) it else entries.indexOfLast { it is AssistantEntry } }
         if (idx < 0) return entries
         return entries.toMutableList().also { it[idx] = transform(it[idx] as AssistantEntry) }
+    }
+
+    /**
+     * Settled worker completion with no lead reply yet. Continue-mode reports
+     * land here until the following short answer folds them in.
+     */
+    private fun isReportOnlyAssistant(assistant: AssistantEntry): Boolean =
+        assistant.taskReports.isNotEmpty() &&
+            assistant.text.isBlank() &&
+            assistant.thinking.isBlank() &&
+            assistant.tools.isEmpty() &&
+            assistant.taskCards.isEmpty() &&
+            assistant.planCards.isEmpty() &&
+            assistant.cards.isEmpty() &&
+            assistant.appMessages.isEmpty() &&
+            assistant.workerSummary == null
+
+    /** Keep the lead reply's process, metrics and text; take the completion card. */
+    private fun foldReportIntoReply(reportRow: AssistantEntry, reply: AssistantEntry): AssistantEntry =
+        reply.copy(
+            taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports),
+            presented = reportRow.presented + reply.presented.filter { file ->
+                reportRow.presented.none { it.path == file.path }
+            },
+            workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges,
+        )
+
+    private fun foldTrailingReportOnly(entries: MutableList<ChatEntry>) {
+        val last = entries.lastOrNull() as? AssistantEntry ?: return
+        val prior = entries.getOrNull(entries.size - 2) as? AssistantEntry ?: return
+        if (!isReportOnlyAssistant(last)) return
+        if (last.taskReports.none { report -> prior.taskCards.any { it.taskId == report.taskId } }) return
+        entries.removeAt(entries.lastIndex)
+        entries[entries.lastIndex] = foldReportIntoReply(last, prior)
+    }
+
+    private fun mergeHistoryAssistants(
+        prev: AssistantEntry,
+        incoming: AssistantEntry,
+        ts: Long,
+        usageDuration: Long?,
+    ): AssistantEntry {
+        val groupWall = (ts - prev.timestamp).coerceAtLeast(0)
+        val processCounts = prev.processCounts.adding(incoming.processCounts)
+        return prev.copy(
+            thinking = listOf(prev.thinking, incoming.thinking).filter { it.isNotBlank() }.joinToString("\n"),
+            text = listOf(prev.text, incoming.text).filter { it.isNotBlank() }.joinToString("\n"),
+            tools = prev.tools + incoming.tools,
+            planCards = if (incoming.planCards.isNotEmpty()) incoming.planCards else prev.planCards,
+            taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards),
+            taskReports = mergeTaskReports(prev.taskReports, incoming.taskReports),
+            presented = prev.presented + incoming.presented.filter { file ->
+                prev.presented.none { it.path == file.path }
+            },
+            cards = mergeSchedules(prev.cards, incoming.cards),
+            error = incoming.error ?: prev.error,
+            stopReason = preferStopReason(prev.stopReason, incoming.stopReason),
+            durationMs = when {
+                groupWall > 0 -> groupWall
+                usageDuration != null -> usageDuration
+                else -> prev.durationMs
+            },
+            metrics = TurnMetrics.addMetrics(prev.metrics, incoming.metrics ?: AssistantMetrics()),
+            processSeqs = (prev.processSeqs + incoming.processSeqs).distinct(),
+            processPending = prev.processPending || incoming.processPending,
+            processCounts = processCounts,
+            processSummary = processCounts.formatted(),
+            workerSummary = incoming.workerSummary ?: prev.workerSummary,
+            workspaceChanges = (prev.workspaceChanges + incoming.workspaceChanges)
+                .distinctBy { "${it.turn}|${it.cwd}|${it.added}|${it.deleted}|${it.files.size}" },
+            appMessages = (prev.appMessages + incoming.appMessages).distinctBy { it.id },
+        )
+    }
+
+    private fun mergeTaskReports(old: List<TaskReportCard>, incoming: List<TaskReportCard>): List<TaskReportCard> {
+        val result = old.toMutableList()
+        for (report in incoming) {
+            if (result.none { it.taskId == report.taskId }) result.add(report)
+        }
+        return result
     }
 
     private fun mergeTaskCards(old: List<TaskCard>, incoming: List<TaskCard>): List<TaskCard> {
