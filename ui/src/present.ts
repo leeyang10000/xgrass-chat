@@ -2,40 +2,126 @@ import type { HistoryTool, PresentedFile } from "./types";
 import { IMAGE_EXTENSIONS } from "./preview.ts";
 
 /**
- * Keep declaration order, but a later declaration of the same path replaces
- * the earlier one so a corrected description wins.
+ * Slash-unify a presented path so relative `present` args and canonical
+ * tool results can be compared. Windows prefixes and `./` segments drop out.
  */
-export function mergePresentedFiles(
-  current: PresentedFile[],
-  incoming: PresentedFile[],
-): PresentedFile[] {
-  if (incoming.length === 0) return current;
-  const next = [...current];
-  let changed = false;
-  for (const file of incoming) {
-    const index = next.findIndex((value) => value.path === file.path);
-    if (index === -1) {
-      next.push(file);
-      changed = true;
+export function presentedPathKey(path: string): string {
+  let value = path.trim().replace(/\\/g, "/");
+  if (value.startsWith("//?/") || value.startsWith("//./")) {
+    value = value.slice(4);
+  }
+  if (/^[a-zA-Z]:/.test(value)) {
+    value = value[0].toUpperCase() + value.slice(1);
+  }
+  const drive = /^[A-Z]:/.test(value);
+  const unc = value.startsWith("//");
+  const absolute = value.startsWith("/");
+  const parts: string[] = [];
+  for (const part of value.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === ".." && parts.length > 0 && parts[parts.length - 1] !== "..") {
+      parts.pop();
       continue;
     }
+    parts.push(part);
+  }
+  let out = parts.join("/");
+  if (unc) out = `//${out.replace(/^\/+/, "")}`;
+  else if (!drive && absolute) out = `/${out}`;
+  return out;
+}
+
+function looksWindowsPath(path: string): boolean {
+  return /^[A-Z]:/i.test(path);
+}
+
+/** True when two declarations name the same file, even if one path is relative. */
+export function presentedPathsMatch(a: string, b: string): boolean {
+  const left = presentedPathKey(a);
+  const right = presentedPathKey(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const windows = looksWindowsPath(left) || looksWindowsPath(right);
+  if (windows && left.toLowerCase() === right.toLowerCase()) return true;
+  const [longer, shorter] =
+    left.length >= right.length ? [left, right] : [right, left];
+  if (windows) {
+    return longer.toLowerCase().endsWith(`/${shorter.toLowerCase()}`);
+  }
+  return longer.endsWith(`/${shorter}`);
+}
+
+function isAbsolutePresentedPath(path: string): boolean {
+  const key = presentedPathKey(path);
+  return key.startsWith("/") || looksWindowsPath(key);
+}
+
+/** Prefer a canonical absolute path over a relative declaration of the same file. */
+export function preferPresentedPath(current: string, incoming: string): string {
+  const currentAbs = isAbsolutePresentedPath(current);
+  const incomingAbs = isAbsolutePresentedPath(incoming);
+  if (currentAbs !== incomingAbs) return currentAbs ? current : incoming;
+  return presentedPathKey(incoming).length > presentedPathKey(current).length
+    ? incoming
+    : current;
+}
+
+function samePresentedFile(a: PresentedFile, b: PresentedFile): boolean {
+  return (
+    a.path === b.path && a.description === b.description && a.taskId === b.taskId
+  );
+}
+
+/** Collapse equivalent paths; later description and task id win. */
+function compactPresentedFiles(files: PresentedFile[]): PresentedFile[] {
+  const next: PresentedFile[] = [];
+  for (const file of files) {
+    const index = next.findIndex((value) =>
+      presentedPathsMatch(value.path, file.path),
+    );
+    if (index === -1) {
+      next.push(file);
+      continue;
+    }
+    const path = preferPresentedPath(next[index].path, file.path);
     const description = file.description ?? next[index].description;
     const taskId = file.taskId ?? next[index].taskId;
     if (
+      next[index].path === path &&
       next[index].description === description &&
-      next[index].path === file.path &&
       next[index].taskId === taskId
     ) {
       continue;
     }
     next[index] = {
-      path: file.path,
+      path,
       ...(description !== undefined ? { description } : {}),
       ...(taskId != null ? { taskId } : {}),
     };
-    changed = true;
   }
-  return changed ? next : current;
+  return next;
+}
+
+/**
+ * Keep declaration order, but a later declaration of the same file replaces
+ * the earlier one so a corrected description wins. Relative and absolute
+ * spellings of one path collapse to a single card.
+ */
+export function mergePresentedFiles(
+  current: PresentedFile[],
+  incoming: PresentedFile[],
+): PresentedFile[] {
+  if (incoming.length === 0 && current.length <= 1) return current;
+  const next = compactPresentedFiles(
+    incoming.length === 0 ? current : current.concat(incoming),
+  );
+  if (
+    next.length === current.length &&
+    next.every((file, index) => samePresentedFile(file, current[index] ?? file))
+  ) {
+    return current;
+  }
+  return next;
 }
 
 /** Validate a `files` array from a `present` result. */
@@ -62,7 +148,7 @@ export function presentedFilesFrom(value: unknown): PresentedFile[] {
       ...(taskId != null && taskId > 0 ? { taskId } : {}),
     });
   }
-  return files;
+  return compactPresentedFiles(files);
 }
 
 /** Attach a source task id to files that do not already have one. */

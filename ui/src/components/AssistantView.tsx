@@ -29,6 +29,7 @@ import {
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
+import { presentedPathsMatch } from "../present";
 import { PresentedFiles } from "./PresentedFiles";
 import { ChangedFiles } from "./ChangedFiles";
 import { TaskMentionHost } from "./TaskMentionHost";
@@ -273,6 +274,12 @@ export const AssistantView = memo(function AssistantView({
   ]
     .filter((value) => value.trim())
     .join("\n\n");
+  const workerSummaryFiles = (entry.workerSummary?.files ?? []).filter(
+    (file) =>
+      !entry.presented.some((presented) =>
+        presentedPathsMatch(presented.path, file.path),
+      ),
+  );
   const failed =
     !aborted &&
     !interrupted &&
@@ -572,12 +579,9 @@ export const AssistantView = memo(function AssistantView({
             citations={citations}
             textInteractionSource
           />
-          {(entry.workerSummary.files?.length ?? 0) > 0 ? (
+          {workerSummaryFiles.length > 0 ? (
             <div className="task-preview-files">
-              <PresentedFiles
-                files={entry.workerSummary.files ?? []}
-                tasks={taskMentions}
-              />
+              <PresentedFiles files={workerSummaryFiles} tasks={taskMentions} />
             </div>
           ) : null}
         </div>

@@ -2941,22 +2941,10 @@ fn take_report(progress: &RunProgress, agent: &AgentLoop) -> Option<WorkerReport
     Some(report)
 }
 
-/// Deduplicate presented files by path; a later description wins.
-fn merge_files(base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
-    let mut files = base;
-    for file in extra {
-        let Some(path) = file.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        match files
-            .iter()
-            .position(|entry| entry.get("path").and_then(Value::as_str) == Some(path))
-        {
-            Some(index) => files[index] = file,
-            None => files.push(file),
-        }
-    }
-    files
+/// Deduplicate presented files by equivalent path; a later description wins.
+fn merge_files(mut base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    crate::history::merge_presented(&mut base, extra);
+    base
 }
 
 /// Files declared by the child's `present` calls, in call order.
@@ -3920,6 +3908,20 @@ mod tests {
         assert_eq!(files.len(), 3);
         assert_eq!(files[0]["description"], "new");
         assert_eq!(files[2]["path"], "c.png");
+    }
+
+    #[test]
+    fn report_files_dedupe_relative_and_absolute_paths() {
+        let files = merge_files(
+            vec![json!({ "path": "guji.html", "description": "draft" })],
+            vec![json!({
+                "path": r"D:\work\tasks\11\guji.html",
+                "description": "final"
+            })],
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], r"D:\work\tasks\11\guji.html");
+        assert_eq!(files[0]["description"], "final");
     }
 
     #[test]

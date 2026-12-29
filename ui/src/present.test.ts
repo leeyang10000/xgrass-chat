@@ -4,6 +4,7 @@ import {
   fileBasename,
   mergePresentedFiles,
   presentedFromDetails,
+  presentedPathsMatch,
   presentedTypeLabel,
 } from "./present.ts";
 import type { PresentedFile } from "./types";
@@ -58,6 +59,56 @@ test("tool metadata accepts only non-empty path entries", () => {
     ],
   );
   assert.deepEqual(presentedFromDetails(null), []);
+});
+
+test("relative and absolute spellings of the same file collapse", () => {
+  const merged = mergePresentedFiles(
+    [
+      {
+        path: "guji.html",
+        description: "《咕叽创世纪》单文件像素复刻",
+        taskId: 11,
+      },
+    ],
+    [
+      {
+        path: "D:\\work\\tasks\\11\\guji.html",
+        description: "《咕叽创世纪》像素风单文件复刻",
+      },
+    ],
+  );
+  assert.deepEqual(merged, [
+    {
+      path: "D:\\work\\tasks\\11\\guji.html",
+      description: "《咕叽创世纪》像素风单文件复刻",
+      taskId: 11,
+    },
+  ]);
+});
+
+test("a files array with mixed slash and relative paths is unique", () => {
+  assert.deepEqual(
+    presentedFromDetails({
+      files: [
+        { path: "guji.html", description: "draft" },
+        { path: "C:/work/guji.html", description: "final" },
+        { path: "C:\\work\\guji.html", description: "final" },
+      ],
+    }),
+    [{ path: "C:/work/guji.html", description: "final" }],
+  );
+});
+
+test("windows drive letters and long-path prefixes match", () => {
+  assert.equal(
+    presentedPathsMatch("C:\\work\\out.md", "c:/work/out.md"),
+    true,
+  );
+  assert.equal(
+    presentedPathsMatch("\\\\?\\C:\\work\\out.md", "C:/work/out.md"),
+    true,
+  );
+  assert.equal(presentedPathsMatch("a/out.md", "b/out.md"), false);
 });
 
 test("names and type labels use Windows and POSIX paths", () => {

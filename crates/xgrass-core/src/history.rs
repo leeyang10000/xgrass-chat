@@ -999,19 +999,138 @@ fn present_files_from_call(block: &Value) -> Vec<Value> {
     vec![Value::Object(file)]
 }
 
-fn merge_presented(current: &mut Vec<Value>, incoming: Vec<Value>) {
-    for file in incoming {
-        let Some(path) = file.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(existing) = current
-            .iter_mut()
-            .find(|item| item.get("path").and_then(Value::as_str) == Some(path))
-        {
-            *existing = file;
+/// Slash-unify a presented path so relative `present` args and canonical
+/// tool results compare as the same file.
+pub(crate) fn presented_path_key(path: &str) -> String {
+    let mut value = path.trim().replace('\\', "/");
+    if let Some(rest) = value.strip_prefix("//?/") {
+        value = rest.to_string();
+    } else if let Some(rest) = value.strip_prefix("//./") {
+        value = rest.to_string();
+    }
+    if value.len() >= 2 && value.as_bytes()[1] == b':' && value.as_bytes()[0].is_ascii_alphabetic()
+    {
+        let drive = value.as_bytes()[0].to_ascii_uppercase() as char;
+        value.replace_range(..1, &drive.to_string());
+    }
+    let drive = value.len() >= 2
+        && value.as_bytes()[1] == b':'
+        && value.as_bytes()[0].is_ascii_alphabetic();
+    let unc = value.starts_with("//");
+    let absolute = value.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in value.split('/') {
+        if part.is_empty() || part == "." {
             continue;
         }
-        current.push(file);
+        if part == ".." && !parts.is_empty() && parts.last() != Some(&"..") {
+            parts.pop();
+            continue;
+        }
+        parts.push(part);
+    }
+    let joined = parts.join("/");
+    if unc {
+        format!("//{joined}")
+    } else if !drive && absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+fn looks_windows_path(path: &str) -> bool {
+    path.len() >= 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// True when two declarations name the same file, even if one path is relative.
+pub(crate) fn presented_paths_match(a: &str, b: &str) -> bool {
+    let left = presented_path_key(a);
+    let right = presented_path_key(b);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let windows = looks_windows_path(&left) || looks_windows_path(&right);
+    if windows && left.eq_ignore_ascii_case(&right) {
+        return true;
+    }
+    let (longer, shorter) = if left.len() >= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if windows {
+        longer.to_ascii_lowercase().ends_with(&format!(
+            "/{}",
+            shorter.to_ascii_lowercase()
+        ))
+    } else {
+        longer.ends_with(&format!("/{shorter}"))
+    }
+}
+
+fn is_absolute_presented_path(path: &str) -> bool {
+    let key = presented_path_key(path);
+    key.starts_with('/') || looks_windows_path(&key)
+}
+
+/// Prefer a canonical absolute path over a relative declaration of the same file.
+pub(crate) fn prefer_presented_path<'a>(current: &'a str, incoming: &'a str) -> &'a str {
+    let current_abs = is_absolute_presented_path(current);
+    let incoming_abs = is_absolute_presented_path(incoming);
+    if current_abs != incoming_abs {
+        return if current_abs { current } else { incoming };
+    }
+    if presented_path_key(incoming).len() > presented_path_key(current).len() {
+        incoming
+    } else {
+        current
+    }
+}
+
+fn merge_one_presented(current: &mut Vec<Value>, file: Value) {
+    let Some(path) = file.get("path").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    if let Some(index) = current.iter().position(|item| {
+        item.get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|existing| presented_paths_match(existing, &path))
+    }) {
+        let kept_path = current[index]
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|existing| prefer_presented_path(existing, &path).to_string())
+            .unwrap_or_else(|| path.clone());
+        let kept_desc = file
+            .get("description")
+            .cloned()
+            .or_else(|| current[index].get("description").cloned());
+        current[index] = file;
+        if let Some(object) = current[index].as_object_mut() {
+            object.insert("path".into(), json!(kept_path));
+            match kept_desc {
+                Some(description) => {
+                    object.insert("description".into(), description);
+                }
+                None => {
+                    object.remove("description");
+                }
+            }
+        }
+        return;
+    }
+    current.push(file);
+}
+
+/// Deduplicate presented files by equivalent path; a later description wins.
+pub(crate) fn merge_presented(current: &mut Vec<Value>, incoming: Vec<Value>) {
+    let source: Vec<Value> = current.drain(..).chain(incoming).collect();
+    for file in source {
+        merge_one_presented(current, file);
     }
 }
 

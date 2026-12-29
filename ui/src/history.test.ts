@@ -1050,6 +1050,48 @@ test("search_documents details restore knowledge-base chips on the turn", () => 
   assert.equal(entry.citations[0].pageNo, 3);
 });
 
+test("a worker present and summary.files for the same file collapse to one card", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        presented: [
+          {
+            path: "guji.html",
+            description: "《咕叽创世纪》单文件像素复刻",
+            taskId: 11,
+          },
+        ],
+        tools: [
+          {
+            id: "p1",
+            name: "present",
+            args: { files: [{ path: "guji.html" }] },
+            content: "Presented D:/work/tasks/11/guji.html",
+            details: {
+              files: [
+                {
+                  path: "D:/work/tasks/11/guji.html",
+                  description: "《咕叽创世纪》像素风单文件复刻",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.deepEqual(entry.presented, [
+    {
+      path: "D:/work/tasks/11/guji.html",
+      description: "《咕叽创世纪》像素风单文件复刻",
+      taskId: 11,
+    },
+  ]);
+});
+
 test("a later present call overrides the same path and keeps turn order", () => {
   const { entries } = historyToEntries(
     payload([
