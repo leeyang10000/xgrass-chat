@@ -604,11 +604,12 @@ struct CompactionJobRecord {
     after_tokens: Option<u64>,
     strategy: Option<String>,
     error: Option<String>,
+    summary: String,
 }
 
 impl CompactionJobRecord {
     fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "id": self.id,
             "sessionId": self.session_id,
             "source": self.source,
@@ -622,7 +623,11 @@ impl CompactionJobRecord {
             "error": self.error,
             "createdAt": self.created_at,
             "updatedAt": self.updated_at,
-        })
+        });
+        if !self.summary.is_empty() {
+            value["summary"] = json!(self.summary);
+        }
+        value
     }
 }
 
@@ -2633,6 +2638,7 @@ impl ChatService {
             after_tokens: None,
             strategy: None,
             error: None,
+            summary: String::new(),
         };
         state.jobs.insert(job_id.clone(), job.clone());
         state.requests.insert(job_id.clone(), request);
@@ -2726,6 +2732,7 @@ impl ChatService {
                         ready.set_job_id(job_id);
                         let source = ready.source().to_string();
                         let trigger = ready.trigger().to_string();
+                        let summary = ready.summary_text().to_string();
                         if let Some(job) = state.jobs.get_mut(job_id) {
                             job.status = "ready".into();
                             job.updated_at = now;
@@ -2735,6 +2742,9 @@ impl ChatService {
                                 "auto".into()
                             };
                             job.trigger = Some(trigger);
+                            if !summary.is_empty() {
+                                job.summary = summary;
+                            }
                             events.push(job.clone());
                         }
                         state.ready.push_back((job_id.to_string(), ready));
@@ -2871,6 +2881,7 @@ impl ChatService {
         strategy: &str,
         before_tokens: u64,
         after_tokens: u64,
+        summary: &str,
     ) {
         let Some(job_id) = job_id else {
             return;
@@ -2890,6 +2901,9 @@ impl ChatService {
                 job.strategy = Some(strategy.to_string());
                 job.before_tokens = Some(before_tokens);
                 job.after_tokens = Some(after_tokens);
+                if !summary.is_empty() {
+                    job.summary = summary.to_string();
+                }
                 job.updated_at = now;
                 job.trigger = Some(if source.contains("idle") {
                     "idle".into()
@@ -3117,6 +3131,11 @@ impl ChatService {
                     } else {
                         "local-prune"
                     };
+                    let summary = applied
+                        .outcome
+                        .as_ref()
+                        .map(|outcome| outcome.summary.as_str())
+                        .unwrap_or("");
                     self.mark_compaction_applied(
                         job_id.as_deref(),
                         session_id,
@@ -3126,6 +3145,7 @@ impl ChatService {
                         strategy,
                         before_tokens,
                         applied.after_tokens.unwrap_or(after_tokens),
+                        summary,
                     );
                 }
                 Err(error) => {
@@ -3167,6 +3187,7 @@ impl ChatService {
                             "model-summary",
                             before_tokens,
                             after_tokens,
+                            &outcome.summary,
                         );
                     }
                     Err(error) => {
@@ -4162,6 +4183,7 @@ impl BackgroundCompaction for ChatService {
         strategy: &str,
         before_tokens: u64,
         after_tokens: u64,
+        summary: &str,
     ) {
         self.mark_compaction_applied(
             job_id,
@@ -4172,6 +4194,7 @@ impl BackgroundCompaction for ChatService {
             strategy,
             before_tokens,
             after_tokens,
+            summary,
         );
     }
 
@@ -9982,6 +10005,10 @@ mod tests {
         let job = applied_job.expect("compaction job never settled");
         assert_eq!(job["status"], "applied", "{job}");
         assert!(job["shadowed"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(
+            job["summary"].as_str(),
+            Some("summary of the earlier context")
+        );
         assert_eq!(adapter.compaction_calls.load(Ordering::SeqCst), 1);
 
         let snapshot =

@@ -123,6 +123,18 @@ impl ReadyCompaction {
             Self::Model { .. } => "manual",
         }
     }
+
+    /// Checkpoint text the transcript fold should show once this result lands.
+    pub fn summary_text(&self) -> &str {
+        match self {
+            Self::Local { plan, .. } => plan
+                .archive
+                .as_ref()
+                .map(|archive| archive.index.text.as_str())
+                .unwrap_or(""),
+            Self::Model { summary, .. } => summary.as_str(),
+        }
+    }
 }
 
 /// Outcome of one background computation.
@@ -151,6 +163,7 @@ pub trait BackgroundCompaction: Send + Sync {
         strategy: &str,
         before_tokens: u64,
         after_tokens: u64,
+        summary: &str,
     );
     /// Report that a ready result could no longer be applied safely.
     fn mark_rejected(&self, job_id: Option<&str>, session_id: &str, reason: &str);

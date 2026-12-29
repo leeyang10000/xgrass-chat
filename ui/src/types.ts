@@ -753,6 +753,8 @@ export interface CompactionJobView {
     | string;
   shadowed?: number;
   pruned?: number;
+  /** Checkpoint summary body once the job has a ready/applied result. */
+  summary?: string;
   beforeTokens?: number | null;
   afterTokens?: number | null;
   strategy?: string | null;

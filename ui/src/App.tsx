@@ -57,7 +57,6 @@ import type {
   AssistantEntry,
   AttachmentRef,
   ChatEvent,
-  CompactEntry,
   CompactionJobView,
   Entry,
   PlanModeState,
@@ -103,6 +102,7 @@ import type {
   TranscriptViewMode,
 } from "./lib/presentation";
 import { TranscriptPreferencesProvider } from "./lib/presentation-context";
+import { applyCompactJob } from "./lib/compactJob";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { TaskSidebar } from "./components/TaskSidebar";
 import { TurnRail } from "./components/TurnRail";
@@ -297,52 +297,6 @@ function compactErrorEntry(message: string): Entry {
     summary: "",
     error: message,
   };
-}
-
-/** Upsert one background compaction job row by job id (dedupe on reconnect). */
-function applyCompactJob(
-  previous: Entry[],
-  job: CompactionJobView,
-  error?: string,
-): Entry[] {
-  const isManual = job.source === "manual" || job.trigger === "manual";
-  const work = (job.shadowed ?? 0) + (job.pruned ?? 0);
-  const existingIndex = previous.findIndex(
-    (entry) => entry.kind === "compact" && entry.jobId === job.id,
-  );
-  // Automatic passes are shown lightly: only a completed fold/prune, or an
-  // already-visible row being updated. Manual jobs show every state.
-  if (existingIndex === -1 && !isManual && !(job.status === "applied" && work > 0)) {
-    return previous;
-  }
-  const live = job.status === "queued" || job.status === "running" || job.status === "ready";
-  const count = job.status === "applied" ? work : 0;
-  if (existingIndex !== -1) {
-    const next = [...previous];
-    const current = next[existingIndex] as CompactEntry;
-    next[existingIndex] = {
-      ...current,
-      count,
-      live,
-      error,
-    };
-    return next;
-  }
-  const entry: CompactEntry = {
-    kind: "compact",
-    id: `compact-job-${job.id}`,
-    jobId: job.id,
-    timestamp: job.updatedAt ?? job.createdAt ?? Date.now(),
-    count,
-    summary: "",
-    live,
-    error,
-  };
-  const liveIndex = liveAssistantIndex(previous);
-  if (liveIndex === -1) return [...previous, entry];
-  const next = [...previous];
-  next.splice(liveIndex, 0, entry);
-  return next;
 }
 
 const SUGGESTION_KEYS = [
@@ -1537,7 +1491,12 @@ export default function App() {
           }
           for (const job of event.compaction_jobs ?? []) {
             setEntries((previous) =>
-              applyCompactJob(previous, job, compactionJobError(job)),
+              applyCompactJob(
+                previous,
+                job,
+                compactionJobError(job),
+                liveAssistantIndex(previous),
+              ),
             );
           }
           break;
@@ -1634,7 +1593,12 @@ export default function App() {
         case "compaction-job": {
           const job = event.job;
           setEntries((previous) =>
-            applyCompactJob(previous, job, compactionJobError(job)),
+            applyCompactJob(
+              previous,
+              job,
+              compactionJobError(job),
+              liveAssistantIndex(previous),
+            ),
           );
           break;
         }
@@ -2499,7 +2463,12 @@ export default function App() {
           };
           controller.noteTranscriptMutation();
           setEntries((previous) =>
-            applyCompactJob(previous, job, compactionJobError(job)),
+            applyCompactJob(
+              previous,
+              job,
+              compactionJobError(job),
+              liveAssistantIndex(previous),
+            ),
           );
         })
         .catch((error) => {

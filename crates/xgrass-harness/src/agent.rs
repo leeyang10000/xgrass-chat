@@ -1705,6 +1705,11 @@ impl AgentLoop {
                         } else {
                             "local-prune"
                         };
+                        let summary = applied
+                            .outcome
+                            .as_ref()
+                            .map(|outcome| outcome.summary.as_str())
+                            .unwrap_or("");
                         scheduler.mark_applied(
                             job_id.as_deref(),
                             &session_id,
@@ -1714,6 +1719,7 @@ impl AgentLoop {
                             strategy,
                             before_tokens,
                             applied.after_tokens.unwrap_or(after_tokens),
+                            summary,
                         );
                     }
                     Err(error) => {
@@ -1764,6 +1770,7 @@ impl AgentLoop {
                                 "model-summary",
                                 before_tokens,
                                 after_tokens,
+                                &outcome.summary,
                             );
                         }
                         Err(error) => {

@@ -10,6 +10,7 @@ import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { extensionOf, hasImageExtension } from "../preview";
 import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
+import { Markdown } from "./Markdown";
 import { QuotePreview } from "./QuotePreview";
 import { ScheduleCard } from "./ScheduleCard";
 import { parseQuotedMessage } from "../quotes";
@@ -177,6 +178,23 @@ export function UserRow({
   );
 }
 
+function CompactLabel({
+  label,
+  live,
+}: {
+  label: string;
+  live?: boolean;
+}) {
+  const { t } = useLocale();
+  return (
+    <>
+      <Icon name="context" size={14} />
+      <span>{label}</span>
+      {live ? <span className="compact-live">{t("process.live.compact")}</span> : null}
+    </>
+  );
+}
+
 /** One folded checkpoint row; the summary body stays behind the disclosure. */
 export function CompactRow({ entry }: { entry: CompactEntry }) {
   const { t } = useLocale();
@@ -196,17 +214,25 @@ export function CompactRow({ entry }: { entry: CompactEntry }) {
       : entry.live
         ? t("composer.compactSubmitted")
         : t("history.compactedEmpty");
+  const body = entry.summary.trim();
+  if (!body) {
+    return (
+      <div className="compact-row">
+        <div className="compact-label">
+          <CompactLabel label={label} live={entry.live} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="compact-row">
       <details>
         <summary>
-          <Icon name="context" size={14} />
-          <span>{label}</span>
-          {entry.live ? (
-            <span className="compact-live">{t("process.live.compact")}</span>
-          ) : null}
+          <CompactLabel label={label} live={entry.live} />
         </summary>
-        <pre className="compact-summary">{entry.summary || "…"}</pre>
+        <div className="compact-summary">
+          <Markdown text={body} variant="compact" />
+        </div>
       </details>
     </div>
   );
