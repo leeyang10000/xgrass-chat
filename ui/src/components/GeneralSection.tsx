@@ -23,7 +23,6 @@ import type {
 } from "../lib/presentation";
 import { transport } from "../transport";
 import type { AppearanceInput, Permission, SettingsView } from "../types";
-import { DEFAULT_CONTEXT_SIZE_K } from "./models/contextWindow";
 import { SettingsSwitch } from "./SettingsSwitch";
 
 const PERMISSIONS: Array<{ value: Permission; labelKey: string }> = [
@@ -48,14 +47,6 @@ const FOLDED_REPLY_LABELS: Record<FoldedReplies, string> = {
   all: "settings.foldedReplies.all",
   final: "settings.foldedReplies.final",
 };
-
-/** Matches the backend clamp in `normalize_context_size_k`. */
-const CONTEXT_SIZE_K_MIN = 8;
-const CONTEXT_SIZE_K_MAX = 1024;
-
-function clampContextSizeK(value: number): number {
-  return Math.min(CONTEXT_SIZE_K_MAX, Math.max(CONTEXT_SIZE_K_MIN, Math.trunc(value)));
-}
 
 function normalizePermission(value: string | undefined): Permission {
   return value === "read-only" || value === "danger-full-access"
@@ -123,10 +114,6 @@ export function GeneralSection({
     normalizePermission(settings.permission),
   );
   const [permissionSaving, setPermissionSaving] = useState(false);
-  const [contextDraft, setContextDraft] = useState(
-    String(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K),
-  );
-  const [contextSaving, setContextSaving] = useState(false);
 
   const errorText = (value: unknown) =>
     (value as Error)?.message || String(value);
@@ -168,10 +155,6 @@ export function GeneralSection({
   useEffect(() => {
     setPermission(normalizePermission(settings.permission));
   }, [settings.permission]);
-
-  useEffect(() => {
-    setContextDraft(String(settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K));
-  }, [settings.contextSizeK]);
 
   // The OS login item is the source of truth, so read it on mount instead of
   // storing a copy in the app database.
@@ -437,35 +420,6 @@ export function GeneralSection({
     }
   };
 
-  const savedContextK = settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K;
-
-  const saveContextSize = async (next: number) => {
-    setContextSaving(true);
-    try {
-      const saved = await transport.applySettings({ contextSizeK: next });
-      const value = saved.contextSizeK ?? next;
-      setContextDraft(String(value));
-      onSaved({ ...settings, contextSizeK: value });
-    } catch (saveError) {
-      setContextDraft(String(savedContextK));
-      toast.error(errorText(saveError));
-    } finally {
-      setContextSaving(false);
-    }
-  };
-
-  const commitContextSize = () => {
-    const parsed = Number.parseInt(contextDraft.trim(), 10);
-    if (!Number.isFinite(parsed)) {
-      setContextDraft(String(savedContextK));
-      return;
-    }
-    const next = clampContextSizeK(parsed);
-    setContextDraft(String(next));
-    if (next === savedContextK || contextSaving) return;
-    void saveContextSize(next);
-  };
-
   return (
     <div className="settings-form">
       <section className="settings-section">
@@ -699,36 +653,6 @@ export function GeneralSection({
             label={t("settings.codeBlockCollapsed.title")}
             onChange={(next) => void saveCodeBlockCollapsed(next)}
           />
-        </div>
-      </section>
-
-      <section className="settings-section">
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <h3 className="settings-row-title">{t("agent.contextSize")}</h3>
-            <p className="settings-hint">{t("agent.contextSizeHint")}</p>
-          </div>
-          <div className="settings-k-input-wrap">
-            <input
-              className="settings-k-input"
-              type="text"
-              inputMode="numeric"
-              autoComplete="off"
-              spellCheck={false}
-              value={contextDraft}
-              aria-label={t("agent.contextSize")}
-              disabled={contextSaving}
-              onChange={(event) => setContextDraft(event.target.value)}
-              onBlur={() => commitContextSize()}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  (event.currentTarget as HTMLInputElement).blur();
-                }
-              }}
-            />
-            <span className="settings-k-suffix">{t("agent.contextSizeUnit")}</span>
-          </div>
         </div>
       </section>
 

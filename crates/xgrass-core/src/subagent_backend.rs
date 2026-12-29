@@ -742,7 +742,7 @@ impl SubAgentRuntime {
                 .settings
                 .read()
                 .ok()
-                .and_then(|settings| settings.route_profile(provider, model));
+                .and_then(|settings| settings.worker_route_profile(provider, model));
             if let Some(pair) = resolved {
                 return pair;
             }

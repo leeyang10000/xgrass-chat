@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ProviderModel,
   ProviderView,
@@ -12,6 +12,10 @@ import { toast } from "../../lib/toast";
 import { formatModelName } from "../composer/ModelPicker";
 import { resolveProviderModels } from "./providerCatalog";
 import { modelEffortOptions } from "./reasoningEfforts";
+import {
+  clampContextSizeK,
+  DEFAULT_CONTEXT_SIZE_K,
+} from "./contextWindow";
 
 function routeKey(entry: WorkerModelRef): string {
   return `${entry.provider}\u0000${entry.model}`;
@@ -22,6 +26,68 @@ function modelLabel(model: { id: string; name: string }): string {
   return name && name !== model.id ? name : formatModelName(model.id);
 }
 
+function ContextSizeField({
+  label,
+  hint,
+  value,
+  saving,
+  onCommit,
+}: {
+  label: string;
+  hint: string;
+  value: number;
+  saving: boolean;
+  onCommit: (next: number) => void;
+}) {
+  const { t } = useLocale();
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  const commit = () => {
+    const parsed = Number.parseInt(draft.trim(), 10);
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const next = clampContextSizeK(parsed);
+    setDraft(String(next));
+    if (next === value || saving) return;
+    onCommit(next);
+  };
+
+  return (
+    <div className="settings-row role-models-context">
+      <div className="settings-row-text">
+        <h4 className="settings-row-title">{label}</h4>
+        <p className="settings-hint">{hint}</p>
+      </div>
+      <div className="settings-k-input-wrap">
+        <input
+          className="settings-k-input"
+          type="text"
+          inputMode="numeric"
+          autoComplete="off"
+          spellCheck={false}
+          value={draft}
+          aria-label={label}
+          disabled={saving}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => commit()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              (event.currentTarget as HTMLInputElement).blur();
+            }
+          }}
+        />
+        <span className="settings-k-suffix">{t("agent.contextSizeUnit")}</span>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Two cards after the provider list: the chat model (route plus its own effort
  * menu) and the enabled worker routes. A worker row carries its own reasoning
@@ -30,10 +96,12 @@ function modelLabel(model: { id: string; name: string }): string {
  */
 export function RoleModelsSection({
   payload,
+  settings,
   onProvidersChange,
   onSettingsSaved,
 }: {
   payload: ProvidersPayload;
+  settings: SettingsView;
   onProvidersChange: (payload: ProvidersPayload) => void;
   onSettingsSaved: (settings: SettingsView) => void;
 }) {
@@ -41,6 +109,11 @@ export function RoleModelsSection({
   const [busy, setBusy] = useState<string | null>(null);
   const [effortBusy, setEffortBusy] = useState(false);
   const [addKey, setAddKey] = useState("");
+  const [chatContextSaving, setChatContextSaving] = useState(false);
+  const [workerContextSaving, setWorkerContextSaving] = useState(false);
+  const chatContextK = settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K;
+  const workerContextK =
+    settings.workerContextSizeK ?? settings.contextSizeK ?? DEFAULT_CONTEXT_SIZE_K;
 
   const groups = useMemo(
     () =>
@@ -150,6 +223,21 @@ export function RoleModelsSection({
     void saveWorkers(next, `effort:${key}`);
   };
 
+  const saveContextSize = async (
+    patch: { contextSizeK?: number; workerContextSizeK?: number },
+    setSaving: (value: boolean) => void,
+  ) => {
+    setSaving(true);
+    try {
+      const saved = await transport.applySettings(patch);
+      onSettingsSaved(saved);
+    } catch (saveError) {
+      toast.error((saveError as Error)?.message || String(saveError));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const pickEffort = async (value: string) => {
     if (effortBusy) return;
     setEffortBusy(true);
@@ -221,6 +309,15 @@ export function RoleModelsSection({
                 </select>
               ) : null}
             </div>
+            <ContextSizeField
+              label={t("roleModels.chatContext")}
+              hint={t("roleModels.chatContextHint")}
+              value={chatContextK}
+              saving={chatContextSaving}
+              onCommit={(next) =>
+                void saveContextSize({ contextSizeK: next }, setChatContextSaving)
+              }
+            />
           </div>
 
           <div className="role-models-card">
@@ -321,6 +418,18 @@ export function RoleModelsSection({
                 })}
               </ul>
             )}
+            <ContextSizeField
+              label={t("roleModels.workerContext")}
+              hint={t("roleModels.workerContextHint")}
+              value={workerContextK}
+              saving={workerContextSaving}
+              onCommit={(next) =>
+                void saveContextSize(
+                  { workerContextSizeK: next },
+                  setWorkerContextSaving,
+                )
+              }
+            />
           </div>
         </>
       )}

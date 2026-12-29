@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ProviderModel } from "../../types";
-import { adoptModelWindow, formatTokenWindow } from "./contextWindow.ts";
+import {
+  adoptModelWindow,
+  clampContextSizeK,
+  formatTokenWindow,
+} from "./contextWindow.ts";
 
 function model(patch: Partial<ProviderModel>): ProviderModel {
   return { id: "m", name: "M", ...patch };
 }
+
+test("context size k clamps to the settings range", () => {
+  assert.equal(clampContextSizeK(1), 8);
+  assert.equal(clampContextSizeK(12.9), 12);
+  assert.equal(clampContextSizeK(262), 262);
+  assert.equal(clampContextSizeK(5000), 1024);
+});
 
 test("a blank row adopts the probe result as its declared window", () => {
   const window = adoptModelWindow(

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { PanelLeft, PanelLeftClose, X } from "lucide-react";
 import type {
   AssistantEntry,
   AttachmentRef,
@@ -80,7 +80,11 @@ import {
 import { AssistantView } from "./AssistantView";
 import { Composer } from "./Composer";
 import type { QueuedMessage } from "./QueuePanel";
-import { TodoSidebar } from "./TodoSidebar";
+import {
+  detectTodoSidebarOpen,
+  saveTodoSidebarOpen,
+  TodoSidebar,
+} from "./TodoSidebar";
 import { TurnRail } from "./TurnRail";
 import { CompactRow, UserRow } from "./UserRow";
 import { Icon } from "../icons";
@@ -257,6 +261,7 @@ export function TaskPreview({
     hintToPayload(taskId, hint),
   );
   const [full, setFull] = useState(false);
+  const [todoSidebarOpen, setTodoSidebarOpen] = useState(detectTodoSidebarOpen);
   const fullRef = useRef(false);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [catalog, setCatalog] = useState<Citation[]>([]);
@@ -920,6 +925,8 @@ export function TaskPreview({
   }, [taskId, commitQueue]);
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
+  const hasTodos = todos.length > 0;
+  const showTodoSidebar = hasTodos && todoSidebarOpen;
   const turnLoads = useRef(new Map<string, Promise<void>>());
   const revealProcess = useCallback(
     async (entry: AssistantEntry) => {
@@ -1480,20 +1487,53 @@ export function TaskPreview({
         aria-label={t("task.previewTitle", { id: taskId })}
       >
         <header className="attachment-preview-head task-preview-head">
-          <span className="attachment-preview-title task-preview-title">
-            <span className="task-preview-agent">
-              {subAgent?.name || t("task.subAgent")}
-            </span>
-            <span className="task-preview-title-sep" aria-hidden="true">
-              ·
-            </span>
-            <span>{t("task.previewTitle", { id: taskId })}</span>
-            {status ? (
-              <span className="task-preview-status" data-status={status}>
-                {modeLabel(t, status)}
+          <div className="task-preview-brand">
+            <span className="attachment-preview-title task-preview-title">
+              <span className="task-preview-agent">
+                {subAgent?.name || t("task.subAgent")}
               </span>
+              <span className="task-preview-title-sep" aria-hidden="true">
+                ·
+              </span>
+              <span>{t("task.previewTitle", { id: taskId })}</span>
+              {status ? (
+                <span className="task-preview-status" data-status={status}>
+                  {modeLabel(t, status)}
+                </span>
+              ) : null}
+            </span>
+            {hasTodos ? (
+              <button
+                type="button"
+                className="settings-trigger"
+                aria-label={
+                  todoSidebarOpen
+                    ? t("todolist.hideSidebar")
+                    : t("todolist.showSidebar")
+                }
+                title={
+                  todoSidebarOpen
+                    ? t("todolist.hideSidebar")
+                    : t("todolist.showSidebar")
+                }
+                aria-expanded={todoSidebarOpen}
+                aria-controls={todoSidebarOpen ? "todo-sidebar" : undefined}
+                onClick={() => {
+                  setTodoSidebarOpen((open) => {
+                    const next = !open;
+                    saveTodoSidebarOpen(next);
+                    return next;
+                  });
+                }}
+              >
+                {todoSidebarOpen ? (
+                  <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
+                ) : (
+                  <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
+                )}
+              </button>
             ) : null}
-          </span>
+          </div>
           {onOpenLibrary ? (
             <button
               type="button"
@@ -1515,7 +1555,7 @@ export function TaskPreview({
         </header>
 
         <div className="task-preview-split">
-          <TodoSidebar todos={todos} />
+          {showTodoSidebar ? <TodoSidebar todos={todos} /> : null}
           <div className="task-preview-main">
             <div className="task-preview-chat">
           <div

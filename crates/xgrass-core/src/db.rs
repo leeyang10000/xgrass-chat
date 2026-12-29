@@ -198,6 +198,11 @@ impl Db {
                         settings.context_size_k = Some(size);
                     }
                 }
+                "workerContextSizeK" => {
+                    if let Ok(size) = value.trim().parse::<u32>() {
+                        settings.worker_context_size_k = Some(size);
+                    }
+                }
                 "appSplitRatio" => {
                     if let Ok(ratio) = value.trim().parse::<f64>() {
                         if ratio.is_finite() {
@@ -298,6 +303,9 @@ impl Db {
         }
         if let Some(value) = settings.context_size_k {
             fields.push(("contextSizeK", value.to_string()));
+        }
+        if let Some(value) = settings.worker_context_size_k {
+            fields.push(("workerContextSizeK", value.to_string()));
         }
         if let Some(value) = settings.app_split_ratio {
             if value.is_finite() {
@@ -698,6 +706,7 @@ mod tests {
             web_search_mode: Some("balanced".into()),
             web_search_api_key: Some("sk-search".into()),
             context_size_k: Some(64),
+            worker_context_size_k: Some(32),
             http_proxy: Some("socks5://127.0.0.1:1080".into()),
             browser_auto_approve: Some("ask".into()),
             browser_always_allow_origins: vec!["https://example.com".into()],
@@ -734,6 +743,7 @@ mod tests {
         assert_eq!(loaded.collapse_timing_name(), "next-input");
         assert_eq!(loaded.folded_replies_name(), "final");
         assert_eq!(loaded.context_size_k(), 64);
+        assert_eq!(loaded.worker_context_size_k(), 32);
         assert_eq!(loaded.browser_auto_approve_name(), "ask");
         assert_eq!(
             loaded.browser_always_allow_origins,

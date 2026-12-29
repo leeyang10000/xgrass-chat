@@ -280,8 +280,11 @@ pub struct Settings {
     /// Stable application identities the user chose "Always allow" for. JSON
     /// string array in SQLite; pid suffixes are stripped.
     pub cua_always_allow_apps: Vec<String>,
-    /// User-selected context ceiling in K tokens (8–1024, step 1).
+    /// Chat-model context ceiling in K tokens (8–1024, step 1).
     pub context_size_k: Option<u32>,
+    /// Worker-model context ceiling in K tokens (8–1024, step 1). Absent
+    /// inherits the chat ceiling so an older single slider still applies.
+    pub worker_context_size_k: Option<u32>,
     /// Work-details presentation: `compact`, `standard`, `detailed` or
     /// `verbose`; absent means detailed.
     pub transcript_view: Option<String>,
@@ -472,13 +475,25 @@ impl Settings {
         if let Some(value) = patch.context_size_k {
             self.context_size_k = Some(normalize_context_size_k(value));
         }
+        if let Some(value) = patch.worker_context_size_k {
+            self.worker_context_size_k = Some(normalize_context_size_k(value));
+        }
     }
 
-    /// The effective context ceiling in K tokens, defaulting to 262.
+    /// The effective chat-model context ceiling in K tokens, defaulting to 262.
     pub fn context_size_k(&self) -> u32 {
         normalize_context_size_k(
             self.context_size_k
                 .unwrap_or(crate::provider_catalog::DEFAULT_CONTEXT_SIZE_K),
+        )
+    }
+
+    /// The effective worker-model context ceiling in K tokens. Unset inherits
+    /// the chat ceiling so a pre-split `contextSizeK` still covers workers.
+    pub fn worker_context_size_k(&self) -> u32 {
+        normalize_context_size_k(
+            self.worker_context_size_k
+                .unwrap_or_else(|| self.context_size_k()),
         )
     }
 
@@ -858,6 +873,24 @@ impl Settings {
         provider_id: &str,
         model_id: &str,
     ) -> Option<(ProviderRoute, ModelProfile)> {
+        self.route_profile_capped(provider_id, model_id, self.context_size_k())
+    }
+
+    /// Same as [`Self::route_profile`], capped by the worker context slider.
+    pub fn worker_route_profile(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<(ProviderRoute, ModelProfile)> {
+        self.route_profile_capped(provider_id, model_id, self.worker_context_size_k())
+    }
+
+    fn route_profile_capped(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        context_size_k: u32,
+    ) -> Option<(ProviderRoute, ModelProfile)> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             return None;
@@ -879,7 +912,7 @@ impl Settings {
             entry.and_then(|entry| entry.detected_context_window),
             provider_id,
             model_id,
-            self.context_size_k(),
+            context_size_k,
         );
         let max_tokens = crate::provider_catalog::model_max_tokens(provider_id, model_id)
             .unwrap_or(8_192)
@@ -1403,6 +1436,31 @@ mod tests {
         let mut config = base_config(&dir);
         settings.apply_to(&mut config).unwrap();
         assert_eq!(config.context_size_k, 12);
+    }
+
+    #[test]
+    fn worker_context_size_inherits_chat_until_set() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.worker_context_size_k(), 262);
+
+        settings.merge(Settings {
+            context_size_k: Some(64),
+            ..Settings::default()
+        });
+        assert_eq!(settings.worker_context_size_k(), 64);
+
+        settings.merge(Settings {
+            worker_context_size_k: Some(128),
+            ..Settings::default()
+        });
+        assert_eq!(settings.context_size_k(), 64);
+        assert_eq!(settings.worker_context_size_k(), 128);
+
+        settings.merge(Settings {
+            worker_context_size_k: Some(1),
+            ..Settings::default()
+        });
+        assert_eq!(settings.worker_context_size_k(), 8);
     }
 
     #[test]
@@ -2043,10 +2101,15 @@ mod tests {
                 ..Provider::default()
             }],
             context_size_k: Some(256),
+            worker_context_size_k: Some(64),
             ..Settings::default()
         };
         let (_, profile) = settings.route_profile("local", "typed").expect("route");
         assert_eq!(profile.context_window, Some(256_000));
+        let (_, worker) = settings
+            .worker_route_profile("local", "typed")
+            .expect("worker");
+        assert_eq!(worker.context_window, Some(64_000));
 
         // A known catalog model falls back to its catalog row when the stored
         // row has no window.

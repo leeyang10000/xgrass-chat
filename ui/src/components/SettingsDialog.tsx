@@ -366,6 +366,7 @@ export function SettingsDialog({
                   <div className="settings-pane" hidden={!showPane("model")}>
                     <ModelsSection
                       payload={providers}
+                      settings={view}
                       onProvidersChange={setProviders}
                       onSettingsSaved={setView}
                     />

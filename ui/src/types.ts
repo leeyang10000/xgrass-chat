@@ -236,8 +236,10 @@ export interface SettingsView {
   foldedReplies?: string | null;
   /** Whether code blocks start collapsed; absent means true. */
   codeBlockCollapsed?: boolean;
-  /** Context ceiling in K tokens; the effective window is the smaller of this and the model's. */
+  /** Chat-model context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
+  /** Worker-model context ceiling in K tokens; unset inherits `contextSizeK`. */
+  workerContextSizeK?: number;
   /** AppPane width split ratio (0.25–0.75); absent means 0.5. */
   appSplitRatio?: number | null;
   /** Worker routes the lead may dispatch with; empty means the chat model only. */
@@ -327,8 +329,10 @@ export interface SettingsInput {
   cuaAutoApprove?: "always" | "ask";
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
-  /** Context ceiling in K tokens (8–1024, step 1). */
+  /** Chat-model context ceiling in K tokens (8–1024, step 1). */
   contextSizeK?: number;
+  /** Worker-model context ceiling in K tokens (8–1024, step 1). */
+  workerContextSizeK?: number;
 }
 
 export type ProviderSource = "builtin" | "catalog" | "custom";

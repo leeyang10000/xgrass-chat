@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ScrollView, TextInput, View } from 'react-native';
+import { ScrollView, View } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { RootStackParamList } from '../../app/navigation';
@@ -8,20 +8,15 @@ import { JsonObject, bool, str } from '../../core/json';
 import {
   BUSY_SEND_OPTIONS,
   PERMISSION_OPTIONS,
-  validateContextSizeK,
 } from '../../core/settings';
 import { Screen, LoadingPane } from '../../design/components/Screen';
 import { AppText } from '../../design/components/AppText';
-import { Button, Hairline, TextButton } from '../../design/components/Controls';
+import { Hairline, TextButton } from '../../design/components/Controls';
 import { ConfirmDialog, Notice } from '../../design/components/Feedback';
 import { SegmentedChoice, SwitchControl } from '../../design/components/Field';
 import { TopBar } from '../../design/components/TopBar';
 import { useI18n } from '../../design/i18n';
-import { useAppTheme } from '../../design/ThemeProvider';
-import {
-  NodeRequiredScreen,
-  useUnsavedLeave,
-} from './SettingsShared';
+import { NodeRequiredScreen } from './SettingsShared';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'General'>;
 
@@ -102,15 +97,12 @@ export function GeneralScreen({ navigation }: Props) {
   const services = useServices();
   const session = useCurrentSession();
   const { t } = useI18n();
-  const { colors, type, systemFontScale } = useAppTheme();
   const insets = useSafeAreaInsets();
   const [settings, setSettings] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error' | 'info'; message: string } | null>(null);
-  const [contextDraft, setContextDraft] = useState('128');
-  const [contextError, setContextError] = useState<string | null>(null);
   const [confirmDanger, setConfirmDanger] = useState(false);
   const generation = session?.ref.generation ?? 0;
 
@@ -121,13 +113,6 @@ export function GeneralScreen({ navigation }: Props) {
     try {
       const raw = await services.settings.getSettings();
       setSettings(raw);
-      const ctx = raw.contextSizeK;
-      setContextDraft(
-        typeof ctx === 'number' || typeof ctx === 'string'
-          ? String(ctx)
-          : '128',
-      );
-      setContextError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -138,14 +123,6 @@ export function GeneralScreen({ navigation }: Props) {
   useEffect(() => {
     void load();
   }, [load]);
-
-  const savedContext = String(
-    typeof settings.contextSizeK === 'number' || typeof settings.contextSizeK === 'string'
-      ? settings.contextSizeK
-      : '128',
-  );
-  const dirty = contextDraft.trim() !== savedContext;
-  const guard = useUnsavedLeave(dirty);
 
   if (!session) {
     return <NodeRequiredScreen onBack={() => navigation.goBack()} />;
@@ -206,22 +183,6 @@ export function GeneralScreen({ navigation }: Props) {
     void saveSettingsPatch({ permission: next }).catch(() => undefined);
   };
 
-  const saveContext = async () => {
-    const value = validateContextSizeK(contextDraft);
-    if (value == null) {
-      setContextError(t('general.invalidContext'));
-      return;
-    }
-    setContextError(null);
-    try {
-      await saveSettingsPatch({ contextSizeK: value });
-      setContextDraft(String(value));
-      guard.markClean();
-    } catch {
-      // failure restored prior value and notice
-    }
-  };
-
   const busySend = str(settings, 'busySend', 'queue') || 'queue';
   const permission = str(settings, 'permission', 'workspace-write');
 
@@ -257,7 +218,6 @@ export function GeneralScreen({ navigation }: Props) {
             paddingBottom: insets.bottom + 32,
           }}
         >
-          {guard.dialog}
           {notice ? (
             <View style={{ marginBottom: 10 }}>
               <Notice tone={notice.tone} message={notice.message} testID="general.notice" />
@@ -336,56 +296,6 @@ export function GeneralScreen({ navigation }: Props) {
                 label: t(option.labelKey),
               }))}
             />
-          </View>
-
-          <View style={{ marginTop: 16 }}>
-            <FieldLabel label={`${t('general.contextLimit')} (${t('general.contextUnit')})`} />
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <TextInput
-                testID="general.contextSize"
-                accessibilityLabel={t('general.contextLimit')}
-                value={contextDraft}
-                onChangeText={text => {
-                  setContextDraft(text.replace(/[^\d]/g, '').slice(0, 4));
-                  setContextError(null);
-                }}
-                keyboardType="number-pad"
-                allowFontScaling={false}
-                editable={!busy}
-                style={{
-                  width: 90,
-                  minHeight: 48,
-                  borderRadius: 12,
-                  borderWidth: 1.5,
-                  borderColor: contextError ? colors.danger : colors.border,
-                  backgroundColor: colors.inputBg,
-                  paddingHorizontal: 12,
-                  color: colors.text,
-                  fontSize: type.formBody.fontSize * systemFontScale,
-                }}
-              />
-              <AppText variant="formBody" tone="secondary">
-                {t('general.contextUnit')}
-              </AppText>
-              <Button
-                label={t('general.save')}
-                compact
-                disabled={busy || !dirty}
-                submitting={busy}
-                submittingLabel={t('action.saving')}
-                onPress={() => void saveContext()}
-                testID="general.contextSize.save"
-              />
-            </View>
-            {contextError ? (
-              <AppText variant="caption" tone="danger" style={{ marginTop: 4 }}>
-                {contextError}
-              </AppText>
-            ) : (
-              <AppText variant="caption" tone="tertiary" style={{ marginTop: 4 }}>
-                {t('general.contextHint')}
-              </AppText>
-            )}
           </View>
         </ScrollView>
       )}

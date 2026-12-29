@@ -4,6 +4,13 @@ import type { ProviderModel } from "../../types";
 export const DEFAULT_CONTEXT_WINDOW = 262_144;
 /** The global context-size default, in K tokens. */
 export const DEFAULT_CONTEXT_SIZE_K = 262;
+/** Matches the backend clamp in `normalize_context_size_k`. */
+export const CONTEXT_SIZE_K_MIN = 8;
+export const CONTEXT_SIZE_K_MAX = 1024;
+
+export function clampContextSizeK(value: number): number {
+  return Math.min(CONTEXT_SIZE_K_MAX, Math.max(CONTEXT_SIZE_K_MIN, Math.trunc(value)));
+}
 
 /** Compact token count for hints and candidate rows: 262,144 -> `262K`. */
 export function formatTokenWindow(tokens: number): string {

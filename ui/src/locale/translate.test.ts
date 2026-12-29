@@ -56,6 +56,8 @@ test("new interface keys reach both dictionaries", () => {
   );
   assert.equal(translate("zh", "agent.contextSize"), "上下文大小");
   assert.equal(translate("en", "agent.contextSize"), "Context size");
+  assert.equal(translate("zh", "roleModels.chatContext"), "对话上下文大小");
+  assert.equal(translate("en", "roleModels.workerContext"), "Worker context size");
   assert.equal(translate("zh", "agent.contextSizeUnit"), "K");
   assert.equal(translate("en", "agent.contextSizeUnit"), "K");
   assert.equal(translate("zh", "provider.contextWindow"), "最大上下文");
@@ -189,6 +191,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "roleModels.remove"), "Remove");
   assert.equal(translate("zh", "roleModels.none"), "未添加，使用对话模型");
   assert.equal(translate("en", "roleModels.addPlaceholder"), "Choose a model to enable");
+  assert.equal(translate("zh", "todolist.showSidebar"), "显示待办清单");
+  assert.equal(translate("en", "todolist.hideSidebar"), "Hide to-do list");
   assert.equal(translate("zh", "todolist.empty"), "暂无待办");
   assert.equal(translate("en", "todolist.count", { count: 3 }), "3 to-dos");
   assert.equal(translate("zh", "todolist.status.inProgress"), "进行中");

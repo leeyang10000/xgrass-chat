@@ -16,10 +16,12 @@ import { catalogDefaultModel } from "./models/providerCatalog";
 /** The model settings pane: provider rows, one inline editor, add card. */
 export function ModelsSection({
   payload,
+  settings,
   onProvidersChange,
   onSettingsSaved,
 }: {
   payload: ProvidersPayload;
+  settings: SettingsView;
   onProvidersChange: (payload: ProvidersPayload) => void;
   onSettingsSaved: (settings: SettingsView) => void;
 }) {
@@ -218,6 +220,7 @@ export function ModelsSection({
 
       <RoleModelsSection
         payload={payload}
+        settings={settings}
         onProvidersChange={onProvidersChange}
         onSettingsSaved={onSettingsSaved}
       />

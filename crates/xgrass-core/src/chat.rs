@@ -1053,6 +1053,7 @@ impl ChatService {
             "foldedReplies": stored.folded_replies_name(),
             "codeBlockCollapsed": stored.code_block_collapsed(),
             "contextSizeK": stored.context_size_k(),
+            "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
             "workerModels": stored.configured_worker_models(),
             "webSearchProvider": stored.web_search_provider_name(),
@@ -1160,6 +1161,7 @@ impl ChatService {
         }
         let previous_browser_enabled = settings.browser_enabled();
         let previous_persist_login = settings.browser_persist_login();
+        let previous_chat_k = settings.context_size_k();
         settings.merge(patch);
         if checking_thinking {
             validate_thinking(&settings)?;
@@ -1184,9 +1186,17 @@ impl ChatService {
             self.inner.cua.spawn_install(self.inner.events.clone());
         }
         // The context slider is deliberately a hot patch: rebuilding the
-        // runtime would cancel the current turn on every drag.
+        // runtime would cancel the current turn on every drag. A worker-only
+        // change never touches the lead runtime; the next dispatch picks it up.
         if context_only {
             Settings::save(&self.inner.db, &settings)?;
+            let chat_changed = previous_chat_k != settings.context_size_k();
+            if !chat_changed {
+                self.inner.cua.apply_settings(&settings);
+                *self.inner.settings.write().expect("settings lock") = settings;
+                self.publish_host_settings();
+                return Ok(self.settings());
+            }
             let window = {
                 let mut runtime = self.inner.runtime.write().expect("runtime lock");
                 runtime.config.context_size_k = settings.context_size_k();
@@ -5490,7 +5500,7 @@ fn active_override(
 /// Whether a settings patch only changes the context slider. Such a save is
 /// applied hot instead of rebuilding (and cancelling) the live runtime.
 fn context_size_only(patch: &Settings) -> bool {
-    if patch.context_size_k.is_none() {
+    if patch.context_size_k.is_none() && patch.worker_context_size_k.is_none() {
         return false;
     }
     let Some(object) = serde_json::to_value(patch)
@@ -5501,6 +5511,7 @@ fn context_size_only(patch: &Settings) -> bool {
     };
     object.iter().all(|(key, value)| {
         key == "contextSizeK"
+            || key == "workerContextSizeK"
             || value.is_null()
             || value == &Value::Bool(false)
             || value.as_array().is_some_and(Vec::is_empty)
@@ -7824,9 +7835,14 @@ mod tests {
         let mut patch = Settings::default();
         patch.context_size_k = Some(64);
         assert!(context_size_only(&patch));
+        patch.worker_context_size_k = Some(32);
+        assert!(context_size_only(&patch));
         patch.workdir = Some("/tmp".into());
         assert!(!context_size_only(&patch));
         assert!(!context_size_only(&Settings::default()));
+        let mut worker_only = Settings::default();
+        worker_only.worker_context_size_k = Some(128);
+        assert!(context_size_only(&worker_only));
     }
 
     fn test_root(prefix: &str) -> PathBuf {

@@ -18,6 +18,7 @@ import {
 import { useLocale } from "../lib/locale";
 import { TodoMark } from "./TodoListPanel";
 
+const TODO_SIDEBAR_OPEN_KEY = "xgrass.todoSidebarOpen";
 const TODO_SIDEBAR_WIDTH_KEY = "xgrass.todoSidebarWidth";
 const MAX_TODO_SIDEBAR_WIDTH = 320;
 const CHAT_PANE_MIN = 280;
@@ -28,6 +29,23 @@ const STATUS_LABEL: Record<TodoStatus, "todolist.status.pending" | "todolist.sta
     completed: "todolist.status.completed",
     cancelled: "todolist.status.cancelled",
   };
+
+/** Overlay to-do rail visibility; open until the user hides it. */
+export function detectTodoSidebarOpen(): boolean {
+  try {
+    return localStorage.getItem(TODO_SIDEBAR_OPEN_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function saveTodoSidebarOpen(open: boolean): void {
+  try {
+    localStorage.setItem(TODO_SIDEBAR_OPEN_KEY, open ? "1" : "0");
+  } catch {
+    // Storage can be unavailable in private modes.
+  }
+}
 
 function detectWidth(): number {
   try {
@@ -143,6 +161,7 @@ export function TodoSidebar({ todos }: { todos: TodoItem[] }) {
     <aside
       ref={sidebarRef}
       className="task-sidebar task-preview-todo"
+      id="todo-sidebar"
       aria-label={t("todolist.title")}
       data-dragging={dragging || undefined}
       style={{ width }}

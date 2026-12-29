@@ -9,6 +9,7 @@ import {
   providersFromJson,
 } from '../../core/models';
 import { JsonObject, bool, obj, str, strOrNull } from '../../core/json';
+import { validateContextSizeK } from '../../core/settings';
 import { Screen, LoadingPane } from '../../design/components/Screen';
 import { AppText } from '../../design/components/AppText';
 import { Button, Hairline, TextButton } from '../../design/components/Controls';
@@ -28,6 +29,15 @@ import {
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Models'>;
 
+function contextSizeDraft(
+  settings: JsonObject,
+  key: 'contextSizeK' | 'workerContextSizeK',
+): string {
+  const raw =
+    settings[key] ?? (key === 'workerContextSizeK' ? settings.contextSizeK : undefined);
+  return typeof raw === 'number' || typeof raw === 'string' ? String(raw) : '262';
+}
+
 export function ModelsScreen({ navigation }: Props) {
   const services = useServices();
   const session = useCurrentSession();
@@ -45,6 +55,10 @@ export function ModelsScreen({ navigation }: Props) {
   const [workdirDraft, setWorkdirDraft] = useState<string | null>(null);
   const [workdirError, setWorkdirError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProvidersPayload['providers'][number] | null>(null);
+  const [chatContext, setChatContext] = useState('');
+  const [workerContext, setWorkerContext] = useState('');
+  const [chatContextError, setChatContextError] = useState<string | null>(null);
+  const [workerContextError, setWorkerContextError] = useState<string | null>(null);
   const seq = useRef(0);
   const generation = session?.ref.generation ?? 0;
 
@@ -61,6 +75,10 @@ export function ModelsScreen({ navigation }: Props) {
       if (seq.current !== current) return;
       setPayload(providers);
       setSettings(rawSettings);
+      setChatContext(contextSizeDraft(rawSettings, 'contextSizeK'));
+      setWorkerContext(contextSizeDraft(rawSettings, 'workerContextSizeK'));
+      setChatContextError(null);
+      setWorkerContextError(null);
     } catch (err) {
       if (seq.current !== current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -112,6 +130,30 @@ export function ModelsScreen({ navigation }: Props) {
       setPayload(next);
       setThinkingPicker(false);
     }, effort ? t('models.reasoningSaved') : t('models.reasoningAutoSaved'));
+
+  const saveContextSize = (
+    field: 'contextSizeK' | 'workerContextSizeK',
+    draft: string,
+    setDraft: (value: string) => void,
+    setError: (value: string | null) => void,
+  ) =>
+    run(async () => {
+      const value = validateContextSizeK(draft);
+      if (value == null) {
+        setError(t('general.invalidContext'));
+        return;
+      }
+      const current = contextSizeDraft(settings, field);
+      if (String(value) === current) {
+        setDraft(String(value));
+        setError(null);
+        return;
+      }
+      setError(null);
+      const saved = await services.settings.applySettings({ [field]: value });
+      setSettings(saved);
+      setDraft(String(saved[field] ?? value));
+    });
 
   const saveWorkdir = () =>
     run(async () => {
@@ -197,6 +239,51 @@ export function ModelsScreen({ navigation }: Props) {
                 onPress={() => navigation.navigate('WorkerModels')}
                 testID="models.workerModels"
                 last
+              />
+            </View>
+
+            <View style={{ marginTop: 16 }}>
+              <Field
+                label={`${t('models.chatContext')} (${t('general.contextUnit')})`}
+                value={chatContext}
+                helper={t('models.chatContextHint')}
+                error={chatContextError}
+                keyboardType="number-pad"
+                editable={!busy}
+                testID="models.chatContext"
+                onChangeText={text => {
+                  setChatContext(text.replace(/[^\d]/g, '').slice(0, 4));
+                  setChatContextError(null);
+                }}
+                onBlur={() =>
+                  void saveContextSize(
+                    'contextSizeK',
+                    chatContext,
+                    setChatContext,
+                    setChatContextError,
+                  )
+                }
+              />
+              <Field
+                label={`${t('models.workerContext')} (${t('general.contextUnit')})`}
+                value={workerContext}
+                helper={t('models.workerContextHint')}
+                error={workerContextError}
+                keyboardType="number-pad"
+                editable={!busy}
+                testID="models.workerContext"
+                onChangeText={text => {
+                  setWorkerContext(text.replace(/[^\d]/g, '').slice(0, 4));
+                  setWorkerContextError(null);
+                }}
+                onBlur={() =>
+                  void saveContextSize(
+                    'workerContextSizeK',
+                    workerContext,
+                    setWorkerContext,
+                    setWorkerContextError,
+                  )
+                }
               />
             </View>
 

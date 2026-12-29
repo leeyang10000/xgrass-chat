@@ -1927,6 +1927,16 @@ html.dialog-open .topbar {
   gap: 7px;
 }
 
+.role-models-context {
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--border);
+}
+
+.role-models-card .role-models-context .settings-row-title {
+  font-size: 13px;
+}
+
 .role-models .role-models-model {
   flex: 1 1 auto;
   width: auto;
@@ -3681,9 +3691,13 @@ button.action-time:hover {
   color: var(--red);
 }
 
+.attachment-preview-overlay:has(.task-preview-card) {
+  padding: 16px;
+}
+
 .attachment-preview-card.task-preview-card {
-  width: min(calc(100vw - 64px), 1120px);
-  height: min(calc(100dvh - 64px), 880px);
+  width: min(calc(100vw - 32px), 1120px);
+  height: min(calc(100dvh - 32px), 980px);
 }
 
 /* The main-chat green glow reads as a coloured drop shadow on the dialog. */
@@ -3747,12 +3761,37 @@ button.action-time:hover {
   gap: 8px;
 }
 
+.task-preview-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .task-preview-title {
   display: flex;
   align-items: center;
   gap: 7px;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
+}
+
+.task-preview-brand .settings-trigger {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+.task-preview-brand .settings-trigger[aria-expanded="true"] {
+  background: transparent;
+  color: var(--secondary);
+}
+
+.task-preview-brand .settings-trigger:hover,
+.task-preview-brand .settings-trigger[aria-expanded="true"]:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .task-preview-agent {
