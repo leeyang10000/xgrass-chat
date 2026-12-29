@@ -35,7 +35,6 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Link
@@ -46,8 +45,6 @@ import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -293,17 +290,19 @@ internal fun SettingsSelectRow(
     onSelectAt: ((String, Offset?) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
-    var expanded by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
     var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val label = options.firstOrNull { it.first == value }?.second ?: value
-    val shape = RoundedCornerShape(8.dp)
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .onGloballyPositioned { coordinates = it }
+            .clickable(enabled = enabled, role = Role.Button) { picking = true }
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .heightIn(min = 44.dp)
             .alpha(if (enabled) 1f else 0.55f),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, color = c.text, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
@@ -311,47 +310,29 @@ internal fun SettingsSelectRow(
                 Text(hint, color = c.tertiary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 3.dp))
             }
         }
-        Box {
-            Row(
-                Modifier
-                    .onGloballyPositioned { coordinates = it }
-                    .widthIn(min = 140.dp)
-                    .heightIn(min = 44.dp)
-                    .clip(shape)
-                    .border(1.dp, c.border, shape)
-                    .background(c.bg)
-                    .clickable(enabled = enabled, role = Role.Button) { expanded = true }
-                    .padding(start = 9.dp, end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    label,
-                    color = c.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 148.dp),
-                )
-                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, Modifier.size(18.dp), tint = c.tertiary)
-            }
-            DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-                options.forEach { (id, text) ->
-                    DropdownMenuItem(
-                        text = {
-                            Text(text, fontWeight = if (id == value) FontWeight.SemiBold else FontWeight.Normal)
-                        },
-                        onClick = {
-                            expanded = false
-                            if (id != value) {
-                                if (onSelectAt != null) onSelectAt(id, coordinates.windowCenter())
-                                else onSelect(id)
-                            }
-                        },
-                    )
+        Text(
+            label,
+            color = c.secondary,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 148.dp),
+        )
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, Modifier.size(18.dp), tint = c.caption)
+    }
+    if (picking && enabled) {
+        SettingsWheelPickerSheet(
+            options = options,
+            value = value,
+            onDismiss = { picking = false },
+            onConfirm = { next ->
+                picking = false
+                if (next != value) {
+                    if (onSelectAt != null) onSelectAt(next, coordinates.windowCenter())
+                    else onSelect(next)
                 }
-            }
-        }
+            },
+        )
     }
 }
 

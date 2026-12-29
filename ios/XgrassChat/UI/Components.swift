@@ -353,58 +353,77 @@ struct XSelectRow: View {
     let onSelect: (String) -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+    @State private var picking = false
+    @State private var draft = ""
 
     private var currentLabel: String {
         options.first { $0.0 == value }?.1 ?? value
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
-                if let hint {
-                    Text(hint)
-                        .font(.system(size: 12 * scale))
-                        .foregroundStyle(c.tertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Menu {
-                ForEach(options, id: \.0) { item in
-                    Button {
-                        if enabled && item.0 != value { onSelect(item.0) }
-                    } label: {
-                        if item.0 == value {
-                            Label(item.1, systemImage: "checkmark")
-                        } else {
-                            Text(item.1)
-                        }
+        Button {
+            guard enabled else { return }
+            draft = value
+            picking = true
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                    if let hint {
+                        Text(hint)
+                            .font(.system(size: 12 * scale))
+                            .foregroundStyle(c.tertiary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(currentLabel)
-                        .font(.system(size: 13 * scale))
-                        .foregroundStyle(c.text)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(c.tertiary)
-                }
-                .padding(.horizontal, 9)
-                .frame(minWidth: 140, minHeight: 44)
-                .background(c.bg)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(c.border, lineWidth: 1))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(currentLabel)
+                    .font(.system(size: 14 * scale))
+                    .foregroundStyle(c.secondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(c.caption)
             }
-            .disabled(!enabled)
-            .opacity(enabled ? 1 : 0.55)
-            .accessibilityLabel(label)
-            .accessibilityValue(currentLabel)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.55)
+        .accessibilityLabel(label)
+        .accessibilityValue(currentLabel)
+        .sheet(isPresented: $picking) {
+            VStack(spacing: 0) {
+                HStack {
+                    Button(locale == "en" ? "Cancel" : "取消") { picking = false }
+                        .foregroundStyle(c.secondary)
+                    Spacer()
+                    Button(locale == "en" ? "Done" : "确定") {
+                        if draft != value { onSelect(draft) }
+                        picking = false
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(c.blue)
+                }
+                .font(.system(size: 16 * scale))
+                .padding(.horizontal, 16)
+                .frame(height: 48)
+                Picker("", selection: $draft) {
+                    ForEach(options, id: \.0) { item in
+                        Text(item.1).tag(item.0)
+                    }
+                }
+                .pickerStyle(.wheel)
+                .labelsHidden()
+            }
+            .background(c.surface)
+            .presentationDetents([.height(280)])
+            .presentationDragIndicator(.hidden)
+        }
     }
 }
 
