@@ -1,4 +1,13 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+  type UIEvent,
+} from "react";
 import { ListChecks, Search } from "lucide-react";
 import type { TaskCard } from "../types";
 import { formatDateTime, formatExactDateTime } from "../format";
@@ -7,7 +16,9 @@ import {
   MIN_TASK_SIDEBAR_WIDTH,
   detectTaskSidebarWidth,
   filterTaskCards,
+  nearTaskListBottom,
   saveTaskSidebarWidth,
+  taskListNeedsFill,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
 } from "../lib/taskList";
@@ -22,30 +33,66 @@ const CHAT_PANE_MIN = 280;
 /**
  * Main-agent left rail: every dispatched sub-agent task in this conversation.
  * Clicking a row opens the same TaskPreview the transcript card opens.
+ * Rows come from GET /api/tasks and page on this list's own scroll, not chat history.
  */
 export function TaskSidebar({
   tasks,
+  total,
   selectedId,
   onOpen,
   chrome,
+  hasMore = false,
+  loading = false,
+  loadingOlder = false,
+  onLoadOlder,
 }: {
   tasks: TaskCard[];
+  total?: number;
   selectedId?: number | null;
   onOpen: (taskId: number) => void;
   chrome?: ReactNode;
+  hasMore?: boolean;
+  loading?: boolean;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
 }) {
   const { t, locale } = useLocale();
   const [query, setQuery] = useState("");
   const [width, setWidth] = useState(detectTaskSidebarWidth);
   const [dragging, setDragging] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
   const dragRef = useRef<{ left: number; max: number } | null>(null);
   const latestWidthRef = useRef(width);
+  const count = Math.max(total ?? 0, tasks.length);
   const running = tasks.filter((task) => isRunningTaskStatus(task.status)).length;
   const visible = useMemo(
     () => filterTaskCards(tasks, query, (status) => t(taskStatusKey(status))),
     [tasks, query, t],
   );
+  const searching = query.trim().length > 0;
+  const busy = loading || loadingOlder;
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
+
+  const requestOlder = () => {
+    if (!hasMore || loadingOlderRef.current || !onLoadOlder) return;
+    onLoadOlder();
+  };
+
+  useLayoutEffect(() => {
+    if (!hasMore || loadingOlderRef.current || !onLoadOlder) return;
+    if (searching && visible.length === 0) {
+      onLoadOlder();
+      return;
+    }
+    const node = listRef.current;
+    if (node && taskListNeedsFill(node)) onLoadOlder();
+  }, [tasks, visible.length, searching, hasMore, onLoadOlder]);
+
+  const onListScroll = (event: UIEvent<HTMLUListElement>) => {
+    if (nearTaskListBottom(event.currentTarget)) requestOlder();
+  };
 
   const commitWidth = (next: number) => {
     latestWidthRef.current = next;
@@ -101,6 +148,7 @@ export function TaskSidebar({
       className="task-sidebar"
       id="task-sidebar"
       aria-label={t("tasklist.title")}
+      aria-busy={busy || undefined}
       data-dragging={dragging || undefined}
       style={{ width }}
     >
@@ -111,13 +159,13 @@ export function TaskSidebar({
           <span className="task-sidebar-count">
             {t("tasklist.running", { count: running })}
           </span>
-        ) : tasks.length > 0 ? (
+        ) : count > 0 ? (
           <span className="task-sidebar-count">
-            {t("tasklist.count", { count: tasks.length })}
+            {t("tasklist.count", { count })}
           </span>
         ) : null}
       </header>
-      {tasks.length > 0 ? (
+      {count > 0 || searching ? (
         <label className="task-sidebar-search">
           <Search size={14} strokeWidth={1.8} aria-hidden="true" />
           <input
@@ -131,19 +179,33 @@ export function TaskSidebar({
           />
         </label>
       ) : null}
-      {tasks.length === 0 ? (
+      {loading && tasks.length === 0 ? (
+        <div className="task-sidebar-empty" role="status">
+          {t("tasklist.loading")}
+        </div>
+      ) : tasks.length === 0 ? (
         <div className="task-sidebar-empty">
           <ListChecks size={22} strokeWidth={1.5} aria-hidden="true" />
           <div className="task-sidebar-empty-title">{t("tasklist.empty")}</div>
           <p className="task-sidebar-empty-hint">{t("tasklist.emptyHint")}</p>
         </div>
       ) : visible.length === 0 ? (
-        <div className="task-sidebar-empty">
-          <Search size={22} strokeWidth={1.5} aria-hidden="true" />
-          <div className="task-sidebar-empty-title">{t("tasklist.noMatches")}</div>
+        <div className="task-sidebar-empty" role="status">
+          {hasMore || loadingOlder ? (
+            t("tasklist.loadingOlder")
+          ) : (
+            <>
+              <Search size={22} strokeWidth={1.5} aria-hidden="true" />
+              <div className="task-sidebar-empty-title">{t("tasklist.noMatches")}</div>
+            </>
+          )}
         </div>
       ) : (
-        <ul className="task-sidebar-rows">
+        <ul
+          ref={listRef}
+          className="task-sidebar-rows"
+          onScroll={onListScroll}
+        >
           {visible.map((task) => {
             const label = taskRowTitle(task.taskId, task.task, task.title);
             const selected = task.taskId === selectedId;
@@ -187,6 +249,11 @@ export function TaskSidebar({
               </li>
             );
           })}
+          {loadingOlder ? (
+            <li className="task-sidebar-more" role="status">
+              {t("tasklist.loadingOlder")}
+            </li>
+          ) : null}
         </ul>
       )}
       {chrome ? (

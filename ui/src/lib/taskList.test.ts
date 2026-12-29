@@ -7,7 +7,12 @@ import {
   clampTaskSidebarWidth,
   filterTaskCards,
   latestTaskCards,
+  mergeTaskCards,
+  nearTaskListBottom,
   normalizeTaskSidebarWidth,
+  parseTaskListPayload,
+  patchTaskCard,
+  taskListNeedsFill,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
 } from "./taskList.ts";
@@ -132,6 +137,94 @@ test("task list search matches id, title, worker and status label", () => {
     [5],
   );
   assert.equal(filterTaskCards(tasks, "  ", () => "").length, 2);
+});
+
+function card(
+  taskId: number,
+  status: string,
+  extra: Partial<import("../types.ts").TaskCard> = {},
+): import("../types.ts").TaskCard {
+  return {
+    taskId,
+    subAgentId: 1,
+    subAgentName: "worker",
+    classId: 1,
+    className: "general",
+    task: `task ${taskId}`,
+    status,
+    ...extra,
+  };
+}
+
+test("merge task cards overlays live rows onto a fetched page", () => {
+  const page = [card(8, "completed"), card(3, "running", { createdAt: "2026-12-29T01:00:00.000Z" })];
+  const live = [card(3, "waiting_user"), card(11, "running")];
+  const merged = mergeTaskCards(page, live);
+  assert.deepEqual(
+    merged.map((item) => [item.taskId, item.status, item.createdAt]),
+    [
+      [11, "running", undefined],
+      [8, "completed", undefined],
+      [3, "waiting_user", "2026-12-29T01:00:00.000Z"],
+    ],
+  );
+});
+
+test("patch task card updates a loaded row and ignores unknown ids", () => {
+  const tasks = [card(8, "running"), card(3, "completed")];
+  assert.equal(patchTaskCard(tasks, 8, { status: "completed" })[0].status, "completed");
+  assert.equal(patchTaskCard(tasks, 99, { status: "failed" }), tasks);
+});
+
+test("parse task list payload keeps paging cursors", () => {
+  const page = parseTaskListPayload({
+    tasks: [
+      {
+        taskId: 12,
+        subAgentId: 2,
+        subAgentName: "weather",
+        classId: 1,
+        className: "general",
+        task: "查天气",
+        title: "天气",
+        status: "completed",
+        createdAt: "2026-12-28T02:00:00.000Z",
+      },
+    ],
+    hasMore: true,
+    beforeId: 12,
+    total: 41,
+  });
+  assert.equal(page.tasks[0]?.taskId, 12);
+  assert.equal(page.tasks[0]?.title, "天气");
+  assert.equal(page.hasMore, true);
+  assert.equal(page.beforeId, 12);
+  assert.equal(page.total, 41);
+  assert.deepEqual(parseTaskListPayload(null), {
+    tasks: [],
+    hasMore: false,
+    beforeId: null,
+    total: 0,
+  });
+});
+
+test("task list fill and bottom slack match the sidebar scroller", () => {
+  assert.equal(
+    taskListNeedsFill({ clientHeight: 400, scrollHeight: 200 }),
+    true,
+  );
+  assert.equal(
+    taskListNeedsFill({ clientHeight: 400, scrollHeight: 800 }),
+    false,
+  );
+  assert.equal(
+    nearTaskListBottom({ scrollTop: 320, clientHeight: 400, scrollHeight: 800 }),
+    true,
+  );
+  assert.equal(
+    nearTaskListBottom({ scrollTop: 0, clientHeight: 400, scrollHeight: 800 }),
+    false,
+  );
 });
 
 test("task sidebar width clamps, follows the pointer, and has keyboard steps", () => {

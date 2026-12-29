@@ -38,7 +38,11 @@ import {
   usePresentationPolicy,
 } from "../lib/presentation-context";
 import { taskStatusKey } from "../lib/taskStatus";
-import { applyCompactJob } from "../lib/compactJob";
+import {
+  applyCompactJob,
+  compactCommandError,
+  compactJobErrorMessage,
+} from "../lib/compactJob";
 import {
   createPreviewLoader,
   hintToPayload,
@@ -397,23 +401,8 @@ export function TaskPreview({
       setCatalog(merged);
     };
 
-    const compactionJobError = (job: CompactionJobView): string | undefined => {
-      const translate = tRef.current;
-      switch (job.status) {
-        case "no-history":
-          return translate("composer.compactNoHistory");
-        case "failed":
-          return translate("composer.compactFailed", {
-            message: job.error || "unknown",
-          });
-        case "cancelled":
-          return translate("composer.compactCancelled");
-        case "superseded":
-          return translate("composer.compactSuperseded");
-        default:
-          return undefined;
-      }
-    };
+    const compactionJobError = (job: CompactionJobView): string | undefined =>
+      compactJobErrorMessage(tRef.current, job);
 
     const apply = (event: ChatEvent) => {
       if (cancelled) return;
@@ -1357,12 +1346,7 @@ export function TaskPreview({
         })
         .catch((reason) => {
           const raw = (reason as Error)?.message || String(reason);
-          const message =
-            raw === "no-history"
-              ? tRef.current("composer.compactNoHistory")
-              : raw === "cancelled"
-                ? tRef.current("composer.compactCancelled")
-                : tRef.current("composer.compactFailed", { message: raw });
+          const message = compactCommandError(tRef.current, raw);
           setEntries((previous) => [...previous, compactErrorEntry(message)]);
         });
       return;

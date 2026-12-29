@@ -215,6 +215,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/keys" => Some(POST),
         "/api/workspace-entries"
         | "/api/history"
+        | "/api/tasks"
         | "/api/kb/page"
         | "/api/attachment"
         | "/api/attachment/archive"
@@ -602,6 +603,9 @@ mod tests {
             "GET",
             "/api/workspace-entries?q=C%3A%5CUsers%5Cfoo&limit=20"
         ));
+        assert!(is_allowed_api_request("GET", "/api/tasks"));
+        assert!(is_allowed_api_request("GET", "/api/tasks?beforeId=12"));
+        assert!(!is_allowed_api_request("POST", "/api/tasks"));
         assert!(is_allowed_api_request("GET", "/api/tasks/42/preview"));
         assert!(is_allowed_api_request(
             "GET",

@@ -131,6 +131,7 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/plan-review", post(answer_plan_review))
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
+        .route("/api/tasks", get(task_list))
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/tasks/{id}/message", post(task_message))
         .route("/api/tasks/{id}/mode", post(task_mode))
@@ -436,6 +437,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/plan-review", post(answer_plan_review))
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
+        .route("/api/tasks", get(task_list))
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/tasks/{id}/message", post(task_message))
         .route("/api/tasks/{id}/mode", post(task_mode))
@@ -1561,6 +1563,19 @@ async fn history(State(state): State<HostState>, Query(query): Query<HistoryQuer
         Some(before_seq) => state.service.history_older(before_seq),
         None => state.service.history(),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskListQuery {
+    #[serde(rename = "beforeId")]
+    before_id: Option<i64>,
+}
+
+async fn task_list(
+    State(state): State<HostState>,
+    Query(query): Query<TaskListQuery>,
+) -> Json<Value> {
+    Json(state.service.task_list(query.before_id))
 }
 
 #[derive(Debug, Deserialize)]

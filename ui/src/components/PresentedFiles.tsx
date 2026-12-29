@@ -19,9 +19,9 @@ function cardDescription(description: string | undefined, fallback: string): str
 }
 
 /**
- * The turn-tail file cards for `present`. One file spans the reply column;
- * several form a two-column grid on wide screens. A card opens the existing
- * preview overlay instead of a bespoke viewer.
+ * The turn-tail file cards for `present`. Each file is its own row in the
+ * reply column. A card opens the existing preview overlay instead of a
+ * bespoke viewer.
  */
 function mentionForFile(
   file: PresentedFile,
@@ -56,10 +56,7 @@ export function PresentedFiles({
   return (
     <>
       <div className="presented-files">
-        <div
-          className="presented-files-grid"
-          data-single={files.length === 1 || undefined}
-        >
+        <div className="presented-files-grid">
           {visible.map((file, index) => {
             const name = fileBasename(file.path);
             const meta = cardDescription(

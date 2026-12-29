@@ -1,4 +1,5 @@
-import type { Entry, TaskCard } from "../types";
+import { taskCardFromRecord } from "../history.ts";
+import type { Entry, TaskCard, TaskListPayload } from "../types.ts";
 
 const TASK_SIDEBAR_KEY = "xgrass.taskSidebar";
 const TASK_SIDEBAR_WIDTH_KEY = "xgrass.taskSidebarWidth";
@@ -23,6 +24,86 @@ export function latestTaskCards(entries: Entry[]): TaskCard[] {
     }
   }
   return Array.from(byId.values()).sort((left, right) => right.taskId - left.taskId);
+}
+
+/** Overlay wins on id collision so live events beat a just-fetched page. */
+export function mergeTaskCards(
+  base: TaskCard[],
+  overlay: TaskCard[],
+): TaskCard[] {
+  const byId = new Map<number, TaskCard>();
+  for (const card of base) byId.set(card.taskId, card);
+  for (const card of overlay) {
+    const previous = byId.get(card.taskId);
+    byId.set(
+      card.taskId,
+      previous
+        ? {
+            ...previous,
+            ...card,
+            createdAt: card.createdAt ?? previous.createdAt,
+          }
+        : card,
+    );
+  }
+  return Array.from(byId.values()).sort((left, right) => right.taskId - left.taskId);
+}
+
+/** Patch a loaded row; unknown ids stay unloaded until their page arrives. */
+export function patchTaskCard(
+  tasks: TaskCard[],
+  taskId: number,
+  patch: Partial<TaskCard>,
+): TaskCard[] {
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (task.taskId !== taskId) return task;
+    changed = true;
+    return { ...task, ...patch };
+  });
+  return changed ? next : tasks;
+}
+
+export function parseTaskListPayload(raw: unknown): TaskListPayload {
+  if (!raw || typeof raw !== "object") {
+    return { tasks: [], hasMore: false, beforeId: null, total: 0 };
+  }
+  const record = raw as Record<string, unknown>;
+  const tasks = Array.isArray(record.tasks)
+    ? record.tasks
+        .map(taskCardFromRecord)
+        .filter((card): card is TaskCard => Boolean(card))
+    : [];
+  const beforeId =
+    typeof record.beforeId === "number" && Number.isFinite(record.beforeId)
+      ? record.beforeId
+      : null;
+  const total =
+    typeof record.total === "number" && Number.isFinite(record.total)
+      ? Math.max(0, Math.floor(record.total))
+      : tasks.length;
+  return {
+    tasks,
+    hasMore: record.hasMore === true,
+    beforeId,
+    total,
+  };
+}
+
+/** True when the sidebar list is within `slack` px of its bottom. */
+export function nearTaskListBottom(
+  node: { scrollTop: number; clientHeight: number; scrollHeight: number },
+  slack = 80,
+): boolean {
+  return node.scrollTop + node.clientHeight >= node.scrollHeight - slack;
+}
+
+/** True when the loaded rows do not fill the sidebar viewport. */
+export function taskListNeedsFill(node: {
+  clientHeight: number;
+  scrollHeight: number;
+}): boolean {
+  return node.scrollHeight <= node.clientHeight + 8;
 }
 
 /** Filter sidebar rows by id, title, worker, status, or instruction text. */

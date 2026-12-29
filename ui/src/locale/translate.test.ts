@@ -113,11 +113,21 @@ test("new interface keys reach both dictionaries", () => {
     translate("en", "composer.compactSubmitted"),
     "Background compaction submitted; you can keep chatting.",
   );
+  assert.equal(
+    translate("zh", "composer.compactFailed.notSmaller"),
+    "这次压缩没能腾出空间：生成的摘要并不比原文更短。",
+  );
+  assert.equal(
+    translate("en", "composer.compactFailed"),
+    "Compaction could not finish. Try again later.",
+  );
   assert.equal(translate("zh", "tasklist.showSidebar"), "显示任务列表");
   assert.equal(translate("en", "tasklist.hideSidebar"), "Hide task list");
   assert.equal(translate("zh", "tasklist.empty"), "暂无任务");
   assert.equal(translate("zh", "tasklist.searchPlaceholder"), "搜索任务…");
   assert.equal(translate("en", "tasklist.noMatches"), "No matching tasks");
+  assert.equal(translate("zh", "tasklist.loading"), "正在加载任务…");
+  assert.equal(translate("en", "tasklist.loadingOlder"), "Loading earlier tasks…");
   assert.equal(translate("zh", "tasklist.resizer"), "调整任务列表宽度");
   assert.equal(translate("en", "tasklist.resizer"), "Resize task list");
   assert.equal(translate("zh", "task.status.completed"), "已完成");

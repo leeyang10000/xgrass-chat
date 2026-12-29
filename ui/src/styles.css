@@ -3834,13 +3834,9 @@ button.action-time:hover {
 
 .presented-files-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
-}
-
-.presented-files-grid[data-single="true"] {
-  grid-template-columns: minmax(0, 1fr);
 }
 
 .presented-files .plan-file-card {
@@ -3893,12 +3889,6 @@ button.action-time:hover {
 .presented-files-toggle:hover {
   background: var(--hover);
   color: var(--secondary);
-}
-
-@media (max-width: 720px) {
-  .presented-files-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 /* --------------------------------------------------------- changed files */
@@ -8283,15 +8273,26 @@ html.dark :is(.slash-item-active, .model-option-active) {
 .compact-row {
   display: flex;
   justify-content: center;
+  align-items: center;
+  width: 100%;
   margin: 2px 0;
 }
 
 .compact-row details,
-.compact-row .compact-label {
+.compact-row .compact-label,
+.compact-row .compact-error-text {
   max-width: min(100%, 640px);
-  width: 100%;
+  width: max-content;
+}
+
+.compact-row details,
+.compact-row .compact-label {
   color: var(--tertiary);
   font-size: var(--chat-code-size);
+}
+
+.compact-row details[open] {
+  width: min(100%, 640px);
 }
 
 .compact-row summary,
@@ -9147,6 +9148,17 @@ html.tauri .attachment-preview-overlay {
   padding: 6px;
   overflow-y: auto;
   list-style: none;
+}
+
+.task-sidebar-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 8px;
+  color: var(--caption);
+  font-size: 12px;
+  text-align: center;
 }
 
 .task-sidebar-item {

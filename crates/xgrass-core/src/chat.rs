@@ -58,6 +58,7 @@ use xgrass_sandbox::Sandbox;
 
 use crate::agent_class::{
     ClassPatch, ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
+    TASK_LIST_PAGE,
 };
 use crate::apps::{AppRuntime, WorkerAppInjection};
 use crate::config::Config;
@@ -1893,6 +1894,61 @@ impl ChatService {
         crate::history::overlay_task_statuses(&mut payload, &statuses);
         self.hydrate_report_citations(&mut payload, &store, &cwd);
         payload
+    }
+
+    /// Newest-first task cards for the sidebar. Paging is independent of
+    /// conversation history: `before_id` is the oldest task already loaded.
+    pub fn task_list(&self, before_id: Option<i64>) -> Value {
+        let empty = json!({
+            "tasks": [],
+            "hasMore": false,
+            "beforeId": null,
+            "total": 0,
+        });
+        let page = match self.inner.classes.list_task_page(before_id, TASK_LIST_PAGE) {
+            Ok(page) => page,
+            Err(_) => return empty,
+        };
+        let subs: HashMap<i64, SubAgentRecord> = self
+            .inner
+            .classes
+            .list_sub_agents()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|sub| (sub.id, sub))
+            .collect();
+        let classes: HashMap<i64, ClassRecord> = self
+            .inner
+            .classes
+            .list_classes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|class| (class.id, class))
+            .collect();
+        let tasks: Vec<Value> = page
+            .tasks
+            .iter()
+            .map(|task| {
+                json!({
+                    "taskId": task.id,
+                    "sessionId": task.session_id,
+                    "subAgentId": task.sub_agent_id,
+                    "subAgentName": subs.get(&task.sub_agent_id).map(|sub| sub.name.as_str()).unwrap_or(""),
+                    "classId": task.class_id,
+                    "className": classes.get(&task.class_id).map(|class| class.name.as_str()).unwrap_or(""),
+                    "task": task.task,
+                    "title": task.title,
+                    "status": task.status,
+                    "createdAt": task.created_at,
+                })
+            })
+            .collect();
+        json!({
+            "tasks": tasks,
+            "hasMore": page.has_more,
+            "beforeId": page.before_id,
+            "total": page.total,
+        })
     }
 
     /// DB task status by id. The JSONL task cards keep whatever they showed

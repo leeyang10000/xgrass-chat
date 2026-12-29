@@ -103,6 +103,20 @@ pub struct TaskFilter {
     pub limit: Option<usize>,
 }
 
+/// Newest-first page size for the task sidebar. Independent of history paging.
+pub const TASK_LIST_PAGE: usize = 20;
+
+const TASK_SELECT: &str = "SELECT id, class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at FROM tasks";
+
+/// One sidebar page: newest rows first, plus a cursor for the next fetch.
+#[derive(Debug, Clone)]
+pub struct TaskListPage {
+    pub tasks: Vec<TaskRecord>,
+    pub has_more: bool,
+    pub before_id: Option<i64>,
+    pub total: i64,
+}
+
 /// SQLite-backed store for the four orchestration tables.
 #[derive(Clone)]
 pub struct ClassStore {
@@ -561,9 +575,7 @@ impl ClassStore {
     }
 
     pub fn list_tasks(&self, filter: TaskFilter) -> Result<Vec<TaskRecord>, String> {
-        let mut sql = String::from(
-            "SELECT id, class_id, sub_agent_id, task, title, status, session_id, provider, model, created_at, updated_at FROM tasks WHERE 1 = 1",
-        );
+        let mut sql = format!("{TASK_SELECT} WHERE 1 = 1");
         let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(sub_agent_id) = filter.sub_agent_id {
             values.push(Box::new(sub_agent_id));
@@ -591,6 +603,55 @@ impl ClassStore {
             records.push(row.map_err(|e| format!("read task row: {e}"))?);
         }
         Ok(records)
+    }
+
+    /// Newest tasks first. `before_id` is the oldest id already loaded.
+    pub fn list_task_page(
+        &self,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<TaskListPage, String> {
+        let limit = limit.max(1);
+        let fetch = (limit as i64).saturating_add(1);
+        let conn = self.db.connection();
+        let mut records = Vec::new();
+        if let Some(before) = before_id {
+            let mut statement = conn
+                .prepare(&format!(
+                    "{TASK_SELECT} WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+                ))
+                .map_err(|e| format!("prepare task page: {e}"))?;
+            let rows = statement
+                .query_map(params![before, fetch], task_from_row)
+                .map_err(|e| format!("read task page: {e}"))?;
+            for row in rows {
+                records.push(row.map_err(|e| format!("read task row: {e}"))?);
+            }
+        } else {
+            let mut statement = conn
+                .prepare(&format!("{TASK_SELECT} ORDER BY id DESC LIMIT ?1"))
+                .map_err(|e| format!("prepare task page: {e}"))?;
+            let rows = statement
+                .query_map(params![fetch], task_from_row)
+                .map_err(|e| format!("read task page: {e}"))?;
+            for row in rows {
+                records.push(row.map_err(|e| format!("read task row: {e}"))?);
+            }
+        }
+        let has_more = records.len() > limit;
+        if has_more {
+            records.truncate(limit);
+        }
+        let before_id = records.last().map(|task| task.id);
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .map_err(|e| format!("count tasks: {e}"))?;
+        Ok(TaskListPage {
+            tasks: records,
+            has_more,
+            before_id,
+            total,
+        })
     }
 
     pub fn latest_task_for_sub_agent(
@@ -831,6 +892,53 @@ mod tests {
             .unwrap();
         assert_eq!(titled.title, "修改贪吃蛇");
         assert_eq!(store.get_task(titled.id).unwrap().title, "修改贪吃蛇");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_page_is_newest_first_and_cursors_older_rows() {
+        let (store, dir) = store();
+        let class = store
+            .create_class("worker", "", "", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let instance = store.create_sub_agent(class.id, "agent-1").unwrap();
+        let mut ids = Vec::new();
+        for index in 1..=5 {
+            let task = store
+                .create_task(class.id, instance.id, &format!("task {index}"), None)
+                .unwrap();
+            ids.push(task.id);
+        }
+        let first = store.list_task_page(None, 2).unwrap();
+        assert_eq!(
+            first.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![ids[4], ids[3]]
+        );
+        assert!(first.has_more);
+        assert_eq!(first.before_id, Some(ids[3]));
+        assert_eq!(first.total, 5);
+
+        let second = store.list_task_page(first.before_id, 2).unwrap();
+        assert_eq!(
+            second.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![ids[2], ids[1]]
+        );
+        assert!(second.has_more);
+        assert_eq!(second.before_id, Some(ids[1]));
+
+        let last = store.list_task_page(second.before_id, 2).unwrap();
+        assert_eq!(
+            last.tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
+            vec![ids[0]]
+        );
+        assert!(!last.has_more);
+        assert_eq!(last.before_id, Some(ids[0]));
+        assert_eq!(last.total, 5);
+
+        let empty = store.list_task_page(last.before_id, 2).unwrap();
+        assert!(empty.tasks.is_empty());
+        assert!(!empty.has_more);
+        assert_eq!(empty.before_id, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

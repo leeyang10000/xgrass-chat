@@ -67,6 +67,7 @@ import type {
   SessionStats,
   SettingsView,
   SkillInfo,
+  TaskCard,
   UserEntry,
   WorkspaceMention,
 } from "./types";
@@ -85,7 +86,12 @@ import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
 import { detectLocale } from "./locale/translate";
 import { useLocale } from "./lib/locale";
-import { detectTaskSidebarOpen, latestTaskCards, saveTaskSidebarOpen } from "./lib/taskList";
+import {
+  detectTaskSidebarOpen,
+  mergeTaskCards,
+  patchTaskCard,
+  saveTaskSidebarOpen,
+} from "./lib/taskList";
 import { takeScreenshotCrop } from "./lib/screenshot";
 import {
   DEFAULT_COLLAPSE_TIMING,
@@ -102,7 +108,11 @@ import type {
   TranscriptViewMode,
 } from "./lib/presentation";
 import { TranscriptPreferencesProvider } from "./lib/presentation-context";
-import { applyCompactJob } from "./lib/compactJob";
+import {
+  applyCompactJob,
+  compactCommandError,
+  compactJobErrorMessage,
+} from "./lib/compactJob";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { TaskSidebar } from "./components/TaskSidebar";
 import { TurnRail } from "./components/TurnRail";
@@ -384,7 +394,11 @@ export default function App() {
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
   const [quotes, setQuotes] = useState<string[]>([]);
   const [queue, setQueue] = useState<QueuedMessage[]>([]);
-  const sessionTasks = useMemo(() => latestTaskCards(entries), [entries]);
+  const [sidebarTasks, setSidebarTasks] = useState<TaskCard[]>([]);
+  const [sidebarTotal, setSidebarTotal] = useState(0);
+  const [sidebarHasMore, setSidebarHasMore] = useState(false);
+  const [sidebarLoading, setSidebarLoading] = useState(false);
+  const [sidebarLoadingOlder, setSidebarLoadingOlder] = useState(false);
   const [taskSidebarOpen, setTaskSidebarOpen] = useState(detectTaskSidebarOpen);
   const [running, setRunning] = useState(false);
   const [historyState, setHistoryState] = useState<PageResourceState>(
@@ -503,6 +517,11 @@ export default function App() {
   // First extra page is fetched right after boot, not when the user nears the top.
   const olderWarmedRef = useRef(false);
   const olderAbortRef = useRef<AbortController | null>(null);
+  const sidebarBeforeIdRef = useRef<number | null>(null);
+  const sidebarHasMoreRef = useRef(false);
+  const sidebarOlderLoadingRef = useRef(false);
+  const sidebarAbortRef = useRef<AbortController | null>(null);
+  const sidebarOlderAbortRef = useRef<AbortController | null>(null);
   const scrollAdjustRef = useRef<{ height: number; top: number } | null>(null);
   const handleEventRef = useRef<(event: ChatEvent) => void>(() => {});
   const composerMetaAbortRef = useRef<AbortController | null>(null);
@@ -1391,22 +1410,7 @@ export default function App() {
   }, [commitQueue, pinFollow, running, scheduleTranscriptFollow]);
 
   const compactionJobError = useCallback(
-    (job: CompactionJobView): string | undefined => {
-      switch (job.status) {
-        case "no-history":
-          return t("composer.compactNoHistory");
-        case "failed":
-          return t("composer.compactFailed", {
-            message: job.error || "unknown",
-          });
-        case "cancelled":
-          return t("composer.compactCancelled");
-        case "superseded":
-          return t("composer.compactSuperseded");
-        default:
-          return undefined;
-      }
-    },
+    (job: CompactionJobView): string | undefined => compactJobErrorMessage(t, job),
     [t],
   );
 
@@ -1695,18 +1699,22 @@ export default function App() {
               typeof agent.capabilityApp === "string"
                 ? agent.capabilityApp
                 : undefined;
-            setEntries((previous) =>
-              updateTaskCardEntry(previous, taskId, {
-                status: waiting ? "waiting_user" : status,
-                ...(capability
-                  ? {
-                      capability,
-                      capabilityActive: agent.capabilityActive === true,
-                      ...(capabilityApp ? { capabilityApp } : {}),
-                    }
+            const patch: Partial<TaskCard> = {
+              ...(waiting
+                ? { status: "waiting_user" }
+                : status
+                  ? { status }
                   : {}),
-              }),
+            };
+            if (capability) {
+              patch.capability = capability;
+              patch.capabilityActive = agent.capabilityActive === true;
+              if (capabilityApp) patch.capabilityApp = capabilityApp;
+            }
+            setEntries((previous) =>
+              updateTaskCardEntry(previous, taskId, patch),
             );
+            setSidebarTasks((previous) => patchTaskCard(previous, taskId, patch));
           }
           setEntries((previous) =>
             updateSubagentEntry(previous, agent, applySubagent),
@@ -1731,6 +1739,9 @@ export default function App() {
             setEntries((previous) =>
               updateTaskCardEntry(previous, taskId, { status }),
             );
+            setSidebarTasks((previous) =>
+              patchTaskCard(previous, taskId, { status }),
+            );
           }
           setEntries((previous) =>
             updateSubagentEntry(previous, agent, settleSubagent),
@@ -1746,6 +1757,9 @@ export default function App() {
           if (taskId !== undefined) {
             setEntries((previous) =>
               updateTaskCardEntry(previous, taskId, { status: "completed" }),
+            );
+            setSidebarTasks((previous) =>
+              patchTaskCard(previous, taskId, { status: "completed" }),
             );
           }
           break;
@@ -1770,6 +1784,9 @@ export default function App() {
               changes,
               summary: event.summary,
             }),
+          );
+          setSidebarTasks((previous) =>
+            patchTaskCard(previous, event.task_id, { status }),
           );
           break;
         }
@@ -1886,6 +1903,9 @@ export default function App() {
               false,
             ),
           );
+          if (taskCards.length > 0) {
+            setSidebarTasks((previous) => mergeTaskCards(previous, taskCards));
+          }
           break;
         }
 
@@ -2205,11 +2225,27 @@ export default function App() {
     olderWarmedRef.current = false;
     setHasOlder(false);
     setLoadingOlder(false);
+    sidebarAbortRef.current?.abort();
+    sidebarAbortRef.current = null;
+    sidebarOlderAbortRef.current?.abort();
+    sidebarOlderAbortRef.current = null;
+    sidebarHasMoreRef.current = false;
+    sidebarBeforeIdRef.current = null;
+    sidebarOlderLoadingRef.current = false;
+    setSidebarTasks([]);
+    setSidebarTotal(0);
+    setSidebarHasMore(false);
+    setSidebarLoading(false);
+    setSidebarLoadingOlder(false);
     return () => {
       olderAbortRef.current?.abort();
       olderAbortRef.current = null;
       composerMetaAbortRef.current?.abort();
       composerMetaAbortRef.current = null;
+      sidebarAbortRef.current?.abort();
+      sidebarAbortRef.current = null;
+      sidebarOlderAbortRef.current?.abort();
+      sidebarOlderAbortRef.current = null;
     };
   }, [commitQueue, generation]);
 
@@ -2231,6 +2267,41 @@ export default function App() {
     if (!connectionReady) return;
     void loadComposerMeta();
   }, [loadComposerMeta, connectionReady, generation]);
+
+  useEffect(() => {
+    if (!connectionReady) return;
+    const currentGeneration = transport.getConnectionGeneration();
+    sidebarAbortRef.current?.abort();
+    const requestController = new AbortController();
+    sidebarAbortRef.current = requestController;
+    setSidebarLoading(true);
+    const alive = () =>
+      !requestController.signal.aborted &&
+      transport.getConnectionGeneration() === currentGeneration;
+    void transport
+      .taskList(null, { signal: requestController.signal })
+      .then((page) => {
+        if (!alive()) return;
+        setSidebarTasks((previous) => mergeTaskCards(page.tasks, previous));
+        setSidebarTotal(page.total);
+        sidebarHasMoreRef.current = page.hasMore;
+        sidebarBeforeIdRef.current = page.beforeId;
+        setSidebarHasMore(page.hasMore);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (sidebarAbortRef.current === requestController) {
+          sidebarAbortRef.current = null;
+          setSidebarLoading(false);
+        }
+      });
+    return () => {
+      requestController.abort();
+      if (sidebarAbortRef.current === requestController) {
+        sidebarAbortRef.current = null;
+      }
+    };
+  }, [connectionReady, generation]);
 
   useEffect(() => {
     if (!running) return;
@@ -2473,12 +2544,7 @@ export default function App() {
         })
         .catch((error) => {
           const raw = (error as Error).message || String(error);
-          const message =
-            raw === "no-history"
-              ? t("composer.compactNoHistory")
-              : raw === "cancelled"
-                ? t("composer.compactCancelled")
-                : t("composer.compactFailed", { message: raw });
+          const message = compactCommandError(t, raw);
           controller.noteTranscriptMutation();
           setEntries((previous) => [...previous, compactErrorEntry(message)]);
         });
@@ -2695,6 +2761,40 @@ export default function App() {
       }
     }
   }, [controller, schedules]);
+
+  const loadOlderTasks = useCallback(async () => {
+    if (!sidebarHasMoreRef.current || sidebarOlderLoadingRef.current) return;
+    const before = sidebarBeforeIdRef.current;
+    if (before == null) return;
+    const currentGeneration = transport.getConnectionGeneration();
+    sidebarOlderLoadingRef.current = true;
+    setSidebarLoadingOlder(true);
+    sidebarOlderAbortRef.current?.abort();
+    const requestController = new AbortController();
+    sidebarOlderAbortRef.current = requestController;
+    const alive = () =>
+      !requestController.signal.aborted &&
+      transport.getConnectionGeneration() === currentGeneration;
+    try {
+      const page = await transport.taskList(before, {
+        signal: requestController.signal,
+      });
+      if (!alive()) return;
+      setSidebarTasks((previous) => mergeTaskCards(page.tasks, previous));
+      setSidebarTotal(page.total);
+      sidebarHasMoreRef.current = page.hasMore;
+      sidebarBeforeIdRef.current = page.beforeId;
+      setSidebarHasMore(page.hasMore);
+    } catch {
+      // Leave the cursor so scrolling to the bottom retries.
+    } finally {
+      if (sidebarOlderAbortRef.current === requestController) {
+        sidebarOlderAbortRef.current = null;
+        sidebarOlderLoadingRef.current = false;
+        setSidebarLoadingOlder(false);
+      }
+    }
+  }, []);
 
   useLayoutEffect(() => {
     const node = transcriptRef.current;
@@ -2930,10 +3030,15 @@ export default function App() {
       >
         {taskSidebarOpen ? (
           <TaskSidebar
-            tasks={sessionTasks}
+            tasks={sidebarTasks}
+            total={sidebarTotal}
             selectedId={taskPreviewId}
             onOpen={setTaskPreviewId}
             chrome={chromeActions}
+            hasMore={sidebarHasMore}
+            loading={sidebarLoading}
+            loadingOlder={sidebarLoadingOlder}
+            onLoadOlder={loadOlderTasks}
           />
         ) : null}
         <div className="chat-pane">
@@ -3003,7 +3108,7 @@ export default function App() {
                 history={history}
                 onOpenApp={openApp}
                 apps={appPlatform.apps}
-                sessionTasks={sessionTasks}
+                sessionTasks={sidebarTasks}
                 // Settled turns ignore the clock, so the memoized view and its
                 // Markdown skip the once-per-second timer re-render entirely.
                 now={live ? now : 0}

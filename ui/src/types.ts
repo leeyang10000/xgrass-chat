@@ -1093,6 +1093,14 @@ export interface TaskCard {
   createdAt?: string | number;
 }
 
+/** One newest-first page of dispatched tasks for the sidebar. */
+export interface TaskListPayload {
+  tasks: TaskCard[];
+  hasMore: boolean;
+  beforeId: number | null;
+  total: number;
+}
+
 /**
  * One completed worker report shown as its own completion card. It carries the
  * dispatch card fields (so `打开` can reuse TaskPreview) plus the worker's

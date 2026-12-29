@@ -12,6 +12,7 @@ import type {
   EnvStatus,
   HistoryPayload,
   KbPage,
+  TaskListPayload,
   McpServerInput,
   Meta,
   PlanModeState,
@@ -56,6 +57,7 @@ import {
   type SseStatus,
   type SubscribeSseOptions,
 } from "./harnessClient.ts";
+import { parseTaskListPayload } from "./lib/taskList";
 import {
   diagRequest,
   jsonTopType,
@@ -1039,6 +1041,22 @@ export const transport = {
         signal: options.signal,
       }),
       { requireSchedules: false },
+    );
+  },
+
+  /** Newest-first task cards for the sidebar; independent of history paging. */
+  async taskList(
+    beforeId?: number | null,
+    options: TransportRequestOptions = {},
+  ): Promise<TaskListPayload> {
+    const query =
+      beforeId != null && Number.isFinite(beforeId)
+        ? `?beforeId=${encodeURIComponent(String(beforeId))}`
+        : "";
+    return parseTaskListPayload(
+      await requestJson<unknown>(`/api/tasks${query}`, {
+        signal: options.signal,
+      }),
     );
   },
 

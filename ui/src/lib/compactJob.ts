@@ -1,4 +1,66 @@
 import type { CompactEntry, CompactionJobView, Entry } from "../types";
+import type { Translator } from "../locale/translate";
+
+const CODE_HEAD = /^[A-Z][A-Z0-9_]*$/;
+
+/** Machine code at the start of a job error (`CODE` or `CODE: detail`). */
+export function compactFailureCode(raw: string | null | undefined): string {
+  const head = (raw ?? "").trim().split(":")[0]?.trim() ?? "";
+  return CODE_HEAD.test(head) ? head : "";
+}
+
+/** User-facing copy for a failed compaction; never the raw harness code. */
+export function compactFailureMessage(
+  t: Translator,
+  raw: string | null | undefined,
+): string {
+  switch (compactFailureCode(raw)) {
+    case "COMPACTION_NOT_SMALLER":
+      return t("composer.compactFailed.notSmaller");
+    case "COMPACTION_EMPTY_RANGE":
+      return t("composer.compactFailed.emptyRange");
+    case "COMPACTION_UNBALANCED":
+      return t("composer.compactFailed.unbalanced");
+    case "COMPACTION_MAX_TOKENS":
+      return t("composer.compactFailed.maxTokens");
+    case "COMPACTION_EMPTY_SUMMARY":
+      return t("composer.compactFailed.emptySummary");
+    case "COMPACTION_SERIALIZE":
+    case "COMPACTION_SESSION_IO":
+      return t("composer.compactFailed.writeFailed");
+    case "COMPACTION_STALE":
+      return t("composer.compactSuperseded");
+    default:
+      return t("composer.compactFailed");
+  }
+}
+
+/** Transcript error for one job status, if that status should show a row. */
+export function compactJobErrorMessage(
+  t: Translator,
+  job: Pick<CompactionJobView, "status" | "error">,
+): string | undefined {
+  switch (job.status) {
+    case "no-history":
+      return t("composer.compactNoHistory");
+    case "cancelled":
+      return t("composer.compactCancelled");
+    case "superseded":
+      return t("composer.compactSuperseded");
+    case "failed":
+      return compactFailureMessage(t, job.error);
+    default:
+      return undefined;
+  }
+}
+
+/** `/compact` transport rejection, including harness codes in the message. */
+export function compactCommandError(t: Translator, raw: string): string {
+  const text = raw.trim();
+  if (text === "no-history") return t("composer.compactNoHistory");
+  if (text === "cancelled") return t("composer.compactCancelled");
+  return compactFailureMessage(t, text);
+}
 
 function jobSummary(job: CompactionJobView): string {
   return typeof job.summary === "string" ? job.summary.trim() : "";

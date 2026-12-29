@@ -193,7 +193,7 @@ function parseTaskCreatedAt(raw: unknown): string | number | undefined {
   return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
 }
 
-function taskCardFromRecord(raw: unknown): TaskCard | undefined {
+export function taskCardFromRecord(raw: unknown): TaskCard | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as Record<string, unknown>;
   if (typeof record.taskId !== "number" || typeof record.subAgentId !== "number") {

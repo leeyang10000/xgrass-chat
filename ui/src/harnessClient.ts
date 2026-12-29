@@ -789,6 +789,7 @@ function chatApiCategory(path: string): string {
   const clean = path.split("?")[0];
   if (clean === "/api/meta") return "chat_meta";
   if (clean === "/api/history") return "chat_history";
+  if (clean === "/api/tasks") return "chat_tasks";
   if (clean === "/api/apps") return "chat_apps";
   return "node_other";
 }
