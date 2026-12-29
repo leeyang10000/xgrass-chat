@@ -2,6 +2,14 @@ package com.xgrass.chat.data
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.xgrass.chat.domain.DEFAULT_COLLAPSE_TIMING
+import com.xgrass.chat.domain.DEFAULT_FOLDED_REPLIES
+import com.xgrass.chat.domain.DEFAULT_TRANSCRIPT_VIEW
+import com.xgrass.chat.domain.PresentationPolicy
+import com.xgrass.chat.domain.normalizeCollapseTiming
+import com.xgrass.chat.domain.normalizeFoldedReplies
+import com.xgrass.chat.domain.normalizeTranscriptView
+import com.xgrass.chat.domain.presentationPolicyFor
 import java.util.Base64
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,13 +21,32 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
     /** Latest node `codeBlockCollapsed` seen from /api/settings or /api/appearance. */
     val codeBlockCollapsed: StateFlow<Boolean> = _codeBlockCollapsed
 
+    private val _presentationPolicy = MutableStateFlow(presentationPolicyFor())
+    val presentationPolicy: StateFlow<PresentationPolicy> = _presentationPolicy
+
+    private var transcriptView = DEFAULT_TRANSCRIPT_VIEW
+    private var collapseTiming = DEFAULT_COLLAPSE_TIMING
+    private var foldedReplies = DEFAULT_FOLDED_REPLIES
+
+    private fun publishPolicy() {
+        _presentationPolicy.value = presentationPolicyFor(transcriptView, collapseTiming, foldedReplies)
+    }
+
     private fun adoptSettings(settings: JsonObject) {
         _codeBlockCollapsed.value = settings.bool("codeBlockCollapsed", true)
+        transcriptView = normalizeTranscriptView(settings.str("transcriptView").ifBlank { DEFAULT_TRANSCRIPT_VIEW })
+        collapseTiming = normalizeCollapseTiming(settings.str("collapseTiming").ifBlank { DEFAULT_COLLAPSE_TIMING })
+        foldedReplies = normalizeFoldedReplies(settings.str("foldedReplies").ifBlank { DEFAULT_FOLDED_REPLIES })
+        publishPolicy()
     }
 
     /** Drop node-scoped cached settings when the active session changes. */
     fun onSessionReset() {
         _codeBlockCollapsed.value = true
+        transcriptView = DEFAULT_TRANSCRIPT_VIEW
+        collapseTiming = DEFAULT_COLLAPSE_TIMING
+        foldedReplies = DEFAULT_FOLDED_REPLIES
+        publishPolicy()
     }
 
     private suspend fun <T> call(block: suspend (NodeSession, HarnessApi) -> T): T {
@@ -86,6 +113,10 @@ class SettingsRepository(private val nodeManager: NodeSessionManager) {
         api.postJson("/api/appearance", body) ?: throw HarnessError("外观响应为空")
     }.also { response ->
         _codeBlockCollapsed.value = response.bool("codeBlockCollapsed", _codeBlockCollapsed.value)
+        if (response.has("transcriptView")) transcriptView = normalizeTranscriptView(response.str("transcriptView"))
+        if (response.has("collapseTiming")) collapseTiming = normalizeCollapseTiming(response.str("collapseTiming"))
+        if (response.has("foldedReplies")) foldedReplies = normalizeFoldedReplies(response.str("foldedReplies"))
+        publishPolicy()
     }
 
     suspend fun applySettings(body: JsonObject): JsonObject = call { _, api ->

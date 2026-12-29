@@ -7,10 +7,14 @@ import Combine
 final class SettingsRepository: ObservableObject {
     private let nodeManager: NodeSessionManager
     private(set) var codeBlockCollapsed = true
+    @Published private(set) var presentationPolicy = PresentationPolicy.default
 
     init(nodeManager: NodeSessionManager) { self.nodeManager = nodeManager }
 
-    func onSessionReset() { codeBlockCollapsed = true }
+    func onSessionReset() {
+        codeBlockCollapsed = true
+        presentationPolicy = Presentation.policy()
+    }
 
     private func call<T>(_ block: (NodeSession) async throws -> T) async throws -> T {
         guard let session = nodeManager.current else {
@@ -33,7 +37,7 @@ final class SettingsRepository: ObservableObject {
 
     func getSettings() async throws -> JSONValue {
         let value = try await call { try await $0.api.getJSON("/api/settings") ?? .object([:]) }
-        codeBlockCollapsed = value.bool("codeBlockCollapsed", true)
+        adoptAppearance(value, replaceMissing: true)
         return value
     }
 
@@ -106,8 +110,24 @@ final class SettingsRepository: ObservableObject {
             }
             return value
         }
-        codeBlockCollapsed = value.bool("codeBlockCollapsed", codeBlockCollapsed)
+        adoptAppearance(value, replaceMissing: false)
         return value
+    }
+
+    private func adoptAppearance(_ value: JSONValue, replaceMissing: Bool) {
+        if replaceMissing || value.has("codeBlockCollapsed") {
+            codeBlockCollapsed = value.bool("codeBlockCollapsed", replaceMissing ? true : codeBlockCollapsed)
+        }
+        let mode = replaceMissing || value.has("transcriptView")
+            ? Presentation.normalizeTranscriptView(value.str("transcriptView"))
+            : presentationPolicy.mode
+        let timing = replaceMissing || value.has("collapseTiming")
+            ? Presentation.normalizeCollapseTiming(value.str("collapseTiming"))
+            : presentationPolicy.collapseTiming
+        let replies = replaceMissing || value.has("foldedReplies")
+            ? Presentation.normalizeFoldedReplies(value.str("foldedReplies"))
+            : presentationPolicy.foldedReplies
+        presentationPolicy = Presentation.policy(mode: mode, collapseTiming: timing, foldedReplies: replies)
     }
 
     func applySettings(_ body: JSONValue) async throws -> JSONValue {

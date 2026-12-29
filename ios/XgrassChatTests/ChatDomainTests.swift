@@ -30,6 +30,7 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertTrue(state.hasMore)
         guard case .assistant(let a) = state.entries[1] else { return XCTFail("missing assistant") }
         XCTAssertEqual(a.text, "part1\npart2")
+        XCTAssertEqual(a.replyParts, ["part1", "part2"])
         XCTAssertEqual(TurnMetrics.totalTokens(a.metrics ?? AssistantMetrics()), 27)
         XCTAssertFalse(a.live)
         XCTAssertTrue(a.finalized)
@@ -783,6 +784,17 @@ final class UiMetricsAndThemeTests: XCTestCase {
             ProcessPresentation.counts(thinking: "ok", tools: [image]),
             "+ 1 次思考，1 次读取"
         )
+        let compact = Presentation.policy(mode: "compact")
+        XCTAssertTrue(compact.foldCompletedTurns)
+        XCTAssertFalse(compact.settledReasoningPreview)
+        XCTAssertFalse(Presentation.defaultProcessExpanded(compact, live: false, isLatest: true))
+        XCTAssertTrue(Presentation.defaultProcessExpanded(compact, live: true, isLatest: true))
+        let nextInput = Presentation.policy(mode: "standard", collapseTiming: "next-input")
+        XCTAssertTrue(Presentation.defaultProcessExpanded(nextInput, live: false, isLatest: true))
+        let folded = AssistantEntry(id: "a", timestamp: 1, text: "draft\nfinal", replyParts: ["draft", "final"])
+        let finalOnly = Presentation.policy(mode: "compact", foldedReplies: "final")
+        XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: false), "final")
+        XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: true), "draft\nfinal")
     }
 
     func testSixPalettesResolveDesktopTokensAndKeepPrimary() throws {

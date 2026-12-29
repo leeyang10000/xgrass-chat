@@ -91,6 +91,7 @@ import androidx.compose.ui.unit.sp
 import com.xgrass.chat.data.AppearanceDefaults
 import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.data.PaletteId
+import com.xgrass.chat.domain.presentationPolicyFor
 
 /**
  * Semantic color tokens resolved from the Web `styles.css` cascade for all
@@ -292,6 +293,7 @@ fun buildColors(dark: Boolean, palette: PaletteId): XColors {
 
 val LocalXColors = staticCompositionLocalOf { buildColors(false, PaletteId.Neutral) }
 val LocalAppLocale = staticCompositionLocalOf { "zh" }
+val LocalPresentationPolicy = staticCompositionLocalOf { presentationPolicyFor() }
 /** Chrome font scale: host font size (12–20, default 13) / 13. */
 val LocalXFontScale = staticCompositionLocalOf { 1f }
 /** Transcript font scale: chat font size / [UiMetrics.chatTextSize] (Doubao-like 16). */

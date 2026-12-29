@@ -102,6 +102,26 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun transcriptPresentationTracksNodeSettingsAndAppearancePatches() = runBlocking {
+        server.enqueue(json("""{"transcriptView":"compact","collapseTiming":"next-input","foldedReplies":"final"}"""))
+        server.enqueue(json("""{"busySend":"now"}"""))
+        server.enqueue(json("""{"transcriptView":"verbose"}"""))
+        val repo = connect()
+        assertEquals("detailed", repo.presentationPolicy.value.mode)
+        repo.getSettings()
+        assertEquals("compact", repo.presentationPolicy.value.mode)
+        assertEquals("next-input", repo.presentationPolicy.value.collapseTiming)
+        assertEquals("final", repo.presentationPolicy.value.foldedReplies)
+        repo.applyAppearance(Json.obj("busySend" to "now"))
+        assertEquals("compact", repo.presentationPolicy.value.mode)
+        repo.applyAppearance(Json.obj("transcriptView" to "verbose"))
+        assertEquals("verbose", repo.presentationPolicy.value.mode)
+        assertFalse(repo.presentationPolicy.value.foldCompletedTurns)
+        repo.onSessionReset()
+        assertEquals("detailed", repo.presentationPolicy.value.mode)
+    }
+
+    @Test
     fun codeBlockCollapsedDefaultsTrueAndTracksNodeSettings() {
         server.enqueue(json("""{}"""))
         server.enqueue(json("""{"codeBlockCollapsed":false}"""))

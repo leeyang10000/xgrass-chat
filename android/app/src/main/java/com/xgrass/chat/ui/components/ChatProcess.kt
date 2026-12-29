@@ -54,6 +54,7 @@ import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ProcessCountBuckets
 import com.xgrass.chat.domain.ToolUi
+import com.xgrass.chat.ui.LocalPresentationPolicy
 import com.xgrass.chat.domain.formatProcessDuration
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXChatFontScale
@@ -180,7 +181,8 @@ internal fun thinkingPreview(text: String, running: Boolean): String =
 internal fun ChatProcess(
     entry: AssistantEntry,
     todos: List<TodoItem> = emptyList(),
-    autoExpandProcess: Boolean = true,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     onRevealProcess: (() -> Unit)? = null,
     pendingContent: @Composable () -> Unit = {},
 ) {
@@ -188,12 +190,7 @@ internal fun ChatProcess(
     val scale = chatFontScale()
     val locale = LocalAppLocale.current
     val en = locale == "en"
-    var expanded by rememberSaveable(entry.id) { mutableStateOf(autoExpandProcess && entry.live) }
-    var wasLive by rememberSaveable(entry.id) { mutableStateOf(entry.live) }
-    LaunchedEffect(entry.live) {
-        if (autoExpandProcess && entry.live && !wasLive) expanded = true
-        wasLive = entry.live
-    }
+    val policy = LocalPresentationPolicy.current
     val pending = entry.processSeqs.isNotEmpty() && onRevealProcess != null
     LaunchedEffect(entry.id, expanded, pending) {
         if (expanded && pending) onRevealProcess?.invoke()
@@ -210,7 +207,7 @@ internal fun ChatProcess(
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.heightIn(min = 32.dp)
-                .then(if (canExpand) Modifier.clickable(role = Role.Button, onClickLabel = action) { expanded = !expanded } else Modifier),
+                .then(if (canExpand) Modifier.clickable(role = Role.Button, onClickLabel = action, onClick = onToggle) else Modifier),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -243,7 +240,10 @@ internal fun ChatProcess(
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 if (entry.thinking.isNotBlank()) {
                     val title = if (entry.thinkingRunning) (if (en) "Thinking" else "思考中") else (if (en) "Thought" else "思考完成")
-                    ProcessStep(Icons.Outlined.Psychology, title, thinkingPreview(entry.thinking, entry.thinkingRunning), entry.thinkingRunning) {
+                    val preview = if (entry.thinkingRunning || policy.settledReasoningPreview) {
+                        thinkingPreview(entry.thinking, entry.thinkingRunning)
+                    } else ""
+                    ProcessStep(Icons.Outlined.Psychology, title, preview, entry.thinkingRunning, defaultOpen = policy.programCallsOpen) {
                         ChatMarkdownText(entry.thinking, "${entry.id}#thinking", compact = true)
                     }
                 }
@@ -260,12 +260,16 @@ internal fun ProcessToolRow(tool: ToolUi) {
     val c = LocalXColors.current
     val scale = chatFontScale()
     val en = LocalAppLocale.current == "en"
+    val policy = LocalPresentationPolicy.current
     val title = processToolTitle(tool, en)
-    val summary = processToolSummary(tool)
+    val summary = if (!tool.running || policy.liveProcessDetail) {
+        processToolSummary(tool).takeUnless { title.endsWith(it) }.orEmpty()
+    } else ""
     val hasArgs = tool.args.size() > 0
     ProcessStep(
-        toolIcon(tool.name), title, summary.takeUnless { title.endsWith(it) }.orEmpty(), tool.running,
+        toolIcon(tool.name), title, summary, tool.running,
         isError = tool.isError, expandable = hasArgs || tool.content.isNotBlank() || tool.todos.isNotEmpty(),
+        defaultOpen = policy.programCallsOpen,
     ) {
         Column(
             Modifier.fillMaxWidth().background(c.codeBg, RoundedCornerShape(UiRadius.sm))
@@ -297,13 +301,14 @@ private fun ProcessStep(
     running: Boolean,
     isError: Boolean = false,
     expandable: Boolean = true,
+    defaultOpen: Boolean = false,
     detail: @Composable () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val style = XType.base(13f * chatFontScale(), 1.4f)
     val tint = when { isError -> c.red; running -> c.secondary; else -> c.tertiary }
-    var open by rememberSaveable { mutableStateOf(false) }
+    var open by rememberSaveable { mutableStateOf(defaultOpen) }
     val state = if (open) (if (en) "Expanded" else "已展开") else (if (en) "Collapsed" else "已折叠")
     Row(
         Modifier.fillMaxWidth().heightIn(min = 28.dp).then(

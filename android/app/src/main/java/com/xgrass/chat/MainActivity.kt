@@ -36,6 +36,7 @@ import com.xgrass.chat.data.AppViewerState
 import com.xgrass.chat.ui.ChatScreen
 import com.xgrass.chat.ui.ConnectionScreen
 import com.xgrass.chat.ui.LocalOpenPreview
+import com.xgrass.chat.ui.LocalPresentationPolicy
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.PreviewScreen
@@ -196,9 +197,11 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 
     XgrassTheme(appearance) {
         val c = LocalXColors.current
+        val presentationPolicy by container.settingsRepository.presentationPolicy.collectAsState()
         KeyboardBackPolicy()
         CompositionLocalProvider(
             LocalOpenPreview provides openPreview,
+            LocalPresentationPolicy provides presentationPolicy,
             LocalAppLogoLoader provides container.appLogoLoader,
             LocalAppLogoRevs provides logoRevs,
         ) {

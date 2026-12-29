@@ -120,6 +120,7 @@ struct ChatTimelineView: View {
     @Environment(\.xLocale) private var locale
     private let bottomId = "xgrass-timeline-bottom"
     private var turnFooters: [String: TurnFooterTarget] { TurnActions.deriveTurnFooters(state.entries) }
+    private var latestAssistantId: String? { state.entries.last(where: { $0.assistant != nil })?.id }
     private var lastToolFingerprint: Int {
         guard let tools = state.entries.last?.assistant?.tools else { return 0 }
         var hasher = Hasher()
@@ -419,14 +420,13 @@ struct ChatTimelineView: View {
             case .assistant(let assistant):
                 AssistantRow(assistant: assistant,
                              footer: turnFooters[assistant.id],
-                             isLastEntry: index == state.entries.count - 1,
+                             isLatest: assistant.id == latestAssistantId,
                              codeCollapsed: codeCollapsed,
                              onOpenTask: onOpenTask,
                              onOpenPreview: onOpenPreview,
                              onPreviewFence: onPreviewFence,
                              onQuote: onQuote,
                              onUsage: { usageMetrics = UsageBox(metrics: $0, durationMs: $1) },
-                             autoExpandProcess: true,
                              loadingProcess: loadingProcess,
                              processErrors: processErrors,
                              onRevealProcess: { onRevealProcess?(assistant) },
@@ -574,14 +574,13 @@ private struct UsageBox: Identifiable {
 struct AssistantRow: View {
     let assistant: AssistantEntry
     let footer: TurnFooterTarget?
-    let isLastEntry: Bool
+    let isLatest: Bool
     let codeCollapsed: Bool
     var onOpenTask: (Int) -> Void
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
     var onUsage: (AssistantMetrics, Int64) -> Void
-    var autoExpandProcess: Bool = false
     var showWorkerSummary: Bool = true
     var loadingProcess: Set<Int> = []
     var processErrors: [Int: String] = [:]
@@ -593,10 +592,17 @@ struct AssistantRow: View {
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
+    @Environment(\.xPresentationPolicy) private var policy
 
-    private var processExpanded: Bool { processToggled ?? (autoExpandProcess && assistant.live) }
+    private var processExpanded: Bool {
+        processToggled ?? Presentation.defaultProcessExpanded(policy, live: assistant.live, isLatest: isLatest)
+    }
 
     private var hasProcess: Bool { assistant.hasProcessBar }
+
+    private var visibleText: String {
+        Presentation.visibleReplyText(assistant, policy: policy, processExpanded: processExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -610,8 +616,8 @@ struct AssistantRow: View {
             ForEach(headerTasks, id: \.taskId) { task in
                 TurnTaskHeader(task: task, onOpen: { onOpenTask(task.taskId) })
             }
-            if !assistant.text.isEmpty {
-                AssistantMarkdownBubble(text: assistant.text, defaultCollapseCode: codeCollapsed,
+            if !visibleText.isEmpty {
+                AssistantMarkdownBubble(text: visibleText, defaultCollapseCode: codeCollapsed,
                                         onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask)
                     .contextMenu {
                         Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
@@ -787,9 +793,12 @@ struct AssistantRow: View {
                         ProcessDisclosureRow(
                             symbol: ProcessPresentation.thinkingSymbol(),
                             title: ProcessPresentation.thinkingTitle(running: assistant.thinkingRunning, locale: locale),
-                            summary: ProcessPresentation.thinkingPreview(assistant.thinking, running: assistant.thinkingRunning),
+                            summary: (assistant.thinkingRunning || policy.settledReasoningPreview)
+                                ? ProcessPresentation.thinkingPreview(assistant.thinking, running: assistant.thinkingRunning)
+                                : "",
                             running: assistant.thinkingRunning,
-                            isError: false
+                            isError: false,
+                            defaultOpen: policy.programCallsOpen
                         ) {
                             ChatMarkdownView(text: assistant.thinking, defaultCollapseCode: true,
                                              compact: true, onPreviewFence: onPreviewFence)
@@ -799,10 +808,11 @@ struct AssistantRow: View {
                         ProcessDisclosureRow(
                             symbol: ProcessPresentation.toolSymbol(tool.name),
                             title: ProcessPresentation.toolTitle(tool, locale: locale),
-                            summary: ProcessPresentation.toolSummary(tool),
+                            summary: (!tool.running || policy.liveProcessDetail) ? ProcessPresentation.toolSummary(tool) : "",
                             running: tool.running,
                             isError: tool.isError,
-                            expandable: !tool.content.isEmpty || !tool.todos.isEmpty
+                            expandable: !tool.content.isEmpty || !tool.todos.isEmpty,
+                            defaultOpen: policy.programCallsOpen
                         ) {
                             VStack(alignment: .leading, spacing: 8) {
                                 if !tool.todos.isEmpty {
@@ -854,15 +864,13 @@ struct AssistantRow: View {
             }
         }
         .onAppear {
-            if autoExpandProcess, assistant.live { processToggled = true }
-            // Task detail keeps the bar collapsed; bodies load only after 展开.
             if processExpanded, assistant.processPending, !assistant.processSeqs.isEmpty {
                 onRevealProcess?()
             }
         }
-        .onChange(of: assistant.live) { _, live in
-            if live, autoExpandProcess { processToggled = true }
-        }
+        .onChange(of: assistant.live) { _, _ in processToggled = nil }
+        .onChange(of: isLatest) { _, _ in processToggled = nil }
+        .onChange(of: policy) { _, _ in processToggled = nil }
         .onChange(of: processExpanded) { _, expanded in
             if expanded, assistant.processPending, !assistant.processSeqs.isEmpty {
                 onRevealProcess?()
@@ -906,6 +914,7 @@ private struct ProcessDisclosureRow<Detail: View>: View {
     let running: Bool
     let isError: Bool
     var expandable: Bool = true
+    var defaultOpen: Bool = false
     @ViewBuilder var detail: () -> Detail
 
     @State private var open = false
@@ -927,6 +936,7 @@ private struct ProcessDisclosureRow<Detail: View>: View {
                     .padding(.bottom, 6)
             }
         }
+        .onAppear { if defaultOpen { open = true } }
     }
 
     private var header: some View {

@@ -44,6 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -76,11 +77,14 @@ import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.TurnFooterTarget
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.domain.TaskMentionRef
+import com.xgrass.chat.domain.defaultProcessExpanded
 import com.xgrass.chat.domain.deriveTurnFooters
+import com.xgrass.chat.domain.visibleReplyText
 import com.xgrass.chat.domain.taskMentionLabel
 import com.xgrass.chat.domain.taskMentionsFromEntry
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
+import com.xgrass.chat.ui.LocalPresentationPolicy
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TimelineRowKind
@@ -119,6 +123,7 @@ fun ChatTimeline(
     onRevealProcess: (AssistantEntry) -> Unit = {},
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
+    val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -141,6 +146,7 @@ fun ChatTimeline(
                             entry = entry,
                             footer = footers[entry.id],
                             todos = if (entry.live && index == entries.lastIndex) chat.todos else emptyList(),
+                            isLatest = entry.id == latestAssistantId,
                             onOpenTask = onOpenTask,
                             onOpenPreview = onOpenPreview,
                             onOpenApp = onOpenApp,
@@ -383,6 +389,7 @@ private fun AssistantMessage(
     entry: AssistantEntry,
     footer: TurnFooterTarget?,
     todos: List<TodoItem>,
+    isLatest: Boolean,
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
@@ -391,12 +398,21 @@ private fun AssistantMessage(
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
+    val policy = LocalPresentationPolicy.current
+    var userOverride by rememberSaveable(entry.id) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(entry.live, policy.mode, policy.collapseTiming, policy.foldCompletedTurns, isLatest) {
+        userOverride = null
+    }
+    val processExpanded = userOverride ?: defaultProcessExpanded(policy, entry.live, isLatest)
     val hasProcess = entry.hasProcessBar || todos.isNotEmpty()
+    val body = visibleReplyText(entry, policy, processExpanded)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(UiSpace.inTurn)) {
         if (hasProcess) {
             ChatProcess(
                 entry,
                 todos,
+                expanded = processExpanded,
+                onToggle = { userOverride = !processExpanded },
                 onRevealProcess = if (entry.processSeqs.isNotEmpty()) ({ onRevealProcess(entry) }) else null,
             )
         }
@@ -416,11 +432,11 @@ private fun AssistantMessage(
         for (task in headerTasks) {
             key("turn-task-${task.taskId}") { TurnTaskHeader(task, onOpenTask) }
         }
-        if (entry.text.isNotBlank()) {
+        if (body.isNotBlank()) {
             var menu by remember { mutableStateOf(false) }
             Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
                 AssistantMarkdownBubble(
-                    entry.text,
+                    body,
                     messageKey = entry.id,
                     tasks = mentions,
                     onOpenTask = onOpenTask,

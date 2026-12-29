@@ -62,6 +62,8 @@ data class AssistantEntry(
     val thinking: String = "",
     val thinkingRunning: Boolean = false,
     val text: String = "",
+    /** Consecutive history replies before merge; used when folded replies = final. */
+    val replyParts: List<String> = emptyList(),
     val tools: List<ToolUi> = emptyList(),
     val planCards: List<PlanCard> = emptyList(),
     val taskCards: List<TaskCard> = emptyList(),
@@ -423,12 +425,14 @@ object ChatReducer {
                             timestamp = m.long("timestamp"),
                         )
                     }
+                    val text = if (report == null) item.str("text") else ""
                     val assistant = AssistantEntry(
                         id = stableId(item, "assistant"),
                         timestamp = roundStart ?: ts,
                         thinking = item.str("thinking"),
                         // Completion rows stay compact: report `text` is task-detail data, not a second markdown body.
-                        text = if (report == null) item.str("text") else "",
+                        text = text,
+                        replyParts = replyPartsOf(text),
                         tools = tools,
                         planCards = planCards,
                         taskCards = taskCards,
@@ -1085,6 +1089,7 @@ object ChatReducer {
         return prev.copy(
             thinking = listOf(prev.thinking, incoming.thinking).filter { it.isNotBlank() }.joinToString("\n"),
             text = listOf(prev.text, incoming.text).filter { it.isNotBlank() }.joinToString("\n"),
+            replyParts = mergeReplyParts(prev, incoming),
             tools = prev.tools + incoming.tools,
             planCards = if (incoming.planCards.isNotEmpty()) incoming.planCards else prev.planCards,
             taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards),

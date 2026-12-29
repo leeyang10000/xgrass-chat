@@ -29,6 +29,8 @@ struct AssistantEntry: Equatable, Sendable {
     var thinking: String = ""
     var thinkingRunning: Bool = false
     var text: String = ""
+    /// Consecutive history replies before merge; used when folded replies = final.
+    var replyParts: [String] = []
     var tools: [ToolUI] = []
     var planCards: [PlanCard] = []
     var taskCards: [TaskCard] = []
@@ -360,10 +362,12 @@ enum ChatReducer {
                                    appChannel: m.str("appChannel", "release"), text: m.str("text"),
                                    markdown: m.strOrNull("markdown"), timestamp: m.long("timestamp"))
                 }
+                let text = report == nil ? item.str("text") : ""
                 let assistant = AssistantEntry(
                     id: stableId(item, "assistant"), timestamp: roundStart ?? ts,
                     thinking: item.str("thinking"),
-                    text: report == nil ? item.str("text") : "",
+                    text: text,
+                    replyParts: Presentation.replyParts(text: text),
                     tools: report == nil ? tools : tools.filter { $0.name != "present" },
                     planCards: planCards, taskCards: taskCards, taskReports: report.map { [$0] } ?? [],
                     presented: presented, cards: schedules, error: item.strOrNull("error"),
@@ -989,6 +993,7 @@ enum ChatReducer {
         var merged = prev
         merged.thinking = [prev.thinking, incoming.thinking].filter { !$0.isEmpty }.joined(separator: "\n")
         merged.text = [prev.text, incoming.text].filter { !$0.isEmpty }.joined(separator: "\n")
+        merged.replyParts = Presentation.mergeReplyParts(prev, incoming)
         merged.tools = prev.tools + incoming.tools
         merged.planCards = incoming.planCards.isEmpty ? prev.planCards : incoming.planCards
         merged.taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards)

@@ -206,6 +206,9 @@ private struct XChatFontScaleKey: EnvironmentKey {
 private struct XLocaleKey: EnvironmentKey {
     static let defaultValue: String = "zh"
 }
+private struct XPresentationPolicyKey: EnvironmentKey {
+    static let defaultValue = PresentationPolicy.default
+}
 
 extension EnvironmentValues {
     var xColors: XColors {
@@ -225,6 +228,10 @@ extension EnvironmentValues {
     var xLocale: String {
         get { self[XLocaleKey.self] }
         set { self[XLocaleKey.self] = newValue }
+    }
+    var xPresentationPolicy: PresentationPolicy {
+        get { self[XPresentationPolicyKey.self] }
+        set { self[XPresentationPolicyKey.self] = newValue }
     }
 }
 
