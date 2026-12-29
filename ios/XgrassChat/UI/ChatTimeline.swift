@@ -14,6 +14,17 @@ private struct TimelineMetricsKey: PreferenceKey {
     }
 }
 
+private struct LastTurnFrameKey: PreferenceKey {
+    static var defaultValue = TurnActions.LastTurnBounds()
+    static func reduce(value: inout TurnActions.LastTurnBounds, nextValue: () -> TurnActions.LastTurnBounds) {
+        let next = nextValue()
+        guard next.present else { return }
+        value.present = true
+        value.minY = min(value.minY, next.minY)
+        value.maxY = max(value.maxY, next.maxY)
+    }
+}
+
 /// UIKit offset is the only reliable way to cancel an in-flight pan and pin
 /// a LazyVStack chat to the last row. ScrollViewReader.scrollTo often no-ops
 /// while the view is decelerating.
@@ -94,6 +105,7 @@ struct ChatTimelineView: View {
     @State private var viewportHeight: CGFloat = 0
     @State private var contentHeight: CGFloat = 0
     @State private var contentMinY: CGFloat = 0
+    @State private var lastTurnBounds = TurnActions.LastTurnBounds()
     @State private var lastFirstId: String? = nil
     @State private var lastEntryId: String? = nil
     @State private var lastEntryCount = 0
@@ -121,12 +133,17 @@ struct ChatTimelineView: View {
         max(0, contentMinY + contentHeight - viewportHeight)
     }
 
+    private var lastTurnOffscreen: Bool {
+        TurnActions.lastTurnOffscreen(viewportHeight: viewportHeight, bounds: lastTurnBounds)
+    }
+
     var body: some View {
         GeometryReader { outer in
             ScrollViewReader { reader in
                 ZStack(alignment: .bottom) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        let turnStart = TurnActions.lastTurnStartIndex(state.entries)
                         if let error = state.historyError {
                             XBanner(text: error, kind: .error)
                                 .overlay(alignment: .trailing) {
@@ -145,6 +162,21 @@ struct ChatTimelineView: View {
                         ForEach(Array(state.entries.enumerated()), id: \.element.id) { index, entry in
                             entryRow(entry, index: index, width: outer.size.width)
                                 .id(entry.id)
+                                .background {
+                                    if index >= turnStart {
+                                        GeometryReader { geo in
+                                            let frame = geo.frame(in: .named("timeline"))
+                                            Color.clear.preference(
+                                                key: LastTurnFrameKey.self,
+                                                value: TurnActions.LastTurnBounds(
+                                                    minY: frame.minY,
+                                                    maxY: frame.maxY,
+                                                    present: true
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
                         }
                         Color.clear.frame(height: 1).id(bottomId)
                     }
@@ -163,6 +195,7 @@ struct ChatTimelineView: View {
                 }
                 .coordinateSpace(name: "timeline")
                 .scrollDismissesKeyboard(.never)
+                .onPreferenceChange(LastTurnFrameKey.self) { lastTurnBounds = $0 }
                 .onPreferenceChange(TimelineMetricsKey.self) { value in
                     guard viewportHeight > 1, value.height > 0 else { return }
                     let grew = value.height > contentHeight + 1
@@ -268,7 +301,7 @@ struct ChatTimelineView: View {
                     UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
                 }
                 HStack(spacing: 10) {
-                    if !following && distanceToBottom > 80 {
+                    if !following && lastTurnOffscreen {
                         Button {
                             pinToBottom(reader, animated: true)
                         } label: {

@@ -185,5 +185,74 @@ class TurnActionsTest {
         assertEquals("1m 5s", formatTurnDuration(65_000, "en"))
     }
 
+    @Test
+    fun lastTurnStartsAtTheLatestUserPrompt() {
+        val entries = listOf(
+            user("u1"),
+            assistant("a1", "first"),
+            user("u2"),
+            assistant("a2", "second"),
+            assistant("a3", "same turn"),
+        )
+        assertEquals(2, lastTurnStartIndex(entries))
+        assertEquals(0, lastTurnStartIndex(listOf(assistant("a", "orphan"))))
+        assertEquals(0, lastTurnStartIndex(emptyList()))
+        assertEquals(0, lastTurnStartIndex(listOf(user("u"), assistant("a", "reply"))))
+        assertEquals(
+            2,
+            lastTurnStartIndex(
+                listOf(
+                    user("u1"),
+                    CompactEntry("c", 1L, count = 3),
+                    user("u2"),
+                    assistant("a", "after compact"),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun lastTurnHiddenOnlyWhenTheRoundLeavesTheViewport() {
+        assertFalse(
+            lastTurnHidden(
+                turnStart = 2,
+                lastIndex = 3,
+                viewportStart = 0,
+                viewportEnd = 700,
+                visible = listOf(
+                    TimelineItemBounds(index = 2, offset = -80, size = 200),
+                    TimelineItemBounds(index = 3, offset = 120, size = 900),
+                ),
+            ),
+        )
+        assertFalse(
+            lastTurnHidden(
+                turnStart = 2,
+                lastIndex = 3,
+                viewportStart = 0,
+                viewportEnd = 700,
+                visible = listOf(TimelineItemBounds(index = 2, offset = 600, size = 120)),
+            ),
+        )
+        assertTrue(
+            lastTurnHidden(
+                turnStart = 2,
+                lastIndex = 3,
+                viewportStart = 0,
+                viewportEnd = 700,
+                visible = listOf(TimelineItemBounds(index = 0, offset = 0, size = 200)),
+            ),
+        )
+        assertTrue(
+            lastTurnHidden(
+                turnStart = 2,
+                lastIndex = 3,
+                viewportStart = 0,
+                viewportEnd = 700,
+                visible = listOf(TimelineItemBounds(index = 3, offset = 700, size = 400)),
+            ),
+        )
+    }
+
     private fun <K, V> Map<K, V>.getValueOrNull(key: K): V? = this[key]
 }

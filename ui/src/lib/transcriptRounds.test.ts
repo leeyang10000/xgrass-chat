@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   activeTranscriptRound,
   flyoutNeedsOlder,
+  lastRoundOffscreen,
+  lastTranscriptRoundId,
   transcriptRoundMarkers,
   TURN_RAIL_VISIBLE,
 } from "./transcriptRounds.ts";
@@ -41,6 +43,7 @@ test("transcript rounds skip assistant rows and keep user prompt order", () => {
     { id: "u1", label: "查江门明天天气" },
     { id: "u2", label: "改成后天 再看湿度" },
   ]);
+  assert.equal(lastTranscriptRoundId(entries), "u2");
 });
 
 test("turn rail flyout shows at most ten rows before scrolling", () => {
@@ -114,4 +117,22 @@ test("a mid-scroll transcript stays on the round at the probe line", () => {
     },
   } as unknown as HTMLElement;
   assert.equal(activeTranscriptRound(root, rounds), "u2");
+});
+
+test("back-to-bottom waits until the last round's prompt is below the fold", () => {
+  const makeRoot = (top: number) =>
+    ({
+      getBoundingClientRect() {
+        return { top: 0, bottom: 400 };
+      },
+      querySelectorAll() {
+        return [{ getBoundingClientRect: () => ({ top, bottom: top + 40 }) }];
+      },
+      querySelector() {
+        return { getBoundingClientRect: () => ({ top, bottom: top + 40 }) };
+      },
+    }) as unknown as HTMLElement;
+  assert.equal(lastRoundOffscreen(makeRoot(120), "u2"), false);
+  assert.equal(lastRoundOffscreen(makeRoot(395), "u2"), false);
+  assert.equal(lastRoundOffscreen(makeRoot(400), "u2"), true);
 });

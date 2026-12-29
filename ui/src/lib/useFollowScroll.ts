@@ -5,6 +5,7 @@ import {
   useState,
   type RefObject,
 } from "react";
+import { lastRoundOffscreen } from "./transcriptRounds.ts";
 
 /** Stick when the latest row is within this many pixels of the fold. */
 export const FOLLOW_BOTTOM_PX = 4;
@@ -25,13 +26,16 @@ export function hasScrollbar(node: {
   return node.scrollHeight - node.clientHeight > FOLLOW_BOTTOM_PX;
 }
 
-/** Jump control: only when content overflows and the latest row is off-screen. */
-export function shouldShowBack(node: {
-  scrollHeight: number;
-  scrollTop: number;
-  clientHeight: number;
-}): boolean {
-  return hasScrollbar(node) && distanceFromBottom(node) > FOLLOW_BOTTOM_PX;
+/** Jump control: overflow plus the last conversation round fully off-screen. */
+export function shouldShowBack(
+  node: {
+    scrollHeight: number;
+    scrollTop: number;
+    clientHeight: number;
+  },
+  lastTurnHidden = distanceFromBottom(node) > FOLLOW_BOTTOM_PX,
+): boolean {
+  return hasScrollbar(node) && lastTurnHidden;
 }
 
 /**
@@ -44,9 +48,9 @@ export function applyUserScroll(input: {
   previousTop: number;
   distance: number;
   overflow: boolean;
+  lastTurnHidden: boolean;
 }): { following: boolean; showBack: boolean } {
-  const showBack =
-    input.overflow && input.distance > FOLLOW_BOTTOM_PX;
+  const showBack = input.overflow && input.lastTurnHidden;
   if (input.distance <= FOLLOW_BOTTOM_PX) {
     return { following: true, showBack: false };
   }
@@ -62,7 +66,7 @@ export function applyUserScroll(input: {
 /**
  * Stick the transcript to the latest row until the user scrolls up. Content
  * growth never steals the viewport; a floating back-to-bottom control appears
- * once they are far enough from the end.
+ * once the last conversation round is fully off-screen.
  */
 export function useFollowScroll(
   scrollRef: RefObject<HTMLElement | null>,
@@ -118,10 +122,12 @@ export function useFollowScroll(
     });
   }, [scrollTo]);
 
+  const lastTurnHidden = useCallback((node: HTMLElement) => lastRoundOffscreen(node), []);
+
   const syncBack = useCallback(() => {
     const node = scrollRef.current;
-    setShowBack(node ? shouldShowBack(node) : false);
-  }, [scrollRef]);
+    setShowBack(node ? shouldShowBack(node, lastTurnHidden(node)) : false);
+  }, [lastTurnHidden, scrollRef]);
 
   const handleScroll = useCallback((): "pin" | "user" => {
     const node = scrollRef.current;
@@ -137,12 +143,13 @@ export function useFollowScroll(
       previousTop: lastScrollTopRef.current,
       distance: distanceFromBottom(node),
       overflow: hasScrollbar(node),
+      lastTurnHidden: lastTurnHidden(node),
     });
     lastScrollTopRef.current = node.scrollTop;
     followRef.current = next.following;
     setShowBack(next.showBack);
     return "user";
-  }, [scrollRef, syncBack]);
+  }, [lastTurnHidden, scrollRef, syncBack]);
 
   const pinFollow = useCallback(() => {
     followRef.current = true;

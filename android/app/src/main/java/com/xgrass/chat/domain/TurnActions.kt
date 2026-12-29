@@ -78,6 +78,42 @@ fun deriveTurnFooters(entries: List<ChatEntry>): Map<String, TurnFooterTarget> {
     return targets
 }
 
+/**
+ * First row of the latest conversation round: the last user prompt, or the
+ * first row after a trailing compact/reminder separator. Matches Tauri
+ * `transcriptRoundMarkers` so “back to bottom” waits until that round is gone.
+ */
+fun lastTurnStartIndex(entries: List<ChatEntry>): Int {
+    if (entries.isEmpty()) return 0
+    for (i in entries.indices.reversed()) {
+        when (entries[i]) {
+            is UserEntry -> return i
+            is ReminderEntry, is CompactEntry ->
+                return if (i == entries.lastIndex) i else (i + 1).coerceAtMost(entries.lastIndex)
+            else -> Unit
+        }
+    }
+    return 0
+}
+
+data class TimelineItemBounds(val index: Int, val offset: Int, val size: Int)
+
+/** True when no laid-out row of the last round intersects the viewport. */
+fun lastTurnHidden(
+    turnStart: Int,
+    lastIndex: Int,
+    viewportStart: Int,
+    viewportEnd: Int,
+    visible: List<TimelineItemBounds>,
+): Boolean {
+    if (lastIndex < 0) return false
+    return visible.none { item ->
+        item.index in turnStart..lastIndex &&
+            item.offset < viewportEnd &&
+            item.offset + item.size > viewportStart
+    }
+}
+
 /** Format a measured duration without estimation. */
 fun formatTurnDuration(ms: Long, locale: String = "zh"): String {
     if (ms <= 0) return ""

@@ -618,6 +618,30 @@ final class TurnActionsTests: XCTestCase {
         XCTAssertEqual(Array(TurnActions.deriveTurnFooters(settledThenLive).keys), ["body"])
     }
 
+    func testLastTurnStartIndexUsesLatestUserPrompt() {
+        let entries: [ChatEntry] = [
+            .user(UserEntry(id: "u1", text: "first", timestamp: 1)),
+            assistant(id: "a1", text: "one"),
+            .user(UserEntry(id: "u2", text: "second", timestamp: 2)),
+            assistant(id: "a2", text: "two"),
+            assistant(id: "a3", text: "same turn"),
+        ]
+        XCTAssertEqual(TurnActions.lastTurnStartIndex(entries), 2)
+        XCTAssertEqual(TurnActions.lastTurnStartIndex([assistant(id: "a", text: "orphan")]), 0)
+        XCTAssertEqual(TurnActions.lastTurnStartIndex([]), 0)
+    }
+
+    func testLastTurnOffscreenWaitsUntilTheRoundLeavesTheViewport() {
+        let visible = TurnActions.LastTurnBounds(minY: 120, maxY: 900, present: true)
+        XCTAssertFalse(TurnActions.lastTurnOffscreen(viewportHeight: 700, bounds: visible))
+        let promptOnly = TurnActions.LastTurnBounds(minY: 600, maxY: 720, present: true)
+        XCTAssertFalse(TurnActions.lastTurnOffscreen(viewportHeight: 700, bounds: promptOnly))
+        let below = TurnActions.LastTurnBounds(minY: 700, maxY: 1100, present: true)
+        XCTAssertTrue(TurnActions.lastTurnOffscreen(viewportHeight: 700, bounds: below))
+        XCTAssertTrue(TurnActions.lastTurnOffscreen(viewportHeight: 700, bounds: TurnActions.LastTurnBounds()))
+        XCTAssertFalse(TurnActions.lastTurnOffscreen(viewportHeight: 0, bounds: TurnActions.LastTurnBounds()))
+    }
+
     func testPureTaskReportTurnGetsCopyFooter() {
         let entries: [ChatEntry] = [
             .user(UserEntry(id: "u", text: "q", timestamp: 1)),

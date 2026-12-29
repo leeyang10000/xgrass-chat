@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Per-turn trailing metadata derived in the presentation layer. Domain
@@ -116,6 +117,36 @@ enum TurnActions {
         }
         flush()
         return targets
+    }
+
+    /// First row of the latest conversation round (last user prompt, else after
+    /// a trailing compact/reminder). Back-to-bottom waits until this round is gone.
+    static func lastTurnStartIndex(_ entries: [ChatEntry]) -> Int {
+        guard !entries.isEmpty else { return 0 }
+        for i in stride(from: entries.count - 1, through: 0, by: -1) {
+            switch entries[i] {
+            case .user:
+                return i
+            case .reminder, .compact:
+                return i == entries.count - 1 ? i : min(i + 1, entries.count - 1)
+            default:
+                break
+            }
+        }
+        return 0
+    }
+
+    struct LastTurnBounds: Equatable {
+        var minY: CGFloat = .greatestFiniteMagnitude
+        var maxY: CGFloat = -.greatestFiniteMagnitude
+        var present: Bool = false
+    }
+
+    /// True when the last round reports no frame, or that frame misses the viewport.
+    static func lastTurnOffscreen(viewportHeight: CGFloat, bounds: LastTurnBounds) -> Bool {
+        guard viewportHeight > 1 else { return false }
+        if !bounds.present { return true }
+        return bounds.minY >= viewportHeight - 1 || bounds.maxY <= 1
     }
 
     static func formatDuration(_ ms: Int64, locale: String = "zh") -> String {

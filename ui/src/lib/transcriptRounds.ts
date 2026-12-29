@@ -38,6 +38,40 @@ export function flyoutNeedsOlder(node: {
 
 const BOTTOM_SLACK = 4;
 
+/** Latest user-prompt round, matching `transcriptRoundMarkers`. */
+export function lastTranscriptRoundId(entries: Entry[]): string | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].kind === "user") return entries[i].id;
+  }
+  return null;
+}
+
+/**
+ * Jump control: the last conversation round is fully below (or above) the
+ * transcript viewport. A long latest reply can still fill the screen while
+ * `distanceFromBottom` is already > 4px.
+ */
+export function lastRoundOffscreen(
+  root: {
+    getBoundingClientRect(): { top: number; bottom: number };
+    querySelectorAll(selector: string): ArrayLike<{ getBoundingClientRect(): { top: number; bottom: number } }>;
+    querySelector(selector: string): { getBoundingClientRect(): { top: number; bottom: number } } | null;
+  },
+  lastRoundId?: string | null,
+): boolean {
+  const users = root.querySelectorAll(".user-row[data-entry-id]");
+  const start =
+    (lastRoundId
+      ? root.querySelector(`[data-entry-id="${cssEscape(lastRoundId)}"]`)
+      : users.length > 0
+        ? users[users.length - 1]
+        : null) ??
+    root.querySelector("[data-entry-id]:last-of-type");
+  if (!start || typeof start.getBoundingClientRect !== "function") return false;
+  const rootRect = root.getBoundingClientRect();
+  return start.getBoundingClientRect().top >= rootRect.bottom - BOTTOM_SLACK;
+}
+
 function transcriptAtBottom(root: HTMLElement): boolean {
   return root.scrollHeight - root.scrollTop - root.clientHeight <= BOTTOM_SLACK;
 }

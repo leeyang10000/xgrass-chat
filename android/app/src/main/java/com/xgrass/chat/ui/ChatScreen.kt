@@ -82,6 +82,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.PendingAttachment
 import com.xgrass.chat.data.PreviewSource
+import com.xgrass.chat.domain.TimelineItemBounds
+import com.xgrass.chat.domain.lastTurnHidden
+import com.xgrass.chat.domain.lastTurnStartIndex
 import com.xgrass.chat.ui.components.ApprovalCardView
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
@@ -178,7 +181,8 @@ fun ChatScreen(
         if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
     }
 
-    // Observe the real viewport: drag up pauses follow, reaching the bottom resumes it.
+    // Observe the real viewport: drag up pauses follow; the jump control waits
+    // until the last conversation round is fully off-screen.
     val dragging by listState.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(listState, dragging, session?.generation) {
         snapshotFlow {
@@ -190,9 +194,15 @@ fun ChatScreen(
                 last == null || last.index != lastIndex -> Int.MAX_VALUE
                 else -> (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
             }
-            val firstIndex = info.visibleItemsInfo.firstOrNull()?.index ?: -1
-            Triple(distance, firstIndex, info.visibleItemsInfo.size)
-        }.collect { (distance, firstIndex, _) ->
+            val hidden = lastTurnHidden(
+                turnStart = lastTurnStartIndex(chatState.value.entries),
+                lastIndex = lastIndex,
+                viewportStart = info.viewportStartOffset,
+                viewportEnd = info.viewportEndOffset,
+                visible = info.visibleItemsInfo.map { TimelineItemBounds(it.index, it.offset, it.size) },
+            )
+            distance to hidden
+        }.collect { (distance, hidden) ->
             val thresholdPx = with(density) { 80.dp.toPx() }
             val atBottom = distance <= thresholdPx
             if (atBottom) {
@@ -200,7 +210,7 @@ fun ChatScreen(
                 showBackToBottom = false
             } else if (dragging || !followBottom) {
                 if (dragging) followBottom = false
-                showBackToBottom = !followBottom
+                showBackToBottom = !followBottom && hidden
             }
         }
     }
