@@ -1,7 +1,7 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP, with a co-driving shell: tabs grouped by owner, one omnibox, a Connection popover for route and quality, and a driver bar to take or return control of an Agent tab. User tabs are private; Agent tabs are visible and shared with their task.",
   "i18n": {
     "zh": {

@@ -1037,7 +1037,7 @@ impl ChatService {
             "thinking": thinking,
             "reasoning": reasoning,
             "permission": permission.as_str(),
-            "theme": stored.theme,
+            "theme": crate::settings::effective_theme(stored.theme.as_deref()),
             "palette": stored.palette,
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
@@ -6424,11 +6424,7 @@ fn main_system_prompt(config: &Config) -> String {
 /// Public appearance snapshot for apps. Deliberately excludes API keys,
 /// provider URLs, proxy settings, browser/CUA allowlists and agent policies.
 fn host_settings_view_from(settings: &Settings, workdir: &Path) -> xgrass_app::HostSettingsView {
-    let theme = match settings.theme.as_deref() {
-        Some("light") => "light",
-        Some("dark") => "dark",
-        _ => "system",
-    };
+    let theme = crate::settings::effective_theme(settings.theme.as_deref());
     let color_scheme = match theme {
         "light" => "light",
         "dark" => "dark",
@@ -8514,10 +8510,10 @@ mod tests {
             .manager
             .host_settings()
             .expect("initial host settings snapshot");
-        assert_eq!(initial.theme, "system");
+        assert_eq!(initial.theme, "dark");
         assert_eq!(initial.locale, "zh");
         assert_eq!(initial.palette, "neutral");
-        assert!(initial.color_scheme == "light" || initial.color_scheme == "dark");
+        assert_eq!(initial.color_scheme, "dark");
 
         let mut receiver = service.inner.apps.manager.subscribe_host_settings();
         let saved = service

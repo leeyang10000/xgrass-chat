@@ -1,7 +1,7 @@
 {
   "id": "knowledge",
   "name": "Knowledge",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Built-in personal knowledge base workbench: a collection tree, a document list with bulk actions, a page reader with highlighted search hits, global search, drag-and-drop uploads and import from task deliverables.",
   "i18n": {
     "zh": {

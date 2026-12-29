@@ -11,7 +11,7 @@ final class AppearanceController: ObservableObject {
         self.store = store
         let snap = store.snapshot().prefs
         state = AppearanceState(
-            theme: ThemeMode(rawValue: snap["appearance_theme"] ?? "") ?? .system,
+            theme: ThemeMode(rawValue: snap["appearance_theme"] ?? "") ?? AppearanceDefaults.theme,
             palette: PaletteId.fromWire(snap["appearance_palette"]),
             locale: snap["locale"] ?? AppearanceDefaults.locale,
             fontSize: min(20, max(12, Int(snap["font_size"] ?? "") ?? AppearanceDefaults.fontSize)))

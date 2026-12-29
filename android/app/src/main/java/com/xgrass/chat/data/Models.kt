@@ -645,7 +645,7 @@ enum class PaletteId(val wire: String) {
 }
 
 object AppearanceDefaults {
-    const val THEME = "system"
+    const val THEME = "dark"
     const val PALETTE = "neutral"
     const val LOCALE = "zh"
     const val FONT_SIZE = 13

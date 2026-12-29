@@ -55,7 +55,7 @@ interface AppThemeContextValue {
 const STORAGE_KEY = 'xgrass.mobile.appearance.v1';
 
 const DEFAULT_PREFERENCE: AppearancePreference = {
-  mode: 'system',
+  mode: 'dark',
   palette: 'neutral',
   locale: 'zh',
   fontSize: FONT_SIZE_DEFAULT,

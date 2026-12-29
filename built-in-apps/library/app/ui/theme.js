@@ -67,7 +67,7 @@
   function normalize(raw, systemDark) {
     var input = raw && typeof raw === "object" ? raw : {};
     var locale = input.locale === "en" ? "en" : input.locale === "zh" ? "zh" : browserLocale();
-    var theme = input.theme === "light" || input.theme === "dark" ? input.theme : "system";
+    var theme = input.theme === "light" || input.theme === "dark" || input.theme === "system" ? input.theme : "dark";
     var palette = PALETTES.indexOf(input.palette) !== -1 ? input.palette : "neutral";
     var size = Number(input.fontSize);
     var fontSize = FONT_SIZES.indexOf(size) !== -1 ? size : DEFAULT_FONT_SIZE;

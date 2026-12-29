@@ -1046,11 +1046,11 @@ fn current_host_settings(inner: &Arc<ManagerInner>) -> HostSettingsView {
         .into_owned();
     HostSettingsView {
         locale: "zh".into(),
-        theme: "system".into(),
+        theme: "dark".into(),
         palette: "neutral".into(),
         font_size: 13,
         workdir,
-        color_scheme: "light".into(),
+        color_scheme: "dark".into(),
     }
 }
 

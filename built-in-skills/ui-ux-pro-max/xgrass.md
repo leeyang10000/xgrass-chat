@@ -18,7 +18,8 @@ or locale at first paint.
 1. `GET .../host/settings`, then `EventSource` on `.../host/settings/events`.
 2. Apply `theme` / `colorScheme`, `palette`, `fontSize`, and `locale` on every
    `settings` frame. When `theme` is `system`, also listen to
-   `prefers-color-scheme`. The host palette is live: `neutral` is the Orca
+   `prefers-color-scheme`. A new host defaults to `theme=dark` and
+   `palette=neutral`. The host palette is live: `neutral` is the Orca
    default (no `data-palette` attribute), and `warm`, `forest`, `ocean`, `dusk`,
    `graphite` apply via `html[data-palette="<id>"]`. Remove the attribute when
    the palette is `neutral`. Do not add your own palette picker; users choose

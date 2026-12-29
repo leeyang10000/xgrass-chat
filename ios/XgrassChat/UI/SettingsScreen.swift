@@ -419,7 +419,7 @@ struct AppearanceSettingsPage: View {
             XBanner(text: "外观仅保存在本机，换节点不变。", kind: .info)
             XSelectRow(label: "主题", options: [("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
                        value: appearance.state.theme.rawValue) { next in
-                appearance.setTheme(ThemeMode(rawValue: next) ?? .system)
+                appearance.setTheme(ThemeMode(rawValue: next) ?? AppearanceDefaults.theme)
             }
 
             XSelectRow(label: "语言", options: [("zh", "中文"), ("en", "English")], value: appearance.state.locale) { next in

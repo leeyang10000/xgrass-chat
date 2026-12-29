@@ -139,7 +139,7 @@ test("normalize() validates untrusted host settings and keeps host palettes", ()
   assert.equal(dark.locale, "en");
 
   const bad = Theme.normalize({ locale: "fr", theme: "neon", palette: "nope", fontSize: 99 }, true);
-  assert.equal(bad.theme, "system");
+  assert.equal(bad.theme, "dark");
   assert.equal(bad.palette, "neutral");
   assert.equal(bad.fontSize, 13);
   assert.equal(bad.colorScheme, "dark");

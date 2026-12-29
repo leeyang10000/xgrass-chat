@@ -63,14 +63,14 @@ function systemPrefersDark(): boolean {
 export function normalizeTheme(value: unknown): ThemePreference {
   return value === "light" || value === "dark" || value === "system"
     ? value
-    : "system";
+    : "dark";
 }
 
 export function detectTheme(): ThemePreference {
   try {
     return normalizeTheme(localStorage.getItem(THEME_KEY));
   } catch {
-    return "system";
+    return "dark";
   }
 }
 

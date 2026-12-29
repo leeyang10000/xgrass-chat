@@ -608,7 +608,7 @@ enum PaletteId: String, Codable, Sendable {
 }
 
 enum AppearanceDefaults {
-    static let theme = ThemeMode.system
+    static let theme = ThemeMode.dark
     static let palette = PaletteId.neutral
     static let locale = "zh"
     static let fontSize = 13

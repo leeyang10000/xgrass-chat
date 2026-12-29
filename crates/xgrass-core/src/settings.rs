@@ -1064,6 +1064,21 @@ pub fn effective_palette(value: Option<&str>) -> &'static str {
     value.and_then(normalize_palette).unwrap_or("neutral")
 }
 
+/// Validate a persisted or wire theme preference.
+pub fn normalize_theme(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "light" => Some("light"),
+        "dark" => Some("dark"),
+        "system" => Some("system"),
+        _ => None,
+    }
+}
+
+/// Effective theme preference. Unset or unknown values are dark, not system.
+pub fn effective_theme(value: Option<&str>) -> &'static str {
+    value.and_then(normalize_theme).unwrap_or("dark")
+}
+
 /// Clamp the context ceiling to the 8–1024 K range the settings field accepts.
 fn normalize_context_size_k(value: u32) -> u32 {
     value.clamp(8, 1024)
@@ -1147,6 +1162,15 @@ mod tests {
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("xgrass-settings-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn unset_theme_defaults_to_dark_and_keeps_explicit_system() {
+        assert_eq!(effective_theme(None), "dark");
+        assert_eq!(effective_theme(Some("neon")), "dark");
+        assert_eq!(effective_theme(Some("system")), "system");
+        assert_eq!(effective_theme(Some("light")), "light");
+        assert_eq!(effective_theme(Some("dark")), "dark");
     }
 
     fn base_config(dir: &Path) -> Config {
