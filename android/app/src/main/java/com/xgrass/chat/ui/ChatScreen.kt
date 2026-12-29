@@ -64,6 +64,11 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -340,7 +345,29 @@ fun ChatScreen(
             ChatTopBar(session, chat, onOpenDrawer)
 
             // ---------------------------------------------------------- transcript
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            val transcriptFade = !chat.awaitingSessionData && chat.entries.isNotEmpty()
+            val canvas = c.bg
+            Box(
+                Modifier.weight(1f).fillMaxWidth().then(
+                    if (transcriptFade) Modifier.drawWithContent {
+                        drawContent()
+                        val fadeH = 56.dp.toPx()
+                        val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
+                        val left = (size.width - w) / 2f
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0f to Color.Transparent,
+                                0.4f to canvas.copy(alpha = 0.55f),
+                                1f to canvas,
+                                startY = size.height - fadeH,
+                                endY = size.height,
+                            ),
+                            topLeft = Offset(left, size.height - fadeH),
+                            size = Size(w, fadeH),
+                        )
+                    } else Modifier
+                ),
+            ) {
                 val historyError = chat.historyError
                 if (chat.awaitingSessionData) {
                     LoadingChatState()

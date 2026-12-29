@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -239,37 +240,39 @@ fun ChatDrawer(
                 val scale = LocalXFontScale.current
                 Text("Xgrass", color = c.text, style = XType.base(26 * scale, 1.25f, FontWeight.SemiBold),
                     modifier = Modifier.padding(start = 20.dp, top = 6.dp, bottom = 18.dp))
-                Box(Modifier.weight(1f)) {
-                    val baseTasks = remember(taskItems, chat.entries) { if (taskItems.isNotEmpty()) taskItems else chat.recentTasks }
-                    val needle = taskQuery.trim().lowercase()
-                    val tasks = remember(baseTasks, needle) {
-                        if (needle.isEmpty()) baseTasks else baseTasks.filter { task ->
-                            listOf(
-                                task.title, task.task, task.subAgentName, task.className,
-                                "#${task.taskId}", task.status, taskStatusLabel(task.status),
-                            ).joinToString("\n").lowercase().contains(needle)
-                        }
+                val baseTasks = remember(taskItems, chat.entries) { if (taskItems.isNotEmpty()) taskItems else chat.recentTasks }
+                val needle = taskQuery.trim().lowercase()
+                val tasks = remember(baseTasks, needle) {
+                    if (needle.isEmpty()) baseTasks else baseTasks.filter { task ->
+                        listOf(
+                            task.title, task.task, task.subAgentName, task.className,
+                            "#${task.taskId}", task.status, taskStatusLabel(task.status),
+                        ).joinToString("\n").lowercase().contains(needle)
                     }
-                    val running = baseTasks.count { it.status == "pending" || it.status == "running" || it.status == "waiting_user" || it.status == "sleeping" }
-                    val countLabel = if (en) "$running running · ${maxOf(taskTotal, baseTasks.size)} total"
-                    else "运行中 $running · 共 ${maxOf(taskTotal, baseTasks.size)}"
-                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        item { DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss) }
-                        item { DrawerEntry(Icons.Outlined.Wifi, if (en) "Connection" else "连接与设备", onOpenConnection) }
-                        item { DrawerEntry(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps) }
-                        item {
-                            Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(if (en) "Tasks" else "任务", color = c.secondary,
-                                        style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
-                                        modifier = Modifier.semantics { heading() })
-                                    Spacer(Modifier.weight(1f))
-                                    Text(countLabel, color = c.tertiary, style = XType.caption(scale))
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                DrawerTaskSearch(taskQuery, en) { taskQuery = it }
-                            }
-                        }
+                }
+                val running = baseTasks.count { it.status == "pending" || it.status == "running" || it.status == "waiting_user" || it.status == "sleeping" }
+                val countLabel = if (en) "$running running · ${maxOf(taskTotal, baseTasks.size)} total"
+                else "运行中 $running · 共 ${maxOf(taskTotal, baseTasks.size)}"
+                Column(Modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss)
+                    DrawerEntry(Icons.Outlined.Wifi, if (en) "Connection" else "连接与设备", onOpenConnection)
+                    DrawerEntry(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps)
+                }
+                Row(
+                    Modifier.padding(start = 22.dp, end = 22.dp, top = 20.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(if (en) "Tasks" else "任务", color = c.secondary,
+                        style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
+                        modifier = Modifier.semantics { heading() })
+                    Spacer(Modifier.weight(1f))
+                    Text(countLabel, color = c.tertiary, style = XType.caption(scale))
+                }
+                Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                    DrawerTaskSearch(taskQuery, en) { taskQuery = it }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
                         items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
                         item {
                             val more = taskHasMore && taskBeforeId != null
@@ -365,24 +368,27 @@ private fun DrawerTaskSearch(query: String, en: Boolean, onChange: (String) -> U
     val c = LocalXColors.current
     val scale = LocalXFontScale.current
     val shape = RoundedCornerShape(UiRadius.md)
+    val fieldStyle = XType.caption(scale)
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 44.dp).background(c.bgSoft, shape)
-            .padding(horizontal = 10.dp),
+        Modifier.fillMaxWidth().height(44.dp)
+            .border(1.dp, c.borderStrong, shape)
+            .background(c.surface, shape)
+            .padding(horizontal = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(Icons.Outlined.Search, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(16.dp))
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
             if (query.isEmpty()) {
-                Text(if (en) "Search tasks" else "搜索任务", color = c.tertiary, style = XType.body(scale))
+                Text(if (en) "Search tasks" else "搜索任务", color = c.tertiary, style = fieldStyle)
             }
             BasicTextField(
                 value = query,
                 onValueChange = onChange,
                 singleLine = true,
-                textStyle = XType.body(scale).copy(color = c.text),
+                textStyle = fieldStyle.copy(color = c.text),
                 cursorBrush = SolidColor(c.primary),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                modifier = Modifier.fillMaxWidth()
                     .semantics { contentDescription = if (en) "Search tasks" else "搜索任务" },
             )
         }

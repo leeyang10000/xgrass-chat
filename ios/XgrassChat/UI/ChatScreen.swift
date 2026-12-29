@@ -147,6 +147,19 @@ struct ChatScreen: View {
                              onLoadOlder: { chat.loadOlder() },
                              loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .bottom) {
+                    if !chat.state.awaitingSessionData && !chat.state.entries.isEmpty {
+                        LinearGradient(
+                            colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(maxWidth: UiMetrics.composerMaxWidth)
+                        .frame(height: 56)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
                 .transaction { $0.animation = nil }
             if let notice = chat.state.notice {
                 HStack(spacing: 8) {
@@ -522,12 +535,18 @@ struct DrawerView: View {
             .padding(.top, safeInsets.top + 6)
             .padding(.bottom, 18)
 
+            VStack(alignment: .leading, spacing: 2) {
+                DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
+                DrawerNavRow(systemName: "wifi", title: en ? "Connection" : "连接与设备", action: onOpenConnection)
+                DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
+            }
+            .padding(.horizontal, 10)
+
+            taskListChrome
+
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
-                    DrawerNavRow(systemName: "wifi", title: en ? "Connection" : "连接与设备", action: onOpenConnection)
-                    DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
-                    recentTasks
+                    taskRows
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, UiSpace.huge)
@@ -576,11 +595,9 @@ struct DrawerView: View {
     }
 
     @ViewBuilder
-    private var recentTasks: some View {
-        let tasks = visibleTasks
+    private var taskListChrome: some View {
         let running = baseTasks.filter { ["pending", "running", "waiting_user", "sleeping"].contains($0.status) }.count
         let total = max(taskTotal, baseTasks.count)
-        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack {
             Text(en ? "Tasks" : "任务")
                 .font(.system(size: 13 * scale, weight: .medium))
@@ -591,14 +608,14 @@ struct DrawerView: View {
                 .font(.system(size: 11 * scale))
                 .foregroundStyle(c.tertiary)
         }
-        .padding(.horizontal, UiSpace.lg)
+        .padding(.horizontal, 22)
         .padding(.top, UiSpace.xxl)
         .padding(.bottom, UiSpace.sm)
 
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(c.tertiary)
             TextField(en ? "Search tasks" : "搜索任务", text: $taskQuery)
-                .font(.system(size: 13 * scale)).foregroundStyle(c.text)
+                .font(.system(size: 12 * scale)).foregroundStyle(c.text)
             if !taskQuery.isEmpty {
                 Button { taskQuery = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(c.tertiary)
@@ -606,11 +623,22 @@ struct DrawerView: View {
                 }.buttonStyle(.plain).accessibilityLabel(en ? "Clear search" : "清空搜索")
             }
         }
-        .padding(.horizontal, 10).frame(minHeight: 44)
-        .background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
-        .padding(.horizontal, UiSpace.sm)
-        .padding(.bottom, UiSpace.xs)
+        .padding(.horizontal, 9)
+        .frame(height: 44)
+        .background(c.surface)
+        .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
+                .stroke(c.borderStrong, lineWidth: 1)
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+    }
 
+    @ViewBuilder
+    private var taskRows: some View {
+        let tasks = visibleTasks
+        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         ForEach(tasks) { task in
             Button { onOpenTask(task.taskId) } label: {
                 VStack(alignment: .leading, spacing: UiSpace.xs) {
