@@ -116,6 +116,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "tasklist.empty"), "暂无任务");
   assert.equal(translate("zh", "tasklist.searchPlaceholder"), "搜索任务…");
   assert.equal(translate("en", "tasklist.noMatches"), "No matching tasks");
+  assert.equal(translate("zh", "tasklist.resizer"), "调整任务列表宽度");
+  assert.equal(translate("en", "tasklist.resizer"), "Resize task list");
   assert.equal(translate("zh", "task.status.completed"), "已完成");
   assert.equal(translate("en", "task.status.waitingUser"), "Waiting for you");
   assert.equal(translate("en", "task.previewTitle", { id: 7 }), "Task #7");

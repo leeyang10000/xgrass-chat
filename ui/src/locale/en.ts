@@ -577,6 +577,7 @@ export const en: Record<LocaleKey, string> = {
   "tasklist.search": "Search tasks",
   "tasklist.searchPlaceholder": "Search tasks…",
   "tasklist.noMatches": "No matching tasks",
+  "tasklist.resizer": "Resize task list",
   "todolist.title": "To-do list",
   "todolist.inProgress": "{count} in progress",
   "todolist.pending": "{count} pending",

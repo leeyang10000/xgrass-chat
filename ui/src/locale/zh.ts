@@ -573,6 +573,7 @@ export const zh = {
   "tasklist.search": "搜索任务",
   "tasklist.searchPlaceholder": "搜索任务…",
   "tasklist.noMatches": "没有匹配的任务",
+  "tasklist.resizer": "调整任务列表宽度",
   "todolist.title": "待办清单",
   "todolist.inProgress": "{count} 进行中",
   "todolist.pending": "{count} 待处理",

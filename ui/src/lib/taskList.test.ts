@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { filterTaskCards, latestTaskCards } from "./taskList.ts";
+import {
+  DEFAULT_TASK_SIDEBAR_WIDTH,
+  MAX_TASK_SIDEBAR_WIDTH,
+  MIN_TASK_SIDEBAR_WIDTH,
+  clampTaskSidebarWidth,
+  filterTaskCards,
+  latestTaskCards,
+  normalizeTaskSidebarWidth,
+  taskSidebarWidthForKey,
+  taskSidebarWidthFromPointer,
+} from "./taskList.ts";
 import type { AssistantEntry, Entry, UserEntry } from "../types.ts";
 
 function user(id: string): UserEntry {
@@ -122,4 +132,23 @@ test("task list search matches id, title, worker and status label", () => {
     [5],
   );
   assert.equal(filterTaskCards(tasks, "  ", () => "").length, 2);
+});
+
+test("task sidebar width clamps, follows the pointer, and has keyboard steps", () => {
+  assert.equal(clampTaskSidebarWidth(240), 240);
+  assert.equal(clampTaskSidebarWidth(100), MIN_TASK_SIDEBAR_WIDTH);
+  assert.equal(clampTaskSidebarWidth(900), MAX_TASK_SIDEBAR_WIDTH);
+  assert.equal(clampTaskSidebarWidth(Number.NaN), DEFAULT_TASK_SIDEBAR_WIDTH);
+  assert.equal(clampTaskSidebarWidth(400, 300), 300);
+  assert.equal(normalizeTaskSidebarWidth("320"), 320);
+  assert.equal(normalizeTaskSidebarWidth("nope"), DEFAULT_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarWidthFromPointer(340, 100), 240);
+  assert.equal(taskSidebarWidthFromPointer(40, 100), MIN_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarWidthFromPointer(700, 100), MAX_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarWidthFromPointer(500, 100, 300), 300);
+  assert.equal(taskSidebarWidthForKey(240, "ArrowRight"), 256);
+  assert.equal(taskSidebarWidthForKey(240, "ArrowLeft"), 224);
+  assert.equal(taskSidebarWidthForKey(200, "Home"), MIN_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarWidthForKey(200, "End"), MAX_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarWidthForKey(240, "Tab"), null);
 });

@@ -8925,14 +8925,58 @@ html.tauri .attachment-preview-overlay {
 }
 
 .task-sidebar {
-  flex: 0 0 240px;
+  position: relative;
+  flex: 0 0 auto;
   width: 240px;
+  min-width: 180px;
+  max-width: 480px;
   display: flex;
   flex-direction: column;
-  min-width: 0;
   min-height: 0;
   border-right: 0.5px solid var(--border);
   background: var(--bg);
+}
+
+.task-sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 8px;
+  z-index: 4;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.task-sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.task-sidebar:hover .task-sidebar-resizer::after,
+.task-sidebar-resizer:focus-visible::after,
+.task-sidebar[data-dragging="true"] .task-sidebar-resizer::after {
+  background: var(--blue);
+}
+
+.task-sidebar-resizer:focus-visible {
+  outline: none;
+}
+
+.task-sidebar[data-dragging="true"] {
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-sidebar-resizer::after {
+    transition: none;
+  }
 }
 
 .task-sidebar-head {
@@ -10319,9 +10363,14 @@ html.tauri .attachment-preview-overlay {
     left: 0;
     bottom: 0;
     z-index: 8;
-    width: min(280px, 85vw);
+    width: min(280px, 85vw) !important;
+    max-width: none;
     flex-basis: auto;
     box-shadow: var(--menu-shadow);
+  }
+
+  .task-sidebar-resizer {
+    display: none;
   }
 
   .app-pane-wrap {
