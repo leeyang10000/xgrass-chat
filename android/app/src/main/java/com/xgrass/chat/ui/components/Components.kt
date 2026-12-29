@@ -390,7 +390,7 @@ fun taskStatusLabel(status: String): String = when (status) {
 }
 
 @Composable
-private fun localizedTaskStatus(status: String): String {
+internal fun localizedTaskStatus(status: String): String {
     if (LocalAppLocale.current != "en") return taskStatusLabel(status)
     return when (status) {
         "pending" -> "Pending"

@@ -33,6 +33,7 @@ import { presentedPathsMatch } from "../present";
 import { PresentedFiles } from "./PresentedFiles";
 import { ChangedFiles } from "./ChangedFiles";
 import { TaskMentionHost } from "./TaskMentionHost";
+import { TurnTaskHeaders } from "./TurnTaskHeader";
 import { AppMessageCard } from "./AppMessageCard";
 import {
   MessageActions,
@@ -351,6 +352,18 @@ export const AssistantView = memo(function AssistantView({
     }),
     taskMentionsFromEntry(entry),
   );
+  const headerTasks = mergeTaskMentionRefs(
+    taskMentionsFromEntry({
+      taskCards: sessionTasks ?? [],
+      taskReports: [],
+    }),
+    taskMentionsFromEntry({
+      taskCards: [],
+      taskReports: entry.taskReports,
+    }),
+  ).filter((task) =>
+    entry.taskReports.some((report) => report.taskId === task.taskId),
+  );
   const cards = (
     <>
       {entry.cards.length > 0 ? (
@@ -528,6 +541,7 @@ export const AssistantView = memo(function AssistantView({
     >
       {currentProcess}
       {processBar}
+      <TurnTaskHeaders tasks={headerTasks} />
 
       {processOpen &&
       (processLoading || entry.processPending) &&

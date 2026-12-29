@@ -554,22 +554,18 @@ struct AssistantRow: View {
                 Label(retry, systemImage: "arrow.clockwise").font(.system(size: 12 * scale))
                     .foregroundStyle(c.amber)
             }
+            ForEach(headerTasks, id: \.taskId) { task in
+                TurnTaskHeader(task: task, onOpen: { onOpenTask(task.taskId) })
+            }
             if !assistant.text.isEmpty {
                 AssistantMarkdownBubble(text: assistant.text, defaultCollapseCode: codeCollapsed,
                                         onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask)
                     .contextMenu {
                         Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
                     }
-                ForEach(unmentionedReports, id: \.taskId) { report in
-                    TaskReportMentionLine(report: report, onOpen: { onOpenTask(report.taskId) })
-                }
-            } else if !mentions.isEmpty {
-                ForEach(mentions, id: \.taskId) { task in
-                    if let report = assistant.taskReports.first(where: { $0.taskId == task.taskId }) {
-                        TaskReportMentionLine(report: report, onOpen: { onOpenTask(task.taskId) })
-                    } else {
-                        TaskMentionChip(task: task, onOpen: { onOpenTask(task.taskId) })
-                    }
+            } else if !leftoverMentions.isEmpty {
+                ForEach(leftoverMentions, id: \.taskId) { task in
+                    TaskMentionChip(task: task, onOpen: { onOpenTask(task.taskId) })
                 }
             }
             if let error = assistant.error {
@@ -693,13 +689,16 @@ struct AssistantRow: View {
         TaskMentions.from(cards: assistant.taskCards, reports: assistant.taskReports)
     }
 
-    private var unmentionedReports: [TaskReportCard] {
-        let mentioned = TaskMentions.mentionedIds(assistant.text, tasks: mentions)
-        var seen = Set<Int>()
-        return assistant.taskReports.filter { report in
-            if mentioned.contains(report.taskId) { return false }
-            return seen.insert(report.taskId).inserted
-        }
+    private var headerTasks: [TaskMentionRef] {
+        TaskMentions.from(cards: [], reports: assistant.taskReports)
+    }
+
+    private var headerIds: Set<Int> {
+        Set(headerTasks.map(\.taskId))
+    }
+
+    private var leftoverMentions: [TaskMentionRef] {
+        mentions.filter { !headerIds.contains($0.taskId) }
     }
 
     private var processArea: some View {
@@ -1118,7 +1117,8 @@ func taskIconBackground(_ status: String, _ c: XColors) -> Color {
 
 func statusLabel(_ status: String, locale: String = "zh") -> String {
     let en = locale == "en"
-    switch status {
+    let key = status == "aborted" ? "interrupted" : status
+    switch key {
     case "completed": return en ? "Completed" : "已完成"
     case "failed": return en ? "Failed" : "失败"
     case "interrupted": return en ? "Interrupted" : "已中断"
@@ -1134,6 +1134,7 @@ func statusColor(_ status: String, _ c: XColors) -> Color {
     switch status {
     case "completed": return c.green
     case "failed": return c.red
+    case "interrupted", "aborted": return c.amber
     case "running", "pending": return c.blue
     case "waiting_user": return c.amber
     default: return c.tertiary
@@ -1583,28 +1584,48 @@ struct TaskMentionChip: View {
     }
 }
 
-private struct TaskReportMentionLine: View {
-    let report: TaskReportCard
+private struct TurnTaskHeader: View {
+    let task: TaskMentionRef
     var onOpen: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     var body: some View {
-        let task = TaskMentionRef(
-            taskId: report.taskId,
-            subAgentName: report.subAgentName,
-            task: report.task,
-            title: report.shortTitle,
-            status: report.status
-        )
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            TaskMentionChip(task: task, onOpen: onOpen)
-            Text(TaskMentions.reportFollowOn(report.status, locale: locale))
-                .font(.system(size: UiMetrics.chatTextSize * scale))
-                .foregroundStyle(c.text)
+        let status = task.status == "aborted" ? "interrupted" : (task.status.isEmpty ? "completed" : task.status)
+        let tone = statusColor(status, c)
+        let label = TaskMentions.label(task, locale: locale)
+        HStack(alignment: .center, spacing: 8) {
+            Text(statusLabel(status, locale: locale))
+                .font(.system(size: 12 * scale, weight: .medium))
+                .foregroundStyle(tone)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(tone.opacity(0.12))
+                .clipShape(Capsule())
+            Button(action: onOpen) {
+                HStack(spacing: 6) {
+                    Text(locale == "en" ? "Task #\(task.taskId)" : "任务 #\(task.taskId)")
+                        .font(.system(size: 13 * scale, weight: .semibold))
+                        .foregroundStyle(c.text)
+                    if !task.subAgentName.isEmpty {
+                        Text("·")
+                            .font(.system(size: 13 * scale))
+                            .foregroundStyle(c.tertiary)
+                        Text(task.subAgentName)
+                            .font(.system(size: 13 * scale, weight: .medium))
+                            .foregroundStyle(c.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(locale == "en" ? "Open \(label)" : "打开\(label)")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(minHeight: 32)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }

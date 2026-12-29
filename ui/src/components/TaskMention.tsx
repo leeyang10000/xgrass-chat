@@ -5,6 +5,10 @@ import css from "./TaskMention.module.css";
 
 const OpenTaskMention = createContext<(task: TaskMentionRef) => void>(() => {});
 
+export function useOpenTaskMention() {
+  return useContext(OpenTaskMention);
+}
+
 export function TaskMentionScope({
   onOpen,
   children,

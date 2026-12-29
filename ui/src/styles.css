@@ -2663,6 +2663,116 @@ html.dialog-open .topbar {
   transform: rotate(180deg);
 }
 
+.turn-task-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: auto;
+  max-width: 100%;
+  margin: 0 0 8px;
+}
+
+.turn-task {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.turn-task-status {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.turn-task-status[data-status="completed"] {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+
+.turn-task-status[data-status="interrupted"] {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+
+.turn-task-status[data-status="failed"] {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+.turn-task-status:not([data-status="completed"]):not([data-status="interrupted"]):not([data-status="failed"]) {
+  color: var(--tertiary);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.turn-task-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.turn-task-ref:hover {
+  background: var(--hover);
+}
+
+.turn-task-ref:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.turn-task-id {
+  flex: none;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.turn-task-dot {
+  flex: none;
+  color: var(--tertiary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.turn-task-agent {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--secondary);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (pointer: coarse) {
+  .turn-task-ref {
+    min-height: 44px;
+  }
+}
+
 .process-section {
   display: flex;
   flex-direction: column;
@@ -3909,6 +4019,10 @@ button.action-time:hover {
   background: transparent;
 }
 
+.task-preview-composer .composer-wrap::before {
+  content: none;
+}
+
 .task-preview-composer .composer,
 .task-preview-composer .queue-panel,
 .task-preview-composer .composer-dock,
@@ -4749,15 +4863,33 @@ button.action-time:hover {
 /* -------------------------------------------------------------- composer */
 
 .composer-wrap {
+  --composer-wrap-pad-left: 24px;
+  --composer-wrap-pad-right: 24px;
   flex: none;
   position: relative;
   z-index: 3;
-  padding: 0 24px calc(10px + env(safe-area-inset-bottom));
+  padding: 0 var(--composer-wrap-pad-right) calc(10px + env(safe-area-inset-bottom))
+    var(--composer-wrap-pad-left);
+  background: none;
+}
+
+.composer-wrap::before {
+  content: "";
+  position: absolute;
+  left: var(--composer-wrap-pad-left);
+  right: var(--composer-wrap-pad-right);
+  top: 0;
+  bottom: 0;
+  max-width: var(--chat-column-max);
+  margin-inline: auto;
   background: linear-gradient(to top, var(--chat-canvas) 58%, transparent);
+  pointer-events: none;
+  z-index: -1;
 }
 
 .composer {
   position: relative;
+  z-index: 1;
   width: 100%;
   max-width: var(--chat-column-max);
   margin: 0 auto;
@@ -7622,9 +7754,12 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   bottom: 168px;
 }
 
-.chat-pane:has(.turn-rail) .transcript,
-.chat-pane:has(.turn-rail) .composer-wrap {
+.chat-pane:has(.turn-rail) .transcript {
   padding-right: 36px;
+}
+
+.chat-pane:has(.turn-rail) .composer-wrap {
+  --composer-wrap-pad-right: 36px;
 }
 
 /* -------------------------------------------------------------- chevron */
@@ -7729,7 +7864,9 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     padding: 0 14px 8px;
   }
   .composer-wrap {
-    padding: 0 14px calc(8px + env(safe-area-inset-bottom));
+    --composer-wrap-pad-left: 14px;
+    --composer-wrap-pad-right: 14px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
   }
   .composer-stacked {
     border-radius: 12px;

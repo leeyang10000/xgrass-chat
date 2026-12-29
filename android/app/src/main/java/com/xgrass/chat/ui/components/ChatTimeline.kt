@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.rotate
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -76,11 +77,8 @@ import com.xgrass.chat.domain.TurnFooterTarget
 import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.domain.TaskMentionRef
 import com.xgrass.chat.domain.deriveTurnFooters
-import com.xgrass.chat.domain.mentionedTaskIds
 import com.xgrass.chat.domain.taskMentionLabel
 import com.xgrass.chat.domain.taskMentionsFromEntry
-import com.xgrass.chat.domain.taskReportFollowOn
-import com.xgrass.chat.data.TaskReportCard
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
@@ -270,44 +268,75 @@ private fun CompactSummary(entry: CompactEntry) {
 @Composable
 private fun AssistantTaskMentionLines(
     mentions: List<TaskMentionRef>,
-    reports: List<TaskReportCard>,
     onOpenTask: (Int) -> Unit,
 ) {
-    val reportsById = remember(reports) { reports.associateBy { it.taskId } }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        for (task in mentions) {
-            val report = reportsById[task.taskId]
-            if (report != null) TaskReportMentionLine(report, onOpenTask)
-            else TaskMentionLine(task, onOpenTask)
-        }
+    Column(Modifier.wrapContentWidth(Alignment.Start), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (task in mentions) TaskMentionLine(task, onOpenTask)
     }
 }
 
 @Composable
-private fun TaskReportMentionLine(report: TaskReportCard, onOpenTask: (Int) -> Unit) {
+private fun TurnTaskHeader(task: TaskMentionRef, onOpenTask: (Int) -> Unit) {
+    val c = LocalXColors.current
     val locale = LocalAppLocale.current
-    val follow = taskReportFollowOn(report.status, locale)
-    val task = TaskMentionRef(
-        taskId = report.taskId,
-        subAgentName = report.subAgentName,
-        task = report.task,
-        title = report.shortTitle,
-        status = report.status,
-    )
+    val scale = chatFontScale()
+    val status = if (task.status == "aborted") "interrupted" else task.status.ifBlank { "completed" }
+    val tone = when (status) {
+        "completed" -> c.green
+        "failed" -> c.red
+        "interrupted" -> c.amber
+        else -> c.tertiary
+    }
+    val label = taskMentionLabel(task, locale)
+    val open = if (locale == "en") "Open $label" else "打开$label"
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 32.dp),
+        Modifier.wrapContentWidth(Alignment.Start).heightIn(min = 32.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        TaskMentionChip(task, onClick = { onOpenTask(task.taskId) })
-        if (follow.isNotEmpty()) {
-            Text(follow, color = LocalXColors.current.text, style = XType.chatBody(chatFontScale()))
+        Text(
+            localizedTaskStatus(status),
+            color = tone,
+            fontWeight = FontWeight.Medium,
+            style = XType.base(12f * scale, 1.5f, FontWeight.Medium),
+            modifier = Modifier
+                .background(tone.copy(alpha = 0.12f), RoundedCornerShape(UiRadius.pill))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(UiRadius.sm))
+                .clickable(role = Role.Button, onClickLabel = open, onClick = { onOpenTask(task.taskId) })
+                .heightIn(min = 32.dp)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                if (locale == "en") "Task #${task.taskId}" else "任务 #${task.taskId}",
+                color = c.text,
+                fontWeight = FontWeight.SemiBold,
+                style = XType.base(13f * scale, 1.5f, FontWeight.SemiBold),
+                maxLines = 1,
+            )
+            if (task.subAgentName.isNotBlank()) {
+                Text("·", color = c.tertiary, style = XType.base(13f * scale, 1.5f))
+                Text(
+                    task.subAgentName,
+                    color = c.secondary,
+                    fontWeight = FontWeight.Medium,
+                    style = XType.base(13f * scale, 1.5f, FontWeight.Medium),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun TaskMentionLine(task: TaskMentionRef, onOpenTask: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.wrapContentWidth(Alignment.Start).heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
         TaskMentionChip(task, onClick = { onOpenTask(task.taskId) })
     }
 }
@@ -371,6 +400,13 @@ private fun AssistantMessage(
         val mentions = remember(entry.taskCards, entry.taskReports) {
             taskMentionsFromEntry(entry.taskCards, entry.taskReports)
         }
+        val headerTasks = remember(entry.taskReports) {
+            taskMentionsFromEntry(emptyList(), entry.taskReports)
+        }
+        val headerIds = remember(headerTasks) { headerTasks.map { it.taskId }.toSet() }
+        for (task in headerTasks) {
+            key("turn-task-${task.taskId}") { TurnTaskHeader(task, onOpenTask) }
+        }
         if (entry.text.isNotBlank()) {
             var menu by remember { mutableStateOf(false) }
             Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
@@ -387,8 +423,9 @@ private fun AssistantMessage(
                     )
                 }
             }
-        } else if (mentions.isNotEmpty()) {
-            AssistantTaskMentionLines(mentions, entry.taskReports, onOpenTask)
+        } else {
+            val leftover = mentions.filter { it.taskId !in headerIds }
+            if (leftover.isNotEmpty()) AssistantTaskMentionLines(leftover, onOpenTask)
         }
         entry.error?.let { ErrorBanner(it) }
         for (card in entry.planCards) {
@@ -397,15 +434,6 @@ private fun AssistantMessage(
                 val source = if (!planCard.path.isNullOrBlank()) PreviewSource.NodeFile(planCard.path, name, "text/markdown")
                     else PreviewSource.InlineText(name, planCard.plan.orEmpty(), "text/markdown")
                 onOpenPreview(PreviewRequest(source))
-            }
-        }
-        if (entry.text.isNotBlank()) {
-            val mentioned = remember(entry.text, mentions) { mentionedTaskIds(entry.text, mentions) }
-            for (report in entry.taskReports.distinctBy { it.taskId }) {
-                if (report.taskId in mentioned) continue
-                key("report-line-${report.taskId}") {
-                    TaskReportMentionLine(report, onOpenTask)
-                }
             }
         }
         for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
