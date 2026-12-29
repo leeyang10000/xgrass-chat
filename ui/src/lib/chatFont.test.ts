@@ -10,8 +10,8 @@ test("host palette ids normalize while unknown values collapse to neutral", () =
   for (const palette of [null, undefined, "", "unknown"]) {
     assert.equal(normalizePalette(palette), "neutral");
   }
-  assert.equal(normalizeChatFontSize(null), 13);
-  assert.equal(normalizeChatFontSize(17), 13);
+  assert.equal(normalizeChatFontSize(null), 15);
+  assert.equal(normalizeChatFontSize(17), 15);
   assert.equal(normalizeChatFontSize("14"), 14);
 });
 
@@ -65,11 +65,11 @@ test("each size updates prose, code and bubble density, not shell dimensions", (
     return [props.get("--chat-line-height"), props.get("--chat-code-size"), props.get("--bubble-padding")];
   });
   assert.deepEqual(values, [
-    ["18px", "10px", "8px 12px"],
-    ["20px", "12px", "10px 14px"],
+    ["20px", "10px", "8px 12px"],
     ["22px", "12px", "10px 14px"],
-    ["23px", "13px", "11px 15px"],
-    ["25px", "13px", "12px 16px"],
-    ["28px", "14px", "13px 18px"],
+    ["24px", "12px", "10px 14px"],
+    ["26px", "13px", "11px 15px"],
+    ["27px", "13px", "12px 16px"],
+    ["31px", "14px", "13px 18px"],
   ]);
 });

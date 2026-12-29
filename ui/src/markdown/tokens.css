@@ -9,8 +9,8 @@
   /* Typography */
   --dsw-font-family: var(--chat-sans);
   --ds-font-family-code: var(--mono);
-  --dsw-font-markdown-base: 400 var(--chat-font-size) / 1.65 var(--chat-sans);
-  --dsw-font-markdown-base-strong: 600 var(--chat-font-size) / 1.65 var(--chat-sans);
+  --dsw-font-markdown-base: 400 var(--chat-font-size) / var(--chat-line-height) var(--chat-sans);
+  --dsw-font-markdown-base-strong: 600 var(--chat-font-size) / var(--chat-line-height) var(--chat-sans);
   --dsw-font-markdown-h1: 600 calc(var(--chat-font-size) * 1.2857) / 1.35 var(--chat-sans);
   --dsw-font-markdown-h2: 600 calc(var(--chat-font-size) * 1.1429) / 1.35 var(--chat-sans);
   --dsw-font-markdown-h3: 600 calc(var(--chat-font-size) * 1.0714) / 1.35 var(--chat-sans);

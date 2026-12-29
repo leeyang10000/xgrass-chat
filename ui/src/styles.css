@@ -47,12 +47,13 @@
   --overlay-gutter: 16px;
   --dialog-mask: rgba(0, 0, 0, 0.55);
   --media-scrim: rgb(242 242 245 / 0.72);
-  --chat-font-size: 13px;
-  --chat-line-height: 20px;
-  --chat-code-size: 12px;
-  --bubble-padding: 10px 14px;
-  --chat-sans: "Geist", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
-    "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
+  --chat-font-size: 15px;
+  --chat-line-height: 26px;
+  --chat-code-size: 13px;
+  --bubble-padding: 11px 15px;
+  /* Chat body is system UI, CJK first. Geist stays on --sans for chrome only. */
+  --chat-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
+    "Microsoft YaHei", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui,
     sans-serif;
   --mono: "SF Mono", SFMono-Regular, "Cascadia Mono", "Cascadia Code", Menlo, Consolas,
     "Liberation Mono", ui-monospace, "Microsoft YaHei", "Meiryo", "Malgun Gothic", monospace;
@@ -2313,6 +2314,8 @@ html.dialog-open .topbar {
 #input,
 .composer-input {
   letter-spacing: normal;
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
 }
 
 .transcript ::selection,
@@ -3258,7 +3261,7 @@ html.dialog-open .topbar {
   color: var(--chat-foreground-strong);
   font-family: var(--chat-sans);
   font-size: var(--chat-font-size);
-  line-height: 1.65;
+  line-height: var(--chat-line-height);
   word-break: break-word;
   user-select: text;
 }
@@ -8812,7 +8815,7 @@ html.dark :is(.slash-item-active, .model-option-active) {
   color: var(--chat-foreground-strong);
   font-family: var(--chat-sans);
   font-size: var(--chat-font-size);
-  line-height: 1.65;
+  line-height: var(--chat-line-height);
 }
 
 @media (pointer: coarse) {

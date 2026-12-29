@@ -3,7 +3,7 @@ export const CHAT_FONT_SIZES = [12, 13, 14, 15, 16, 18] as const;
 
 export type ChatFontSize = (typeof CHAT_FONT_SIZES)[number];
 
-export const DEFAULT_CHAT_FONT_SIZE: ChatFontSize = 13;
+export const DEFAULT_CHAT_FONT_SIZE: ChatFontSize = 15;
 
 const CHAT_FONT_KEY = "xgrass.chatFontSize";
 
@@ -38,7 +38,7 @@ export function applyChatFontSize(size: ChatFontSize) {
   const { code, padding } = CHAT_METRICS[size];
   const { style } = document.documentElement;
   style.setProperty("--chat-font-size", `${size}px`);
-  style.setProperty("--chat-line-height", `${Math.round(size * 20 / 13)}px`);
+  style.setProperty("--chat-line-height", `${Math.round(size * 1.7)}px`);
   style.setProperty("--chat-code-size", `${code}px`);
   style.setProperty("--bubble-padding", padding);
 }
