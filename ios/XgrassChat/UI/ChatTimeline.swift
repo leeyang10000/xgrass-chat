@@ -149,7 +149,7 @@ struct ChatTimelineView: View {
                         Color.clear.frame(height: 1).id(bottomId)
                     }
                     .padding(.top, 8)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, UiMetrics.transcriptBottomFade)
                     .contentShape(Rectangle())
                     .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
                     .background(
@@ -1539,7 +1539,7 @@ private struct CompactSummaryRow: View {
                     }
                 }
                 .foregroundStyle(c.caption)
-                .frame(minHeight: 32)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

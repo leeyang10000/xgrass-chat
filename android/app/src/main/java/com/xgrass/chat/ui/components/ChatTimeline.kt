@@ -121,7 +121,7 @@ fun ChatTimeline(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = UiSpace.md, bottom = UiSpace.lg),
+        contentPadding = PaddingValues(top = UiSpace.md, bottom = UiMetrics.transcriptBottomFade.dp),
     ) {
         itemsIndexed(entries, key = { _, entry -> entry.id }, contentType = { _, entry -> rowKind(entry) }) { index, entry ->
             val previous = entries.getOrNull(index - 1)?.let(::rowKind)
@@ -212,7 +212,7 @@ private fun CompactSummary(entry: CompactEntry) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Row(
             Modifier
-                .heightIn(min = 32.dp)
+                .heightIn(min = 44.dp)
                 .then(
                     if (body.isNotBlank()) {
                         Modifier.clickable(role = Role.Button, onClickLabel = action) { expanded = !expanded }

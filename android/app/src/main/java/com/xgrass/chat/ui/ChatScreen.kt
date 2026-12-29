@@ -351,7 +351,7 @@ fun ChatScreen(
                 Modifier.weight(1f).fillMaxWidth().then(
                     if (transcriptFade) Modifier.drawWithContent {
                         drawContent()
-                        val fadeH = 56.dp.toPx()
+                        val fadeH = UiMetrics.transcriptBottomFade.dp.toPx()
                         val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
                         val left = (size.width - w) / 2f
                         drawRect(

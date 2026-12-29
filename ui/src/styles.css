@@ -2309,7 +2309,7 @@ html.dialog-open .topbar {
      `top: 0` flush under the topbar. Padding on this scroller would inset
      sticky and leave source lines in the gap above the bar. */
   --transcript-pad-top: 26px;
-  padding: 0 24px 10px;
+  padding: 0 24px 56px;
   container-type: inline-size;
 }
 

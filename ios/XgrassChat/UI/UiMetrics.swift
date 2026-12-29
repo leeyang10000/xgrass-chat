@@ -38,6 +38,8 @@ enum UiMetrics {
     static let touchHeight: CGFloat = 48
     static let readingMaxWidth: CGFloat = 720
     static let readingGutter: CGFloat = 16
+    /// Bottom inset so the last transcript row sits above the composer fade.
+    static let transcriptBottomFade: CGFloat = 56
     static let drawerWidth: CGFloat = 320
     static let drawerMinResidual: CGFloat = 56
     /// Chat card scale while the drawer is open (Doubao-style stacked page).

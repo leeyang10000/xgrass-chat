@@ -155,7 +155,7 @@ struct ChatScreen: View {
                             endPoint: .bottom
                         )
                         .frame(maxWidth: UiMetrics.composerMaxWidth)
-                        .frame(height: 56)
+                        .frame(height: UiMetrics.transcriptBottomFade)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                     }

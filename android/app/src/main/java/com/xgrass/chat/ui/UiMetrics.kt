@@ -88,6 +88,8 @@ object UiMetrics {
     const val readingMaxWidth: Float = 720f
     const val readingGutter: Float = 16f
     const val readingVerticalPadding: Float = 8f
+    /** Bottom inset so the last transcript row sits above the composer fade. */
+    const val transcriptBottomFade: Float = 56f
     const val userBubbleMaxFraction: Float = 0.70f
     const val processLead: Float = 24f
     const val processGap: Float = 8f
