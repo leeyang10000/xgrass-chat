@@ -3682,8 +3682,28 @@ button.action-time:hover {
 }
 
 .attachment-preview-card.task-preview-card {
-  width: min(94vw, 920px);
-  height: min(90vh, 880px);
+  width: min(calc(100vw - 64px), 1120px);
+  height: min(calc(100dvh - 64px), 880px);
+}
+
+/* The main-chat green glow reads as a coloured drop shadow on the dialog. */
+.task-preview-card .composer:focus-within {
+  box-shadow: var(--composer-shadow);
+}
+
+.task-preview-split {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.task-preview-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 
 .task-preview-chat {
@@ -3692,6 +3712,34 @@ button.action-time:hover {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* Keep the rail in the dialog flow; the app-wide 820px rule would pin it. */
+.task-preview-card .task-sidebar {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  z-index: 0;
+  width: 240px;
+  max-width: 42%;
+  box-shadow: none;
+}
+
+.task-preview-todo .task-sidebar-item {
+  cursor: default;
+}
+
+.task-preview-todo .task-sidebar-item[data-status="in_progress"] .task-list-text {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.task-preview-todo .task-sidebar-item[data-status="completed"] .task-list-text {
+  color: var(--secondary);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--secondary) 45%, transparent);
 }
 
 .task-preview-head {
@@ -5201,8 +5249,26 @@ button.action-time:hover {
   display: grid;
   place-items: center;
   padding: 32px;
+  overflow: visible;
+  background: transparent;
+}
+
+/* Blur lives on a sibling layer so it cannot clip the card's dialog-shadow
+   (Chromium treats backdrop-filter as overflow: hidden for descendants). */
+.attachment-preview-overlay::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
   background: var(--media-scrim);
   backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+
+.attachment-preview-overlay > * {
+  position: relative;
+  z-index: 1;
 }
 
 .attachment-preview-overlay:has(.file-diff-card) {
@@ -5214,11 +5280,14 @@ button.action-time:hover {
   flex-direction: column;
   width: min(92vw, 980px);
   height: min(88vh, 860px);
+  max-width: 100%;
+  max-height: 100%;
   overflow: hidden;
   border: 0.5px solid var(--border);
   border-radius: var(--radius-xl);
   background: var(--surface);
   box-shadow: var(--dialog-shadow);
+  outline: none;
 }
 
 .attachment-preview-card.file-diff-card {
@@ -10781,7 +10850,22 @@ html.tauri .attachment-preview-overlay {
     box-shadow: var(--menu-shadow);
   }
 
+  .task-preview-card .task-sidebar {
+    position: relative;
+    top: auto;
+    left: auto;
+    bottom: auto;
+    z-index: 0;
+    width: min(200px, 38%) !important;
+    max-width: 42%;
+    box-shadow: none;
+  }
+
   .task-sidebar-resizer {
+    display: none;
+  }
+
+  .task-preview-card .task-sidebar-resizer {
     display: none;
   }
 
@@ -12151,7 +12235,7 @@ html.tauri .attachment-preview-overlay {
 html[data-reduce-effects] .topbar,
 html[data-reduce-effects] .connection-panel,
 html[data-reduce-effects] .drop-overlay,
-html[data-reduce-effects] .attachment-preview-overlay,
+html[data-reduce-effects] .attachment-preview-overlay::before,
 html[data-reduce-effects] .image-lightbox-stage,
 html[data-reduce-effects] .dialog-overlay {
   backdrop-filter: none;
@@ -12166,7 +12250,7 @@ html[data-reduce-effects] .connection-panel {
   .topbar,
   .connection-panel,
   .drop-overlay,
-  .attachment-preview-overlay,
+  .attachment-preview-overlay::before,
   .image-lightbox-stage {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;

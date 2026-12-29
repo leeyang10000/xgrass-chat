@@ -80,6 +80,7 @@ import {
 import { AssistantView } from "./AssistantView";
 import { Composer } from "./Composer";
 import type { QueuedMessage } from "./QueuePanel";
+import { TodoSidebar } from "./TodoSidebar";
 import { TurnRail } from "./TurnRail";
 import { CompactRow, UserRow } from "./UserRow";
 import { Icon } from "../icons";
@@ -120,7 +121,7 @@ function latestTodos(entries: Entry[]): TodoItem[] {
       for (let k = block.steps.length - 1; k >= 0; k--) {
         const step = block.steps[k];
         if (step.kind !== "tool" || step.name !== "todo_write") continue;
-        const raw = step.todos ?? step.details?.todos;
+        const raw = step.todos ?? step.details?.todos ?? step.args?.todos;
         if (!Array.isArray(raw)) continue;
         const items = (raw as TodoItem[]).filter(
           (item) => item && typeof item.content === "string",
@@ -1513,7 +1514,10 @@ export function TaskPreview({
           </button>
         </header>
 
-        <div className="task-preview-chat">
+        <div className="task-preview-split">
+          <TodoSidebar todos={todos} />
+          <div className="task-preview-main">
+            <div className="task-preview-chat">
           <div
             className="attachment-preview-body task-preview-body"
             ref={scrollRef}
@@ -1556,20 +1560,20 @@ export function TaskPreview({
             scrollRef={scrollRef}
             onJump={jumpToRound}
           />
-          {showBack ? (
-            <div className="back-bottom">
-              <button
-                type="button"
-                aria-label={t("app.backToBottom")}
-                onClick={backToBottom}
-              >
-                <Icon name="chevron" size={16} />
-              </button>
+              {showBack ? (
+                <div className="back-bottom">
+                  <button
+                    type="button"
+                    aria-label={t("app.backToBottom")}
+                    onClick={backToBottom}
+                  >
+                    <Icon name="chevron" size={16} />
+                  </button>
+                </div>
+              ) : null}
             </div>
-          ) : null}
-        </div>
 
-        <div className="task-preview-composer">
+            <div className="task-preview-composer">
           {deleted ? (
             <div className="attachment-preview-note task-preview-note">
               {t("task.agentDeleted")}
@@ -1582,7 +1586,6 @@ export function TaskPreview({
               mentions={mentions}
               quotes={quotes}
               queue={queue}
-              todos={todos}
               busySend={busySend}
               skills={skills}
               stats={stats}
@@ -1615,6 +1618,8 @@ export function TaskPreview({
               scope="task"
             />
           )}
+            </div>
+          </div>
         </div>
       </div>
     </div>,

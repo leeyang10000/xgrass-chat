@@ -189,6 +189,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "roleModels.remove"), "Remove");
   assert.equal(translate("zh", "roleModels.none"), "未添加，使用对话模型");
   assert.equal(translate("en", "roleModels.addPlaceholder"), "Choose a model to enable");
+  assert.equal(translate("zh", "todolist.empty"), "暂无待办");
+  assert.equal(translate("en", "todolist.count", { count: 3 }), "3 to-dos");
+  assert.equal(translate("zh", "todolist.status.inProgress"), "进行中");
 });
 
 test("unknown locales fall back to Chinese", () => {
