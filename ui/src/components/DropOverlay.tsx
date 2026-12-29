@@ -1,14 +1,31 @@
+import { useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocale } from "../lib/locale";
 
+const DROP_HOST = {
+  chat: ".chat-pane",
+  task: ".task-preview-card",
+} as const;
+
 /**
- * Full-viewport invitation shown while a file drag is over the page. The
- * overlay is decoration only: `pointer-events: none` keeps drop targeting on
- * the page below, so the window-level enter/leave counter stays balanced.
- * Rendered through a body portal so a transformed ancestor cannot trap it.
+ * Invitation shown while a file drag is over the page. Scoped to the chat
+ * column, or the task popup when that composer is active. Decoration only:
+ * `pointer-events: none` keeps drop targeting on the page below so the
+ * window-level enter/leave counter stays balanced.
  */
-export function DropOverlay({ disabled }: { disabled: boolean }) {
+export function DropOverlay({
+  disabled,
+  scope = "chat",
+}: {
+  disabled: boolean;
+  scope?: "chat" | "task";
+}) {
   const { t } = useLocale();
+  const [host, setHost] = useState<Element | null>(null);
+  useLayoutEffect(() => {
+    setHost(document.querySelector(DROP_HOST[scope]));
+  }, [scope]);
+  if (!host) return null;
   return createPortal(
     <div className="drop-overlay" role="status">
       <div className="drop-overlay-wrap">
@@ -21,7 +38,7 @@ export function DropOverlay({ disabled }: { disabled: boolean }) {
         )}
       </div>
     </div>,
-    document.body,
+    host,
   );
 }
 

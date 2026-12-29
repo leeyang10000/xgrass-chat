@@ -4730,14 +4730,16 @@ button.action-time:hover {
   box-shadow: var(--composer-shadow), var(--focus-ring);
 }
 
-/* Full-viewport drop invitation (decoration only: drops land on the page). */
+/* Drop invitation (decoration only: drops land on the page). Hosted in the
+   chat column or the task popup so sidebars and the window chrome stay clear. */
 .drop-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  z-index: 1000;
+  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: center;
+  border-radius: inherit;
   background: color-mix(in srgb, var(--bg) 72%, transparent);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
@@ -5310,6 +5312,7 @@ button.action-time:hover {
 }
 
 .attachment-preview-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-self: stretch;

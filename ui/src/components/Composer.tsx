@@ -41,6 +41,12 @@ import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
 import { TodoListPanel } from "./TodoListPanel";
 import { ComposerStats } from "./ComposerStats";
+import {
+  cssPointFromPhysical,
+  fileDropAccepts,
+  fileDropShowsOverlay,
+  liveDropRects,
+} from "../lib/fileDrop";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 
@@ -136,47 +142,16 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
-/** Drops landing on the right-hand app pane belong to the open app, not the chat composer. */
-function isAppPaneDropTarget(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest(".app-pane"));
-}
-
-function isPointInsideAppPane(position: { x: number; y: number } | null | undefined): boolean {
-  if (!position) return false;
-  const rect = document.querySelector(".app-pane")?.getBoundingClientRect();
-  if (!rect) return false;
-  return (
-    position.x >= rect.left &&
-    position.x <= rect.right &&
-    position.y >= rect.top &&
-    position.y <= rect.bottom
-  );
-}
-
-const TASK_PREVIEW_SELECTOR = ".task-preview-card";
-
-/** While the task popup is open, only its own composer takes file drops. */
-function hasTaskPreviewCard(): boolean {
-  return document.querySelector(TASK_PREVIEW_SELECTOR) !== null;
-}
-
-function isTaskPreviewDropTarget(target: EventTarget | null): boolean {
-  const card = document.querySelector(TASK_PREVIEW_SELECTOR);
-  return Boolean(card && target instanceof Element && card.contains(target));
-}
-
-function isPointInsideTaskPreview(
-  position: { x: number; y: number } | null | undefined,
-): boolean {
-  if (!position) return false;
-  const rect = document.querySelector(TASK_PREVIEW_SELECTOR)?.getBoundingClientRect();
-  if (!rect) return false;
-  return (
-    position.x >= rect.left &&
-    position.x <= rect.right &&
-    position.y >= rect.top &&
-    position.y <= rect.bottom
-  );
+function cssPointFromTauri(position: {
+  x: number;
+  y: number;
+  toLogical?: (scale: number) => { x: number; y: number };
+}): { x: number; y: number } {
+  const scale = window.devicePixelRatio || 1;
+  if (typeof position.toLogical === "function") {
+    return position.toLogical(scale);
+  }
+  return cssPointFromPhysical(position, scale);
 }
 
 export function Composer({
@@ -277,7 +252,7 @@ export function Composer({
   const [expanded, setExpanded] = useState(false);
   const [micSupported, setMicSupported] = useState(false);
   const [listening, setListening] = useState(false);
-  const [dragDepth, setDragDepth] = useState(0);
+  const [dropHover, setDropHover] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashClosed, setSlashClosed] = useState(false);
   const [caret, setCaret] = useState(0);
@@ -313,67 +288,62 @@ export function Composer({
     if (approval) approvalCard.current?.focus({ preventScroll: true });
   }, [approval?.requestId]);
 
-  // Page-wide drag tracking: the full-viewport overlay is only a display, so
-  // these window listeners own the enter/leave count and keep a drop from
-  // opening in the browser. The composer's own drop handler still adds files.
+  // Window listeners keep the browser from navigating on drop. Overlay
+  // visibility follows the pointer's CSS position, not enter/leave depth:
+  // WebView2 often sends `relatedTarget === null` mid-drag, and iframe app
+  // panes swallow HTML5 events. Tauri native events use physical pixels.
   useEffect(() => {
     const hasFiles = (event: DragEvent) =>
       Array.from(event.dataTransfer?.types ?? []).includes("Files");
-    // While the task popup is open the main composer ignores every drop and
-    // the popup composer only accepts drops inside its own card.
-    const allowsTarget = (target: EventTarget | null): boolean =>
-      scope === "task" ? isTaskPreviewDropTarget(target) : !hasTaskPreviewCard();
+    const syncHover = (x: number, y: number) => {
+      setDropHover(fileDropShowsOverlay(scope, x, y, liveDropRects()));
+    };
     const onDragEnter = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
-      if (isAppPaneDropTarget(event.target)) return;
-      if (!allowsTarget(event.target)) return;
-      setDragDepth((depth) => depth + 1);
+      syncHover(event.clientX, event.clientY);
     };
     const onDragOver = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      const rects = liveDropRects();
+      const show = fileDropShowsOverlay(scope, event.clientX, event.clientY, rects);
+      setDropHover(show);
       if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = isAppPaneDropTarget(event.target)
-          ? "copy"
-          : !allowsTarget(event.target) || blockedRef.current
+        event.dataTransfer.dropEffect =
+          !fileDropAccepts(scope, event.clientX, event.clientY, rects) ||
+          blockedRef.current
             ? "none"
             : "copy";
       }
     };
     const onDragLeave = (event: DragEvent) => {
       if (!hasFiles(event)) return;
-      // `relatedTarget === null` means the pointer left the window entirely.
-      if (!event.relatedTarget) {
-        setDragDepth(0);
-        return;
-      }
       const leftViewport =
         event.clientX <= 0 ||
         event.clientY <= 0 ||
         event.clientX >= window.innerWidth ||
         event.clientY >= window.innerHeight;
-      if (
-        (event.target === document.documentElement || event.target === document.body) &&
-        leftViewport
-      ) {
-        setDragDepth(0);
+      if (leftViewport) {
+        setDropHover(false);
         return;
       }
-      setDragDepth((depth) => Math.max(0, depth - 1));
+      syncHover(event.clientX, event.clientY);
     };
     const onDrop = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
-      setDragDepth(0);
-      if (!allowsTarget(event.target)) return;
-      htmlDropAtRef.current = Date.now();
-      if (isAppPaneDropTarget(event.target)) return;
+      setDropHover(false);
       if (blockedRef.current) return;
+      if (!fileDropAccepts(scope, event.clientX, event.clientY, liveDropRects())) {
+        return;
+      }
       const dropped = Array.from(event.dataTransfer?.files ?? []);
-      if (dropped.length > 0) addFilesRef.current(dropped);
+      if (dropped.length === 0) return;
+      htmlDropAtRef.current = Date.now();
+      addFilesRef.current(dropped);
     };
-    const onDragEnd = () => setDragDepth(0);
+    const onDragEnd = () => setDropHover(false);
     window.addEventListener("dragenter", onDragEnter);
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("dragleave", onDragLeave);
@@ -390,7 +360,7 @@ export function Composer({
 
   // The desktop shell uses Tauri's native drag-drop handler: WebView2 cannot
   // expose OS-dropped files through HTML5 `dataTransfer`, so the native events
-  // carry absolute paths instead. Both paths share the same overlay counter.
+  // carry absolute paths instead. Both paths share the same overlay flag.
   useEffect(() => {
     if (!transport.isTauri) return;
     let disposed = false;
@@ -399,28 +369,20 @@ export function Composer({
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
           const payload = event.payload;
-          if (payload.type === "enter" || payload.type === "over") {
-            const insidePopup = isPointInsideTaskPreview(payload.position);
-            const allowed =
-              scope === "task"
-                ? insidePopup
-                : !hasTaskPreviewCard() && !isPointInsideAppPane(payload.position);
-            setDragDepth(allowed ? 1 : 0);
+          if (payload.type === "leave") {
+            setDropHover(false);
             return;
           }
-          if (payload.type === "leave") {
-            setDragDepth(0);
+          const point = cssPointFromTauri(payload.position);
+          const rects = liveDropRects();
+          if (payload.type === "enter" || payload.type === "over") {
+            setDropHover(fileDropShowsOverlay(scope, point.x, point.y, rects));
             return;
           }
           if (payload.type !== "drop") return;
-          setDragDepth(0);
+          setDropHover(false);
           if (Date.now() - htmlDropAtRef.current < 1000) return;
-          if (isPointInsideAppPane(payload.position)) return;
-          if (scope === "task") {
-            if (!isPointInsideTaskPreview(payload.position)) return;
-          } else if (hasTaskPreviewCard()) {
-            return;
-          }
+          if (!fileDropAccepts(scope, point.x, point.y, rects)) return;
           if (blockedRef.current) return;
           void Promise.all(payload.paths.map((path) => fileFromPath(path)))
             .then((picked) => {
@@ -451,7 +413,7 @@ export function Composer({
     quotes.length > 0;
   // A sandbox approval or the question overlay replaces the input row.
   const blocked = Boolean(approval || question);
-  const dragging = dragDepth > 0;
+  const dragging = dropHover;
   blockedRef.current = blocked;
 
   const activeMention = blocked
@@ -771,7 +733,7 @@ export function Composer({
 
   return (
     <footer className="composer-wrap" data-text-interaction-exclude="">
-      {dragging ? <DropOverlay disabled={blocked} /> : null}
+      {dragging ? <DropOverlay disabled={blocked} scope={scope} /> : null}
       {todos && todos.length > 0 ? <TodoListPanel todos={todos} /> : null}
       {queue.length > 0 ? (
         <QueuePanel
