@@ -1,10 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stageSidecar } from "./prepare-sidecar.mjs";
 
 const root = join(import.meta.dirname, "..");
 const read = (path) => readFileSync(join(root, path), "utf8");
+
+test("only unchanged Windows debug sidecars skip copying", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "xgrass-stage-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const built = join(dir, "built.exe");
+  const dest = join(dir, "staged.exe");
+  await writeFile(built, "first");
+  await utimes(built, 1000000000, 1000000000);
+  assert.equal(await stageSidecar(built, dest, "debug"), true);
+  assert.equal(await stageSidecar(built, dest, "debug"), process.platform !== "win32");
+  assert.equal(await stageSidecar(built, dest, "release"), true);
+
+  await writeFile(built, "other");
+  await utimes(built, 1000000002, 1000000002);
+  assert.equal(await stageSidecar(built, dest, "debug"), true);
+  assert.equal(await readFile(dest, "utf8"), "other");
+  await writeFile(dest, "shorter file");
+  await utimes(dest, 1000000002, 1000000002);
+  assert.equal(await stageSidecar(built, dest, "debug"), true);
+  assert.equal(await readFile(dest, "utf8"), "other");
+});
 
 test("packaging config and build scripts contain no FRP download/distribution chain", () => {
   const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { chmod, copyFile, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "src-tauri", "binaries");
@@ -35,6 +35,23 @@ function parseArgs(argv) {
     else if (arg === "--target") out.target = argv[++i];
   }
   return out;
+}
+
+export async function stageSidecar(built, dest, profile) {
+  // Windows CopyFile preserves the write time. Tauri watches the staged file
+  // and copies it back into target/debug when its build script runs.
+  if (isWindows && profile === "debug") {
+    const source = await stat(built, { bigint: true });
+    const staged = await stat(dest, { bigint: true }).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (staged?.isFile() && staged.size === source.size && staged.mtimeNs === source.mtimeNs) {
+      return false;
+    }
+  }
+  await copyFile(built, dest);
+  if (!isWindows) await chmod(dest, 0o755);
+  return true;
 }
 
 async function main() {
@@ -68,12 +85,10 @@ async function main() {
     ? join(ROOT, "target", target, profile)
     : join(ROOT, "target", profile);
   const built = join(buildDir, EXE);
-  await stat(built);
   await mkdir(OUT_DIR, { recursive: true });
   const ext = isWindows ? ".exe" : "";
   const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
-  await copyFile(built, dest);
-  if (!isWindows) await chmod(dest, 0o755);
+  const copied = await stageSidecar(built, dest, profile);
   if (cross) {
     console.log(
       `[prepare-sidecar] cross target ${target}; skipping embedded self-check (a native ${target} runner must verify it)`,
@@ -81,7 +96,7 @@ async function main() {
   } else {
     verifyEmbeddedSidecar(dest);
   }
-  console.log(`[prepare-sidecar] wrote ${dest}`);
+  console.log(`[prepare-sidecar] ${copied ? "wrote" : "reused"} ${dest}`);
 }
 
 function verifyEmbeddedSidecar(binary) {
@@ -128,7 +143,9 @@ function verifyEmbeddedSidecar(binary) {
   );
 }
 
-main().catch((error) => {
-  console.error(`[prepare-sidecar] ${error.message || error}`);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`[prepare-sidecar] ${error.message || error}`);
+    process.exit(1);
+  });
+}

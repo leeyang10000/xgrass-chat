@@ -68,18 +68,43 @@ zstd = "0.13"
 windows-sys = { version = "0.59", default-features = false }
 libc = "0.2"
 
-# The screenshot hot path (GDI BitBlt, BMP wrapping, window enumeration) runs
-# under `tauri dev`, where the app and its dependencies are unoptimized by
-# default. Keep it fast so the overlay still opens in ~100ms while developing.
-[profile.dev.package.xgrass-chat]
-opt-level = 3
+# Keep source locations without writing full type and variable data to MSVC
+# objects and PDBs. Set CARGO_PROFILE_DEV_DEBUG=2 for local variable inspection.
+[profile.dev]
+debug = "line-tables-only"
 
+[profile.dev.package."*"]
+debug = false
+
+# The desktop crate crops and blends pixels itself. Keep its loops optimized
+# without running the full release optimizer on every Tauri edit.
+[profile.dev.package.xgrass-chat]
+opt-level = 1
+
+# Capture, clipboard and PNG compression are latency-sensitive even in dev.
 [profile.dev.package.xcap]
 opt-level = 3
 
-# PNG encode / decode, pixel conversion and the clipboard all live in
-# dependencies; unoptimized they are an order of magnitude slower and dominate
-# the confirm step in a dev build. Own crates stay debug, so compile times for
-# the code being edited are unchanged.
-[profile.dev.package."*"]
+[profile.dev.package.arboard]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.simd-adler32]
 opt-level = 3
