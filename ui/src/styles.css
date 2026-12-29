@@ -2634,7 +2634,8 @@ html.dialog-open .topbar {
   color: var(--red);
 }
 
-.turn-process[data-state="aborted"] {
+.turn-process[data-state="aborted"],
+.turn-process[data-state="paused"] {
   color: var(--chat-warning);
 }
 

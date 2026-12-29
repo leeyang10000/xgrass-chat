@@ -486,7 +486,7 @@ export const AssistantView = memo(function AssistantView({
       <button
         type="button"
         className="turn-process"
-        data-state={aborted ? "aborted" : failed ? "error" : "done"}
+        data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
         data-open={processOpen || undefined}
         aria-expanded={processOpen}
         onClick={() => setProcessOpen((value) => !value)}
@@ -498,7 +498,7 @@ export const AssistantView = memo(function AssistantView({
       // Verbose keeps the completed bar expanded and non-collapsible.
       <div
         className="turn-process is-static"
-        data-state={aborted ? "aborted" : failed ? "error" : "done"}
+        data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
         data-open
       >
         {settledBar}
