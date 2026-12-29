@@ -40,6 +40,24 @@ final class TaskDetailController: ObservableObject {
         var latestFailure: String? {
             entries.reversed().compactMap(\.assistant).compactMap(\.error).first
         }
+
+        func asChatState() -> ChatState {
+            let transcript = TaskDetailController.skipDuplicateTaskUser(entries, taskText: payload?.taskText ?? "")
+            let loadingTranscript = (loading && payload == nil) || (!full && error == nil && transcript.isEmpty)
+            var chat = ChatState()
+            chat.entries = transcript
+            chat.busy = live || status == "running" || status == "retrying"
+            chat.streamStatus = chat.busy ? "open" : "idle"
+            chat.streamGeneration = generation
+            if let pendingQuestion { chat.questions = [pendingQuestion] }
+            chat.todos = latestTodos
+            chat.planModeActive = planModeActive
+            chat.draft = draft
+            chat.historyError = payload != nil ? error : nil
+            chat.loadingHistory = loadingTranscript
+            chat.notice = retryText
+            return chat
+        }
     }
 
     @Published private(set) var state: State

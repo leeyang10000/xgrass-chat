@@ -95,6 +95,14 @@ struct ChatComposerView: View {
     var onPreviewAttachment: (PendingAttachment) -> Void
     var enableSkills: Bool = false
     var skills: [ComposerSkill] = []
+    /// When set, the composer binds to a task (or other) session instead of the main agent.
+    var hostedState: ChatState? = nil
+    var onHostedDraft: ((String) -> Void)? = nil
+    var onHostedSend: (() -> Bool)? = nil
+    var onHostedCompact: (() -> Void)? = nil
+    var onHostedSetMode: ((Bool) -> Void)? = nil
+    var onHostedAbort: (() -> Void)? = nil
+    var onHostedSkill: ((ComposerSkill) -> Void)? = nil
     @AppStorage("composerFocusTick") private var focusTick = 0
     @StateObject private var voice = VoiceInputController()
     @State private var showFiles = false
@@ -116,7 +124,26 @@ struct ChatComposerView: View {
     @Environment(\.xLocale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var slashQuery: String? { ComposerCommands.slashQuery(chat.state.draft) }
+    private var uiState: ChatState { hostedState ?? chat.state }
+
+    private func applyDraft(_ text: String) {
+        if let onHostedDraft { onHostedDraft(text) } else { chat.updateDraft(text) }
+    }
+    private func applySend() -> Bool {
+        if let onHostedSend { return onHostedSend() }
+        return chat.sendCurrentDraft()
+    }
+    private func applyCompact() {
+        if let onHostedCompact { onHostedCompact() } else { chat.compact() }
+    }
+    private func applySetMode(_ active: Bool) {
+        if let onHostedSetMode { onHostedSetMode(active) } else { chat.setMode(active: active) }
+    }
+    private func applyAbort() {
+        if let onHostedAbort { onHostedAbort() } else { chat.abort() }
+    }
+
+    private var slashQuery: String? { ComposerCommands.slashQuery(uiState.draft) }
     private var slashItems: [BuiltinSlashCommand] {
         guard let slashQuery else { return [] }
         return ComposerCommands.filterBuiltinCommands(slashQuery)
@@ -126,21 +153,21 @@ struct ChatComposerView: View {
         return ComposerCommands.filterSkills(skills, query: slashQuery)
     }
     private var seats: ComposerSeats {
-        composerSeats(busy: chat.state.busy, canSend: canSend, speechAvailable: speechAvailable, recording: voice.recording)
+        composerSeats(busy: uiState.busy, canSend: canSend, speechAvailable: speechAvailable, recording: voice.recording)
     }
     private var mentionRange: MentionQuery? {
         guard slashQuery == nil else { return nil }
-        return ComposerCommands.mentionQuery(chat.state.draft, caret: chat.state.draft.utf16.count)
+        return ComposerCommands.mentionQuery(uiState.draft, caret: uiState.draft.utf16.count)
     }
 
     private var draftBinding: Binding<String> {
-        Binding(get: { chat.state.draft }, set: { chat.updateDraft($0) })
+        Binding(get: { uiState.draft }, set: { applyDraft($0) })
     }
     private var canSend: Bool {
-        !chat.state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !chat.state.draftAttachments.isEmpty
-            || !chat.state.draftMentions.isEmpty
-            || !chat.state.draftQuotes.isEmpty
+        !uiState.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !uiState.draftAttachments.isEmpty
+            || !uiState.draftMentions.isEmpty
+            || !uiState.draftQuotes.isEmpty
     }
     private var busySendNow: Bool {
         appearance.stringPref("busy_send", AppearanceDefaults.busySend) == "now"
@@ -149,11 +176,11 @@ struct ChatComposerView: View {
         VoiceInputController.isAvailable(locale: locale)
     }
     private var showExpand: Bool {
-        !chat.state.draft.isEmpty && composerShowsExpand(lineCount: lineCount, expanded: expanded)
+        !uiState.draft.isEmpty && composerShowsExpand(lineCount: lineCount, expanded: expanded)
     }
     var body: some View {
         VStack(spacing: 6) {
-            if let error = chat.state.submitError ?? voice.error ?? fileError {
+            if let error = uiState.submitError ?? voice.error ?? fileError {
                 HStack(spacing: 8) {
                     Text(error).font(.system(size: 12 * scale)).foregroundStyle(c.red).lineLimit(3)
                     Spacer()
@@ -164,11 +191,11 @@ struct ChatComposerView: View {
                 .background(c.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 10))
                 .padding(.horizontal, 12)
             }
-            if !chat.state.queued.isEmpty { queuePanel }
+            if !uiState.queued.isEmpty { queuePanel }
             if slashQuery != nil { slashMenu }
             if mentionRange != nil { mentionMenu }
-            if chat.state.planModeActive { planChipRow }
-            if !chat.state.draftMentions.isEmpty || !chat.state.draftQuotes.isEmpty { chipRow }
+            if uiState.planModeActive { planChipRow }
+            if !uiState.draftMentions.isEmpty || !uiState.draftQuotes.isEmpty { chipRow }
             composerCard
         }
         .frame(maxWidth: UiMetrics.composerMaxWidth)
@@ -184,14 +211,14 @@ struct ChatComposerView: View {
             mentionItems = await chat.fetchWorkspaceEntries(query: range.query, limit: 30)
             mentionLoading = false
         }
-        .onChange(of: chat.state.draft.isEmpty) { _, empty in
+        .onChange(of: uiState.draft.isEmpty) { _, empty in
             if empty { expanded = false }
         }
         .fileImporter(isPresented: $showFiles, allowedContentTypes: [.item, .image, .movie], allowsMultipleSelection: true) { result in
             handleImport(result)
         }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems,
-                      maxSelectionCount: max(1, 8 - chat.state.draftAttachments.count),
+                      maxSelectionCount: max(1, 8 - uiState.draftAttachments.count),
                       matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -224,7 +251,7 @@ struct ChatComposerView: View {
     }
 
     private var compactLine: Bool {
-        !expanded && lineCount <= 1 && chat.state.draftAttachments.isEmpty
+        !expanded && lineCount <= 1 && uiState.draftAttachments.isEmpty
     }
 
     private var composerCard: some View {
@@ -233,9 +260,9 @@ struct ChatComposerView: View {
         return VStack(spacing: 0) {
             draftAttachmentRow
             HStack(alignment: compactLine ? .center : .bottom, spacing: 4) {
-                if chat.state.draft.isEmpty { addMenu }
+                if uiState.draft.isEmpty { addMenu }
                 composerField
-                    .padding(.leading, chat.state.draft.isEmpty ? 0 : 12)
+                    .padding(.leading, uiState.draft.isEmpty ? 0 : 12)
                 seatActions
             }
             .overlay(alignment: .topTrailing) {
@@ -269,7 +296,7 @@ struct ChatComposerView: View {
                       onFocusChange: { fieldFocused = $0 },
                       onComposingChange: { composing = $0 },
                       onDeleteOnEmpty: {
-                          if let last = chat.state.draftMentions.last {
+                          if let last = uiState.draftMentions.last {
                               chat.removeMention(last)
                           }
                       })
@@ -382,7 +409,7 @@ struct ChatComposerView: View {
     private var chipRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Array(chat.state.draftQuotes.enumerated()), id: \.offset) { index, quote in
+                ForEach(Array(uiState.draftQuotes.enumerated()), id: \.offset) { index, quote in
                     let firstLine = quote.split(separator: "\n").first.map(String.init) ?? ""
                     let label = firstLine.isEmpty
                         ? (locale == "en" ? "Quote" : "引用")
@@ -393,7 +420,7 @@ struct ChatComposerView: View {
                         removeLabel: locale == "en" ? "Remove quote" : "移除引用"
                     ) { chat.removeQuote(at: index) }
                 }
-                ForEach(Array(chat.state.draftMentions.enumerated()), id: \.offset) { _, entry in
+                ForEach(Array(uiState.draftMentions.enumerated()), id: \.offset) { _, entry in
                     composerChip(
                         symbol: entry.kind == "dir" ? "folder" : "doc",
                         label: "@\(entry.path)",
@@ -426,11 +453,11 @@ struct ChatComposerView: View {
 
     private var queuePanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(locale == "en" ? "Queued (\(chat.state.queued.count))" : "排队（\(chat.state.queued.count)）")
+            Text(locale == "en" ? "Queued (\(uiState.queued.count))" : "排队（\(uiState.queued.count)）")
                 .font(.system(size: 11 * scale, weight: .semibold))
                 .foregroundStyle(c.tertiary)
                 .padding(.horizontal, 12).padding(.vertical, 6)
-            ForEach(chat.state.queued) { item in
+            ForEach(uiState.queued) { item in
                 let editing = editingQueueId == item.id
                 HStack(spacing: 4) {
                     if editing {
@@ -482,24 +509,29 @@ struct ChatComposerView: View {
 
     private func chooseBuiltin(_ command: BuiltinSlashCommand) {
         if command.name == "compact" {
-            chat.updateDraft("")
-            chat.compact()
+            applyDraft("")
+            applyCompact()
             return
         }
-        let rest = ComposerCommands.stripSlashToken(chat.state.draft)
-        chat.updateDraft(rest)
-        chat.setMode(active: command.name == "plan")
+        let rest = ComposerCommands.stripSlashToken(uiState.draft)
+        applyDraft(rest)
+        applySetMode(command.name == "plan")
     }
 
     private func chooseSkill(_ skill: ComposerSkill) {
-        chat.updateDraft("/\(skill.name)")
-        _ = chat.sendCurrentDraft()
+        if let onHostedSkill {
+            onHostedSkill(skill)
+            return
+        }
+        applyDraft("/\(skill.name)")
+        _ = applySend()
     }
 
     private func chooseMention(_ entry: WorkspaceEntry) {
+        guard hostedState == nil else { return }
         guard let range = mentionRange else { return }
-        let stripped = ComposerCommands.stripMentionQuery(chat.state.draft, range: range)
-        chat.updateDraft(stripped.text)
+        let stripped = ComposerCommands.stripMentionQuery(uiState.draft, range: range)
+        applyDraft(stripped.text)
         chat.addMention(WorkspaceEntry(path: entry.path, kind: entry.kind))
         mentionItems = []
     }
@@ -523,10 +555,10 @@ struct ChatComposerView: View {
 
     @ViewBuilder
     private var draftAttachmentRow: some View {
-        if !chat.state.draftAttachments.isEmpty {
+        if !uiState.draftAttachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(chat.state.draftAttachments) { file in
+                    ForEach(uiState.draftAttachments) { file in
                         if PreviewKindClassifier.hasImageExtension(file.name), UIImage(data: file.data) != nil {
                             LocalImageThumb(file: file, onTap: { onPreviewAttachment(file) }) {
                                 removeDraft(file)
@@ -575,7 +607,7 @@ struct ChatComposerView: View {
                 Label(locale == "en" ? "Files" : "文件", systemImage: "doc")
             }
             Button {
-                chat.setMode(active: true)
+                applySetMode(true)
             } label: {
                 Label(locale == "en" ? "Plan" : "计划", systemImage: "list.bullet.clipboard")
             }
@@ -611,7 +643,7 @@ struct ChatComposerView: View {
 
     private var planChip: some View {
         Button {
-            chat.setMode(active: false)
+            applySetMode(false)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "list.bullet.clipboard")
@@ -641,7 +673,7 @@ struct ChatComposerView: View {
         HStack(spacing: 2) {
             if seats.showMic {
                 Button {
-                    voice.toggle(locale: locale) { text in chat.updateDraft(text) }
+                    voice.toggle(locale: locale) { text in applyDraft(text) }
                 } label: {
                     if seats.micPrimary {
                         actionCircle(systemName: voice.recording ? "stop.fill" : "waveform",
@@ -662,13 +694,13 @@ struct ChatComposerView: View {
                 }.buttonStyle(.plain)
             }
             if seats.showSend {
-                let enabled = !seats.sendIsStop && composerSendEnabled(canSend: canSend, submitting: chat.state.submitting) || seats.sendIsStop
-                let label = seats.sendIsStop ? "停止" : (chat.state.busy ? (busySendNow ? "插话" : "排队") : "发送")
+                let enabled = !seats.sendIsStop && composerSendEnabled(canSend: canSend, submitting: uiState.submitting) || seats.sendIsStop
+                let label = seats.sendIsStop ? "停止" : (uiState.busy ? (busySendNow ? "插话" : "排队") : "发送")
                 Button {
                     if composing { return }
                     if seats.sendIsStop {
-                        chat.abort()
-                    } else if chat.sendCurrentDraft() {
+                        applyAbort()
+                    } else if applySend() {
                         expanded = false
                         dismissKeyboard()
                     }
@@ -679,7 +711,7 @@ struct ChatComposerView: View {
                                  accessibility: label)
                 }
                 .buttonStyle(.plain)
-                .disabled(seats.sendIsStop ? false : !composerSendEnabled(canSend: canSend, submitting: chat.state.submitting))
+                .disabled(seats.sendIsStop ? false : !composerSendEnabled(canSend: canSend, submitting: uiState.submitting))
             }
         }
     }
@@ -697,13 +729,13 @@ struct ChatComposerView: View {
     }
 
     private func removeDraft(_ file: PendingAttachment) {
-        if let index = chat.state.draftAttachments.firstIndex(where: { $0.id == file.id }) {
+        if let index = uiState.draftAttachments.firstIndex(where: { $0.id == file.id }) {
             chat.removeAttachment(at: index)
         }
     }
 
     private func openCamera() {
-        if chat.state.draftAttachments.count >= 8 {
+        if uiState.draftAttachments.count >= 8 {
             fileError = "最多添加 8 个附件"
             return
         }
@@ -720,7 +752,7 @@ struct ChatComposerView: View {
     }
 
     private func openPhotoPicker() {
-        if chat.state.draftAttachments.count >= 8 {
+        if uiState.draftAttachments.count >= 8 {
             fileError = "最多添加 8 个附件"
             return
         }

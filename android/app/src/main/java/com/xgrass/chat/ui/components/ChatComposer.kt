@@ -111,6 +111,9 @@ fun ChatComposer(
     onSetMode: (Boolean) -> Unit = { container.chatController.setMode(it) },
     onSend: () -> Boolean = { container.chatController.sendCurrentDraft() },
     onAbort: () -> Unit = { container.chatController.abort() },
+    onUpdateDraft: (String) -> Unit = { container.chatController.updateDraft(it, chat.streamGeneration) },
+    onAddMention: (WorkspaceEntry) -> Unit = { container.chatController.addMention(it) },
+    onRemoveMention: (WorkspaceEntry) -> Unit = { container.chatController.removeMention(it) },
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -221,15 +224,15 @@ fun ChatComposer(
                             val rest = ComposerCommands.stripSlashToken(chat.draft)
                             when (command.name) {
                                 "compact" -> {
-                                    controller.updateDraft("")
+                                    onUpdateDraft("")
                                     onCompact()
                                 }
                                 "plan" -> {
-                                    controller.updateDraft(rest)
+                                    onUpdateDraft(rest)
                                     onSetMode(true)
                                 }
                                 "agent" -> {
-                                    controller.updateDraft(rest)
+                                    onUpdateDraft(rest)
                                     onSetMode(false)
                                 }
                             }
@@ -266,8 +269,8 @@ fun ChatComposer(
                     for (entry in mentionItems) {
                         PickerRow(onClick = {
                             val stripped = ComposerCommands.stripMentionQuery(chat.draft, mention)
-                            controller.updateDraft(stripped.text)
-                            controller.addMention(WorkspaceEntry(entry.path, entry.kind))
+                            onUpdateDraft(stripped.text)
+                            onAddMention(WorkspaceEntry(entry.path, entry.kind))
                         }) {
                             Icon(
                                 if (entry.kind == "dir") Icons.Outlined.Folder else Icons.Outlined.Description,
@@ -294,7 +297,7 @@ fun ChatComposer(
             val exitLabel = if (en) "Exit plan mode" else "退出计划模式"
             Row(
                 Modifier.clip(chip).background(c.surface).border(UiRadius.hairline, c.borderStrong, chip)
-                    .clickable(role = Role.Button) { controller.setMode(false) }
+                    .clickable(role = Role.Button) { onSetMode(false) }
                     .semantics { contentDescription = exitLabel }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -330,7 +333,7 @@ fun ChatComposer(
                         },
                         label = "@${entry.path}",
                         removeLabel = if (en) "Remove reference" else "移除引用",
-                        onRemove = { controller.removeMention(entry) },
+                        onRemove = { onRemoveMention(entry) },
                     )
                 }
             }
@@ -396,9 +399,9 @@ fun ChatComposer(
                     onValueChange = { next ->
                         fieldValue = next
                         if (next.text.isEmpty() && chat.draftMentions.isNotEmpty() && chat.draft.isEmpty()) {
-                            controller.removeMention(chat.draftMentions.last())
+                            onRemoveMention(chat.draftMentions.last())
                         } else {
-                            controller.updateDraft(next.text, chat.streamGeneration)
+                            onUpdateDraft(next.text)
                         }
                     },
                     modifier = Modifier.weight(1f)

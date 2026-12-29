@@ -98,6 +98,10 @@ struct ChatTimelineView: View {
     var onRetryHistory: () -> Void
     var onLoadOlder: () -> Void
     var loadImage: ((String) async -> Data?)? = nil
+    var loadingProcess: Set<Int> = []
+    var processErrors: [Int: String] = [:]
+    var onRevealProcess: ((AssistantEntry) -> Void)? = nil
+    var onRetryProcess: ((AssistantEntry, Int) -> Void)? = nil
 
     @State private var following = true
     @State private var pinningBottom = false
@@ -422,7 +426,11 @@ struct ChatTimelineView: View {
                              onPreviewFence: onPreviewFence,
                              onQuote: onQuote,
                              onUsage: { usageMetrics = UsageBox(metrics: $0, durationMs: $1) },
-                             autoExpandProcess: true)
+                             autoExpandProcess: true,
+                             loadingProcess: loadingProcess,
+                             processErrors: processErrors,
+                             onRevealProcess: { onRevealProcess?(assistant) },
+                             onRetryProcess: { seq in onRetryProcess?(assistant, seq) })
             case .compact(let compact):
                 compactRow(compact)
             case .reminder(let reminder):

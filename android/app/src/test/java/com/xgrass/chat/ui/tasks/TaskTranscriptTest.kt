@@ -32,6 +32,30 @@ class TaskTranscriptTest {
     }
 
     @Test
+    fun taskChatStateUsesTheMainAgentTranscriptShape() {
+        val user = UserEntry("u", "fix bug", 1)
+        val state = TaskDetailState(
+            taskId = 7,
+            generation = 3,
+            payload = TaskPreviewPayload.fromJson(JsonObject()).copy(taskText = "fix bug", status = "running"),
+            entries = listOf(user, assistant),
+            loading = false,
+            status = "running",
+            live = true,
+            full = true,
+            draft = "follow up",
+            planModeActive = true,
+        )
+        val chat = state.toChatState(skipDuplicateTaskUser(state.entries, "fix bug"))
+        assertEquals(listOf(assistant.id), chat.entries.map { it.id })
+        assertEquals(true, chat.busy)
+        assertEquals("open", chat.streamStatus)
+        assertEquals("follow up", chat.draft)
+        assertEquals(true, chat.planModeActive)
+        assertEquals(3L, chat.streamGeneration)
+    }
+
+    @Test
     fun skipsOnlyTheFirstMatchingTaskMessage() {
         val user = UserEntry("u", "fix bug", 1)
         val entries = listOf(user, assistant, user.copy(id = "next"))

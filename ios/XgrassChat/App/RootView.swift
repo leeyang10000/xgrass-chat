@@ -269,8 +269,9 @@ struct RootView: View {
                 if let id = taskId {
                     FullScreenOverlay(colors: colors) {
                         TaskDetailScreen(repository: container.taskRepository, chat: chat, nodeManager: nodeManager,
-                                         store: container.store, settings: settings, taskId: id,
+                                         store: container.store, settings: settings, appearance: appearance, taskId: id,
                                          onBack: { taskId = nil },
+                                         onOpenTask: { taskId = $0 },
                                          onOpenPreview: { path, name, mime in
                             openNodePreview(path: path, name: name, mime: mime)
                         },

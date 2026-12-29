@@ -289,6 +289,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                             session = session,
                             onBack = { taskId = null },
                             onOpenPreview = openPreview,
+                            onOpenTask = { taskId = it },
                         )
                     }
                 }

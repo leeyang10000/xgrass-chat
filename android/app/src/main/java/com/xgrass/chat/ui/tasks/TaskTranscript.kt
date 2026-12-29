@@ -34,6 +34,23 @@ internal fun taskHint(taskId: Int, chat: ChatState): TaskDetailResponse? {
     )
 }
 
+internal fun TaskDetailState.toChatState(transcript: List<ChatEntry>): ChatState {
+    val loadingTranscript = loading && payload == null || (!full && error == null && transcript.isEmpty())
+    return ChatState(
+        entries = transcript,
+        busy = live || status == "running" || status == "retrying",
+        streamStatus = if (live || status == "running" || status == "retrying") "open" else "idle",
+        streamGeneration = generation,
+        questions = listOfNotNull(pendingQuestion),
+        todos = latestTodos,
+        planModeActive = planModeActive,
+        draft = draft,
+        historyError = if (payload != null) error else null,
+        loadingHistory = loadingTranscript,
+        notice = retryText,
+    )
+}
+
 internal fun skipDuplicateTaskUser(entries: List<ChatEntry>, taskText: String): List<ChatEntry> {
     if (taskText.isBlank()) return entries
     val index = entries.indexOfFirst { it is UserEntry }

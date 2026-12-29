@@ -116,6 +116,7 @@ fun ChatTimeline(
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenApp: (String) -> Unit = {},
     onQuote: (String) -> Unit = {},
+    onRevealProcess: (AssistantEntry) -> Unit = {},
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     LazyColumn(
@@ -144,6 +145,7 @@ fun ChatTimeline(
                             onOpenPreview = onOpenPreview,
                             onOpenApp = onOpenApp,
                             onQuote = onQuote,
+                            onRevealProcess = onRevealProcess,
                         )
                     }
                 }
@@ -385,12 +387,19 @@ private fun AssistantMessage(
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
     onQuote: (String) -> Unit = {},
+    onRevealProcess: (AssistantEntry) -> Unit = {},
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val hasProcess = entry.hasProcessBar || todos.isNotEmpty()
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(UiSpace.inTurn)) {
-        if (hasProcess) ChatProcess(entry, todos)
+        if (hasProcess) {
+            ChatProcess(
+                entry,
+                todos,
+                onRevealProcess = if (entry.processSeqs.isNotEmpty()) ({ onRevealProcess(entry) }) else null,
+            )
+        }
         entry.retryText?.let {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Outlined.Refresh, null, tint = c.amber, modifier = Modifier.size(14.dp))
