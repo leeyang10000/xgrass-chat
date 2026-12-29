@@ -524,6 +524,7 @@ export default function App() {
     handleScroll: handleFollowScroll,
     backToBottom,
     pinFollow,
+    stickOnOpen,
     releaseFollow,
   } = useFollowScroll(transcriptRef, { contentRef: messagesRef });
   // Lazy history cursor: the next page seq plus its in-flight guard.
@@ -690,8 +691,9 @@ export default function App() {
       olderBeforeSeqRef.current = history.beforeSeq ?? null;
       setHasOlder(hasOlderRef.current);
       runUsageSeenRef.current = false;
+      pinFollow();
     },
-    [],
+    [pinFollow],
   );
 
   const handleHttpAuthFailure = useCallback(
@@ -2237,6 +2239,7 @@ export default function App() {
     olderBeforeSeqRef.current = null;
     olderLoadingRef.current = false;
     olderWarmedRef.current = false;
+    pinFollow();
     setHasOlder(false);
     setLoadingOlder(false);
     sidebarAbortRef.current?.abort();
@@ -2261,7 +2264,7 @@ export default function App() {
       sidebarOlderAbortRef.current?.abort();
       sidebarOlderAbortRef.current = null;
     };
-  }, [commitQueue, generation]);
+  }, [commitQueue, generation, pinFollow]);
 
   useEffect(() => {
     const current = transport.getConnection();
@@ -2815,11 +2818,18 @@ export default function App() {
     const pending = scrollAdjustRef.current;
     if (pending && node) {
       scrollAdjustRef.current = null;
-      scrollTranscriptTo(pending.top + (node.scrollHeight - pending.height));
+      if (followRef.current) {
+        // Prepend while following: skip the restore jump so its scroll event
+        // cannot look like the user moved away from the latest row.
+        scrollTranscriptTo();
+      } else {
+        scrollTranscriptTo(pending.top + (node.scrollHeight - pending.height));
+      }
+    } else if (followRef.current) {
+      // Any list growth (streaming text, task cards, reports, app messages)
+      // pins the transcript when the user is already following the bottom.
+      scrollTranscriptTo();
     }
-    // Any list growth (streaming text, task cards, reports, app messages)
-    // pins the transcript when the user is already following the bottom.
-    if (followRef.current) scrollTranscriptTo();
     // Warm one extra page after boot (user is still at the latest turn), then
     // keep two viewports of slack so scrolling up never waits on the fetch.
     if (!node || !hasOlderRef.current || olderLoadingRef.current) return;
@@ -2830,24 +2840,18 @@ export default function App() {
   }, [entries, loadOlder, scrollTranscriptTo]);
 
   // First paint of the restored history must land on the latest message.
-  // Late layout (images, highlighted code) keeps growing the list, so repeat
-  // the jump for a moment unless the user has already scrolled away.
+  // Late layout (composer draft, images, fonts) keeps changing the viewport,
+  // so repeat the jump for a moment unless the user has already scrolled away.
+  const historyStickRef = useRef(false);
   useLayoutEffect(() => {
-    if (!loaded) return;
-    const jump = () => {
-      if (followRef.current) scrollTranscriptTo();
-    };
-    jump();
-    const frame = window.requestAnimationFrame(() => {
-      jump();
-      window.requestAnimationFrame(jump);
-    });
-    const timer = window.setTimeout(jump, 300);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(timer);
-    };
-  }, [loaded, scrollTranscriptTo]);
+    if (!loaded) {
+      historyStickRef.current = false;
+      return;
+    }
+    if (historyStickRef.current) return;
+    historyStickRef.current = true;
+    return stickOnOpen();
+  }, [loaded, stickOnOpen]);
 
   const handleScroll = () => {
     if (handleFollowScroll() === "pin") return;

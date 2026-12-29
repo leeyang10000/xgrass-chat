@@ -342,6 +342,7 @@ export function TaskPreview({
     handleScroll,
     backToBottom,
     pinFollow,
+    stickOnOpen,
     releaseFollow,
   } = useFollowScroll(scrollRef, { contentRef: messagesRef });
   const catalogRef = useRef<Citation[]>([]);
@@ -1024,22 +1025,16 @@ export function TaskPreview({
     if (followRef.current) scrollTo();
   }, [entries, question?.requestId, planReview?.requestId, retry, followRef, scrollTo]);
 
+  const openStickRef = useRef(false);
   useLayoutEffect(() => {
-    if (!full) return;
-    const jump = () => {
-      if (followRef.current) scrollTo();
-    };
-    jump();
-    const frame = window.requestAnimationFrame(() => {
-      jump();
-      window.requestAnimationFrame(jump);
-    });
-    const timer = window.setTimeout(jump, 300);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(timer);
-    };
-  }, [full, followRef, scrollTo]);
+    if (!full) {
+      openStickRef.current = false;
+      return;
+    }
+    if (openStickRef.current) return;
+    openStickRef.current = true;
+    return stickOnOpen();
+  }, [full, stickOnOpen]);
 
   const changeTaskMode = useCallback(
     (active: boolean) => {

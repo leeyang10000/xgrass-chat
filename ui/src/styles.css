@@ -2301,6 +2301,7 @@ html.dialog-open .topbar {
   min-height: 0;
   overflow-y: auto;
   overflow-x: clip;
+  overflow-anchor: none;
   overscroll-behavior-y: none;
   scrollbar-gutter: stable both-edges;
   /* Top padding lives on `.column` so a sticky code-block banner can pin at
@@ -3852,6 +3853,7 @@ button.action-time:hover {
   flex-direction: column;
   padding: 14px 20px 8px;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
 }
 
