@@ -429,6 +429,19 @@ impl TokenUsage {
             + self.cache_write_tokens.unwrap_or(0)
     }
 
+    /// Billed completion tokens. Google reports `thoughtsTokenCount` disjoint
+    /// from `candidatesTokenCount`; OpenAI-style `reasoning_tokens` are already
+    /// a subset of `output_tokens`. When reasoning exceeds output, add both so
+    /// thinking-only max-token retries are not billed as zero.
+    pub fn billed_output(&self) -> u64 {
+        let reasoning = self.reasoning_tokens.unwrap_or(0);
+        if reasoning > self.output_tokens {
+            self.output_tokens.saturating_add(reasoning)
+        } else {
+            self.output_tokens
+        }
+    }
+
     /// Add another call's usage into this cumulative total.
     pub fn add_assign(&mut self, other: &TokenUsage) {
         self.input_tokens += other.input_tokens;
@@ -734,4 +747,39 @@ pub mod codes {
 /// JSON-schema for an empty object (`{}`), the common tool parameter shape.
 pub fn empty_object_schema() -> Value {
     serde_json::json!({ "type": "object", "properties": {} })
+}
+
+#[cfg(test)]
+mod billed_output_tests {
+    use super::*;
+
+    #[test]
+    fn google_disjoint_thoughts_add_to_output() {
+        let usage = TokenUsage {
+            output_tokens: 200,
+            reasoning_tokens: Some(5000),
+            ..TokenUsage::zero()
+        };
+        assert_eq!(usage.billed_output(), 5200);
+    }
+
+    #[test]
+    fn openai_reasoning_subset_is_not_double_counted() {
+        let usage = TokenUsage {
+            output_tokens: 8000,
+            reasoning_tokens: Some(7000),
+            ..TokenUsage::zero()
+        };
+        assert_eq!(usage.billed_output(), 8000);
+    }
+
+    #[test]
+    fn thinking_only_max_tokens_counts_thoughts() {
+        let usage = TokenUsage {
+            output_tokens: 0,
+            reasoning_tokens: Some(8000),
+            ..TokenUsage::zero()
+        };
+        assert_eq!(usage.billed_output(), 8000);
+    }
 }

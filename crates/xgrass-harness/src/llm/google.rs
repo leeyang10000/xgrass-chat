@@ -341,7 +341,7 @@ impl SseParser for GoogleParser {
                 total_tokens: usage
                     .get("totalTokenCount")
                     .and_then(Value::as_u64)
-                    .or(Some(prompt + output)),
+                    .or(Some(prompt + output + thoughts.unwrap_or(0))),
                 cache_read_tokens: (cached != 0).then_some(cached),
                 cache_write_tokens: None,
                 reasoning_tokens: thoughts,

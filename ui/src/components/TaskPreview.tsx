@@ -55,9 +55,15 @@ import { extractDraft } from "../mentions";
 import { formatBodyWithQuotes } from "../quotes";
 import { parseCompactCommand, parseModeCommand } from "../skills";
 import {
+  EMPTY_LIVE_STREAM,
   EMPTY_SESSION_STATS,
+  clearLiveMeter,
   foldSessionStats,
+  hasTokenUsage,
   normalizeSessionStats,
+  pushLiveDelta,
+  settleLiveMeter,
+  type LiveStreamState,
 } from "../session-stats";
 import { transport } from "../transport";
 import {
@@ -303,6 +309,12 @@ export function TaskPreview({
   const [planMode, setPlanMode] = useState<PlanModeState>({ active: false, pending: false });
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [stats, setStats] = useState(EMPTY_SESSION_STATS);
+  const [liveStream, setLiveStream] = useState<LiveStreamState>(EMPTY_LIVE_STREAM);
+  const liveStreamRef = useRef<LiveStreamState>(EMPTY_LIVE_STREAM);
+  const commitLiveStream = useCallback((next: LiveStreamState) => {
+    liveStreamRef.current = next;
+    setLiveStream(next);
+  }, []);
   const [question, setQuestion] = useState<QuestionAsk | null>(null);
   const [planReview, setPlanReview] = useState<PlanReviewAsk | null>(null);
   const [focusSignal, setFocusSignal] = useState(1);
@@ -417,6 +429,7 @@ export function TaskPreview({
     setCatalog([]);
     catalogRef.current = [];
     setStats(EMPTY_SESSION_STATS);
+    commitLiveStream(EMPTY_LIVE_STREAM);
     setQuestion(null);
     setPlanReview(null);
     setPlanMode({ active: false, pending: false });
@@ -521,6 +534,7 @@ export function TaskPreview({
         return;
       }
       if (event.type === "subagent-settled") {
+        commitLiveStream(settleLiveMeter(liveStreamRef.current));
         setRetry(null);
         setQuestion(null);
         setPlanReview(null);
@@ -622,7 +636,8 @@ export function TaskPreview({
         return;
       }
       if (kind === "interrupted") {
-        setPayload((current) =>
+        commitLiveStream(settleLiveMeter(liveStreamRef.current));
+        setPayload((current) => {
           current
             ? {
                 ...current,
@@ -641,25 +656,35 @@ export function TaskPreview({
         return;
       }
       if (kind === "turn-start") {
+        commitLiveStream(settleLiveMeter(liveStreamRef.current));
         setStats((previous) =>
           foldSessionStats(previous, { type: "turn-start", turn }),
         );
       } else if (kind === "step-start") {
         const step = typeof agent.step === "number" ? agent.step : 0;
+        commitLiveStream(settleLiveMeter(liveStreamRef.current));
         setStats((previous) =>
           foldSessionStats(previous, { type: "step-start", turn, step }),
         );
         return;
       } else if (kind === "context") {
-        setStats((previous) =>
-          foldSessionStats(
-            previous,
-            {
-              ...(agent as unknown as Record<string, unknown>),
-              type: "context",
-            } as unknown as ChatEvent,
-          ),
-        );
+        const contextEvent = {
+          ...(agent as unknown as Record<string, unknown>),
+          type: "context",
+        } as Extract<ChatEvent, { type: "context" }>;
+        if (hasTokenUsage(contextEvent)) {
+          commitLiveStream(clearLiveMeter(liveStreamRef.current));
+        }
+        setStats((previous) => foldSessionStats(previous, contextEvent));
+      }
+      if (kind === "text-delta" || kind === "reasoning-delta") {
+        const delta = typeof agent.text === "string" ? agent.text : "";
+        if (delta) {
+          commitLiveStream({
+            ...liveStreamRef.current,
+            meter: pushLiveDelta(liveStreamRef.current.meter, delta, Date.now()),
+          });
+        }
       }
       if (kind === "message") {
         setPayload((current) =>
@@ -840,6 +865,7 @@ export function TaskPreview({
       sessionIdRef.current = data.task.sessionId ?? null;
       if (incomingFull && data.stats) {
         setStats(normalizeSessionStats(data.stats));
+        commitLiveStream(EMPTY_LIVE_STREAM);
       }
       return incomingFull;
     };
@@ -925,7 +951,7 @@ export function TaskPreview({
       cancelled = true;
       unlisten?.();
     };
-  }, [taskId, commitQueue]);
+  }, [taskId, commitQueue, commitLiveStream]);
 
   const todos = useMemo(() => latestTodos(entries), [entries]);
   const hasTodos = todos.length > 0;
@@ -1610,6 +1636,7 @@ export function TaskPreview({
               busySend={busySend}
               skills={skills}
               stats={stats}
+              live={liveStream}
               onChange={setDraft}
               onFilesChange={setFiles}
               onMentionsChange={setMentions}

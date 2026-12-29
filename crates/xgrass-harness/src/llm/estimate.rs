@@ -4,7 +4,7 @@
 //! composition rows Cursor shows: system prompt, tool schemas, skills, MCP
 //! tools, subagent definitions, and conversation messages.
 
-use super::types::{ContentBlock, Message, ToolSchema};
+use super::types::{ContentBlock, Message, TokenUsage, ToolSchema};
 
 /// One token per four characters, matching DSH `CHARS_PER_TOKEN`.
 const CHARS_PER_TOKEN: usize = 4;
@@ -213,6 +213,55 @@ pub fn estimate_message(message: &Message) -> u64 {
     }
 }
 
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{9FFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+    )
+}
+
+/// Streamed-completion density. CJK is counted denser than occupancy's
+/// 4-chars-per-token rule so thinking-only retries are not undercounted.
+pub fn estimate_completion_tokens(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else if !ch.is_whitespace() {
+            other += 1;
+        }
+    }
+    (cjk * 2 + 2) / 3 + (other + 3) / 4
+}
+
+/// Fallback usage when a provider closes a stream without a usage trailer.
+/// `reasoning_chars` covers thinking that never landed in assembled blocks.
+pub fn estimate_completion_usage(content: &[ContentBlock], reasoning_chars: usize) -> TokenUsage {
+    let mut reasoning_text = String::new();
+    let mut visible_text = String::new();
+    for block in content {
+        match block {
+            ContentBlock::Reasoning { text } => reasoning_text.push_str(text),
+            ContentBlock::Text { text } => visible_text.push_str(text),
+            ContentBlock::ToolCall { arguments, .. } => visible_text.push_str(arguments),
+            _ => {}
+        }
+    }
+    let reasoning = estimate_completion_tokens(&reasoning_text)
+        .max(estimate_chars(reasoning_chars));
+    let visible = estimate_completion_tokens(&visible_text);
+    TokenUsage {
+        output_tokens: visible,
+        reasoning_tokens: (reasoning > 0).then_some(reasoning),
+        ..TokenUsage::zero()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +324,22 @@ mod tests {
         );
         assert_eq!(parts.skills_tokens, 0);
         assert_eq!(parts.subagent_tokens, 0);
+    }
+
+    #[test]
+    fn completion_usage_counts_thinking_only_streams() {
+        let content = vec![ContentBlock::reasoning("abcdefghijklmnop")];
+        let usage = estimate_completion_usage(&content, 0);
+        assert_eq!(usage.output_tokens, 0);
+        assert_eq!(usage.reasoning_tokens, Some(4));
+        assert_eq!(usage.billed_output(), 4);
+    }
+
+    #[test]
+    fn completion_usage_uses_reasoning_char_floor() {
+        let usage = estimate_completion_usage(&[], 16);
+        assert_eq!(usage.reasoning_tokens, Some(4));
+        assert_eq!(usage.billed_output(), 4);
     }
 
     #[test]

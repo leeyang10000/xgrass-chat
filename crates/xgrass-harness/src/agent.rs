@@ -21,7 +21,8 @@ use crate::compaction::{
 };
 use crate::host::{HostFs, HostShell};
 use crate::llm::estimate::{
-    estimate_message, estimate_system_prompt_breakdown, estimate_tool_breakdown,
+    estimate_completion_usage, estimate_message, estimate_system_prompt_breakdown,
+    estimate_tool_breakdown,
 };
 use crate::llm::{
     codes, AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig,
@@ -945,6 +946,9 @@ impl AgentLoop {
                         block: None,
                     });
                     entry.text.push_str(text);
+                    if !order.contains(index) {
+                        order.push(*index);
+                    }
                     self.emit(AgentEvent::TextDelta {
                         index: *index,
                         text: text.clone(),
@@ -962,6 +966,9 @@ impl AgentLoop {
                         block: None,
                     });
                     entry.text.push_str(text);
+                    if !order.contains(index) {
+                        order.push(*index);
+                    }
                     self.emit(AgentEvent::ReasoningDelta {
                         index: *index,
                         text: text.clone(),
@@ -1040,6 +1047,16 @@ impl AgentLoop {
 
         // Close any blocks that the adapter did not explicitly close.
         let content = assemble_blocks(&mut blocks, &order);
+        if !saw_usage {
+            let estimated = estimate_completion_usage(&content, reasoning_chars);
+            if estimated.billed_output() > 0 {
+                usage = estimated;
+                saw_usage = true;
+                self.emit(AgentEvent::Usage {
+                    usage: usage.clone(),
+                });
+            }
+        }
         let interrupted = matches!(reason, FinishReason::Aborted { .. });
 
         match &reason {
@@ -1076,11 +1093,11 @@ impl AgentLoop {
                     }
                     self.append_surface("assistant/message", data, SurfaceOp::Append)?;
                 } else {
-                    self.append(
-                        "assistant/attempt",
-                        json!({ "turn": turn, "step": step, "stream": records }),
-                        true,
-                    )?;
+                    let mut data = json!({ "turn": turn, "step": step, "stream": records });
+                    if saw_usage {
+                        data["usage"] = json!(usage);
+                    }
+                    self.append("assistant/attempt", data, true)?;
                 }
                 self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
                 // A user cancel is not a failure: let `run_turn` see the

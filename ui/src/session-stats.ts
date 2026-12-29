@@ -164,6 +164,100 @@ export function statsTokensPerSecond(stats: SessionStats): number | null {
   return stats.decodeTokens / (stats.decodeMs / 1000);
 }
 
+/** In-flight completion estimate until the official usage note arrives. */
+export interface LiveStreamMeter {
+  tokens: number;
+  startedAt: number;
+}
+
+export const EMPTY_LIVE_METER: LiveStreamMeter = { tokens: 0, startedAt: 0 };
+
+/** Live estimate plus tokens kept from calls that never sent usage. */
+export interface LiveStreamState {
+  meter: LiveStreamMeter;
+  committed: number;
+}
+
+export const EMPTY_LIVE_STREAM: LiveStreamState = {
+  meter: EMPTY_LIVE_METER,
+  committed: 0,
+};
+
+/** CJK denser than 4 chars/token so thinking-only streams are not undercounted. */
+export function estimateTokensFromText(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x3400 && code <= 0x9fff) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0xf900 && code <= 0xfaff)
+    ) {
+      cjk += 1;
+    } else if (code > 32) {
+      other += 1;
+    }
+  }
+  return Math.max(0, Math.round(cjk / 1.5 + other / 4));
+}
+
+export function pushLiveDelta(
+  meter: LiveStreamMeter,
+  text: string,
+  now: number,
+): LiveStreamMeter {
+  const extra = estimateTokensFromText(text);
+  if (extra <= 0) return meter;
+  return {
+    tokens: meter.tokens + extra,
+    startedAt: meter.startedAt > 0 ? meter.startedAt : now,
+  };
+}
+
+/** Official usage replaced the live estimate for this call. */
+export function clearLiveMeter(state: LiveStreamState): LiveStreamState {
+  if (state.meter.tokens <= 0 && state.meter.startedAt <= 0) return state;
+  return { ...state, meter: EMPTY_LIVE_METER };
+}
+
+/**
+ * A new model call started (or the run ended). Keep unbilled live tokens so
+ * thinking-only max-token retries still show in the footer.
+ */
+export function settleLiveMeter(state: LiveStreamState): LiveStreamState {
+  if (state.meter.tokens <= 0) {
+    return state.meter.startedAt <= 0 ? state : { ...state, meter: EMPTY_LIVE_METER };
+  }
+  return {
+    meter: EMPTY_LIVE_METER,
+    committed: state.committed + state.meter.tokens,
+  };
+}
+
+export function liveOutputTokens(state: LiveStreamState): number {
+  return state.committed + state.meter.tokens;
+}
+
+export function statsLiveTotalTokens(stats: SessionStats, live: LiveStreamState): number {
+  return statsTotalTokens(stats) + liveOutputTokens(live);
+}
+
+export function statsLiveTokensPerSecond(
+  stats: SessionStats,
+  live: LiveStreamState,
+  now: number,
+): number | null {
+  const liveMs =
+    live.meter.startedAt > 0 ? Math.max(1, now - live.meter.startedAt) : 0;
+  const tokens = stats.decodeTokens + liveOutputTokens(live);
+  const ms = stats.decodeMs + liveMs;
+  if (ms <= 0 || tokens <= 0) return null;
+  return tokens / (ms / 1000);
+}
+
 /** Average first-token latency across the steps that reported it. */
 export function statsFirstTokenMs(stats: SessionStats): number | null {
   if (stats.ttftSteps <= 0) return null;

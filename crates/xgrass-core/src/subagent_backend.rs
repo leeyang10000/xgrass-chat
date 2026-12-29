@@ -2532,7 +2532,7 @@ fn worker_usage_payload(usage: &xgrass_harness::llm::TokenUsage) -> Value {
     if let Some(value) = usage.total_tokens {
         payload.insert("total_tokens".into(), json!(value));
     }
-    payload.insert("output_tokens".into(), json!(usage.output_tokens));
+    payload.insert("output_tokens".into(), json!(usage.billed_output()));
     Value::Object(payload)
 }
 

@@ -22,6 +22,7 @@ import type {
   WorkspaceEntry,
   WorkspaceMention,
 } from "../types";
+import type { LiveStreamState } from "../session-stats";
 import {
   filterBuiltinCommands,
   filterSkills,
@@ -165,6 +166,7 @@ export function Composer({
   busySend,
   skills,
   stats,
+  live,
   onChange,
   onFilesChange,
   onMentionsChange,
@@ -202,6 +204,7 @@ export function Composer({
   busySend: "queue" | "now";
   skills: SkillInfo[];
   stats: SessionStats;
+  live?: LiveStreamState;
   onChange: (value: string) => void;
   onFilesChange: (files: File[]) => void;
   onMentionsChange: (mentions: WorkspaceMention[]) => void;
@@ -1114,7 +1117,7 @@ export function Composer({
       </div>
 
       <div className="composer-dock">
-        <ComposerStats stats={stats} />
+        <ComposerStats stats={stats} live={live} />
       </div>
       {queue.length > 0 ? (
         <div className="composer-dock-caption">

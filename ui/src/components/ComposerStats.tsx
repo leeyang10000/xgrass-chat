@@ -18,17 +18,20 @@ import {
   formatTokensPerSecond,
 } from "../metrics";
 import {
+  EMPTY_LIVE_STREAM,
   hasActivityStats,
   hasUsageStats,
+  liveOutputTokens,
   statsBilledInput,
   statsContextRows,
   statsContextSegments,
   statsFirstTokenMs,
+  statsLiveTokensPerSecond,
+  statsLiveTotalTokens,
   statsOccupancyPercent,
-  statsTokensPerSecond,
-  statsTotalTokens,
   type ContextBarKey,
   type ContextSegmentKey,
+  type LiveStreamState,
 } from "../session-stats";
 import type { SessionStats } from "../types";
 import css from "./ComposerStats.module.css";
@@ -98,12 +101,27 @@ const SEGMENT_LABEL: Record<ContextSegmentKey, string> = {
  * button with a portaled drill-down panel; the whole row reserves its height
  * even while an empty session has nothing to show.
  */
-export function ComposerStats({ stats }: { stats: SessionStats }) {
+export function ComposerStats({
+  stats,
+  live = EMPTY_LIVE_STREAM,
+}: {
+  stats: SessionStats;
+  live?: LiveStreamState;
+}) {
   const { t } = useLocale();
   const [open, setOpen] = useState<PanelKind | null>(null);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const triggerRef = useRef<HTMLElement | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const streaming = live.meter.startedAt > 0;
+
+  useEffect(() => {
+    if (!streaming) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [streaming, live.meter.startedAt]);
 
   const measure = useCallback(() => {
     const node = triggerRef.current;
@@ -170,13 +188,15 @@ export function ComposerStats({ stats }: { stats: SessionStats }) {
     panel.style.top = `${top}px`;
   }, [open, anchor, stats]);
 
-  const speed = statsTokensPerSecond(stats);
+  const speed = statsLiveTokensPerSecond(stats, live, now);
   const speedText =
     speed === null
       ? null
       : t("stats.tokPerSecond", { tps: formatTokensPerSecond(speed) });
   const billedInput = statsBilledInput(stats);
-  const total = statsTotalTokens(stats);
+  const liveOutput = liveOutputTokens(live);
+  const total = statsLiveTotalTokens(stats, live);
+  const outputTokens = stats.outputTokens + liveOutput;
   const cacheHit = formatCacheHitPercent(stats.cacheReadTokens, billedInput);
   const cacheHitText =
     cacheHit === null ? null : t("stats.cacheHit", { percent: cacheHit });
@@ -185,9 +205,10 @@ export function ComposerStats({ stats }: { stats: SessionStats }) {
 
   const counts = t("stats.counts", { turns: stats.turns, steps: stats.steps });
   const activity = hasActivityStats(stats) ? reading(counts, speedText) : null;
-  const usage = hasUsageStats(stats)
-    ? reading(t("stats.tokenCount", { tokens: formatCompactTokens(total) }), cacheHitText)
-    : null;
+  const usage =
+    hasUsageStats(stats) || liveOutput > 0
+      ? reading(t("stats.tokenCount", { tokens: formatCompactTokens(total) }), cacheHitText)
+      : null;
   const contextReading = occupancy === null ? null : `${occupancy}%`;
 
   const toggle = (kind: PanelKind, event: MouseEvent<HTMLButtonElement>) => {
@@ -384,7 +405,7 @@ export function ComposerStats({ stats }: { stats: SessionStats }) {
                     </>
                   ) : null}
                   <dt>{t("usage.output")}</dt>
-                  <dd>{formatExactTokens(stats.outputTokens)}</dd>
+                  <dd>{formatExactTokens(outputTokens)}</dd>
                 </dl>
               ) : null}
 

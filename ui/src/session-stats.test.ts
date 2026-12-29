@@ -2,17 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { formatCacheHitPercent, formatTokensPerSecond } from "./metrics.ts";
 import {
+  EMPTY_LIVE_STREAM,
   EMPTY_SESSION_STATS,
+  clearLiveMeter,
+  estimateTokensFromText,
   foldDoneStats,
   foldSessionStats,
   hasActivityStats,
   hasContextBreakdown,
   hasUsageStats,
   normalizeSessionStats,
+  pushLiveDelta,
+  settleLiveMeter,
   statsBilledInput,
   statsContextRows,
   statsContextSegments,
   statsFirstTokenMs,
+  statsLiveTokensPerSecond,
+  statsLiveTotalTokens,
   statsOccupancyPercent,
   statsTokensPerSecond,
   statsTotalTokens,
@@ -230,4 +237,29 @@ test("context breakdown last-wins and lists every non-empty row", () => {
     { key: "fill", width: 51 },
   ]);
   assert.deepEqual(statsContextSegments(next, 0), []);
+});
+
+test("live meter estimates tokens and TPS while a call is still streaming", () => {
+  const seeded = fold([
+    { type: "context", output_tokens: 40 },
+    { type: "context", decode_ms: 1000 },
+  ]);
+  let live = EMPTY_LIVE_STREAM;
+  live = { ...live, meter: pushLiveDelta(live.meter, "abcdabcd", 1_000) };
+  assert.equal(live.meter.tokens, 2);
+  assert.equal(statsLiveTotalTokens(seeded, live), 42);
+  assert.equal(statsLiveTokensPerSecond(seeded, live, 1_500), 42 / 1.5);
+
+  live = settleLiveMeter(live);
+  assert.equal(live.committed, 2);
+  assert.equal(live.meter.tokens, 0);
+  live = { ...live, meter: pushLiveDelta(live.meter, "efgh", 2_000) };
+  live = clearLiveMeter(live);
+  assert.equal(live.committed, 2);
+  assert.equal(live.meter.tokens, 0);
+});
+
+test("CJK thinking is denser than four chars per token", () => {
+  assert.equal(estimateTokensFromText("abcd"), 1);
+  assert.ok(estimateTokensFromText("中文思考内容测试文字") > 4);
 });

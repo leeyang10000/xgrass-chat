@@ -121,16 +121,17 @@ fn usage_view_from_event(data: &Value, timings: &BTreeMap<(u64, u64), Value>) ->
     let usage = data.get("usage").and_then(|usage| {
         serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone()).ok()
     })?;
+    let billed_output = usage.billed_output();
     let total = usage
         .total_tokens
-        .unwrap_or_else(|| usage.billed_input() + usage.output_tokens);
+        .unwrap_or_else(|| usage.billed_input() + billed_output);
     let (provider, model) = assistant_route(data);
     let mut view = UsageView {
         input_tokens: usage.input_tokens,
         cache_read_tokens: usage.cache_read_tokens.filter(|value| *value > 0),
         cache_write_tokens: usage.cache_write_tokens.filter(|value| *value > 0),
         total_tokens: total,
-        output_tokens: usage.output_tokens,
+        output_tokens: billed_output,
         provider,
         model,
         first_token_ms: None,
@@ -1573,22 +1574,23 @@ fn session_stats(events: &[xgrass_harness::session::SessionEvent]) -> SessionSta
                 }
                 stats.steps += 1;
             }
-            "assistant/message" => {
+            "assistant/message" | "assistant/attempt" => {
                 let Some(usage) = event.data.get("usage").and_then(|usage| {
                     serde_json::from_value::<xgrass_harness::llm::TokenUsage>(usage.clone()).ok()
                 }) else {
                     continue;
                 };
+                let billed = usage.billed_output();
                 stats.input_tokens += usage.input_tokens;
                 stats.cache_read_tokens += usage.cache_read_tokens.unwrap_or(0);
                 stats.cache_write_tokens += usage.cache_write_tokens.unwrap_or(0);
-                stats.output_tokens += usage.output_tokens;
+                stats.output_tokens += billed;
                 stats.pressure_tokens = Some(usage.billed_input());
                 if let (Some(turn), Some(step)) = (
                     event.data.get("turn").and_then(Value::as_u64),
                     event.data.get("step").and_then(Value::as_u64),
                 ) {
-                    output_by_step.insert((turn, step), usage.output_tokens);
+                    output_by_step.insert((turn, step), billed);
                 }
             }
             "xgrass/timing" => {
@@ -2933,6 +2935,67 @@ mod tests {
         assert_eq!(stats["pressureTokens"], 100);
         assert_eq!(stats["contextWindow"], 128000);
         assert_eq!(stats["systemTokens"], 50);
+    }
+
+    #[test]
+    fn session_stats_count_disjoint_reasoning_and_abandoned_attempts() {
+        let events = vec![
+            event(0, "step/start", json!({ "turn": 1, "step": 1 })),
+            event(
+                1,
+                "assistant/attempt",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "usage": {
+                        "inputTokens": 10,
+                        "outputTokens": 0,
+                        "reasoningTokens": 8000,
+                    },
+                }),
+            ),
+            event(
+                2,
+                "xgrass/timing",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "decodeMs": 4000,
+                    "durationMs": 5000,
+                    "firstTokenMs": 200,
+                }),
+            ),
+            event(3, "step/start", json!({ "turn": 1, "step": 2 })),
+            event(
+                4,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 2,
+                    "usage": {
+                        "inputTokens": 20,
+                        "outputTokens": 100,
+                        "reasoningTokens": 50,
+                    },
+                }),
+            ),
+            event(
+                5,
+                "xgrass/timing",
+                json!({
+                    "turn": 1,
+                    "step": 2,
+                    "decodeMs": 500,
+                    "durationMs": 800,
+                    "firstTokenMs": 100,
+                }),
+            ),
+        ];
+        let stats = child_session_stats(&events);
+        assert_eq!(stats["outputTokens"], 8100);
+        assert_eq!(stats["decodeTokens"], 8100);
+        assert_eq!(stats["steps"], 2);
+        assert_eq!(stats["inputTokens"], 30);
     }
 
     #[test]

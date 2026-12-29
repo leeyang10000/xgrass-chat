@@ -196,10 +196,15 @@ import { planCardFromDetails } from "./plan";
 import { presentedFromDetails } from "./present";
 import { citationsFromDetails, mergeCitations } from "./citations";
 import {
+  EMPTY_LIVE_STREAM,
   EMPTY_SESSION_STATS,
+  clearLiveMeter,
   foldDoneStats,
   foldSessionStats,
   hasTokenUsage,
+  pushLiveDelta,
+  settleLiveMeter,
+  type LiveStreamState,
 } from "./session-stats";
 
 function addCard(assistant: AssistantEntry, schedule: ScheduleRecord): AssistantEntry {
@@ -390,6 +395,12 @@ export default function App() {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
   const [sessionStats, setSessionStats] = useState<SessionStats>(EMPTY_SESSION_STATS);
+  const [liveStream, setLiveStream] = useState<LiveStreamState>(EMPTY_LIVE_STREAM);
+  const liveStreamRef = useRef<LiveStreamState>(EMPTY_LIVE_STREAM);
+  const commitLiveStream = useCallback((next: LiveStreamState) => {
+    liveStreamRef.current = next;
+    setLiveStream(next);
+  }, []);
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [mentions, setMentions] = useState<WorkspaceMention[]>([]);
@@ -686,13 +697,14 @@ export default function App() {
       setEntries(converted.entries);
       setSchedules(converted.schedules);
       setSessionStats(converted.stats);
+      commitLiveStream(EMPTY_LIVE_STREAM);
       hasOlderRef.current = Boolean(history.hasMore && history.beforeSeq != null);
       olderBeforeSeqRef.current = history.beforeSeq ?? null;
       setHasOlder(hasOlderRef.current);
       runUsageSeenRef.current = false;
       pinFollow();
     },
-    [pinFollow],
+    [commitLiveStream, pinFollow],
   );
 
   const handleHttpAuthFailure = useCallback(
@@ -1235,12 +1247,15 @@ export default function App() {
     const pending = pendingDeltasRef.current;
     if (pending.length === 0) return;
     pendingDeltasRef.current = [];
+    let meter = liveStreamRef.current.meter;
+    const stamped = Date.now();
     setEntries((previous) =>
       withLiveAssistant(
         previous,
         (assistant) => {
           let next = assistant;
           for (const chunk of pending) {
+            meter = pushLiveDelta(meter, chunk.delta, stamped);
             next =
               chunk.kind === "text"
                 ? appendText(finishThinking(next), chunk.delta)
@@ -1251,8 +1266,11 @@ export default function App() {
         false,
       ),
     );
+    if (meter !== liveStreamRef.current.meter) {
+      commitLiveStream({ ...liveStreamRef.current, meter });
+    }
     scheduleTranscriptFollow();
-  }, [scheduleTranscriptFollow]);
+  }, [commitLiveStream, scheduleTranscriptFollow]);
 
   const scheduleFlush = useCallback(() => {
     if (frameRef.current !== null) return;
@@ -1525,6 +1543,7 @@ export default function App() {
         }
 
         case "turn-start":
+          commitLiveStream(settleLiveMeter(liveStreamRef.current));
           setRunning(true);
           setNow(Date.now());
           setApprovalQueue([]);
@@ -1561,6 +1580,7 @@ export default function App() {
           break;
 
         case "step-start":
+          commitLiveStream(settleLiveMeter(liveStreamRef.current));
           setSessionStats((stats) => foldSessionStats(stats, event));
           break;
 
@@ -1991,6 +2011,7 @@ export default function App() {
           break;
 
         case "done":
+          commitLiveStream(settleLiveMeter(liveStreamRef.current));
           setSessionStats((stats) =>
             foldDoneStats(stats, event, runUsageSeenRef.current),
           );
@@ -2048,7 +2069,10 @@ export default function App() {
           break;
 
         case "context":
-          if (hasTokenUsage(event)) runUsageSeenRef.current = true;
+          if (hasTokenUsage(event)) {
+            runUsageSeenRef.current = true;
+            commitLiveStream(clearLiveMeter(liveStreamRef.current));
+          }
           setSessionStats((stats) => foldSessionStats(stats, event));
           // Usage can arrive after `done` already settled the row, so target
           // the newest assistant instead of only the live one. A late note
@@ -2175,6 +2199,7 @@ export default function App() {
       flushQueued,
       attachAppProxy,
       compactionJobError,
+      commitLiveStream,
     ],
   );
   handleEventRef.current = handleEvent;
@@ -2204,6 +2229,7 @@ export default function App() {
     setEntries([]);
     setSchedules([]);
     setSessionStats(EMPTY_SESSION_STATS);
+    commitLiveStream(EMPTY_LIVE_STREAM);
     commitQueue([]);
     setRunning(false);
     setApprovalQueue([]);
@@ -2256,7 +2282,7 @@ export default function App() {
       sidebarOlderAbortRef.current?.abort();
       sidebarOlderAbortRef.current = null;
     };
-  }, [commitQueue, generation, pinFollow]);
+  }, [commitLiveStream, commitQueue, generation, pinFollow]);
 
   useEffect(() => {
     const current = transport.getConnection();
@@ -3156,6 +3182,7 @@ export default function App() {
         busySend={busySend}
         skills={skills}
         stats={sessionStats}
+        live={liveStream}
         onChange={setDraft}
         onFilesChange={setFiles}
         onMentionsChange={setMentions}
