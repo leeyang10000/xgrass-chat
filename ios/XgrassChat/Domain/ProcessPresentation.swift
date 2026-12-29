@@ -209,4 +209,127 @@ enum ProcessPresentation {
         if path.isEmpty { return "" }
         return (path as NSString).lastPathComponent
     }
+
+    static func liveRunningTitle(_ assistant: AssistantEntry, locale: String = "zh") -> String {
+        let en = locale == "en"
+        if let kind = runningKind(assistant.tools) { return liveLabel(kind, en: en) }
+        if assistant.tools.isEmpty { return en ? "Analyzing request" : "正在思考" }
+        let title = settledGroupTitle(assistant.tools, en: en)
+        return en ? "\(title), thinking about the next step" : "\(title)，正在思考下一步"
+    }
+
+    static func runningStatusLabel(_ assistant: AssistantEntry, now: Int64, locale: String = "zh") -> String {
+        let duration = TurnMetrics.wallDuration(max(1000, now - assistant.timestamp))
+        return "\(liveRunningTitle(assistant, locale: locale)) \(duration) ···"
+    }
+
+    private static let kindOrder = [
+        "commands", "edit", "write", "present", "read", "readImage", "search",
+        "webFetch", "webSearch", "code", "plan", "subagents", "questions", "tools",
+    ]
+
+    private static func toolProcessKind(_ name: String) -> String {
+        if name == "read" { return "read" }
+        if name == "read_image" { return "readImage" }
+        if name == "grep" || name == "glob" || name.hasSuffix("_inspect") { return "search" }
+        if name == "write" { return "write" }
+        if name == "edit" || name == "apply_patch" { return "edit" }
+        if name == "present" { return "present" }
+        if name == "bash" || name == "powershell" || name == "pwsh" ||
+            name == "exec_command" || name == "write_stdin" || name.hasPrefix("terminal_") {
+            return "commands"
+        }
+        if name == "run_code" || name == "cua_run_code" { return "code" }
+        if name == "web_search" { return "webSearch" }
+        if name == "web_fetch" { return "webFetch" }
+        if name == "subagent" || name.hasPrefix("subagent_") || name == "agent_class" ||
+            name == "sub_agent" || name == "dispatch_task" || name == "send_subagent" {
+            return "subagents"
+        }
+        if name == "todo_write" || name == "create_goal" || name == "update_goal" || name == "get_goal" {
+            return "plan"
+        }
+        if name == "ask_user_question" || name == "request_user_input" { return "questions" }
+        return "tools"
+    }
+
+    private static func runningKind(_ tools: [ToolUI]) -> String? {
+        var last: String? = nil
+        for tool in tools.reversed() where tool.running {
+            let kind = toolProcessKind(tool.name)
+            if kind == "questions" { return kind }
+            if last == nil { last = kind }
+        }
+        return last
+    }
+
+    private static func liveLabel(_ kind: String, en: Bool) -> String {
+        switch kind {
+        case "read": return en ? "Reading file" : "正在读取"
+        case "readImage": return en ? "Reading image" : "正在读取"
+        case "write": return en ? "Writing file" : "正在写入"
+        case "edit": return en ? "Editing file" : "正在修改"
+        case "present": return en ? "Delivering files" : "正在交付"
+        case "search": return en ? "Searching code" : "正在搜索"
+        case "commands": return en ? "Running command" : "正在运行"
+        case "code": return en ? "Running code" : "正在运行"
+        case "webSearch": return en ? "Searching web" : "正在搜索"
+        case "webFetch": return en ? "Fetching web page" : "正在访问"
+        case "plan": return en ? "Updating plan" : "正在更新"
+        case "subagents": return en ? "Coordinating subagents" : "正在协调"
+        case "questions": return en ? "Waiting for you" : "等待操作"
+        default: return en ? "Calling tool" : "正在调用"
+        }
+    }
+
+    private static func doneLabel(_ kind: String, tools: [ToolUI], en: Bool) -> String {
+        if kind != "tools" {
+            switch kind {
+            case "read": return en ? "Read file" : "已读取文件"
+            case "readImage": return en ? "Read image" : "已读取图片"
+            case "write": return en ? "Wrote file" : "已写入文件"
+            case "edit": return en ? "Edited file" : "修改了文件"
+            case "present": return en ? "Delivered files" : "已交付文件"
+            case "search": return en ? "Searched code" : "已搜索代码"
+            case "commands": return en ? "Ran command" : "执行了命令"
+            case "code": return en ? "Ran code" : "运行了代码"
+            case "webSearch": return en ? "Searched web" : "已搜索网页"
+            case "webFetch": return en ? "Fetched web page" : "已访问网页"
+            case "plan": return en ? "Updated plan" : "更新了计划"
+            case "subagents": return en ? "Coordinated subagents" : "已协调子智能体"
+            case "questions": return en ? "Asked the user" : "向用户提出了问题"
+            default: return en ? "Called tool" : "已调用工具"
+            }
+        }
+        let names = Set(tools.filter { toolProcessKind($0.name) == "tools" }.map(\.name))
+        if names.count != 1 { return en ? "Called tool" : "已调用工具" }
+        let name = names.first ?? ""
+        if let title = tools.first(where: { $0.name == name })?.title, !title.isEmpty { return title }
+        return name.isEmpty ? (en ? "Called tool" : "已调用工具") : name
+    }
+
+    private static func continuation(_ label: String) -> String {
+        if label.hasPrefix("已") { return String(label.dropFirst()) }
+        guard let first = label.first else { return label }
+        return first.lowercased() + label.dropFirst()
+    }
+
+    private static func settledGroupTitle(_ tools: [ToolUI], en: Bool) -> String {
+        var counts: [String: Int] = [:]
+        for tool in tools { counts[toolProcessKind(tool.name), default: 0] += 1 }
+        let ranked = counts.sorted {
+            if $0.value != $1.value { return $0.value > $1.value }
+            return (kindOrder.firstIndex(of: $0.key) ?? 99) < (kindOrder.firstIndex(of: $1.key) ?? 99)
+        }
+        let labels = ranked.prefix(3).map { doneLabel($0.key, tools: tools, en: en) }
+        guard let first = labels.first else { return en ? "Thought" : "思考完成" }
+        if labels.count == 1 { return first }
+        if labels.count == 2 {
+            let second = continuation(labels[1])
+            return en ? "\(first) and \(second)" : "\(first)并\(second)"
+        }
+        let title = ([first] + labels.dropFirst().map(continuation)).joined(separator: en ? ", " : "，")
+        if ranked.count > 3 { return en ? "\(title), etc." : "\(title)等" }
+        return title
+    }
 }

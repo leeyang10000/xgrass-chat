@@ -736,6 +736,12 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "aborted", hasError: false, durationMs: 0), "已停止")
         XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "interrupted", hasError: false, durationMs: 2_000), "已暂停")
         XCTAssertEqual(TurnActions.processStatus(live: true, thinkingRunning: true, toolsRunning: false, stopReason: "stop", hasError: false, durationMs: 0), "正在思考")
+        var live = AssistantEntry(id: "live", timestamp: 1_000)
+        live.live = true
+        XCTAssertEqual(ProcessPresentation.liveRunningTitle(live), "正在思考")
+        XCTAssertEqual(ProcessPresentation.runningStatusLabel(live, now: 3_000), "正在思考 2s ···")
+        live.tools = [ToolUI(id: "1", name: "bash", running: true)]
+        XCTAssertEqual(ProcessPresentation.liveRunningTitle(live), "正在运行")
         XCTAssertEqual(TurnActions.processCountsLabel("2 次思考 · 1 次读取"), "+ 2 次思考，1 次读取")
         let now = Date()
         XCTAssertEqual(RelativeTimestamp.short(Int64(now.timeIntervalSince1970 * 1000) - 12_000, now: now), "刚刚")

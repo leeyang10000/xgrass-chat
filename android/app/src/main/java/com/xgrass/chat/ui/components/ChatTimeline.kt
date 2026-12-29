@@ -477,6 +477,7 @@ private fun AssistantMessage(
                     .border(UiRadius.hairline, c.amber.copy(alpha = 0.3f), shape).padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
+        if (entry.live) RunningStatus(entry)
         if (footer != null) ReplyActionRow(target = footer)
     }
 }

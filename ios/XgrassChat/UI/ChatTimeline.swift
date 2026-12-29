@@ -705,6 +705,9 @@ struct AssistantRow: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(c.amber.opacity(0.3), lineWidth: 0.5))
             }
+            if assistant.live {
+                RunningStatusView(assistant: assistant)
+            }
             if let footer {
                 HStack(spacing: 4) {
                     if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1691,5 +1694,111 @@ private struct TurnTaskHeader: View {
             .accessibilityLabel(locale == "en" ? "Open \(label)" : "打开\(label)")
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+private struct RunningStatusView: View {
+    let assistant: AssistantEntry
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let now = Int64(context.date.timeIntervalSince1970 * 1000)
+            let label = ProcessPresentation.runningStatusLabel(assistant, now: now, locale: locale)
+            HStack(spacing: 7) {
+                RunningGlyph(reduceMotion: reduceMotion, color: c.blue)
+                RunningShimmerText(
+                    text: label,
+                    color: c.blue,
+                    highlight: c.dark ? c.blueStrong : c.blue,
+                    fontSize: 12.5 * scale,
+                    reduceMotion: reduceMotion
+                )
+            }
+            .frame(minHeight: 28, alignment: .leading)
+            .padding(.top, 8)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.updatesFrequently)
+        }
+    }
+}
+
+private struct RunningGlyph: View {
+    let reduceMotion: Bool
+    let color: Color
+    @State private var spinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.25)
+            .stroke(color, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            .background(
+                Circle().stroke(color.opacity(0.26), lineWidth: 1.4)
+            )
+            .frame(width: 13, height: 13)
+            .rotationEffect(.degrees(-90 + (reduceMotion ? 0 : (spinning ? 360 : 0))))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 0.76).repeatForever(autoreverses: false)) {
+                    spinning = true
+                }
+            }
+    }
+}
+
+private struct RunningShimmerText: View {
+    let text: String
+    let color: Color
+    let highlight: Color
+    let fontSize: CGFloat
+    let reduceMotion: Bool
+    @State private var startedAt = Date()
+
+    var body: some View {
+        let label = Text(text)
+            .font(.system(size: fontSize))
+            .monospacedDigit()
+        if reduceMotion {
+            label.foregroundStyle(color)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 48.0, paused: false)) { context in
+                let elapsed = context.date.timeIntervalSince(startedAt)
+                let progress = shimmerProgress(elapsed)
+                label
+                    .foregroundStyle(color)
+                    .overlay {
+                        label
+                            .foregroundStyle(highlight)
+                            .mask {
+                                GeometryReader { geo in
+                                    let width = max(geo.size.width, 1)
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: .clear, location: 0),
+                                            .init(color: .white, location: 0.4),
+                                            .init(color: .white, location: 0.6),
+                                            .init(color: .clear, location: 1),
+                                        ],
+                                        startPoint: UnitPoint(x: 0, y: 1),
+                                        endPoint: UnitPoint(x: 1, y: 0)
+                                    )
+                                    .frame(width: width, height: geo.size.height)
+                                    .offset(x: -width + CGFloat(progress) * 2 * width)
+                                }
+                            }
+                    }
+            }
+        }
+    }
+
+    private func shimmerProgress(_ elapsed: TimeInterval) -> Double {
+        if elapsed < 0.3 { return 0 }
+        let cycle = (elapsed - 0.3).truncatingRemainder(dividingBy: 1.5)
+        if cycle >= 1 { return 1 }
+        return cycle / 1.0
     }
 }

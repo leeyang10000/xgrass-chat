@@ -6,6 +6,9 @@ import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.JobEntry
 import com.xgrass.chat.domain.ProcessCountBuckets
 import com.xgrass.chat.domain.ToolUi
+import com.xgrass.chat.domain.liveRunningTitle
+import com.xgrass.chat.domain.runningStatusDuration
+import com.xgrass.chat.domain.runningStatusLabel
 import com.xgrass.chat.ui.TimelineRowKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,6 +38,20 @@ class ChatPresentationTest {
         assertEquals("Failed", processStatus(entry.copy(error = "failed"), "en"))
         assertEquals("last", thinkingPreview("first\nlast\n  ", running = true))
         assertEquals("first", thinkingPreview("first\nlast\n", running = false))
+    }
+
+    @Test
+    fun liveTailMatchesTauriThinkingStatus() {
+        val live = entry.copy(live = true, timestamp = 1_000L)
+        assertEquals("正在思考", liveRunningTitle(live, "zh"))
+        assertEquals("Analyzing request", liveRunningTitle(live, "en"))
+        assertEquals("正在运行", liveRunningTitle(live.copy(tools = listOf(ToolUi("1", "bash", running = true))), "zh"))
+        assertEquals(
+            "已访问网页，正在思考下一步",
+            liveRunningTitle(live.copy(tools = listOf(ToolUi("2", "web_fetch"))), "zh"),
+        )
+        assertEquals("正在思考 2s ···", runningStatusLabel(live, now = 3_000L, locale = "zh"))
+        assertEquals("1s", runningStatusDuration(startedAt = 5_000L, now = 5_200L))
     }
 
     @Test
