@@ -59,7 +59,7 @@ pub fn sqlite_calibrator(db: Db) -> std::sync::Arc<dyn ReasoningCalibrator> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xgrass_harness::reasoning_guard::{RequestStage, SampleClass};
+    use xgrass_harness::reasoning_guard::{CalibratorState, RequestStage, SampleClass};
 
     #[test]
     fn round_trips_through_meta() {
@@ -79,6 +79,7 @@ mod tests {
             duration_ms: 10,
             truncated: false,
             open_sampled: false,
+            unlimited: false,
         });
         let raw = db.meta_get(CALIBRATION_META_KEY).unwrap().unwrap();
         assert!(raw.contains("deepseek"));
@@ -91,5 +92,45 @@ mod tests {
             role: "lead".into(),
         });
         assert_eq!(snap.follow_up_budget, Some(16_384));
+    }
+
+    #[test]
+    fn unlimited_samples_round_trip_in_unlimited_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("xgrass.db")).unwrap();
+        let calibrator = SqliteCalibrator::new(db.clone());
+        calibrator.record(ReasoningSample {
+            at_ms: 1,
+            provider: "deepseek".into(),
+            api: "openai-completions".into(),
+            model: "flash".into(),
+            role: "lead".into(),
+            effort: "high".into(),
+            stage: RequestStage::FollowUp,
+            class: SampleClass::A,
+            reasoning_tokens: 80_000,
+            duration_ms: 10,
+            truncated: false,
+            open_sampled: false,
+            unlimited: true,
+        });
+        let raw = db.meta_get(CALIBRATION_META_KEY).unwrap().unwrap();
+        assert!(raw.contains("unlimitedFollowUp"));
+        let store: CalibrationStore = serde_json::from_str(&raw).expect("calibration json");
+        let key = CalibrationKey {
+            provider: "deepseek".into(),
+            api: "openai-completions".into(),
+            model: "flash".into(),
+            effort: "high".into(),
+            role: "lead".into(),
+        };
+        assert!(store.follow_up.get(&key.as_str()).is_none());
+        let bucket = store.unlimited_follow_up.get(&key.as_str()).unwrap();
+        assert_eq!(bucket.samples.len(), 1);
+        assert!(bucket.samples[0].unlimited);
+        assert_eq!(bucket.samples[0].reasoning_tokens, 80_000);
+        let snap = SqliteCalibrator::new(db).snapshot(&key);
+        assert_eq!(snap.follow_up_budget, Some(16_384));
+        assert_eq!(snap.follow_up_state, CalibratorState::Collecting);
     }
 }

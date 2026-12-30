@@ -1056,6 +1056,7 @@ impl ChatService {
             "collapseTiming": stored.collapse_timing_name(),
             "foldedReplies": stored.folded_replies_name(),
             "codeBlockCollapsed": stored.code_block_collapsed(),
+            "allowUnlimitedThinking": stored.allow_unlimited_thinking(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1120,6 +1121,7 @@ impl ChatService {
         multi_task: Option<String>,
         app_split_ratio: Option<f64>,
         code_block_collapsed: Option<bool>,
+        allow_unlimited_thinking: Option<bool>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -1139,6 +1141,7 @@ impl ChatService {
             multi_task,
             app_split_ratio,
             code_block_collapsed,
+            allow_unlimited_thinking,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -3882,6 +3885,13 @@ impl ChatService {
         agent.set_reasoning_calibrator(crate::reasoning_calibration::sqlite_calibrator(
             self.inner.db.clone(),
         ));
+        agent.set_allow_unlimited_thinking(
+            self.inner
+                .settings
+                .read()
+                .expect("settings lock")
+                .allow_unlimited_thinking(),
+        );
         agent.set_agent_role("lead");
         agent.set_cancel_token(runtime.cancel.clone());
         agent.set_summary_route_resolver(Some(self.summary_route_resolver()));
@@ -8681,6 +8691,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -8733,6 +8744,7 @@ mod tests {
         service
             .save_appearance(
                 Some("system".into()),
+                None,
                 None,
                 None,
                 None,
@@ -11635,6 +11647,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
@@ -11646,6 +11659,7 @@ mod tests {
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -11680,6 +11694,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
@@ -11695,6 +11710,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -11734,6 +11750,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
@@ -11752,6 +11769,7 @@ mod tests {
                 None,
                 None,
                 Some("tool".into()),
+                None,
                 None,
                 None,
                 None,
@@ -11785,6 +11803,7 @@ mod tests {
                 None,
                 None,
                 Some(false),
+                None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
@@ -11794,6 +11813,7 @@ mod tests {
             .save_appearance(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
@@ -11816,9 +11836,71 @@ mod tests {
                 None,
                 None,
                 Some(true),
+                None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_allow_unlimited_thinking_defaults_true_and_keeps_none_patch() {
+        let (service, root) = test_service("allow-unlimited-thinking").await;
+        assert_eq!(service.settings()["allowUnlimitedThinking"], true);
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(saved["allowUnlimitedThinking"], false);
+
+        let saved = service
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None,
+            )
+            .unwrap();
+        assert_eq!(saved["allowUnlimitedThinking"], false);
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(true),
+            )
+            .unwrap();
+        assert_eq!(saved["allowUnlimitedThinking"], true);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -11845,6 +11927,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
@@ -11865,6 +11948,7 @@ mod tests {
                 None,
                 None,
                 Some("  ".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12047,6 +12131,7 @@ mod tests {
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -13366,6 +13451,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let class = service
@@ -13494,6 +13580,7 @@ mod tests {
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

@@ -358,6 +358,15 @@ internal fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack:
                 ) { next ->
                     state.save(Json.obj("codeBlockCollapsed" to (next == "true")), appearance = true)
                 }
+                XCardRowDivider(14.dp)
+                SectionSwitchRow(
+                    "允许无限思考",
+                    "放开思考时长上限，由模型自行安排超长推理；明显的重复循环仍会中断。",
+                    raw.bool("allowUnlimitedThinking", true),
+                    enabled = !state.busy,
+                ) { next ->
+                    state.save(Json.obj("allowUnlimitedThinking" to next), appearance = true)
+                }
             }
             SettingsGroup {
                 SelectRow(

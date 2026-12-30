@@ -818,6 +818,7 @@ struct GeneralSettingsPage: View {
     @State private var notice: String? = nil
     @State private var values: [String: String] = [:]
     @State private var codeCollapsed = true
+    @State private var unlimitedThinking = true
     @State private var permission = "workspace-write"
     @State private var workdir = ""
     @State private var confirmDanger = false
@@ -879,6 +880,25 @@ struct GeneralSettingsPage: View {
                         codeCollapsed = nextBool
                         saveAppearance("codeBlockCollapsed", next, fallback: nextBool ? "false" : "true", bool: nextBool)
                     }
+                    XDivider()
+                    XToggleRow(
+                        title: "允许无限思考",
+                        subtitle: "放开思考时长上限，由模型自行安排超长推理；明显的重复循环仍会中断。",
+                        isOn: Binding(
+                            get: { unlimitedThinking },
+                            set: { next in
+                                let previous = unlimitedThinking
+                                unlimitedThinking = next
+                                saveAppearance(
+                                    "allowUnlimitedThinking",
+                                    next ? "true" : "false",
+                                    fallback: previous ? "true" : "false",
+                                    bool: next
+                                )
+                            }
+                        ),
+                        enabled: !saving
+                    )
                 }
                 SettingsGroup {
                     XSelectRow(
@@ -914,6 +934,7 @@ struct GeneralSettingsPage: View {
         do {
             let raw = try await settings.getSettings()
             codeCollapsed = raw.bool("codeBlockCollapsed", true)
+            unlimitedThinking = raw.bool("allowUnlimitedThinking", true)
             permission = raw.str("permission", "workspace-write").isEmpty ? "workspace-write" : raw.str("permission", "workspace-write")
             workdir = raw.str("workdir")
             for field in appearanceFields {
@@ -927,6 +948,7 @@ struct GeneralSettingsPage: View {
         values[field] = value
         if field == "busySend" { appearance.setStringPref("busy_send", value) }
         if field == "codeBlockCollapsed" { codeCollapsed = bool ?? (value == "1") }
+        if field == "allowUnlimitedThinking" { unlimitedThinking = bool ?? (value != "0" && value != "false") }
         saving = true
         error = nil
         Task {
@@ -940,8 +962,9 @@ struct GeneralSettingsPage: View {
                 notice = "已保存"
             } catch {
                 self.error = friendlyError(error)
-                if field != "busySend" && field != "codeBlockCollapsed" { values[field] = previous }
+                if field != "busySend" && field != "codeBlockCollapsed" && field != "allowUnlimitedThinking" { values[field] = previous }
                 if field == "codeBlockCollapsed" { codeCollapsed = !(bool ?? false) }
+                if field == "allowUnlimitedThinking" { unlimitedThinking = !(bool ?? true) }
                 notice = nil
             }
         }

@@ -86,6 +86,11 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.codeBlockCollapsed.title"), "代码块默认折叠");
   assert.equal(translate("zh", "settings.codeBlockCollapsed.collapsed"), "默认折叠");
   assert.equal(translate("en", "settings.codeBlockCollapsed.expanded"), "Expanded");
+  assert.equal(translate("zh", "settings.allowUnlimitedThinking.title"), "允许无限思考");
+  assert.equal(
+    translate("en", "settings.allowUnlimitedThinking.title"),
+    "Allow unlimited thinking",
+  );
   assert.equal(translate("zh", "markdown.expand"), "取消折叠");
   assert.equal(translate("zh", "history.compacted", { count: 5 }), "已压缩 5 条历史");
   assert.equal(translate("en", "changes.filterFiles"), "Filter files…");

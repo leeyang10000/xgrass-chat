@@ -90,6 +90,9 @@ export function GeneralSection({
   const [codeBlockCollapsed, setCodeBlockCollapsed] = useState(
     normalizeCodeBlockCollapsed(settings.codeBlockCollapsed),
   );
+  const [allowUnlimitedThinking, setAllowUnlimitedThinking] = useState(
+    settings.allowUnlimitedThinking !== false,
+  );
   const [busySaving, setBusySaving] = useState(false);
   const [afterDispatchSaving, setAfterDispatchSaving] = useState(false);
   const [multiTask, setMultiTask] = useState<"parallel" | "serial">(
@@ -101,6 +104,7 @@ export function GeneralSection({
   const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [codeBlockCollapsedSaving, setCodeBlockCollapsedSaving] = useState(false);
+  const [allowUnlimitedThinkingSaving, setAllowUnlimitedThinkingSaving] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
   const [shortcut, setShortcut] = useState(DEFAULT_SCREENSHOT_SHORTCUT);
@@ -151,6 +155,10 @@ export function GeneralSection({
   useEffect(() => {
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
   }, [settings.codeBlockCollapsed]);
+
+  useEffect(() => {
+    setAllowUnlimitedThinking(settings.allowUnlimitedThinking !== false);
+  }, [settings.allowUnlimitedThinking]);
 
   useEffect(() => {
     setPermission(normalizePermission(settings.permission));
@@ -399,6 +407,24 @@ export function GeneralSection({
       toast.error(errorText(saveError));
     } finally {
       setCodeBlockCollapsedSaving(false);
+    }
+  };
+
+  const saveAllowUnlimitedThinking = async (next: boolean) => {
+    if (allowUnlimitedThinkingSaving || next === allowUnlimitedThinking) return;
+    const previous = allowUnlimitedThinking;
+    setAllowUnlimitedThinking(next);
+    setAllowUnlimitedThinkingSaving(true);
+    try {
+      const saved = await transport.saveAppearance({ allowUnlimitedThinking: next });
+      const value = saved.allowUnlimitedThinking !== false;
+      setAllowUnlimitedThinking(value);
+      onSaved({ ...settings, allowUnlimitedThinking: value });
+    } catch (saveError) {
+      setAllowUnlimitedThinking(previous);
+      toast.error(errorText(saveError));
+    } finally {
+      setAllowUnlimitedThinkingSaving(false);
     }
   };
 
@@ -663,6 +689,23 @@ export function GeneralSection({
               {t("settings.codeBlockCollapsed.expanded")}
             </option>
           </select>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">
+              {t("settings.allowUnlimitedThinking.title")}
+            </h3>
+            <p className="settings-hint">
+              {t("settings.allowUnlimitedThinking.description")}
+            </p>
+          </div>
+          <SettingsSwitch
+            checked={allowUnlimitedThinking}
+            disabled={allowUnlimitedThinkingSaving}
+            label={t("settings.allowUnlimitedThinking.title")}
+            onChange={(next) => void saveAllowUnlimitedThinking(next)}
+          />
         </div>
       </section>
 

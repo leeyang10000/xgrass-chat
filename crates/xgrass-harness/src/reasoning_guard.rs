@@ -155,6 +155,14 @@ impl GuardSettings {
             sample_percent: percent,
         }
     }
+
+    /// Lift the local token/time budget so the model can think as long as it
+    /// needs. Repetition detection is left unchanged.
+    pub fn apply_unlimited_thinking(&mut self, allow: bool) {
+        if allow {
+            self.guard = GuardMode::Off;
+        }
+    }
 }
 
 /// Test-only knobs. Production leaves this at default.
@@ -205,6 +213,10 @@ pub struct ReasoningSample {
     pub duration_ms: u64,
     pub truncated: bool,
     pub open_sampled: bool,
+    /// True when the request ran with local thinking caps lifted. Stored in
+    /// separate buckets so unrestricted lengths do not train the capped line.
+    #[serde(default)]
+    pub unlimited: bool,
 }
 
 impl ReasoningSample {
@@ -262,6 +274,13 @@ pub struct CalibrationStore {
     pub first_call: BTreeMap<String, BucketState>,
     #[serde(default)]
     pub follow_up: BTreeMap<String, BucketState>,
+    /// Samples collected while `allowUnlimitedThinking` was on. Isolated from
+    /// the capped maps so a long unrestricted thought cannot raise the fuse
+    /// or evict capped samples.
+    #[serde(default)]
+    pub unlimited_first_call: BTreeMap<String, BucketState>,
+    #[serde(default)]
+    pub unlimited_follow_up: BTreeMap<String, BucketState>,
 }
 
 /// One (provider, api, model, effort, role, stage) calibrator.
@@ -309,6 +328,27 @@ impl CalibrationStore {
         }
     }
 
+    fn bucket_map(
+        &mut self,
+        unlimited: bool,
+        stage: RequestStage,
+    ) -> &mut BTreeMap<String, BucketState> {
+        match (unlimited, stage) {
+            (false, RequestStage::FirstCall) => &mut self.first_call,
+            (false, RequestStage::FollowUp) => &mut self.follow_up,
+            (true, RequestStage::FirstCall) => &mut self.unlimited_first_call,
+            (true, RequestStage::FollowUp) => &mut self.unlimited_follow_up,
+        }
+    }
+
+    fn follow_up_map(&self, unlimited: bool) -> &BTreeMap<String, BucketState> {
+        if unlimited {
+            &self.unlimited_follow_up
+        } else {
+            &self.follow_up
+        }
+    }
+
     pub fn record(&mut self, mut sample: ReasoningSample, adaptive: GuardMode) {
         if adaptive == GuardMode::Off {
             return;
@@ -316,11 +356,9 @@ impl CalibrationStore {
         sample.class = classify_sample(&sample, self);
         let key = sample.bucket_key();
         let stage = sample.stage;
+        let unlimited = sample.unlimited;
         {
-            let map = match stage {
-                RequestStage::FirstCall => &mut self.first_call,
-                RequestStage::FollowUp => &mut self.follow_up,
-            };
+            let map = self.bucket_map(unlimited, stage);
             let bucket = map.entry(key.clone()).or_default();
             if bucket.state == CalibratorState::Shadow && sample.class == SampleClass::A {
                 if let Some(proposed) = bucket.proposed_budget {
@@ -336,11 +374,7 @@ impl CalibrationStore {
                 bucket.samples.drain(0..overflow);
             }
         }
-        let map = match stage {
-            RequestStage::FirstCall => &mut self.first_call,
-            RequestStage::FollowUp => &mut self.follow_up,
-        };
-        if let Some(bucket) = map.get_mut(&key) {
+        if let Some(bucket) = self.bucket_map(unlimited, stage).get_mut(&key) {
             bucket.recompute(stage);
         }
     }
@@ -354,7 +388,7 @@ fn classify_sample(sample: &ReasoningSample, store: &CalibrationStore) -> Sample
         return SampleClass::B;
     }
     if sample.stage == RequestStage::FirstCall || sample.open_sampled {
-        if let Some(follow) = store.follow_up.get(&sample.bucket_key()) {
+        if let Some(follow) = store.follow_up_map(sample.unlimited).get(&sample.bucket_key()) {
             let mut tokens: Vec<u64> = follow
                 .samples
                 .iter()
@@ -1028,6 +1062,42 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_thinking_skips_budget_but_keeps_repetition() {
+        let mut settings = GuardSettings {
+            guard: GuardMode::On,
+            repeat: GuardMode::On,
+            adaptive: GuardMode::Off,
+            sample_percent: 0,
+        };
+        settings.apply_unlimited_thinking(true);
+        assert_eq!(settings.guard, GuardMode::Off);
+        assert_eq!(settings.repeat, GuardMode::On);
+
+        let mut guard = LiveGuard {
+            settings: settings.clone(),
+            stage: RequestStage::FollowUp,
+            budget: Some(8),
+            time_limit: None,
+            open_sampled: false,
+            thinking_only: true,
+            tokens: CompletionTokenCounter::default(),
+            repeat: RepeatDetector::default(),
+            started: Instant::now(),
+        };
+        assert_eq!(guard.on_reasoning_delta(&"abcd".repeat(20)), None);
+
+        let span = repeating_span();
+        let mut hit = None;
+        for _ in 0..8 {
+            if let Some(kind) = guard.on_reasoning_delta(&span) {
+                hit = Some(kind);
+                break;
+            }
+        }
+        assert_eq!(hit, Some(InterruptKind::Repetition));
+    }
+
+    #[test]
     fn open_sample_has_no_budget() {
         let route = ProviderRoute {
             id: "deepseek".into(),
@@ -1181,6 +1251,7 @@ mod tests {
             duration_ms: 100,
             truncated: false,
             open_sampled: false,
+            unlimited: false,
         }
     }
 
@@ -1286,6 +1357,63 @@ mod tests {
             store.follow_up.get(&flood.as_str()).unwrap().samples.len(),
             MAX_SAMPLES_PER_BUCKET
         );
+    }
+
+    #[test]
+    fn unlimited_thinking_samples_are_stored_separately_and_do_not_train_capped_budget() {
+        let mut store = CalibrationStore::default();
+        let day = 24 * 60 * 60 * 1000;
+        let key = bucket_key("deepseek", "openai-completions", "flash", "high", "lead");
+        for i in 0..30u64 {
+            store.record(
+                class_a_sample(RequestStage::FollowUp, 2_000 + i, i * day / 3),
+                GuardMode::On,
+            );
+        }
+        for i in 0..30u64 {
+            let mut sample = class_a_sample(RequestStage::FollowUp, 80_000 + i, i * day / 3);
+            sample.unlimited = true;
+            store.record(sample, GuardMode::On);
+        }
+        for i in 0..10u64 {
+            let mut sample = class_a_sample(RequestStage::FirstCall, 90_000 + i, i * day / 3);
+            sample.unlimited = true;
+            store.record(sample, GuardMode::On);
+        }
+        assert_eq!(store.follow_up.get(&key.as_str()).unwrap().samples.len(), 30);
+        assert_eq!(
+            store.unlimited_follow_up.get(&key.as_str()).unwrap().samples.len(),
+            30
+        );
+        assert_eq!(
+            store.unlimited_first_call.get(&key.as_str()).unwrap().samples.len(),
+            10
+        );
+        assert!(store
+            .follow_up
+            .get(&key.as_str())
+            .unwrap()
+            .samples
+            .iter()
+            .all(|sample| !sample.unlimited && sample.reasoning_tokens < 3_000));
+        let capped_line = store
+            .follow_up
+            .get(&key.as_str())
+            .unwrap()
+            .proposed_budget
+            .or(store.follow_up.get(&key.as_str()).unwrap().budget)
+            .unwrap();
+        let unlimited_line = store
+            .unlimited_follow_up
+            .get(&key.as_str())
+            .unwrap()
+            .proposed_budget
+            .or(store.unlimited_follow_up.get(&key.as_str()).unwrap().budget)
+            .unwrap();
+        assert!(capped_line < unlimited_line);
+        let snap = store.snapshot(&key, GuardMode::On);
+        assert_eq!(snap.follow_up_budget, Some(COLD_START_FOLLOW_UP));
+        assert_eq!(snap.follow_up_state, CalibratorState::Shadow);
     }
 
     #[test]

@@ -296,6 +296,10 @@ pub struct Settings {
     pub folded_replies: Option<String>,
     /// Whether code blocks start collapsed; absent means true.
     pub code_block_collapsed: Option<bool>,
+    /// Whether the local thinking token/time budget is lifted so the model can
+    /// run a long chain of thought. Absent means true. Obvious repetition
+    /// loops are still interrupted.
+    pub allow_unlimited_thinking: Option<bool>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
 }
@@ -394,6 +398,9 @@ impl Settings {
         }
         if let Some(v) = patch.code_block_collapsed {
             self.code_block_collapsed = Some(v);
+        }
+        if let Some(v) = patch.allow_unlimited_thinking {
+            self.allow_unlimited_thinking = Some(v);
         }
         if let Some(ratio) = patch.app_split_ratio {
             if ratio.is_finite() {
@@ -671,6 +678,12 @@ impl Settings {
     /// Whether code blocks start collapsed, defaulting to true.
     pub fn code_block_collapsed(&self) -> bool {
         self.code_block_collapsed.unwrap_or(true)
+    }
+
+    /// Whether local thinking length/time caps are lifted, defaulting to true.
+    /// Repetition detection stays on regardless.
+    pub fn allow_unlimited_thinking(&self) -> bool {
+        self.allow_unlimited_thinking.unwrap_or(true)
     }
 
     /// AppPane split ratio clamped to 25%–75%, defaulting to 50%.
@@ -1808,6 +1821,38 @@ mod tests {
         });
         assert_eq!(loaded.code_block_collapsed, Some(true));
         assert!(loaded.code_block_collapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_unlimited_thinking_round_trips_and_defaults_to_true() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+
+        let mut settings = Settings::default();
+        assert!(settings.allow_unlimited_thinking());
+        Settings::save(&db, &settings).unwrap();
+        assert!(Settings::load(&db).unwrap().allow_unlimited_thinking());
+
+        settings.merge(Settings {
+            allow_unlimited_thinking: Some(false),
+            ..Settings::default()
+        });
+        assert!(!settings.allow_unlimited_thinking());
+        Settings::save(&db, &settings).unwrap();
+        let mut loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.allow_unlimited_thinking, Some(false));
+        assert!(!loaded.allow_unlimited_thinking());
+
+        loaded.merge(Settings::default());
+        assert_eq!(loaded.allow_unlimited_thinking, Some(false));
+        loaded.merge(Settings {
+            allow_unlimited_thinking: Some(true),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.allow_unlimited_thinking, Some(true));
+        assert!(loaded.allow_unlimited_thinking());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

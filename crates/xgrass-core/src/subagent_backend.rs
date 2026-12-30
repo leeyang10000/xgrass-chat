@@ -1047,6 +1047,12 @@ impl SubAgentRuntime {
         agent.set_reasoning_calibrator(crate::reasoning_calibration::sqlite_calibrator(
             self.env.db.clone(),
         ));
+        agent.set_allow_unlimited_thinking(
+            self.settings
+                .read()
+                .expect("settings lock")
+                .allow_unlimited_thinking(),
+        );
         agent.set_agent_role("worker");
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         agent.set_plan_mode(handle.plan.clone());

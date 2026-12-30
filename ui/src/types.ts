@@ -236,6 +236,8 @@ export interface SettingsView {
   foldedReplies?: string | null;
   /** Whether code blocks start collapsed; absent means true. */
   codeBlockCollapsed?: boolean;
+  /** Lift local thinking length/time caps; absent means true. Repetition still stops. */
+  allowUnlimitedThinking?: boolean;
   /** Chat-model context ceiling in K tokens; the effective window is the smaller of this and the model's. */
   contextSizeK?: number;
   /** Worker-model context ceiling in K tokens; unset inherits `contextSizeK`. */
@@ -433,6 +435,7 @@ export interface AppearanceInput {
   collapseTiming?: string;
   foldedReplies?: string;
   codeBlockCollapsed?: boolean;
+  allowUnlimitedThinking?: boolean;
   appSplitRatio?: number;
 }
 

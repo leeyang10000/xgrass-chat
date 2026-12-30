@@ -308,6 +308,7 @@ pub struct AgentLoop {
     reasoning_calibrator: Option<std::sync::Arc<dyn ReasoningCalibrator>>,
     agent_role: &'static str,
     guard_overrides: GuardOverrides,
+    allow_unlimited_thinking: bool,
     recovery_downgrade: bool,
     max_tokens: Option<u64>,
     temperature: Option<f64>,
@@ -399,6 +400,7 @@ impl AgentLoop {
             reasoning_calibrator: None,
             agent_role: "lead",
             guard_overrides: GuardOverrides::default(),
+            allow_unlimited_thinking: false,
             recovery_downgrade: false,
             max_tokens: None,
             temperature: None,
@@ -539,6 +541,12 @@ impl AgentLoop {
         self.guard_overrides = overrides;
     }
 
+    /// Lift the local thinking token/time budget. Repetition detection stays
+    /// on unless the env switch turns it off.
+    pub fn set_allow_unlimited_thinking(&mut self, allow: bool) {
+        self.allow_unlimited_thinking = allow;
+    }
+
     /// One shared no-progress recovery across empty limit, empty stop, and
     /// thinking-only fuses. Transport thinking-break retries do not consume it.
     fn recover_no_progress(
@@ -623,6 +631,7 @@ impl AgentLoop {
             duration_ms,
             truncated,
             open_sampled,
+            unlimited: self.allow_unlimited_thinking,
         });
     }
 
@@ -1001,7 +1010,8 @@ impl AgentLoop {
             messages.push(reminder.clone());
         }
         let recovery = self.recovery_downgrade;
-        let settings = GuardSettings::from_env();
+        let mut settings = GuardSettings::from_env();
+        settings.apply_unlimited_thinking(self.allow_unlimited_thinking);
         let effort_id = self
             .reasoning_policy
             .as_ref()
