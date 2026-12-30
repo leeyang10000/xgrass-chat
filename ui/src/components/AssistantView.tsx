@@ -1,7 +1,6 @@
 import {
   Fragment,
   memo,
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -42,8 +41,6 @@ import {
   StepRows,
   formatRunSummary,
 } from "./ProcessParts";
-
-const EMPTY_EDGES = { up: false, down: false };
 
 /**
  * Text that ran between process groups belongs in the preceding group when
@@ -96,122 +93,17 @@ function ReplyMarkdown({
   );
 }
 
-/** The capped process body with top/bottom fades while it can scroll. */
+/** Process rows stay in the transcript flow; fold with `hidden` so reopen does not remount. */
 function ProcessBody({
   children,
   open,
-  follow,
 }: {
   children: ReactNode;
   open: boolean;
-  follow?: boolean;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const innerRef = useRef<HTMLDivElement>(null);
-  const [edges, setEdges] = useState(EMPTY_EDGES);
-  const followRef = useRef(follow);
-  const frameRef = useRef<number | null>(null);
-  const pinningRef = useRef(false);
-  const pinClearRef = useRef<number | null>(null);
-  const lastTopRef = useRef(0);
-
-  const measure = useCallback(() => {
-    const node = ref.current;
-    if (!node) {
-      setEdges(EMPTY_EDGES);
-      return;
-    }
-    const up = node.scrollTop > 1;
-    const down = node.scrollTop + node.clientHeight < node.scrollHeight - 1;
-    setEdges((current) => (current.up === up && current.down === down ? current : { up, down }));
-  }, []);
-
-  const pin = useCallback(() => {
-    const node = ref.current;
-    if (!node) return;
-    pinningRef.current = true;
-    node.scrollTop = node.scrollHeight;
-    lastTopRef.current = node.scrollTop;
-    if (pinClearRef.current === null) {
-      pinClearRef.current = window.requestAnimationFrame(() => {
-        pinClearRef.current = null;
-        pinningRef.current = false;
-      });
-    }
-  }, []);
-
-  // Follow through one rAF at a time: content growth resizes the inner column
-  // (ResizeObserver) and the callback writes scrollTop only when this body is
-  // still following, so a stream chunk never measures the DOM per token.
-  const schedule = useCallback(() => {
-    if (frameRef.current !== null) return;
-    frameRef.current = window.requestAnimationFrame(() => {
-      frameRef.current = null;
-      if (followRef.current) pin();
-      measure();
-    });
-  }, [measure, pin]);
-
-  useEffect(() => {
-    followRef.current = follow;
-    if (follow && open) schedule();
-  }, [follow, open, schedule]);
-
-  useEffect(() => {
-    if (!open) return;
-    schedule();
-    const inner = innerRef.current;
-    if (!inner || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      if (followRef.current) pin();
-      measure();
-    });
-    observer.observe(inner);
-    return () => {
-      observer.disconnect();
-      if (frameRef.current !== null) {
-        window.cancelAnimationFrame(frameRef.current);
-        frameRef.current = null;
-      }
-      if (pinClearRef.current !== null) {
-        window.cancelAnimationFrame(pinClearRef.current);
-        pinClearRef.current = null;
-      }
-    };
-  }, [open, schedule, pin, measure]);
-
-  const handleScroll = () => {
-    const node = ref.current;
-    if (!node) return;
-    if (pinningRef.current) {
-      pinningRef.current = false;
-      return;
-    }
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    const previousTop = lastTopRef.current;
-    lastTopRef.current = node.scrollTop;
-    if (distance <= 4) {
-      if (follow) followRef.current = true;
-    } else if (node.scrollTop < previousTop) {
-      followRef.current = false;
-    }
-    measure();
-  };
-
-  const classes = [
-    "process",
-    "process-group-body",
-    edges.up ? "fade-top" : "",
-    edges.down ? "fade-bottom" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
-    <div ref={ref} className={classes} hidden={!open} onScroll={handleScroll}>
-      <div ref={innerRef} className="process-group-body-inner">
-        {children}
-      </div>
+    <div className="process process-group-body" hidden={!open}>
+      <div className="process-group-body-inner">{children}</div>
     </div>
   );
 }
@@ -453,7 +345,7 @@ export const AssistantView = memo(function AssistantView({
               onToggle={toggle}
             />
           ) : null}
-          <ProcessBody open={open} follow={live && open}>
+          <ProcessBody open={open}>
             <StepRows steps={block.steps} />
             {textsOwnedByProcess(blocks, index, lastTextIndex, foldNonFinal).map(
               (textIndex) => {

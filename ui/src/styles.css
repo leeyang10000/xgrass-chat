@@ -2342,7 +2342,7 @@ html.dialog-open .topbar {
      `top: 0` flush under the topbar. Padding on this scroller would inset
      sticky and leave source lines in the gap above the bar. */
   --transcript-pad-top: 26px;
-  padding: 0 24px 56px;
+  padding: 0 24px 16px;
   container-type: inline-size;
 }
 
@@ -2898,15 +2898,9 @@ html.dialog-open .topbar {
   color: inherit;
 }
 
-/* The capped group body reproduces the harness 400px/50vh window with fades
-   at whichever edge can still scroll. */
 .process-group-body {
   display: flex;
   flex-direction: column;
-  max-height: min(400px, 50vh);
-  overflow-y: auto;
-  overscroll-behavior-y: auto;
-  scrollbar-gutter: stable;
   padding-bottom: 2px;
 }
 
@@ -2914,40 +2908,11 @@ html.dialog-open .topbar {
   display: none;
 }
 
-/* Step rows live in this measured column: the body's ResizeObserver follows
-   its growth without the parent re-measuring on every delta. */
 .process-group-body-inner {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-}
-
-.process-group-body.fade-top {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
-}
-
-.process-group-body.fade-bottom {
-  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
-}
-
-.process-group-body.fade-top.fade-bottom {
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 24px,
-    #000 calc(100% - 24px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 24px,
-    #000 calc(100% - 24px),
-    transparent 100%
-  );
 }
 
 /* Shared disclosure leading: a 16px box whose activity glyph hands over to a
@@ -4923,14 +4888,14 @@ button.action-time:hover {
   position: absolute;
   left: var(--composer-wrap-pad-left);
   right: var(--composer-wrap-pad-right);
-  top: -56px;
+  top: -16px;
   bottom: 0;
   max-width: var(--chat-column-max);
   margin-inline: auto;
   background: linear-gradient(
     to top,
     var(--chat-canvas) 0%,
-    var(--chat-canvas) 32%,
+    var(--chat-canvas) 40%,
     transparent 100%
   );
   pointer-events: none;
