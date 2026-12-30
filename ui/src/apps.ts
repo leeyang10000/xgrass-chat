@@ -339,7 +339,12 @@ export interface AppTabRecord extends AppOpenRecord {
   proxy?: AppProxyBinding;
 }
 
-/** Only remote desktop connections use the per-instance native app proxy. */
+/**
+ * Packaged Tauri serves the shell from `http://tauri.localhost` while app
+ * iframes load loopback HTTP. That pair is cross-site, so the native proxy
+ * holds the HttpOnly app session cookie instead of the WebView. Bootstrap
+ * tokens cannot open apps.
+ */
 export function shouldUseDesktopAppProxy(
   isTauri: boolean,
   connection:
@@ -348,7 +353,6 @@ export function shouldUseDesktopAppProxy(
     | undefined,
 ): boolean {
   if (!isTauri || !connection) return false;
-  if (connection.local || connection.source === "sidecar") return false;
   if (connection.tokenKind === "bootstrap") return false;
   return true;
 }

@@ -348,6 +348,9 @@ fn validate_node_base(app: &AppHandle, raw: &str) -> Result<NodeBase, String> {
             ca_pem: None,
         });
     }
+    if parsed.scheme() == "http" {
+        return validate_loopback_http_base(&parsed);
+    }
     if parsed.scheme() != "https" {
         return Err("LAN node base must use https".into());
     }
@@ -379,6 +382,37 @@ fn validate_node_base(app: &AppHandle, raw: &str) -> Result<NodeBase, String> {
         host_header,
         browser_origin: origin,
         ca_pem,
+    })
+}
+
+/// Local sidecar origin is always `http://127.0.0.1:<port>`. HTTP to any other
+/// host is refused so the proxy cannot be pointed at a cleartext LAN target.
+fn validate_loopback_http_base(parsed: &url::Url) -> Result<NodeBase, String> {
+    if parsed.scheme() != "http" {
+        return Err("loopback node base must use http".into());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("loopback node base is missing a host".into());
+    };
+    if host != "127.0.0.1" {
+        return Err("HTTP node base must be 127.0.0.1".into());
+    }
+    let path = parsed.path();
+    if path != "/" && !path.is_empty() {
+        return Err("loopback node base must not include a path".into());
+    }
+    let Some(port) = parsed.port() else {
+        return Err("loopback HTTP node base must include a port".into());
+    };
+    let host_header = format!("127.0.0.1:{port}");
+    let base = format!("http://{host_header}");
+    let url = url::Url::parse(&base).map_err(|_| "invalid loopback node base".to_string())?;
+    Ok(NodeBase {
+        base,
+        url,
+        host_header: host_header.clone(),
+        browser_origin: format!("http://{host_header}"),
+        ca_pem: None,
     })
 }
 
@@ -1865,6 +1899,29 @@ pub fn clear_all_from_app(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_http_node_base_accepts_sidecar_origin_only() {
+        let ok = url::Url::parse("http://127.0.0.1:18789").unwrap();
+        let node = validate_loopback_http_base(&ok).unwrap();
+        assert_eq!(node.base, "http://127.0.0.1:18789");
+        assert_eq!(node.browser_origin, "http://127.0.0.1:18789");
+        assert_eq!(node.host_header, "127.0.0.1:18789");
+        assert!(node.ca_pem.is_none());
+        for bad in [
+            "http://127.0.0.1",
+            "http://localhost:18789",
+            "http://192.168.1.9:18789",
+            "http://127.0.0.1:18789/apps",
+            "https://127.0.0.1:18789",
+        ] {
+            let parsed = url::Url::parse(bad).unwrap();
+            assert!(
+                validate_loopback_http_base(&parsed).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn relay_node_base_requires_exact_domain_and_single_label() {

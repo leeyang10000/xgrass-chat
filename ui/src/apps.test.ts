@@ -2095,14 +2095,15 @@ test("closing a tab or switching node discards late RPC and SSE responses", () =
 });
 
 
-test("desktop app proxy is enabled only for remote desktop connections", () => {
+test("desktop app proxy is enabled for Tauri connections with an API token", () => {
   assert.equal(shouldUseDesktopAppProxy(false, { local: false, source: "lan" }), false);
   assert.equal(shouldUseDesktopAppProxy(true, null), false);
-  assert.equal(shouldUseDesktopAppProxy(true, { local: true, source: "manual" }), false);
-  assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "sidecar" }), false);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: true, source: "sidecar" }), true);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: true, source: "manual", tokenKind: "api" }), true);
   assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "relay", tokenKind: "api" }), true);
   assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "lan", tokenKind: "api" }), true);
   assert.equal(shouldUseDesktopAppProxy(true, { local: false, source: "lan", tokenKind: "bootstrap" }), false);
+  assert.equal(shouldUseDesktopAppProxy(true, { local: true, source: "sidecar", tokenKind: "bootstrap" }), false);
 });
 
 test("proxy binding reducer stores session id, ignores stale status and clears on close", () => {

@@ -238,7 +238,9 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
         .to_string();
     assert!(cookie_header.contains("HttpOnly"));
     assert!(cookie_header.contains("Path=/apps/release/terminal"));
-    assert!(cookie_header.contains("SameSite=Lax"));
+    assert!(cookie_header.contains("SameSite=None"));
+    assert!(cookie_header.contains("Partitioned"));
+    assert!(cookie_header.contains("Secure"));
     let cookie_pair = cookie_header.split(';').next().unwrap().to_string();
     let exchange_body: Value = response.json().await.unwrap();
     assert_eq!(exchange_body["redirect_url"], url);

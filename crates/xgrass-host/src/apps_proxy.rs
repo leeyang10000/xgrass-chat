@@ -991,11 +991,7 @@ async fn launch_exchange(
 ) -> Response {
     let relay = relay_ctx.is_some();
     let node_origin = node_origin_for_state(&state, &headers, &uri, relay);
-    let secure = state.tls
-        || relay
-        || node_origin
-            .as_deref()
-            .is_some_and(|origin| origin.starts_with("https://"));
+    let secure = cookie_secure_transport(state.tls, relay, node_origin.as_deref());
     let exchange = ExchangeRequestContext { relay, node_origin };
     match state.apps.exchange_ticket_secure(
         &state,
@@ -1067,6 +1063,40 @@ fn gateway_port(state: &HostState) -> Option<u16> {
     let text =
         std::fs::read_to_string(std::path::Path::new(&home).join("apps/.gateway-port")).ok()?;
     text.trim().parse().ok()
+}
+
+/// Chromium treats loopback HTTP as a potentially trustworthy origin, so
+/// `Secure` / `SameSite=None` / `Partitioned` cookies can be stored there.
+/// Packaged Tauri serves the shell from `http://tauri.localhost` and the app
+/// iframe from `http://127.0.0.1`; that pair is cross-site and drops Lax
+/// cookies as third-party.
+fn origin_allows_secure_cookie(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.scheme() == "https" {
+        return true;
+    }
+    if url.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1")
+    )
+}
+
+/// Cookie flags for an app session `Set-Cookie`. Relay and TLS always use
+/// CHIPS (`SameSite=None; Secure; Partitioned`). Loopback HTTP does too so a
+/// packaged desktop iframe can keep the session.
+fn cookie_secure_transport(tls: bool, relay: bool, node_origin: Option<&str>) -> bool {
+    if tls || relay {
+        return true;
+    }
+    match node_origin {
+        Some(origin) => origin_allows_secure_cookie(origin),
+        None => true,
+    }
 }
 
 fn is_loopback_host_header(raw: &str) -> bool {
@@ -1491,6 +1521,24 @@ async fn bridge_websocket(
 mod tests {
     use super::*;
     use xgrass_relay_protocol::{launch_apps_prefix, LAUNCH_HTML, LAUNCH_JS};
+
+    #[test]
+    fn loopback_http_uses_partitioned_secure_cookies() {
+        assert!(origin_allows_secure_cookie("http://127.0.0.1:18789"));
+        assert!(origin_allows_secure_cookie("http://localhost:1420"));
+        assert!(origin_allows_secure_cookie("https://chat-nodes.example.com"));
+        assert!(!origin_allows_secure_cookie("http://192.168.1.9:3443"));
+        assert!(!origin_allows_secure_cookie("http://tauri.localhost"));
+        assert!(cookie_secure_transport(false, false, Some("http://127.0.0.1:9")));
+        assert!(cookie_secure_transport(false, false, None));
+        assert!(cookie_secure_transport(true, false, Some("https://192.168.1.9:3443")));
+        assert!(cookie_secure_transport(false, true, None));
+        assert!(!cookie_secure_transport(
+            false,
+            false,
+            Some("http://192.168.1.9:3443")
+        ));
+    }
 
     #[test]
     fn app_path_prefix_enforces_app_boundary() {
