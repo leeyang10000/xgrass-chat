@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clipToBounds
@@ -146,8 +148,16 @@ internal fun isCollapsibleSummary(text: String): Boolean {
 
 internal fun showsCodeFade(code: String): Boolean = code.lineSequence().drop(2).any()
 
+/**
+ * Optional [leading] sits on the same row as 展开/折叠 so a worker-summary
+ * title is never pushed onto its own line above the toggle.
+ */
 @Composable
-internal fun CollapsibleMarkdownText(text: String, messageKey: String) {
+internal fun CollapsibleMarkdownText(
+    text: String,
+    messageKey: String,
+    leading: (@Composable RowScope.() -> Unit)? = null,
+) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val collapsible = remember(text) { isCollapsibleSummary(text) }
@@ -155,21 +165,33 @@ internal fun CollapsibleMarkdownText(text: String, messageKey: String) {
     val collapsed = collapsible && !expanded
     val peek = with(LocalDensity.current) { XType.chatBody(chatFontScale()).lineHeight.toDp() * PEEK_LINES }
     Column(Modifier.fillMaxWidth()) {
-        if (collapsible) {
-            Box(Modifier.align(Alignment.End)) {
-                CodeToolbarAction(
-                    label = if (collapsed) (if (en) "Expand" else "展开") else (if (en) "Collapse" else "折叠"),
-                    contentDescription = if (collapsed) (if (en) "Expand summary" else "展开总结") else (if (en) "Collapse summary" else "折叠总结"),
-                    onClick = { expanded = !expanded },
-                )
+        if (collapsible || leading != null) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 32.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (leading != null) {
+                    leading()
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (collapsible) {
+                    CodeToolbarAction(
+                        label = if (collapsed) (if (en) "Expand" else "展开") else (if (en) "Collapse" else "折叠"),
+                        contentDescription = if (collapsed) (if (en) "Expand summary" else "展开总结") else (if (en) "Collapse summary" else "折叠总结"),
+                        onClick = { expanded = !expanded },
+                    )
+                }
             }
         }
-        Box(Modifier.fillMaxWidth().then(if (collapsed) Modifier.heightIn(max = peek).clipToBounds() else Modifier)) {
-            ChatMarkdownText(text, messageKey)
-            if (collapsed) {
-                Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                    0.3f to c.surface.copy(alpha = 0f), 0.7f to c.surface.copy(alpha = 0.72f), 1f to c.surface,
-                )))
+        if (text.isNotBlank()) {
+            Box(Modifier.fillMaxWidth().then(if (collapsed) Modifier.heightIn(max = peek).clipToBounds() else Modifier)) {
+                ChatMarkdownText(text, messageKey)
+                if (collapsed) {
+                    Box(Modifier.matchParentSize().background(Brush.verticalGradient(
+                        0.3f to c.surface.copy(alpha = 0f), 0.7f to c.surface.copy(alpha = 0.72f), 1f to c.surface,
+                    )))
+                }
             }
         }
     }

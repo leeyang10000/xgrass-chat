@@ -319,8 +319,10 @@ enum CodeBlockChrome {
 
 /// Task / worker summaries: same 4-line peek, bottom fade, and 展开/折叠
 /// chrome as fenced code. Short copy stays fully visible with no toggle.
+/// Optional [title] shares the toggle row so the header never wraps above 折叠.
 struct CollapsibleMarkdownView: View {
     let text: String
+    var title: String? = nil
     var defaultCollapseCode: Bool = true
     var compact: Bool = false
     var onPreviewFence: ((String, String) -> Void)? = nil
@@ -329,9 +331,10 @@ struct CollapsibleMarkdownView: View {
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
-    init(text: String, defaultCollapseCode: Bool = true, compact: Bool = false,
+    init(text: String, title: String? = nil, defaultCollapseCode: Bool = true, compact: Bool = false,
          onPreviewFence: ((String, String) -> Void)? = nil, defaultCollapsed: Bool = true) {
         self.text = text
+        self.title = title
         self.defaultCollapseCode = defaultCollapseCode
         self.compact = compact
         self.onPreviewFence = onPreviewFence
@@ -341,50 +344,68 @@ struct CollapsibleMarkdownView: View {
     var body: some View {
         let collapsible = CodeBlockChrome.isCollapsible(text)
         let isCollapsed = collapsible && collapsed
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let fontSize = (compact ? 13 : UiMetrics.chatTextSize) * scale
         VStack(alignment: .leading, spacing: 0) {
-            if collapsible {
-                HStack {
-                    Spacer()
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) { collapsed.toggle() }
-                    } label: {
-                        Text(collapsed
-                             ? (locale == "en" ? "Expand" : "展开")
-                             : (locale == "en" ? "Collapse" : "折叠"))
-                            .font(.system(size: 11 * scale, weight: .medium))
-                            .foregroundStyle(c.secondary)
-                            .frame(minHeight: 32)
+            if collapsible || !trimmedTitle.isEmpty {
+                HStack(alignment: .center, spacing: 6) {
+                    if !trimmedTitle.isEmpty {
+                        Image(systemName: "cpu")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(c.green)
+                        Text(trimmedTitle)
+                            .font(.system(size: 13.5 * scale, weight: .semibold))
+                            .foregroundStyle(c.text)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(collapsed
-                                        ? (locale == "en" ? "Expand summary" : "展开总结")
-                                        : (locale == "en" ? "Collapse summary" : "折叠总结"))
+                    if collapsible {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) { collapsed.toggle() }
+                        } label: {
+                            Text(collapsed
+                                 ? (locale == "en" ? "Expand" : "展开")
+                                 : (locale == "en" ? "Collapse" : "折叠"))
+                                .font(.system(size: 11 * scale, weight: .medium))
+                                .foregroundStyle(c.secondary)
+                                .fixedSize()
+                                .frame(minWidth: 44, minHeight: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .layoutPriority(1)
+                        .accessibilityLabel(collapsed
+                                            ? (locale == "en" ? "Expand summary" : "展开总结")
+                                            : (locale == "en" ? "Collapse summary" : "折叠总结"))
+                    }
                 }
             }
-            ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
-                             compact: compact, onPreviewFence: onPreviewFence)
-                .frame(maxHeight: isCollapsed
-                       ? CodeBlockChrome.peekHeight(fontSize: fontSize, lineSpacing: compact ? 2 : 4)
-                       : nil,
-                       alignment: .top)
-                .clipped()
-                .overlay(alignment: .bottom) {
-                    if isCollapsed && (CodeBlockChrome.showsCollapsedFade(text)
-                                       || text.count > CodeBlockChrome.collapsibleCharacterCount) {
-                        LinearGradient(
-                            stops: [
-                                .init(color: c.surface.opacity(0), location: 0),
-                                .init(color: c.surface.opacity(0.72), location: 0.45),
-                                .init(color: c.surface, location: 1),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: CodeBlockChrome.fadeHeight(fontSize: fontSize))
-                        .allowsHitTesting(false)
+            if !text.isEmpty {
+                ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
+                                 compact: compact, onPreviewFence: onPreviewFence)
+                    .frame(maxHeight: isCollapsed
+                           ? CodeBlockChrome.peekHeight(fontSize: fontSize, lineSpacing: compact ? 2 : 4)
+                           : nil,
+                           alignment: .top)
+                    .clipped()
+                    .overlay(alignment: .bottom) {
+                        if isCollapsed && (CodeBlockChrome.showsCollapsedFade(text)
+                                           || text.count > CodeBlockChrome.collapsibleCharacterCount) {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: c.surface.opacity(0), location: 0),
+                                    .init(color: c.surface.opacity(0.72), location: 0.45),
+                                    .init(color: c.surface, location: 1),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: CodeBlockChrome.fadeHeight(fontSize: fontSize))
+                            .allowsHitTesting(false)
+                        }
                     }
-                }
+            }
         }
     }
 }

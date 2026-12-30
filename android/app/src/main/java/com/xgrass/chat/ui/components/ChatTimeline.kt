@@ -471,7 +471,7 @@ private fun AssistantMessage(
             }
         }
         for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
-        entry.workerSummary?.let { WorkerSummaryCardView(it, entry.id, onOpenPreview) }
+        entry.workerSummary?.let { WorkerSummaryCardView(it, entry.id) }
         if (entry.presented.isNotEmpty()) {
             PresentedFiles(entry.presented, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
         }
@@ -492,7 +492,7 @@ private fun AssistantMessage(
 }
 
 @Composable
-private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String, onOpenPreview: (PreviewRequest) -> Unit) {
+private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String) {
     val c = LocalXColors.current
     val shape = RoundedCornerShape(UiRadius.md)
     Column(
@@ -500,13 +500,26 @@ private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String
             .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (!summary.title.isNullOrBlank()) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Outlined.Memory, null, tint = c.green, modifier = Modifier.size(16.dp))
-                Text(summary.title, color = c.text, style = XType.base(13.5f * chatFontScale(), 1.4f, FontWeight.SemiBold))
-            }
+        val title = summary.title?.trim().orEmpty()
+        if (title.isNotEmpty() || summary.summary.isNotBlank()) {
+            CollapsibleMarkdownText(
+                text = summary.summary,
+                messageKey = "$messageKey#worker",
+                leading = if (title.isEmpty()) null else {
+                    {
+                        Icon(Icons.Outlined.Memory, null, tint = c.green, modifier = Modifier.size(16.dp))
+                        Text(
+                            title,
+                            color = c.text,
+                            style = XType.base(13.5f * chatFontScale(), 1.4f, FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(start = 6.dp, end = 8.dp),
+                        )
+                    }
+                },
+            )
         }
-        if (summary.summary.isNotBlank()) CollapsibleMarkdownText(summary.summary, "$messageKey#worker")
     }
 }
 

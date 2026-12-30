@@ -1144,21 +1144,15 @@ struct WorkerSummaryCardView: View {
     var onPreviewFence: (String, String) -> Void
     var onOpenPreview: (String, String, String) -> Void
     @Environment(\.xColors) private var c
-    @Environment(\.xChatFontScale) private var scale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let title = worker.title, !title.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "cpu").font(.system(size: 14, weight: .medium)).foregroundStyle(c.green)
-                    Text(title).font(.system(size: 13.5 * scale, weight: .semibold)).foregroundStyle(c.text)
-                }
-            }
-            if !worker.summary.isEmpty {
-                CollapsibleMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed,
-                                        onPreviewFence: onPreviewFence)
-            }
-
+            CollapsibleMarkdownView(
+                text: worker.summary,
+                title: worker.title,
+                defaultCollapseCode: codeCollapsed,
+                onPreviewFence: onPreviewFence
+            )
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
