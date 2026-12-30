@@ -43,7 +43,9 @@
     "windows": {
       "nsis": {
         "installMode": "perMachine",
-        "startMenuFolder": "Xgrass Chat"
+        "startMenuFolder": "Xgrass Chat",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
       }
     },
     "macOS": {
