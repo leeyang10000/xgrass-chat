@@ -335,8 +335,7 @@ export function FilePreview({
     setViewModeName(name);
     setViewMode("preview");
   }
-  const usesHls =
-    (kind === "video" || kind === "audio") && Boolean(path) && !file && !src;
+  const usesHls = (kind === "video" || kind === "audio") && Boolean(path);
   const media = useMediaSource({
     active: (kind === "image" || kind === "audio" || kind === "video") && !usesHls,
     file,

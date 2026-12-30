@@ -88,7 +88,7 @@ pub struct AttachmentInput {
     pub name: String,
     #[serde(default)]
     pub data: String,
-    /// Absolute path on the node machine. Used for audio/video when `data` is empty.
+    /// Absolute path on the node machine. Audio/video are hard-linked into uploads.
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -7414,7 +7414,21 @@ fn persist_user_attachment(
 ) -> Result<(ContentBlock, String), String> {
     let name = safe_file_name(&attachment.name);
     let id = uuid::Uuid::new_v4().to_string();
-    let path = uploads.join(format!("{}-{name}", &id[..8]));
+    let dest = uploads.join(format!("{}-{name}", &id[..8]));
+    let source = attachment
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    // Prefer the real OS path over a WebView2 0-byte blob in `data`.
+    if let Some(raw) = source {
+        if is_stream_media_path(Path::new(raw)) {
+            let (byte_len, media_type, stored) =
+                persist_stream_path_attachment(Some(raw), &name, &dest)?;
+            return listing_block(name, stored, byte_len, media_type, None);
+        }
+    }
+    let path = dest;
     let data = attachment.data.trim();
     let (byte_len, media_type, stored, inline_data) = if !data.is_empty() {
         let bytes = BASE64
@@ -7439,7 +7453,7 @@ fn persist_user_attachment(
         )
     } else {
         let (byte_len, media_type, stored) =
-            persist_stream_path_attachment(attachment.path.as_deref(), &name)?;
+            persist_stream_path_attachment(attachment.path.as_deref(), &name, &path)?;
         (byte_len, media_type, stored, None)
     };
     listing_block(name, stored, byte_len, media_type, inline_data)
@@ -7477,13 +7491,15 @@ fn listing_block(
     Ok((block, listing))
 }
 
-/// Desktop audio/video drops send a local path instead of base64. Keep that
-/// real path (do not copy into uploads) so HLS and tools read the original
-/// file. The source must itself look like media so
-/// `{ name: clip.mp4, path: /etc/passwd }` is rejected.
+/// Desktop audio/video drops send a local path instead of base64. Hard-link
+/// into `uploads/` so the worker can read it without a second copy. Cross-volume
+/// and other hard-link failures are reported; we never fall back to `copy`.
+/// The source must itself look like media so `{ name: clip.mp4, path: /etc/passwd }`
+/// is rejected.
 fn persist_stream_path_attachment(
     source: Option<&str>,
     name: &str,
+    dest: &Path,
 ) -> Result<(u64, &'static str, PathBuf), String> {
     let raw = source.map(str::trim).filter(|value| !value.is_empty()).ok_or_else(|| {
         format!("attachment {name} is empty")
@@ -7503,8 +7519,12 @@ fn persist_stream_path_attachment(
     let media_type = attachment_mime(src_label)
         .filter(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
         .ok_or_else(|| "path attachments are only allowed for audio and video".to_string())?;
-    std::fs::canonicalize(&src).map_err(|e| format!("read attachment {name}: {e}"))?;
-    Ok((metadata.len(), media_type, src))
+    std::fs::hard_link(&src, dest).map_err(|error| {
+        format!(
+            "无法将 {name} 硬链接到 uploads（源文件需与工作区在同一磁盘，失败后不会复制）：{error}"
+        )
+    })?;
+    Ok((metadata.len(), media_type, dest.to_path_buf()))
 }
 
 fn is_stream_media_path(path: &Path) -> bool {
@@ -8203,7 +8223,7 @@ mod tests {
     }
 
     #[test]
-    fn video_path_attachment_keeps_the_source_path() {
+    fn video_path_attachment_hard_links_into_uploads() {
         let root = test_root("video-path-attachment");
         std::fs::create_dir_all(&root).unwrap();
         let config = test_config(root.clone());
@@ -8235,15 +8255,22 @@ mod tests {
         assert_eq!(files[0].media_type.as_deref(), Some("video/mp4"));
         assert_eq!(files[0].bytes, Some(14));
         let stored = Path::new(files[0].path.as_deref().unwrap());
-        assert_eq!(stored, source.as_path());
+        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp4-bytes");
+        assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp4-bytes");
+        std::fs::write(stored, b"linked-not-copied").unwrap();
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"linked-not-copied",
+            "uploads path must be a hard link, not a copy"
+        );
         let listing = message.content()[0].as_text().unwrap();
-        assert!(listing.contains(&source.display().to_string()), "{listing}");
+        assert!(listing.contains("uploads"), "{listing}");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn audio_path_attachment_keeps_the_source_path() {
+    fn audio_path_attachment_hard_links_into_uploads() {
         let root = test_root("audio-path-attachment");
         std::fs::create_dir_all(&root).unwrap();
         let config = test_config(root.clone());
@@ -8275,8 +8302,9 @@ mod tests {
         assert_eq!(files[0].media_type.as_deref(), Some("audio/mpeg"));
         assert_eq!(files[0].bytes, Some(16));
         let stored = Path::new(files[0].path.as_deref().unwrap());
-        assert_eq!(stored, source.as_path());
+        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp3-bytes!!");
+        assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp3-bytes!!");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8301,6 +8329,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("empty"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn video_path_wins_over_inline_bytes() {
+        let root = test_root("video-path-wins");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let source = root.join("outside").join("clip.mp4");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"real-mp4-bytes!!").unwrap();
+        let message = build_user_message(
+            &config,
+            "看看这个",
+            &[AttachmentInput {
+                name: "clip.mp4".into(),
+                data: BASE64.encode(b"not-the-video"),
+                path: Some(source.to_string_lossy().into_owned()),
+            }],
+            &[],
+            false,
+            "tool",
+        )
+        .unwrap();
+        let files: Vec<&AttachmentRef> = message
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::File { attachment } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        let stored = Path::new(files[0].path.as_deref().unwrap());
+        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
+        assert_eq!(files[0].bytes, Some(16));
+        assert_eq!(std::fs::read(stored).unwrap(), b"real-mp4-bytes!!");
+        assert_eq!(std::fs::read(&source).unwrap(), b"real-mp4-bytes!!");
+        let listing = message.content()[0].as_text().unwrap();
+        assert!(listing.contains("uploads"), "{listing}");
         let _ = std::fs::remove_dir_all(root);
     }
 

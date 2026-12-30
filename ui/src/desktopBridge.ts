@@ -50,6 +50,15 @@ export async function statLocalFile(
   return invoke("chat_stat_file", { path });
 }
 
+/** Native file picker so audio/video keep an OS path instead of a 0-byte WebView2 File. */
+export async function pickLocalFiles(): Promise<string[]> {
+  requireTauri();
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({ multiple: true, directory: false });
+  if (selected == null) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   requireTauri();
   await invoke("chat_open_url", { url });

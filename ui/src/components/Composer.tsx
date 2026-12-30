@@ -68,6 +68,9 @@ async function fileFromPath(path: string): Promise<File> {
   const name = droppedFileName(path);
   if (isStreamMediaName(name)) {
     const stat = await transport.statLocalFile(path);
+    if (!stat.size) {
+      throw new Error("File is empty");
+    }
     const mime = mimeForExtension(stat.name || name) || "application/octet-stream";
     return fileFromLocalPath(path, stat.name || name, stat.size, mime);
   }
@@ -694,7 +697,26 @@ export function Composer({
     return false;
   };
 
-  const pickFiles = () => picker.current?.click();
+  const pickFiles = () => {
+    if (!transport.isTauri) {
+      picker.current?.click();
+      return;
+    }
+    void transport.pickLocalFiles().then((paths) => {
+      if (paths.length === 0) return;
+      void Promise.allSettled(paths.map((path) => fileFromPath(path))).then((results) => {
+        const picked: File[] = [];
+        results.forEach((result, index) => {
+          if (result.status === "fulfilled") {
+            picked.push(result.value);
+            return;
+          }
+          toastDroppedFileError(t, paths[index] ?? "", result.reason);
+        });
+        if (picked.length > 0) addFilesRef.current(picked);
+      });
+    });
+  };
 
   const startPlan = () => {
     onEnterPlan();

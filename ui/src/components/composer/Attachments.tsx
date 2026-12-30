@@ -172,6 +172,7 @@ export function Attachments({
             name={active.file.name}
             size={localFileSize(active.file)}
             file={localFileMeta(active.file) ? undefined : active.file}
+            path={localFileMeta(active.file)?.path}
             mime={active.file.type}
             onClose={() => setPreview(null)}
           />

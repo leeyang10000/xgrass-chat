@@ -89,18 +89,25 @@ export function droppedFileName(path: string): string {
   return name.trim() || path;
 }
 
-export function droppedFileErrorKind(error: unknown): "too_large" | "not_file" | "read_failed" {
+export function droppedFileErrorKind(
+  error: unknown,
+): "too_large" | "not_file" | "empty" | "read_failed" {
   const message = error instanceof Error ? error.message : String(error ?? "");
   const lower = message.toLowerCase();
   if (lower.includes("larger than")) return "too_large";
   if (lower.includes("not a file")) return "not_file";
+  if (lower.includes("empty")) return "empty";
   return "read_failed";
 }
 
 export function droppedFileErrorKey(
   kind: ReturnType<typeof droppedFileErrorKind>,
-): "composer.dropTooLarge" | "composer.dropNotFile" | "composer.dropReadFailed" {
+): | "composer.dropTooLarge"
+  | "composer.dropNotFile"
+  | "composer.dropEmptyFile"
+  | "composer.dropReadFailed" {
   if (kind === "too_large") return "composer.dropTooLarge";
   if (kind === "not_file") return "composer.dropNotFile";
+  if (kind === "empty") return "composer.dropEmptyFile";
   return "composer.dropReadFailed";
 }

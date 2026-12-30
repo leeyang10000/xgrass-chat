@@ -498,6 +498,7 @@ export const zh = {
   "composer.dropNotFile": "{name} 不是文件，已跳过",
   "composer.dropReadFailed": "无法读取 {name}",
   "composer.dropEmpty": "无法读取拖入的文件",
+  "composer.dropEmptyFile": "{name} 是空文件，未添加",
   "composer.dropNeedsPath": "{name} 需要本机真实路径才能附加，请拖入文件",
   "composer.add": "添加",
   "composer.addFiles": "添加文件",

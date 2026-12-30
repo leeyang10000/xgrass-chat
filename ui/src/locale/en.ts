@@ -502,6 +502,7 @@ export const en: Record<LocaleKey, string> = {
   "composer.dropNotFile": "{name} is not a file and was skipped",
   "composer.dropReadFailed": "Could not read {name}",
   "composer.dropEmpty": "Could not read the dropped files",
+  "composer.dropEmptyFile": "{name} is empty and was not added",
   "composer.dropNeedsPath": "{name} needs a local file path. Drag the file in from disk.",
   "composer.add": "Add",
   "composer.addFiles": "Add files",

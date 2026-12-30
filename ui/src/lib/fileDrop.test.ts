@@ -87,12 +87,14 @@ describe("droppedFileErrorKind", () => {
   it("classifies the Tauri read errors", () => {
     assert.equal(droppedFileErrorKind("File is larger than 50 MB"), "too_large");
     assert.equal(droppedFileErrorKind(new Error("Dropped path is not a file")), "not_file");
+    assert.equal(droppedFileErrorKind(new Error("File is empty")), "empty");
     assert.equal(droppedFileErrorKind("permission denied"), "read_failed");
   });
 
   it("picks a toast key and a display name from the path", () => {
     assert.equal(droppedFileErrorKey("too_large"), "composer.dropTooLarge");
     assert.equal(droppedFileErrorKey("not_file"), "composer.dropNotFile");
+    assert.equal(droppedFileErrorKey("empty"), "composer.dropEmptyFile");
     assert.equal(droppedFileErrorKey("read_failed"), "composer.dropReadFailed");
     assert.equal(droppedFileName("C:\\Users\\a\\clip.mp4"), "clip.mp4");
     assert.equal(droppedFileName("/tmp/notes.txt"), "notes.txt");

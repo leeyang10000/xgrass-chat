@@ -902,6 +902,12 @@ export const transport = {
     return desktop.statLocalFile(path);
   },
 
+  /** Desktop file picker that returns OS paths (not WebView2 File stubs). */
+  async pickLocalFiles(): Promise<string[]> {
+    if (!isTauri) return [];
+    return desktop.pickLocalFiles();
+  },
+
   /**
    * Open an `http(s)` link in the system browser. The web shell keeps the
    * in-browser tab because there is no external browser to hand off to.

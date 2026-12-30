@@ -7,7 +7,7 @@ import { useClipboardCopy } from "../lib/useClipboardCopy";
 import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
-import { extensionOf, hasImageExtension } from "../preview";
+import { extensionOf, hasImageExtension, isStreamMediaName } from "../preview";
 import { FilePreview, formatBytes } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
 import { Markdown } from "./Markdown";
@@ -169,7 +169,11 @@ export function UserRow({
       <FilePreview
         name={filePreview.attachment.name}
         size={filePreview.attachment.size}
-        src={filePreview.src}
+        src={
+          isStreamMediaName(filePreview.attachment.name)
+            ? undefined
+            : filePreview.src || undefined
+        }
         path={filePreview.attachment.path}
         onClose={() => setFilePreview(null)}
       />
