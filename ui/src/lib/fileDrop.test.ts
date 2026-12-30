@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   cssPointFromPhysical,
+  droppedFileErrorKey,
   droppedFileErrorKind,
+  droppedFileName,
   fileDropAccepts,
   fileDropShowsOverlay,
   html5DropAttachesFiles,
   pointInRect,
+  TAURI_DROP_MAX_BYTES,
 } from "./fileDrop.ts";
 
 const chat = { left: 240, right: 900, top: 42, bottom: 800 };
@@ -85,5 +88,14 @@ describe("droppedFileErrorKind", () => {
     assert.equal(droppedFileErrorKind("File is larger than 50 MB"), "too_large");
     assert.equal(droppedFileErrorKind(new Error("Dropped path is not a file")), "not_file");
     assert.equal(droppedFileErrorKind("permission denied"), "read_failed");
+  });
+
+  it("picks a toast key and a display name from the path", () => {
+    assert.equal(droppedFileErrorKey("too_large"), "composer.dropTooLarge");
+    assert.equal(droppedFileErrorKey("not_file"), "composer.dropNotFile");
+    assert.equal(droppedFileErrorKey("read_failed"), "composer.dropReadFailed");
+    assert.equal(droppedFileName("C:\\Users\\a\\clip.mp4"), "clip.mp4");
+    assert.equal(droppedFileName("/tmp/notes.txt"), "notes.txt");
+    assert.equal(TAURI_DROP_MAX_BYTES, 50 * 1024 * 1024);
   });
 });

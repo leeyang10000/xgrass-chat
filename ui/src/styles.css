@@ -11823,6 +11823,9 @@ html.tauri .attachment-preview-overlay {
 
 .xg-toast {
   pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   margin: 0;
   padding: 9px 14px;
   border: 0;
@@ -11830,11 +11833,15 @@ html.tauri .attachment-preview-overlay {
   font-family: inherit;
   font-size: 12px;
   line-height: 1.5;
-  text-align: center;
+  text-align: left;
   word-break: break-word;
   cursor: pointer;
   box-shadow: var(--toast-shadow);
   animation: overlay-in 140ms ease both;
+}
+
+.xg-toast-icon {
+  flex: 0 0 auto;
 }
 
 .xg-toast-success,
@@ -11843,8 +11850,20 @@ html.tauri .attachment-preview-overlay {
   color: var(--secondary);
 }
 
+.xg-toast-success .xg-toast-icon {
+  color: var(--green);
+}
+
+.xg-toast-info .xg-toast-icon {
+  color: var(--blue);
+}
+
 .xg-toast-error {
   background: color-mix(in srgb, var(--red) 12%, var(--surface));
+  color: var(--red);
+}
+
+.xg-toast-error .xg-toast-icon {
   color: var(--red);
 }
 

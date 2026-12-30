@@ -1,8 +1,14 @@
+import { CircleAlert, CircleCheck, Info } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { toastStore } from "./toastStore";
+import { toastStore, type ToastKind } from "./toastStore";
 
 export { toast } from "./toastStore";
+
+function ToastIcon({ kind }: { kind: ToastKind }) {
+  const Icon = kind === "error" ? CircleAlert : kind === "success" ? CircleCheck : Info;
+  return <Icon className="xg-toast-icon" size={16} aria-hidden="true" />;
+}
 
 /** Top-center transient notices, portaled above settings overlays. */
 export function ToastHost() {
@@ -23,7 +29,8 @@ export function ToastHost() {
           aria-live={item.kind === "error" ? "assertive" : "polite"}
           onClick={() => toastStore.dismiss(item.id)}
         >
-          {item.text}
+          <ToastIcon kind={item.kind} />
+          <span>{item.text}</span>
         </button>
       ))}
     </div>,

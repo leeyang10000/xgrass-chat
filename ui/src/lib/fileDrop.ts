@@ -79,10 +79,28 @@ export function html5DropAttachesFiles(isTauri: boolean): boolean {
   return !isTauri;
 }
 
+/** Desktop native drop (`chat_read_file`) reads the whole file into the webview. */
+export const TAURI_DROP_MAX_BYTES = 50 * 1024 * 1024;
+export const TAURI_DROP_MAX_LABEL = "50 MB";
+
+export function droppedFileName(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/");
+  const name = parts[parts.length - 1] ?? "";
+  return name.trim() || path;
+}
+
 export function droppedFileErrorKind(error: unknown): "too_large" | "not_file" | "read_failed" {
   const message = error instanceof Error ? error.message : String(error ?? "");
   const lower = message.toLowerCase();
   if (lower.includes("larger than")) return "too_large";
   if (lower.includes("not a file")) return "not_file";
   return "read_failed";
+}
+
+export function droppedFileErrorKey(
+  kind: ReturnType<typeof droppedFileErrorKind>,
+): "composer.dropTooLarge" | "composer.dropNotFile" | "composer.dropReadFailed" {
+  if (kind === "too_large") return "composer.dropTooLarge";
+  if (kind === "not_file") return "composer.dropNotFile";
+  return "composer.dropReadFailed";
 }

@@ -13,7 +13,7 @@
 | 浏览器 Web / Admin 静态镜像 | `deploy/docker/Dockerfile.web` / `Dockerfile.admin`（`xgrass-chat-web` / `xgrass-chat-admin`） | 仅用 Caddy `:80` 提供构建后的 `ui/dist` / `admin/dist`，不反代 `/v1`；边缘在 `chat.example.com` / `chat-admin.example.com` 同域把 `/v1/*` 反代到 Server、GET/HEAD 反代到静态镜像 |
 | 管理后台 `admin/` | `pnpm --dir admin dev`（代理 `/v1` → `127.0.0.1:3100`） | 管理员 Web 控制台（登录、总览、邀请码、用户、设备管理、远程会话、黑名单、权限模板、流量统计、审计日志），生产由独立静态镜像同源托管 |
 
-三端共用 `ui/`（Vite + React 19），管理后台使用独立 `admin/`（React 19 + Vite + Tailwind 4 + Radix + TanStack Router/Query/Table + Zustand）。**桌面 Tauri 仍嵌入同一套 `ui/dist`（`frontendDist: ../ui/dist`）；浏览器 Web/Admin 由独立静态镜像提供，Server 不再托管 SPA。** 数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-relay.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。
+三端共用 `ui/`（Vite + React 19），管理后台使用独立 `admin/`（React 19 + Vite + Tailwind 4 + Radix + TanStack Router/Query/Table + Zustand）。**桌面 Tauri 仍嵌入同一套 `ui/dist`（`frontendDist: ../ui/dist`）；浏览器 Web/Admin 由独立静态镜像提供，Server 不再托管 SPA。** 数据面与控制面分离：Harness 独立持有数据目录与 `ChatService`，无 Server 时本机与手填直连仍可用；Server 不启动 ChatService，也不同步供应商密钥、聊天或工作区。没有侧边栏、会话列表、任务管理页；提醒只在对话卡片里展开。架构与安全边界见 `docs/architecture-mapping.md`、`docs/p0-baseline.md`、`docs/deploy-relay.md`、`docs/docker-deploy.md`、`docs/release-acceptance.md`。聊天拖入 / 预览大小上限见 [`docs/attachment-limits.md`](docs/attachment-limits.md)。
 
 ## Docker 快速入口（linux/amd64）
 

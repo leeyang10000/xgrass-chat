@@ -43,49 +43,41 @@ import { TodoListPanel } from "./TodoListPanel";
 import { ComposerStats } from "./ComposerStats";
 import {
   cssPointFromPhysical,
+  droppedFileErrorKey,
+  droppedFileErrorKind,
+  droppedFileName,
   fileDropAccepts,
   fileDropShowsOverlay,
+  html5DropAttachesFiles,
   liveDropRects,
+  TAURI_DROP_MAX_LABEL,
 } from "../lib/fileDrop";
 import { useLocale } from "../lib/locale";
+import { toast } from "../lib/toast";
 import { transport } from "../transport";
-
-/** Best-effort MIME type for files read from a Tauri drop. */
-const MIME_BY_EXTENSION: Record<string, string> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  bmp: "image/bmp",
-  svg: "image/svg+xml",
-  avif: "image/avif",
-  pdf: "application/pdf",
-  txt: "text/plain",
-  md: "text/markdown",
-  json: "application/json",
-  csv: "text/csv",
-};
-
-function mimeForName(name: string): string {
-  const index = name.lastIndexOf(".");
-  if (index <= 0) return "application/octet-stream";
-  return MIME_BY_EXTENSION[name.slice(index + 1).toLowerCase()] ?? "application/octet-stream";
-}
+import type { Translator } from "../locale/translate";
 
 /** Read one OS-dropped path through the Tauri shell into a web File. */
-async function fileFromPath(path: string): Promise<File | null> {
-  try {
-    const payload = await transport.readLocalFile(path);
-    const binary = atob(payload.data);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-    return new File([bytes], payload.name, { type: mimeForName(payload.name) });
-  } catch {
-    return null;
+async function fileFromPath(path: string): Promise<File> {
+  const payload = await transport.readLocalFile(path);
+  const binary = atob(payload.data);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
   }
+  return new File([bytes], payload.name, {
+    type: mimeForExtension(payload.name) || "application/octet-stream",
+  });
+}
+
+function toastDroppedFileError(t: Translator, path: string, error: unknown) {
+  const name = droppedFileName(path);
+  toast.error(
+    t(droppedFileErrorKey(droppedFileErrorKind(error)), {
+      name,
+      size: TAURI_DROP_MAX_LABEL,
+    }),
+  );
 }
 
 type DictationResult = {
@@ -344,8 +336,14 @@ export function Composer({
       if (!fileDropAccepts(scope, event.clientX, event.clientY, liveDropRects())) {
         return;
       }
+      // WebView2 FileList is empty/0-byte for many OS drops (video). Native
+      // Tauri paths are the source of truth; do not stamp htmlDropAtRef.
+      if (!html5DropAttachesFiles(transport.isTauri)) return;
       const dropped = Array.from(event.dataTransfer?.files ?? []);
-      if (dropped.length === 0) return;
+      if (dropped.length === 0) {
+        toast.error(t("composer.dropEmpty"));
+        return;
+      }
       htmlDropAtRef.current = Date.now();
       addFilesRef.current(dropped);
     };
@@ -362,7 +360,7 @@ export function Composer({
       window.removeEventListener("drop", onDrop);
       window.removeEventListener("dragend", onDragEnd);
     };
-  }, [scope]);
+  }, [scope, t]);
 
   // The desktop shell uses Tauri's native drag-drop handler: WebView2 cannot
   // expose OS-dropped files through HTML5 `dataTransfer`, so the native events
@@ -390,13 +388,19 @@ export function Composer({
           if (Date.now() - htmlDropAtRef.current < 1000) return;
           if (!fileDropAccepts(scope, point.x, point.y, rects)) return;
           if (blockedRef.current) return;
-          void Promise.all(payload.paths.map((path) => fileFromPath(path)))
-            .then((picked) => {
-              addFilesRef.current(picked.filter((file): file is File => file !== null));
-            })
-            .catch(() => {
-              // A path that disappears mid-drop is simply skipped.
-            });
+          void Promise.allSettled(payload.paths.map((path) => fileFromPath(path))).then(
+            (results) => {
+              const picked: File[] = [];
+              results.forEach((result, index) => {
+                if (result.status === "fulfilled") {
+                  picked.push(result.value);
+                  return;
+                }
+                toastDroppedFileError(t, payload.paths[index] ?? "", result.reason);
+              });
+              if (picked.length > 0) addFilesRef.current(picked);
+            },
+          );
         }),
       )
       .then((fn) => {
@@ -410,7 +414,7 @@ export function Composer({
       disposed = true;
       unlisten?.();
     };
-  }, [scope]);
+  }, [scope, t]);
 
   const canSend =
     Boolean(value.trim()) ||
