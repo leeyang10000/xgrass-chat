@@ -81,6 +81,8 @@ pub(crate) struct AppRuntime {
     browser_host: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
     /// Host Tasks bridge (read-only cross-session snapshot + invalidations).
     tasks_host: RwLock<Option<Arc<crate::tasks_host::TasksHost>>>,
+    /// Host Schedule bridge (shared schedule store + focus MCP).
+    schedule_host: RwLock<Option<Arc<crate::schedule_host::ScheduleHost>>>,
     /// True after the user (or a tool) manually stops the Browser app while
     /// automation is enabled; autostart must not silently restart it.
     browser_autostart_suppressed: std::sync::atomic::AtomicBool,
@@ -158,6 +160,7 @@ impl AppRuntime {
             artifacts,
             browser_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
+            schedule_host: RwLock::new(None),
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -245,6 +248,41 @@ impl AppRuntime {
 
     pub(crate) fn tasks_host(&self) -> Option<Arc<crate::tasks_host::TasksHost>> {
         self.tasks_host.read().expect("tasks host lock").clone()
+    }
+
+    /// Mount the Schedule bridge before built-ins autostart. Rebuilds reuse the
+    /// same host and event subscription.
+    pub(crate) fn mount_schedule_host(&self, schedules: crate::schedule::ScheduleStore) {
+        if self
+            .schedule_host
+            .read()
+            .expect("schedule host lock")
+            .is_some()
+        {
+            return;
+        }
+        let host = Arc::new(crate::schedule_host::ScheduleHost::new(
+            schedules,
+            self.events.clone(),
+        ));
+        self.manager.attach_schedule(host.clone());
+        *self.schedule_host.write().expect("schedule host lock") = Some(host);
+    }
+
+    pub(crate) fn schedule_host(&self) -> Option<Arc<crate::schedule_host::ScheduleHost>> {
+        self.schedule_host
+            .read()
+            .expect("schedule host lock")
+            .clone()
+    }
+
+    pub(crate) fn set_schedule_runtime(
+        &self,
+        runtime: Arc<dyn crate::schedule_host::ScheduleRuntime>,
+    ) {
+        if let Some(host) = self.schedule_host() {
+            host.set_runtime(runtime);
+        }
     }
 
     /// Release the worker Browser tabs/subscriptions for a task that has
@@ -470,6 +508,40 @@ impl AppRuntime {
                                         server: name.clone(),
                                         knowledge: self.knowledge.clone(),
                                     });
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    false,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Schedule) => {
+                                let Some(schedule_host) = self.schedule_host() else {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Schedule bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                };
+                                if !self.manager.has_schedule_host() {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host Schedule bridge is not attached to the manager; skipping host MCP server"
+                                    );
+                                    continue;
+                                }
+                                let provider = Arc::new(crate::schedule_host::ScheduleMcpProvider {
+                                    manager: self.manager.clone(),
+                                    app_key: capability.key.clone(),
+                                    server: name.clone(),
+                                    schedule_host,
+                                    events: self.events.clone(),
+                                });
                                 let tools = provider.tool_names();
                                 self.register_host_provider(
                                     &mut injection,
@@ -794,7 +866,8 @@ impl AppRuntime {
                         Some(HostKind::Pty) => pty_mcp_tool_names(&name),
                         Some(HostKind::Library)
                         | Some(HostKind::Tasks)
-                        | Some(HostKind::Knowledge) => {
+                        | Some(HostKind::Knowledge)
+                        | Some(HostKind::Schedule) => {
                             vec![format!("mcp__{name}__focus")]
                         }
                         Some(HostKind::Browser) => {

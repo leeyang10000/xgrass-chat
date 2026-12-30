@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Schedules</title>
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="theme.js"></script>
+  </head>
+  <body>
+    <div id="sc-app" class="sc-app">
+      <main class="sc-page">
+        <section class="sc-list-pane" aria-labelledby="sc-title">
+          <div id="sc-page-scroll" class="sc-page-scroll">
+            <div class="sc-page-content">
+              <div class="sc-heading">
+                <h1 id="sc-title" tabindex="-1"></h1>
+                <div class="sc-create-wrap">
+                  <div id="sc-create-group" class="sc-create-group" role="group">
+                    <button id="sc-new" class="sc-btn sc-btn-primary sc-create-primary" type="button">
+                      <span data-icon="plus" aria-hidden="true"></span><span id="sc-new-label"></span>
+                    </button>
+                    <button id="sc-new-more" class="sc-btn sc-btn-primary sc-create-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="sc-create-menu">
+                      <span data-icon="chevron" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <div id="sc-create-menu" class="sc-menu" role="menu" hidden>
+                    <button class="sc-menu-item" role="menuitem" type="button" data-action="chat">
+                      <span data-icon="plus" aria-hidden="true"></span><span id="sc-create-chat-label"></span>
+                    </button>
+                    <button class="sc-menu-item" role="menuitem" type="button" data-action="manual">
+                      <span data-icon="clock" aria-hidden="true"></span><span id="sc-create-manual-label"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="sc-filters">
+                <div id="sc-status-chips" class="sc-chips" role="group"></div>
+              </div>
+              <div class="sc-search-tools">
+                <div class="sc-search-field">
+                  <span data-icon="search" class="sc-search-icon" aria-hidden="true"></span>
+                  <input id="sc-search" type="search" spellcheck="false" autocomplete="off" enterkeyhint="search" />
+                  <button id="sc-search-clear" class="sc-icon-btn sc-search-clear" type="button" hidden>
+                    <span data-icon="close" aria-hidden="true"></span>
+                  </button>
+                </div>
+                <div id="sc-more-wrap" class="sc-more-wrap" hidden>
+                  <button id="sc-more-btn" class="sc-btn sc-icon-btn sc-more-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="sc-more-menu">
+                    <span data-icon="more" aria-hidden="true"></span>
+                  </button>
+                  <div id="sc-more-menu" class="sc-menu" role="menu" hidden>
+                    <button id="sc-clear-ended-item" class="sc-menu-item sc-menu-danger" role="menuitem" type="button">
+                      <span data-icon="trash" aria-hidden="true"></span><span id="sc-clear-ended-label"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div id="sc-banner" class="sc-notice" role="status" hidden></div>
+              <div id="sc-list-area" class="sc-list-area">
+                <div id="sc-list" class="sc-list" role="list"></div>
+                <div id="sc-recs" class="sc-recommendations" hidden></div>
+                <div id="sc-empty" class="sc-empty" role="status" hidden></div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <aside id="sc-detail" class="sc-detail" aria-label="" tabindex="-1" hidden></aside>
+      </main>
+      <footer class="sc-foot">
+        <span id="sc-foot-conn" class="sc-foot-conn"></span>
+        <span id="sc-foot-count" class="sc-foot-count"></span>
+        <span id="sc-foot-time" class="sc-foot-time"></span>
+      </footer>
+      <div id="sc-live" class="sc-sr" aria-live="polite" aria-atomic="true"></div>
+      <div id="sc-toast" class="sc-toast" role="status" aria-live="polite" hidden></div>
+      <dialog id="sc-dialog" class="sc-dialog" aria-labelledby="sc-dialog-title"></dialog>
+    </div>
+    <script src="lib.js" defer></script>
+    <script src="i18n.js" defer></script>
+    <script src="icons.js" defer></script>
+    <script src="app.js" defer></script>
+  </body>
+</html>

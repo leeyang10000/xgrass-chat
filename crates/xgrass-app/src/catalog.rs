@@ -250,6 +250,8 @@ pub(crate) struct ManagerInner {
     pub knowledge_host: RwLock<Option<Arc<dyn crate::host::AppKnowledgeHost>>>,
     /// Narrow read-only Tasks bridge attached by core.
     pub tasks_host: RwLock<Option<Arc<dyn crate::host::AppTasksHost>>>,
+    /// Narrow Schedule bridge attached by core.
+    pub schedule_host: RwLock<Option<Arc<dyn crate::host::AppScheduleHost>>>,
     /// Latest host UI focus intent per running app run generation.
     pub focus: Mutex<HashMap<AppKey, FocusIntent>>,
     /// Wake channel for focus long-poll waiters.
@@ -398,6 +400,7 @@ impl AppManager {
             library_host: RwLock::new(None),
             knowledge_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
+            schedule_host: RwLock::new(None),
             focus: Mutex::new(HashMap::new()),
             focus_tx,
             host_access_tx,
@@ -440,6 +443,15 @@ impl AppManager {
         *self.inner.tasks_host.write().expect("tasks host lock") = Some(host);
     }
 
+    /// Attach the Schedule bridge (reminder catalog + delivery records).
+    pub fn attach_schedule(&self, host: Arc<dyn crate::host::AppScheduleHost>) {
+        *self
+            .inner
+            .schedule_host
+            .write()
+            .expect("schedule host lock") = Some(host);
+    }
+
     /// Whether a Library host bridge is attached. Worker injection skips the
     /// host MCP when this is false instead of falling back to PTY.
     pub fn has_library_host(&self) -> bool {
@@ -466,6 +478,15 @@ impl AppManager {
             .tasks_host
             .read()
             .expect("tasks host lock")
+            .is_some()
+    }
+
+    /// Whether a Schedule host bridge is attached.
+    pub fn has_schedule_host(&self) -> bool {
+        self.inner
+            .schedule_host
+            .read()
+            .expect("schedule host lock")
             .is_some()
     }
 
@@ -801,7 +822,7 @@ impl AppManager {
     /// worker-browser setting (a manually disabled browser is never secretly
     /// restarted by tools).
     pub async fn autostart_builtins(&self, start_browser: bool) -> Vec<(String, String)> {
-        let mut steps: Vec<&str> = vec!["terminal", "library", "tasks", "knowledge"];
+        let mut steps: Vec<&str> = vec!["terminal", "library", "tasks", "knowledge", "schedule"];
         if start_browser {
             steps.push("browser");
         }
@@ -891,6 +912,7 @@ impl AppManager {
                 crate::host::AccessKind::Library,
                 crate::host::AccessKind::Tasks,
                 crate::host::AccessKind::Knowledge,
+                crate::host::AccessKind::Schedule,
             ] {
                 if let Some(entry) = access.get(&(key.clone(), kind)) {
                     if !fragment.is_empty() {
@@ -1343,12 +1365,14 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
         crate::host::AccessKind::Library,
         crate::host::AccessKind::Tasks,
         crate::host::AccessKind::Knowledge,
+        crate::host::AccessKind::Schedule,
     ] {
         let declared = match kind {
             crate::host::AccessKind::Browser => app.manifest.host.browser,
             crate::host::AccessKind::Library => app.manifest.host.library,
             crate::host::AccessKind::Tasks => app.manifest.host.tasks,
             crate::host::AccessKind::Knowledge => app.manifest.host.knowledge,
+            crate::host::AccessKind::Schedule => app.manifest.host.schedule,
         };
         access.remove(&(key.clone(), kind));
         if declared {

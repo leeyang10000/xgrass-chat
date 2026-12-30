@@ -159,6 +159,15 @@ fn gateway_router(state: GatewayState) -> Router {
         )
         .route("/apps/release/{id}/tasks/board", get(tasks_board_release))
         .route("/apps/release/{id}/tasks/events", get(tasks_events_release))
+        .route("/apps/release/{id}/schedule", any(schedule_host_release_root))
+        .route(
+            "/apps/release/{id}/schedule/events",
+            get(schedule_events_release),
+        )
+        .route(
+            "/apps/release/{id}/schedule/{*path}",
+            any(schedule_host_release),
+        )
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/{*path}", get(ui_dev_path))
@@ -1514,6 +1523,7 @@ fn host_route_app(
         crate::host::AccessKind::Library => app.manifest.host.library,
         crate::host::AccessKind::Tasks => app.manifest.host.tasks,
         crate::host::AccessKind::Knowledge => app.manifest.host.knowledge,
+        crate::host::AccessKind::Schedule => app.manifest.host.schedule,
     };
     if !declared {
         return Err(AppError::new(
@@ -1640,6 +1650,8 @@ async fn focus_release(
         crate::host::AccessKind::Tasks
     } else if app.manifest.host.knowledge {
         crate::host::AccessKind::Knowledge
+    } else if app.manifest.host.schedule {
+        crate::host::AccessKind::Schedule
     } else {
         return host_error_response(AppError::new(
             codes::NOT_FOUND,
@@ -2545,6 +2557,249 @@ async fn knowledge_host_release(
         }
         Err(error) => host_error_response(error),
     }
+}
+
+async fn schedule_host_release_root(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    method: Method,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    schedule_host_dispatch(state, id, String::new(), method, query, headers, body).await
+}
+
+async fn schedule_host_release(
+    State(state): State<GatewayState>,
+    Path((id, path)): Path<(String, String)>,
+    method: Method,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    schedule_host_dispatch(state, id, path, method, query, headers, body).await
+}
+
+async fn schedule_host_dispatch(
+    state: GatewayState,
+    id: String,
+    path: String,
+    method: Method,
+    query: std::collections::HashMap<String, String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Schedule,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Schedule,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .schedule_host
+        .read()
+        .expect("schedule host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Schedule bridge is not available",
+        ));
+    };
+    let body_value = if method == Method::GET || method == Method::HEAD {
+        Value::Null
+    } else {
+        let bytes = match axum::body::to_bytes(body, MAX_HOST_BODY).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return host_error_response(AppError::new(
+                    codes::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {MAX_HOST_BODY} bytes"),
+                ))
+            }
+        };
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(error) => {
+                    return host_error_response(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        format!("invalid JSON body: {error}"),
+                    ))
+                }
+            }
+        }
+    };
+    let normalized = path.trim_start_matches('/').to_string();
+    let request = crate::host::LibraryHostRequest {
+        path: format!("{} {}", method.as_str(), normalized),
+        query: query.into_iter().collect(),
+        body: body_value,
+    };
+    match host.handle(&app.key.as_string(), request).await {
+        Ok(value) => host_json_response(value),
+        Err(error) => host_error_response(error),
+    }
+}
+
+struct ScheduleEventState {
+    inner: Arc<ManagerInner>,
+    key: AppKey,
+    token: String,
+    changes: tokio::sync::broadcast::Receiver<()>,
+    access: tokio::sync::broadcast::Receiver<AppKey>,
+    started: bool,
+}
+
+fn schedule_event(event: &str) -> Event {
+    Event::default().event(event).data("{}")
+}
+
+async fn schedule_events_release(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Schedule,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Schedule,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .schedule_host
+        .read()
+        .expect("schedule host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host Schedule bridge is not available",
+        ));
+    };
+    let changes = match host.subscribe_changes(&app.key.as_string()) {
+        Ok(receiver) => receiver,
+        Err(error) => return host_error_response(error),
+    };
+    let token = provided_access_header(&headers, crate::host::AccessKind::Schedule)
+        .unwrap_or_default()
+        .to_string();
+    let initial = ScheduleEventState {
+        inner: state.inner.clone(),
+        key: app.key.clone(),
+        token,
+        changes,
+        access: state.inner.host_access_tx.subscribe(),
+        started: false,
+    };
+    let stream = futures_util::stream::unfold(
+        Some(initial),
+        |state: Option<ScheduleEventState>| async move {
+            let mut state = state?;
+            if !state.started {
+                if !crate::catalog::host_access_valid(
+                    &state.inner,
+                    &state.key,
+                    crate::host::AccessKind::Schedule,
+                    Some(&state.token),
+                ) {
+                    return None;
+                }
+                state.started = true;
+                return Some((Ok::<Event, Infallible>(schedule_event("ready")), Some(state)));
+            }
+            loop {
+                if !crate::catalog::host_access_valid(
+                    &state.inner,
+                    &state.key,
+                    crate::host::AccessKind::Schedule,
+                    Some(&state.token),
+                ) {
+                    return None;
+                }
+                tokio::select! {
+                    changed = state.changes.recv() => {
+                        match changed {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Schedule,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                                return Some((Ok(schedule_event("changed")), Some(state)));
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    access = state.access.recv() => {
+                        match access {
+                            Ok(changed) if changed == state.key => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Schedule,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !crate::catalog::host_access_valid(
+                                    &state.inner,
+                                    &state.key,
+                                    crate::host::AccessKind::Schedule,
+                                    Some(&state.token),
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                }
+            }
+        },
+    );
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 fn host_json_response(value: Value) -> Response {
@@ -6686,5 +6941,200 @@ mod tests {
         assert_eq!(body["intent"]["id"], "15");
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct MockScheduleHost {
+        changed: tokio::sync::broadcast::Sender<()>,
+    }
+
+    impl MockScheduleHost {
+        fn new() -> Self {
+            let (changed, _) = tokio::sync::broadcast::channel(8);
+            Self { changed }
+        }
+    }
+
+    impl crate::host::AppScheduleHost for MockScheduleHost {
+        fn handle<'a>(
+            &'a self,
+            _app_key: &'a str,
+            request: crate::host::LibraryHostRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "ok": true,
+                    "path": request.path,
+                    "body": request.body,
+                    "query": request.query,
+                }))
+            })
+        }
+
+        fn subscribe_changes(
+            &self,
+            _app_key: &str,
+        ) -> Result<tokio::sync::broadcast::Receiver<()>, AppError> {
+            Ok(self.changed.subscribe())
+        }
+    }
+
+    fn write_builtin_schedule_app(builtin: &Path) {
+        let app = builtin.join("schedule").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "schedule",
+                "name": "Schedules",
+                "version": "0.1.0",
+                "channel": "release",
+                "category": "system",
+                "multiInstance": false,
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "schedule": true },
+                "mcp": [{ "name": "schedule", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>schedule ui</h1>").unwrap();
+    }
+
+    async fn setup_builtin_schedule() -> (Arc<AppManager>, PathBuf, String, Arc<MockScheduleHost>) {
+        let root = temp_root("host-schedule");
+        let builtin = root.join("builtin");
+        write_builtin_schedule_app(&builtin);
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        let host = Arc::new(MockScheduleHost::new());
+        manager.attach_schedule(host.clone());
+        let key = AppKey::release("schedule");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        assert!(
+            url.contains("#scheduleAccess="),
+            "missing schedule access fragment: {url}"
+        );
+        assert!(!url.contains('?'), "token must stay in fragment: {url}");
+        let token = url
+            .split("#scheduleAccess=")
+            .nth(1)
+            .expect("schedule access fragment")
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        (manager, root, token, host)
+    }
+
+    #[tokio::test]
+    async fn host_schedule_routes_require_tokens_and_reject_forged_or_dev_routes() {
+        let (manager, root, token, _host) = setup_builtin_schedule().await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let base = format!("http://127.0.0.1:{port}/apps/release/schedule/schedule");
+        let response = http.get(&base).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&base)
+            .header("x-schedule-access", "wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&base)
+            .header("x-schedule-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["path"], "GET ");
+        let response = http
+            .patch(format!("{base}/abc"))
+            .header("x-schedule-access", &token)
+            .header("content-type", "application/json")
+            .body(r#"{"paused":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["path"], "PATCH abc");
+        assert_eq!(body["body"]["paused"], true);
+        // The SSE endpoint is separate from the JSON catch-all and validates
+        // the same access capability before opening a stream.
+        let events = format!("http://127.0.0.1:{port}/apps/release/schedule/schedule/events");
+        let response = http.get(&events).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        // No dev host route exists.
+        let response = http
+            .get(format!(
+                "http://127.0.0.1:{port}/apps/dev/7/schedule/schedule"
+            ))
+            .header("x-schedule-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        let key = AppKey::release("schedule");
+        manager.stop(&key).await.unwrap();
+        let response = http
+            .get(&base)
+            .header("x-schedule-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        manager.start(&key).await.unwrap();
+        let response = http
+            .get(&base)
+            .header("x-schedule-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+
+        // A forged non-builtin release app named `schedule` never gains host
+        // capabilities or a scheduleAccess fragment.
+        let forged_root = temp_root("host-schedule-forged");
+        let forged_app = forged_root.join("home/apps/schedule");
+        std::fs::create_dir_all(forged_app.join("app/ui")).unwrap();
+        std::fs::write(
+            forged_app.join("app/app.json"),
+            serde_json::to_string(&json!({
+                "id": "schedule",
+                "name": "Schedules",
+                "version": "0.1.0",
+                "channel": "release",
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "schedule": true },
+                "mcp": [{ "name": "schedule", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(forged_app.join("app/ui/index.html"), "forged").unwrap();
+        std::fs::write(forged_app.join(".builtin"), b"builtin\nschedule\n").unwrap();
+        let forged = AppManager::new(AppConfig::new(
+            forged_root.join("home/apps"),
+            forged_root.join("work"),
+        ))
+        .unwrap();
+        assert_eq!(
+            forged.start(&key).await.unwrap_err().code,
+            codes::INVALID_MANIFEST
+        );
+        assert!(forged.open_record(&key).is_err());
+        let _ = std::fs::remove_dir_all(forged_root);
     }
 }

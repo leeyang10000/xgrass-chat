@@ -868,4 +868,35 @@ mod tests {
         );
         assert!(blocked.get("x-notes-access").is_none());
     }
+
+    #[test]
+    fn loopback_headers_forward_schedule_access_only_for_capability_routes() {
+        let pairs = vec![
+            ("x-schedule-access".to_string(), "schedule-token".to_string()),
+            ("x-tasks-access".to_string(), "tasks-token".to_string()),
+        ];
+        for (method, target) in [
+            ("GET", "/apps/release/schedule/schedule"),
+            ("PATCH", "/apps/release/schedule/schedule/abc"),
+            ("GET", "/apps/release/schedule/focus"),
+            ("POST", "/apps/release/schedule/schedule/abc/run"),
+        ] {
+            let map = allowed_loopback_headers(&pairs, method, target, "internal");
+            assert_eq!(
+                map.get("x-schedule-access")
+                    .and_then(|value| value.to_str().ok()),
+                Some("schedule-token"),
+                "{method} {target}"
+            );
+            assert!(map.get("x-tasks-access").is_none(), "{method} {target}");
+        }
+        for (method, target) in [
+            ("GET", "/apps/release/schedule/ui/index.html"),
+            ("GET", "/apps/dev/7/schedule/schedule"),
+            ("GET", "/apps/release/tasks/tasks/board"),
+        ] {
+            let map = allowed_loopback_headers(&pairs, method, target, "internal");
+            assert!(map.get("x-schedule-access").is_none(), "{method} {target}");
+        }
+    }
 }

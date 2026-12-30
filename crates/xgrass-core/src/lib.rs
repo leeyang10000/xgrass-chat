@@ -35,6 +35,7 @@ pub mod rrule;
 pub mod runtime;
 pub mod sandbox_host;
 pub mod schedule;
+pub mod schedule_host;
 pub mod settings;
 pub mod skills;
 pub mod subagent_backend;

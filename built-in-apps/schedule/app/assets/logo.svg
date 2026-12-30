@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="t">
+  <title id="t">xgrass Schedules logo</title>
+  <path fill="currentColor" fill-rule="evenodd" d="M68 58h120a32 32 0 0 1 32 32v104a32 32 0 0 1-32 32H68a32 32 0 0 1-32-32V90a32 32 0 0 1 32-32Zm6 20a18 18 0 0 0-18 18v92a18 18 0 0 0 18 18h108a18 18 0 0 0 18-18v-92a18 18 0 0 0-18-18H74Zm54 24a44 44 0 1 0 0 88 44 44 0 1 0 0-88Zm0 17a27 27 0 1 0 0 54 27 27 0 1 0 0-54Z"/>
+  <path fill="currentColor" d="M86 30a9 9 0 0 0-9 9v20a9 9 0 0 0 18 0V39a9 9 0 0 0-9-9Zm84 0a9 9 0 0 0-9 9v20a9 9 0 0 0 18 0V39a9 9 0 0 0-9-9Z"/>
+  <path fill="currentColor" d="M124 131a4 4 0 0 1 8 0v19a4 4 0 0 1-8 0v-19Zm8 11h12a4 4 0 0 1 0 8h-12v-8Z"/>
+</svg>

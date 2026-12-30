@@ -318,6 +318,11 @@ pub enum ChatEvent {
     ScheduleCreated {
         schedule: Value,
     },
+    /// A schedule was edited, paused, resumed, run now, deleted
+    /// (`{ "id", "deleted": true }`) or cleared in bulk.
+    ScheduleChanged {
+        schedule: Value,
+    },
     ScheduleTrigger {
         schedule: Value,
         occurrence_at: i64,

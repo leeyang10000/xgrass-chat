@@ -197,13 +197,14 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
   - `dependsOn`: other service ids; started in topological order. Unknown ids,
     self-deps, and cycles fail.
 - `host`: `{ "pty": true }`, `{ "browser": true }`, `{ "library": true }`,
-  `{ "tasks": true }` are reserved for bundled built-in release apps (found in
-  `built-in-apps/`). Ordinary directory install, ZIP import, replace, dev apps
-  and rescans can never gain host permissions: public `host.pty` /
-  `host.browser` / `host.library` / `host.tasks` or `command: "host"` is
-  rejected. `command: "host"` MCP servers must be named exactly `pty`,
-  `browser`, `library` or `tasks` and match the declared
-  `host.<kind>=true`. At runtime the host also verifies the trusted bundled id
+  `{ "tasks": true }`, `{ "knowledge": true }`, `{ "schedule": true }` are
+  reserved for bundled built-in release apps (found in `built-in-apps/`).
+  Ordinary directory install, ZIP import, replace, dev apps and rescans can
+  never gain host permissions: public `host.pty` / `host.browser` /
+  `host.library` / `host.tasks` / `host.knowledge` / `host.schedule` or
+  `command: "host"` is rejected. `command: "host"` MCP servers must be named
+  exactly `pty`, `browser`, `library`, `tasks`, `knowledge` or `schedule` and
+  match the declared `host.<kind>=true`. At runtime the host also verifies the trusted bundled id
   list, release key, `.builtin` marker and declaration; a same-name ordinary
   app (including one whose string id is `tasks`) never gets host permissions
   and is reported only as a diagnostic.
@@ -260,16 +261,23 @@ Required: `id`, `name`, `version`, `channel`, `ui`.
 - **Read-only host settings**: GET a snapshot and subscribe over SSE. Write
   methods return 405.
 - **Built-in host capabilities**: only bundled built-in apps may declare
-  `host.pty` / `host.browser` / `host.library` / `host.tasks` and
-  `command: "host"`. The built-in Browser app (`release:browser`) exposes a
-  task-scoped host Browser MCP (local Edge/Chrome, never a downloaded
-  Chromium); the built-in Library app (`release:library`) exposes shared KB
-  documents/artifacts plus a focus-only host MCP; and the built-in Tasks app
-  (`release:tasks`) is a read-only cross-session task board/mind map whose
-  host MCP `mcp__app-tasks-tasks__focus({taskId?: integer})` only brings
-  Tasks forward and optionally focuses an existing task id in the host
-  `TaskPreview` (it never returns or writes task text, checklists, history,
-  tokens or URLs). Ordinary apps must use real stdio MCP servers.
+  `host.pty` / `host.browser` / `host.library` / `host.tasks` /
+  `host.knowledge` / `host.schedule` and `command: "host"`. The built-in
+  Browser app (`release:browser`) exposes a task-scoped host Browser MCP
+  (local Edge/Chrome, never a downloaded Chromium); the built-in Library app
+  (`release:library`) exposes shared KB documents/artifacts plus a focus-only
+  host MCP; the built-in Knowledge app (`release:knowledge`) exposes personal
+  collections and managed copies; the built-in Tasks app (`release:tasks`) is
+  a read-only cross-session task board/mind map whose host MCP
+  `mcp__app-tasks-tasks__focus({taskId?: integer})` only brings Tasks forward
+  and optionally focuses an existing task id in the host `TaskPreview` (it
+  never returns or writes task text, checklists, history, tokens or URLs);
+  and the built-in Schedules app (`release:schedule`) manages the shared
+  reminder store through `/apps/release/schedule/schedule/...` whose host MCP
+  `mcp__app-schedule-schedule__focus({scheduleId?: string})` only brings
+  Schedules forward and optionally focuses one schedule id (it never returns
+  or writes titles, instructions, RRULE text, delivery records, tokens or
+  URLs). Ordinary apps must use real stdio MCP servers.
 - There is no other hidden protocol. Do not invent settings writes, arbitrary
   filesystem APIs, wildcard CORS, token forwarding to pages, or host-control
   endpoints. Tasks snapshot scope is read-only across sessions: all tasks plus
@@ -315,8 +323,12 @@ Existing follow-throughs of this convention: Browser
 (`/apps/release/browser/browser/...`, `#browserAccess`, `x-browser-access`),
 Library (`/apps/release/library/library/...`, `#libraryAccess`,
 `x-library-access`), Tasks (`/apps/release/tasks/tasks/{board,events}`,
-`#tasksAccess`, `x-tasks-access`). Tokens never fall through to static files
-or service proxies. Host still validates the token for that app run.
+`#tasksAccess`, `x-tasks-access`), Knowledge
+(`/apps/release/knowledge/knowledge/...`, `#knowledgeAccess`,
+`x-knowledge-access`), Schedule (`/apps/release/schedule/schedule/...` and
+`/apps/release/schedule/schedule/events`, `#scheduleAccess`,
+`x-schedule-access`). Tokens never fall through to static files or service
+proxies. Host still validates the token for that app run.
 
 ## 5. How the app talks to the host
 

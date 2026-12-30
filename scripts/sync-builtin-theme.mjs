@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Keep the host font assets and knowledge's shared UI files byte-identical:
-//   Geist font and OFL    -> all five apps
-//   theme.css, theme.js   -> library, tasks, browser, terminal
+//   Geist font and OFL    -> all six apps
+//   theme.css, theme.js   -> library, tasks, browser, terminal, schedule
 //   hoststate.js          -> library, browser, terminal (the apps that keep
-//                            persistent preferences on the host; tasks and
-//                            knowledge do not need it)
+//                            persistent preferences on the host; tasks,
+//                            knowledge and schedule do not need it)
 //
 // After changing theme.css / theme.js, bump every built-in app.json version
 // so seed upgrades $XGRASS_HOME copies, then run this script.
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const uiDir = (id) => join(root, "built-in-apps", id, "app", "ui");
-const copies = ["library", "tasks", "browser", "terminal"];
+const copies = ["library", "tasks", "browser", "terminal", "schedule"];
 const plan = [
   // App frames have their own font sets and can run on a different origin.
   {

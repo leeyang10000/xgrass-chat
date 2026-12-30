@@ -529,8 +529,11 @@ pub fn allows_host_access_header(header: &str, method: &str, raw_target: &str) -
     match parts.next() {
         Some("focus") => method == "GET" && parts.next().is_none(),
         Some(segment) if segment == cap => {
+            // The capability root (`/apps/release/{id}/{id}`) is the API base
+            // for apps whose list/create endpoint lives at `/`; nested paths
+            // must not contain empty segments.
             let tail: Vec<&str> = parts.collect();
-            !tail.is_empty() && tail.iter().all(|part| !part.is_empty())
+            tail.iter().all(|part| !part.is_empty())
         }
         _ => false,
     }
@@ -969,8 +972,6 @@ mod tests {
                 "/apps/release/tasks/ui/ui/index.html",
             ),
             ("x-tasks-access", "GET", "/apps/release/other/tasks/board"),
-            ("x-tasks-access", "GET", "/apps/release/tasks/tasks"),
-            ("x-library-access", "GET", "/apps/release/library/library"),
             (
                 "x-library-access",
                 "GET",
@@ -980,6 +981,8 @@ mod tests {
             ("x-pty-access", "GET", "/apps/release/terminal/pty/sessions"),
             ("x-notes-access", "GET", "/apps/release/notes/host/settings"),
             ("x-notes-access", "GET", "/apps/dev/7/notes/notes/items"),
+            ("x-tasks-access", "GET", "/apps/release/tasks/tasks/"),
+            ("x-tasks-access", "GET", "/apps/release/tasks/tasks/board/"),
             (
                 "x-notes-access",
                 "GET",
@@ -1017,6 +1020,11 @@ mod tests {
             "GET",
             "/apps/dev/7/library/library/documents"
         ));
+        assert!(allows_host_access_header(
+            "x-library-access",
+            "GET",
+            "/apps/release/library/library"
+        ));
         assert!(!allows_browser_access_header(
             "GET",
             "/apps/release/browser/ui/ui/index.html"
@@ -1036,6 +1044,43 @@ mod tests {
         assert!(!allows_knowledge_access_header(
             "GET",
             "/apps/dev/1/knowledge/knowledge/collections"
+        ));
+        // Schedule host API follows the same release capability convention,
+        // including its root endpoint.
+        assert!(allows_host_access_header(
+            "x-schedule-access",
+            "GET",
+            "/apps/release/schedule/schedule"
+        ));
+        assert!(allows_host_access_header(
+            "x-schedule-access",
+            "PATCH",
+            "/apps/release/schedule/schedule/abc"
+        ));
+        assert!(allows_host_access_header(
+            "x-schedule-access",
+            "GET",
+            "/apps/release/schedule/focus"
+        ));
+        assert!(allows_host_access_header(
+            "x-schedule-access",
+            "DELETE",
+            "/apps/release/schedule/schedule/abc"
+        ));
+        assert!(!allows_host_access_header(
+            "x-schedule-access",
+            "GET",
+            "/apps/release/schedule/ui/ui/index.html"
+        ));
+        assert!(!allows_host_access_header(
+            "x-schedule-access",
+            "GET",
+            "/apps/dev/7/schedule/schedule"
+        ));
+        assert!(!allows_host_access_header(
+            "x-schedule-access",
+            "GET",
+            "/apps/release/tasks/tasks/board"
         ));
         assert!(is_allowed_app_request(
             "POST",

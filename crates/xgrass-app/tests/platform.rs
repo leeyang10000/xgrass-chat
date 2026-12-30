@@ -1331,6 +1331,7 @@ async fn ordinary_installs_never_receive_host_capabilities_and_runtime_trust_is_
         json!({ "browser": true }),
         json!({ "library": true }),
         json!({ "tasks": true }),
+        json!({ "schedule": true }),
     ] {
         let source = root.join(format!("host-{}", uuid::Uuid::new_v4().simple()));
         write_source(
@@ -1593,5 +1594,106 @@ async fn builtin_tasks_seeds_autostarts_protects_tokens_and_rejects_forged_id_cl
     );
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(conflict_root);
+    let _ = std::fs::remove_dir_all(forged_root);
+}
+
+#[tokio::test]
+async fn builtin_schedule_seeds_autostarts_protects_tokens_and_rejects_forged_id_claims() {
+    let root = temp_root("builtin-schedule");
+    let release_root = root.join("home/apps");
+    let workdir = root.join("work");
+    let builtin = root.join("builtin");
+    let schedule_manifest = json!({
+        "id": "schedule",
+        "name": "Schedules",
+        "version": "0.1.0",
+        "description": "built-in schedule manager",
+        "channel": "release",
+        "category": "system",
+        "multiInstance": false,
+        "ui": { "type": "static", "entry": "ui/index.html" },
+        "host": { "schedule": true },
+        "mcp": [{ "name": "schedule", "command": "host", "args": [] }]
+    });
+    write_source(
+        &builtin.join("schedule"),
+        &schedule_manifest,
+        &[("ui/index.html", "<h1>schedule</h1>")],
+    );
+    let manager = AppManager::start_with_gateway(
+        AppConfig::new(&release_root, &workdir).with_builtin_apps(&builtin),
+    )
+    .await
+    .unwrap();
+    let key = AppKey::release("schedule");
+    let summary = manager.get(&key).unwrap();
+    assert!(summary.builtin);
+    assert!(!summary.multi_instance);
+    assert_eq!(summary.category.as_deref(), Some("system"));
+    assert!(release_root.join("schedule/.builtin").is_file());
+    assert!(release_root.join("schedule/data").is_dir());
+    let failures = manager.autostart_builtins(false).await;
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(manager.get(&key).unwrap().status, AppStatus::Running);
+    let record = manager.open_record(&key).unwrap();
+    assert!(record.url.contains("#scheduleAccess="), "{}", record.url);
+    assert!(!record.url.contains('?'), "{}", record.url);
+    let first_token = record
+        .url
+        .split("#scheduleAccess=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    manager.stop(&key).await.unwrap();
+    manager.start(&key).await.unwrap();
+    let second_token = manager
+        .open_record(&key)
+        .unwrap()
+        .url
+        .split("#scheduleAccess=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_ne!(first_token, second_token);
+    assert!(!serde_json::to_string(&manager.list())
+        .unwrap()
+        .contains(&second_token));
+    assert_eq!(
+        manager.uninstall(&key, true).await.unwrap_err().code,
+        xgrass_app::codes::BUILTIN_APP
+    );
+    assert_eq!(
+        manager.export_bytes(&key).unwrap_err().code,
+        xgrass_app::codes::BUILTIN_APP
+    );
+    manager.shutdown().await;
+    drop(manager);
+
+    // A forged .builtin marker for id "schedule" is rejected when the bundled
+    // trusted list does not contain it.
+    let forged_root = temp_root("builtin-schedule-forged");
+    let forged_release = forged_root.join("home/apps");
+    write_source(
+        &forged_release.join("schedule"),
+        &schedule_manifest,
+        &[("ui/index.html", "forged")],
+    );
+    std::fs::write(forged_release.join("schedule/.builtin"), b"builtin\nschedule\n").unwrap();
+    let forged =
+        AppManager::new(AppConfig::new(&forged_release, forged_root.join("work"))).unwrap();
+    let error = forged.start(&key).await.unwrap_err();
+    assert_eq!(error.code, xgrass_app::codes::INVALID_MANIFEST);
+    assert!(
+        error.message.contains("trusted") || error.message.contains("bundled"),
+        "{}",
+        error.message
+    );
+    let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(forged_root);
 }

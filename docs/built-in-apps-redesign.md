@@ -1,6 +1,6 @@
 # 内置应用整体重设计规格（v2）
 
-> 范围：`built-in-apps/{tasks,library,knowledge,browser,terminal}`。
+> 范围：`built-in-apps/{tasks,library,knowledge,browser,terminal,schedule}`。
 > 原则：**不是改皮肤**。信息架构、版面、交互、键盘操作、空/错/加载状态全部重新设计；
 > 宿主契约（见“不可变更”）保持不变。
 > 现状备份：`/tmp/xgrass-built-in-apps-backup-20261227`（仅供对照契约，不得照搬布局或交互）。
@@ -26,6 +26,7 @@
 - 选中态使用 `--selected-surface` 和内描边，链接类选择可用 `--blue-soft` + `--blue-border`；状态必须配文字或图形，不能只靠颜色。
 - 遵守 `prefers-reduced-motion`；动效只用 transform/opacity，时长 110–220ms，退出快于进入。
 - `index.html` 中 `theme.css` 先于 `style.css`，`theme.js` 在 `<head>`；`app.js` 使用 `window.XgrassTheme`，调用 `Theme.start(` 与 `Theme.onChange`，locale 变化时整体重渲染 zh/en。
+- 第六个内置应用 Schedules（`release:schedule`）沿用同一视觉契约：宿主 token、0.5px 发丝线、8/10px 圆角、28/44px 控件、`focus-visible` 焦点环、内联 SVG 图标、空态图标+标题+提示与 zh/en 实时切换。
 
 ## 3. 共用交互语法（五个应用一致）
 

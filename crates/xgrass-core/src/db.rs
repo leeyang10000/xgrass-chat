@@ -15,6 +15,16 @@ use crate::memory::MemoryRecord;
 use crate::schedule::ScheduleRecord;
 use crate::settings::{Provider, Settings};
 
+/// One saved schedule delivery (Records tab).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDelivery {
+    pub id: String,
+    pub schedule_id: String,
+    pub occurred_at: i64,
+    pub source: String,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -24,6 +34,14 @@ CREATE TABLE IF NOT EXISTS schedules (
     id   TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS schedule_deliveries (
+    id          TEXT PRIMARY KEY,
+    schedule_id TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    source      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_deliveries_schedule
+    ON schedule_deliveries (schedule_id, occurred_at);
 CREATE TABLE IF NOT EXISTS memories (
     id   TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -403,6 +421,86 @@ impl Db {
         transaction
             .commit()
             .map_err(|e| format!("commit schedules: {e}"))
+    }
+
+    pub fn insert_schedule_delivery(&self, delivery: &ScheduleDelivery) -> Result<(), String> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "INSERT INTO schedule_deliveries (id, schedule_id, occurred_at, source) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                delivery.id,
+                delivery.schedule_id,
+                delivery.occurred_at,
+                delivery.source
+            ],
+        )
+        .map_err(|e| format!("insert schedule delivery: {e}"))?;
+        Ok(())
+    }
+
+    pub fn prune_schedule_deliveries(
+        &self,
+        schedule_id: &str,
+        cutoff_ms: i64,
+        keep: usize,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "DELETE FROM schedule_deliveries
+             WHERE schedule_id = ?1
+               AND (occurred_at < ?2
+                    OR id NOT IN (
+                        SELECT id FROM schedule_deliveries
+                        WHERE schedule_id = ?1
+                        ORDER BY occurred_at DESC, rowid DESC
+                        LIMIT ?3
+                    ))",
+            params![schedule_id, cutoff_ms, keep as i64],
+        )
+        .map_err(|e| format!("prune schedule deliveries: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_schedule_deliveries(&self, schedule_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().expect("database lock");
+        conn.execute(
+            "DELETE FROM schedule_deliveries WHERE schedule_id = ?1",
+            params![schedule_id],
+        )
+        .map_err(|e| format!("delete schedule deliveries: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_schedule_deliveries(
+        &self,
+        schedule_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ScheduleDelivery>, String> {
+        let conn = self.conn.lock().expect("database lock");
+        let mut statement = conn
+            .prepare(
+                "SELECT id, schedule_id, occurred_at, source
+                 FROM schedule_deliveries
+                 WHERE schedule_id = ?1
+                 ORDER BY occurred_at DESC, rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare schedule deliveries: {e}"))?;
+        let rows = statement
+            .query_map(params![schedule_id, limit as i64], |row| {
+                Ok(ScheduleDelivery {
+                    id: row.get(0)?,
+                    schedule_id: row.get(1)?,
+                    occurred_at: row.get(2)?,
+                    source: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("read schedule deliveries: {e}"))?;
+        let mut deliveries = Vec::new();
+        for row in rows {
+            deliveries.push(row.map_err(|e| format!("read schedule delivery row: {e}"))?);
+        }
+        Ok(deliveries)
     }
 
     // -------------------------------------------------------------- memories

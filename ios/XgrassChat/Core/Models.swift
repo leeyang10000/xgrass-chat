@@ -191,15 +191,17 @@ struct ScheduleRecord: Codable, Equatable, Sendable, Identifiable {
     var nextAt: Int64? = nil
     var lastFiredAt: Int64? = nil
     var lastOccurrenceAt: Int64? = nil
+    var paused: Bool = false
 
     init(id: String = "", title: String = "", prompt: String = "", rrule: String = "",
          target: String = "", frequency: String = "", timeZone: String = "",
          createdAt: Int64 = 0, updatedAt: Int64 = 0, nextAt: Int64? = nil,
-         lastFiredAt: Int64? = nil, lastOccurrenceAt: Int64? = nil) {
+         lastFiredAt: Int64? = nil, lastOccurrenceAt: Int64? = nil, paused: Bool = false) {
         self.id = id; self.title = title; self.prompt = prompt; self.rrule = rrule
         self.target = target; self.frequency = frequency; self.timeZone = timeZone
         self.createdAt = createdAt; self.updatedAt = updatedAt; self.nextAt = nextAt
         self.lastFiredAt = lastFiredAt; self.lastOccurrenceAt = lastOccurrenceAt
+        self.paused = paused
     }
 
     static func from(_ o: JSONValue) -> ScheduleRecord {
@@ -208,7 +210,8 @@ struct ScheduleRecord: Codable, Equatable, Sendable, Identifiable {
             rrule: o.str("rrule"), target: o.str("target"), frequency: o.str("frequency"),
             timeZone: o.str("timeZone"), createdAt: o.long("createdAt"),
             updatedAt: o.long("updatedAt"), nextAt: o.longOrNull("nextAt"),
-            lastFiredAt: o.longOrNull("lastFiredAt"), lastOccurrenceAt: o.longOrNull("lastOccurrenceAt"))
+            lastFiredAt: o.longOrNull("lastFiredAt"), lastOccurrenceAt: o.longOrNull("lastOccurrenceAt"),
+            paused: o.bool("paused"))
     }
 }
 

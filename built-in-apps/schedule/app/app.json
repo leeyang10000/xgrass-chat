@@ -1,0 +1,23 @@
+{
+  "id": "schedule",
+  "name": "Schedules",
+  "version": "0.1.0",
+  "description": "Built-in reminder manager: search and filter automations, edit RRULE timing, pause, run now, and inspect delivery records.",
+  "i18n": {
+    "zh": {
+      "name": "定时任务",
+      "description": "内置定时任务管理：搜索筛选自动化、编辑重复规则、暂停、立即运行，并查看投递记录。"
+    }
+  },
+  "channel": "release",
+  "icon": "⏰",
+  "logo": "assets/logo.png",
+  "category": "system",
+  "multiInstance": false,
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "host": { "schedule": true },
+  "mcp": [{ "name": "schedule", "command": "host", "args": [] }],
+  "skills": ["skills/schedule/SKILL.md"],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": ["windows", "macos", "linux"]
+}

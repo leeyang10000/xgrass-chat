@@ -2663,4 +2663,31 @@ mod tests {
             collect_app_request_headers(&headers, "GET", "/apps/release/notes/ui/index.html");
         assert!(!blocked.iter().any(|(name, _)| name == "x-notes-access"));
     }
+
+    #[test]
+    fn app_request_headers_forward_schedule_access_only_for_capability_routes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-schedule-access", HeaderValue::from_static("schedule-token"));
+        headers.insert("x-tasks-access", HeaderValue::from_static("tasks-token"));
+        for (method, target) in [
+            ("GET", "/apps/release/schedule/schedule"),
+            ("PATCH", "/apps/release/schedule/schedule/abc"),
+            ("GET", "/apps/release/schedule/focus"),
+            ("POST", "/apps/release/schedule/schedule/abc/run"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(forwarded
+                .iter()
+                .any(|(name, value)| name == "x-schedule-access" && value == "schedule-token"));
+            assert!(!forwarded.iter().any(|(name, _)| name == "x-tasks-access"));
+        }
+        for (method, target) in [
+            ("GET", "/apps/release/schedule/ui/index.html"),
+            ("GET", "/apps/dev/7/schedule/schedule"),
+            ("GET", "/apps/release/tasks/tasks/board"),
+        ] {
+            let forwarded = collect_app_request_headers(&headers, method, target);
+            assert!(!forwarded.iter().any(|(name, _)| name == "x-schedule-access"));
+        }
+    }
 }

@@ -153,6 +153,7 @@ export interface ScheduleRecord {
   nextAt: number | null;
   lastFiredAt: number | null;
   lastOccurrenceAt: number | null;
+  paused?: boolean;
 }
 
 export function scheduleFromJson(o: JsonObject): ScheduleRecord {
@@ -169,6 +170,7 @@ export function scheduleFromJson(o: JsonObject): ScheduleRecord {
     nextAt: longOrNull(o, 'nextAt'),
     lastFiredAt: longOrNull(o, 'lastFiredAt'),
     lastOccurrenceAt: longOrNull(o, 'lastOccurrenceAt'),
+    paused: bool(o, 'paused'),
   };
 }
 

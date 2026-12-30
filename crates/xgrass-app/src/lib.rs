@@ -23,9 +23,9 @@ pub use activity::AppActivityCall;
 pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
 pub use host::{
-    match_access_token, AccessKind, AppBrowserHost, AppKnowledgeHost, AppLibraryHost, AppTasksHost,
-    BrowserStreamMessage, BrowserStreamOptions, BrowserStreamOutbound, HostKind,
-    LibraryHostRequest,
+    match_access_token, AccessKind, AppBrowserHost, AppKnowledgeHost, AppLibraryHost,
+    AppScheduleHost, AppTasksHost, BrowserStreamMessage, BrowserStreamOptions,
+    BrowserStreamOutbound, HostKind, LibraryHostRequest,
 };
 pub use inbox::AppInbox;
 pub use logo::{AppLogo, LOGO_MAX_BYTES, LOGO_MAX_DIMENSION, LOGO_MIN_DIMENSION};

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
@@ -808,6 +808,10 @@ impl ChatService {
         };
         service.publish_host_settings();
         service.spawn_app_event_listener();
+        service
+            .inner
+            .apps
+            .set_schedule_runtime(Arc::new(service.clone()));
         service
             .inner
             .cua
@@ -4059,36 +4063,75 @@ impl ChatService {
                 tick.tick().await;
                 let now = Utc::now();
                 for record in service.inner.schedules.due_before(now) {
-                    let Ok(rule) = crate::rrule::parse(&record.rrule) else {
-                        let _ = service.inner.schedules.clear_next(&record.id);
-                        continue;
-                    };
-                    let next = rule.next_after(now);
-                    let _ = service.inner.schedules.mark_fired(&record.id, now, next);
-                    service.emit(ChatEvent::ScheduleTrigger {
-                        schedule: serde_json::to_value(&record).unwrap_or(Value::Null),
-                        occurrence_at: now.timestamp_millis(),
-                    });
-                    // Keep the legacy marker for older readers, but carry the
-                    // schedule id and occurrence so history replay can rebuild
-                    // the reminder card instead of showing a plain user bubble.
-                    let text = format!(
-                        "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>{}</title>\n<schedule-id>{}</schedule-id>\n<occurrence-at>{}</occurrence-at>\n{}\n</schedule-reminder>",
-                        record.title,
-                        record.id,
-                        now.timestamp_millis(),
-                        record.prompt
-                    );
-                    let message = Message::user(text);
-                    if let Err(error) = service.deliver(message, SendMode::NextTurn) {
-                        service.emit(ChatEvent::Error {
-                            message: error,
-                            log_path: None,
-                        });
-                    }
+                    let _ = service.fire_schedule(&record, now, "scheduled");
                 }
             }
         });
+    }
+
+    /// Mark one occurrence fired and deliver the reminder payload into the
+    /// conversation. Shared by the 1s ticker (`scheduled`) and the app's
+    /// run-now action (`run_now`).
+    fn fire_schedule(
+        &self,
+        record: &crate::schedule::ScheduleRecord,
+        now: DateTime<Utc>,
+        source: &str,
+    ) -> Result<(), String> {
+        let Ok(rule) = crate::rrule::parse(&record.rrule) else {
+            // An unparseable RRULE ends the task; it is not a paused task.
+            let _ = self.inner.schedules.clear_next(&record.id);
+            return Ok(());
+        };
+        let next = if record.paused {
+            None
+        } else {
+            rule.next_after(now)
+        };
+        let _ = self.inner.schedules.mark_fired(&record.id, now, next);
+        self.emit(ChatEvent::ScheduleTrigger {
+            schedule: serde_json::to_value(record).unwrap_or(Value::Null),
+            occurrence_at: now.timestamp_millis(),
+        });
+        // Keep the legacy marker for older readers, but carry the schedule id
+        // and occurrence so history replay can rebuild the reminder card
+        // instead of showing a plain user bubble.
+        let text = format!(
+            "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>{}</title>\n<schedule-id>{}</schedule-id>\n<occurrence-at>{}</occurrence-at>\n{}\n</schedule-reminder>",
+            record.title,
+            record.id,
+            now.timestamp_millis(),
+            record.prompt
+        );
+        let message = Message::user(text);
+        let delivered = self.deliver(message, SendMode::NextTurn);
+        let _ = self
+            .inner
+            .schedules
+            .append_delivery(&record.id, now.timestamp_millis(), source);
+        if let Err(error) = delivered {
+            self.emit(ChatEvent::Error {
+                message: error.clone(),
+                log_path: None,
+            });
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl crate::schedule_host::ScheduleRuntime for ChatService {
+    fn fire_schedule(
+        &self,
+        record: &crate::schedule::ScheduleRecord,
+        now: DateTime<Utc>,
+        source: &str,
+    ) -> Result<(), String> {
+        ChatService::fire_schedule(self, record, now, source)
+    }
+
+    fn ask_lead(&self, text: &str) -> Result<(), String> {
+        self.send_user_text(text.to_string())
     }
 }
 
@@ -5350,9 +5393,11 @@ async fn build_runtime(
         apps: apps.clone(),
     };
     // All host bridges are attached now (PTY, Library, Tasks, Browser when
-    // present). Mount Tasks before autostart so release:tasks starts with its
-    // read-only snapshot/listener ready; rebuilds reuse the same subscription.
+    // present). Mount Tasks and Schedule before autostart so release:tasks and
+    // release:schedule start with their listeners ready; rebuilds reuse the
+    // same subscriptions.
     apps.mount_tasks_host(&config.data_dir, &config.workdir, classes.clone());
+    apps.mount_schedule_host(schedules.clone());
     // Start installed built-ins in dependency order with isolated failures.
     // Browser autostarts only when worker automation is enabled and a valid
     // local engine exists; a manually stopped Browser is not restarted by tools.
@@ -6071,7 +6116,14 @@ impl ScheduleBackend for UiScheduleBackend {
         let mut records = self.schedules.list();
         records.sort_by_key(|record| (record.next_at.is_none(), record.next_at));
         if let Some(active) = active {
-            records.retain(|record| record.next_at.is_some() == active);
+            records.retain(|record| {
+                let is_active = !record.paused && record.next_at.is_some();
+                if active {
+                    is_active
+                } else {
+                    !is_active
+                }
+            });
         }
         let offset = offset.unwrap_or(0) as usize;
         let limit = limit.unwrap_or(100).clamp(1, 500) as usize;
@@ -6130,6 +6182,11 @@ impl ScheduleBackend for UiScheduleBackend {
             .unwrap_or("update");
         if action == "delete" {
             let removed = self.schedules.delete(id)?;
+            if removed {
+                let _ = self.events.send(ChatEvent::ScheduleChanged {
+                    schedule: json!({ "id": id, "deleted": true }),
+                });
+            }
             return Ok(json!({ "deleted": removed }));
         }
         let title = args.get("title").and_then(Value::as_str);
@@ -6137,23 +6194,33 @@ impl ScheduleBackend for UiScheduleBackend {
         let rrule = args.get("rrule").and_then(Value::as_str);
         let target = args.get("target").and_then(Value::as_str);
         let active = args.get("active").and_then(Value::as_bool);
-        let record = if let Some(active) = active {
+        let now = Utc::now();
+        if active == Some(true) {
             let current = self
                 .schedules
                 .get(id)
                 .ok_or_else(|| format!("schedule not found: {id}"))?;
+            let rule_text = rrule.unwrap_or(&current.rrule);
+            let rule = crate::rrule::parse(rule_text)?;
+            if rule.next_after(now).is_none() {
+                return Err("not_future: the schedule has no future occurrence".to_string());
+            }
+        }
+        let record = if let Some(active) = active {
+            self.schedules
+                .edit(id, title, prompt, rrule, target, now)?;
             if active {
-                self.schedules
-                    .edit(id, title, prompt, Some(&current.rrule), target, Utc::now())?
+                self.schedules.resume(id, now)?
             } else {
-                self.schedules.clear_next(id)?;
-                self.schedules
-                    .edit(id, title, prompt, None, target, Utc::now())?
+                self.schedules.pause(id)?
             }
         } else {
             self.schedules
-                .edit(id, title, prompt, rrule, target, Utc::now())?
+                .edit(id, title, prompt, rrule, target, now)?
         };
+        let _ = self.events.send(ChatEvent::ScheduleChanged {
+            schedule: serde_json::to_value(&record).unwrap_or(Value::Null),
+        });
         Ok(serde_json::to_value(record).unwrap_or(Value::Null))
     }
 }
@@ -7509,6 +7576,98 @@ mod tests {
         assert!(!note.contains("playwright"), "{note}");
         assert!(!note.contains("browser_tabs"), "{note}");
         assert!(!note.contains("cua-driver"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn schedule_edit_pause_sets_paused_and_emits_schedule_changed() {
+        let root = test_root("schedule-edit-pause");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("xgrass.db")).unwrap();
+        let schedules = ScheduleStore::load(&db).unwrap();
+        let (events, mut rx) = ChatEventBus::channel(16);
+        let backend = UiScheduleBackend {
+            schedules: schedules.clone(),
+            events: events.clone(),
+        };
+        let created = backend
+            .create(json!({
+                "title": "Daily",
+                "prompt": "Check",
+                "rrule": "DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY",
+                "target": "this_session"
+            }))
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let paused = backend
+            .edit(json!({ "id": id, "action": "update", "active": false }))
+            .await
+            .unwrap();
+        assert_eq!(paused["paused"], true);
+        assert!(paused["nextAt"].is_null());
+        assert!(schedules.get(&id).unwrap().paused);
+        let mut saw_changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ChatEvent::ScheduleChanged { schedule }) => {
+                    assert_eq!(schedule["id"], id);
+                    saw_changed = true;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(saw_changed, "pause must emit schedule-changed");
+        let resumed = backend
+            .edit(json!({ "id": id, "action": "update", "active": true }))
+            .await
+            .unwrap();
+        assert_eq!(resumed["paused"], false);
+        assert!(!resumed["nextAt"].is_null());
+        let active = backend.list(Some(true), None, None).await.unwrap();
+        assert_eq!(active["total"], 1);
+        backend
+            .edit(json!({ "id": id, "action": "update", "active": false }))
+            .await
+            .unwrap();
+        let active = backend.list(Some(true), None, None).await.unwrap();
+        assert_eq!(active["total"], 0);
+        let inactive = backend.list(Some(false), None, None).await.unwrap();
+        assert_eq!(inactive["total"], 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn schedule_run_now_uses_shared_reminder_helper_and_appends_run_now_delivery() {
+        let (service, root) = test_service("schedule-run-now").await;
+        let record = service
+            .inner
+            .schedules
+            .create(
+                "Run now",
+                "Do it",
+                "DTSTART:20990101T090000Z\nRRULE:FREQ=DAILY",
+                "this_session",
+                Utc::now(),
+            )
+            .unwrap();
+        let mut events = service.inner.events.subscribe();
+        service
+            .fire_schedule(&record, Utc::now(), "run_now")
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, ChatEvent::ScheduleTrigger { .. }));
+        let deliveries = service
+            .inner
+            .schedules
+            .list_deliveries(&record.id, 10)
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].source, "run_now");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub enum HostKind {
     Library,
     Tasks,
     Knowledge,
+    Schedule,
 }
 
 impl HostKind {
@@ -29,6 +30,7 @@ impl HostKind {
             Self::Library => "library",
             Self::Tasks => "tasks",
             Self::Knowledge => "knowledge",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -41,6 +43,7 @@ impl HostKind {
             "library" => Some(Self::Library),
             "tasks" => Some(Self::Tasks),
             "knowledge" => Some(Self::Knowledge),
+            "schedule" => Some(Self::Schedule),
             _ => None,
         }
     }
@@ -53,6 +56,7 @@ impl HostKind {
             Self::Library => Some(AccessKind::Library),
             Self::Tasks => Some(AccessKind::Tasks),
             Self::Knowledge => Some(AccessKind::Knowledge),
+            Self::Schedule => Some(AccessKind::Schedule),
         }
     }
 }
@@ -68,6 +72,7 @@ pub enum AccessKind {
     Library,
     Tasks,
     Knowledge,
+    Schedule,
 }
 
 impl AccessKind {
@@ -77,6 +82,7 @@ impl AccessKind {
             Self::Library => "library",
             Self::Tasks => "tasks",
             Self::Knowledge => "knowledge",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -86,6 +92,7 @@ impl AccessKind {
             Self::Library => "libraryAccess",
             Self::Tasks => "tasksAccess",
             Self::Knowledge => "knowledgeAccess",
+            Self::Schedule => "scheduleAccess",
         }
     }
 
@@ -95,6 +102,7 @@ impl AccessKind {
             Self::Library => "x-library-access",
             Self::Tasks => "x-tasks-access",
             Self::Knowledge => "x-knowledge-access",
+            Self::Schedule => "x-schedule-access",
         }
     }
 }
@@ -110,6 +118,7 @@ mod access_kind_tests {
             AccessKind::Library,
             AccessKind::Tasks,
             AccessKind::Knowledge,
+            AccessKind::Schedule,
         ] {
             assert_eq!(kind.header_name(), format!("x-{}-access", kind.as_str()));
             assert_eq!(kind.fragment_key(), format!("{}Access", kind.as_str()));
@@ -149,6 +158,19 @@ pub trait AppKnowledgeHost: Send + Sync {
         app_key: &'a str,
         request: LibraryHostRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
+}
+
+/// Schedule host requests are resolved by core through the shared
+/// `ScheduleStore`. JSON operations share the same request shape as the
+/// Library/Knowledge bridges, mounted at `/apps/release/{id}/schedule/{*path}`.
+/// `subscribe_changes` returns `()` invalidation notifications only.
+pub trait AppScheduleHost: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: LibraryHostRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
+    fn subscribe_changes(&self, app_key: &str) -> Result<broadcast::Receiver<()>, AppError>;
 }
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

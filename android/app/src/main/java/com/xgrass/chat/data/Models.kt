@@ -181,6 +181,7 @@ data class ScheduleRecord(
     val nextAt: Long? = null,
     val lastFiredAt: Long? = null,
     val lastOccurrenceAt: Long? = null,
+    val paused: Boolean = false,
 ) {
     companion object {
         fun fromJson(o: JsonObject) = ScheduleRecord(
@@ -196,6 +197,7 @@ data class ScheduleRecord(
             nextAt = o.get("nextAt")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() },
             lastFiredAt = o.get("lastFiredAt")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() },
             lastOccurrenceAt = o.get("lastOccurrenceAt")?.takeIf { !it.isJsonNull }?.let { runCatching { it.asLong }.getOrNull() },
+            paused = o.bool("paused"),
         )
     }
 }

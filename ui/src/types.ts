@@ -498,6 +498,8 @@ export interface ScheduleRecord {
   nextAt: number | null;
   lastFiredAt: number | null;
   lastOccurrenceAt: number | null;
+  /** Absent on records written before pause/resume existed. */
+  paused?: boolean;
 }
 
 export interface ReminderRef {
@@ -922,6 +924,7 @@ export type ChatEvent =
   | { type: "app-state-changed"; app: AppSummary }
   | { type: "app-activity"; app_key: string; event: AppActivityEvent }
   | { type: "schedule-created"; schedule: ScheduleRecord }
+  | { type: "schedule-changed"; schedule: unknown }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
   | {
       type: "done";
