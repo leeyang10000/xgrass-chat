@@ -129,12 +129,12 @@ export function filterTaskCards(
   });
 }
 
-/** Sidebar visibility on this device; open until the user hides it. */
+/** Sidebar visibility on this device; closed until the user opens it. */
 export function detectTaskSidebarOpen(): boolean {
   try {
-    return localStorage.getItem(TASK_SIDEBAR_KEY) !== "0";
+    return localStorage.getItem(TASK_SIDEBAR_KEY) === "1";
   } catch {
-    return true;
+    return false;
   }
 }
 

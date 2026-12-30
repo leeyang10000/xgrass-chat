@@ -5,6 +5,7 @@ import {
   MAX_TASK_SIDEBAR_WIDTH,
   MIN_TASK_SIDEBAR_WIDTH,
   clampTaskSidebarWidth,
+  detectTaskSidebarOpen,
   filterTaskCards,
   latestTaskCards,
   mergeTaskCards,
@@ -12,6 +13,7 @@ import {
   normalizeTaskSidebarWidth,
   parseTaskListPayload,
   patchTaskCard,
+  saveTaskSidebarOpen,
   taskListNeedsFill,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
@@ -244,4 +246,37 @@ test("task sidebar width clamps, follows the pointer, and has keyboard steps", (
   assert.equal(taskSidebarWidthForKey(200, "Home"), MIN_TASK_SIDEBAR_WIDTH);
   assert.equal(taskSidebarWidthForKey(200, "End"), MAX_TASK_SIDEBAR_WIDTH);
   assert.equal(taskSidebarWidthForKey(240, "Tab"), null);
+});
+
+test("task sidebar stays closed until the user opens it", () => {
+  const store = new Map<string, string>();
+  const storage = {
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
+  const previous = (globalThis as { localStorage?: unknown }).localStorage;
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  try {
+    assert.equal(detectTaskSidebarOpen(), false);
+    saveTaskSidebarOpen(true);
+    assert.equal(detectTaskSidebarOpen(), true);
+    saveTaskSidebarOpen(false);
+    assert.equal(detectTaskSidebarOpen(), false);
+  } finally {
+    if (previous === undefined) {
+      Reflect.deleteProperty(globalThis, "localStorage");
+    } else {
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: previous,
+      });
+    }
+  }
 });
