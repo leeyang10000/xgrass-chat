@@ -343,6 +343,8 @@ pub struct AgentLoop {
     local_archive_done_this_turn: bool,
     /// Main-only prompt version marker: an older logged head is replaced once.
     prompt_migration_version: Option<&'static str>,
+    /// Consecutive identical tool-call reminder for this loop only.
+    repeat_guard: crate::repeat_tool::RepeatToolGuard,
 }
 
 impl AgentLoop {
@@ -405,6 +407,7 @@ impl AgentLoop {
             forget_policy: ForgetPolicy::default(),
             local_archive_done_this_turn: false,
             prompt_migration_version: None,
+            repeat_guard: crate::repeat_tool::RepeatToolGuard::default(),
         }
     }
 
@@ -519,10 +522,18 @@ impl AgentLoop {
     /// Queue input. `wake` is accepted for DSH-compatible call sites; a queued
     /// message always wakes this driver.
     pub fn send(&mut self, message: Message, mode: SendMode) {
+        if message.source().kind == "user" {
+            self.repeat_guard.reset();
+        }
         match mode {
             SendMode::NextTurn => self.inbox.next_turn.push(message),
             SendMode::NextStep => self.inbox.next_step.push(message),
         }
+    }
+
+    /// Text of the session's leading `system/message`, when one is logged.
+    pub fn logged_system_prompt(&self) -> Option<String> {
+        self.logged_system_text()
     }
 
     /// Queue a follow-up that opens a new turn.
@@ -1212,6 +1223,12 @@ impl AgentLoop {
             self.append_surface("tool/result", data, SurfaceOp::Append)?;
             for (kind, value) in outcome.log_events.clone() {
                 self.append(&kind, value, true)?;
+            }
+            if let Some(reminder) =
+                self.repeat_guard
+                    .observe(&name, &request.arguments, outcome.is_error)
+            {
+                self.inbox.next_step.push(reminder);
             }
             if let Some(context) = outcome.additional_context.clone() {
                 self.inbox.next_step.push(context);
@@ -4012,5 +4029,75 @@ mod tests {
             .filter(|event| event.kind == "turn/start")
             .count();
         assert_eq!(turns, 2);
+    }
+
+    fn reminder_texts(agent: &AgentLoop) -> Vec<String> {
+        agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "user/message")
+            .filter_map(|event| {
+                let message = serde_json::from_value::<Message>(event.data.clone()).ok()?;
+                (message.source().kind == "repeat-tool-reminder").then(|| message.text(""))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn repeat_tool_reminder_fires_on_the_third_identical_call() {
+        let (mut agent, _events) = setup(
+            "repeat-3",
+            vec![
+                tool_response("c1", "upper", r#"{"text":"hi"}"#),
+                tool_response("c2", "upper", r#"{"text":"hi"}"#),
+                tool_response("c3", "upper", r#"{"text":"hi"}"#),
+                text_response("done"),
+            ],
+            true,
+        );
+        agent.followup(Message::user("go"));
+        agent.run().await.unwrap();
+        let reminders = reminder_texts(&agent);
+        assert_eq!(reminders.len(), 1);
+        assert!(reminders[0].contains("repeating the exact same tool call"));
+        assert!(!reminders[0].contains("consecutive_calls"));
+    }
+
+    #[tokio::test]
+    async fn repeat_tool_reminder_skips_counts_outside_thresholds() {
+        let (mut agent, _events) = setup(
+            "repeat-2",
+            vec![
+                tool_response("c1", "upper", r#"{"text":"hi"}"#),
+                tool_response("c2", "upper", r#"{"text":"hi"}"#),
+                text_response("done"),
+            ],
+            true,
+        );
+        agent.followup(Message::user("go"));
+        agent.run().await.unwrap();
+        assert!(reminder_texts(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_real_user_message_resets_the_repeat_chain() {
+        let (mut agent, _events) = setup(
+            "repeat-reset",
+            vec![
+                tool_response("c1", "upper", r#"{"text":"hi"}"#),
+                tool_response("c2", "upper", r#"{"text":"hi"}"#),
+                text_response("mid"),
+                tool_response("c3", "upper", r#"{"text":"hi"}"#),
+                text_response("done"),
+            ],
+            true,
+        );
+        agent.followup(Message::user("go"));
+        agent.run().await.unwrap();
+        assert!(reminder_texts(&agent).is_empty());
+        agent.followup(Message::user("again"));
+        agent.run().await.unwrap();
+        assert!(reminder_texts(&agent).is_empty());
     }
 }

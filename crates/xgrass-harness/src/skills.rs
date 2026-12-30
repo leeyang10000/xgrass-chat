@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -369,15 +369,21 @@ pub fn skill_slash_names(text: &str, catalog: &SkillCatalog) -> Vec<Skill> {
     names
 }
 
-/// `skill` tool.
+/// `skill` tool. The catalog can gain runtime skills (for example
+/// `computer-use`) after the pipeline is built; lookups take the lock.
 pub struct SkillTool {
-    catalog: Arc<SkillCatalog>,
+    catalog: Arc<Mutex<SkillCatalog>>,
 }
 
 impl SkillTool {
-    /// Build the tool over an immutable catalog.
-    pub fn new(catalog: Arc<SkillCatalog>) -> Self {
+    /// Build the tool over a shared catalog.
+    pub fn new(catalog: Arc<Mutex<SkillCatalog>>) -> Self {
         Self { catalog }
+    }
+
+    /// Handle so a worker can insert a runtime skill after preload.
+    pub fn catalog(&self) -> Arc<Mutex<SkillCatalog>> {
+        self.catalog.clone()
     }
 }
 
@@ -401,13 +407,18 @@ impl Tool for SkillTool {
         let Some(name) = args.get("name").and_then(Value::as_str) else {
             return ToolOutcome::failure("skill", "INVALID_ARGUMENTS", "missing name");
         };
-        let Some(skill) = self.catalog.get(name) else {
+        let catalog = self
+            .catalog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(skill) = catalog.get(name).cloned() else {
             return ToolOutcome::failure(
                 "skill",
                 "SKILL_NOT_FOUND",
                 format!("skill {name:?} is not registered"),
             );
         };
+        drop(catalog);
         if skill.disable_model_invocation {
             return ToolOutcome::failure(
                 "skill",
@@ -415,7 +426,7 @@ impl Tool for SkillTool {
                 format!("skill {name:?} is not invocable by the model"),
             );
         }
-        ToolOutcome::success(format_skill_invocation(skill))
+        ToolOutcome::success(format_skill_invocation(&skill))
     }
 }
 

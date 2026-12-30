@@ -41,6 +41,7 @@ pub mod task_preview;
 pub mod tasks_host;
 pub mod web;
 pub mod web_backend;
+mod worker_prompt;
 
 pub use chat::{AttachmentInput, ChatService, WorkspaceMention};
 pub use config::Config;
