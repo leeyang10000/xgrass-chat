@@ -283,6 +283,8 @@ export const zh = {
   "settings.allowUnlimitedThinking.title": "允许无限思考",
   "settings.allowUnlimitedThinking.description":
     "放开思考时长上限，由模型自行安排超长推理；不会因过长而中断本轮另开一轮。明显的重复循环仍会中断",
+  "settings.allowUnlimitedThinking.on": "允许",
+  "settings.allowUnlimitedThinking.off": "不允许",
   "agent.autostart": "开机启动",
   "agent.autostartHint": "登录系统后自动打开 Xgrass Chat。",
   "settings.screenshot": "截图快捷键",

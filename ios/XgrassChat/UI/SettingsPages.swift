@@ -881,24 +881,22 @@ struct GeneralSettingsPage: View {
                         saveAppearance("codeBlockCollapsed", next, fallback: nextBool ? "false" : "true", bool: nextBool)
                     }
                     XDivider()
-                    XToggleRow(
-                        title: "允许无限思考",
-                        subtitle: "放开思考时长上限，由模型自行安排超长推理；明显的重复循环仍会中断。",
-                        isOn: Binding(
-                            get: { unlimitedThinking },
-                            set: { next in
-                                let previous = unlimitedThinking
-                                unlimitedThinking = next
-                                saveAppearance(
-                                    "allowUnlimitedThinking",
-                                    next ? "true" : "false",
-                                    fallback: previous ? "true" : "false",
-                                    bool: next
-                                )
-                            }
-                        ),
+                    XSelectRow(
+                        label: "允许无限思考",
+                        hint: "放开思考时长上限，由模型自行安排超长推理；不会因过长而中断本轮另开一轮。明显的重复循环仍会中断。",
+                        options: [("true", "允许"), ("false", "不允许")],
+                        value: unlimitedThinking ? "true" : "false",
                         enabled: !saving
-                    )
+                    ) { next in
+                        let nextBool = next == "true"
+                        unlimitedThinking = nextBool
+                        saveAppearance(
+                            "allowUnlimitedThinking",
+                            next,
+                            fallback: nextBool ? "false" : "true",
+                            bool: nextBool
+                        )
+                    }
                 }
                 SettingsGroup {
                     XSelectRow(

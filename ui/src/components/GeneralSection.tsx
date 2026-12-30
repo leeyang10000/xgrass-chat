@@ -700,12 +700,18 @@ export function GeneralSection({
               {t("settings.allowUnlimitedThinking.description")}
             </p>
           </div>
-          <SettingsSwitch
-            checked={allowUnlimitedThinking}
+          <select
+            className="settings-select"
+            aria-label={t("settings.allowUnlimitedThinking.title")}
+            value={allowUnlimitedThinking ? "on" : "off"}
             disabled={allowUnlimitedThinkingSaving}
-            label={t("settings.allowUnlimitedThinking.title")}
-            onChange={(next) => void saveAllowUnlimitedThinking(next)}
-          />
+            onChange={(event) =>
+              void saveAllowUnlimitedThinking(event.target.value === "on")
+            }
+          >
+            <option value="on">{t("settings.allowUnlimitedThinking.on")}</option>
+            <option value="off">{t("settings.allowUnlimitedThinking.off")}</option>
+          </select>
         </div>
       </section>
 
