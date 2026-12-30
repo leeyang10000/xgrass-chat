@@ -28,4 +28,12 @@ describe("localAttachment", () => {
     assert.equal(osFilePath(picked), "/other/a.mp4");
     assert.equal(localFileSize(picked), 12);
   });
+
+  it("keeps a Chinese filename path for stream media", () => {
+    const path = "C:\\Videos\\第1季第03集.mp4";
+    const file = fileFromLocalPath(path, "第1季第03集.mp4", 9_000_000_000, "video/mp4");
+    assert.equal(osFilePath(file), path);
+    assert.equal(file.size, 0);
+    assert.equal(localFileSize(file), 9_000_000_000);
+  });
 });

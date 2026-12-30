@@ -647,8 +647,12 @@ export function Composer({
     if (list.length === 0) return;
     const next = [...files];
     for (const file of list) {
-      const path = osFilePath(file);
-      if (isStreamMediaFile(file) && path) {
+      if (isStreamMediaFile(file)) {
+        const path = osFilePath(file);
+        if (!path) {
+          toast.error(t("composer.dropNeedsPath", { name: file.name }));
+          continue;
+        }
         markLocalFile(file, path, file.size || localFileSize(file));
       }
       const size = localFileSize(file);

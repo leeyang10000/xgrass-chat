@@ -167,8 +167,11 @@ export function base64ToBytes(data: string): Uint8Array {
 export async function toAttachmentInputs(files: File[]): Promise<AttachmentInput[]> {
   return Promise.all(
     files.map(async (file) => {
-      const path = osFilePath(file);
-      if (path && isStreamMediaFile(file)) {
+      if (isStreamMediaFile(file)) {
+        const path = osFilePath(file);
+        if (!path) {
+          throw new Error(`Missing local path for ${file.name}`);
+        }
         return { name: file.name, data: "", path };
       }
       return {

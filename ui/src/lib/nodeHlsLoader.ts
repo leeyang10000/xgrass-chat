@@ -1,4 +1,3 @@
-import { useEffect, useRef, useState } from "react";
 import Hls, {
   type HlsConfig,
   type Loader,
@@ -8,96 +7,18 @@ import Hls, {
   type LoaderStats,
 } from "hls.js";
 import { encodeAttachmentQuery, nodeFetch } from "../harnessClient";
-import { useLocale } from "../lib/locale";
-import { hlsPathFromUrl, hlsPlaylistPath } from "../lib/hlsPreview";
+import { hlsPathFromUrl, hlsPlaylistPath } from "./hlsPreview";
 
-/**
- * Authenticated HLS preview. `<video>` / `<audio src>` cannot send the node
- * Bearer, so every playlist and segment request goes through `nodeFetch`.
- */
-export function HlsVideo({
-  path,
-  name,
-  kind = "video",
-}: {
-  path: string;
-  name: string;
-  kind?: "audio" | "video";
-}) {
-  const { t } = useLocale();
-  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    const media = mediaRef.current;
-    if (!media) return;
-    setError("");
-    const playlist = hlsPlaylistPath(encodeAttachmentQuery(path));
-    let disposed = false;
-    let hls: Hls | null = null;
-
-    if (Hls.isSupported()) {
-      hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        maxBufferLength: 30,
-        loader: NodeHlsLoader,
-      });
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal || disposed) return;
-        setError(t("attachment.hlsFailed"));
-        hls?.destroy();
-      });
-      hls.loadSource(playlist);
-      hls.attachMedia(media);
-    } else {
-      setError(t("attachment.hlsFailed"));
-    }
-
-    return () => {
-      disposed = true;
-      if (hls) {
-        hls.destroy();
-      }
-    };
-  }, [path, t, kind]);
-
-  const bindMedia = (node: HTMLVideoElement | HTMLAudioElement | null) => {
-    mediaRef.current = node;
-  };
-
-  return (
-    <>
-      {error ? (
-        <div className="attachment-preview-note" role="alert">
-          {error}
-        </div>
-      ) : null}
-      {kind === "audio" ? (
-        <audio
-          ref={bindMedia}
-          className="attachment-preview-media"
-          controls
-          preload="metadata"
-          aria-label={name}
-          hidden={Boolean(error)}
-        />
-      ) : (
-        <video
-          ref={bindMedia}
-          className="attachment-preview-media"
-          controls
-          playsInline
-          preload="metadata"
-          aria-label={name}
-          hidden={Boolean(error)}
-        />
-      )}
-    </>
-  );
+/** Authenticated playlist URL for a node attachment path. */
+export function nodeHlsPlaylist(path: string): string {
+  return hlsPlaylistPath(encodeAttachmentQuery(path));
 }
 
-class NodeHlsLoader implements Loader<LoaderContext> {
+/**
+ * hls.js loader that sends every playlist and segment through `nodeFetch`
+ * so Bearer / relay tickets attach. `<video src>` cannot do that.
+ */
+export class NodeHlsLoader implements Loader<LoaderContext> {
   context: LoaderContext | null = null;
   stats: LoaderStats = emptyLoaderStats();
   private abortController: AbortController | null = null;
@@ -173,6 +94,15 @@ class NodeHlsLoader implements Loader<LoaderContext> {
         callbacks.onError({ code, text }, context, null, this.stats);
       });
   }
+}
+
+export function createNodeHls(): Hls {
+  return new Hls({
+    enableWorker: true,
+    lowLatencyMode: false,
+    maxBufferLength: 30,
+    loader: NodeHlsLoader,
+  });
 }
 
 function emptyLoaderStats(): LoaderStats {

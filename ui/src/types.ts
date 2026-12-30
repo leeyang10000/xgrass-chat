@@ -443,7 +443,7 @@ export interface AppearanceInput {
 export interface AttachmentInput {
   name: string;
   data: string;
-  /** Node-local absolute path. Desktop audio/video drops copy this instead of sending bytes. */
+  /** Node-local absolute path. Desktop audio/video drops keep this instead of sending bytes. */
   path?: string;
 }
 

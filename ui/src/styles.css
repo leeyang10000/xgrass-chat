@@ -5750,8 +5750,6 @@ button.action-time:hover {
   text-align: center;
 }
 
-.attachment-preview-body[data-kind="audio"],
-.attachment-preview-body[data-kind="video"],
 .attachment-preview-body[data-kind="file"],
 .attachment-preview-body[data-kind="image"] {
   align-items: center;
@@ -5760,18 +5758,107 @@ button.action-time:hover {
   background: var(--bg-soft);
 }
 
+.attachment-preview-body[data-kind="audio"],
+.attachment-preview-body[data-kind="video"] {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
 .attachment-preview-media {
   display: block;
   max-width: min(82vw, 880px);
   max-height: 72vh;
-  border-radius: 10px;
-  background: #000000;
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--text) 88%, var(--bg));
 }
 
-audio.attachment-preview-media {
-  width: min(520px, 82vw);
-  height: 42px;
-  background: transparent;
+.media-player {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg);
+}
+
+.media-player-poster {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+  padding: 28px 20px 8px;
+  color: var(--tertiary);
+}
+
+.media-player-poster-name {
+  max-width: min(520px, 86%);
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-player-poster-meta {
+  color: var(--tertiary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.media-player-host {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 220px;
+  width: 100%;
+}
+
+.media-player-host .dplayer {
+  width: 100%;
+  height: 100%;
+  background: color-mix(in srgb, var(--text) 88%, var(--bg));
+}
+
+.media-player-host .dplayer-controller {
+  background: linear-gradient(
+    transparent,
+    color-mix(in srgb, var(--bg) 82%, transparent)
+  );
+}
+
+.media-player-host .dplayer-bar {
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+
+.media-player-host .dplayer-played,
+.media-player-host .dplayer-thumb {
+  background: var(--blue);
+}
+
+.media-player-host .dplayer-comment,
+.media-player-host .dplayer-danmaku,
+.media-player-host .dplayer-setting,
+.media-player-host .dplayer-camera-icon,
+.media-player-host .dplayer-loop-icon {
+  display: none;
+}
+
+.media-player[data-kind="audio"] .media-player-host {
+  min-height: 72px;
+  flex: none;
+  height: 72px;
+}
+
+.media-player[data-kind="audio"] .dplayer-video-wrap {
+  display: none;
 }
 
 .attachment-preview-body[data-kind="pdf"],

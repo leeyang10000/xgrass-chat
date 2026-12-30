@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import PDFKit
 import AVKit
+import AVFoundation
 import UIKit
 
 struct PreviewScreen: View {
@@ -72,7 +73,7 @@ struct PreviewScreen: View {
         case "image":
             imageContent(prepared)
         case "audio", "video":
-            MediaPlayerView(info: media, fallbackKind: prepared.kind)
+            MediaPlayerView(info: media, fallbackKind: prepared.kind, name: prepared.displayName)
         case "pdf":
             if let url = prepared.fileURL { PDFPreviewView(url: url) } else { unsupported(prepared) }
         case "text":
@@ -394,30 +395,120 @@ struct PDFPreviewView: UIViewRepresentable {
     }
 }
 
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        view.backgroundColor = .black
+        return view
+    }
+
+    func updateUIView(_ view: PlayerUIView, context: Context) {
+        view.playerLayer.player = player
+    }
+}
+
+final class PlayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        playerLayer.frame = bounds
+    }
+}
+
 struct MediaPlayerView: View {
     let info: MediaStreamInfo?
     let fallbackKind: String
+    var name: String = ""
     @State private var player: AVPlayer? = nil
+    @State private var playing = false
+    @State private var ended = false
+    @State private var ready = false
+    @State private var current: Double = 0
+    @State private var duration: Double = 0
+    @State private var scrubbing = false
+    @State private var timeObserver: Any? = nil
+    @State private var endObserver: NSObjectProtocol? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
+    private var isAudio: Bool { fallbackKind == "audio" }
+
     var body: some View {
-        VStack(spacing: 10) {
-            if let player {
-                VideoPlayer(player: player)
-                    .onAppear { player.play() }
-                    .onDisappear { player.pause() }
-            } else {
-                Image(systemName: fallbackKind == "audio" ? "music.note" : "film")
-                    .font(.system(size: 34)).foregroundStyle(c.tertiary)
-                Text("无法建立受控媒体流").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+        VStack(spacing: 0) {
+            ZStack {
+                if let player, !isAudio {
+                    PlayerLayerView(player: player)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: isAudio ? "music.note" : "film")
+                            .font(.system(size: 34, weight: .medium))
+                            .foregroundStyle(c.tertiary)
+                        if !name.isEmpty {
+                            Text(name).font(.system(size: 14 * scale, weight: .semibold))
+                                .foregroundStyle(c.text).lineLimit(2).multilineTextAlignment(.center)
+                        }
+                        if player == nil {
+                            Text("无法建立受控媒体流").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+                        } else {
+                            Text("HLS 分片预览，不会下载完整文件")
+                                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
+                        }
+                    }
+                    .padding(24)
+                }
+                if player != nil && !ready {
+                    ProgressView()
+                }
             }
-            Text("音视频通过节点 HLS 流式播放；仅向已验证节点附带凭据，不写入缓存。")
-                .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).multilineTextAlignment(.center).padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(c.bg)
+            if player != nil {
+                controls
+            }
         }
-        .padding(.top, 12)
         .onAppear { setup() }
-        .onDisappear { player?.pause(); player = nil }
+        .onDisappear { teardown() }
+    }
+
+    private var controls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Text(formatClock(current)).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).frame(width: 44, alignment: .leading)
+                Slider(
+                    value: Binding(get: { current }, set: { current = $0 }),
+                    in: 0...max(duration, 0.001),
+                    onEditingChanged: { editing in
+                        scrubbing = editing
+                        if !editing {
+                            player?.seek(to: CMTime(seconds: current, preferredTimescale: 600))
+                            ended = false
+                        }
+                    }
+                )
+                .disabled(duration <= 0)
+                Text(formatClock(duration)).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).frame(width: 44, alignment: .trailing)
+            }
+            HStack(spacing: 12) {
+                XIconButton(systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"),
+                            label: playing ? "暂停" : (ended ? "重播" : "播放")) {
+                    guard let player else { return }
+                    if ended {
+                        player.seek(to: .zero)
+                        ended = false
+                    }
+                    if playing { player.pause() } else { player.play() }
+                    playing = player.rate > 0
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(c.surface)
     }
 
     private func setup() {
@@ -426,7 +517,57 @@ struct MediaPlayerView: View {
         if !info.headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = info.headers }
         let asset = AVURLAsset(url: info.url, options: options)
         let item = AVPlayerItem(asset: asset)
-        player = AVPlayer(playerItem: item)
+        let next = AVPlayer(playerItem: item)
+        next.actionAtItemEnd = .pause
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = next.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            if !scrubbing { current = time.seconds }
+            let itemDuration = next.currentItem?.duration
+            if let itemDuration, itemDuration.isNumeric, itemDuration.seconds > 0 {
+                duration = itemDuration.seconds
+                ready = true
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
+            playing = false
+            ended = true
+        }
+        player = next
+        Task {
+            if let loaded = try? await asset.load(.duration), loaded.isNumeric, loaded.seconds > 0 {
+                duration = loaded.seconds
+                ready = true
+            } else {
+                ready = true
+            }
+        }
+    }
+
+    private func teardown() {
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        player?.pause()
+        player = nil
+        timeObserver = nil
+        endObserver = nil
+        playing = false
+        ready = false
+    }
+
+    private func formatClock(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let m = total / 60
+        let s = total % 60
+        return String(format: "%d:%02d", m, s)
     }
 }
 

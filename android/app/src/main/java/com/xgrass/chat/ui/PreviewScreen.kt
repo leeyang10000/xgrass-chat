@@ -39,7 +39,13 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
@@ -508,6 +514,7 @@ private fun MediaPreview(
     var duration by remember(prepared) { mutableStateOf(0L) }
     var playing by remember(prepared) { mutableStateOf(false) }
     var ended by remember(prepared) { mutableStateOf(false) }
+    var buffering by remember(prepared) { mutableStateOf(true) }
     val en = LocalAppLocale.current == "en"
 
     if (stream == null) {
@@ -551,8 +558,10 @@ private fun MediaPreview(
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) ended = true
+                buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
                     errorText = null
+                    buffering = false
                     duration = player.duration.coerceAtLeast(0)
                 }
             }
@@ -604,20 +613,32 @@ private fun MediaPreview(
                 Text(formatTime(duration), color = c.muted, fontSize = 11.sp, modifier = Modifier.width(44.dp), textAlign = TextAlign.End)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                XButton(
-                    text = if (playing) "暂停" else if (ended) "重播" else "播放",
+                IconButton(
                     onClick = {
                         if (ended) {
                             player.seekTo(0); ended = false
                         }
                         if (player.isPlaying) player.pause() else player.play()
                     },
-                    primary = false,
-                )
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    val playingLabel = if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放")
+                    Icon(
+                        imageVector = if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
+                        contentDescription = playingLabel,
+                        tint = c.text,
+                    )
+                }
                 if (isVideo) {
                     Spacer(Modifier.width(8.dp))
                     val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-                    XButton(label, onClick = { setFullscreen(!fullscreen) }, primary = false)
+                    IconButton(onClick = { setFullscreen(!fullscreen) }, modifier = Modifier.size(44.dp)) {
+                        Icon(
+                            imageVector = if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                            contentDescription = label,
+                            tint = c.text,
+                        )
+                    }
                 }
             }
             if (errorText != null) {
@@ -627,45 +648,59 @@ private fun MediaPreview(
         }
     }
 
-    if (fullscreen && isVideo) {
+    val stage: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            videoView(Modifier.fillMaxSize())
-            Column(Modifier.align(Alignment.BottomCenter).background(c.surface.copy(alpha = 0.95f), RoundedCornerShape(16.dp))) {
-                controls()
-            }
-            IconButton(
-                onClick = { setFullscreen(false) },
-                modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
-                    .background(c.surface, RoundedCornerShape(24.dp)),
-            ) { Icon(Icons.Outlined.Close, if (en) "Exit full screen" else "退出全屏", tint = c.text) }
-        }
-    } else {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             if (isVideo) {
-                videoView(Modifier.fillMaxWidth().height(260.dp).background(Color.Black))
+                videoView(Modifier.fillMaxSize())
             } else {
                 Column(
-                    Modifier.fillMaxWidth().padding(24.dp),
+                    Modifier.align(Alignment.Center).padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(Icons.Outlined.MusicNote, null, tint = c.blue, modifier = Modifier.size(44.dp))
+                    Icon(Icons.Outlined.MusicNote, null, tint = Color.White, modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(8.dp))
-                    Text(prepared.displayName, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(4.dp))
                     Text(
-                        listOf(prepared.kind.uppercase(), formatSize(prepared.size), prepared.mime).filter { it.isNotBlank() }.joinToString(" · "),
-                        color = c.muted, style = MaterialTheme.typography.bodySmall,
+                        prepared.displayName,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
                     )
-                    Spacer(Modifier.height(10.dp))
                     if (request.source is PreviewSource.NodeFile) {
-                        NoticeBanner(if (en) "Audio streams from the connected node." else "音频通过节点鉴权流式播放。")
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            if (en) "HLS preview — the full file is not downloaded." else "HLS 分片预览，不会下载完整文件",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             }
-            controls()
-            Spacer(Modifier.weight(1f))
+            if (buffering && errorText == null) {
+                CircularProgressIndicator(
+                    modifier = Modifier.align(Alignment.Center).size(28.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                )
+            }
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .background(c.surface.copy(alpha = 0.94f)),
+            ) {
+                controls()
+            }
+            if (fullscreen && isVideo) {
+                IconButton(
+                    onClick = { setFullscreen(false) },
+                    modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
+                        .background(c.surface, RoundedCornerShape(24.dp)),
+                ) { Icon(Icons.Outlined.Close, if (en) "Exit full screen" else "退出全屏", tint = c.text) }
+            }
         }
     }
+    stage()
 }
 
 private fun describePlaybackError(error: PlaybackException): String {

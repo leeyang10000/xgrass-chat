@@ -34,7 +34,7 @@ import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
-import { HlsVideo } from "./HlsVideo";
+import { MediaPlayer } from "./MediaPlayer";
 import { ArchivePreview } from "./preview/ArchivePreview";
 import { DocxPreview } from "./preview/DocxPreview";
 import { PdfPreview } from "./preview/PdfPreview";
@@ -349,6 +349,7 @@ export function FilePreview({
   const [error, setError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
   const headRef = useRef<HTMLElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
   const closingRef = useRef(false);
@@ -381,18 +382,21 @@ export function FilePreview({
   useEffect(() => {
     restoreRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
+    if (kind !== "audio" && kind !== "video") {
+      closeRef.current?.focus();
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (document.fullscreenElement) return;
         event.stopPropagation();
         requestClose();
       }
       if (event.key === "Tab") {
-        // Keep focus inside the dialog, cycling through the header controls
-        // (view modes, copy path, close) instead of pinning it to close.
         const controls = Array.from(
-          headRef.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? [],
-        );
+          (cardRef.current ?? headRef.current)?.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ) ?? [],
+        ).filter((node) => node.offsetParent !== null || node === document.activeElement);
         if (controls.length === 0) return;
         event.preventDefault();
         const current =
@@ -421,7 +425,7 @@ export function FilePreview({
         node.focus({ preventScroll: true });
       }, 0);
     };
-  }, [requestClose]);
+  }, [kind, requestClose]);
 
   useEffect(() => {
     const previous = document.body.style.overflow;
@@ -479,35 +483,12 @@ export function FilePreview({
       if (kind === "pptx") return <SlidesPreview bytes={bytes} />;
       return <TextPreview name={name} bytes={bytes} viewMode={viewMode} />;
     }
-    if (kind === "audio") {
+    if (kind === "audio" || kind === "video") {
       if (usesHls && path) {
-        return <HlsVideo path={path} name={name} kind="audio" />;
+        return <MediaPlayer kind={kind} path={path} name={name} />;
       }
       return media.src ? (
-        <audio
-          className="attachment-preview-media"
-          src={media.src}
-          controls
-          preload="metadata"
-          onError={media.onError}
-        />
-      ) : (
-        <div className="attachment-preview-note">{t("attachment.noSource")}</div>
-      );
-    }
-    if (kind === "video") {
-      if (usesHls && path) {
-        return <HlsVideo path={path} name={name} kind="video" />;
-      }
-      return media.src ? (
-        <video
-          className="attachment-preview-media"
-          src={media.src}
-          controls
-          playsInline
-          preload="metadata"
-          onError={media.onError}
-        />
+        <MediaPlayer kind={kind} src={media.src} name={name} onSrcError={media.onError} />
       ) : (
         <div className="attachment-preview-note">{t("attachment.noSource")}</div>
       );
@@ -553,6 +534,7 @@ export function FilePreview({
       }}
     >
       <div
+        ref={cardRef}
         className="attachment-preview-card"
         data-kind={kind}
         role="dialog"
