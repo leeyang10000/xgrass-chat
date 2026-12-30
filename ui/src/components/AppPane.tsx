@@ -18,8 +18,10 @@ import {
   parseOpenKnowledgeImportMessage,
   parseOpenLibraryTaskMessage,
   parseTasksPreviewMessage,
+  freezeLaunchFrameSrc,
   resolveAppPaneLaunch,
   visibleAppProxyPhase,
+  withLaunchAppearance,
   shouldAutoRefreshAppLaunch,
   shouldDeliverLaunchTicket,
   splitRatioForKey,
@@ -30,7 +32,9 @@ import {
   type TasksOpenTaskPreview,
 } from "../apps";
 import type { AppActivityEvent } from "../types";
+import { detectChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
+import { useTheme } from "../lib/theme";
 import { transport } from "../transport";
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
 
@@ -158,6 +162,19 @@ export function AppPane({
   pendingLibraryTask,
 }: AppPaneProps) {
   const { t, locale } = useLocale();
+  const { theme, palette } = useTheme();
+  const appearanceRef = useRef({
+    theme,
+    palette,
+    locale,
+    fontSize: detectChatFontSize(),
+  });
+  appearanceRef.current = {
+    theme,
+    palette,
+    locale,
+    fontSize: detectChatFontSize(),
+  };
   const wrapRef = useRef<HTMLElement>(null);
   const dragRectRef = useRef<{
     left: number;
@@ -176,6 +193,8 @@ export function AppPane({
   // frames (refresh remount) get a fresh delivery chance; the same frame
   // never receives a second ticket.
   const sentTicketsRef = useRef<Map<string, HTMLIFrameElement>>(new Map());
+  /** First themed launch URL per instance+nonce; later theme changes must not remount. */
+  const frozenSrcRef = useRef<Map<string, string>>(new Map());
   const recordsRef = useRef(records);
   const selectedKeyRef = useRef(selectedKey);
   const onOpenTaskPreviewRef = useRef(onOpenTaskPreview);
@@ -229,7 +248,11 @@ export function AppPane({
     }
     try {
       frame.contentWindow.postMessage(
-        { type: "xgrass.launch.ticket", ticket },
+        {
+          type: "xgrass.launch.ticket",
+          ticket,
+          appearance: appearanceRef.current,
+        },
         targetOrigin,
       );
     } catch {
@@ -703,7 +726,13 @@ export function AppPane({
             errors[instanceId],
             { requireProxy },
           );
-          const frameSrc = launch.frameSrc;
+          const frameSrc = freezeLaunchFrameSrc(
+            frozenSrcRef.current,
+            `${instanceId}:${nonces[instanceId] ?? 0}`,
+            launch.frameSrc
+              ? withLaunchAppearance(launch.frameSrc, appearanceRef.current)
+              : null,
+          );
           const reason = launch.error ?? (launch.reasonKey ? t(launch.reasonKey) : null);
           const proxyPhase = visibleAppProxyPhase(record, {
             requireProxy,

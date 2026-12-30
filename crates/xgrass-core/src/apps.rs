@@ -233,6 +233,7 @@ impl AppRuntime {
         if let Some(host) = existing {
             host.update_config(data_dir, workdir);
             host.attach_artifacts(self.artifact_store());
+            host.warm_board();
             return;
         }
         let host = Arc::new(crate::tasks_host::TasksHost::new(
@@ -242,6 +243,7 @@ impl AppRuntime {
             self.events.clone(),
         ));
         host.attach_artifacts(self.artifact_store());
+        host.warm_board();
         self.manager.attach_tasks(host.clone());
         *self.tasks_host.write().expect("tasks host lock") = Some(host);
     }

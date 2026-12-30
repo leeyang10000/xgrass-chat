@@ -6,13 +6,15 @@
 //! Nothing here mutates tasks or exposes prompts, routes, history or tokens.
 //! Child history extraction is cached per session and verified against the
 //! session log path plus file length/mtime so unchanged refreshes do not
-//! re-parse JSONL/zstd logs.
+//! re-parse JSONL/zstd logs. Historical artifact backfill scans main-session
+//! logs on a dedicated thread so the first `/board` paint is not blocked by
+//! a large chat history.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -78,6 +80,8 @@ pub(crate) struct TasksHost {
     listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
     parse_count: Arc<AtomicUsize>,
     artifacts: RwLock<Option<Arc<crate::artifacts::ArtifactStore>>>,
+    backfill_started: AtomicBool,
+    warm_started: AtomicBool,
 }
 
 impl std::fmt::Debug for TasksHost {
@@ -153,13 +157,54 @@ impl TasksHost {
             listener: Mutex::new(listener),
             parse_count: Arc::new(AtomicUsize::new(0)),
             artifacts: RwLock::new(None),
+            backfill_started: AtomicBool::new(false),
+            warm_started: AtomicBool::new(false),
         }
     }
 
     /// Attach the delivered-artifact catalog so snapshots can include each
     /// task's current-workspace delivery count. Optional in unit tests.
+    /// Historical session-log backfill runs off the `/board` path.
     pub(crate) fn attach_artifacts(&self, artifacts: Option<Arc<crate::artifacts::ArtifactStore>>) {
-        *self.artifacts.write().expect("tasks artifacts lock") = artifacts;
+        *self.artifacts.write().expect("tasks artifacts lock") = artifacts.clone();
+        if let Some(store) = artifacts {
+            self.spawn_artifact_backfill(store);
+        }
+    }
+
+    /// Prefetch the board into the session-display cache so the first UI
+    /// `/board` is a stamp check instead of a cold JSONL parse.
+    pub(crate) fn warm_board(self: &Arc<Self>) {
+        if self.warm_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let host = Arc::clone(self);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.warm_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        handle.spawn(async move {
+            let _ = host.board_snapshot().await;
+        });
+    }
+
+    /// Scan main-session logs on a dedicated OS thread so the tokio blocking
+    /// pool (and therefore `/board`) is never queued behind a huge history.
+    fn spawn_artifact_backfill(&self, store: Arc<crate::artifacts::ArtifactStore>) {
+        if self.backfill_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let workdir = self.config.read().expect("tasks config lock").workdir.clone();
+        let sender = self.invalidate_tx.clone();
+        let started = std::thread::Builder::new()
+            .name("tasks-artifact-backfill".into())
+            .spawn(move || {
+                store.backfill_workspace(&workdir);
+                let _ = sender.send(());
+            });
+        if started.is_err() {
+            self.backfill_started.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Configuration rebuild: update the session root/workdir and drop cached
@@ -178,6 +223,11 @@ impl TasksHost {
         if changed {
             let mut cache = self.cache.lock().expect("tasks cache lock");
             cache.entries.clear();
+            self.backfill_started.store(false, Ordering::SeqCst);
+            self.warm_started.store(false, Ordering::SeqCst);
+            if let Some(store) = self.artifacts.read().expect("tasks artifacts lock").clone() {
+                self.spawn_artifact_backfill(store);
+            }
         }
     }
 
@@ -293,13 +343,14 @@ fn build_board(
 
     let store = SessionStoreConfig::new(config.data_dir.join("sessions"));
     let cwd = config.workdir.to_string_lossy().into_owned();
+    // Delivery counts come from the already-recorded catalog. Historical
+    // session-log backfill is started from `attach_artifacts` and must not
+    // sit on this path — a long main-agent JSONL would freeze first paint.
     let delivery_counts = match artifacts {
-        Some(store) => {
-            store.backfill_workspace(&config.workdir);
-            store.counts_by_task(&config.workdir).unwrap_or_default()
-        }
+        Some(store) => store.counts_by_task(&config.workdir).unwrap_or_default(),
         None => HashMap::new(),
     };
+    let displays = load_session_displays(&tasks, &store, &cwd, cache, parse_count);
     let mut referenced_classes: BTreeMap<i64, Value> = BTreeMap::new();
     let mut referenced_subs: BTreeMap<i64, Value> = BTreeMap::new();
     let mut tasks_out = Vec::with_capacity(tasks.len());
@@ -328,12 +379,7 @@ fn build_board(
                 }),
             }
         });
-        let display = match task.session_id.as_deref() {
-            Some(session_id) if !session_id.is_empty() => {
-                load_session_display(&store, &cwd, cache, parse_count, session_id, task.id)
-            }
-            _ => SessionDisplay::default(),
-        };
+        let display = displays.get(&task.id).cloned().unwrap_or_default();
         let delivery_count = delivery_counts.get(&task.id).copied().unwrap_or(0);
         let title = if !task.title.trim().is_empty() {
             task.title.clone()
@@ -362,6 +408,74 @@ fn build_board(
         "subAgents": referenced_subs.into_values().collect::<Vec<_>>(),
         "tasks": tasks_out,
     }))
+}
+
+/// Load each child session's display fields. Unchanged logs hit the stamp
+/// cache; first-open misses parse in parallel so a board of many tasks does
+/// not wait on a single sequential JSONL walk.
+fn load_session_displays(
+    tasks: &[crate::agent_class::TaskRecord],
+    store: &SessionStoreConfig,
+    cwd: &str,
+    cache: &Arc<Mutex<TodoCache>>,
+    parse_count: &Arc<AtomicUsize>,
+) -> HashMap<i64, SessionDisplay> {
+    struct WorkItem {
+        task_id: i64,
+        session_id: String,
+    }
+    let items: Vec<WorkItem> = tasks
+        .iter()
+        .filter_map(|task| {
+            let session_id = task.session_id.as_deref()?.trim();
+            if session_id.is_empty() {
+                return None;
+            }
+            Some(WorkItem {
+                task_id: task.id,
+                session_id: session_id.to_string(),
+            })
+        })
+        .collect();
+    if items.is_empty() {
+        return HashMap::new();
+    }
+    if items.len() == 1 {
+        let item = &items[0];
+        let mut map = HashMap::with_capacity(1);
+        map.insert(
+            item.task_id,
+            load_session_display(store, cwd, cache, parse_count, &item.session_id, item.task_id),
+        );
+        return map;
+    }
+    let workers = items.len().min(4);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(HashMap::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= items.len() {
+                    break;
+                }
+                let item = &items[index];
+                let display = load_session_display(
+                    store,
+                    cwd,
+                    cache,
+                    parse_count,
+                    &item.session_id,
+                    item.task_id,
+                );
+                results
+                    .lock()
+                    .expect("tasks display results")
+                    .insert(item.task_id, display);
+            });
+        }
+    });
+    results.into_inner().expect("tasks display results")
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -859,6 +973,21 @@ mod tests {
         assert_eq!(board["subAgents"], json!([]));
         assert_eq!(board["tasks"], json!([]));
         assert!(board.get("data").is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn attaching_artifacts_does_not_block_empty_board_snapshot() {
+        let root = temp_root("noblock");
+        let (host, _classes) = make_manager(&root);
+        let artifacts =
+            Arc::new(crate::artifacts::ArtifactStore::open(&root.join("data")).unwrap());
+        host.0.attach_artifacts(Some(artifacts));
+        let board = tokio::time::timeout(Duration::from_millis(500), host.0.board_snapshot())
+            .await
+            .expect("board_snapshot must not wait on session-log backfill")
+            .unwrap();
+        assert_eq!(board["tasks"], json!([]));
         let _ = std::fs::remove_dir_all(root);
     }
 

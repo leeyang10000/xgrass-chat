@@ -89,6 +89,10 @@ import {
   patchTaskCard,
   saveTaskSidebarOpen,
 } from "./lib/taskList";
+import {
+  appendUniqueAttachment,
+  ingestTaskAttachment,
+} from "./lib/taskAttachmentSink";
 import { takeScreenshotCrop } from "./lib/screenshot";
 import {
   DEFAULT_COLLAPSE_TIMING,
@@ -2374,13 +2378,8 @@ export default function App() {
             .then((bytes) => {
               if (disposed) return;
               const file = new File([bytes], name, { type: "image/png" });
-              setFiles((current) =>
-                current.some(
-                  (item) => item.name === file.name && item.size === file.size,
-                )
-                  ? current
-                  : [...current, file],
-              );
+              if (ingestTaskAttachment(file)) return;
+              setFiles((current) => appendUniqueAttachment(current, file));
             })
             .catch((cause) => {
               console.error("screenshot: cannot collect the crop", cause);

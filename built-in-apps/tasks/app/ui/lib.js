@@ -103,6 +103,54 @@
     };
   }
 
+  var BOARD_CACHE_KEY = "xgrass.tasks.board.v1";
+
+  /**
+   * Last successful board snapshot, used so a remounted iframe can paint
+   * immediately while `/board` refreshes. Storage is injectable for tests.
+   * @param {{storage?: Storage|null, key?: string}} [options]
+   */
+  function createBoardCache(options) {
+    var opts = options || {};
+    var storage = opts.storage;
+    if (storage === undefined) {
+      try {
+        storage = typeof sessionStorage === "undefined" ? null : sessionStorage;
+      } catch (error) {
+        storage = null;
+      }
+    }
+    var key = typeof opts.key === "string" && opts.key ? opts.key : BOARD_CACHE_KEY;
+    return {
+      /**
+       * @returns {{classes: Array, subAgents: Array, tasks: Array}|null}
+       */
+      read: function () {
+        if (!storage || typeof storage.getItem !== "function") return null;
+        try {
+          var raw = storage.getItem(key);
+          if (!raw) return null;
+          var parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+          return normalizeSnapshot(parsed);
+        } catch (error) {
+          return null;
+        }
+      },
+      /**
+       * @param {object} snapshot
+       */
+      write: function (snapshot) {
+        if (!storage || typeof storage.setItem !== "function") return;
+        try {
+          storage.setItem(key, JSON.stringify(normalizeSnapshot(snapshot)));
+        } catch (error) {
+          /* quota / private mode */
+        }
+      }
+    };
+  }
+
   function taskText(task) {
     return task && typeof task.task === "string" ? task.task : "";
   }
@@ -1765,6 +1813,7 @@
     taskIdNumber: taskIdNumber,
     taskIdFromString: taskIdFromString,
     normalizeSnapshot: normalizeSnapshot,
+    createBoardCache: createBoardCache,
     subAgentName: subAgentName,
     className: className,
     filterSnapshot: filterSnapshot,

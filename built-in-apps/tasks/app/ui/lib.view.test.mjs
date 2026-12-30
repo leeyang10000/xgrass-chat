@@ -364,7 +364,7 @@ test("map view clamping keeps part of the graph reachable and fit centres it", (
 
 test("existing contract exports are still present", () => {
   for (const name of [
-    "parseAccessHash", "buildQuery", "hostCapabilityBase", "hostFocusPath", "statusBucket", "normalizeSnapshot",
+    "parseAccessHash", "buildQuery", "hostCapabilityBase", "hostFocusPath", "statusBucket", "normalizeSnapshot", "createBoardCache",
     "filterSnapshot", "buildBoardColumns", "progressFor", "createSseParser", "createBoardRefresher",
     "createFocusCoordinator", "validatePreviewMessage", "parseTasksActivePayload", "createParentHandshake",
     "createNativeBridgeChannel", "layoutMindMap", "taskTitle", "currentTodo", "visibleTodos",

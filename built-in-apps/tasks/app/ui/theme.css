@@ -357,6 +357,7 @@ html.dark[data-palette="graphite"] {
 
 html {
   background: var(--bg);
+  color: var(--text);
 }
 
 html,

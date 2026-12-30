@@ -50,6 +50,10 @@ import {
   type TaskPreviewHint,
 } from "../lib/taskPreview";
 import { taskComposerDraftKey } from "../lib/composerDraft";
+import {
+  appendUniqueAttachment,
+  registerTaskAttachmentSink,
+} from "../lib/taskAttachmentSink";
 import { registerTaskQuoteSink } from "../lib/taskQuoteSink";
 import { useComposerDraft } from "../lib/useComposerDraft";
 import { extractDraft } from "../mentions";
@@ -321,6 +325,12 @@ export function TaskPreview({
   useEffect(() => {
     return registerTaskQuoteSink((text) => {
       setQuotes((current) => [...current, text]);
+      setFocusSignal((value) => value + 1);
+    });
+  }, []);
+  useEffect(() => {
+    return registerTaskAttachmentSink((file) => {
+      setFiles((current) => appendUniqueAttachment(current, file));
       setFocusSignal((value) => value + 1);
     });
   }, []);

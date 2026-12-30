@@ -110,6 +110,29 @@
       a.colorScheme === b.colorScheme;
   }
 
+  function recallFromLocation() {
+    try {
+      var search = root.location && root.location.search;
+      if (!search) return null;
+      var Params = root.URLSearchParams;
+      if (typeof Params !== "function") return null;
+      var params = new Params(search);
+      var theme = params.get("xgTheme");
+      if (theme !== "light" && theme !== "dark" && theme !== "system") return null;
+      var palette = params.get("xgPalette");
+      var locale = params.get("xgLocale");
+      var fontSize = params.get("xgFontSize");
+      return {
+        theme: theme,
+        palette: palette || undefined,
+        locale: locale || undefined,
+        fontSize: fontSize ? Number(fontSize) : undefined,
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
   function remember(raw) {
     try {
       root.localStorage.setItem(CACHE_KEY, JSON.stringify({
@@ -122,6 +145,8 @@
   }
 
   function recall() {
+    var fromUrl = recallFromLocation();
+    if (fromUrl) return fromUrl;
     try {
       var text = root.localStorage.getItem(CACHE_KEY);
       return text ? JSON.parse(text) : null;
@@ -146,7 +171,7 @@
     var view = normalize(raw);
     var previous = current;
     current = view;
-    applyToDocument(view);
+    if (!sameView(previous, view)) applyToDocument(view);
     if (persist && lastRaw) remember(view);
     if (!sameView(previous, view)) emit(view, previous);
   }

@@ -1569,7 +1569,9 @@ mod tests {
             .contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
         assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
         assert!(!LAUNCH_JS.contains("form.method"));
-        assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
+        assert!(LAUNCH_JS.contains(
+            "window.location.replace(prefix + withAppearanceQuery(body.redirect_url, appearance))",
+        ));
         assert!(LAUNCH_JS.contains("announceReady()"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
         assert!(LAUNCH_HTML.contains(LAUNCH_JS));

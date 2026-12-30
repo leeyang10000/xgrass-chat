@@ -16,7 +16,7 @@ pub const LAUNCH_HTML_CSP: &str =
 
 macro_rules! launch_js_src {
     () => {
-        r#"(function () {
+        r##"(function () {
   var launched = false;
   var msg = document.getElementById("msg");
   // Keep in sync with Rust `launch_apps_prefix`: relayed launch pages keep
@@ -26,6 +26,43 @@ macro_rules! launch_js_src {
     var value = typeof pathname === "string" ? pathname : "";
     var index = value.indexOf("/apps/");
     return index > 0 ? value.slice(0, index) : "";
+  }
+  function withAppearanceQuery(url, appearance) {
+    if (!appearance || typeof appearance !== "object") return url;
+    var theme = appearance.theme;
+    if (theme !== "light" && theme !== "dark" && theme !== "system") return url;
+    var hash = "";
+    var hashAt = url.indexOf("#");
+    if (hashAt !== -1) {
+      hash = url.slice(hashAt);
+      url = url.slice(0, hashAt);
+    }
+    var parts = ["xgTheme=" + encodeURIComponent(theme)];
+    var palette = appearance.palette;
+    if (typeof palette === "string" && palette && palette !== "neutral") {
+      parts.push("xgPalette=" + encodeURIComponent(palette));
+    }
+    var locale = appearance.locale;
+    if (locale === "zh" || locale === "en") {
+      parts.push("xgLocale=" + encodeURIComponent(locale));
+    }
+    var size = Number(appearance.fontSize);
+    if (size === 12 || size === 13 || size === 14 || size === 15 || size === 16 || size === 18) {
+      parts.push("xgFontSize=" + String(size));
+    }
+    var join = url.indexOf("?") === -1 ? "?" : "&";
+    return url + join + parts.join("&") + hash;
+  }
+  function appearanceFromSearch() {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var theme = params.get("xgTheme");
+      if (theme !== "light" && theme !== "dark" && theme !== "system") return null;
+      var out = { theme: theme, palette: params.get("xgPalette"), locale: params.get("xgLocale"), fontSize: params.get("xgFontSize") };
+      return out;
+    } catch (error) {
+      return null;
+    }
   }
   var prefix = appsPrefix(window.location.pathname);
   var readyAttempts = 0;
@@ -73,14 +110,15 @@ macro_rules! launch_js_src {
           fail("invalid_launch", "Invalid app redirect");
           return;
         }
-        window.location.replace(prefix + body.redirect_url);
+        var appearance = data.appearance && typeof data.appearance === "object" ? data.appearance : appearanceFromSearch();
+        window.location.replace(prefix + withAppearanceQuery(body.redirect_url, appearance));
       });
     }).catch(function (error) {
       fail("network_error", String(error));
     });
   });
   announceReady();
-})();"#
+})();"##
     };
 }
 
@@ -90,7 +128,8 @@ pub const LAUNCH_HTML: &str = concat!(
     r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Opening app…</title>
-<style>html,body{margin:0;height:100%;background:#111;color:#ddd;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
+<style>html,body{margin:0;height:100%;background:transparent;color:#696969;font:13px system-ui;display:flex;align-items:center;justify-content:center}</style>
+<script>(function(){try{var t=new URLSearchParams(location.search).get("xgTheme");var d=t==="dark"||(t==="system"&&matchMedia("(prefers-color-scheme: dark)").matches);if(t==="light")d=false;if(t!=="light"&&t!=="dark"&&t!=="system")return;var s=document.documentElement.style;s.colorScheme=d?"dark":"light";s.background="Canvas";s.color="CanvasText";}catch(e){}})();</script>
 </head><body><div id="msg">Opening app…</div><script>"#,
     launch_js_src!(),
     "</script></body></html>"
@@ -164,7 +203,15 @@ mod tests {
             .contains("JSON.stringify({ ticket: data.ticket, parent_origin: event.origin })"));
         assert!(!LAUNCH_JS.contains("application/x-www-form-urlencoded"));
         assert!(!LAUNCH_JS.contains("form.method"));
-        assert!(LAUNCH_JS.contains("window.location.replace(prefix + body.redirect_url)"));
+        assert!(LAUNCH_JS.contains(
+            "window.location.replace(prefix + withAppearanceQuery(body.redirect_url, appearance))"
+        ));
+        assert!(LAUNCH_JS.contains("function withAppearanceQuery("));
+        assert!(LAUNCH_JS.contains("function appearanceFromSearch("));
+        assert!(!LAUNCH_HTML.contains("background:#111"));
+        assert!(LAUNCH_HTML.contains("background:transparent"));
+        assert!(LAUNCH_HTML.contains("location.search"));
+        assert!(LAUNCH_HTML.contains("xgTheme"));
         assert!(LAUNCH_JS.contains("announceReady()"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
         assert!(LAUNCH_HTML.contains(LAUNCH_JS));

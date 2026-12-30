@@ -10702,7 +10702,7 @@ html.tauri .attachment-preview-overlay {
 
 .app-card:hover,
 .app-card:focus-within {
-  background: var(--surface);
+  background: var(--hover);
   border-color: var(--border-strong);
   box-shadow: var(--card-shadow-hover);
 }

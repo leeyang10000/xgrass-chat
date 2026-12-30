@@ -150,7 +150,7 @@ test("normalize() validates untrusted host settings and keeps host palettes", ()
   assert.equal(Theme.appRootFromPath("/apps/release/tasks/ui/index.html"), "/apps/release/tasks");
 });
 
-function harness({ prefersDark = false, cached = null, snapshot = null } = {}) {
+function harness({ prefersDark = false, cached = null, snapshot = null, search = "" } = {}) {
   const classes = new Set();
   const props = {};
   const html = {
@@ -191,7 +191,8 @@ function harness({ prefersDark = false, cached = null, snapshot = null } = {}) {
     },
     matchMedia: () => media,
     navigator: { language: "en-US" },
-    location: { pathname: "/apps/release/knowledge/ui/index.html" },
+    location: { pathname: "/apps/release/knowledge/ui/index.html", search },
+    URLSearchParams,
     fetch: async (url) => {
       fetched.push(url);
       return { ok: !!snapshot, json: async () => snapshot };
@@ -203,6 +204,19 @@ function harness({ prefersDark = false, cached = null, snapshot = null } = {}) {
   vm.runInContext(read("knowledge", "theme.js"), context);
   return { api: context.XgrassTheme, html, props, classes, media, sources, fetched, store };
 }
+
+test("xgTheme query paints light before host settings arrive", () => {
+  const h = harness({
+    search: "?xgTheme=light&xgPalette=warm&xgFontSize=16&xgLocale=zh",
+    cached: { locale: "en", theme: "dark", palette: "neutral", fontSize: 13 },
+  });
+  assert.equal(h.api.get().theme, "light");
+  assert.equal(h.api.get().colorScheme, "light");
+  assert.equal(h.classes.has("dark"), false);
+  assert.equal(h.html.dataset.palette, "warm");
+  assert.equal(h.props["--app-font-size"], "16px");
+  assert.equal(h.html.lang, "zh-CN");
+});
 
 test("cached appearance is applied before first paint", () => {
   const h = harness({ cached: { locale: "en", theme: "dark", palette: "forest", fontSize: 16 } });

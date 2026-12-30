@@ -236,6 +236,7 @@ function fillIcons(root) {
 var access = Lib.parseAccessHash(window.location.hash, 'tasksAccess');
 var apiBase = Lib.hostCapabilityBase(window.location.pathname, 'tasks');
 var focusUrl = Lib.hostFocusPath(window.location.pathname);
+var boardCache = Lib.createBoardCache();
 var GROUPS = Lib.SMART_GROUPS;
 var mqNarrow = window.matchMedia ? window.matchMedia('(max-width: 719px)') : { matches: false };
 
@@ -377,6 +378,7 @@ function loadBoard() {
       if (state.unloaded) return;
       var prev = state.snapshot;
       state.snapshot = Lib.normalizeSnapshot(data);
+      boardCache.write(state.snapshot);
       state.lastUpdated = Date.now();
       state.loading = false;
       state.error = '';
@@ -1830,6 +1832,8 @@ function init() {
     });
   }
 
+  startBoardTransport();
+
   ['list', 'board', 'map'].forEach(function (lens) {
     byId('lens-' + lens).addEventListener('click', function () { setLens(lens); });
   });
@@ -1908,7 +1912,13 @@ function init() {
 
   window.addEventListener('beforeunload', cleanup);
   window.addEventListener('pagehide', cleanup);
+}
 
+/**
+ * Restore the last snapshot (if any) and kick `/board` before the rest of
+ * the chrome finishes wiring, so first paint is not waiting on listeners.
+ */
+function startBoardTransport() {
   state.refresher = Lib.createBoardRefresher({
     load: loadBoard,
     delayMs: 300,
@@ -1924,7 +1934,17 @@ function init() {
     return;
   }
 
-  state.loading = true;
+  var cached = boardCache.read();
+  if (cached) {
+    state.snapshot = cached;
+    state.hasLoaded = true;
+    state.loading = false;
+    if (!state.groupTouched) {
+      state.group = Lib.defaultGroup(Lib.groupCounts(state.snapshot, { now: Date.now() }));
+    }
+  } else {
+    state.loading = true;
+  }
   render();
   state.refresher.kick();
   connectSse();

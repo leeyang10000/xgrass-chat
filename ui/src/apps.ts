@@ -1388,6 +1388,69 @@ export function gatewayOriginFromUrl(url: unknown): string | null {
 }
 
 /**
+ * Host appearance stamped onto `/apps/__launch` before the iframe starts, so
+ * the first document can paint light/dark without waiting on /host/settings.
+ */
+export type LaunchAppearance = {
+  theme?: string;
+  palette?: string;
+  locale?: string;
+  fontSize?: number;
+};
+
+/**
+ * Append the host theme to a launch URL. Unknown values are ignored so a
+ * hostile query cannot force an unexpected palette or size.
+ */
+export function withLaunchAppearance(
+  url: string,
+  appearance: LaunchAppearance | null | undefined,
+): string {
+  if (!appearance) return url;
+  const theme = appearance.theme;
+  if (theme !== "light" && theme !== "dark" && theme !== "system") return url;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("xgTheme", theme);
+    const palette = appearance.palette;
+    if (typeof palette === "string" && palette && palette !== "neutral") {
+      parsed.searchParams.set("xgPalette", palette);
+    } else {
+      parsed.searchParams.delete("xgPalette");
+    }
+    if (appearance.locale === "zh" || appearance.locale === "en") {
+      parsed.searchParams.set("xgLocale", appearance.locale);
+    }
+    const size = Number(appearance.fontSize);
+    if (size === 12 || size === 13 || size === 14 || size === 15 || size === 16 || size === 18) {
+      parsed.searchParams.set("xgFontSize", String(size));
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Pin the iframe src after first paint so a later host theme switch does not
+ * remount a running app. Live appearance still follows `/host/settings`.
+ */
+export function freezeLaunchFrameSrc(
+  frozen: Map<string, string>,
+  slot: string,
+  src: string | null,
+): string | null {
+  if (!src) {
+    frozen.delete(slot);
+    return null;
+  }
+  const existing = frozen.get(slot);
+  if (existing) return existing;
+  frozen.set(slot, src);
+  return src;
+}
+
+/**
  * Resolve only the dedicated `/apps/__launch` page onto the node origin.
  * Direct app entry URLs (including the valid `/ui/ui/index.html` static page)
  * must never be mounted in the app pane because they bypass ticket exchange.

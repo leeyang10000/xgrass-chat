@@ -24,9 +24,11 @@ import {
   consumePendingAppOpenEvent,
   createAppInstanceId,
   devTaskIds,
+  freezeLaunchFrameSrc,
   resolveAppPaneLaunch,
   resolveLaunchPageUrl,
   resolveProxyLaunchPageUrl,
+  withLaunchAppearance,
   resolveNodeAppUrl,
   emptyTasksFocusSeqState,
   filterApps,
@@ -1488,6 +1490,36 @@ test("launch pane only mounts /apps/__launch and never echoes raw URLs or creden
   assert.equal(
     resolveLaunchPageUrl("/apps/__launch?ticket=secret#frag", nodesBase),
     null,
+  );
+
+  const launchBase = "http://127.0.0.1:9/n/tok/apps/__launch";
+  const themed = new URL(
+    withLaunchAppearance(launchBase, {
+      theme: "light",
+      palette: "warm",
+      locale: "zh",
+      fontSize: 16,
+    }),
+  );
+  assert.equal(themed.searchParams.get("xgTheme"), "light");
+  assert.equal(themed.searchParams.get("xgPalette"), "warm");
+  assert.equal(themed.searchParams.get("xgLocale"), "zh");
+  assert.equal(themed.searchParams.get("xgFontSize"), "16");
+  assert.equal(withLaunchAppearance(launchBase, { theme: "neon" }), launchBase);
+  assert.equal(withLaunchAppearance(launchBase, null), launchBase);
+  const frozen = new Map<string, string>();
+  assert.equal(
+    freezeLaunchFrameSrc(frozen, "tab:0", themed.toString()),
+    themed.toString(),
+  );
+  assert.equal(
+    freezeLaunchFrameSrc(
+      frozen,
+      "tab:0",
+      withLaunchAppearance(launchBase, { theme: "dark" }),
+    ),
+    themed.toString(),
+    "a later theme switch must not remount the launch iframe",
   );
 
   const loading = resolveAppPaneLaunch(

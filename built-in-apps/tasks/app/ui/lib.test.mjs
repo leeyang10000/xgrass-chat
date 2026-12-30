@@ -34,6 +34,32 @@ test("host API paths resolve beside /ui/, not beside the nested entry HTML", () 
   );
 });
 
+test("board cache round-trips a snapshot and ignores junk", () => {
+  const mem = {
+    data: {},
+    getItem(key) {
+      return Object.prototype.hasOwnProperty.call(this.data, key) ? this.data[key] : null;
+    },
+    setItem(key, value) {
+      this.data[key] = String(value);
+    },
+  };
+  const cache = Lib.createBoardCache({ storage: mem });
+  assert.equal(cache.read(), null);
+  cache.write({
+    classes: [{ id: 1, name: "Research" }],
+    tasks: [{ id: 9, task: "核对资料" }],
+    extra: true,
+  });
+  const got = cache.read();
+  assert.equal(got.classes[0].name, "Research");
+  assert.equal(got.tasks[0].id, 9);
+  assert.deepEqual(got.subAgents, []);
+  mem.data["xgrass.tasks.board.v1"] = "not-json";
+  assert.equal(Lib.createBoardCache({ storage: mem }).read(), null);
+  assert.equal(Lib.createBoardCache({ storage: null }).read(), null);
+});
+
 test("access hash parsing, query building, truncation and progress", () => {
   assert.equal(Lib.parseAccessHash("#tasksAccess=abc123", "tasksAccess"), "abc123");
   assert.equal(
