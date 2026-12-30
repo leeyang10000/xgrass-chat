@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.xgrass.chat",
   "build": {
-    "beforeDevCommand": "node scripts/fetch-cua-driver.mjs && node scripts/prepare-sidecar.mjs && pnpm --dir ui dev",
+    "beforeDevCommand": "node scripts/fetch-cua-driver.mjs && node scripts/tauri-dev-frontend.mjs",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "node scripts/fetch-cua-driver.mjs && node scripts/prepare-sidecar.mjs --release && pnpm --dir ui build",
     "frontendDist": "../ui/dist"

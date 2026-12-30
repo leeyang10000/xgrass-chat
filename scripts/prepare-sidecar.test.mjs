@@ -50,6 +50,7 @@ test("packaging config and build scripts contain no FRP download/distribution ch
 
 test("harness sidecar verifies embedded dictionaries and ships license resources", () => {
   const prepare = read("scripts/prepare-sidecar.mjs");
+  assert.match(prepare, /--reuse-existing/, "dev can skip cargo when a staged sidecar already exists");
   assert.ok(prepare.includes('"check-kb-synonyms"'), "prepare-sidecar must run embedded self-check");
   assert.ok(/cross target/.test(prepare), "cross builds must skip native self-check");
   assert.ok(prepare.includes("verifyEmbeddedSidecar(dest)"), "host builds must verify copied sidecar");

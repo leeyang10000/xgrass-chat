@@ -26,15 +26,23 @@ function hostTriple() {
 }
 
 function parseArgs(argv) {
-  const out = { release: false, profile: null, target: null };
+  const out = { release: false, profile: null, target: null, reuseExisting: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--release") out.release = true;
     else if (arg === "--debug") out.release = false;
     else if (arg === "--profile") out.profile = argv[++i];
     else if (arg === "--target") out.target = argv[++i];
+    else if (arg === "--reuse-existing") out.reuseExisting = true;
   }
   return out;
+}
+
+async function existingSidecar(dest) {
+  const staged = await stat(dest).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  return Boolean(staged?.isFile() && staged.size > 0);
 }
 
 export async function stageSidecar(built, dest, profile) {
@@ -66,6 +74,12 @@ async function main() {
   }
   const profile = args.profile || (release ? "release" : "debug");
   const cross = target !== host;
+  const ext = isWindows ? ".exe" : "";
+  const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
+  if (args.reuseExisting && (await existingSidecar(dest))) {
+    console.log(`[prepare-sidecar] reused existing ${dest}`);
+    return;
+  }
 
   const cargoArgs = ["build", "-p", "xgrass-host", "--bin", "xgrass-harness"];
   if (profile === "release") cargoArgs.push("--release");
@@ -86,8 +100,6 @@ async function main() {
     : join(ROOT, "target", profile);
   const built = join(buildDir, EXE);
   await mkdir(OUT_DIR, { recursive: true });
-  const ext = isWindows ? ".exe" : "";
-  const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
   const copied = await stageSidecar(built, dest, profile);
   if (cross) {
     console.log(

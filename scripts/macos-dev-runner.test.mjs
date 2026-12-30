@@ -460,7 +460,12 @@ test("package script keeps pretauri and delegates through the wrapper", () => {
   assert.equal(pkg.scripts.tauri, "node scripts/tauri.mjs");
   const tauriConf = JSON.parse(readFileSync(join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
   assert.match(tauriConf.build.beforeDevCommand, /fetch-cua-driver\.mjs/);
-  assert.match(tauriConf.build.beforeDevCommand, /prepare-sidecar\.mjs/);
+  assert.match(tauriConf.build.beforeDevCommand, /tauri-dev-frontend\.mjs/);
+  const frontend = readFileSync(join(ROOT, "scripts", "tauri-dev-frontend.mjs"), "utf8");
+  assert.match(frontend, /prepare-sidecar\.mjs/);
+  assert.match(frontend, /--reuse-existing/);
+  assert.match(frontend, /vite\.js/);
+  assert.match(frontend, /freeDevPort/);
 
   const version = spawnSync(process.execPath, [join(ROOT, "scripts", "tauri.mjs"), "--version"], {
     encoding: "utf8",
