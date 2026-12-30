@@ -4141,7 +4141,14 @@ impl crate::schedule_host::ScheduleRuntime for ChatService {
     }
 
     fn ask_lead(&self, text: &str) -> Result<(), String> {
-        self.send_user_text(text.to_string())
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("message is empty".into());
+        }
+        self.emit(ChatEvent::ComposerDraft {
+            text: text.to_string(),
+        });
+        Ok(())
     }
 }
 
@@ -7680,6 +7687,41 @@ mod tests {
             .unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].source, "run_now");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn schedule_ask_lead_fills_composer_without_sending() {
+        let (service, root) = test_service("schedule-ask-lead").await;
+        let mut events = service.inner.events.subscribe();
+        crate::schedule_host::ScheduleRuntime::ask_lead(
+            &service,
+            "  请根据需求创建一个自动化任务。  ",
+        )
+        .unwrap();
+        let mut saw_draft = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                events.recv(),
+            )
+            .await
+            {
+                Ok(Ok(ChatEvent::ComposerDraft { text })) => {
+                    assert_eq!(text, "请根据需求创建一个自动化任务。");
+                    saw_draft = true;
+                    break;
+                }
+                Ok(Ok(ChatEvent::User { .. })) => {
+                    panic!("ask_lead must not send a user turn");
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        assert!(saw_draft, "expected composer-draft");
+        assert!(!service.is_busy());
         let _ = std::fs::remove_dir_all(root);
     }
 

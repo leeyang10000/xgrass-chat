@@ -227,6 +227,17 @@ class ChatReducerTest {
     }
 
     @Test
+    fun composerDraftFillsTheLeadComposerWithoutAddingATurn() {
+        val state = ChatReducer.reduce(
+            ChatState(streamGeneration = 1),
+            event("""{"type":"composer-draft","text":"  请根据需求创建一个自动化任务。  "}"""),
+        )
+        assertEquals("请根据需求创建一个自动化任务。", state.draft)
+        assertTrue(state.entries.isEmpty())
+        assertFalse(state.busy)
+    }
+
+    @Test
     fun consecutiveAssistantsAddProcessBucketsEvenWhenOutlineSeqsExist() {
         val payload = history(
             """

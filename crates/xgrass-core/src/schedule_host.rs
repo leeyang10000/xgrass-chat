@@ -1,7 +1,7 @@
 //! Host Schedule bridge for the built-in Schedules app.
 //!
 //! The HTTP API reads and writes the shared [`ScheduleStore`]. Fire/run-now
-//! and ask-in-chat go through a narrow runtime hook implemented by
+//! and composer prefill go through a narrow runtime hook implemented by
 //! `ChatService` so the iframe never gets a chat token. The host MCP provider
 //! is focus-only: it can never read or write schedule text.
 
@@ -32,7 +32,7 @@ pub trait ScheduleRuntime: Send + Sync {
         now: DateTime<Utc>,
         source: &str,
     ) -> Result<(), String>;
-    /// Inject a normal user message into the lead conversation.
+    /// Prefill the lead composer with `text`. Must not send a user turn.
     fn ask_lead(&self, text: &str) -> Result<(), String>;
 }
 

@@ -1,7 +1,7 @@
 {
   "id": "schedule",
   "name": "Schedules",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Built-in reminder manager: search and filter automations, edit RRULE timing, pause, run now, and inspect delivery records.",
   "i18n": {
     "zh": {

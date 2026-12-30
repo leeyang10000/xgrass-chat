@@ -819,6 +819,10 @@ object ChatReducer {
                     } else e
                 })
             }
+            "composer-draft" -> {
+                val text = event.text.trim()
+                if (text.isEmpty()) state else state.copy(draft = text)
+            }
             "turn-end" -> state.copy(entries = updateLatestAssistant(state.entries) { if (it.live) it.copy(thinkingRunning = false) else it })
             "job" -> {
                 val job = event.raw.obj("job") ?: return state

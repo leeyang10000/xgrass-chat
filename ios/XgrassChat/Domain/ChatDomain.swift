@@ -804,6 +804,12 @@ enum ChatReducer {
                 var copy = a; copy.tools.append(step); return copy
             }
             return next
+        case "composer-draft":
+            let text = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { return state }
+            var next = state
+            next.draft = text
+            return next
         default: return state
         }
     }

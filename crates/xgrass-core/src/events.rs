@@ -327,6 +327,11 @@ pub enum ChatEvent {
         schedule: Value,
         occurrence_at: i64,
     },
+    /// Prefill the lead composer without sending a turn. Used by the
+    /// Schedules app “create in a session” / recommendation actions.
+    ComposerDraft {
+        text: String,
+    },
     Done {
         #[serde(skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
@@ -975,6 +980,17 @@ mod tests {
         let value: Value = serde_json::from_str(&event.to_json()).unwrap();
         assert_eq!(value["type"], "mcp-tools-loaded");
         assert_eq!(value["server"], "docs");
+        let event = ChatEvent::ComposerDraft {
+            text: "请根据需求创建一个自动化任务。".into(),
+        };
+        let value: Value = serde_json::from_str(&event.to_json()).unwrap();
+        assert_eq!(value["type"], "composer-draft");
+        assert_eq!(value["text"], "请根据需求创建一个自动化任务。");
+        let round: ChatEvent = serde_json::from_str(&event.to_json()).unwrap();
+        assert!(matches!(
+            round,
+            ChatEvent::ComposerDraft { ref text } if text == "请根据需求创建一个自动化任务。"
+        ));
     }
 
     #[test]

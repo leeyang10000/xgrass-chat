@@ -929,6 +929,7 @@ export type ChatEvent =
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-changed"; schedule: unknown }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
+  | { type: "composer-draft"; text: string }
   | {
       type: "done";
       duration_ms?: number;

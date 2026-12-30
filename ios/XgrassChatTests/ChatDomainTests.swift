@@ -447,6 +447,12 @@ final class ChatDomainTests: XCTestCase {
         guard case .reminder(let reminder) = state.entries.last else { return XCTFail() }
         XCTAssertEqual(reminder.schedule.id, "s1")
         XCTAssertEqual(reminder.prompt, "ping")
+        var draft: JSONValue = ["type": "composer-draft"]
+        draft.set("text", .string("  请根据需求创建一个自动化任务。  "))
+        state = ChatReducer.reduce(ChatState(), ChatEvent.parse(draft)!)
+        XCTAssertEqual(state.draft, "请根据需求创建一个自动化任务。")
+        XCTAssertTrue(state.entries.isEmpty)
+        XCTAssertFalse(state.busy)
     }
 
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {

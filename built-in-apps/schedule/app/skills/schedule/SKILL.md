@@ -46,10 +46,10 @@ changed schedule text through the focus tool.
   (Enabled / Paused / Ended / All), search over title and instruction, and rows
   sorted by next scheduled time. The overflow menu can clear all ended tasks
   after an inline confirmation.
-- **New** creates a task in the conversation (a normal user turn asking the
-  lead/worker to create it); the split menu also offers manual creation.
-  Recommendation tiles on an empty Active/All list inject a localized request
-  into the conversation for the lead to create.
+- **New** puts a prompt in the lead composer so you can edit it and send;
+  it does not send a turn by itself. The split menu also offers manual
+  creation. Recommendation tiles on an empty Active/All list fill the
+  composer with a localized request for the lead to create.
 - The right-hand inspector has **Rules** and **Records** tabs. Rules edits
   name, instruction, repeat preset (weekly, weekdays, daily, every N hours,
   every N minutes, monthly, once, or custom RRULE), date/time and time zone.

@@ -1448,6 +1448,14 @@ export default function App() {
 
   const handleEvent = useCallback(
     (event: ChatEvent) => {
+      if (event.type === "composer-draft") {
+        const text = event.text.trim();
+        if (text) {
+          setDraft(text);
+          setFocusSignal((value) => value + 1);
+        }
+        return;
+      }
       controller.noteTranscriptMutation();
       if (event.type === "text-delta") {
         const pending = pendingDeltasRef.current;

@@ -246,4 +246,5 @@ test("index.html loads the theme before styles and app.js uses live host sync an
   assert.ok(app.includes('hostCapabilityBase(window.location.pathname, "schedule")'));
   assert.ok(!app.includes("/messages"));
   assert.ok(!app.includes("XGRASS_APP_MESSAGE_TOKEN"));
+  assert.ok(app.includes('"/ask"'));
 });
