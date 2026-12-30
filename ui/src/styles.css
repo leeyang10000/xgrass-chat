@@ -2596,6 +2596,8 @@ html.dialog-open .topbar {
   font-size: 12px;
   opacity: 0;
   transition: opacity 120ms ease;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .user-row:hover .user-meta,
@@ -3439,6 +3441,8 @@ html.dialog-open .topbar {
   color: var(--tertiary);
   opacity: 0;
   transition: opacity 110ms ease;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .turn:hover .message-actions,
