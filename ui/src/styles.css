@@ -86,7 +86,7 @@
   --chat-code-surface: color-mix(in srgb, var(--text) var(--chat-code-mix), var(--chat-canvas));
   --chat-code-border: color-mix(in srgb, var(--text) 7%, transparent);
   --chat-link: color-mix(in srgb, var(--blue) 70%, var(--text));
-  --chat-selection: color-mix(in srgb, var(--blue) var(--chat-selection-mix), var(--chat-canvas));
+  --chat-selection: color-mix(in srgb, var(--green) var(--chat-selection-mix), var(--chat-canvas));
   --chat-focus-ring: color-mix(in srgb, var(--text) 50%, var(--chat-canvas));
   --chat-warning: color-mix(in srgb, var(--amber) 70%, var(--text));
   --chat-diff-added: color-mix(in srgb, var(--green) 70%, var(--text));
