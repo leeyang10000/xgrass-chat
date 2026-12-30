@@ -1135,6 +1135,7 @@ private fun SandboxHtmlPreview(html: String, allowScripts: Boolean) {
         modifier = Modifier.fillMaxSize(),
         factory = { ctx ->
             val webView = SandboxWebView(ctx).apply {
+                setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
                 settings.javaScriptEnabled = allowScripts
                 settings.domStorageEnabled = false
                 @Suppress("DEPRECATION")

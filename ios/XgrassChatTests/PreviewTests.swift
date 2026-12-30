@@ -39,7 +39,7 @@ final class PreviewTests: XCTestCase {
         XCTAssertTrue(html.contains("onload=\"start()\""))
         XCTAssertTrue(html.contains("localStorage"))
         XCTAssertTrue(html.contains("Content-Security-Policy"))
-        XCTAssertTrue(html.contains("script-src 'unsafe-inline' 'unsafe-eval' blob:"))
+        XCTAssertTrue(html.contains("script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:"))
         XCTAssertTrue(html.contains("connect-src 'none'"))
         XCTAssertTrue(html.contains("default-src 'none'"))
         let shimAt = html.range(of: "localStorage")!.lowerBound

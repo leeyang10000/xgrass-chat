@@ -37,6 +37,7 @@ class PreviewSandboxTest {
             val document = PreviewSandbox.htmlDocument(raw)
             assertTrue(document.contains("connect-src 'none'"))
             assertTrue(document.contains("script-src 'unsafe-inline'"))
+            assertTrue(document.contains("'wasm-unsafe-eval'"))
             assertTrue(document.indexOf("Content-Security-Policy") in 0 until document.indexOf("localStorage"))
             assertTrue(document.indexOf("localStorage") < document.indexOf(script))
         }
