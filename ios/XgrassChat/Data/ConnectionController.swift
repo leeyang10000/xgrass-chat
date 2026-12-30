@@ -223,12 +223,12 @@ final class ConnectionController: ObservableObject {
 
     func refreshKeys() async {
         guard account != nil, !keysLoading, !restoring else { return }
-        keysLoading = true
-        keysError = nil
+        if claimedKeys.isEmpty { keysLoading = true }
         defer { keysLoading = false }
         do {
             let api = try makeServerAPI()
             claimedKeys = try await api.listKeys()
+            keysError = nil
         } catch let error as ServerError {
             keysError = error.message
             if error.status == 401 {
@@ -251,9 +251,7 @@ final class ConnectionController: ObservableObject {
         restoreGeneration += 1
         let gen = restoreGeneration
         restoring = true
-        keysError = nil
-        lastError = nil
-        connectingText = "正在连接上次的节点…"
+        connectingText = lastError == nil ? "正在连接上次的节点…" : connectingText
         startLanScan()
         defer {
             if gen == restoreGeneration {
@@ -267,7 +265,7 @@ final class ConnectionController: ObservableObject {
             return try await api.listKeys()
         }
         if let keysTask {
-            keysLoading = true
+            if claimedKeys.isEmpty { keysLoading = true }
             Task {
                 do {
                     let keys = try await keysTask.value
@@ -670,7 +668,6 @@ final class ConnectionController: ObservableObject {
         connectionAttempt += 1
         let attempt = connectionAttempt
         connectingKeyId = key.id
-        lastError = nil
         defer {
             if attempt == connectionAttempt {
                 connectingKeyId = nil
@@ -699,6 +696,7 @@ final class ConnectionController: ObservableObject {
                                      token: key.token, source: "claimed", meta: meta, trustedCertPEM: pin,
                                      bindingHarnessId: key.harnessId)
                 rememberLastDevice(meta.harnessId, source: "claimed")
+                lastError = nil
                 return
             } catch let error as XgrassError {
                 // Only network/unreachable failures may fall back to relay.
@@ -738,6 +736,7 @@ final class ConnectionController: ObservableObject {
                                  token: key.token, source: "claimed-relay", meta: meta, trustedCertPEM: nil,
                                  relayAccess: relayAccess, relayKeyId: key.id, bindingHarnessId: key.harnessId)
             rememberLastDevice(meta.harnessId, source: "claimed")
+            lastError = nil
         } catch let error as XgrassError {
             relayAccess.disconnect()
             lastError = error.message

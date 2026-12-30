@@ -49,7 +49,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronLeft
-import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
@@ -624,7 +623,6 @@ private fun AccountDevicesView(
     onAuth: () -> Unit,
 ) {
     val c = LocalXColors.current
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val account by container.connections.account.collectAsState()
     val connection by container.connections.connection.collectAsState()
@@ -707,7 +705,9 @@ private fun AccountDevicesView(
                     modifier = Modifier.padding(bottom = 6.dp),
                 )
             }
-            if (checking) {
+            if (problem != null) {
+                ErrorBanner(problem, Modifier.padding(vertical = 8.dp))
+            } else if (checking) {
                 Row(
                     Modifier.padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -718,30 +718,6 @@ private fun AccountDevicesView(
                         connection.connectingLabel ?: if (account.keysLoading) "正在检查连接…" else "正在连接…",
                         color = c.muted, style = MaterialTheme.typography.bodySmall,
                     )
-                }
-            }
-            if (problem != null && !checking) {
-                ErrorBanner(problem, Modifier.padding(vertical = 8.dp))
-                val canRetry = !checking && !account.keysLoading
-                if (canRetry) {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        XButton(
-                            text = "重试",
-                            onClick = { container.connections.retryRestore() },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        if (keys.isNotEmpty()) {
-                            XButton(
-                                text = "切换设备",
-                                onClick = { scope.launch { scroll.animateScrollTo(scroll.maxValue) } },
-                                primary = false,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        XButton("前往鉴权", onClick = onAuth, primary = false, modifier = Modifier.fillMaxWidth())
-                        XButton("选择其他连接方式", onClick = onOther, primary = false, modifier = Modifier.fillMaxWidth())
-                    }
-                    Spacer(Modifier.height(10.dp))
                 }
             }
 
@@ -755,7 +731,7 @@ private fun AccountDevicesView(
                 keys.isEmpty() -> {
                     if (problem != null) {
                         Text(
-                            "账号设备加载失败，请点击重试。",
+                            "账号设备加载失败。",
                             color = c.muted, style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(vertical = 8.dp),
                         )
@@ -837,30 +813,13 @@ private fun AccountDevicesView(
                 }
             }
             Spacer(Modifier.height(14.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "其他连接方式",
-                    color = c.muted,
-                    fontSize = 13.sp,
-                    textDecoration = TextDecoration.Underline,
-                    modifier = Modifier.clickable(onClick = onOther).padding(vertical = 8.dp, horizontal = 4.dp),
-                )
-                Row(
-                    Modifier
-                        .heightIn(min = 48.dp)
-                        .clickable(onClick = onAuth)
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("设置", color = c.secondary, style = XType.base(13f, 1.4f), textDecoration = TextDecoration.Underline)
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(16.dp))
-                    Text("鉴权", color = c.secondary, style = XType.base(13f, 1.4f), textDecoration = TextDecoration.Underline)
-                }
-            }
+            Text(
+                "其他连接方式",
+                color = c.muted,
+                fontSize = 13.sp,
+                textDecoration = TextDecoration.Underline,
+                modifier = Modifier.clickable(onClick = onOther).padding(vertical = 8.dp, horizontal = 4.dp),
+            )
             Spacer(Modifier.height(28.dp))
         }
     }

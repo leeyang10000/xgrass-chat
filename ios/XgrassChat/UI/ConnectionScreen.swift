@@ -441,26 +441,16 @@ private struct AccountDevicesView: View {
                     Spacer().frame(height: 6)
                 }
 
-                if checking {
+                if let error = connections.lastError ?? connections.keysError {
+                    XBanner(text: error, kind: .error)
+                        .padding(.vertical, 8)
+                } else if checking {
                     HStack(spacing: 8) {
                         ProgressView().tint(c.blue).controlSize(.small)
                         Text(connections.connectingText ?? (connections.keysLoading ? "正在检查连接…" : "正在连接…"))
                             .font(.system(size: 12 * scale)).foregroundStyle(c.muted)
                     }
                     .padding(.vertical, 10)
-                }
-
-                if let error = connections.lastError ?? connections.keysError, !checking {
-                    XBanner(text: error, kind: .error)
-                        .padding(.vertical, 8)
-                    VStack(spacing: 8) {
-                        XButton(text: "重试", kind: .primary, fullWidth: true) {
-                            Task { await connections.restoreSession() }
-                        }
-                        XButton(text: "前往鉴权", kind: .secondary, fullWidth: true, action: onAuth)
-                        XButton(text: "选择其他连接方式", kind: .secondary, fullWidth: true, action: onOther)
-                    }
-                    .padding(.bottom, 10)
                 }
 
                 Spacer().frame(height: 8)
@@ -471,7 +461,7 @@ private struct AccountDevicesView: View {
                     Text("正在加载账号设备…").font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)
                 } else if keys.isEmpty {
                     if connections.keysError != nil {
-                        Text("账号设备加载失败，请点击重试。").font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)
+                        Text("账号设备加载失败。").font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)
                     } else {
                         Text("账号下暂无可用设备。请前往鉴权认领节点 Key，或选择其他连接方式。")
                             .font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)

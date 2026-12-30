@@ -315,7 +315,10 @@ class ConnectionController(
                 continue
             }
             val token = store.getAccountToken() ?: return
-            _account.value = _account.value.copy(keysLoading = true, keysError = null)
+            val current = _account.value
+            if (current.keys.isEmpty()) {
+                _account.value = current.copy(keysLoading = true)
+            }
             val ok = refreshKeysSuspend(epoch, url, token)
             if (!isEpoch(epoch)) return
             if (ok) {
@@ -370,11 +373,17 @@ class ConnectionController(
             else ServerUser(it.str("id"), it.str("email"), it.str("created_at"), it.str("role", "user"))
         }
         val local = localTarget(url, cached, token != null)
-        _connection.value = ConnectionUiState()
-        _account.value = AccountState(
-            serverUrl = url, restoring = token != null || local != null, hasSession = token != null,
-            user = cached, keysLoading = token != null,
-            keys = if (cached != null && cached.id == _account.value.user?.id) _account.value.keys else emptyList(),
+        val previous = _account.value
+        val keepKeys = cached != null && cached.id == previous.user?.id
+        _connection.update { it.copy(connectingKey = null, connectingLabel = null) }
+        _account.value = previous.copy(
+            serverUrl = url,
+            restoring = token != null || local != null,
+            hasSession = token != null,
+            user = cached,
+            keysLoading = token != null && (!keepKeys || previous.keys.isEmpty()),
+            keys = if (keepKeys) previous.keys else emptyList(),
+            busy = false,
         )
         if (token == null && local == null) return
         restoreJob = scope.launch {
@@ -1118,9 +1127,8 @@ class ConnectionController(
     ) {
         val attempt = beginConnectionAttempt()
         if (!isEpoch(epoch)) return
-        _account.value = _account.value.copy(error = null)
         val initialLabel = if (auto) "正在连接 ${key.displayName}" else "扫描中"
-        _connection.value = ConnectionUiState(connectingKey = key.id, connectingLabel = initialLabel)
+        _connection.update { it.copy(connectingKey = key.id, connectingLabel = initialLabel) }
         val job = scope.launch {
             try {
                 val outcome = if (!manualOrigin.isNullOrBlank()) {
