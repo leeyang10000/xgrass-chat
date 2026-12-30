@@ -56,6 +56,7 @@ import {
 } from "../lib/taskAttachmentSink";
 import { registerTaskQuoteSink } from "../lib/taskQuoteSink";
 import { useComposerDraft } from "../lib/useComposerDraft";
+import { attachmentRefsFromFiles } from "../lib/localAttachment";
 import { extractDraft } from "../mentions";
 import { formatBodyWithQuotes } from "../quotes";
 import { parseCompactCommand, parseModeCommand } from "../skills";
@@ -159,16 +160,6 @@ function resumeIfRunning(entries: Entry[], status: string): Entry[] {
   return normalizeCompactRows(withLatestAssistant(entries, reopenLiveAssistant));
 }
 
-function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
-  if (picked.length === 0) return undefined;
-  return picked.map((file) => ({
-    name: file.name,
-    path: "",
-    size: file.size,
-    previewUrl: URL.createObjectURL(file),
-  }));
-}
-
 function userEntry(
   text: string,
   picked: File[],
@@ -179,7 +170,7 @@ function userEntry(
     id: options.id ?? uid("user"),
     text,
     timestamp: options.timestamp ?? Date.now(),
-    attachments: attachmentRefs(picked),
+    attachments: attachmentRefsFromFiles(picked),
     queued: options.queued,
     plan: options.plan,
   };

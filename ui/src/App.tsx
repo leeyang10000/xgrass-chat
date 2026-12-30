@@ -52,7 +52,6 @@ import {
 import type {
   ApprovalAsk,
   AssistantEntry,
-  AttachmentRef,
   ChatEvent,
   CompactionJobView,
   Entry,
@@ -124,6 +123,7 @@ import { TaskPreview } from "./components/TaskPreview";
 import { chatComposerDraftKey } from "./lib/composerDraft";
 import { useComposerDraft } from "./lib/useComposerDraft";
 import { useFollowScroll } from "./lib/useFollowScroll";
+import { attachmentRefsFromFiles } from "./lib/localAttachment";
 import { BrandMark } from "./brand/BrandMark";
 import {
   EMPTY_APP_PLATFORM_STATE,
@@ -274,21 +274,6 @@ function mergeSchedule(list: ScheduleRecord[], schedule: ScheduleRecord): Schedu
   return next;
 }
 
-/**
- * Build the transcript attachment list. Every live file keeps an object URL so
- * its chip can open the same preview before the upload has a server path;
- * reloaded history resolves the persisted path instead.
- */
-function attachmentRefs(picked: File[]): AttachmentRef[] | undefined {
-  if (picked.length === 0) return undefined;
-  return picked.map((file) => ({
-    name: file.name,
-    path: "",
-    size: file.size,
-    previewUrl: URL.createObjectURL(file),
-  }));
-}
-
 /** Paint one outgoing user row; queued messages use their original id/time. */
 function userEntry(
   text: string,
@@ -300,7 +285,7 @@ function userEntry(
     id: options.id ?? uid("user"),
     text,
     timestamp: options.timestamp ?? Date.now(),
-    attachments: attachmentRefs(picked),
+    attachments: attachmentRefsFromFiles(picked),
     queued: options.queued,
     plan: options.plan,
   };

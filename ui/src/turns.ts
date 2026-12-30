@@ -922,6 +922,27 @@ export function applyDoneUsage(
   return { ...assistant, metrics: addContextUsage(assistant.metrics, event) };
 }
 
+/** Prefer the persisted path/size from the server without dropping a live preview URL. */
+export function mergeUserAttachments(
+  optimistic: AttachmentRef[] | undefined,
+  server: AttachmentRef[] | undefined,
+): AttachmentRef[] | undefined {
+  if (server && server.length > 0) {
+    if (!optimistic || optimistic.length === 0) return server;
+    return optimistic.map((item, index) => {
+      const next = server[index];
+      if (!next) return item;
+      return {
+        ...item,
+        name: next.name || item.name,
+        path: item.path || next.path,
+        size: item.size || next.size,
+      };
+    });
+  }
+  return optimistic;
+}
+
 /**
  * Fold a broadcast `user` event into the transcript. A sender that already
  * painted the optimistic row gets the server id stamped instead of a second
@@ -964,12 +985,7 @@ export function applyUserEvent(
     next[index] = {
       ...candidate,
       serverId: event.id,
-      attachments:
-        candidate.attachments && candidate.attachments.length > 0
-          ? candidate.attachments
-          : event.attachments && event.attachments.length > 0
-            ? event.attachments
-            : candidate.attachments,
+      attachments: mergeUserAttachments(candidate.attachments, event.attachments),
       plan: candidate.plan || event.plan || undefined,
     };
     return next;

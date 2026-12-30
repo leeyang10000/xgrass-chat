@@ -7420,13 +7420,15 @@ fn persist_user_attachment(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    // Prefer the real OS path over a WebView2 0-byte blob in `data`.
-    if let Some(raw) = source {
-        if is_stream_media_path(Path::new(raw)) {
-            let (byte_len, media_type, stored) =
-                persist_stream_path_attachment(Some(raw), &name, &dest)?;
-            return listing_block(name, stored, byte_len, media_type, None);
-        }
+    // Prefer the real OS path over a WebView2 0-byte blob in `data`. Detect
+    // audio/video from either the source path or the attachment name so a temp
+    // path without an extension still hard-links instead of writing empty bytes.
+    let stream = source.is_some_and(|raw| is_stream_media_path(Path::new(raw)))
+        || is_stream_media_path(Path::new(&name));
+    if stream && source.is_some() {
+        let (byte_len, media_type, stored) =
+            persist_stream_path_attachment(source, &name, &dest)?;
+        return listing_block(name, stored, byte_len, media_type, None);
     }
     let path = dest;
     let data = attachment.data.trim();
@@ -7434,6 +7436,9 @@ fn persist_user_attachment(
         let bytes = BASE64
             .decode(data)
             .map_err(|e| format!("decode attachment {name}: {e}"))?;
+        if bytes.is_empty() {
+            return Err(format!("attachment {name} is empty"));
+        }
         std::fs::write(&path, &bytes)
             .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
         let media_type = sniff_image(&bytes)
@@ -7517,6 +7522,13 @@ fn persist_stream_path_attachment(
         .and_then(|value| value.to_str())
         .unwrap_or(name);
     let media_type = attachment_mime(src_label)
+        .or_else(|| {
+            Path::new(src_label)
+                .extension()
+                .is_none()
+                .then(|| attachment_mime(name))
+                .flatten()
+        })
         .filter(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
         .ok_or_else(|| "path attachments are only allowed for audio and video".to_string())?;
     std::fs::hard_link(&src, dest).map_err(|error| {
@@ -8392,6 +8404,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("only allowed for audio and video"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn empty_video_data_without_path_does_not_write_uploads() {
+        let root = test_root("empty-video-no-path");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let error = build_user_message(
+            &config,
+            "看看这个",
+            &[AttachmentInput {
+                name: "clip.mp4".into(),
+                data: String::new(),
+                path: None,
+            }],
+            &[],
+            false,
+            "tool",
+        )
+        .unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        let uploads = config.uploads_dir();
+        if uploads.is_dir() {
+            for entry in std::fs::read_dir(&uploads).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    assert_ne!(
+                        std::fs::metadata(&path).unwrap().len(),
+                        0,
+                        "must not write a 0-byte {}",
+                        path.display()
+                    );
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

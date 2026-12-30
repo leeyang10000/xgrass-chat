@@ -14,6 +14,7 @@ import {
   applySubagent,
   applyTodo,
   applyUserEvent,
+  mergeUserAttachments,
   assistantSteps,
   assistantText,
   bindQuestionAsk,
@@ -943,6 +944,40 @@ test("user event dedupes the sender's optimistic row and inserts for peers", () 
     assert.equal(peer.text, "hi");
     assert.equal(peer.attachments?.[0]?.name, "a.txt");
   }
+});
+
+test("user event fills the optimistic attachment path from the server", () => {
+  const merged = mergeUserAttachments(
+    [{ name: "clip.mp4", path: "", previewUrl: "blob:pending" }],
+    [{ name: "clip.mp4", path: "C:\\uploads\\clip.mp4", size: 42 }],
+  );
+  assert.equal(merged?.[0].path, "C:\\uploads\\clip.mp4");
+  assert.equal(merged?.[0].size, 42);
+  assert.equal(merged?.[0].previewUrl, "blob:pending");
+
+  const kept = mergeUserAttachments(
+    [{ name: "clip.mp4", path: "D:\\Videos\\a.mp4", size: 99 }],
+    [{ name: "clip.mp4", path: "C:\\uploads\\a.mp4", size: 99 }],
+  );
+  assert.equal(kept?.[0].path, "D:\\Videos\\a.mp4");
+
+  const local: Entry = {
+    kind: "user",
+    id: "local-2",
+    text: "看这个",
+    timestamp: 1,
+    attachments: [{ name: "clip.mp4", path: "" }],
+  };
+  const next = applyUserEvent([local], {
+    id: "server-3",
+    text: "看这个",
+    attachments: [{ name: "clip.mp4", path: "C:\\uploads\\a.mp4", size: 9 }],
+  });
+  const row = next[0];
+  assert.equal(row.kind, "user");
+  if (row.kind !== "user") return;
+  assert.equal(row.attachments?.[0].path, "C:\\uploads\\a.mp4");
+  assert.equal(row.attachments?.[0].size, 9);
 });
 
 test("live-snapshot hydrates the live assistant and ignores idle snapshots", () => {
