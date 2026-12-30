@@ -88,7 +88,7 @@ pub struct AttachmentInput {
     pub name: String,
     #[serde(default)]
     pub data: String,
-    /// Absolute path on the node machine. Audio/video are hard-linked into uploads.
+    /// Absolute path on the node machine. Audio/video are symlinked into uploads.
     #[serde(default)]
     pub path: Option<String>,
 }
@@ -7422,12 +7422,12 @@ fn persist_user_attachment(
         .filter(|value| !value.is_empty());
     // Prefer the real OS path over a WebView2 0-byte blob in `data`. Detect
     // audio/video from either the source path or the attachment name so a temp
-    // path without an extension still hard-links instead of writing empty bytes.
+    // path without an extension still links instead of writing empty bytes.
     let stream = source.is_some_and(|raw| is_stream_media_path(Path::new(raw)))
         || is_stream_media_path(Path::new(&name));
     if stream && source.is_some() {
         let (byte_len, media_type, stored) =
-            persist_stream_path_attachment(source, &name, &dest)?;
+            persist_stream_path_attachment(source, &name, uploads, &id[..8])?;
         return listing_block(name, stored, byte_len, media_type, None);
     }
     let path = dest;
@@ -7458,7 +7458,7 @@ fn persist_user_attachment(
         )
     } else {
         let (byte_len, media_type, stored) =
-            persist_stream_path_attachment(attachment.path.as_deref(), &name, &path)?;
+            persist_stream_path_attachment(attachment.path.as_deref(), &name, uploads, &id[..8])?;
         (byte_len, media_type, stored, None)
     };
     listing_block(name, stored, byte_len, media_type, inline_data)
@@ -7496,15 +7496,17 @@ fn listing_block(
     Ok((block, listing))
 }
 
-/// Desktop audio/video drops send a local path instead of base64. Hard-link
-/// into `uploads/` so the worker can read it without a second copy. Cross-volume
-/// and other hard-link failures are reported; we never fall back to `copy`.
+/// Desktop audio/video drops send a local path instead of base64. Always
+/// symlink into `uploads/` (no hard link, no copy). On Windows, a file symlink
+/// needs Developer Mode; if that fails we create an NTFS directory junction to
+/// the source folder, which ordinary users can do without extra privileges.
 /// The source must itself look like media so `{ name: clip.mp4, path: /etc/passwd }`
 /// is rejected.
 fn persist_stream_path_attachment(
     source: Option<&str>,
     name: &str,
-    dest: &Path,
+    uploads: &Path,
+    id: &str,
 ) -> Result<(u64, &'static str, PathBuf), String> {
     let raw = source.map(str::trim).filter(|value| !value.is_empty()).ok_or_else(|| {
         format!("attachment {name} is empty")
@@ -7531,19 +7533,97 @@ fn persist_stream_path_attachment(
         })
         .filter(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
         .ok_or_else(|| "path attachments are only allowed for audio and video".to_string())?;
-    std::fs::hard_link(&src, dest).map_err(|error| {
-        format!(
-            "无法将 {name} 硬链接到 uploads（源文件需与工作区在同一磁盘，失败后不会复制）：{error}"
-        )
+    let (stored, kind) = place_stream_attachment(&src, uploads, id, name).map_err(|error| {
+        format!("无法将 {name} 软链接到 uploads：{error}")
     })?;
     tracing::info!(
         name,
+        kind,
         bytes = metadata.len(),
-        dest = %dest.display(),
+        dest = %stored.display(),
         src = %src.display(),
-        "hard-linked audio/video attachment"
+        "symlinked audio/video attachment"
     );
-    Ok((metadata.len(), media_type, dest.to_path_buf()))
+    Ok((metadata.len(), media_type, stored))
+}
+
+fn place_stream_attachment(
+    src: &Path,
+    uploads: &Path,
+    id: &str,
+    name: &str,
+) -> std::io::Result<(PathBuf, &'static str)> {
+    let target = std::fs::canonicalize(src)?;
+    let file_link = uploads.join(format!("{id}-{name}"));
+    match symlink_file_attachment(&target, &file_link) {
+        Ok(()) => Ok((file_link, "symlink")),
+        Err(symlink_error) => {
+            #[cfg(windows)]
+            {
+                match windows_junction_file(&target, uploads, id) {
+                    Ok(stored) => Ok((stored, "junction")),
+                    Err(junction_error) => {
+                        let _ = std::fs::remove_file(&file_link);
+                        Err(std::io::Error::other(format!(
+                            "symlink: {symlink_error}; junction: {junction_error}"
+                        )))
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&file_link);
+                Err(symlink_error)
+            }
+        }
+    }
+}
+
+fn symlink_file_attachment(target: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, dest)
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dest)
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    const VERBATIM: &str = r"\\?\";
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(VERBATIM) {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            PathBuf::from(rest)
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn windows_junction_file(target: &Path, uploads: &Path, id: &str) -> std::io::Result<PathBuf> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "media path has no parent")
+    })?;
+    let file_name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "media path has no file name")
+    })?;
+    let dir = uploads.join(id);
+    junction::create(strip_verbatim_prefix(parent), &dir)?;
+    let stored = dir.join(file_name);
+    if !stored.is_file() {
+        let _ = junction::delete(&dir);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "junction does not contain the media file",
+        ));
+    }
+    Ok(stored)
 }
 
 fn is_stream_media_path(path: &Path) -> bool {
@@ -8242,7 +8322,7 @@ mod tests {
     }
 
     #[test]
-    fn video_path_attachment_hard_links_into_uploads() {
+    fn video_path_attachment_symlinks_into_uploads() {
         let root = test_root("video-path-attachment");
         std::fs::create_dir_all(&root).unwrap();
         let config = test_config(root.clone());
@@ -8277,11 +8357,10 @@ mod tests {
         assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp4-bytes");
         assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp4-bytes");
-        std::fs::write(stored, b"linked-not-copied").unwrap();
         assert_eq!(
-            std::fs::read(&source).unwrap(),
-            b"linked-not-copied",
-            "uploads path must be a hard link, not a copy"
+            std::fs::canonicalize(stored).unwrap(),
+            std::fs::canonicalize(&source).unwrap(),
+            "uploads path must resolve to the original file, not a copy"
         );
         let listing = message.content()[0].as_text().unwrap();
         assert!(listing.contains("uploads"), "{listing}");
@@ -8289,7 +8368,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_path_attachment_hard_links_into_uploads() {
+    fn audio_path_attachment_lands_in_uploads() {
         let root = test_root("audio-path-attachment");
         std::fs::create_dir_all(&root).unwrap();
         let config = test_config(root.clone());
@@ -8324,6 +8403,11 @@ mod tests {
         assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp3-bytes!!");
         assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp3-bytes!!");
+        assert_eq!(
+            std::fs::canonicalize(stored).unwrap(),
+            std::fs::canonicalize(&source).unwrap(),
+            "uploads path must resolve to the original file, not a copy"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

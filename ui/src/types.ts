@@ -443,7 +443,7 @@ export interface AppearanceInput {
 export interface AttachmentInput {
   name: string;
   data: string;
-  /** Node-local absolute path. Desktop audio/video are hard-linked into uploads. */
+  /** Node-local absolute path. Desktop audio/video are symlinked into uploads. */
   path?: string;
 }
 
