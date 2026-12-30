@@ -2355,6 +2355,7 @@ html.dialog-open .topbar {
 }
 
 .transcript ::selection,
+.task-preview-transcript ::selection,
 #input::selection,
 .composer-input::selection {
   background: var(--chat-selection);
