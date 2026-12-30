@@ -35,6 +35,17 @@ class PresentationTest {
     }
 
     @Test
+    fun reopeningLiveDropsStaleInterruptedStopReason() {
+        val paused = AssistantEntry("a", 1, text = "mid", live = false, finalized = true, stopReason = "interrupted")
+        val reopened = reopenLiveAssistant(paused)
+        assertTrue(reopened.live)
+        assertFalse(reopened.finalized)
+        assertEquals("stop", reopened.stopReason)
+        val alreadyLive = paused.copy(live = true, finalized = false)
+        assertEquals("stop", reopenLiveAssistant(alreadyLive).stopReason)
+    }
+
+    @Test
     fun foldedFinalKeepsEarlierRepliesInsideProcess() {
         val policy = presentationPolicyFor("compact", "completion", "final")
         val entry = AssistantEntry("a", 1, text = "draft\nfinal", replyParts = listOf("draft", "final"))

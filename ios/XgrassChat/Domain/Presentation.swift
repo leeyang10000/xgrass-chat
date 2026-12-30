@@ -79,6 +79,19 @@ enum Presentation {
         )
     }
 
+    /// History marks an open turn as `interrupted` so a dead reload looks paused.
+    /// A still-running task then hydrates that row as live; drop the stale label.
+    static func reopenLiveAssistant(_ entry: AssistantEntry) -> AssistantEntry {
+        if entry.live && !entry.finalized && entry.stopReason != "interrupted" && entry.stopReason != "aborted" {
+            return entry
+        }
+        var next = entry
+        next.live = true
+        next.finalized = false
+        next.stopReason = "stop"
+        return next
+    }
+
     static func defaultProcessExpanded(_ policy: PresentationPolicy, live: Bool, isLatest: Bool) -> Bool {
         if !policy.foldCompletedTurns { return true }
         if live { return true }

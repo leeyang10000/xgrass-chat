@@ -9,6 +9,7 @@ import com.xgrass.chat.data.WorkerSummaryCard
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.domain.reopenLiveAssistant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -53,6 +54,15 @@ class TaskTranscriptTest {
         assertEquals("follow up", chat.draft)
         assertEquals(true, chat.planModeActive)
         assertEquals(3L, chat.streamGeneration)
+    }
+
+    @Test
+    fun resumeIfRunningDropsStaleInterruptedLabel() {
+        val paused = assistant.copy(live = false, finalized = true, stopReason = "interrupted")
+        val resumed = reopenLiveAssistant(paused)
+        assertEquals(true, resumed.live)
+        assertEquals(false, resumed.finalized)
+        assertEquals("stop", resumed.stopReason)
     }
 
     @Test

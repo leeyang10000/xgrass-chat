@@ -69,6 +69,18 @@ fun presentationPolicyFor(
     )
 }
 
+/**
+ * History marks an open turn as `interrupted` so a dead reload looks paused.
+ * A still-running task then hydrates that row as live; the paused label must
+ * not follow it.
+ */
+fun reopenLiveAssistant(entry: AssistantEntry): AssistantEntry {
+    if (entry.live && !entry.finalized && entry.stopReason != "interrupted" && entry.stopReason != "aborted") {
+        return entry
+    }
+    return entry.copy(live = true, finalized = false, stopReason = "stop")
+}
+
 /** Native live turns keep the process body open so thinking can stream. */
 fun defaultProcessExpanded(policy: PresentationPolicy, live: Boolean, isLatest: Boolean): Boolean {
     if (!policy.foldCompletedTurns) return true

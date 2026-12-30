@@ -23,6 +23,7 @@ import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.ChatReducer
+import com.xgrass.chat.domain.reopenLiveAssistant
 import com.xgrass.chat.domain.ComposerCommands
 import com.xgrass.chat.domain.ComposerDraftSnapshot
 import com.xgrass.chat.domain.ToolUi
@@ -478,7 +479,7 @@ class TaskDetailController(
         val adjusted = entries.toMutableList()
         if ((status == "running" || status == "waiting_user" || status == "retrying") && lastIndex >= 0) {
             val a = adjusted[lastIndex] as AssistantEntry
-            adjusted[lastIndex] = a.copy(live = true, finalized = false)
+            adjusted[lastIndex] = reopenLiveAssistant(a)
         }
         val fallback = if (payload.summary.isNullOrBlank() && payload.summaryFiles.isEmpty()) {
             payload.copy(summary = state.summary, summaryTitle = state.summaryTitle, summaryFiles = state.summaryFiles)

@@ -703,7 +703,7 @@ struct AssistantRow: View {
                 }
                 .padding(12).background(c.bgSoft).clipShape(RoundedRectangle(cornerRadius: 14))
             }
-            if assistant.stopReason == "aborted" || assistant.stopReason == "interrupted" {
+            if !assistant.live && (assistant.stopReason == "aborted" || assistant.stopReason == "interrupted") {
                 Text(assistant.stopReason == "interrupted" ? "已暂停" : "已停止")
                     .font(.system(size: 11 * scale, weight: .medium))
                     .foregroundStyle(c.amber)
@@ -909,9 +909,9 @@ struct AssistantRow: View {
     }
 
     private var processStatusColor: Color {
+        if assistant.live { return c.secondary }
         if assistant.stopReason == "aborted" || assistant.stopReason == "interrupted" { return c.amber }
         if assistant.stopReason == "error" || (assistant.error != nil && assistant.text.isEmpty) { return c.red }
-        if assistant.live { return c.secondary }
         return c.tertiary
     }
 }

@@ -33,6 +33,7 @@ class ChatPresentationTest {
         assertEquals("Thinking", processStatus(live, "en"))
         assertEquals("正在执行", processStatus(live.copy(tools = listOf(ToolUi("2", "bash", running = true))), "zh"))
         assertEquals("已暂停", processStatus(entry.copy(stopReason = "interrupted", error = "stopped"), "zh"))
+        assertEquals("正在处理", processStatus(entry.copy(live = true, stopReason = "interrupted"), "zh"))
         assertEquals("Completed 500ms", processStatus(entry.copy(durationMs = 500), "en"))
         assertEquals("已完成 12s", processStatus(entry.copy(durationMs = 12_000), "zh"))
         assertEquals("Failed", processStatus(entry.copy(error = "failed"), "en"))

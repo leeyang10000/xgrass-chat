@@ -617,8 +617,8 @@ enum ChatReducer {
             next.planReviews = []
             next.notice = nil
             return withLive(next) { a in
-                var copy = a
-                copy.live = true; copy.finalized = false; copy.retryText = nil
+                var copy = Presentation.reopenLiveAssistant(a)
+                copy.retryText = nil
                 return copy
             }
         case "step-start":
@@ -904,12 +904,11 @@ enum ChatReducer {
         var base = existingIndex.map { entries[$0].assistant! }
             ?? AssistantEntry(id: "live-\(state.streamGeneration)-\(now)", timestamp: now)
         let thinking = raw.str("thinking")
+        base = Presentation.reopenLiveAssistant(base)
         base.thinking = thinking
         base.thinkingRunning = !thinking.isEmpty || tools.contains { $0.running }
         base.text = raw.str("text")
         base.tools = tools
-        base.live = true
-        base.finalized = false
         if let existingIndex { entries[existingIndex] = .assistant(base) } else { entries.append(.assistant(base)) }
         var next = state
         next.entries = entries

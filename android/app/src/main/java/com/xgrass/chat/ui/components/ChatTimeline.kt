@@ -477,7 +477,7 @@ private fun AssistantMessage(
         }
         for (changes in entry.workspaceChanges) WorkspaceChangesCardView(changes, onOpenPreview)
         for (message in entry.appMessages) key(message.id) { AppMessageCardView(message, entry.id) }
-        if (entry.stopReason == "aborted" || entry.stopReason == "interrupted") {
+        if (!entry.live && (entry.stopReason == "aborted" || entry.stopReason == "interrupted")) {
             val shape = RoundedCornerShape(UiRadius.pill)
             Text(
                 if (entry.stopReason == "interrupted") (if (en) "Paused" else "已暂停") else (if (en) "Stopped" else "已停止"),

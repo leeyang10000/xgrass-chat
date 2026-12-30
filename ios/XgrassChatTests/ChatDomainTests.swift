@@ -742,6 +742,7 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "aborted", hasError: false, durationMs: 0), "已停止")
         XCTAssertEqual(TurnActions.processStatus(live: false, thinkingRunning: false, toolsRunning: false, stopReason: "interrupted", hasError: false, durationMs: 2_000), "已暂停")
         XCTAssertEqual(TurnActions.processStatus(live: true, thinkingRunning: true, toolsRunning: false, stopReason: "stop", hasError: false, durationMs: 0), "正在思考")
+        XCTAssertEqual(TurnActions.processStatus(live: true, thinkingRunning: false, toolsRunning: false, stopReason: "interrupted", hasError: false, durationMs: 0), "正在处理")
         var live = AssistantEntry(id: "live", timestamp: 1_000)
         live.live = true
         XCTAssertEqual(ProcessPresentation.liveRunningTitle(live), "正在思考")
@@ -932,6 +933,11 @@ final class UiMetricsAndThemeTests: XCTestCase {
         let resumed = TaskDetailController.resumeIfRunning(settled, status: "running")
         XCTAssertEqual(resumed.last?.assistant?.live, true)
         XCTAssertEqual(resumed.last?.assistant?.finalized, false)
+        var paused = AssistantEntry(id: "p", timestamp: 2, text: "mid", live: false, finalized: true)
+        paused.stopReason = "interrupted"
+        let resumedPaused = TaskDetailController.resumeIfRunning([.assistant(paused)], status: "running")
+        XCTAssertEqual(resumedPaused.last?.assistant?.live, true)
+        XCTAssertEqual(resumedPaused.last?.assistant?.stopReason, "stop")
         XCTAssertEqual(TaskDetailController.resumeIfRunning(settled, status: "completed").last?.assistant?.live, false)
 
         let skipped = TaskDetailController.skipDuplicateTaskUser(settled, taskText: "fix bug")

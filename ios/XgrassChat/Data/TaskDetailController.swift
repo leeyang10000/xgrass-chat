@@ -260,11 +260,11 @@ final class TaskDetailController: ObservableObject {
         guard status == "running" || status == "waiting_user" || status == "retrying" else { return entries }
         guard let last = entries.lastIndex(where: { $0.assistant != nil }) else { return entries }
         guard var assistant = entries[last].assistant else { return entries }
-        if assistant.live && !assistant.finalized { return entries }
-        assistant.live = true
-        assistant.finalized = false
+        if assistant.live && !assistant.finalized && assistant.stopReason != "interrupted" && assistant.stopReason != "aborted" {
+            return entries
+        }
         var next = entries
-        next[last] = .assistant(assistant)
+        next[last] = .assistant(Presentation.reopenLiveAssistant(assistant))
         return next
     }
 

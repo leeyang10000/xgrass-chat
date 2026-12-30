@@ -197,9 +197,9 @@ internal fun ChatProcess(
     }
     val counts = processCounts(entry, en)
     val statusColor = when {
+        entry.live -> c.secondary
         entry.stopReason == "aborted" || entry.stopReason == "interrupted" -> c.amber
         entry.stopReason == "error" || (entry.error != null && entry.text.isBlank()) -> c.red
-        entry.live -> c.secondary
         else -> c.tertiary
     }
     val canExpand = pending || entry.thinking.isNotBlank() || entry.tools.isNotEmpty() || todos.isNotEmpty()

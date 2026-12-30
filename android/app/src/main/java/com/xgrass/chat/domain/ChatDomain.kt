@@ -681,7 +681,7 @@ object ChatReducer {
                     questions = emptyList(),
                     planReviews = emptyList(),
                     notice = null,
-                ).withLive { it.copy(live = true, finalized = false, retryText = null) }
+                ).withLive { reopenLiveAssistant(it).copy(retryText = null) }
             }
             "step-start" -> state.copy(stats = state.stats.start(event))
             "retry" -> state.withLive {
@@ -925,9 +925,9 @@ object ChatReducer {
         val existingIndex = if (stale) -1 else liveIndex
         val base = if (existingIndex >= 0) baseEntries[existingIndex] as AssistantEntry
         else AssistantEntry("live-${state.streamGeneration}-${now}", now)
-        val hydrated = base.copy(
+        val hydrated = reopenLiveAssistant(base).copy(
             thinking = thinking, thinkingRunning = thinking.isNotEmpty() || tools.any { it.running },
-            text = text, tools = tools, live = true, finalized = false,
+            text = text, tools = tools,
         )
         val entries = if (existingIndex >= 0) baseEntries.toMutableList().also { it[existingIndex] = hydrated }
         else baseEntries + hydrated
