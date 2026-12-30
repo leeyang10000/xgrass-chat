@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -130,6 +130,7 @@ impl SidecarManager {
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.info();
         }
+        wait_for_sidecar_rebuild().await;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.publish(SidecarInfo {
             status: "starting".into(),
@@ -502,6 +503,22 @@ async fn verify_meta(origin: &str, token: &str, expected_harness_id: &str) -> Re
         return Err("sidecar meta 的 protocol_version 不兼容".into());
     }
     Ok(())
+}
+
+/// `tauri dev` rebuilds the harness in the background. Wait so we spawn the
+/// freshly linked binary instead of the previous `--reuse-existing` copy.
+async fn wait_for_sidecar_rebuild() {
+    let lock = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("binaries")
+        .join(".sidecar-build.lock");
+    if !lock.exists() {
+        return;
+    }
+    eprintln!("xgrass-harness: waiting for sidecar rebuild");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while lock.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn sidecar_exe_name() -> &'static str {

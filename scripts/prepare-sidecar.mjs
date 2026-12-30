@@ -5,15 +5,26 @@
 // tunnel binary is fetched, verified, copied or packaged).
 
 import { spawnSync } from "node:child_process";
-import { chmod, copyFile, mkdir, stat } from "node:fs/promises";
+import { readdirSync, statSync } from "node:fs";
+import { chmod, copyFile, mkdir, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "src-tauri", "binaries");
 const isWindows = process.platform === "win32";
 const EXE = isWindows ? "xgrass-harness.exe" : "xgrass-harness";
+export const SIDECAR_BUILD_LOCK = join(OUT_DIR, ".sidecar-build.lock");
+export const HARNESS_SOURCE_ROOTS = [
+  join(ROOT, "Cargo.lock"),
+  join(ROOT, "crates", "xgrass-core"),
+  join(ROOT, "crates", "xgrass-host"),
+  join(ROOT, "crates", "xgrass-harness"),
+  join(ROOT, "crates", "xgrass-app"),
+  join(ROOT, "crates", "xgrass-sandbox"),
+  join(ROOT, "crates", "xgrass-relay-protocol"),
+];
 
 function hostTriple() {
   const result = spawnSync("rustc", ["-vV"], { encoding: "utf8" });
@@ -43,6 +54,52 @@ async function existingSidecar(dest) {
     if (error.code !== "ENOENT") throw error;
   });
   return Boolean(staged?.isFile() && staged.size > 0);
+}
+
+export function sidecarDestPath(target = hostTriple()) {
+  const ext = isWindows ? ".exe" : "";
+  return join(OUT_DIR, `xgrass-harness-${target}${ext}`);
+}
+
+export function sidecarBuildLockPath() {
+  return SIDECAR_BUILD_LOCK;
+}
+
+/** Newest mtime among harness crates so `--reuse-existing` does not keep a stale sidecar. */
+export function newestSourceMtimeMs(roots = HARNESS_SOURCE_ROOTS) {
+  let newest = 0;
+  const walk = (path) => {
+    let info;
+    try {
+      info = statSync(path);
+    } catch {
+      return;
+    }
+    if (info.isDirectory()) {
+      const name = basename(path);
+      if (name === "target" || name === "node_modules") return;
+      for (const child of readdirSync(path)) walk(join(path, child));
+      return;
+    }
+    if (
+      info.isFile() &&
+      (/\.(rs|toml)$/.test(path) || path.endsWith("Cargo.lock"))
+    ) {
+      newest = Math.max(newest, info.mtimeMs);
+    }
+  };
+  for (const root of roots) walk(root);
+  return newest;
+}
+
+export async function canReuseStagedSidecar(
+  dest,
+  { reuseExisting = false, sourceRoots = HARNESS_SOURCE_ROOTS } = {},
+) {
+  if (!reuseExisting) return false;
+  if (!(await existingSidecar(dest))) return false;
+  const staged = await stat(dest);
+  return staged.mtimeMs >= newestSourceMtimeMs(sourceRoots);
 }
 
 export async function stageSidecar(built, dest, profile) {
@@ -76,39 +133,44 @@ async function main() {
   const cross = target !== host;
   const ext = isWindows ? ".exe" : "";
   const dest = join(OUT_DIR, `xgrass-harness-${target}${ext}`);
-  if (args.reuseExisting && (await existingSidecar(dest))) {
+  if (await canReuseStagedSidecar(dest, { reuseExisting: args.reuseExisting })) {
     console.log(`[prepare-sidecar] reused existing ${dest}`);
     return;
   }
 
-  const cargoArgs = ["build", "-p", "xgrass-host", "--bin", "xgrass-harness"];
-  if (profile === "release") cargoArgs.push("--release");
-  else if (profile !== "debug") cargoArgs.push("--profile", profile);
-  if (cross) cargoArgs.push("--target", target);
-
-  console.log(`[prepare-sidecar] cargo ${cargoArgs.join(" ")}`);
-  const result = spawnSync("cargo", cargoArgs, {
-    cwd: ROOT,
-    stdio: "inherit",
-  });
-  if (result.status !== 0) {
-    process.exit(result.status ?? 1);
-  }
-
-  const buildDir = cross
-    ? join(ROOT, "target", target, profile)
-    : join(ROOT, "target", profile);
-  const built = join(buildDir, EXE);
   await mkdir(OUT_DIR, { recursive: true });
-  const copied = await stageSidecar(built, dest, profile);
-  if (cross) {
-    console.log(
-      `[prepare-sidecar] cross target ${target}; skipping embedded self-check (a native ${target} runner must verify it)`,
-    );
-  } else {
-    verifyEmbeddedSidecar(dest);
+  await writeFile(SIDECAR_BUILD_LOCK, String(process.pid));
+  try {
+    const cargoArgs = ["build", "-p", "xgrass-host", "--bin", "xgrass-harness"];
+    if (profile === "release") cargoArgs.push("--release");
+    else if (profile !== "debug") cargoArgs.push("--profile", profile);
+    if (cross) cargoArgs.push("--target", target);
+
+    console.log(`[prepare-sidecar] cargo ${cargoArgs.join(" ")}`);
+    const result = spawnSync("cargo", cargoArgs, {
+      cwd: ROOT,
+      stdio: "inherit",
+    });
+    if (result.status !== 0) {
+      throw new Error(`cargo failed with status ${result.status ?? 1}`);
+    }
+
+    const buildDir = cross
+      ? join(ROOT, "target", target, profile)
+      : join(ROOT, "target", profile);
+    const built = join(buildDir, EXE);
+    const copied = await stageSidecar(built, dest, profile);
+    if (cross) {
+      console.log(
+        `[prepare-sidecar] cross target ${target}; skipping embedded self-check (a native ${target} runner must verify it)`,
+      );
+    } else {
+      verifyEmbeddedSidecar(dest);
+    }
+    console.log(`[prepare-sidecar] ${copied ? "wrote" : "reused"} ${dest}`);
+  } finally {
+    await unlink(SIDECAR_BUILD_LOCK).catch(() => {});
   }
-  console.log(`[prepare-sidecar] ${copied ? "wrote" : "reused"} ${dest}`);
 }
 
 function verifyEmbeddedSidecar(binary) {

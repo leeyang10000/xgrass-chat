@@ -7536,6 +7536,13 @@ fn persist_stream_path_attachment(
             "无法将 {name} 硬链接到 uploads（源文件需与工作区在同一磁盘，失败后不会复制）：{error}"
         )
     })?;
+    tracing::info!(
+        name,
+        bytes = metadata.len(),
+        dest = %dest.display(),
+        src = %src.display(),
+        "hard-linked audio/video attachment"
+    );
     Ok((metadata.len(), media_type, dest.to_path_buf()))
 }
 

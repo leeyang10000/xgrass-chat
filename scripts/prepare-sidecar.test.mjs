@@ -4,10 +4,31 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stageSidecar } from "./prepare-sidecar.mjs";
+import { canReuseStagedSidecar, stageSidecar } from "./prepare-sidecar.mjs";
 
 const root = join(import.meta.dirname, "..");
 const read = (path) => readFileSync(join(root, path), "utf8");
+
+test("reuse-existing skips a staged sidecar older than harness sources", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "xgrass-reuse-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dest = join(dir, "sidecar.exe");
+  const source = join(dir, "chat.rs");
+  await writeFile(dest, "old-bin");
+  await utimes(dest, 1_000_000_000, 1_000_000_000);
+  await writeFile(source, "fn persist() {}");
+  await utimes(source, 1_000_000_100, 1_000_000_100);
+  assert.equal(
+    await canReuseStagedSidecar(dest, { reuseExisting: true, sourceRoots: [source] }),
+    false,
+  );
+  await utimes(dest, 1_000_000_200, 1_000_000_200);
+  assert.equal(
+    await canReuseStagedSidecar(dest, { reuseExisting: true, sourceRoots: [source] }),
+    true,
+  );
+  assert.equal(await canReuseStagedSidecar(dest, { reuseExisting: false, sourceRoots: [source] }), false);
+});
 
 test("only unchanged Windows debug sidecars skip copying", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "xgrass-stage-"));

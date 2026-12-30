@@ -5,8 +5,14 @@
 // Reuse a staged sidecar when present; rebuild in the background otherwise.
 
 import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  canReuseStagedSidecar,
+  sidecarBuildLockPath,
+  sidecarDestPath,
+} from "./prepare-sidecar.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const UI = join(ROOT, "ui");
@@ -54,13 +60,19 @@ function freeDevPort(port) {
   }
 }
 
-function main() {
+async function main() {
   freeDevPort(DEV_PORT);
 
-  const sidecar = spawnInherit(process.execPath, [
-    join(ROOT, "scripts", "prepare-sidecar.mjs"),
-    "--reuse-existing",
-  ]);
+  const dest = sidecarDestPath();
+  const reuse = await canReuseStagedSidecar(dest, { reuseExisting: true });
+  if (!reuse) {
+    console.log("[tauri-dev-frontend] sidecar stale; rebuilding xgrass-harness");
+    mkdirSync(join(ROOT, "src-tauri", "binaries"), { recursive: true });
+    writeFileSync(sidecarBuildLockPath(), String(process.pid));
+  }
+  const sidecarArgs = [join(ROOT, "scripts", "prepare-sidecar.mjs")];
+  if (reuse) sidecarArgs.push("--reuse-existing");
+  const sidecar = spawnInherit(process.execPath, sidecarArgs);
   sidecar.on("error", (error) => {
     console.error(`[prepare-sidecar] ${error.message}`);
   });
@@ -96,4 +108,7 @@ function main() {
   });
 }
 
-main();
+main().catch((error) => {
+  console.error(`[tauri-dev-frontend] ${error.message || error}`);
+  process.exit(1);
+});
