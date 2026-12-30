@@ -361,7 +361,7 @@ internal fun GeneralPage(container: AppContainer, session: SessionInfo?, onBack:
                 XCardRowDivider(14.dp)
                 SectionSwitchRow(
                     "允许无限思考",
-                    "放开思考时长上限，由模型自行安排超长推理；明显的重复循环仍会中断。",
+                    "放开思考时长上限，由模型自行安排超长推理；不会因过长而中断本轮另开一轮。明显的重复循环仍会中断。",
                     raw.bool("allowUnlimitedThinking", true),
                     enabled = !state.busy,
                 ) { next ->

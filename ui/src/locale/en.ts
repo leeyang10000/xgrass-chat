@@ -286,7 +286,7 @@ export const en: Record<LocaleKey, string> = {
   "settings.codeBlockCollapsed.expanded": "Expanded",
   "settings.allowUnlimitedThinking.title": "Allow unlimited thinking",
   "settings.allowUnlimitedThinking.description":
-    "Let the model take as long as it needs on a thought. Obvious repetition loops are still stopped.",
+    "Let the model take as long as it needs on a thought. A long think is not cut off to start a shorter round. Obvious repetition loops are still stopped.",
   "agent.autostart": "Launch at login",
   "agent.autostartHint": "Open Xgrass Chat automatically after you sign in.",
   "settings.screenshot": "Screenshot shortcut",

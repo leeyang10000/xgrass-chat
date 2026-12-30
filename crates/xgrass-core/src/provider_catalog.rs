@@ -129,9 +129,33 @@ pub fn model_max_tokens(provider_id: &str, model_id: &str) -> Option<u64> {
     model(provider_id, model_id).and_then(|entry| entry.max_tokens)
 }
 
+/// Output cap for a chat request: catalog `maxTokens` when present, otherwise
+/// a window-based default, never larger than the context window.
+///
+/// Unlisted models: ~262K context → [`DEFAULT_MAX_TOKENS`] (131,072); ~1M
+/// context → [`DEFAULT_MAX_TOKENS_1M`] (256K).
+pub fn effective_max_tokens(provider_id: &str, model_id: &str, window: u64) -> u64 {
+    model_max_tokens(provider_id, model_id)
+        .unwrap_or_else(|| unlisted_max_tokens(window))
+        .min(window)
+        .max(1)
+}
+
+fn unlisted_max_tokens(window: u64) -> u64 {
+    if window >= 1_000_000 {
+        DEFAULT_MAX_TOKENS_1M
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+}
+
 /// The model window assumed when neither the user nor any probe knows one.
 /// Aligns with the common Strata / Qwen engine window instead of the old 128K.
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 262_144;
+/// Output cap for unlisted models whose context is below 1M (262K-class).
+pub const DEFAULT_MAX_TOKENS: u64 = 131_072;
+/// Output cap for unlisted models whose context is 1M or larger (256K).
+pub const DEFAULT_MAX_TOKENS_1M: u64 = 262_144;
 /// The global slider's default, in K tokens. 262K keeps the 262,144 default
 /// visible without requiring a user edit.
 pub const DEFAULT_CONTEXT_SIZE_K: u32 = 262;
@@ -312,6 +336,30 @@ mod tests {
             effective_context_window(Some(262_144), None, "custom", "m", 1024),
             262_144
         );
+    }
+
+    #[test]
+    fn unlisted_max_tokens_follow_the_context_window() {
+        assert_eq!(effective_max_tokens("custom", "m", 64_000), 64_000);
+        assert_eq!(
+            effective_max_tokens("custom", "m", 262_144),
+            DEFAULT_MAX_TOKENS
+        );
+        assert_eq!(
+            effective_max_tokens("custom", "m", 1_000_000),
+            DEFAULT_MAX_TOKENS_1M
+        );
+        assert_eq!(
+            effective_max_tokens("deepseek", "deepseek-flash", 64_000),
+            64_000
+        );
+        let flash = model("deepseek", "deepseek-flash").expect("catalog");
+        if let Some(listed) = flash.max_tokens {
+            assert_eq!(
+                effective_max_tokens("deepseek", "deepseek-flash", listed + 1_000),
+                listed
+            );
+        }
     }
 
     #[test]

@@ -157,7 +157,8 @@ impl GuardSettings {
     }
 
     /// Lift the local token/time budget so the model can think as long as it
-    /// needs. Repetition detection is left unchanged.
+    /// needs. A long thought is not cancelled to start a shorter round.
+    /// Repetition detection is left unchanged.
     pub fn apply_unlimited_thinking(&mut self, allow: bool) {
         if allow {
             self.guard = GuardMode::Off;
@@ -817,18 +818,21 @@ pub fn decide_request(
         .map(|calibrator| calibrator.snapshot(&key))
         .unwrap_or_else(PolicySnapshot::cold_start);
     let open_sampled = decide_open(stage, snapshot.state_for(stage), recovery, settings, overrides);
-    let budget = if open_sampled {
-        None
-    } else {
+    // Unlimited thinking turns the fuse off (`guard = Off`). Do not still
+    // arm a token/time deadline that would cancel a long thought.
+    let cap_budget = settings.guard == GuardMode::On && !open_sampled;
+    let budget = if cap_budget {
         overrides.budget.or_else(|| snapshot.budget_for(stage))
-    };
-    let time_limit = if open_sampled {
-        None
     } else {
+        None
+    };
+    let time_limit = if cap_budget {
         overrides.time_limit.or(match stage {
             RequestStage::FirstCall => Some(FIRST_CALL_TIME_LIMIT),
             RequestStage::FollowUp => Some(FOLLOW_UP_TIME_LIMIT),
         })
+    } else {
+        None
     };
     RequestDecision {
         live: Some(LiveGuard {
@@ -1095,6 +1099,46 @@ mod tests {
             }
         }
         assert_eq!(hit, Some(InterruptKind::Repetition));
+    }
+
+    #[test]
+    fn unlimited_thinking_does_not_arm_a_deadline() {
+        let route = ProviderRoute {
+            id: "deepseek".into(),
+            ..Default::default()
+        };
+        let profile = ModelProfile {
+            id: "deepseek-v4-flash".into(),
+            ..Default::default()
+        };
+        let mut settings = GuardSettings {
+            guard: GuardMode::On,
+            repeat: GuardMode::On,
+            adaptive: GuardMode::Off,
+            sample_percent: 0,
+        };
+        settings.apply_unlimited_thinking(true);
+        let decision = decide_request(
+            &route,
+            &profile,
+            &[human("hi")],
+            false,
+            Some("high"),
+            "lead",
+            None,
+            &settings,
+            &GuardOverrides {
+                budget: Some(8),
+                time_limit: Some(Duration::from_secs(1)),
+                sample_open: Some(false),
+                force_apply: true,
+            },
+        );
+        let live = decision.live.expect("repeat detector still lives");
+        assert_eq!(live.budget, None);
+        assert_eq!(live.time_limit, None);
+        assert_eq!(live.deadline(), None);
+        assert_eq!(live.settings.repeat, GuardMode::On);
     }
 
     #[test]

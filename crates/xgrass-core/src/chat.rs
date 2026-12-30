@@ -5554,8 +5554,6 @@ fn route_for(config: &Config) -> Result<ProviderRoute, String> {
 fn profile_for(config: &Config, reasoning: &reasoning::ResolvedReasoning) -> ModelProfile {
     let api = crate::provider_catalog::model_api(&config.provider, &config.model)
         .unwrap_or("openai-completions");
-    let max_tokens =
-        crate::provider_catalog::model_max_tokens(&config.provider, &config.model).unwrap_or(8_192);
     let window = crate::provider_catalog::effective_context_window(
         config.context_window,
         config.detected_context_window,
@@ -5563,10 +5561,12 @@ fn profile_for(config: &Config, reasoning: &reasoning::ResolvedReasoning) -> Mod
         &config.model,
         config.context_size_k,
     );
+    let max_tokens =
+        crate::provider_catalog::effective_max_tokens(&config.provider, &config.model, window);
     ModelProfile {
         id: config.model.clone(),
         context_window: Some(window),
-        max_tokens: Some(max_tokens.min(window)),
+        max_tokens: Some(max_tokens),
         supports_images: model_supports_images(&config.provider, &config.model, api),
         supports_reasoning: reasoning.has_reasoning(),
     }
@@ -7771,19 +7771,43 @@ mod tests {
         config.context_size_k = 64;
         let profile = profile_for(&config, &reasoning);
         assert_eq!(profile.context_window, Some(64_000));
-        assert_eq!(profile.max_tokens, Some(8_192));
+        assert_eq!(profile.max_tokens, Some(64_000));
 
         config.context_size_k = 262;
         let profile = profile_for(&config, &reasoning);
         assert_eq!(profile.context_window, Some(262_000));
+        assert_eq!(
+            profile.max_tokens,
+            Some(crate::provider_catalog::DEFAULT_MAX_TOKENS)
+        );
 
         config.context_size_k = 1024;
         let profile = profile_for(&config, &reasoning);
         assert_eq!(profile.context_window, Some(262_144));
+        assert_eq!(
+            profile.max_tokens,
+            Some(crate::provider_catalog::DEFAULT_MAX_TOKENS)
+        );
 
         config.context_size_k = 8;
         let profile = profile_for(&config, &reasoning);
         assert_eq!(profile.context_window, Some(8_000));
+        assert_eq!(profile.max_tokens, Some(8_000));
+    }
+
+    #[test]
+    fn an_unknown_1m_model_uses_a_256k_output_cap() {
+        let mut config = test_config(std::env::temp_dir());
+        config.provider = "custom-unknown".into();
+        config.model = "typed-model".into();
+        config.context_window = Some(1_000_000);
+        config.context_size_k = 1024;
+        let profile = profile_for(&config, &resolve_config_reasoning(&config));
+        assert_eq!(profile.context_window, Some(1_000_000));
+        assert_eq!(
+            profile.max_tokens,
+            Some(crate::provider_catalog::DEFAULT_MAX_TOKENS_1M)
+        );
     }
 
     #[test]

@@ -541,8 +541,10 @@ impl AgentLoop {
         self.guard_overrides = overrides;
     }
 
-    /// Lift the local thinking token/time budget. Repetition detection stays
-    /// on unless the env switch turns it off.
+    /// Lift the local thinking token/time budget and skip length-based
+    /// "be brief" replacement rounds. Hitting the model output cap still
+    /// truncates. Repetition detection stays on unless the env switch
+    /// turns it off.
     pub fn set_allow_unlimited_thinking(&mut self, allow: bool) {
         self.allow_unlimited_thinking = allow;
     }
@@ -834,6 +836,12 @@ impl AgentLoop {
                     reason = TurnEndReason::MaxTokens;
                 }
                 Ok(StepResult::EmptyMaxTokens) => {
+                    if self.allow_unlimited_thinking {
+                        // The output cap is a hard stop: keep the truncated
+                        // thought and do not open another round.
+                        reason = TurnEndReason::MaxTokens;
+                        break;
+                    }
                     match self.recover_no_progress(
                         &mut progress_recovery_used,
                         ProgressReminder::EmptyMaxTokens { empty_steps: 1 },
@@ -1814,7 +1822,13 @@ impl AgentLoop {
                         observation.phase,
                         StreamPhase::Reasoning | StreamPhase::ToolArguments
                     );
-                    if thinking_phase {
+                    // Unlimited thinking keeps the current reasoning request
+                    // going: no "be brief" replacement round, and the same
+                    // transport retry budget as a cut before the first token.
+                    let converge_cut = thinking_phase
+                        && !(self.allow_unlimited_thinking
+                            && observation.phase == StreamPhase::Reasoning);
+                    if converge_cut {
                         thinking_breaks += 1;
                         if thinking_breaks >= 2 {
                             let message = format!(
@@ -1838,7 +1852,7 @@ impl AgentLoop {
                         "turn {turn} step {step}: transport failure, retry {transport_retries}/{TRANSPORT_RETRIES} in {delay:?} (phase {}): {error}",
                         observation.phase.as_str()
                     );
-                    let (attempt, max_attempts) = if thinking_phase {
+                    let (attempt, max_attempts) = if converge_cut {
                         (thinking_breaks as usize, 1)
                     } else {
                         (transport_retries, TRANSPORT_RETRIES)
@@ -1851,7 +1865,7 @@ impl AgentLoop {
                         phase: observation.phase,
                         reason: error.failure.message.clone(),
                     });
-                    if thinking_phase {
+                    if converge_cut {
                         pending_reminder = Some(stream_convergence_reminder(observation.phase));
                     }
                     tokio::select! {
@@ -3628,6 +3642,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unlimited_thinking_replays_a_reasoning_cut_without_a_brief_round() {
+        let failure = || LlmError::code(codes::TRANSPORT, "error decoding response body");
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_then_error("first thought", failure()),
+            reasoning_then_error("second thought", failure()),
+            text_response("kept going")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("unlimited-thinking-cut", adapter.clone());
+        agent.set_allow_unlimited_thinking(true);
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|messages| {
+            messages
+                .iter()
+                .all(|message| message.source().kind != STREAM_CONVERGENCE_SOURCE)
+        }));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "completed");
+        assert_eq!(
+            agent.session().derive_messages().last().unwrap().text(""),
+            "kept going"
+        );
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                attempt: 1,
+                max_attempts: TRANSPORT_RETRIES,
+                phase: StreamPhase::Reasoning,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                attempt: 2,
+                max_attempts: TRANSPORT_RETRIES,
+                phase: StreamPhase::Reasoning,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
     async fn before_first_token_transport_failure_replays_without_a_reminder() {
         let failure = || LlmError::code(codes::TRANSPORT, "error decoding response body");
         let adapter = Arc::new(RecordingAdapter::new(vec![
@@ -3742,6 +3813,46 @@ mod tests {
         assert_eq!(
             agent.session().derive_messages().last().unwrap().text(""),
             "done"
+        );
+    }
+
+    #[tokio::test]
+    async fn unlimited_thinking_truncates_at_empty_max_tokens() {
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            empty_max_tokens_response("thinking one"),
+            text_response("must not be requested")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, _events) =
+            setup_adapter("unlimited-empty-max-tokens", adapter.clone());
+        agent.set_allow_unlimited_thinking(true);
+        agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+
+        let requests = adapter.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].iter().all(|message| {
+            message.source().kind != MAX_TOKENS_CONTINUATION_SOURCE
+        }));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .expect("turn/end");
+        assert_eq!(end.data["reason"]["kind"], "max-tokens");
+        assert_eq!(
+            agent
+                .session()
+                .events()
+                .iter()
+                .filter(|event| event.kind == "step/start")
+                .count(),
+            1
         );
     }
 

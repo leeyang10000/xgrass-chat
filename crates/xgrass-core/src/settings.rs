@@ -927,9 +927,8 @@ impl Settings {
             model_id,
             context_size_k,
         );
-        let max_tokens = crate::provider_catalog::model_max_tokens(provider_id, model_id)
-            .unwrap_or(8_192)
-            .min(window);
+        let max_tokens =
+            crate::provider_catalog::effective_max_tokens(provider_id, model_id, window);
         Some((
             ProviderRoute {
                 id: provider.id.clone(),
