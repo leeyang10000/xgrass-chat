@@ -13,15 +13,11 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDown,
   LayoutGrid,
-  Maximize2,
-  Minimize2,
-  Minus,
   PanelLeft,
   PanelLeftClose,
   PanelRight,
   PanelRightClose,
   Settings,
-  X,
 } from "lucide-react";
 import { transport } from "./transport";
 import * as desktop from "./desktopBridge";
@@ -3292,6 +3288,40 @@ export default function App() {
   );
 }
 
+/** Caption glyphs share one 10×10 box so min / max / close sit on the same optical center. */
+function WindowCaptionIcon({
+  name,
+}: {
+  name: "minimize" | "maximize" | "restore" | "close";
+}) {
+  return (
+    <svg
+      viewBox="0 0 10 10"
+      width="10"
+      height="10"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.25"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {name === "minimize" ? (
+        <path d="M1.75 5h6.5" />
+      ) : name === "maximize" ? (
+        <rect x="1.75" y="1.75" width="6.5" height="6.5" rx="0.5" />
+      ) : name === "restore" ? (
+        <>
+          <path d="M3.5 1.75h4.75v4.75" />
+          <rect x="1.75" y="3.5" width="4.75" height="4.75" rx="0.4" />
+        </>
+      ) : (
+        <path d="M2.2 2.2l5.6 5.6M7.8 2.2l-5.6 5.6" />
+      )}
+    </svg>
+  );
+}
+
 function WindowControls() {
   const { t } = useLocale();
   const [maximized, setMaximized] = useState(false);
@@ -3370,7 +3400,7 @@ function WindowControls() {
         title={t("window.minimize")}
         onClick={() => void win.minimize()}
       >
-        <Minus size={14} strokeWidth={1.5} aria-hidden="true" />
+        <WindowCaptionIcon name="minimize" />
       </button>
       <button
         type="button"
@@ -3379,11 +3409,7 @@ function WindowControls() {
         title={maximized ? t("window.restore") : t("window.maximize")}
         onClick={() => void win.toggleMaximize()}
       >
-        {maximized ? (
-          <Minimize2 size={13} strokeWidth={1.5} aria-hidden="true" />
-        ) : (
-          <Maximize2 size={13} strokeWidth={1.5} aria-hidden="true" />
-        )}
+        <WindowCaptionIcon name={maximized ? "restore" : "maximize"} />
       </button>
       <button
         type="button"
@@ -3392,7 +3418,7 @@ function WindowControls() {
         title={t("window.close")}
         onClick={() => void win.close()}
       >
-        <X size={15} strokeWidth={1.5} aria-hidden="true" />
+        <WindowCaptionIcon name="close" />
       </button>
     </div>
   );

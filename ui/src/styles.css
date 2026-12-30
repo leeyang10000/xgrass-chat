@@ -550,6 +550,13 @@ html.tauri .app {
   transition: background-color 150ms ease, color 150ms ease;
 }
 
+.window-btn svg {
+  display: block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+}
+
 .window-btn:hover {
   background: var(--hover);
   color: var(--text);
