@@ -439,10 +439,12 @@ export interface AppearanceInput {
   appSplitRatio?: number;
 }
 
-/** A picked file travelling to the backend (bytes as base64). */
+/** A picked file travelling to the backend (bytes as base64, or a local video path). */
 export interface AttachmentInput {
   name: string;
   data: string;
+  /** Node-local absolute path. Desktop audio/video drops copy this instead of sending bytes. */
+  path?: string;
 }
 
 /** A workspace path referenced from the composer with `@`. */

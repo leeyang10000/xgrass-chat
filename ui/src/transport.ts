@@ -70,6 +70,8 @@ import {
   getAttachmentUrl,
   legacyAttachmentUrl,
 } from "./attachments.ts";
+import { osFilePath } from "./lib/localAttachment.ts";
+import { isStreamMediaFile } from "./preview.ts";
 import {
   assignTabBlob,
   blobForTab,
@@ -164,10 +166,16 @@ export function base64ToBytes(data: string): Uint8Array {
 /** Read picked files into the JSON-safe payload both shells accept. */
 export async function toAttachmentInputs(files: File[]): Promise<AttachmentInput[]> {
   return Promise.all(
-    files.map(async (file) => ({
-      name: file.name,
-      data: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
-    })),
+    files.map(async (file) => {
+      const path = osFilePath(file);
+      if (path && isStreamMediaFile(file)) {
+        return { name: file.name, data: "", path };
+      }
+      return {
+        name: file.name,
+        data: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
+      };
+    }),
   );
 }
 
@@ -883,6 +891,12 @@ export const transport = {
   async readLocalFile(path: string): Promise<{ name: string; data: string }> {
     if (!isTauri) throw new Error("Local file reads require the desktop app");
     return desktop.readLocalFile(path);
+  },
+
+  /** Size and name of an OS-dropped path without reading the bytes. */
+  async statLocalFile(path: string): Promise<{ name: string; size: number }> {
+    if (!isTauri) throw new Error("Local file reads require the desktop app");
+    return desktop.statLocalFile(path);
   },
 
   /**

@@ -30,7 +30,7 @@ import {
   type BuiltinSlashCommand,
 } from "../skills";
 import { mentionQuery, stripMentionQuery } from "../mentions";
-import { isImageFile, mimeForExtension } from "../preview";
+import { isImageFile, isStreamMediaFile, isStreamMediaName, mimeForExtension } from "../preview";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
@@ -54,11 +54,23 @@ import {
 } from "../lib/fileDrop";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
+import {
+  fileFromLocalPath,
+  localFileSize,
+  markLocalFile,
+  osFilePath,
+} from "../lib/localAttachment";
 import { transport } from "../transport";
 import type { Translator } from "../locale/translate";
 
 /** Read one OS-dropped path through the Tauri shell into a web File. */
 async function fileFromPath(path: string): Promise<File> {
+  const name = droppedFileName(path);
+  if (isStreamMediaName(name)) {
+    const stat = await transport.statLocalFile(path);
+    const mime = mimeForExtension(stat.name || name) || "application/octet-stream";
+    return fileFromLocalPath(path, stat.name || name, stat.size, mime);
+  }
   const payload = await transport.readLocalFile(path);
   const binary = atob(payload.data);
   const bytes = new Uint8Array(binary.length);
@@ -635,8 +647,13 @@ export function Composer({
     if (list.length === 0) return;
     const next = [...files];
     for (const file of list) {
+      const path = osFilePath(file);
+      if (isStreamMediaFile(file) && path) {
+        markLocalFile(file, path, file.size || localFileSize(file));
+      }
+      const size = localFileSize(file);
       // The same file picked twice should only appear once.
-      if (!next.some((value) => value.name === file.name && value.size === file.size)) {
+      if (!next.some((value) => value.name === file.name && localFileSize(value) === size)) {
         next.push(file);
       }
     }
@@ -647,7 +664,8 @@ export function Composer({
   const removeFile = (target: File) => {
     onFilesChange(
       files.filter(
-        (file) => !(file.name === target.name && file.size === target.size),
+        (file) =>
+          !(file.name === target.name && localFileSize(file) === localFileSize(target)),
       ),
     );
     requestAnimationFrame(() => textarea.current?.focus({ preventScroll: true }));

@@ -335,7 +335,8 @@ export function FilePreview({
     setViewModeName(name);
     setViewMode("preview");
   }
-  const usesHls = kind === "video" && Boolean(path) && !file && !src;
+  const usesHls =
+    (kind === "video" || kind === "audio") && Boolean(path) && !file && !src;
   const media = useMediaSource({
     active: (kind === "image" || kind === "audio" || kind === "video") && !usesHls,
     file,
@@ -479,6 +480,9 @@ export function FilePreview({
       return <TextPreview name={name} bytes={bytes} viewMode={viewMode} />;
     }
     if (kind === "audio") {
+      if (usesHls && path) {
+        return <HlsVideo path={path} name={name} kind="audio" />;
+      }
       return media.src ? (
         <audio
           className="attachment-preview-media"
@@ -493,7 +497,7 @@ export function FilePreview({
     }
     if (kind === "video") {
       if (usesHls && path) {
-        return <HlsVideo path={path} name={name} />;
+        return <HlsVideo path={path} name={name} kind="video" />;
       }
       return media.src ? (
         <video

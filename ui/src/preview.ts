@@ -134,6 +134,32 @@ export function isImageFile(file: File): boolean {
   return file.type.startsWith("image/") || IMAGE_EXTENSIONS.has(extensionOf(file.name));
 }
 
+export function isVideoName(name: string, mime = ""): boolean {
+  return previewKind(name, mime) === "video";
+}
+
+export function isVideoFile(file: File): boolean {
+  return isVideoName(file.name, file.type);
+}
+
+export function isAudioName(name: string, mime = ""): boolean {
+  return previewKind(name, mime) === "audio";
+}
+
+export function isAudioFile(file: File): boolean {
+  return isAudioName(file.name, file.type);
+}
+
+/** Desktop path-copy + HLS preview: audio and video skip the 50 MiB blob cap. */
+export function isStreamMediaName(name: string, mime = ""): boolean {
+  const kind = previewKind(name, mime);
+  return kind === "video" || kind === "audio";
+}
+
+export function isStreamMediaFile(file: File): boolean {
+  return isStreamMediaName(file.name, file.type);
+}
+
 /** Resolve the preview renderer from the extension, falling back to MIME. */
 export function previewKind(name: string, mime = ""): PreviewKind {
   const extension = extensionOf(name);

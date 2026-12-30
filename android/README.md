@@ -131,7 +131,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 统一 `PreviewSource`（本地 `content://`、当前节点受控路径、内嵌文本、外部 HTTPS 图片）与全屏 `FilePreviewScreen`，覆盖待发送附件、历史附件、助手交付文件、计划与审核卡、任务详情/报告文件。
 
 - **图片**：PNG/JPEG/GIF/WebP/BMP/SVG/AVIF/ICO；ImageDecoder 按需降采样（低内存设备更低）、EXIF 方向、GIF/WebP 动图、双指缩放/平移/双击/复位；SVG 用 AndroidSVG 本地渲染，不执行脚本、不加载外部资源。
-- **音视频**：节点视频走 Media3 `HlsMediaSource`（`GET /api/attachment/hls` 播放列表与 TS 分片）；音频仍用 `ProgressiveMediaSource` + `Range/206`。OkHttp 仅向当前节点 origin 附加 Bearer（及中继票据），拒绝重定向；音频不显示画面区；播放/暂停/进度/时长/全屏；不支持编码明确提示；退出或切节点释放播放器。
+- **音视频**：节点音视频都走 Media3 `HlsMediaSource`（`GET /api/attachment/hls` 播放列表与 TS 分片）；本地待发附件仍用 `ProgressiveMediaSource`。OkHttp 仅向当前节点 origin 附加 Bearer（及中继票据），拒绝重定向；音频不显示画面区；播放/暂停/进度/时长/全屏；不支持编码明确提示；退出或切节点释放播放器。
 - **PDF**：`PdfRenderer` 连续滚动、页码跳转、缩放、缩略图与目录导航/无目录提示；前 300 页按需渲染，正文单页 ≤16MP、缩略图 ≤2MP，低内存设备更低；加密/损坏/空文档分别提示；目录由 PDFBox-Android 读取。
 - **Word `.docx`**：本地安全 OOXML 解析（标题层级、段落、列表、表格、内嵌图片；流式 LazyColumn）。
 - **Excel `.xlsx`**：本地解析（多工作表切换、行列号、双向滚动、共享字符串、数值/日期格式、公式缓存值；每表最多 200 行 × 80 列并提示截断；不执行公式/外部连接）。

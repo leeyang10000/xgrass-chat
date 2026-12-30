@@ -660,7 +660,7 @@ export const en: Record<LocaleKey, string> = {
   "attachment.empty": "This file is empty",
   "attachment.tooLarge": "This file is larger than {size}",
   "attachment.noSource": "No preview source is available",
-  "attachment.hlsFailed": "Could not stream this video over HLS",
+  "attachment.hlsFailed": "Could not stream this file over HLS",
   "attachment.page": "Page {page}",
   "attachment.pdfCapped": "Showing the first {shown} of {total} pages",
   "attachment.pdfThumbs": "Thumbnails",

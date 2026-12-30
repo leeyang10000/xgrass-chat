@@ -43,6 +43,13 @@ export async function readLocalFile(
   return invoke("chat_read_file", { path });
 }
 
+export async function statLocalFile(
+  path: string,
+): Promise<{ name: string; size: number }> {
+  requireTauri();
+  return invoke("chat_stat_file", { path });
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   requireTauri();
   await invoke("chat_open_url", { url });

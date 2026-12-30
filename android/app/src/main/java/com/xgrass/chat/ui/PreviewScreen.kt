@@ -527,7 +527,7 @@ private fun MediaPreview(
     }
     LaunchedEffect(player, stream) {
         runCatching {
-            val isHls = isVideo && request.source is PreviewSource.NodeFile
+            val isHls = (isVideo || prepared.kind == "audio") && request.source is PreviewSource.NodeFile
             val itemBuilder = MediaItem.Builder().setUri(stream.url)
             if (isHls) {
                 itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)

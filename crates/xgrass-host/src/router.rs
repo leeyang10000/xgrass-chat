@@ -1831,8 +1831,8 @@ async fn attachment_archive(
     }
 }
 
-fn attachment_is_video(path: &std::path::Path) -> bool {
-    attachment_mime(path).is_some_and(|mime| mime.starts_with("video/"))
+fn attachment_is_hls_media(path: &std::path::Path) -> bool {
+    attachment_mime(path).is_some_and(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
 }
 
 fn hls_error_response(error: crate::hls::HlsError) -> Response {
@@ -1858,11 +1858,11 @@ async fn attachment_hls_playlist(
     let Ok(path) = state.service.attachment_path(&query.path) else {
         return not_found();
     };
-    if !attachment_is_video(&path) {
+    if !attachment_is_hls_media(&path) {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media",
-            "HLS preview is only available for video attachments",
+            "HLS preview is only available for audio and video attachments",
         );
     }
     match tokio::fs::metadata(&path).await {
@@ -1935,11 +1935,11 @@ async fn attachment_hls_segment(
     let Ok(path) = state.service.attachment_path(&query.path) else {
         return not_found();
     };
-    if !attachment_is_video(&path) {
+    if !attachment_is_hls_media(&path) {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media",
-            "HLS preview is only available for video attachments",
+            "HLS preview is only available for audio and video attachments",
         );
     }
     let Some(job) = state.hls.job_for(&path) else {

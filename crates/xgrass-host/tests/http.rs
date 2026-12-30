@@ -886,7 +886,7 @@ async fn attachment_archive_lists_zip_and_maps_unsupported_invalid_and_boundarie
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attachment_hls_rejects_non_video_and_unknown_files() {
+async fn attachment_hls_rejects_non_media_and_unknown_files() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().to_path_buf();
     let manage_token = "manage_hls_token_0123456789abcdef0123456789ab";

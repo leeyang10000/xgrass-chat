@@ -412,7 +412,7 @@ struct MediaPlayerView: View {
                     .font(.system(size: 34)).foregroundStyle(c.tertiary)
                 Text("无法建立受控媒体流").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
             }
-            Text("视频通过节点 HLS 流式播放，音频走 Range/206；仅向已验证节点附带凭据，不写入缓存。")
+            Text("音视频通过节点 HLS 流式播放；仅向已验证节点附带凭据，不写入缓存。")
                 .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary).multilineTextAlignment(.center).padding(.horizontal, 20)
         }
         .padding(.top, 12)

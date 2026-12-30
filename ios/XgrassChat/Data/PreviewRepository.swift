@@ -211,7 +211,8 @@ final class PreviewRepository: ObservableObject {
         guard let session = nodeManager.current else { return nil }
         switch source {
         case .nodeFile(let path, let name, let mime):
-            let hls = PreviewKindClassifier.previewKind(name, mime: mime) == "video"
+            let kind = PreviewKindClassifier.previewKind(name, mime: mime)
+            let hls = kind == "video" || kind == "audio"
             guard let url = session.api.mediaURL(path: path, hls: hls) else { return nil }
             var headers: [String: String] = ["Accept": "*/*"]
             if let token = session.token as String?, !token.isEmpty {

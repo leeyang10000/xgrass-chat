@@ -125,15 +125,16 @@ class PreviewRepository private constructor(
     }
 
     /**
-     * Streaming media source for node audio/video. Video uses HLS (`/api/attachment/hls`);
-     * audio stays on Range/206. Bearer is attached only to the exact node origin.
+     * Streaming media source for node audio/video. Both use HLS
+     * (`GET /api/attachment/hls`). Bearer is attached only to the exact node origin.
      */
     fun mediaStream(source: PreviewSource): MediaStreamInfo? {
         return when (source) {
             is PreviewSource.NodeFile -> {
                 val session = nodeManager.current() ?: return null
                 val mime = source.mime.ifBlank { PreviewKindClassifier.mimeForExtension(source.displayName) }
-                val hls = PreviewKindClassifier.previewKind(source.displayName, source.mime) == "video"
+                val kind = PreviewKindClassifier.previewKind(source.displayName, source.mime)
+                val hls = kind == "video" || kind == "audio"
                 MediaStreamInfo(
                     url = session.origin.trimEnd('/') + session.api.mediaUrl(source.path, hls = hls),
                     dataSourceFactory = OkHttpDataSource.Factory(session.api.client()),

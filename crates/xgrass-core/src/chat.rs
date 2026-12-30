@@ -80,12 +80,17 @@ use xgrass_app::{
 };
 
 /// A file the user selected in the composer. Bytes travel as base64 so the
-/// same payload works over Axum JSON and Tauri IPC.
+/// same payload works over Axum JSON and Tauri IPC. Desktop video drops send
+/// `path` instead so a multi-gigabyte file is copied on disk, not through JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentInput {
     pub name: String,
+    #[serde(default)]
     pub data: String,
+    /// Absolute path on the node machine. Used for video when `data` is empty.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// One full user message in a batched task-popup interjection.
@@ -7255,56 +7260,9 @@ fn build_user_message(
             .map_err(|e| format!("create uploads dir {}: {e}", uploads.display()))?;
         let mut listing = String::new();
         for attachment in attachments {
-            let name = safe_file_name(&attachment.name);
-            let data = attachment.data.trim();
-            let bytes = BASE64
-                .decode(data)
-                .map_err(|e| format!("decode attachment {name}: {e}"))?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let path = uploads.join(format!("{}-{name}", &id[..8]));
-            std::fs::write(&path, &bytes)
-                .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
-            listing.push_str(&format!("\n- {name} -> {}", path.display()));
-            // Persist the original display name next to the upload path: the
-            // path carries a short UUID prefix, and history should still show
-            // the file the user picked.
-            let mut extra = BTreeMap::new();
-            extra.insert("name".to_string(), Value::String(name.clone()));
-            let stored_path = path.to_string_lossy().into_owned();
-            // `tool` (the default) reaches the model as a path-only File block:
-            // images are fetched with `read_image`, documents with `read`.
-            // `direct` inlines PNG/JPEG/GIF/WebP bytes; the file still lands on
-            // disk so the transcript chip keeps its path. Honor the setting
-            // even when the catalog marks the model text-only — that flag only
-            // controls CUA / `imageRead=direct` fallbacks that would otherwise
-            // silently drop pixels.
-            let media_type = sniff_image(&bytes)
-                .map(|(mime, _)| mime)
-                .or_else(|| attachment_mime(&name))
-                .unwrap_or("application/octet-stream");
-            let inline = image_read == "direct"
-                && matches!(
-                    media_type,
-                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                );
-            let attachment = AttachmentRef {
-                id: uuid::Uuid::new_v4().to_string(),
-                media_type: Some(media_type.to_string()),
-                bytes: Some(bytes.len() as u64),
-                path: Some(stored_path),
-                width: None,
-                height: None,
-                data: inline.then(|| data.to_string()),
-                extra,
-            };
-            blocks.push(if inline {
-                ContentBlock::Image {
-                    attachment,
-                    offloaded: None,
-                }
-            } else {
-                ContentBlock::File { attachment }
-            });
+            let (block, line) = persist_user_attachment(&uploads, attachment, image_read)?;
+            listing.push_str(&line);
+            blocks.push(block);
         }
         parts.push(format!("[attachments]{listing}"));
     }
@@ -7445,6 +7403,97 @@ fn safe_file_name(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Write one composer attachment into `uploads/` and return the transcript
+/// block plus the `[attachments]` listing line.
+fn persist_user_attachment(
+    uploads: &Path,
+    attachment: &AttachmentInput,
+    image_read: &str,
+) -> Result<(ContentBlock, String), String> {
+    let name = safe_file_name(&attachment.name);
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = uploads.join(format!("{}-{name}", &id[..8]));
+    let data = attachment.data.trim();
+    let (byte_len, media_type, inline_data) = if !data.is_empty() {
+        let bytes = BASE64
+            .decode(data)
+            .map_err(|e| format!("decode attachment {name}: {e}"))?;
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("write attachment {}: {e}", path.display()))?;
+        let media_type = sniff_image(&bytes)
+            .map(|(mime, _)| mime)
+            .or_else(|| attachment_mime(&name))
+            .unwrap_or("application/octet-stream");
+        let inline = image_read == "direct"
+            && matches!(
+                media_type,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            );
+        (bytes.len() as u64, media_type, inline.then(|| data.to_string()))
+    } else {
+        copy_stream_path_attachment(attachment.path.as_deref(), &name, &path)?
+    };
+    listing_block(name, path, byte_len, media_type, inline_data)
+}
+
+fn listing_block(
+    name: String,
+    path: PathBuf,
+    byte_len: u64,
+    media_type: &'static str,
+    inline_data: Option<String>,
+) -> Result<(ContentBlock, String), String> {
+    let listing = format!("\n- {name} -> {}", path.display());
+    let mut extra = BTreeMap::new();
+    extra.insert("name".to_string(), Value::String(name));
+    let stored_path = path.to_string_lossy().into_owned();
+    let attachment = AttachmentRef {
+        id: uuid::Uuid::new_v4().to_string(),
+        media_type: Some(media_type.to_string()),
+        bytes: Some(byte_len),
+        path: Some(stored_path),
+        width: None,
+        height: None,
+        data: inline_data,
+        extra,
+    };
+    let block = if attachment.data.is_some() {
+        ContentBlock::Image {
+            attachment,
+            offloaded: None,
+        }
+    } else {
+        ContentBlock::File { attachment }
+    };
+    Ok((block, listing))
+}
+
+/// Desktop audio/video drops send a local path instead of base64. The source
+/// must itself look like media so `{ name: clip.mp4, path: /etc/passwd }` is rejected.
+fn copy_stream_path_attachment(
+    source: Option<&str>,
+    name: &str,
+    dest: &Path,
+) -> Result<(u64, &'static str, Option<String>), String> {
+    let raw = source.map(str::trim).filter(|value| !value.is_empty()).ok_or_else(|| {
+        format!("attachment {name} is empty")
+    })?;
+    let src = PathBuf::from(raw);
+    let metadata = std::fs::metadata(&src).map_err(|e| format!("read attachment {name}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("attachment {name} is not a file"));
+    }
+    let src_label = src
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(name);
+    let media_type = attachment_mime(src_label)
+        .filter(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
+        .ok_or_else(|| "path attachments are only allowed for audio and video".to_string())?;
+    std::fs::copy(&src, dest).map_err(|e| format!("copy attachment {name}: {e}"))?;
+    Ok((metadata.len(), media_type, None))
 }
 
 /// Media type persisted with an attachment [`ContentBlock::File`].
@@ -8089,10 +8138,12 @@ mod tests {
                 AttachmentInput {
                     name: "report.pdf".into(),
                     data: pdf,
+                    path: None,
                 },
                 AttachmentInput {
                     name: "photo.jpg".into(),
                     data: jpg,
+                    path: None,
                 },
             ],
             &[],
@@ -8132,6 +8183,106 @@ mod tests {
     }
 
     #[test]
+    fn video_path_attachment_copies_from_outside_uploads() {
+        let root = test_root("video-path-attachment");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let source = root.join("outside").join("clip.mp4");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fake-mp4-bytes").unwrap();
+        let message = build_user_message(
+            &config,
+            "看看这个",
+            &[AttachmentInput {
+                name: "clip.mp4".into(),
+                data: String::new(),
+                path: Some(source.to_string_lossy().into_owned()),
+            }],
+            &[],
+            false,
+            "tool",
+        )
+        .unwrap();
+        let files: Vec<&AttachmentRef> = message
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::File { attachment } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].media_type.as_deref(), Some("video/mp4"));
+        assert_eq!(files[0].bytes, Some(14));
+        let stored = Path::new(files[0].path.as_deref().unwrap());
+        assert!(stored.starts_with(config.uploads_dir()));
+        assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp4-bytes");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audio_path_attachment_copies_from_outside_uploads() {
+        let root = test_root("audio-path-attachment");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let source = root.join("outside").join("song.mp3");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"fake-mp3-bytes!!").unwrap();
+        let message = build_user_message(
+            &config,
+            "听听这个",
+            &[AttachmentInput {
+                name: "song.mp3".into(),
+                data: String::new(),
+                path: Some(source.to_string_lossy().into_owned()),
+            }],
+            &[],
+            false,
+            "tool",
+        )
+        .unwrap();
+        let files: Vec<&AttachmentRef> = message
+            .content()
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::File { attachment } => Some(attachment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].media_type.as_deref(), Some("audio/mpeg"));
+        assert_eq!(files[0].bytes, Some(16));
+        let stored = Path::new(files[0].path.as_deref().unwrap());
+        assert!(stored.starts_with(config.uploads_dir()));
+        assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp3-bytes!!");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn path_attachment_rejects_non_video_source() {
+        let root = test_root("path-attachment-reject");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = test_config(root.clone());
+        let source = root.join("secret.txt");
+        std::fs::write(&source, b"not a video").unwrap();
+        let error = build_user_message(
+            &config,
+            "看看这个",
+            &[AttachmentInput {
+                name: "clip.mp4".into(),
+                data: String::new(),
+                path: Some(source.to_string_lossy().into_owned()),
+            }],
+            &[],
+            false,
+            "tool",
+        )
+        .unwrap_err();
+        assert!(error.contains("only allowed for audio and video"), "{error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn direct_image_read_inlines_images_and_keeps_documents_as_files() {
         let root = test_root("direct-image-attachment");
         std::fs::create_dir_all(&root).unwrap();
@@ -8142,10 +8293,12 @@ mod tests {
             AttachmentInput {
                 name: "report.pdf".into(),
                 data: pdf,
+                path: None,
             },
             AttachmentInput {
                 name: "photo.jpg".into(),
                 data: jpg.clone(),
+                path: None,
             },
         ];
         let message =
@@ -15438,6 +15591,7 @@ mod tests {
                 vec![AttachmentInput {
                     name: "note.txt".into(),
                     data: "aGVsbG8=".into(),
+                    path: None,
                 }],
                 vec![WorkspaceMention {
                     path: "src/main.rs".into(),

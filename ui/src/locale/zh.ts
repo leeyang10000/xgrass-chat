@@ -656,7 +656,7 @@ export const zh = {
   "attachment.empty": "此文件为空",
   "attachment.tooLarge": "文件超过 {size}，暂不预览",
   "attachment.noSource": "没有可用的预览来源",
-  "attachment.hlsFailed": "无法以 HLS 流式播放此视频",
+  "attachment.hlsFailed": "无法以 HLS 流式播放此文件",
   "attachment.page": "第 {page} 页",
   "attachment.pdfCapped": "仅显示前 {shown} 页，共 {total} 页",
   "attachment.pdfThumbs": "缩略图",

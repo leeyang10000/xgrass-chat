@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { FileCode2, FileImage, FileText, X } from "lucide-react";
+import { localFileMeta, localFileSize } from "../../lib/localAttachment";
 import { useLocale } from "../../lib/locale";
 import { extensionOf, isImageFile } from "../../preview";
 import { FilePreview } from "../FilePreview";
@@ -169,8 +170,8 @@ export function Attachments({
         ) : (
           <FilePreview
             name={active.file.name}
-            size={active.file.size}
-            file={active.file}
+            size={localFileSize(active.file)}
+            file={localFileMeta(active.file) ? undefined : active.file}
             mime={active.file.type}
             onClose={() => setPreview(null)}
           />

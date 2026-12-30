@@ -1,6 +1,7 @@
 /** Persist the chat composer draft (text, quotes, @-mentions, and file bytes). */
 
 import type { WorkspaceMention } from "../types.ts";
+import { fileFromLocalPath, localFileMeta } from "./localAttachment.ts";
 
 export const COMPOSER_DRAFT_DB = "xgrass-composer-draft";
 export const COMPOSER_DRAFT_STORE = "drafts";
@@ -19,6 +20,8 @@ export interface StoredComposerFile {
   type: string;
   lastModified: number;
   blob: Blob;
+  localPath?: string;
+  size?: number;
 }
 
 export interface StoredComposerDraft {
@@ -75,7 +78,12 @@ export function isEmptyComposerDraft(snapshot: ComposerDraftSnapshot): boolean {
 
 export function filesSignature(files: File[]): string {
   return files
-    .map((file) => `${file.name}:${file.size}:${file.lastModified}:${file.type}`)
+    .map((file) => {
+      const local = localFileMeta(file);
+      const size = local?.size ?? file.size;
+      const path = local?.path ?? "";
+      return `${file.name}:${size}:${file.lastModified}:${file.type}:${path}`;
+    })
     .join("|");
 }
 
@@ -183,11 +191,14 @@ async function filesToStored(files: File[]): Promise<StoredComposerFile[]> {
   const stored: StoredComposerFile[] = [];
   for (const file of files) {
     try {
+      const local = localFileMeta(file);
       stored.push({
         name: file.name,
         type: file.type,
         lastModified: file.lastModified,
-        blob: file,
+        blob: local ? new Blob() : file,
+        localPath: local?.path,
+        size: local?.size,
       });
     } catch {
       // Skip a file that cannot be snapshotted.
@@ -199,15 +210,26 @@ async function filesToStored(files: File[]): Promise<StoredComposerFile[]> {
 export function storedFilesToFiles(files: StoredComposerFile[]): File[] {
   const next: File[] = [];
   for (const file of files) {
-    if (!file || typeof file.name !== "string" || !file.blob) continue;
+    if (!file || typeof file.name !== "string") continue;
     try {
-      next.push(
-        new File([file.blob], file.name, {
-          type: typeof file.type === "string" ? file.type : "",
-          lastModified:
-            typeof file.lastModified === "number" ? file.lastModified : Date.now(),
-        }),
-      );
+      if (typeof file.localPath === "string" && file.localPath) {
+        next.push(
+          fileFromLocalPath(
+            file.localPath,
+            file.name,
+            typeof file.size === "number" ? file.size : 0,
+            typeof file.type === "string" ? file.type : "",
+          ),
+        );
+        continue;
+      }
+      if (!file.blob) continue;
+      const restored = new File([file.blob], file.name, {
+        type: typeof file.type === "string" ? file.type : "",
+        lastModified:
+          typeof file.lastModified === "number" ? file.lastModified : Date.now(),
+      });
+      next.push(restored);
     } catch {
       // Skip a blob the runtime cannot wrap.
     }

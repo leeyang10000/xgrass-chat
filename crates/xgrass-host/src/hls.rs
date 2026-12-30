@@ -1,8 +1,9 @@
-//! On-demand HLS packaging for video attachment previews.
+//! On-demand HLS packaging for video and audio attachment previews.
 //!
 //! `ffmpeg` remuxes (copy) or transcodes the source into MPEG-TS segments so
-//! players can start before the whole file is read. Playlists rewrite segment
-//! names to authenticated `/api/attachment/hls/seg` URLs.
+//! players can start before the whole file is read. Audio-only files skip the
+//! video encoder. Playlists rewrite segment names to authenticated
+//! `/api/attachment/hls/seg` URLs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -321,27 +322,31 @@ async fn run_ffmpeg(
         .arg("-i")
         .arg(source)
         .arg("-sn")
-        .arg("-dn")
-        .arg("-map")
-        .arg("0:v:0?")
-        .arg("-map")
-        .arg("0:a:0?");
+        .arg("-dn");
+    let audio_only = source_is_audio(source);
+    if audio_only {
+        cmd.arg("-vn").arg("-map").arg("0:a:0");
+    } else {
+        cmd.arg("-map").arg("0:v:0?").arg("-map").arg("0:a:0?");
+    }
     if transcode {
-        cmd.arg("-c:v")
-            .arg("libx264")
-            .arg("-preset")
-            .arg("veryfast")
-            .arg("-crf")
-            .arg("23")
-            .arg("-pix_fmt")
-            .arg("yuv420p")
-            .arg("-g")
-            .arg("48")
-            .arg("-keyint_min")
-            .arg("48")
-            .arg("-sc_threshold")
-            .arg("0")
-            .arg("-c:a")
+        if !audio_only {
+            cmd.arg("-c:v")
+                .arg("libx264")
+                .arg("-preset")
+                .arg("veryfast")
+                .arg("-crf")
+                .arg("23")
+                .arg("-pix_fmt")
+                .arg("yuv420p")
+                .arg("-g")
+                .arg("48")
+                .arg("-keyint_min")
+                .arg("48")
+                .arg("-sc_threshold")
+                .arg("0");
+        }
+        cmd.arg("-c:a")
             .arg("aac")
             .arg("-ac")
             .arg("2")
@@ -443,6 +448,15 @@ fn playlist_is_vod(path: &Path) -> bool {
         && raw.lines().any(|line| is_hls_segment_name(line.trim()))
 }
 
+fn source_is_audio(path: &Path) -> bool {
+    const AUDIO: &[&str] = &[
+        "mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus", "weba", "mid", "midi",
+    ];
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| AUDIO.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 pub fn is_hls_segment_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() == 12
@@ -511,6 +525,14 @@ pub fn rewrite_playlist(raw: &str, encoded_path: &str, complete: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_extensions_skip_the_video_encoder() {
+        assert!(source_is_audio(Path::new("song.mp3")));
+        assert!(source_is_audio(Path::new("C:\\\\a\\\\note.m4a")));
+        assert!(!source_is_audio(Path::new("clip.mp4")));
+        assert!(!source_is_audio(Path::new("photo.png")));
+    }
 
     #[test]
     fn segment_names_are_strict() {

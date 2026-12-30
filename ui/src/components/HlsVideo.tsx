@@ -12,23 +12,26 @@ import { useLocale } from "../lib/locale";
 import { hlsPathFromUrl, hlsPlaylistPath } from "../lib/hlsPreview";
 
 /**
- * Authenticated HLS preview. `<video src>` cannot send the node Bearer, so
- * every playlist and segment request goes through `nodeFetch`.
+ * Authenticated HLS preview. `<video>` / `<audio src>` cannot send the node
+ * Bearer, so every playlist and segment request goes through `nodeFetch`.
  */
 export function HlsVideo({
   path,
   name,
+  kind = "video",
 }: {
   path: string;
   name: string;
+  kind?: "audio" | "video";
 }) {
   const { t } = useLocale();
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
+    const media = mediaRef.current;
+    if (!media) return;
+    setError("");
     const playlist = hlsPlaylistPath(encodeAttachmentQuery(path));
     let disposed = false;
     let hls: Hls | null = null;
@@ -46,7 +49,7 @@ export function HlsVideo({
         hls?.destroy();
       });
       hls.loadSource(playlist);
-      hls.attachMedia(video);
+      hls.attachMedia(media);
     } else {
       setError(t("attachment.hlsFailed"));
     }
@@ -57,7 +60,11 @@ export function HlsVideo({
         hls.destroy();
       }
     };
-  }, [path, t]);
+  }, [path, t, kind]);
+
+  const bindMedia = (node: HTMLVideoElement | HTMLAudioElement | null) => {
+    mediaRef.current = node;
+  };
 
   return (
     <>
@@ -66,15 +73,26 @@ export function HlsVideo({
           {error}
         </div>
       ) : null}
-      <video
-        ref={videoRef}
-        className="attachment-preview-media"
-        controls
-        playsInline
-        preload="metadata"
-        aria-label={name}
-        hidden={Boolean(error)}
-      />
+      {kind === "audio" ? (
+        <audio
+          ref={bindMedia}
+          className="attachment-preview-media"
+          controls
+          preload="metadata"
+          aria-label={name}
+          hidden={Boolean(error)}
+        />
+      ) : (
+        <video
+          ref={bindMedia}
+          className="attachment-preview-media"
+          controls
+          playsInline
+          preload="metadata"
+          aria-label={name}
+          hidden={Boolean(error)}
+        />
+      )}
     </>
   );
 }
