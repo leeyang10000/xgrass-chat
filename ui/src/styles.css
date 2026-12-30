@@ -10439,11 +10439,6 @@ html.tauri .attachment-preview-overlay {
   color: var(--tertiary);
 }
 
-.apps-search:focus-within {
-  border-color: var(--border-strong);
-  box-shadow: var(--focus-ring);
-}
-
 .apps-search input {
   flex: 1 1 auto;
   min-width: 0;
@@ -10981,9 +10976,27 @@ html.tauri .attachment-preview-overlay {
   transition: background-color 150ms ease, color 150ms ease;
 }
 
+.app-card-action[data-kind="start"] {
+  color: var(--green);
+}
+
+.app-card-action[data-kind="stop"] {
+  color: var(--amber);
+}
+
 .app-card-action:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+
+.app-card-action[data-kind="start"]:hover:not(:disabled) {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+
+.app-card-action[data-kind="stop"]:hover:not(:disabled) {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
 }
 
 .app-card-action:disabled,

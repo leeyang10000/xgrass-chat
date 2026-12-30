@@ -150,8 +150,8 @@ export function AppsLaunchpad({
       if (node.closest(`[data-app-menu="${menuKey}"]`)) return;
       setMenuKey(null);
     };
-    document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("mousedown", close, true);
+    return () => document.removeEventListener("mousedown", close, true);
   }, [menuKey]);
 
   const categories = useMemo(() => appCategories(apps), [apps]);
@@ -585,6 +585,7 @@ export function AppsLaunchpad({
                       <button
                         type="button"
                         className="app-card-action"
+                        data-kind={running ? "stop" : "start"}
                         title={running ? t("apps.stop") : t("apps.start")}
                         aria-label={running ? t("apps.stop") : t("apps.start")}
                         aria-busy={busy || undefined}
@@ -592,9 +593,14 @@ export function AppsLaunchpad({
                         onClick={() => void runStartStop(app)}
                       >
                         {running ? (
-                          <Square size={14} strokeWidth={1.8} aria-hidden="true" />
+                          <Square size={14} strokeWidth={2} aria-hidden="true" />
                         ) : (
-                          <Play size={14} strokeWidth={1.8} aria-hidden="true" />
+                          <Play
+                            size={14}
+                            strokeWidth={2}
+                            fill="currentColor"
+                            aria-hidden="true"
+                          />
                         )}
                       </button>
                       {hasMenu ? (
