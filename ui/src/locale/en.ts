@@ -965,6 +965,7 @@ export const en: Record<LocaleKey, string> = {
   "apps.category.productivity": "Productivity",
   "apps.category.tools": "Tools",
   "apps.category.devtools": "Developer",
+  "apps.category.game": "Games",
   "apps.emptyDescription": "No description",
   "apps.import": "Import ZIP",
   "apps.refresh": "Refresh",

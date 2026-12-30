@@ -13,8 +13,8 @@ import { reportAppLogoBroken, useAppLogoUrl } from "../lib/useAppLogo.ts";
  * Layering: the fallback glyph (manifest `icon` emoji, then `fallback`, then a
  * puzzle mark) is always rendered and sizes the slot, so loading, failure and
  * apps without a logo never shift layout and never show a broken image. Once
- * the PNG has decoded it is stacked on top, clipped to a rounded square. The
- * PNG is an opaque full-bleed square with its own background, so no tinted
+ * the PNG has decoded it is stacked on top and clipped by the parent plate.
+ * The PNG is an opaque full-bleed square with its own background, so no tinted
  * plate is drawn behind it (styles.css removes the host plate with
  * `:has(.builtin-app-logo[data-shown])`).
  *

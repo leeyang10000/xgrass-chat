@@ -9,8 +9,8 @@ import {
 import { createPortal } from "react-dom";
 import {
   Download,
-  ExternalLink,
   LayoutGrid,
+  MoreVertical,
   Play,
   Puzzle,
   RefreshCw,
@@ -88,7 +88,9 @@ export function AppsLaunchpad({
     null,
   );
   const [importTaskId, setImportTaskId] = useState("");
+  const [menuKey, setMenuKey] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const busyRef = useRef(false);
 
   useEffect(() => {
@@ -102,6 +104,7 @@ export function AppsLaunchpad({
     setPurgeData(false);
     setImportError(null);
     setPendingImport(null);
+    setMenuKey(null);
   }, [open]);
 
   useDialogChrome(open);
@@ -112,7 +115,10 @@ export function AppsLaunchpad({
     if (!open) return;
     const handleKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (confirmApp) {
+      if (menuKey) {
+        event.preventDefault();
+        setMenuKey(null);
+      } else if (confirmApp) {
         event.preventDefault();
         setConfirmApp(null);
       } else if (pendingImport) {
@@ -126,7 +132,27 @@ export function AppsLaunchpad({
     };
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
-  }, [open, confirmApp, pendingImport, onClose]);
+  }, [open, menuKey, confirmApp, pendingImport, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const id = window.requestAnimationFrame(() => {
+      searchRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [open]);
+
+  useEffect(() => {
+    if (!menuKey) return;
+    const close = (event: globalThis.MouseEvent) => {
+      const node = event.target;
+      if (!(node instanceof Element)) return;
+      if (node.closest(`[data-app-menu="${menuKey}"]`)) return;
+      setMenuKey(null);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [menuKey]);
 
   const categories = useMemo(() => appCategories(apps), [apps]);
   const filtered = useMemo(
@@ -320,8 +346,9 @@ export function AppsLaunchpad({
 
         <div className="apps-launchpad-toolbar">
           <label className="apps-search">
-            <Search size={14} strokeWidth={1.8} aria-hidden="true" />
+            <Search size={15} strokeWidth={1.8} aria-hidden="true" />
             <input
+              ref={searchRef}
               type="search"
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -493,6 +520,10 @@ export function AppsLaunchpad({
                 const localized = localizedAppText(app, locale);
                 const name = localized.name;
                 const description = localized.description || t("apps.emptyDescription");
+                const canExport = appExportable(app);
+                const canUninstall = appUninstallable(app);
+                const hasMenu = canExport || canUninstall;
+                const menuOpen = menuKey === app.key;
                 return (
                   <article
                     key={app.key}
@@ -502,65 +533,54 @@ export function AppsLaunchpad({
                   >
                     <button
                       type="button"
-                      className="app-card-icon"
+                      className="app-card-hit"
                       onClick={() => onOpenApp(app.key)}
+                      disabled={actionsBusy}
                       aria-label={t("apps.openApp", { name })}
-                      title={t("apps.openApp", { name })}
                     >
-                      <BuiltInAppIcon
-                        app={app}
-                        appKey={app.key}
-                        logo={app.logo}
-                        variant="launcher"
-                      />
-                    </button>
-                    <div className="app-card-main">
-                      <div className="app-card-title-row">
-                        <span className="app-card-name" title={name}>
-                          {name}
+                      <span className="app-card-icon" aria-hidden="true">
+                        <BuiltInAppIcon
+                          app={app}
+                          appKey={app.key}
+                          logo={app.logo}
+                          variant="launcher"
+                        />
+                      </span>
+                      <span className="app-card-main">
+                        <span className="app-card-title-row">
+                          <span className="app-card-name">{name}</span>
+                          {dev ? (
+                            <span className="app-dev-badge">{t("apps.dev")}</span>
+                          ) : null}
                         </span>
-                        {dev ? (
+                        <span className="app-card-meta">
                           <span
-                            className="app-dev-badge"
-                            title={t("apps.dev")}
+                            className="app-status"
+                            data-status={app.status}
                           >
-                            {t("apps.dev")}
+                            <span className="app-status-dot" aria-hidden="true" />
+                            {t(appStatusKey(app.status))}
                           </span>
-                        ) : null}
-                        <span
-                          className="app-status-pill"
-                          data-status={app.status}
-                        >
-                          {t(appStatusKey(app.status))}
+                          {app.category ? (
+                            <span className="app-card-category">
+                              {appCategoryText(app.category, t)}
+                            </span>
+                          ) : null}
                         </span>
-                        {app.category ? (
-                          <span className="app-category-pill">
-                            {appCategoryText(app.category, t)}
-                          </span>
+                        <span className="app-card-desc">{description}</span>
+                        {app.error ? (
+                          <span className="app-card-error">{app.error}</span>
                         ) : null}
-                      </div>
-                      <div className="app-card-desc" title={description}>
-                        {description}
-                      </div>
-                      {app.error ? (
-                        <div className="app-card-error" title={app.error}>
-                          {app.error}
-                        </div>
-                      ) : null}
-                    </div>
+                      </span>
+                    </button>
                     <div className="app-card-actions">
                       <button
                         type="button"
-                        className="app-card-open apps-primary-btn"
+                        className="app-card-open"
                         onClick={() => onOpenApp(app.key)}
                         disabled={actionsBusy}
                       >
-                        <ExternalLink
-                          size={13}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                        <span>{t("apps.open")}</span>
+                        {t("apps.open")}
                       </button>
                       <button
                         type="button"
@@ -572,37 +592,79 @@ export function AppsLaunchpad({
                         onClick={() => void runStartStop(app)}
                       >
                         {running ? (
-                          <Square size={15} strokeWidth={1.8} aria-hidden="true" />
+                          <Square size={14} strokeWidth={1.8} aria-hidden="true" />
                         ) : (
-                          <Play size={15} strokeWidth={1.8} aria-hidden="true" />
+                          <Play size={14} strokeWidth={1.8} aria-hidden="true" />
                         )}
                       </button>
-                      {appExportable(app) ? (
-                        <button
-                          type="button"
-                          className="app-card-action"
-                          title={t("apps.export")}
-                          aria-label={t("apps.export")}
-                          disabled={actionsBusy}
-                          onClick={() => void runExport(app)}
+                      {hasMenu ? (
+                        <div
+                          className="app-card-menu-wrap"
+                          data-app-menu={app.key}
                         >
-                          <Download size={15} strokeWidth={1.8} aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {appUninstallable(app) ? (
-                        <button
-                          type="button"
-                          className="app-card-action app-card-action-danger"
-                          title={t("apps.uninstall")}
-                          aria-label={t("apps.uninstall")}
-                          disabled={actionsBusy}
-                          onClick={() => {
-                            setPurgeData(false);
-                            setConfirmApp(app);
-                          }}
-                        >
-                          <Trash2 size={15} strokeWidth={1.8} aria-hidden="true" />
-                        </button>
+                          <button
+                            type="button"
+                            className="app-card-action"
+                            aria-label={t("apps.menuLabel", { name })}
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            disabled={actionsBusy}
+                            onClick={() =>
+                              setMenuKey((current) =>
+                                current === app.key ? null : app.key,
+                              )
+                            }
+                          >
+                            <MoreVertical
+                              size={14}
+                              strokeWidth={1.8}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          {menuOpen ? (
+                            <div className="apps-card-menu" role="menu">
+                              {canExport ? (
+                                <button
+                                  type="button"
+                                  className="apps-card-menu-item"
+                                  role="menuitem"
+                                  disabled={actionsBusy}
+                                  onClick={() => {
+                                    setMenuKey(null);
+                                    void runExport(app);
+                                  }}
+                                >
+                                  <Download
+                                    size={14}
+                                    strokeWidth={1.8}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{t("apps.export")}</span>
+                                </button>
+                              ) : null}
+                              {canUninstall ? (
+                                <button
+                                  type="button"
+                                  className="apps-card-menu-item apps-card-menu-item-danger"
+                                  role="menuitem"
+                                  disabled={actionsBusy}
+                                  onClick={() => {
+                                    setMenuKey(null);
+                                    setPurgeData(false);
+                                    setConfirmApp(app);
+                                  }}
+                                >
+                                  <Trash2
+                                    size={14}
+                                    strokeWidth={1.8}
+                                    aria-hidden="true"
+                                  />
+                                  <span>{t("apps.uninstall")}</span>
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   </article>

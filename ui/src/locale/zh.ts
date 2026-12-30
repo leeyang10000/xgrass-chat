@@ -960,6 +960,7 @@ export const zh = {
   "apps.category.productivity": "效率",
   "apps.category.tools": "工具",
   "apps.category.devtools": "开发",
+  "apps.category.game": "游戏",
   "apps.emptyDescription": "暂无描述",
   "apps.import": "导入 ZIP",
   "apps.refresh": "刷新",
