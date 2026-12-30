@@ -16,7 +16,6 @@ struct ModelsSettingsPage: View {
     @State private var editorTarget: JSONValue? = nil
     @State private var showEditor = false
     @State private var addWorkerKey = ""
-    @State private var workdirDraft: String? = nil
     @State private var deleteTarget: ProviderView? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
@@ -211,15 +210,7 @@ struct ModelsSettingsPage: View {
                         }
                     }
                 }
-                SettingsGroup {
-                    Button {
-                        workdirDraft = settingsValue.str("workdir")
-                    } label: {
-                        SettingsInfoLine(label: "工作目录", value: settingsValue.str("workdir").isEmpty ? "未设置" : settingsValue.str("workdir"), chevron: true)
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                    }.buttonStyle(.plain)
-                }
-                Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。")
+                Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。")
                     .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
             } else {
                 ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: "加载失败", subtitle: error)
@@ -231,21 +222,6 @@ struct ModelsSettingsPage: View {
             ProviderEditorView(settings: settings, editing: editorTarget) {
                 showEditor = false
                 Task { await load() }
-            }
-        }
-        .alert("工作目录", isPresented: Binding(get: { workdirDraft != nil }, set: { if !$0 { workdirDraft = nil } })) {
-            TextField("绝对目录路径", text: Binding(get: { workdirDraft ?? "" }, set: { workdirDraft = $0 }))
-            Button("取消", role: .cancel) { workdirDraft = nil }
-            Button("保存") {
-                let value = workdirDraft ?? ""
-                workdirDraft = nil
-                Task {
-                    do {
-                        settingsValue = try await settings.applySettings(["workdir": .string(value)])
-                        notice = "已保存工作目录"
-                    } catch { self.error = friendlyError(error) }
-                    await load()
-                }
             }
         }
         .confirmationDialog("删除提供商「\(deleteTarget?.displayName ?? "")」？", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), titleVisibility: .visible) {

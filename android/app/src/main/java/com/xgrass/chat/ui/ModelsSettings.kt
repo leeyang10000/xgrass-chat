@@ -128,7 +128,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     var busy by remember { mutableStateOf(false) }
     var addWorkerKey by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<ProviderEditForm?>(null) }
-    var workdirDraft by remember { mutableStateOf<String?>(null) }
     var deleteTarget by remember { mutableStateOf<ProviderView?>(null) }
 
     suspend fun load() {
@@ -467,10 +466,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
                     )
                 }
             }
-            SettingsGroup {
-                SettingsInfoLine("工作目录", settings.str("workdir").ifBlank { "未设置" }) { workdirDraft = settings.str("workdir") }
-            }
-            Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。更改工作目录会影响后续会话与任务的文件根目录。",
+            Text("模型提供商与 API Key 保存在节点；留空 API Key 不会覆盖已保存的密钥。",
                 color = c.tertiary, style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -492,32 +488,6 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
         )
     }
 
-    workdirDraft?.let { draft ->
-        var working by remember(draft) { mutableStateOf(draft) }
-        XDialog(title = "工作目录", onDismiss = { if (!busy) workdirDraft = null }) {
-            Text("节点上的绝对目录路径。", color = c.muted, style = MaterialTheme.typography.bodySmall)
-            Spacer(Modifier.height(6.dp))
-            XTextField(
-                value = working, onValueChange = { working = it }, placeholder = "/workspace",
-                enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri,
-                imeAction = ImeAction.Done,
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                XButton("取消", onClick = { workdirDraft = null }, primary = false, enabled = !busy)
-                Spacer(Modifier.width(8.dp))
-                XButton("保存", onClick = {
-                    if (working.trim().isEmpty()) { showAppToast(context, "工作目录不能为空"); return@XButton }
-                    withBusy {
-                        settings = container.settingsRepository.applySettings(Json.obj("workdir" to working.trim()))
-                        refreshMeta(container)
-                        workdirDraft = null
-                        showAppToast(context, "已保存工作目录")
-                    }
-                }, enabled = !busy)
-            }
-        }
-    }
 }
 
 @Composable
