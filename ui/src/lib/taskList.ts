@@ -106,6 +106,15 @@ export function taskListNeedsFill(node: {
   return node.scrollHeight <= node.clientHeight + 8;
 }
 
+/** True when the scroller should fetch the next page without a button. */
+export function taskListShouldPage(node: {
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): boolean {
+  return taskListNeedsFill(node) || nearTaskListBottom(node);
+}
+
 /** Filter sidebar rows by id, title, worker, status, or instruction text. */
 export function filterTaskCards(
   tasks: readonly TaskCard[],

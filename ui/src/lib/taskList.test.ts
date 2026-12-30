@@ -15,6 +15,7 @@ import {
   patchTaskCard,
   saveTaskSidebarOpen,
   taskListNeedsFill,
+  taskListShouldPage,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
 } from "./taskList.ts";
@@ -225,6 +226,18 @@ test("task list fill and bottom slack match the sidebar scroller", () => {
   );
   assert.equal(
     nearTaskListBottom({ scrollTop: 0, clientHeight: 400, scrollHeight: 800 }),
+    false,
+  );
+  assert.equal(
+    taskListShouldPage({ scrollTop: 0, clientHeight: 400, scrollHeight: 200 }),
+    true,
+  );
+  assert.equal(
+    taskListShouldPage({ scrollTop: 320, clientHeight: 400, scrollHeight: 800 }),
+    true,
+  );
+  assert.equal(
+    taskListShouldPage({ scrollTop: 0, clientHeight: 400, scrollHeight: 800 }),
     false,
   );
 });

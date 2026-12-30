@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -6,7 +7,6 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
-  type UIEvent,
 } from "react";
 import { ListChecks, Search } from "lucide-react";
 import type { TaskCard } from "../types";
@@ -16,9 +16,8 @@ import {
   MIN_TASK_SIDEBAR_WIDTH,
   detectTaskSidebarWidth,
   filterTaskCards,
-  nearTaskListBottom,
   saveTaskSidebarWidth,
-  taskListNeedsFill,
+  taskListShouldPage,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
 } from "../lib/taskList";
@@ -62,6 +61,7 @@ export function TaskSidebar({
   const [dragging, setDragging] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const sentinelRef = useRef<HTMLLIElement>(null);
   const dragRef = useRef<{ left: number; max: number } | null>(null);
   const latestWidthRef = useRef(width);
   const count = Math.max(total ?? 0, tasks.length);
@@ -87,12 +87,23 @@ export function TaskSidebar({
       return;
     }
     const node = listRef.current;
-    if (node && taskListNeedsFill(node)) onLoadOlder();
-  }, [tasks, visible.length, searching, hasMore, onLoadOlder]);
+    if (node && taskListShouldPage(node)) onLoadOlder();
+  }, [tasks, visible.length, searching, hasMore, loadingOlder, onLoadOlder]);
 
-  const onListScroll = (event: UIEvent<HTMLUListElement>) => {
-    if (nearTaskListBottom(event.currentTarget)) requestOlder();
-  };
+  useEffect(() => {
+    const root = listRef.current;
+    const sentinel = sentinelRef.current;
+    if (!root || !sentinel || !hasMore || !onLoadOlder) return;
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) requestOlder();
+      },
+      { root, rootMargin: "80px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, onLoadOlder, tasks.length, visible.length, loadingOlder]);
 
   const commitWidth = (next: number) => {
     latestWidthRef.current = next;
@@ -204,7 +215,9 @@ export function TaskSidebar({
         <ul
           ref={listRef}
           className="task-sidebar-rows"
-          onScroll={onListScroll}
+          onScroll={(event) => {
+            if (taskListShouldPage(event.currentTarget)) requestOlder();
+          }}
         >
           {visible.map((task) => {
             const label = taskRowTitle(task.taskId, task.task, task.title);
@@ -249,9 +262,14 @@ export function TaskSidebar({
               </li>
             );
           })}
-          {loadingOlder ? (
-            <li className="task-sidebar-more" role="status">
-              {t("tasklist.loadingOlder")}
+          {hasMore || loadingOlder ? (
+            <li
+              ref={sentinelRef}
+              className={loadingOlder ? "task-sidebar-more" : "task-sidebar-sentinel"}
+              role={loadingOlder ? "status" : undefined}
+              aria-hidden={loadingOlder ? undefined : true}
+            >
+              {loadingOlder ? t("tasklist.loadingOlder") : null}
             </li>
           ) : null}
         </ul>

@@ -9922,6 +9922,14 @@ html.tauri .attachment-preview-overlay {
   text-align: center;
 }
 
+.task-sidebar-sentinel {
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .task-sidebar-item {
   align-items: flex-start;
   width: 100%;
