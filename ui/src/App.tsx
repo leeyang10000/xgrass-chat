@@ -1410,7 +1410,7 @@ export default function App() {
     // opens its assistant below them.
     controller.noteTranscriptMutation();
     setEntries((previous) => [
-      ...previous,
+      ...settleLiveAssistants(previous, "interrupted"),
       ...pending.map((message) =>
         userEntry(message.text, message.files, {
           id: message.id,
@@ -3118,7 +3118,7 @@ export default function App() {
           {loaded && !historyError && entries.length === 0 ? (
             <EmptyState onPick={pickSuggestion} />
           ) : null}
-          {entries.map((entry) => {
+          {entries.map((entry, index) => {
             const history = entry.id.startsWith("history-");
             if (entry.kind === "user") {
               return (
@@ -3136,11 +3136,18 @@ export default function App() {
             if (entry.kind === "compact") {
               return <CompactRow key={entry.id} entry={entry} />;
             }
-            const live = entry.live && !entry.finalized;
+            const stale = entries
+              .slice(index + 1)
+              .some((item) => item.kind === "user");
+            const live = entry.live && !entry.finalized && !stale;
+            const displayEntry =
+              stale && (entry.live || !entry.finalized)
+                ? { ...entry, live: false, finalized: true }
+                : entry;
             return (
               <AssistantView
                 key={entry.id}
-                entry={entry}
+                entry={displayEntry}
                 latest={entry.id === latestAssistantId}
                 history={history}
                 onOpenApp={openApp}

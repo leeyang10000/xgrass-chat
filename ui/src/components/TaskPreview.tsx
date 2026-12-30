@@ -991,7 +991,7 @@ export function TaskPreview({
           );
           applyTurns(turns);
         } catch {
-          applyTurns([]);
+          // Keep the pending process row retryable instead of clearing it.
         }
       })().finally(() => {
         if (turnLoads.current.get(key) === promise) {

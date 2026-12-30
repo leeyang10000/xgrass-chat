@@ -142,17 +142,24 @@ fun ChatTimeline(
                         is ReminderEntry -> ReminderCard(entry.schedule, entry.occurrenceAt, entry.prompt, chatStyle = true)
                         is CompactEntry -> CompactSummary(entry)
                         is JobEntry -> JobMessage(entry)
-                        is AssistantEntry -> AssistantMessage(
-                            entry = entry,
-                            footer = footers[entry.id],
-                            todos = if (entry.live && index == entries.lastIndex) chat.todos else emptyList(),
-                            isLatest = entry.id == latestAssistantId,
-                            onOpenTask = onOpenTask,
-                            onOpenPreview = onOpenPreview,
-                            onOpenApp = onOpenApp,
-                            onQuote = onQuote,
-                            onRevealProcess = onRevealProcess,
-                        )
+                        is AssistantEntry -> {
+                            val stale = index + 1 < entries.size &&
+                                entries.subList(index + 1, entries.size).any { it is UserEntry }
+                            val display = if (stale && (entry.live || !entry.finalized || entry.thinkingRunning)) {
+                                entry.copy(live = false, finalized = true, thinkingRunning = false)
+                            } else entry
+                            AssistantMessage(
+                                entry = display,
+                                footer = footers[display.id],
+                                todos = if (display.live && index == entries.lastIndex) chat.todos else emptyList(),
+                                isLatest = display.id == latestAssistantId,
+                                onOpenTask = onOpenTask,
+                                onOpenPreview = onOpenPreview,
+                                onOpenApp = onOpenApp,
+                                onQuote = onQuote,
+                                onRevealProcess = onRevealProcess,
+                            )
+                        }
                     }
                 }
             }
@@ -407,6 +414,18 @@ private fun AssistantMessage(
     val hasProcess = entry.hasProcessBar || todos.isNotEmpty()
     val body = visibleReplyText(entry, policy, processExpanded)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(UiSpace.inTurn)) {
+        val mentions = remember(entry.taskCards, entry.taskReports) {
+            taskMentionsFromEntry(entry.taskCards, entry.taskReports)
+        }
+        val headerTasks = remember(entry.taskReports) {
+            taskMentionsFromEntry(emptyList(), entry.taskReports)
+        }
+        val headerIds = remember(headerTasks) { headerTasks.map { it.taskId }.toSet() }
+        for (task in headerTasks) {
+            key("turn-task-${task.taskId}") {
+                Box(Modifier.padding(vertical = UiSpace.md)) { TurnTaskHeader(task, onOpenTask) }
+            }
+        }
         if (hasProcess) {
             ChatProcess(
                 entry,
@@ -421,16 +440,6 @@ private fun AssistantMessage(
                 Icon(Icons.Outlined.Refresh, null, tint = c.amber, modifier = Modifier.size(14.dp))
                 Text(it, color = c.amber, style = MaterialTheme.typography.bodySmall)
             }
-        }
-        val mentions = remember(entry.taskCards, entry.taskReports) {
-            taskMentionsFromEntry(entry.taskCards, entry.taskReports)
-        }
-        val headerTasks = remember(entry.taskReports) {
-            taskMentionsFromEntry(emptyList(), entry.taskReports)
-        }
-        val headerIds = remember(headerTasks) { headerTasks.map { it.taskId }.toSet() }
-        for (task in headerTasks) {
-            key("turn-task-${task.taskId}") { TurnTaskHeader(task, onOpenTask) }
         }
         if (body.isNotBlank()) {
             var menu by remember { mutableStateOf(false) }
@@ -498,9 +507,6 @@ private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String
             }
         }
         if (summary.summary.isNotBlank()) CollapsibleMarkdownText(summary.summary, "$messageKey#worker")
-        if (summary.files.isNotEmpty()) {
-            PresentedFiles(summary.files, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
-        }
     }
 }
 

@@ -5,7 +5,11 @@ import type { TaskMentionRef } from "../lib/taskMentions";
 import { HarnessError } from "../harnessClient";
 import { useLocale } from "../lib/locale";
 import { toast } from "../lib/toast";
-import { fileBasename, presentedTypeLabel } from "../present";
+import {
+  fileBasename,
+  mergePresentedFiles,
+  presentedTypeLabel,
+} from "../present";
 import { transport } from "../transport";
 import { FilePreview } from "./FilePreview";
 import { TaskMention } from "./TaskMention";
@@ -43,7 +47,7 @@ function mentionForFile(
 }
 
 export function PresentedFiles({
-  files,
+  files: rawFiles,
   tasks = [],
 }: {
   files: PresentedFile[];
@@ -52,6 +56,7 @@ export function PresentedFiles({
   const { t } = useLocale();
   const [openPath, setOpenPath] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const files = mergePresentedFiles(rawFiles, []);
   const collapsible = files.length > COLLAPSED_PRESENTED_COUNT;
   const visible =
     collapsible && !expanded ? files.slice(0, COLLAPSED_PRESENTED_COUNT) : files;

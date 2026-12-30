@@ -45,10 +45,11 @@ export function presentedPathsMatch(a: string, b: string): boolean {
   if (windows && left.toLowerCase() === right.toLowerCase()) return true;
   const [longer, shorter] =
     left.length >= right.length ? [left, right] : [right, left];
+  const suffix = shorter.startsWith("/") ? shorter : `/${shorter}`;
   if (windows) {
-    return longer.toLowerCase().endsWith(`/${shorter.toLowerCase()}`);
+    return longer.toLowerCase().endsWith(suffix.toLowerCase());
   }
-  return longer.endsWith(`/${shorter}`);
+  return longer.endsWith(suffix);
 }
 
 function isAbsolutePresentedPath(path: string): boolean {
@@ -72,12 +73,36 @@ function samePresentedFile(a: PresentedFile, b: PresentedFile): boolean {
   );
 }
 
+function samePresentedFileReference(a: PresentedFile, b: PresentedFile): boolean {
+  if (a.taskId != null && b.taskId != null && a.taskId !== b.taskId) {
+    return false;
+  }
+  if (presentedPathsMatch(a.path, b.path)) return true;
+  if (
+    a.taskId == null ||
+    b.taskId == null ||
+    a.taskId <= 0 ||
+    a.taskId !== b.taskId
+  ) {
+    return false;
+  }
+  const left = fileBasename(a.path);
+  const right = fileBasename(b.path);
+  if (!left || !right) return false;
+  const windows =
+    looksWindowsPath(presentedPathKey(a.path)) ||
+    looksWindowsPath(presentedPathKey(b.path));
+  return windows
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
 /** Collapse equivalent paths; later description and task id win. */
 function compactPresentedFiles(files: PresentedFile[]): PresentedFile[] {
   const next: PresentedFile[] = [];
   for (const file of files) {
     const index = next.findIndex((value) =>
-      presentedPathsMatch(value.path, file.path),
+      samePresentedFileReference(value, file),
     );
     if (index === -1) {
       next.push(file);

@@ -418,8 +418,14 @@ struct ChatTimelineView: View {
             case .user(let user):
                 userRow(user, width: width)
             case .assistant(let assistant):
-                AssistantRow(assistant: assistant,
-                             footer: turnFooters[assistant.id],
+                var display = assistant
+                if state.entries.dropFirst(index + 1).contains(where: { $0.isUser }) {
+                    display.live = false
+                    display.finalized = true
+                    display.thinkingRunning = false
+                }
+                AssistantRow(assistant: display,
+                             footer: turnFooters[display.id],
                              isLatest: assistant.id == latestAssistantId,
                              codeCollapsed: codeCollapsed,
                              onOpenTask: onOpenTask,
@@ -606,15 +612,16 @@ struct AssistantRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            ForEach(headerTasks, id: \.taskId) { task in
+                TurnTaskHeader(task: task, onOpen: { onOpenTask(task.taskId) })
+                    .padding(.vertical, 8)
+            }
             if hasProcess {
                 processArea
             }
             if let retry = assistant.retryText {
                 Label(retry, systemImage: "arrow.clockwise").font(.system(size: 12 * scale))
                     .foregroundStyle(c.amber)
-            }
-            ForEach(headerTasks, id: \.taskId) { task in
-                TurnTaskHeader(task: task, onOpen: { onOpenTask(task.taskId) })
             }
             if !visibleText.isEmpty {
                 AssistantMarkdownBubble(text: visibleText, defaultCollapseCode: codeCollapsed,
@@ -1094,9 +1101,7 @@ struct PresentedFilesRow: View {
     @State private var expanded = false
 
     var body: some View {
-        let unique = files.reduce(into: [PresentedFile]()) { result, file in
-            if !result.contains(where: { $0.path == file.path }) { result.append(file) }
-        }
+        let unique = mergePresentedFiles(files, [])
         let collapsible = unique.count > 4
         let visible = (collapsible && !expanded) ? Array(unique.prefix(4)) : unique
         VStack(spacing: 8) {
@@ -1152,9 +1157,7 @@ struct WorkerSummaryCardView: View {
                 CollapsibleMarkdownView(text: worker.summary, defaultCollapseCode: codeCollapsed,
                                         onPreviewFence: onPreviewFence)
             }
-            if !worker.files.isEmpty {
-                PresentedFilesRow(files: worker.files, onOpenPreview: onOpenPreview)
-            }
+
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)

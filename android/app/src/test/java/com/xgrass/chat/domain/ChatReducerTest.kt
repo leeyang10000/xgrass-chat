@@ -164,6 +164,26 @@ class ChatReducerTest {
     }
 
     @Test
+    fun userEventSettlesPreviousLiveThinkingRow() {
+        var state = ChatState(streamGeneration = 1)
+        state = ChatReducer.reduce(state, event("""{"type":"turn-start","turn":1}"""))
+        state = ChatReducer.reduce(state, event("""{"type":"thinking-delta","delta":"old"}"""))
+        state = ChatReducer.reduce(state, event("""{"type":"user","id":"u2","text":"next"}"""))
+        val first = state.entries.filterIsInstance<AssistantEntry>().single()
+        assertFalse(first.live)
+        assertTrue(first.finalized)
+        assertFalse(first.thinkingRunning)
+
+        state = ChatReducer.reduce(state, event("""{"type":"thinking-start"}"""))
+        val assistants = state.entries.filterIsInstance<AssistantEntry>()
+        assertEquals(2, assistants.size)
+        assertTrue(state.entries[1] is UserEntry)
+        assertTrue(assistants[1].live)
+        assertTrue(assistants[1].thinkingRunning)
+        assertFalse(assistants[1].finalized)
+    }
+
+    @Test
     fun taskEventsUpdateCardsReportsAndRunningList() {
         var state = ChatReducer.reduce(
             ChatState(streamGeneration = 1),

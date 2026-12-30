@@ -1313,7 +1313,17 @@ impl AgentLoop {
         }
         let interrupted = matches!(reason, FinishReason::Aborted { .. });
         if let Some(kind) = guard_hit {
-            let mut data = json!({ "turn": turn, "step": step, "stream": records });
+            let message = Message::assistant(
+                content,
+                self.route.id.clone(),
+                self.profile.id.clone(),
+            );
+            let mut data = json!({
+                "turn": turn,
+                "step": step,
+                "message": message,
+                "stream": records,
+            });
             if saw_usage {
                 data["usage"] = json!(usage);
             }
@@ -1367,6 +1377,14 @@ impl AgentLoop {
                     self.append_surface("assistant/message", data, SurfaceOp::Append)?;
                 } else {
                     let mut data = json!({ "turn": turn, "step": step, "stream": records });
+                    if !content.is_empty() {
+                        let message = Message::assistant(
+                            content,
+                            self.route.id.clone(),
+                            self.profile.id.clone(),
+                        );
+                        data["message"] = json!(message);
+                    }
                     if saw_usage {
                         data["usage"] = json!(usage);
                     }
@@ -4564,6 +4582,27 @@ mod tests {
             end.data["reason"]["error"]["code"],
             codes::REASONING_BUDGET
         );
+        let attempts: Vec<_> = agent
+            .session()
+            .events()
+            .iter()
+            .filter(|event| event.kind == "assistant/attempt")
+            .cloned()
+            .collect();
+        assert!(!attempts.is_empty());
+        for attempt in &attempts {
+            assert!(
+                attempt.data.get("message").is_some(),
+                "attempt must carry its assembled message"
+            );
+        }
+        let derived = agent.session().derive_messages();
+        assert!(derived.iter().all(|message| match message {
+            Message::Assistant { content, .. } => !content.iter().any(
+                |block| matches!(block, ContentBlock::Reasoning { text } if text == &think)
+            ),
+            _ => true,
+        }));
     }
 
     #[tokio::test]

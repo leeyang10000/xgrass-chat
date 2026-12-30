@@ -6,6 +6,8 @@ import com.xgrass.chat.data.HarnessError
 import com.xgrass.chat.data.HistoryPayload
 import com.google.gson.JsonObject
 import com.xgrass.chat.data.PresentedFile
+import com.xgrass.chat.data.presentedFileFrom
+import com.xgrass.chat.domain.mergePresentedFiles
 import com.xgrass.chat.data.QuestionAsk
 import com.xgrass.chat.data.QuestionSpec
 import com.xgrass.chat.data.TaskPreviewPayload
@@ -321,7 +323,7 @@ class TaskDetailController(
             planCards = if (parsed.planCards.isNotEmpty()) parsed.planCards else entry.planCards,
             taskCards = (entry.taskCards + parsed.taskCards).distinctBy { it.taskId },
             taskReports = entry.taskReports + parsed.taskReports,
-            presented = (entry.presented + parsed.presented).distinctBy { it.path },
+            presented = mergePresentedFiles(entry.presented, parsed.presented),
             cards = (entry.cards + parsed.cards).distinctBy { it.id },
             processSeqs = remaining,
             processPending = remaining.isNotEmpty(),
@@ -489,10 +491,7 @@ class TaskDetailController(
             "subagent-summary" -> {
                 val agent = event.agent ?: return
                 val text = agent.strOrNull("summary")?.takeIf { it.isNotBlank() } ?: return
-                val files = agent.arr("files").objects().mapNotNull { f ->
-                    val path = f.str("path")
-                    if (path.isBlank()) null else PresentedFile(path, f.strOrNull("description"))
-                }
+                val files = agent.arr("files").objects().mapNotNull { f -> presentedFileFrom(f) }
                 val title = agent.strOrNull("title")
                 publish(state.copy(
                     entries = applyWorkerSummary(state.entries, WorkerSummaryCard(title, text, files)),
@@ -605,15 +604,12 @@ class TaskDetailController(
                 val content = agent.str("content")
                 val details = agent.obj("details")
                 val todos = parseTodos(details)
-                val files = details?.arr("files")?.objects()?.mapNotNull { f ->
-                    val path = f.str("path")
-                    if (path.isBlank()) null else PresentedFile(path, f.strOrNull("description"))
-                } ?: emptyList()
+                val files = details?.arr("files")?.objects()?.mapNotNull { f -> presentedFileFrom(f) } ?: emptyList()
                 val entries = updateLive { a ->
                     val tools = a.tools.map {
                         if (it.id == id) it.copy(content = content.ifEmpty { it.content }, isError = agent.bool("isError") || agent.bool("is_error"), running = false, todos = if (todos.isNotEmpty()) todos else it.todos) else it
                     }
-                    a.copy(tools = tools, presented = (a.presented + files).distinctBy { it.path })
+                    a.copy(tools = tools, presented = mergePresentedFiles(a.presented, files))
                 }
                 publish(state.copy(entries = entries, status = "running"))
                 return

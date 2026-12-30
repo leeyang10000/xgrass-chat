@@ -670,6 +670,75 @@ test("a user row after the settled assistant opens a fresh assistant for the nex
   assert.equal(second.startedAt, 1);
 });
 
+test("a live assistant above a trailing user settles when the next round starts", () => {
+  let live = startThinking(newAssistant());
+  live = appendThinking(live, "old thought");
+  const entries: Entry[] = [
+    live,
+    { kind: "user", id: "u-next", text: "next round", timestamp: 123 },
+  ];
+  const next = withLiveAssistant(
+    entries,
+    (assistant) => {
+      const started = startThinking(assistant);
+      return appendThinking(started, "new thought");
+    },
+    false,
+  );
+  assert.equal(next.length, 3);
+  const old = assistantAt(next, 0);
+  assert.equal(old.live, false);
+  assert.equal(old.finalized, true);
+  const oldThinking = assistantSteps(old).find((step) => step.kind === "thinking");
+  assert.equal(oldThinking?.kind, "thinking");
+  if (oldThinking?.kind === "thinking") assert.equal(oldThinking.running, false);
+  assert.equal(next[1].kind, "user");
+  const fresh = assistantAt(next, 2);
+  assert.equal(fresh.live, true);
+  assert.equal(fresh.finalized, false);
+  assert.notEqual(fresh.id, old.id);
+  const freshThinking = assistantSteps(fresh).find((step) => step.kind === "thinking");
+  assert.equal(freshThinking?.kind, "thinking");
+  if (freshThinking?.kind === "thinking") {
+    assert.equal(freshThinking.running, true);
+    assert.equal(freshThinking.text, "new thought");
+  }
+});
+
+test("a busy snapshot does not hydrate a live row above a trailing user", () => {
+  let live = startThinking(newAssistant());
+  live = appendThinking(live, "old thought");
+  const entries: Entry[] = [
+    live,
+    { kind: "user", id: "u-next", text: "next round", timestamp: 456 },
+  ];
+  const next = applyLiveSnapshot(entries, {
+    type: "live-snapshot",
+    busy: true,
+    turn: 2,
+    thinking: "x",
+    text: "",
+    tools: [],
+    approvals: [],
+    questions: [],
+    plan_reviews: [],
+    compaction: false,
+  });
+  assert.equal(next.length, 3);
+  const old = assistantAt(next, 0);
+  assert.equal(old.live, false);
+  assert.equal(old.finalized, true);
+  const oldThinking = assistantSteps(old).find((step) => step.kind === "thinking");
+  if (oldThinking?.kind === "thinking") assert.equal(oldThinking.running, false);
+  assert.equal(next[1].kind, "user");
+  const fresh = assistantAt(next, 2);
+  assert.equal(fresh.live, true);
+  assert.notEqual(fresh.id, old.id);
+  const freshThinking = assistantSteps(fresh).find((step) => step.kind === "thinking");
+  assert.equal(freshThinking?.kind, "thinking");
+  if (freshThinking?.kind === "thinking") assert.equal(freshThinking.text, "x");
+});
+
 test("withLiveAssistant create=false never opens a ghost row when no live turn exists", () => {
   const settled: Entry = { ...newAssistant(), live: false, finalized: true };
   const entries: Entry[] = [settled];

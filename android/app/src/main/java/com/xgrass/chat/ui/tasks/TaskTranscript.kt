@@ -7,6 +7,7 @@ import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.domain.mergePresentedFiles
 
 internal fun taskHint(taskId: Int, chat: ChatState): TaskDetailResponse? {
     val assistants = chat.entries.asSequence().filterIsInstance<AssistantEntry>()
@@ -66,6 +67,7 @@ internal fun attachTrailingSummary(entries: List<ChatEntry>, payload: TaskPrevie
     if (payload.summary.isNullOrBlank() && payload.summaryFiles.isEmpty()) return entries
     return entries + AssistantEntry(
         id = "task-summary-${payload.taskId}", timestamp = System.currentTimeMillis(), finalized = true,
+        presented = mergePresentedFiles(emptyList(), payload.summaryFiles),
         workerSummary = WorkerSummaryCard(payload.summaryTitle, payload.summary.orEmpty(), payload.summaryFiles),
     )
 }
@@ -73,8 +75,18 @@ internal fun attachTrailingSummary(entries: List<ChatEntry>, payload: TaskPrevie
 internal fun applyWorkerSummary(entries: List<ChatEntry>, summary: WorkerSummaryCard): List<ChatEntry> {
     val index = entries.indexOfLast { it is AssistantEntry }
     if (index < 0) return entries + AssistantEntry(
-        id = "task-summary-live", timestamp = System.currentTimeMillis(), finalized = true, workerSummary = summary,
+        id = "task-summary-live", timestamp = System.currentTimeMillis(), finalized = true,
+        presented = mergePresentedFiles(emptyList(), summary.files),
+        workerSummary = summary,
     )
     val assistant = entries[index] as AssistantEntry
-    return entries.toMutableList().apply { set(index, assistant.copy(workerSummary = summary)) }
+    return entries.toMutableList().apply {
+        set(
+            index,
+            assistant.copy(
+                presented = mergePresentedFiles(assistant.presented, summary.files),
+                workerSummary = summary,
+            ),
+        )
+    }
 }

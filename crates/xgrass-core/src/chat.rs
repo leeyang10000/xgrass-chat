@@ -365,7 +365,7 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
         .any(|notice| notice.summary.is_some() && notice.kind != PoolNoticeKind::TaskInterrupted)
     {
         text.push_str(
-            "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`), then for a completed task give the answer in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give a short failure line from the summary.\n",
+            "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`), then for a completed task give the answer in 2-5 plain sentences, keep only useful conclusions and numbers, and do not paste the report or its source list; for a failure give 2-4 plain sentences explaining what failed and how to handle it next (retry, adjust constraints, or use another tool), put that handling plan in the reply rather than only in your thinking, never invent results that did not happen, and do not paste the worker's `summary` verbatim.\n",
         );
     }
     for (index, notice) in notices.iter().enumerate() {
@@ -6470,7 +6470,10 @@ fn main_system_prompt(config: &Config) -> String {
          air quality); do not recap report structure, source lists or comparison tables. Keep \
          numbers, replace technical jargon with everyday words. Never paste the worker's \
          `summary` or a whole report into chat. For a failure, start with the same task \
-         mention, give a short failure line, and never invent results that did not happen.\n\
+         mention, then use 2-4 plain sentences to explain why it failed and what to do next \
+         (retry, adjust constraints, or switch to another tool); put that handling plan in the \
+         reply, not only in your thinking, and never invent results that did not happen. Do not \
+         paste the worker's `summary` verbatim.\n\
          - Use `ask_user_question` yourself when you need a detail or decision only the user can \
          supply; do not guess. When a sub-agent asks a question, relay exactly those questions \
          with `ask_user_question` — never rewrite, merge or answer them yourself — then end \
@@ -8352,6 +8355,8 @@ mod tests {
         assert!(prompt.contains("do not recap report structure, source lists or comparison tables"));
         assert!(prompt.contains("Keep numbers, replace technical jargon with everyday words"));
         assert!(prompt.contains("Never paste the worker's `summary` or a whole report into chat"));
+        assert!(prompt.contains("use 2-4 plain sentences to explain why it failed"));
+        assert!(prompt.contains("put that handling plan in the reply, not only in your thinking"));
         assert!(prompt.contains("never invent results that did not happen"));
         assert!(!prompt.contains("Do not paraphrase, re-summarize or repeat it"));
         assert!(!prompt.contains("published in this chat as the reply"));
@@ -8387,7 +8392,6 @@ mod tests {
         assert!(!prompt.contains("## Task depth"));
         assert!(!prompt.contains("Tier 1"));
         assert!(!prompt.contains("Glance"));
-        assert!(!prompt.contains("2-4 plain sentences"));
         assert!(!prompt.contains("研究报告"));
         assert!(!prompt.contains("briefing"));
         assert!(!prompt.contains("Workers keep new files under"));

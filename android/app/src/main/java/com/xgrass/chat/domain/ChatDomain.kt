@@ -30,6 +30,100 @@ import com.xgrass.chat.data.obj
 import com.xgrass.chat.data.objects
 import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
+import com.xgrass.chat.data.presentedFileFrom
+
+internal fun presentedPathKey(path: String): String {
+    var value = path.trim().replace('\\', '/')
+    if (value.startsWith("//?/") || value.startsWith("//./")) value = value.substring(4)
+    if (value.length >= 2 && value[1] == ':' && value[0].isLetter()) {
+        value = value[0].uppercaseChar() + value.substring(1)
+    }
+    val drive = value.length >= 2 && value[1] == ':' && value[0].isLetter()
+    val unc = value.startsWith("//")
+    val absolute = value.startsWith("/")
+    val parts = ArrayList<String>()
+    for (part in value.split('/')) {
+        if (part.isEmpty() || part == ".") continue
+        if (part == ".." && parts.isNotEmpty() && parts.last() != "..") {
+            parts.removeAt(parts.size - 1)
+            continue
+        }
+        parts.add(part)
+    }
+    val joined = parts.joinToString("/")
+    return when {
+        unc -> "//" + joined.trimStart('/')
+        !drive && absolute -> "/$joined"
+        else -> joined
+    }
+}
+
+private fun looksWindowsPath(key: String): Boolean =
+    key.length >= 2 && key[1] == ':' && key[0].isLetter()
+
+private fun presentedBasename(path: String): String = path.substringAfterLast('/').substringAfterLast('\\')
+
+internal fun presentedPathsMatch(a: String, b: String): Boolean {
+    val left = presentedPathKey(a)
+    val right = presentedPathKey(b)
+    if (left.isEmpty() || right.isEmpty()) return false
+    if (left == right) return true
+    val windows = looksWindowsPath(left) || looksWindowsPath(right)
+    if (windows && left.equals(right, ignoreCase = true)) return true
+    val longer = if (left.length >= right.length) left else right
+    val shorter = if (left.length >= right.length) right else left
+    val suffix = if (shorter.startsWith("/")) shorter else "/$shorter"
+    return if (windows) longer.endsWith(suffix, ignoreCase = true) else longer.endsWith(suffix)
+}
+
+private fun isAbsolutePresentedPath(path: String): Boolean {
+    val key = presentedPathKey(path)
+    return key.startsWith("/") || looksWindowsPath(key)
+}
+
+private fun preferPresentedPath(current: String, incoming: String): String {
+    val currentAbs = isAbsolutePresentedPath(current)
+    val incomingAbs = isAbsolutePresentedPath(incoming)
+    if (currentAbs != incomingAbs) return if (currentAbs) current else incoming
+    return if (presentedPathKey(incoming).length > presentedPathKey(current).length) incoming else current
+}
+
+private fun samePresentedFileReference(a: PresentedFile, b: PresentedFile): Boolean {
+    if (a.taskId != null && b.taskId != null && a.taskId != b.taskId) return false
+    if (presentedPathsMatch(a.path, b.path)) return true
+    val leftTask = a.taskId
+    val rightTask = b.taskId
+    if (leftTask == null || rightTask == null || leftTask <= 0 || leftTask != rightTask) return false
+    val left = presentedBasename(a.path)
+    val right = presentedBasename(b.path)
+    if (left.isEmpty() || right.isEmpty()) return false
+    val windows = looksWindowsPath(presentedPathKey(a.path)) || looksWindowsPath(presentedPathKey(b.path))
+    return if (windows) left.equals(right, ignoreCase = true) else left == right
+}
+
+internal fun mergePresentedFiles(current: List<PresentedFile>, incoming: List<PresentedFile>): List<PresentedFile> {
+    if (incoming.isEmpty() && current.size <= 1) return current
+    val next = ArrayList<PresentedFile>()
+    for (file in current + incoming) {
+        val index = next.indexOfFirst { samePresentedFileReference(it, file) }
+        if (index < 0) {
+            next.add(file)
+            continue
+        }
+        val existing = next[index]
+        val path = preferPresentedPath(existing.path, file.path)
+        val description = file.description ?: existing.description
+        val taskId = file.taskId ?: existing.taskId
+        if (existing.path == path && existing.description == description && existing.taskId == taskId) continue
+        next[index] = PresentedFile(path, description, taskId)
+    }
+    return next
+}
+
+internal fun stampPresentedTaskId(files: List<PresentedFile>, taskId: Int?): List<PresentedFile> {
+    if (taskId == null || taskId <= 0 || files.isEmpty()) return files
+    return files.map { if (it.taskId == null) it.copy(taskId = taskId) else it }
+}
 
 sealed interface ChatEntry {
     val id: String
@@ -387,11 +481,14 @@ object ChatReducer {
                         if (single != null) taskCards.add(TaskCard.fromJson(single))
                         details.arr("taskCards").objects().forEach { taskCards.add(TaskCard.fromJson(it)) }
                         details.arr("files").objects().forEach {
-                            val p = it.str("path")
-                            if (p.isNotEmpty()) presented.add(PresentedFile(p, it.strOrNull("description")))
+                            presentedFileFrom(it)?.let { file -> presented.add(file) }
                         }
                         details.obj("schedule")?.let { schedules.add(ScheduleRecord.fromJson(it)) }
                     }
+                    for (itemFile in item.arr("presented").objects()) {
+                        presentedFileFrom(itemFile)?.let { file -> presented.add(file) }
+                    }
+                    var mergedPresented = mergePresentedFiles(emptyList(), stampPresentedTaskId(presented, report?.taskId))
                     val usageRaw = item.obj("usage")
                     val metrics = TurnMetrics.fromHistory(usageRaw) ?: AssistantMetrics()
                     val usageDuration = TurnMetrics.historyDurationMs(usageRaw)
@@ -405,12 +502,13 @@ object ChatReducer {
                         WorkerSummaryCard(
                             title = ws.strOrNull("title"),
                             summary = ws.str("summary"),
-                            files = ws.arr("files").objects().mapNotNull { f ->
-                                val p = f.str("path")
-                                if (p.isBlank()) null else PresentedFile(p, f.strOrNull("description"))
-                            },
+                            files = ws.arr("files").objects().mapNotNull { f -> presentedFileFrom(f) },
                         )
                     }
+                    mergedPresented = mergePresentedFiles(
+                        mergedPresented,
+                        stampPresentedTaskId(workerSummary?.files.orEmpty(), report?.taskId),
+                    )
                     val workspaceChanges = parseWorkspaceChanges(item.obj("workspaceChanges"))
                     val appMessages = item.arr("appMessages").objects().map { m ->
                         AppMessageView(
@@ -437,7 +535,7 @@ object ChatReducer {
                         planCards = planCards,
                         taskCards = taskCards,
                         taskReports = listOfNotNull(report),
-                        presented = presented,
+                        presented = mergedPresented,
                         cards = schedules,
                         error = item.strOrNull("error"),
                         stopReason = historyStopReason(item),
@@ -766,7 +864,12 @@ object ChatReducer {
             plan = plan,
             serverId = event.id.ifEmpty { null },
         )
-        return state.copy(entries = state.entries + entry)
+        val settled = state.entries.map { existing ->
+            if (existing is AssistantEntry && existing.live) {
+                existing.copy(live = false, finalized = true, thinkingRunning = false)
+            } else existing
+        }
+        return state.copy(entries = settled + entry)
     }
 
     private fun applyLiveSnapshot(state: ChatState, event: ChatEvent, now: Long): ChatState {
@@ -806,15 +909,24 @@ object ChatReducer {
         val reviews = raw.arr("plan_reviews").objects().map {
             PlanReviewAsk(it.str("request_id"), it.str("plan"), it.str("title"), it.strOrNull("path"))
         }
-        val existingIndex = state.entries.indexOfLast { it is AssistantEntry && it.live }
-        val base = if (existingIndex >= 0) state.entries[existingIndex] as AssistantEntry
+        val liveIndex = state.entries.indexOfLast { it is AssistantEntry && it.live }
+        val stale = liveIndex >= 0 && state.entries.drop(liveIndex + 1).any { it is UserEntry }
+        val baseEntries = if (stale) {
+            state.entries.map { existing ->
+                if (existing is AssistantEntry && existing.live) {
+                    existing.copy(live = false, finalized = true, thinkingRunning = false)
+                } else existing
+            }
+        } else state.entries
+        val existingIndex = if (stale) -1 else liveIndex
+        val base = if (existingIndex >= 0) baseEntries[existingIndex] as AssistantEntry
         else AssistantEntry("live-${state.streamGeneration}-${now}", now)
         val hydrated = base.copy(
             thinking = thinking, thinkingRunning = thinking.isNotEmpty() || tools.any { it.running },
             text = text, tools = tools, live = true, finalized = false,
         )
-        val entries = if (existingIndex >= 0) state.entries.toMutableList().also { it[existingIndex] = hydrated }
-        else state.entries + hydrated
+        val entries = if (existingIndex >= 0) baseEntries.toMutableList().also { it[existingIndex] = hydrated }
+        else baseEntries + hydrated
         return state.copy(
             entries = entries,
             busy = true,
@@ -840,9 +952,8 @@ object ChatReducer {
             details.obj("taskCard")?.let { c -> TaskCard.fromJson(c).takeIf { it.taskId > 0 }?.let { newTasks.add(it) } }
             details.arr("taskCards").objects().forEach { c -> TaskCard.fromJson(c).takeIf { it.taskId > 0 }?.let { newTasks.add(it) } }
             if (event.toolName == "present" || details.arr("files").size() > 0) {
-                details.arr("files").objects().forEach {
-                    val p = it.str("path")
-                    if (p.isNotEmpty()) files.add(PresentedFile(p, it.strOrNull("description")))
+                details.arr("files").objects().forEach { f ->
+                    presentedFileFrom(f)?.let { files.add(it) }
                 }
             }
             details.obj("schedule")?.let { schedule = ScheduleRecord.fromJson(it) }
@@ -867,7 +978,7 @@ object ChatReducer {
                 tools = updatedTools,
                 planCards = if (planCard != null && a.planCards.none { it.id == planCard.id }) a.planCards + planCard else a.planCards,
                 taskCards = mergeTaskCards(a.taskCards, newTasks),
-                presented = (a.presented + files).distinctBy { it.path },
+                presented = mergePresentedFiles(a.presented, files),
                 cards = schedule?.let { if (a.cards.any { c -> c.id == it.id }) a.cards else a.cards + it } ?: a.cards,
             )
             next
@@ -927,7 +1038,7 @@ object ChatReducer {
             timestamp = System.currentTimeMillis(),
             text = if (report == null) event.summary else "",
             taskReports = listOfNotNull(report),
-            presented = event.files,
+            presented = mergePresentedFiles(emptyList(), stampPresentedTaskId(event.files, taskId)),
             finalized = true,
             stopReason = "stop",
         )
@@ -1027,7 +1138,16 @@ object ChatReducer {
     private fun ChatState.withLive(transform: (AssistantEntry) -> AssistantEntry): ChatState {
         val list = entries.toMutableList()
         val idx = list.indexOfLast { it is AssistantEntry && it.live }
-        if (idx >= 0) {
+        if (idx >= 0 && list.drop(idx + 1).any { it is UserEntry }) {
+            for (i in list.indices) {
+                val existing = list[i]
+                if (existing is AssistantEntry && existing.live) {
+                    list[i] = existing.copy(live = false, finalized = true, thinkingRunning = false)
+                }
+            }
+            val base = AssistantEntry("live-${streamGeneration}-${System.nanoTime()}", System.currentTimeMillis(), live = true)
+            list.add(transform(base))
+        } else if (idx >= 0) {
             list[idx] = transform(list[idx] as AssistantEntry)
         } else {
             val base = AssistantEntry("live-${streamGeneration}-${System.nanoTime()}", System.currentTimeMillis(), live = true)
@@ -1063,9 +1183,7 @@ object ChatReducer {
     private fun foldReportIntoReply(reportRow: AssistantEntry, reply: AssistantEntry): AssistantEntry =
         reply.copy(
             taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports),
-            presented = reportRow.presented + reply.presented.filter { file ->
-                reportRow.presented.none { it.path == file.path }
-            },
+            presented = mergePresentedFiles(reportRow.presented, reply.presented),
             workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges,
         )
 
@@ -1094,9 +1212,7 @@ object ChatReducer {
             planCards = if (incoming.planCards.isNotEmpty()) incoming.planCards else prev.planCards,
             taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards),
             taskReports = mergeTaskReports(prev.taskReports, incoming.taskReports),
-            presented = prev.presented + incoming.presented.filter { file ->
-                prev.presented.none { it.path == file.path }
-            },
+            presented = mergePresentedFiles(prev.presented, incoming.presented),
             cards = mergeSchedules(prev.cards, incoming.cards),
             error = incoming.error ?: prev.error,
             stopReason = preferStopReason(prev.stopReason, incoming.stopReason),

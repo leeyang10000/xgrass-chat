@@ -1,5 +1,120 @@
 import Foundation
 
+// MARK: - Presented file equivalence
+
+func presentedPathKey(_ path: String) -> String {
+    var value = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        .replacingOccurrences(of: "\\", with: "/")
+    if value.hasPrefix("//?/") || value.hasPrefix("//./") {
+        value = String(value.dropFirst(4))
+    }
+    let chars = Array(value)
+    if chars.count >= 2, chars[1] == ":", chars[0].isLetter {
+        value = String(chars[0]).uppercased() + String(value.dropFirst())
+    }
+    let drive = value.count >= 2 && Array(value)[1] == ":" && Array(value)[0].isLetter
+    let unc = value.hasPrefix("//")
+    let absolute = value.hasPrefix("/")
+    var parts: [String] = []
+    for part in value.split(separator: "/", omittingEmptySubsequences: false) {
+        let piece = String(part)
+        if piece.isEmpty || piece == "." { continue }
+        if piece == "..", let last = parts.last, last != ".." {
+            parts.removeLast()
+            continue
+        }
+        parts.append(piece)
+    }
+    let joined = parts.joined(separator: "/")
+    if unc { return "//" + String(joined.drop(while: { $0 == "/" })) }
+    if !drive && absolute { return "/" + joined }
+    return joined
+}
+
+private func looksWindowsPathKey(_ key: String) -> Bool {
+    let chars = Array(key)
+    return chars.count >= 2 && chars[1] == ":" && chars[0].isLetter
+}
+
+private func presentedBasename(_ path: String) -> String {
+    path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path
+}
+
+func presentedPathsMatch(_ a: String, _ b: String) -> Bool {
+    let left = presentedPathKey(a)
+    let right = presentedPathKey(b)
+    if left.isEmpty || right.isEmpty { return false }
+    if left == right { return true }
+    let windows = looksWindowsPathKey(left) || looksWindowsPathKey(right)
+    if windows && left.lowercased() == right.lowercased() { return true }
+    let longer = left.count >= right.count ? left : right
+    let shorter = left.count >= right.count ? right : left
+    let suffix = shorter.hasPrefix("/") ? shorter : "/" + shorter
+    if windows {
+        return longer.lowercased().hasSuffix(suffix.lowercased())
+    }
+    return longer.hasSuffix(suffix)
+}
+
+private func isAbsolutePresentedPath(_ path: String) -> Bool {
+    let key = presentedPathKey(path)
+    return key.hasPrefix("/") || looksWindowsPathKey(key)
+}
+
+private func preferPresentedPath(_ current: String, _ incoming: String) -> String {
+    let currentAbs = isAbsolutePresentedPath(current)
+    let incomingAbs = isAbsolutePresentedPath(incoming)
+    if currentAbs != incomingAbs { return currentAbs ? current : incoming }
+    return presentedPathKey(incoming).count > presentedPathKey(current).count ? incoming : current
+}
+
+private func samePresentedFileReference(_ a: PresentedFile, _ b: PresentedFile) -> Bool {
+    if let leftTask = a.taskId, let rightTask = b.taskId, leftTask != rightTask { return false }
+    if presentedPathsMatch(a.path, b.path) { return true }
+    guard let leftTask = a.taskId, let rightTask = b.taskId, leftTask > 0, leftTask == rightTask else {
+        return false
+    }
+    let left = presentedBasename(a.path)
+    let right = presentedBasename(b.path)
+    if left.isEmpty || right.isEmpty { return false }
+    let windows = looksWindowsPathKey(presentedPathKey(a.path)) || looksWindowsPathKey(presentedPathKey(b.path))
+    return windows ? left.lowercased() == right.lowercased() : left == right
+}
+
+func mergePresentedFiles(_ current: [PresentedFile], _ incoming: [PresentedFile]) -> [PresentedFile] {
+    if incoming.isEmpty && current.count <= 1 { return current }
+    var next: [PresentedFile] = []
+    for file in current + incoming {
+        guard let index = next.firstIndex(where: { samePresentedFileReference($0, file) }) else {
+            next.append(file)
+            continue
+        }
+        let existing = next[index]
+        let path = preferPresentedPath(existing.path, file.path)
+        let description = file.description ?? existing.description
+        let taskId = file.taskId ?? existing.taskId
+        if existing.path == path && existing.description == description && existing.taskId == taskId { continue }
+        next[index] = PresentedFile(path: path, description: description, taskId: taskId)
+    }
+    return next
+}
+
+func stampPresentedTaskId(_ files: [PresentedFile], _ taskId: Int?) -> [PresentedFile] {
+    guard let taskId, taskId > 0, !files.isEmpty else { return files }
+    return files.map { file in
+        guard file.taskId == nil else { return file }
+        return PresentedFile(path: file.path, description: file.description, taskId: taskId)
+    }
+}
+
+func presentedFileFrom(_ f: JSONValue) -> PresentedFile? {
+    let path = f.str("path").trimmingCharacters(in: .whitespaces)
+    if path.isEmpty { return nil }
+    let rawTaskId = f.intOrNull("taskId")
+    let taskId = rawTaskId.flatMap { $0 > 0 ? $0 : nil }
+    return PresentedFile(path: path, description: f.strOrNull("description"), taskId: taskId)
+}
+
 // MARK: - Entries
 
 struct UserEntry: Equatable, Sendable {
@@ -327,18 +442,19 @@ enum ChatReducer {
                     if let single = details.obj("taskCard") { taskCards.append(TaskCard.from(single)) }
                     for card in details.objects("taskCards") { taskCards.append(TaskCard.from(card)) }
                     for file in details.objects("files") {
-                        let p = file.str("path")
-                        if !p.isEmpty { presented.append(PresentedFile(path: p, description: file.strOrNull("description"))) }
+                        if let parsed = presentedFileFrom(file) {
+                            presented = mergePresentedFiles(presented, [parsed])
+                        }
                     }
                     if let schedule = details.obj("schedule") { schedules.append(ScheduleRecord.from(schedule)) }
                 }
                 for file in item.objects("presented") {
-                    let p = file.str("path")
-                    if !p.isEmpty, !presented.contains(where: { $0.path == p }) {
-                        presented.append(PresentedFile(path: p, description: file.strOrNull("description")))
+                    if let parsed = presentedFileFrom(file) {
+                        presented = mergePresentedFiles(presented, [parsed])
                     }
                 }
                 let report = item.obj("taskReport").map { TaskReportCard.from($0) }
+                presented = stampPresentedTaskId(presented, report?.taskId)
                 let usageRaw = item.obj("usage")
                 let metrics = TurnMetrics.fromHistory(usageRaw) ?? AssistantMetrics()
                 let usageDuration = TurnMetrics.historyDurationMs(usageRaw)
@@ -350,10 +466,10 @@ enum ChatReducer {
                 let processSummary = processCounts.formatted()
                 let workerSummary: WorkerSummaryCard? = item.obj("workerSummary").map { ws in
                     WorkerSummaryCard(title: ws.strOrNull("title"), summary: ws.str("summary"),
-                                      files: ws.objects("files").compactMap { f in
-                        let p = f.str("path")
-                        return p.trimmingCharacters(in: .whitespaces).isEmpty ? nil : PresentedFile(path: p, description: f.strOrNull("description"))
-                    })
+                                      files: ws.objects("files").compactMap { presentedFileFrom($0) })
+                }
+                if let files = workerSummary?.files {
+                    presented = mergePresentedFiles(presented, stampPresentedTaskId(files, report?.taskId))
                 }
                 let workspaceChanges = parseWorkspaceChanges(item.obj("workspaceChanges"))
                 let appMessages = item.objects("appMessages").map { m in
@@ -722,6 +838,14 @@ enum ChatReducer {
         let entry = UserEntry(id: event.id.isEmpty ? "user-\(now)" : event.id, text: event.text, timestamp: now,
                               attachments: attachments, plan: plan, serverId: event.id.isEmpty ? nil : event.id)
         var next = state
+        for i in next.entries.indices {
+            if case .assistant(var a) = next.entries[i], a.live {
+                a.live = false
+                a.finalized = true
+                a.thinkingRunning = false
+                next.entries[i] = .assistant(a)
+            }
+        }
         next.entries.append(.user(entry))
         return next
     }
@@ -758,7 +882,19 @@ enum ChatReducer {
                           title: $0.str("title"), path: $0.strOrNull("path"))
         }
         var entries = state.entries
-        let existingIndex = entries.lastIndex { $0.assistant?.live == true }
+        let liveIndex = entries.lastIndex { $0.assistant?.live == true }
+        let stale = liveIndex.map { entries.dropFirst($0 + 1).contains { $0.isUser } } ?? false
+        if stale {
+            for i in entries.indices {
+                if case .assistant(var a) = entries[i], a.live {
+                    a.live = false
+                    a.finalized = true
+                    a.thinkingRunning = false
+                    entries[i] = .assistant(a)
+                }
+            }
+        }
+        let existingIndex = stale ? nil : liveIndex
         var base = existingIndex.map { entries[$0].assistant! }
             ?? AssistantEntry(id: "live-\(state.streamGeneration)-\(now)", timestamp: now)
         let thinking = raw.str("thinking")
@@ -796,8 +932,7 @@ enum ChatReducer {
             for card in details.objects("taskCards") { let t = TaskCard.from(card); if t.taskId > 0 { newTasks.append(t) } }
             if event.toolName == "present" || !details.arr("files").isEmpty {
                 for file in details.objects("files") {
-                    let p = file.str("path")
-                    if !p.isEmpty { files.append(PresentedFile(path: p, description: file.strOrNull("description"))) }
+                    if let parsed = presentedFileFrom(file) { files.append(parsed) }
                 }
             }
             if let value = details.obj("schedule") { schedule = ScheduleRecord.from(value) }
@@ -817,8 +952,7 @@ enum ChatReducer {
             }
             if let planCard, !copy.planCards.contains(where: { $0.id == planCard.id }) { copy.planCards.append(planCard) }
             copy.taskCards = mergeTaskCards(copy.taskCards, newTasks)
-            var seen = Set(copy.presented.map(\.path))
-            for file in files where seen.insert(file.path).inserted { copy.presented.append(file) }
+            copy.presented = mergePresentedFiles(copy.presented, files)
             if let schedule, !copy.cards.contains(where: { $0.id == schedule.id }) { copy.cards.append(schedule) }
             return copy
         }
@@ -868,7 +1002,9 @@ enum ChatReducer {
             id: "report-\(taskId.map(String.init) ?? "\(Int(Date().timeIntervalSince1970 * 1_000_000))")",
             timestamp: now,
             text: report == nil ? event.summary : "",
-            taskReports: report.map { [$0] } ?? [], presented: event.files, stopReason: "stop", finalized: true)
+            taskReports: report.map { [$0] } ?? [],
+            presented: mergePresentedFiles([], stampPresentedTaskId(event.files, taskId)),
+            stopReason: "stop", finalized: true)
         if let taskId, !next.allTasks.contains(where: { $0.taskId == taskId }) {
             next = upsertTaskCard(next, TaskCard(taskId: taskId, subAgentName: report?.subAgentName ?? "",
                                                  task: report?.task ?? "", status: status), now: now)
@@ -929,7 +1065,20 @@ enum ChatReducer {
 
     private static func withLive(_ state: ChatState, _ transform: (AssistantEntry) -> AssistantEntry) -> ChatState {
         var entries = state.entries
-        if let index = entries.lastIndex(where: { $0.assistant?.live == true }) {
+        let liveIndex = entries.lastIndex(where: { $0.assistant?.live == true })
+        if let index = liveIndex, entries.dropFirst(index + 1).contains(where: { $0.isUser }) {
+            for i in entries.indices {
+                if case .assistant(var a) = entries[i], a.live {
+                    a.live = false
+                    a.finalized = true
+                    a.thinkingRunning = false
+                    entries[i] = .assistant(a)
+                }
+            }
+            let base = AssistantEntry(id: "live-\(state.streamGeneration)-\(Int(Date().timeIntervalSince1970 * 1_000_000))",
+                                      timestamp: Int64(Date().timeIntervalSince1970 * 1000), live: true)
+            entries.append(.assistant(transform(base)))
+        } else if let index = liveIndex {
             let a = entries[index].assistant!
             entries[index] = .assistant(transform(a))
         } else {
@@ -971,9 +1120,7 @@ enum ChatReducer {
     private static func foldReportIntoReply(_ reportRow: AssistantEntry, _ reply: AssistantEntry) -> AssistantEntry {
         var next = reply
         next.taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports)
-        next.presented = reportRow.presented + reply.presented.filter { file in
-            !reportRow.presented.contains(where: { $0.path == file.path })
-        }
+        next.presented = mergePresentedFiles(reportRow.presented, reply.presented)
         next.workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges
         return next
     }
@@ -998,9 +1145,7 @@ enum ChatReducer {
         merged.planCards = incoming.planCards.isEmpty ? prev.planCards : incoming.planCards
         merged.taskCards = mergeTaskCards(prev.taskCards, incoming.taskCards)
         merged.taskReports = mergeTaskReports(prev.taskReports, incoming.taskReports)
-        merged.presented = prev.presented + incoming.presented.filter { file in
-            !prev.presented.contains(where: { $0.path == file.path })
-        }
+        merged.presented = mergePresentedFiles(prev.presented, incoming.presented)
         merged.cards = mergeSchedules(prev.cards, incoming.cards)
         merged.error = incoming.error ?? prev.error
         merged.stopReason = preferStopReason(prev.stopReason, incoming.stopReason)

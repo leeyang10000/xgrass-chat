@@ -111,6 +111,78 @@ test("windows drive letters and long-path prefixes match", () => {
   assert.equal(presentedPathsMatch("a/out.md", "b/out.md"), false);
 });
 
+test("windows absolute and relative declarations of the same task collapse", () => {
+  const merged = mergePresentedFiles(
+    [
+      {
+        path: "pelican-cycling.svg",
+        description: "鹈鹕骑行",
+        taskId: 1,
+      },
+    ],
+    [
+      {
+        path: "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+        description: "鹈鹕骑行 SVG",
+      },
+    ],
+  );
+  assert.deepEqual(merged, [
+    {
+      path: "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+      description: "鹈鹕骑行 SVG",
+      taskId: 1,
+    },
+  ]);
+});
+
+test("slash and backslash spellings of the same absolute path collapse", () => {
+  const merged = mergePresentedFiles(
+    [
+      {
+        path: "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+        taskId: 1,
+      },
+    ],
+    [
+      {
+        path: "C:/Users/SKU1/.xgrass-chat/workspace/tasks/1/pelican-cycling.svg",
+        taskId: 1,
+      },
+    ],
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(
+    merged[0].path,
+    "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+  );
+});
+
+test("same file name under different task ids stays separate", () => {
+  const merged = mergePresentedFiles(
+    [
+      {
+        path: "C:\\work\\tasks\\1\\pelican-cycling.svg",
+        taskId: 1,
+      },
+      {
+        path: "C:/work/tasks/2/pelican-cycling.svg",
+        taskId: 2,
+      },
+      {
+        path: "pelican-cycling.svg",
+        taskId: 2,
+      },
+    ],
+    [],
+  );
+  assert.equal(merged.length, 2);
+  assert.deepEqual(
+    merged.map((file) => file.taskId),
+    [1, 2],
+  );
+});
+
 test("names and type labels use Windows and POSIX paths", () => {
   assert.equal(fileBasename("C:\\out\\deck.pptx"), "deck.pptx");
   assert.equal(fileBasename("/tmp/weather.py"), "weather.py");

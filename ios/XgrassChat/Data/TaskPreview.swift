@@ -52,6 +52,7 @@ enum TaskPreview {
             live: false,
             finalized: true
         )
+        row.presented = mergePresentedFiles([], payload.summaryFiles)
         row.workerSummary = WorkerSummaryCard(
             title: payload.summaryTitle,
             summary: text,
@@ -66,6 +67,7 @@ enum TaskPreview {
         if let index = entries.lastIndex(where: { $0.assistant != nil }),
            var assistant = entries[index].assistant {
             assistant.workerSummary = summary
+            assistant.presented = mergePresentedFiles(assistant.presented, summary.files)
             var next = entries
             next[index] = .assistant(assistant)
             return next
@@ -77,6 +79,7 @@ enum TaskPreview {
             live: false,
             finalized: true
         )
+        row.presented = mergePresentedFiles([], summary.files)
         row.workerSummary = summary
         return entries + [.assistant(row)]
     }

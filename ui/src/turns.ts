@@ -835,6 +835,11 @@ export function startContinuedTurn(assistant: AssistantEntry): AssistantEntry {
   };
 }
 
+/** True when a new user round already started below the live assistant row. */
+export function userAfterLive(entries: Entry[], liveIndex: number): boolean {
+  return entries.slice(liveIndex + 1).some((entry) => entry.kind === "user");
+}
+
 export function withLiveAssistant(
   entries: Entry[],
   mutate: (assistant: AssistantEntry) => AssistantEntry,
@@ -844,6 +849,14 @@ export function withLiveAssistant(
   if (index === -1) {
     if (!create) return entries;
     return [...entries, mutate(newAssistant())];
+  }
+  if (userAfterLive(entries, index)) {
+    // A new round is already queued below the old live row: settle it and open
+    // a fresh assistant under the trailing user so its events never land above.
+    const settled = settleLiveAssistants(entries, "interrupted");
+    const trailing = settled[settled.length - 1];
+    const startedAt = trailing?.kind === "user" ? trailing.timestamp : undefined;
+    return [...settled, mutate(newAssistant(startedAt))];
   }
   const next = [...entries];
   next[index] = mutate(next[index] as AssistantEntry);
@@ -973,7 +986,7 @@ export function applyUserEvent(
         : undefined,
     plan: event.plan || undefined,
   };
-  return [...entries, entry];
+  return [...settleLiveAssistants(entries, "interrupted"), entry];
 }
 
 /**
@@ -986,10 +999,24 @@ export function applyLiveSnapshot(
   snapshot: LiveSnapshotEvent,
 ): Entry[] {
   if (!snapshot.busy) return entries;
-  const existingIndex = liveAssistantIndex(entries);
+  const liveIndex = liveAssistantIndex(entries);
+  const stale =
+    liveIndex !== -1 && userAfterLive(entries, liveIndex);
+  const baseEntries =
+    stale && liveIndex !== -1
+      ? settleLiveAssistants(entries, "interrupted")
+      : entries;
+  const existingIndex =
+    liveIndex === -1 || stale ? -1 : liveIndex;
   const existing =
-    existingIndex !== -1 ? (entries[existingIndex] as AssistantEntry) : null;
-  const blank = newAssistant(existing?.startedAt ?? Date.now());
+    existingIndex !== -1 ? (baseEntries[existingIndex] as AssistantEntry) : null;
+  const trailingUser = stale
+    ? [...baseEntries].reverse().find((entry) => entry.kind === "user")
+    : undefined;
+  const startedAt =
+    existing?.startedAt ??
+    (trailingUser?.kind === "user" ? trailingUser.timestamp : Date.now());
+  const blank = newAssistant(startedAt);
   let hydrated: AssistantEntry = existing
     ? { ...blank, id: existing.id, startedAt: existing.startedAt }
     : blank;
@@ -1016,8 +1043,8 @@ export function applyLiveSnapshot(
     });
   }
   if (snapshot.text) hydrated = appendText(hydrated, snapshot.text);
-  if (existingIndex === -1) return [...entries, hydrated];
-  const next = [...entries];
+  if (existingIndex === -1) return [...baseEntries, hydrated];
+  const next = [...baseEntries];
   next[existingIndex] = hydrated;
   return next;
 }

@@ -323,9 +323,10 @@ struct TaskReportCard: Codable, Equatable, Sendable {
 }
 
 struct PresentedFile: Equatable, Sendable, Identifiable {
-    var id: String { path }
+    var id: String { taskId.map { "\($0)|\(path)" } ?? path }
     let path: String
     let description: String?
+    var taskId: Int? = nil
 }
 
 struct WorkerSummaryCard: Equatable, Sendable {
@@ -441,7 +442,7 @@ struct ChatEvent: Equatable, Sendable {
         event.occurrenceAt = raw.longOrNull("occurrence_at")
         event.taskId = raw.intOrNull("task_id")
         event.taskReport = raw.obj("task_report").map { TaskReportCard.from($0) }
-        event.files = raw.objects("files").map { PresentedFile(path: $0.str("path"), description: $0.strOrNull("description")) }
+        event.files = raw.objects("files").compactMap { presentedFileFrom($0) }
         event.summary = raw.str("summary")
         event.agent = raw.obj("agent")
         event.message = raw.str("message")
@@ -513,7 +514,7 @@ struct TaskPreviewPayload: Equatable {
             },
             messages: o.objects("messages"),
             summary: summary?.strOrNull("summary"), summaryTitle: summary?.strOrNull("title"),
-            summaryFiles: summary?.objects("files").map { PresentedFile(path: $0.str("path"), description: $0.strOrNull("description")) } ?? [],
+            summaryFiles: summary?.objects("files").compactMap { presentedFileFrom($0) } ?? [],
             pendingQuestion: pending.map { p in
                 QuestionAsk(requestId: p.str("requestId"), questions: p.objects("questions").map { QuestionSpec.from($0) })
             })

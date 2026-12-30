@@ -2670,7 +2670,7 @@ html.dialog-open .topbar {
   gap: 4px;
   width: auto;
   max-width: 100%;
-  margin: 0 0 8px;
+  margin: 8px 0;
 }
 
 .turn-task {

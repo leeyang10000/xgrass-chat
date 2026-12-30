@@ -29,7 +29,7 @@ import {
 import { Markdown } from "./Markdown";
 import { ScheduleCard } from "./ScheduleCard";
 import { PlanFileCard } from "./PlanFileCard";
-import { presentedPathsMatch } from "../present";
+import { mergePresentedFiles } from "../present";
 import { PresentedFiles } from "./PresentedFiles";
 import { ChangedFiles } from "./ChangedFiles";
 import { TaskMentionHost } from "./TaskMentionHost";
@@ -275,11 +275,9 @@ export const AssistantView = memo(function AssistantView({
   ]
     .filter((value) => value.trim())
     .join("\n\n");
-  const workerSummaryFiles = (entry.workerSummary?.files ?? []).filter(
-    (file) =>
-      !entry.presented.some((presented) =>
-        presentedPathsMatch(presented.path, file.path),
-      ),
+  const presentedFiles = mergePresentedFiles(
+    entry.presented,
+    entry.workerSummary?.files ?? [],
   );
   const failed =
     !aborted &&
@@ -539,9 +537,9 @@ export const AssistantView = memo(function AssistantView({
       data-entry-id={entry.id}
       data-history={history || undefined}
     >
+      <TurnTaskHeaders tasks={headerTasks} />
       {currentProcess}
       {processBar}
-      <TurnTaskHeaders tasks={headerTasks} />
 
       {processOpen &&
       (processLoading || entry.processPending) &&
@@ -582,12 +580,9 @@ export const AssistantView = memo(function AssistantView({
         </div>
       ) : null}
 
-      {entry.presented.length > 0 || workerSummaryFiles.length > 0 ? (
+      {presentedFiles.length > 0 ? (
         <div className="card-row card-row-stretch">
-          <PresentedFiles
-            files={[...entry.presented, ...workerSummaryFiles]}
-            tasks={taskMentions}
-          />
+          <PresentedFiles files={presentedFiles} tasks={taskMentions} />
         </div>
       ) : null}
 

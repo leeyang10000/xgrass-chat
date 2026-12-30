@@ -309,7 +309,18 @@ data class TaskReportCard(
     }
 }
 
-data class PresentedFile(val path: String, val description: String? = null)
+data class PresentedFile(
+    val path: String,
+    val description: String? = null,
+    val taskId: Int? = null,
+)
+
+fun presentedFileFrom(o: JsonObject): PresentedFile? {
+    val path = o.str("path").trim()
+    if (path.isEmpty()) return null
+    val taskId = o.intOrNull("taskId")?.takeIf { it > 0 }
+    return PresentedFile(path, o.strOrNull("description"), taskId)
+}
 
 data class WorkerSummaryCard(
     val title: String? = null,
@@ -431,7 +442,7 @@ data class ChatEvent(
                 },
                 taskId = raw.intOrNull("task_id"),
                 taskReport = raw.obj("task_report")?.let { TaskReportCard.fromJson(it) },
-                files = raw.arr("files").objects().map { PresentedFile(it.str("path"), it.strOrNull("description")) },
+                files = raw.arr("files").objects().mapNotNull { presentedFileFrom(it) },
                 summary = raw.str("summary"),
                 agent = raw.obj("agent"),
                 message = raw.str("message"),
@@ -512,8 +523,8 @@ data class TaskPreviewPayload(
                 messages = o.arr("messages").objects(),
                 summary = summaryObj?.strOrNull("summary"),
                 summaryTitle = summaryObj?.strOrNull("title"),
-                summaryFiles = summaryObj?.arr("files")?.objects()?.map {
-                    PresentedFile(it.str("path"), it.strOrNull("description"))
+                summaryFiles = summaryObj?.arr("files")?.objects()?.mapNotNull {
+                    presentedFileFrom(it)
                 } ?: emptyList(),
                 pendingQuestion = pending?.let {
                     QuestionAsk(

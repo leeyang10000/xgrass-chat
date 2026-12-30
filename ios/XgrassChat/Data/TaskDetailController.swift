@@ -386,10 +386,7 @@ final class TaskDetailController: ObservableObject {
             guard let agent = event.agent, let text = agent.strOrNull("summary"), !text.isEmpty else { return }
             if let title = agent.strOrNull("title") { state.summaryTitle = title }
             state.summary = text
-            let files = agent.objects("files").compactMap { file -> PresentedFile? in
-                let path = file.str("path")
-                return path.isEmpty ? nil : PresentedFile(path: path, description: file.strOrNull("description"))
-            }
+            let files = agent.objects("files").compactMap { presentedFileFrom($0) }
             if !files.isEmpty { state.summaryFiles = files }
             state.entries = TaskPreview.applyWorkerSummary(
                 state.entries,
@@ -509,10 +506,7 @@ final class TaskDetailController: ObservableObject {
             let content = agent.str("content")
             let details = agent.obj("details")
             let todos = ChatReducer.parseTodos(details)
-            let files = details?.objects("files").compactMap { file -> PresentedFile? in
-                let path = file.str("path")
-                return path.isEmpty ? nil : PresentedFile(path: path, description: file.strOrNull("description"))
-            } ?? []
+            let files = details?.objects("files").compactMap { presentedFileFrom($0) } ?? []
             updateLive { assistant in
                 var next = assistant
                 next.tools = next.tools.map { tool in
@@ -524,10 +518,7 @@ final class TaskDetailController: ObservableObject {
                     if !todos.isEmpty { updated.todos = todos }
                     return updated
                 }
-                var seen = Set(next.presented.map(\.path))
-                for file in files where seen.insert(file.path).inserted {
-                    next.presented.append(file)
-                }
+                next.presented = mergePresentedFiles(next.presented, files)
                 return next
             }
             state.status = "running"
@@ -641,8 +632,7 @@ final class TaskDetailController: ObservableObject {
             var seenTasks = Set(entry.taskCards.map(\.taskId))
             next.taskCards = entry.taskCards + parsed.taskCards.filter { seenTasks.insert($0.taskId).inserted }
             next.taskReports = entry.taskReports + parsed.taskReports
-            var seenPaths = Set(entry.presented.map(\.path))
-            next.presented = entry.presented + parsed.presented.filter { seenPaths.insert($0.path).inserted }
+            next.presented = mergePresentedFiles(entry.presented, parsed.presented)
             var seenCards = Set(entry.cards.map(\.id))
             next.cards = entry.cards + parsed.cards.filter { seenCards.insert($0.id).inserted }
         }

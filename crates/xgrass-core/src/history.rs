@@ -665,7 +665,7 @@ fn preview_summary(events: &[xgrass_harness::session::SessionEvent]) -> Value {
 
 fn turn_surface(events: &[xgrass_harness::session::SessionEvent], seq: u64) -> Option<Vec<u64>> {
     let start = events.iter().position(|event| event.seq == seq)?;
-    if events[start].kind != "assistant/message" {
+    if events[start].kind != "assistant/message" && events[start].kind != "assistant/attempt" {
         return None;
     }
     let mut surface = vec![seq];
@@ -721,6 +721,7 @@ fn overlay_turn_stop_reasons(
 ) {
     let mut seq_to_turn: HashMap<u64, u64> = HashMap::new();
     let mut turn_reason: HashMap<u64, String> = HashMap::new();
+    let mut turn_error: HashMap<u64, String> = HashMap::new();
     let mut open_turn: Option<u64> = None;
     for event in events {
         match event.kind.as_str() {
@@ -743,6 +744,11 @@ fn overlay_turn_stop_reasons(
                     .and_then(Value::as_str);
                 if let Some(turn) = turn {
                     if let Some(reason) = map_turn_end_to_stop(kind) {
+                        if reason == "error" {
+                            if let Some(message) = reason_value_error_message(event) {
+                                turn_error.insert(turn, message);
+                            }
+                        }
                         turn_reason.insert(turn, reason.into());
                     }
                     if open_turn == Some(turn) {
@@ -750,7 +756,7 @@ fn overlay_turn_stop_reasons(
                     }
                 }
             }
-            "assistant/message" => {
+            "assistant/message" | "assistant/attempt" => {
                 if let Some(turn) = event.data.get("turn").and_then(Value::as_u64).or(open_turn) {
                     seq_to_turn.insert(event.seq, turn);
                 }
@@ -765,7 +771,10 @@ fn overlay_turn_stop_reasons(
     }
     for item in items {
         let TranscriptItem::Assistant {
-            seq, stop_reason, ..
+            seq,
+            stop_reason,
+            error,
+            ..
         } = item
         else {
             continue;
@@ -779,7 +788,144 @@ fn overlay_turn_stop_reasons(
         if stop_reason_rank(reason) > stop_reason_rank(stop_reason) {
             *stop_reason = reason.clone();
         }
+        if error.is_none() {
+            if let Some(message) = turn_error.get(turn) {
+                *error = Some(message.clone());
+            }
+        }
     }
+}
+
+fn reason_value_error_message(event: &xgrass_harness::session::SessionEvent) -> Option<String> {
+    event
+        .data
+        .get("reason")
+        .and_then(|reason| reason.get("error"))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+}
+
+/// Attempt seqs for failed terminal rounds. An attempt followed by a successful
+/// `assistant/message` in the same human round is a retry and stays hidden.
+fn failed_attempt_seqs(
+    events: &[xgrass_harness::session::SessionEvent],
+    surface: &[u64],
+) -> std::collections::HashSet<u64> {
+    let mut result = std::collections::HashSet::new();
+    let first_surface = surface.iter().min().copied();
+    let page_end = surface
+        .iter()
+        .max()
+        .copied()
+        .map(|max_seq| {
+            events
+                .iter()
+                .filter(|event| event.seq > max_seq && is_human_user(event))
+                .map(|event| event.seq)
+                .min()
+                .unwrap_or(u64::MAX)
+        })
+        .unwrap_or(u64::MAX);
+    let in_page = |seq: u64| match first_surface {
+        Some(start) => seq >= start && seq < page_end,
+        None => true,
+    };
+    let mut candidate: Option<u64> = None;
+    for event in events {
+        if is_human_user(event) {
+            if let Some(seq) = candidate.take() {
+                result.insert(seq);
+            }
+            continue;
+        }
+        match event.kind.as_str() {
+            "assistant/message" => {
+                candidate = None;
+            }
+            "assistant/attempt" => {
+                if in_page(event.seq) && event.data.get("message").is_some() {
+                    candidate = Some(event.seq);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(seq) = candidate {
+        result.insert(seq);
+    }
+    result
+}
+
+fn outline_attempt_item(event: &xgrass_harness::session::SessionEvent) -> Option<TranscriptItem> {
+    let (text, mut process, presented) = outline_from_assistant(&event.data)?;
+    process.pending = true;
+    Some(TranscriptItem::Assistant {
+        seq: event.seq,
+        text,
+        thinking: String::new(),
+        timestamp: event.time,
+        tools: Vec::new(),
+        stop_reason: "stop".into(),
+        error: None,
+        usage: None,
+        task_report: None,
+        workspace_changes: None,
+        worker_summary: None,
+        app_messages: Vec::new(),
+        process: Some(process),
+        presented,
+    })
+}
+
+fn transcript_attempt_item(
+    event: &xgrass_harness::session::SessionEvent,
+    timings: &BTreeMap<(u64, u64), Value>,
+) -> Option<TranscriptItem> {
+    let value = event.data.get("message")?;
+    let message = serde_json::from_value::<Message>(value.clone()).ok()?;
+    let Message::Assistant { content, .. } = &message else {
+        return None;
+    };
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut tools = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Text { text: value } => text.push_str(value),
+            ContentBlock::Reasoning { text: value } => thinking.push_str(value),
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => tools.push(ToolItem {
+                id: id.clone(),
+                name: name.clone(),
+                args: serde_json::from_str(arguments).unwrap_or_else(|_| json!({})),
+                content: None,
+                is_error: false,
+                details: None,
+            }),
+            _ => {}
+        }
+    }
+    Some(TranscriptItem::Assistant {
+        seq: event.seq,
+        text,
+        thinking,
+        timestamp: event.time,
+        tools,
+        stop_reason: "stop".into(),
+        error: None,
+        usage: usage_view_from_event(&event.data, timings),
+        task_report: None,
+        workspace_changes: None,
+        worker_summary: None,
+        app_messages: Vec::new(),
+        process: None,
+        presented: Vec::new(),
+    })
 }
 
 fn transcript_outline(
@@ -789,6 +935,7 @@ fn transcript_outline(
     let mut items: Vec<TranscriptItem> = Vec::new();
     let mut last_round_assistant: Option<usize> = None;
     let timings = collect_timings(events);
+    let failed_attempts = failed_attempt_seqs(events, surface);
     let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
     let first_surface = surface.iter().min().copied();
     let page_end = surface
@@ -844,6 +991,12 @@ fn transcript_outline(
                 presented: Vec::new(),
             });
             last_round_assistant = Some(items.len() - 1);
+            continue;
+        }
+        if event.kind == "assistant/attempt" && failed_attempts.contains(&event.seq) {
+            if let Some(item) = outline_attempt_item(event) {
+                items.push(item);
+            }
             continue;
         }
         if !surface_set.contains(&event.seq) {
@@ -1063,13 +1216,58 @@ pub(crate) fn presented_paths_match(a: &str, b: &str) -> bool {
     } else {
         (right, left)
     };
-    if windows {
-        longer.to_ascii_lowercase().ends_with(&format!(
-            "/{}",
-            shorter.to_ascii_lowercase()
-        ))
+    let suffix = if shorter.starts_with('/') {
+        shorter.clone()
     } else {
-        longer.ends_with(&format!("/{shorter}"))
+        format!("/{shorter}")
+    };
+    if windows {
+        longer.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())
+    } else {
+        longer.ends_with(&suffix)
+    }
+}
+
+fn presented_basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn presented_task_id(value: &Value) -> Option<i64> {
+    value
+        .get("taskId")
+        .and_then(Value::as_i64)
+        .filter(|task_id| *task_id > 0)
+}
+
+/// Same physical delivery: path equivalence, or the same task's file name when
+/// a Windows absolute path and a relative declaration lost their suffix match.
+fn presented_references_match(existing: &Value, incoming: &Value, path: &str) -> bool {
+    let existing_path = existing.get("path").and_then(Value::as_str).unwrap_or("");
+    let existing_task = presented_task_id(existing);
+    let incoming_task = presented_task_id(incoming);
+    if existing_task.is_some() && incoming_task.is_some() && existing_task != incoming_task {
+        return false;
+    }
+    if presented_paths_match(existing_path, path) {
+        return true;
+    }
+    let (Some(left_task), Some(right_task)) = (existing_task, incoming_task) else {
+        return false;
+    };
+    if left_task != right_task {
+        return false;
+    }
+    let left_name = presented_basename(existing_path);
+    let right_name = presented_basename(path);
+    if left_name.is_empty() || right_name.is_empty() {
+        return false;
+    }
+    let left_key = presented_path_key(existing_path);
+    let right_key = presented_path_key(path);
+    if looks_windows_path(&left_key) || looks_windows_path(&right_key) {
+        left_name.eq_ignore_ascii_case(right_name)
+    } else {
+        left_name == right_name
     }
 }
 
@@ -1096,11 +1294,10 @@ fn merge_one_presented(current: &mut Vec<Value>, file: Value) {
     let Some(path) = file.get("path").and_then(Value::as_str).map(str::to_string) else {
         return;
     };
-    if let Some(index) = current.iter().position(|item| {
-        item.get("path")
-            .and_then(Value::as_str)
-            .is_some_and(|existing| presented_paths_match(existing, &path))
-    }) {
+    if let Some(index) = current
+        .iter()
+        .position(|item| presented_references_match(item, &file, &path))
+    {
         let kept_path = current[index]
             .get("path")
             .and_then(Value::as_str)
@@ -1110,6 +1307,10 @@ fn merge_one_presented(current: &mut Vec<Value>, file: Value) {
             .get("description")
             .cloned()
             .or_else(|| current[index].get("description").cloned());
+        let kept_task = file
+            .get("taskId")
+            .cloned()
+            .or_else(|| current[index].get("taskId").cloned());
         current[index] = file;
         if let Some(object) = current[index].as_object_mut() {
             object.insert("path".into(), json!(kept_path));
@@ -1119,6 +1320,14 @@ fn merge_one_presented(current: &mut Vec<Value>, file: Value) {
                 }
                 None => {
                     object.remove("description");
+                }
+            }
+            match kept_task {
+                Some(task_id) => {
+                    object.insert("taskId".into(), task_id);
+                }
+                None => {
+                    object.remove("taskId");
                 }
             }
         }
@@ -1229,6 +1438,7 @@ fn transcript_items(
     let mut last_round_assistant: Option<usize> = None;
     let mut last_assistant_by_turn: HashMap<u64, usize> = HashMap::new();
     let timings = collect_timings(events);
+    let failed_attempts = failed_attempt_seqs(events, surface);
 
     let surface_set: std::collections::HashSet<u64> = surface.iter().copied().collect();
     let first_surface = surface.iter().min().copied();
@@ -1292,6 +1502,19 @@ fn transcript_items(
             let index = items.len() - 1;
             last_round_assistant = Some(index);
             last_assistant = Some(index);
+            continue;
+        }
+        if event.kind == "assistant/attempt" && failed_attempts.contains(&event.seq) {
+            if let Some(item) = transcript_attempt_item(event, &timings) {
+                items.push(item);
+                let index = items.len() - 1;
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64).filter(|turn| *turn > 0)
+                {
+                    last_assistant_by_turn.insert(turn, index);
+                }
+                last_assistant = Some(index);
+                last_round_assistant = Some(index);
+            }
             continue;
         }
         if !surface_set.contains(&event.seq) {
@@ -3502,6 +3725,141 @@ mod tests {
         let messages = built["messages"].as_array().unwrap();
         assert!(messages[1].get("appMessages").is_none());
         assert_eq!(messages[1]["text"], "Hi.");
+    }
+
+    #[test]
+    fn windows_absolute_and_relative_same_task_presented_files_collapse() {
+        let mut files = vec![json!({
+            "path": "pelican-cycling.svg",
+            "description": "relative",
+            "taskId": 1
+        })];
+        merge_presented(
+            &mut files,
+            vec![json!({
+                "path": "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+                "description": "absolute"
+            })],
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0]["path"],
+            "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg"
+        );
+        assert_eq!(files[0]["description"], "absolute");
+        assert_eq!(files[0]["taskId"], 1);
+    }
+
+    #[test]
+    fn presented_files_in_different_tasks_do_not_collapse() {
+        let mut files = vec![
+            json!({ "path": "C:\\work\\tasks\\1\\pelican-cycling.svg", "taskId": 1 }),
+            json!({ "path": "C:/work/tasks/2/pelican-cycling.svg", "taskId": 2 }),
+        ];
+        let mut incoming = vec![json!({ "path": "pelican-cycling.svg", "taskId": 2 })];
+        merge_presented(&mut files, std::mem::take(&mut incoming));
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn failed_thinking_attempt_replays_as_process_row_without_entering_surface() {
+        let attempt = Message::assistant(
+            vec![ContentBlock::Reasoning {
+                text: "long private thinking".into(),
+            }],
+            "p",
+            "m",
+        );
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("answer")).unwrap(),
+            ),
+            event(1, "turn/start", json!({ "turn": 1 })),
+            event(
+                2,
+                "assistant/attempt",
+                json!({ "turn": 1, "step": 0, "message": attempt }),
+            ),
+            event(
+                3,
+                "turn/end",
+                json!({
+                    "turn": 1,
+                    "reason": {
+                        "kind": "error",
+                        "error": { "code": "REASONING_BUDGET", "message": "reasoning budget exceeded" }
+                    }
+                }),
+            ),
+        ];
+        let (outline, _) = build_task_preview(&events);
+        let messages = outline.as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["seq"], 2);
+        assert!(messages[1]["process"]["thoughts"].as_u64().unwrap() >= 1);
+        assert_eq!(messages[1]["process"]["pending"], true);
+        assert_eq!(messages[1]["stopReason"], "error");
+        assert_eq!(messages[1]["error"], "reasoning budget exceeded");
+        let turn = build_task_preview_turn(&events, 2).expect("attempt turn");
+        assert_eq!(turn["seq"], 2);
+        assert!(turn["thinking"].as_str().unwrap().contains("long private thinking"));
+        let full = build_task_full_for_test(&events);
+        assert!(full.iter().any(|message| message["role"] == "assistant"
+            && message["seq"] == 2
+            && message["thinking"] == "long private thinking"));
+    }
+
+    fn build_task_full_for_test(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Value> {
+        let (messages, _) = build_task_preview_full(events);
+        messages.as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn retried_attempt_before_a_successful_reply_is_not_duplicated() {
+        let attempt = Message::assistant(
+            vec![ContentBlock::Reasoning {
+                text: "partial thought".into(),
+            }],
+            "p",
+            "m",
+        );
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("go")).unwrap(),
+            ),
+            event(1, "turn/start", json!({ "turn": 1 })),
+            event(
+                2,
+                "assistant/attempt",
+                json!({ "turn": 1, "step": 0, "message": attempt }),
+            ),
+            event(
+                3,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "step": 0,
+                    "stopReason": "stop",
+                    "message": Message::assistant(vec![ContentBlock::text("done")], "p", "m"),
+                }),
+            ),
+            event(
+                4,
+                "turn/end",
+                json!({ "turn": 1, "reason": { "kind": "completed" } }),
+            ),
+        ];
+        let (outline, _) = build_task_preview(&events);
+        let messages = outline.as_array().unwrap();
+        let assistants: Vec<&Value> = messages.iter().filter(|item| item["role"] == "assistant").collect();
+        assert_eq!(assistants.len(), 1);
+        assert_eq!(assistants[0]["text"], "done");
+        assert_eq!(assistants[0]["seq"], 3);
     }
 
     #[test]

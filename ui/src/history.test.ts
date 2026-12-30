@@ -6,6 +6,7 @@ import {
   normalizePreviewTurn,
 } from "./history.ts";
 import { questionFromTool } from "./question.ts";
+import { mergePresentedFiles } from "./present.ts";
 import type {
   AssistantEntry,
   HistoryItem,
@@ -226,6 +227,38 @@ test("outline presented files paint without loading tool bodies", () => {
   assert.deepEqual(entry.presented, [
     { path: "/tmp/game.html", description: "贪吃蛇" },
   ]);
+});
+
+test("a failed attempt outline row loads its thinking by attempt seq", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 7,
+        text: "",
+        stopReason: "error",
+        error: "reasoning budget exceeded",
+        process: { thoughts: 1, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.processPending, true);
+  assert.deepEqual(entry.processSeqs, [7]);
+  assert.equal(entry.stopReason, "error");
+  assert.equal(entry.error, "reasoning budget exceeded");
+  const filled = applyProcessTurns(entry, [
+    { seq: 7, thinking: "long private thinking", tools: [] },
+  ]);
+  assert.equal(filled.processPending, false);
+  const process = filled.blocks.find((block) => block.kind === "process");
+  assert.ok(process && process.kind === "process");
+  const thinking = process.steps.find((step) => step.kind === "thinking");
+  assert.equal(thinking?.kind, "thinking");
+  if (thinking?.kind === "thinking") {
+    assert.equal(thinking.text, "long private thinking");
+  }
 });
 
 test("outline process buckets keep counts until tools load", () => {
@@ -1090,6 +1123,55 @@ test("a worker present and summary.files for the same file collapse to one card"
       taskId: 11,
     },
   ]);
+});
+
+test("a report presented file and worker summary file for the same task render once", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        text: "done",
+        taskReport: {
+          taskId: 1,
+          subAgentId: 2,
+          subAgentName: "worker",
+          task: "pelican",
+          summary: "done",
+          status: "completed",
+        },
+        presented: [
+          {
+            path: "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+            description: "absolute",
+          },
+        ],
+        workerSummary: {
+          title: "Pelican",
+          summary: "Finished.",
+          files: [
+            {
+              path: "pelican-cycling.svg",
+              description: "relative",
+              taskId: 1,
+            },
+          ],
+        },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  assert.equal(entry.presented.length, 1);
+  const rendered = mergePresentedFiles(
+    entry.presented,
+    entry.workerSummary?.files ?? [],
+  );
+  assert.equal(rendered.length, 1);
+  assert.equal(
+    rendered[0].path,
+    "C:\\Users\\SKU1\\.xgrass-chat\\workspace\\tasks\\1\\pelican-cycling.svg",
+  );
+  assert.equal(rendered[0].taskId, 1);
 });
 
 test("a later present call overrides the same path and keeps turn order", () => {
