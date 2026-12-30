@@ -145,10 +145,8 @@ auto-replayed after a disconnect.
 > mainline; CI and `publish-android.yml` run Gradle from `android/` and
 > publish `android-v<versionName>`. The native iOS client in `ios/`
 > (`com.xgrass.chat.ios`, SwiftUI, iPhone, iOS 17+) is a fourth remote shell
-> over the same contracts. The React Native client in `mobile/`
-> (`top.xgrass.chat`) is paused and kept for source, tests and `mobile-v*`
-> history only. The three mobile packages can coexist and do not read or
-> migrate each other's data.
+> over the same contracts. The two native packages do not read or migrate
+> each other's data.
 
 The Android module is a third remote shell over the same two contracts:
 

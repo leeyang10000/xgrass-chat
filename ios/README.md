@@ -1,6 +1,6 @@
 # Xgrass Chat iOS 原生客户端
 
-独立 SwiftUI iPhone 客户端（iOS 17+，`com.xgrass.chat.ios`）。它与 Android 原生主线（`android/`）使用同一套 Harness / Server 协议，不迁移 RN 工程（`mobile/`）的旧凭据或代码。手机只作为远端节点遥控壳：Harness、工具、PTY、浏览器、CUA 与 Apps 运行时都运行在节点机器上。
+独立 SwiftUI iPhone 客户端（iOS 17+，`com.xgrass.chat.ios`）。它与 Android 原生主线（`android/`）使用同一套 Harness / Server 协议。手机只作为远端节点遥控壳：Harness、工具、PTY、浏览器、CUA 与 Apps 运行时都运行在节点机器上。
 
 ## 目录结构
 

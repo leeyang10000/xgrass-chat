@@ -4,8 +4,7 @@ These JSON fixtures are the shared, versioned cross-endpoint contract for the
 Harness data plane (`xgrass-host` / `xgrass-harness`), the Server control plane
 (`xgrass-server`), the shared UI (`ui/`), the Android native client
 (`android/`, Kotlin + Jetpack Compose, `com.xgrass.chat`), and the iOS native
-client (`ios/`, SwiftUI, `com.xgrass.chat.ios`). The React Native client
-(`mobile/`, Android/iOS) is paused and kept for source/history only.
+client (`ios/`, SwiftUI, `com.xgrass.chat.ios`).
 
 - `protocol_version` is the integer major version `1`.
 - New protocol fields are `snake_case`; legacy business fields keep their
@@ -266,4 +265,3 @@ root (`XGRASS_APP_DATA`); `data/` is never part of an export zip. Every client
 - `pnpm --dir ui test` (includes `src/transport-contract.test.ts`)
 - `cd android && ./gradlew :app:testDebugUnitTest` (active Android native client; consumes these fixtures)
 - `pnpm run test:builtin-apps`
-- `pnpm --dir mobile test` (paused React Native client; kept for history/reference only)

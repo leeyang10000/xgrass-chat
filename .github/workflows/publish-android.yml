@@ -182,7 +182,7 @@ jobs:
           Xgrass Chat Android \`${VERSION_NAME}\` (${VERSION_CODE})
 
           - Source commit: \`${SOURCE_SHA}\`
-          - Application id: \`com.xgrass.chat\` (Kotlin + Jetpack Compose native client; installs alongside \`top.xgrass.chat\`)
+          - Application id: \`com.xgrass.chat\` (Kotlin + Jetpack Compose native client)
           - minSdk 26 / targetSdk 35
           - Server: \`https://chat-server.example.com\` (release build; no debug Server override)
           - ${signing_line}

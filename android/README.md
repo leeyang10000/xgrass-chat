@@ -1,6 +1,6 @@
 # Xgrass Chat Android 客户端（原生主线）
 
-> **主入口**：本目录是恢复后的 Android 原生主线（Kotlin + Jetpack Compose，`com.xgrass.chat`）。`mobile/` 的 React Native Android/iOS 构建、测试与发布已暂停，仅保留源码、测试、历史产物与 `mobile-v*` 标签。两包（`com.xgrass.chat` 与 `top.xgrass.chat`）仍可共存，原生应用不读取或迁移 RN 数据。CI 与手动发布从 `android/` 运行 Gradle，产物发布到 `android-v<versionName>`（`xgrass-chat-android-<versionName>.apk` 与 `.sha256`），正式发版前需核对历史版本号、签名和标签，不覆盖旧版。
+> **主入口**：本目录是 Android 原生主线（Kotlin + Jetpack Compose，`com.xgrass.chat`）。CI 与手动发布从 `android/` 运行 Gradle，产物发布到 `android-v<versionName>`（`xgrass-chat-android-<versionName>.apk` 与 `.sha256`），正式发版前需核对历史版本号、签名和标签，不覆盖旧版。
 
 原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 只是第三个远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机运行 `xgrass-harness`、CUA、PTY 或 Apps 运行时。
 
