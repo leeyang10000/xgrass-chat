@@ -392,6 +392,14 @@ class HarnessApiTest {
         assertEquals("tls_certificate", trust.code)
         assertTrue(trust.certificate)
         assertTrue(trust.message!!.contains("证书不受信任"))
+
+        val hostnameAware = HarnessApi.sslFailure(
+            "Domain specific configurations require that hostname aware checkServerTrusted(X509Certificate[], String, String) is used",
+        )
+        assertEquals("network_error", hostnameAware.code)
+        assertTrue(hostnameAware.network)
+        assertFalse(hostnameAware.certificate)
+        assertFalse(hostnameAware.message!!.contains("证书不受信任"))
     }
 
     @Test

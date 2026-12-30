@@ -97,14 +97,24 @@ class ConnectionPolicyTest {
         assertTrue(
             HarnessError("tls handshake", phase = RequestPhase.TLS).isFallbackEligible(),
         )
-        assertFalse(
+        assertTrue(
             HarnessError("bad pin", network = true, certificate = true, source = ErrorSource.TLS, phase = RequestPhase.TLS)
                 .isFallbackEligible(),
+        )
+        assertTrue(
+            HarnessError("节点 TLS 证书不受信任", code = "tls_certificate", certificate = true, source = ErrorSource.TLS)
+                .isFallbackEligible(),
+        )
+        assertTrue(
+            HarnessError("origin not allowed", status = 403, code = "forbidden_origin").isFallbackEligible(),
         )
         assertFalse(HarnessError("bad id", code = "identity_mismatch", phase = RequestPhase.AUTH).isFallbackEligible())
         assertFalse(
             HarnessError("offline", network = true, status = 401, code = "network_error", source = ErrorSource.NETWORK)
                 .isFallbackEligible(),
+        )
+        assertFalse(
+            HarnessError("credential type", status = 403, code = "forbidden").isFallbackEligible(),
         )
     }
 }

@@ -678,39 +678,41 @@ final class ConnectionController: ObservableObject {
             lastError = "尚未登录 Server 账号"
             return
         }
-        let relayAPI = key.relayStatus == "ready" ? Self.trustedRelayOrigin(key.relayEndpoint) : nil
-        if waitForLan, !forceRelay {
+        await refreshKeys()
+        if !forceRelay {
             connectingText = "正在发现局域网节点…"
             _ = await waitForLanCandidate(harnessId: key.harnessId)
             guard attempt == connectionAttempt else { return }
         }
-        let lanCandidate = !forceRelay ? lanCandidates.first { $0.harnessId == key.harnessId && !lanConflicts.contains($0.harnessId) } : nil
+        let liveKey = claimedKeys.first(where: { $0.id == key.id }) ?? key
+        let relayAPI = liveKey.relayStatus == "ready" ? Self.trustedRelayOrigin(liveKey.relayEndpoint) : nil
+        let lanCandidate = !forceRelay ? lanCandidates.first { $0.harnessId == liveKey.harnessId && !lanConflicts.contains($0.harnessId) } : nil
+        var lanFallbackError: String?
         if let candidate = lanCandidate {
             connectingText = "正在连接局域网节点…"
             do {
-                let pin = try await trustedPinnedCert(origin: candidate.origin)
-                let meta = try await verifyNode(origin: candidate.origin, token: key.token, pinnedPEM: pin,
-                                                expectedHarnessId: key.harnessId)
+                let pin = try await existingLanPinOrThrow(origin: candidate.origin)
+                let meta = try await verifyNode(origin: candidate.origin, token: liveKey.token, pinnedPEM: pin,
+                                                expectedHarnessId: liveKey.harnessId)
                 guard attempt == connectionAttempt else { return }
-                nodeManager.switchTo(harnessId: meta.harnessId, label: key.displayName, origin: candidate.origin,
-                                     token: key.token, source: "claimed", meta: meta, trustedCertPEM: pin,
-                                     bindingHarnessId: key.harnessId)
+                nodeManager.switchTo(harnessId: meta.harnessId, label: liveKey.displayName, origin: candidate.origin,
+                                     token: liveKey.token, source: "claimed", meta: meta, trustedCertPEM: pin,
+                                     bindingHarnessId: liveKey.harnessId)
                 rememberLastDevice(meta.harnessId, source: "claimed")
                 lastError = nil
                 return
             } catch let error as XgrassError {
-                // Only network/unreachable failures may fall back to relay.
-                // Certificate, identity, protocol and auth failures stop here.
                 if !isFallbackEligible(error) {
                     lastError = error.message
                     return
                 }
+                lanFallbackError = error.message
             } catch {
-                // fall through to relay on network ambiguity
+                lanFallbackError = error.localizedDescription
             }
         }
         guard let relayOrigin = relayAPI else {
-            lastError = "无可用地址：局域网未发现该节点，中继未启用"
+            lastError = lanFallbackError ?? "无可用地址：局域网未发现该节点，中继未启用"
             return
         }
         connectingText = "正在通过中继连接…"
@@ -718,23 +720,23 @@ final class ConnectionController: ObservableObject {
             lastError = "中继地址证书不受系统信任，已停止连接"
             return
         }
-        let relayAccess = RelayAccess(api: serverAPI, harnessId: key.harnessId, keyId: key.id)
+        let relayAccess = RelayAccess(api: serverAPI, harnessId: liveKey.harnessId, keyId: liveKey.id)
         do {
             let origin = relayOrigin
             // FetchMeta with relay ticket attached via HarnessAPI.
-            let api = try HarnessAPI(origin: origin, token: key.token, pinnedCertPEM: nil, relayAccess: relayAccess)
+            let api = try HarnessAPI(origin: origin, token: liveKey.token, pinnedCertPEM: nil, relayAccess: relayAccess)
             let meta = try await api.fetchMeta(phase: .auth)
-            guard meta.harnessId == key.harnessId else {
+            guard meta.harnessId == liveKey.harnessId else {
                 relayAccess.disconnect()
-                throw XgrassError.node("节点身份不匹配：期望 \(key.harnessId)，实际 \(meta.harnessId)", code: "identity_mismatch")
+                throw XgrassError.node("节点身份不匹配：期望 \(liveKey.harnessId)，实际 \(meta.harnessId)", code: "identity_mismatch")
             }
             guard attempt == connectionAttempt else {
                 relayAccess.disconnect()
                 return
             }
-            nodeManager.switchTo(harnessId: meta.harnessId, label: key.displayName, origin: origin,
-                                 token: key.token, source: "claimed-relay", meta: meta, trustedCertPEM: nil,
-                                 relayAccess: relayAccess, relayKeyId: key.id, bindingHarnessId: key.harnessId)
+            nodeManager.switchTo(harnessId: meta.harnessId, label: liveKey.displayName, origin: origin,
+                                 token: liveKey.token, source: "claimed-relay", meta: meta, trustedCertPEM: nil,
+                                 relayAccess: relayAccess, relayKeyId: liveKey.id, bindingHarnessId: liveKey.harnessId)
             rememberLastDevice(meta.harnessId, source: "claimed")
             lastError = nil
         } catch let error as XgrassError {
@@ -759,11 +761,28 @@ final class ConnectionController: ObservableObject {
         return meta
     }
 
+    /// Probe TLS for account LAN connect without prompting. Untrusted certs fall through to relay.
+    private func existingLanPinOrThrow(origin: String) async throws -> String? {
+        guard origin.hasPrefix("https://") else { return nil }
+        connectingText = "正在校验节点 TLS 证书…"
+        let result = await TlsProbe.probeResult(origin: origin)
+        guard let info = result.info else {
+            throw XgrassError.node("无法获取节点 TLS 证书，请确认与节点在同一 Wi-Fi",
+                                   code: "tls_probe_failed", network: true, phase: .tls)
+        }
+        if info.systemTrusted { return nil }
+        if let stored = store.trustedCert(origin: origin), stored == info.pem { return info.pem }
+        throw XgrassError.node("节点 TLS 证书不受信任", code: "tls_certificate", certificate: true, phase: .tls)
+    }
+
     private func isFallbackEligible(_ error: XgrassError) -> Bool {
-        if error.status != nil { return false }
-        if error.certificate { return false }
+        if error.aborted || error.stale { return false }
+        if error.status == 401 { return false }
         let terminal: Set<String> = ["protocol_mismatch", "invalid_meta", "identity_mismatch", "certificate_cancelled", "insecure_origin", "invalid_origin"]
         if terminal.contains(error.code) { return false }
+        if error.status == 403 { return error.code == "forbidden_origin" }
+        if error.status != nil { return false }
+        if error.certificate || error.code == "tls_certificate" { return true }
         return error.network || error.phase == .tls || error.phase == .auth
     }
 

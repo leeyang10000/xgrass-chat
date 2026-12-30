@@ -20,10 +20,14 @@ internal fun defaultServerUrl(configured: String, debug: Boolean, emulator: Bool
 internal fun HarnessError.isUnreachable(): Boolean =
     network && source == ErrorSource.NETWORK && status == null && !certificate && !aborted && !stale && code == "network_error"
 
-/** LAN → relay fallback. Certificate, identity, protocol and HTTP status stop here. */
+/**
+ * LAN → relay fallback for an account-claimed device.
+ * Identity, protocol, cancelled trust, and credential 401 / credential-type 403 stay terminal.
+ * TLS/certificate and network failures continue to the same device's relay (matches desktop).
+ */
 internal fun HarnessError.isFallbackEligible(): Boolean {
-    if (status != null) return false
-    if (certificate) return false
+    if (aborted || stale) return false
+    if (status == 401) return false
     val terminal = setOf(
         "protocol_mismatch",
         "invalid_meta",
@@ -33,6 +37,9 @@ internal fun HarnessError.isFallbackEligible(): Boolean {
         "invalid_origin",
     )
     if (code in terminal) return false
+    if (status == 403) return code == "forbidden_origin"
+    if (status != null) return false
+    if (certificate || code == "tls_certificate") return true
     return network || phase == RequestPhase.TLS || phase == RequestPhase.AUTH
 }
 

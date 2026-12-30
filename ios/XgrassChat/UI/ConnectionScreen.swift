@@ -492,7 +492,10 @@ private struct AccountDevicesView: View {
         }
         .onAppear {
             connections.startLanScan()
-            Task { await connections.restoreSession() }
+            Task {
+                await connections.restoreSession()
+                if connections.account != nil { await connections.refreshKeys() }
+            }
         }
     }
 

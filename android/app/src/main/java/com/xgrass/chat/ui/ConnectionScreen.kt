@@ -644,8 +644,31 @@ private fun AccountDevicesView(
     }
 
     val problem = account.error ?: account.keysError ?: connection.error
-    LaunchedEffect(embedded, account.user?.id) {
-        if (embedded && !account.restoring && !account.keysLoading) container.connections.refreshKeys()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(account.hasSession, account.user?.id, account.restoring) {
+        if (account.hasSession && !account.restoring) {
+            container.connections.refreshKeys()
+        }
+    }
+    DisposableEffect(account.hasSession, lifecycleOwner) {
+        if (!account.hasSession) {
+            return@DisposableEffect onDispose { }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> container.connections.startLanScan("account-devices", foreground = true)
+                Lifecycle.Event.ON_STOP -> container.connections.stopLanScan("account-devices", foreground = true)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            container.connections.startLanScan("account-devices", foreground = true)
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            container.connections.stopLanScan("account-devices", foreground = true)
+        }
     }
     ConnectionPanelHost(scroll) {
         Column(Modifier.fillMaxWidth()) {

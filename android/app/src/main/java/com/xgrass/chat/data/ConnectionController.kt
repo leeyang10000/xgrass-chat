@@ -1199,6 +1199,7 @@ class ConnectionController(
         selectionGeneration.incrementAndGet()
         val epoch = sessionEpoch.get()
         val url = _account.value.serverUrl.ifBlank { effectiveServerUrl() }
+        refreshKeys()
         startClaimedConnect(epoch, url, user, key, manualOrigin, auto = false)
     }
 
@@ -1235,6 +1236,7 @@ class ConnectionController(
                 delay(150)
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
+            var lanFailure: ConnectOutcome.Error? = null
             if (candidate != null) {
                 updateConnection { it.copy(connectingLabel = "正在通过局域网连接") }
                 val localBinding = store.lanBinding(key.harnessId)
@@ -1248,26 +1250,29 @@ class ConnectionController(
                     expectedHarnessId = key.harnessId, pinnedCertPem = trusted,
                 )
                 if (outcome !is ConnectOutcome.Error || !outcome.fallbackEligible) return outcome
+                lanFailure = outcome
             }
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
-            if (key.relayStatus != "ready" || key.relayEndpoint.isNullOrBlank()) {
+            val liveKey = _account.value.keys.firstOrNull { it.id == key.id } ?: key
+            if (liveKey.relayStatus != "ready" || liveKey.relayEndpoint.isNullOrBlank()) {
+                if (lanFailure != null) return lanFailure
                 val permissionDenied = lanDiscovery?.state?.value?.permissionDenied == true &&
                     lanDiscovery?.state?.value?.emulatorNetwork != true
                 val reason = when {
                     permissionDenied -> "未授权局域网发现且该节点没有可用的远程访问端点；请授予附近设备权限、手填直连或选择其他连接方式"
-                    key.relayStatus == "disabled" || key.relayStatus == "unsupported" -> "节点未开启远程访问，且未在局域网发现该节点"
-                    key.relayStatus == "connecting" -> "远程访问正在建立连接，请稍后重试"
-                    key.relayStatus == "offline" || key.relayStatus == "revoked" -> "远程访问离线，且未在局域网发现该节点"
+                    liveKey.relayStatus == "disabled" || liveKey.relayStatus == "unsupported" -> "节点未开启远程访问，且未在局域网发现该节点"
+                    liveKey.relayStatus == "connecting" -> "远程访问正在建立连接，请稍后重试"
+                    liveKey.relayStatus == "offline" || liveKey.relayStatus == "revoked" -> "远程访问离线，且未在局域网发现该节点"
                     else -> "无可用地址：未在局域网发现该节点，且没有可用的远程访问端点。可手填直连或选择其他连接方式"
                 }
                 return ConnectOutcome.Error(reason)
             }
-            val origin = trustedRelayOrigin(key.relayEndpoint)
-                ?: return ConnectOutcome.Error("远程访问端点不在受信任的节点域名范围内")
+            val origin = trustedRelayOrigin(liveKey.relayEndpoint)
+                ?: return lanFailure ?: ConnectOutcome.Error("远程访问端点不在受信任的节点域名范围内")
             updateConnection { it.copy(connectingLabel = "正在通过中继连接") }
             return connectClaimedAt(
-                key, origin, "中继", attempt, epoch,
-                expectedHarnessId = key.harnessId, pinnedCertPem = null, trustedRelay = true,
+                liveKey, origin, "中继", attempt, epoch,
+                expectedHarnessId = liveKey.harnessId, pinnedCertPem = null, trustedRelay = true,
             )
         } finally {
             lanDiscovery?.stop(owner)
@@ -1298,7 +1303,8 @@ class ConnectionController(
         val isHttps = origin.startsWith("https://")
         var tls = HarnessApi.verifyTls(origin, pinnedCertPem, allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(origin))
         val failure = tls.exceptionOrNull() as? HarnessError
-        if (!trustedRelay && failure?.certificate == true && !failure.certificatePem.isNullOrBlank()) {
+        // Account LAN connect falls back to relay instead of blocking on a trust prompt.
+        if (!trustedRelay && label != "局域网" && failure?.certificate == true && !failure.certificatePem.isNullOrBlank()) {
             if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
             val prompt = CertificatePrompt(origin, failure.certificatePem)
             _certificatePrompt.value = prompt

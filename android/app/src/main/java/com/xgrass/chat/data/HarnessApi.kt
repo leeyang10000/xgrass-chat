@@ -26,6 +26,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.ConnectException
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.KeyStore
@@ -33,13 +34,16 @@ import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -141,7 +145,7 @@ class HarnessApi(
             .writeTimeout(30, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
         if (!caPem.isNullOrBlank()) {
-            val trust = trustManagerForPem(caPem)
+            val trust = hostnameAwareTrustManager(trustManagerForPem(caPem))
             val ssl = SSLContext.getInstance("TLS")
             val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             kmf.init(null, null)
@@ -752,25 +756,13 @@ class HarnessApi(
                     ?: return@withContext Result.failure(
                         HarnessError("节点地址无效", code = "invalid_origin", source = ErrorSource.TLS, phase = phase),
                     )
-                val captured = java.util.concurrent.atomic.AtomicReference<X509Certificate?>()
+                val captured = AtomicReference<X509Certificate?>()
                 val delegate = if (!pinnedCertPem.isNullOrBlank()) {
                     trustManagerForPem(pinnedCertPem)
                 } else {
                     defaultTrustManager()
                 }
-                val capturing = object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                        delegate.checkClientTrusted(chain, authType)
-                    }
-
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                        delegate.checkServerTrusted(chain, authType)
-                        // Only record the leaf after the delegate validated it.
-                        chain?.firstOrNull()?.let { captured.set(it) }
-                    }
-
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
-                }
+                val capturing = capturingTrustManager(delegate, captured)
                 val ssl = SSLContext.getInstance("TLS")
                 val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
                 kmf.init(null, null)
@@ -901,6 +893,17 @@ class HarnessApi(
                 lower.contains("unexpected eof") ||
                 lower.contains("connection reset") ||
                 lower.contains("handshake abort")
+            val hostnameAwareApi = lower.contains("hostname aware") && lower.contains("checkservertrusted")
+            if (hostnameAwareApi) {
+                return HarnessError(
+                    "无法完成 TLS 校验：$detail",
+                    code = "network_error",
+                    network = true,
+                    source = ErrorSource.TLS,
+                    phase = phase,
+                    certificatePem = certificatePem,
+                )
+            }
             val trustFailure = lower.contains("trust") ||
                 lower.contains("certpath") ||
                 lower.contains("pkix") ||
@@ -971,6 +974,85 @@ class HarnessApi(
             return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
         }
 
+        /**
+         * Android network-security-config with any `<domain-config>` requires the
+         * hostname-aware TrustManager overloads. A 2-arg wrapper throws
+         * "Domain specific configurations require that hostname aware
+         * checkServerTrusted(X509Certificate[], String, String) is used".
+         */
+        private fun hostnameAwareTrustManager(delegate: X509TrustManager): X509ExtendedTrustManager {
+            if (delegate is X509ExtendedTrustManager) return delegate
+            return object : X509ExtendedTrustManager() {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) =
+                    delegate.checkClientTrusted(chain, authType)
+
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) =
+                    delegate.checkClientTrusted(chain, authType)
+
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) =
+                    delegate.checkClientTrusted(chain, authType)
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) =
+                    delegate.checkServerTrusted(chain, authType)
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) =
+                    delegate.checkServerTrusted(chain, authType)
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) =
+                    delegate.checkServerTrusted(chain, authType)
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+            }
+        }
+
+        private fun capturingTrustManager(
+            delegate: X509TrustManager,
+            captured: AtomicReference<X509Certificate?>,
+        ): X509ExtendedTrustManager {
+            val extended = hostnameAwareTrustManager(delegate)
+            return object : X509ExtendedTrustManager() {
+                private fun record(chain: Array<out X509Certificate>) {
+                    chain.firstOrNull()?.let { captured.set(it) }
+                }
+
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) =
+                    extended.checkClientTrusted(chain, authType)
+
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) =
+                    extended.checkClientTrusted(chain, authType, socket)
+
+                override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) =
+                    extended.checkClientTrusted(chain, authType, engine)
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
+                    extended.checkServerTrusted(chain, authType)
+                    record(chain)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) {
+                    extended.checkServerTrusted(chain, authType, socket)
+                    record(chain)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) {
+                    extended.checkServerTrusted(chain, authType, engine)
+                    record(chain)
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = extended.acceptedIssuers
+            }
+        }
+
+        private fun permissiveTrustManager(): X509ExtendedTrustManager = object : X509ExtendedTrustManager() {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) = Unit
+            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) = Unit
+            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, socket: Socket) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String, engine: SSLEngine) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+
         private fun certificateToPem(cert: X509Certificate): String {
             val encoder = Base64.getEncoder()
             return "-----BEGIN CERTIFICATE-----\n" +
@@ -983,11 +1065,7 @@ class HarnessApi(
             val url = origin.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
             var socket: javax.net.ssl.SSLSocket? = null
             return try {
-                val permissive = object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                }
+                val permissive = permissiveTrustManager()
                 val ssl = SSLContext.getInstance("TLS")
                 val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
                 kmf.init(null, null)
