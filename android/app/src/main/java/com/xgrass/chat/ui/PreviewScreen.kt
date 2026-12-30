@@ -119,9 +119,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.caverock.androidsvg.SVG
@@ -206,7 +208,8 @@ fun PreviewScreen(
     }
 
     val title = prepared?.displayName ?: request.source.displayName
-    val isImage = prepared?.kind == "image"
+    val isSvgImage = prepared?.let { it.kind == "image" && PreviewKindClassifier.isSvg(it.displayName) } == true
+    val isImage = prepared?.kind == "image" && !isSvgImage
     val exportable = prepared?.let { it.kind != "archive" && (it.file != null || it.contentUri != null) } == true
     BackHandler { if (videoFullscreen) videoFullscreen = false else onBack() }
 
@@ -223,7 +226,7 @@ fun PreviewScreen(
                 },
                 onBack = onBack,
                 actions = {
-                    if (prepared?.kind == "text") {
+                    if (prepared?.kind == "text" || isSvgImage) {
                         TextButton(onClick = { showSource = !showSource }) {
                             Text(if (showSource) (if (en) "Preview" else "预览") else (if (en) "Source" else "源码"))
                         }
@@ -288,6 +291,11 @@ fun PreviewScreen(
                             "pdf" -> PdfPreview(prepared = item)
                             "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
                             "text" -> TextPreview(item, showSource)
+                            "image" -> if (PreviewKindClassifier.isSvg(item.displayName) && !item.inlineText.isNullOrEmpty()) {
+                                TextPreview(item.copy(kind = "text"), showSource)
+                            } else {
+                                ImagePreview(item, toolsVisible = false, onToggleChrome = {}, onClose = onBack)
+                            }
                             "archive" -> ArchivePreview(prepared = item)
                             else -> UnsupportedPreview(prepared = item, onShare = { sharePrepared() })
                         }
@@ -519,8 +527,18 @@ private fun MediaPreview(
     }
     LaunchedEffect(player, stream) {
         runCatching {
-            val factory = ProgressiveMediaSource.Factory(stream.dataSourceFactory)
-            val mediaSource = factory.createMediaSource(MediaItem.fromUri(stream.url))
+            val isHls = isVideo && request.source is PreviewSource.NodeFile
+            val itemBuilder = MediaItem.Builder().setUri(stream.url)
+            if (isHls) {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            } else if (stream.mime.isNotBlank()) {
+                itemBuilder.setMimeType(stream.mime)
+            }
+            val mediaSource = if (isHls) {
+                HlsMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
+            } else {
+                ProgressiveMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
+            }
             player.setMediaSource(mediaSource)
             player.prepare()
             player.playWhenReady = false

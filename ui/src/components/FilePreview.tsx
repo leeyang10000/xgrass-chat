@@ -34,6 +34,7 @@ import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
+import { HlsVideo } from "./HlsVideo";
 import { ArchivePreview } from "./preview/ArchivePreview";
 import { DocxPreview } from "./preview/DocxPreview";
 import { PdfPreview } from "./preview/PdfPreview";
@@ -334,8 +335,9 @@ export function FilePreview({
     setViewModeName(name);
     setViewMode("preview");
   }
+  const usesHls = kind === "video" && Boolean(path) && !file && !src;
   const media = useMediaSource({
-    active: kind === "image" || kind === "audio" || kind === "video",
+    active: (kind === "image" || kind === "audio" || kind === "video") && !usesHls,
     file,
     src,
     path,
@@ -490,11 +492,15 @@ export function FilePreview({
       );
     }
     if (kind === "video") {
+      if (usesHls && path) {
+        return <HlsVideo path={path} name={name} />;
+      }
       return media.src ? (
         <video
           className="attachment-preview-media"
           src={media.src}
           controls
+          playsInline
           preload="metadata"
           onError={media.onError}
         />

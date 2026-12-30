@@ -177,7 +177,8 @@ class PreviewRepositoryTest {
             )
             assertEquals("image", svg.kind)
             assertNotNull(svg.file)
-            assertNull(svg.inlineText)
+            assertNotNull(svg.inlineText)
+            assertTrue(svg.inlineText!!.contains("<svg"))
             server.takeRequest()
 
             val marker = "tail-marker"

@@ -117,7 +117,7 @@ extension is **not** included: its OmniParser component is AGPL-3.0-only.
 
 `android/` uses Jetpack Compose, AndroidX Security Crypto, OkHttp, Gson,
 Markwon (Apache-2.0), AndroidSVG (Apache-2.0), AndroidX Media3 ExoPlayer
-(Apache-2.0) and PDFBox-Android (Apache-2.0). Their upstream licenses apply;
+and Media3 HLS (Apache-2.0) and PDFBox-Android (Apache-2.0). Their upstream licenses apply;
 no Google/Firebase private configuration or service-account key is bundled.
 
 ## DeepSeek Harness (MIT)

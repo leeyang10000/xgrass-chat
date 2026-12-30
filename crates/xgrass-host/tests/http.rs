@@ -885,6 +885,54 @@ async fn attachment_archive_lists_zip_and_maps_unsupported_invalid_and_boundarie
     running.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachment_hls_rejects_non_video_and_unknown_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_hls_token_0123456789abcdef0123456789ab";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    let uploads = home.join("work").join(".xgrass-chat").join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let png_path = uploads.join("still.png");
+    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nnot-a-real-png").unwrap();
+
+    let response = http
+        .get(format!("{base}/api/attachment/hls"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", png_path.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 415);
+
+    let missing = uploads.join("clip.mp4");
+    let response = http
+        .get(format!("{base}/api/attachment/hls"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", missing.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+
+    let response = http
+        .get(format!("{base}/api/attachment/hls/seg"))
+        .bearer_auth(&ready.token)
+        .query(&[
+            ("path", png_path.to_string_lossy().as_ref()),
+            ("name", "evil.ts"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+
+    running.stop().await;
+}
+
 fn write_test_tls(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     let cert_path = dir.join("lan-cert.pem");
     let key_path = dir.join("lan-key.pem");

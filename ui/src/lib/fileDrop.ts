@@ -70,3 +70,19 @@ export function fileDropAccepts(
   if (rects.task) return false;
   return !pointInRect(rects.app, x, y);
 }
+
+/**
+ * WebView2's HTML5 FileList is empty or 0-byte for many OS drops (video).
+ * On Tauri the native `onDragDropEvent` paths are the source of truth.
+ */
+export function html5DropAttachesFiles(isTauri: boolean): boolean {
+  return !isTauri;
+}
+
+export function droppedFileErrorKind(error: unknown): "too_large" | "not_file" | "read_failed" {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const lower = message.toLowerCase();
+  if (lower.includes("larger than")) return "too_large";
+  if (lower.includes("not a file")) return "not_file";
+  return "read_failed";
+}

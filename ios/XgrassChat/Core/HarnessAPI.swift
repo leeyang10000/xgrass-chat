@@ -279,8 +279,9 @@ final class HarnessAPI: @unchecked Sendable {
         return url
     }
 
-    func mediaURL(path: String) -> URL? {
-        var components = URLComponents(string: origin + "/api/attachment")
+    func mediaURL(path: String, hls: Bool = false) -> URL? {
+        let route = hls ? "/api/attachment/hls" : "/api/attachment"
+        var components = URLComponents(string: origin + route)
         components?.queryItems = [URLQueryItem(name: "path", value: path)]
         return components?.url
     }

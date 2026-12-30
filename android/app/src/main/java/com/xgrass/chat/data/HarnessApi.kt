@@ -160,10 +160,21 @@ class HarnessApi(
                 val sameOrigin = request.url.scheme == httpUrl.scheme &&
                     request.url.host == httpUrl.host && request.url.port == httpUrl.port
                 val isApi = request.url.encodedPath.startsWith(apiPathPrefix)
-                val authed = if (token != null && sameOrigin && isApi && request.header("Authorization") == null) {
-                    request.newBuilder().header("Authorization", "Bearer $token").build()
-                } else request
-                chain.proceed(authed)
+                var next = request
+                if (token != null && sameOrigin && isApi && next.header("Authorization") == null) {
+                    next = next.newBuilder().header("Authorization", "Bearer $token").build()
+                }
+                val rest = request.url.encodedPath.removePrefix(apiPathPrefix)
+                val nodeManagement = rest == "node" || rest.startsWith("node/")
+                if (relayAccess != null && sameOrigin && isApi && !nodeManagement &&
+                    next.header("X-Xgrass-Relay-Access") == null
+                ) {
+                    val ticket = relayAccess.peekValidToken()
+                    if (ticket != null) {
+                        next = next.newBuilder().header("X-Xgrass-Relay-Access", ticket).build()
+                    }
+                }
+                chain.proceed(next)
             }
         }
         builder.addNetworkInterceptor { chain ->
@@ -511,7 +522,15 @@ class HarnessApi(
             }
         }
 
-    fun mediaUrl(path: String): String = "/api/attachment?path=${encodeUrlComponent(path)}"
+    fun mediaUrl(path: String, hls: Boolean = false): String {
+        val route = if (hls) "/api/attachment/hls" else "/api/attachment"
+        return "$route?path=${encodeUrlComponent(path)}"
+    }
+
+    /** Warm the cached relay ticket so media Range requests can attach it. */
+    suspend fun ensureRelayTicket() {
+        relayAccess?.ensureToken()
+    }
 
     /** List an archive's directory metadata without downloading the package. */
     suspend fun archiveList(path: String): ArchiveList = withContext(Dispatchers.IO) {

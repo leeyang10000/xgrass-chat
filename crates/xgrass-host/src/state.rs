@@ -155,6 +155,8 @@ pub struct HostState {
     /// Shared loopback HTTP client for Host → AppGateway proxying. Keep-alive
     /// across every app UI/API request; never built per request.
     pub gateway_http: reqwest::Client,
+    /// On-demand ffmpeg HLS packager for video attachment previews.
+    pub hls: Arc<crate::hls::HlsPackager>,
 }
 
 impl HostState {

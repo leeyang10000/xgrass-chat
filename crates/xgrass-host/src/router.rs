@@ -139,6 +139,8 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/attachment/archive", get(attachment_archive))
+        .route("/api/attachment/hls", get(attachment_hls_playlist))
+        .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         // Remote settings: Web/Android/iOS switch models through this tunnel.
@@ -457,6 +459,8 @@ fn api_routes() -> Router<HostState> {
         .route("/api/kb/page", get(kb_page))
         .route("/api/attachment", get(attachment))
         .route("/api/attachment/archive", get(attachment_archive))
+        .route("/api/attachment/hls", get(attachment_hls_playlist))
+        .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -1644,6 +1648,12 @@ struct AttachmentQuery {
     path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct HlsSegmentQuery {
+    path: String,
+    name: String,
+}
+
 async fn attachment(
     State(state): State<HostState>,
     Query(query): Query<AttachmentQuery>,
@@ -1819,6 +1829,158 @@ async fn attachment_archive(
             "archive is too large to preview",
         ),
     }
+}
+
+fn attachment_is_video(path: &std::path::Path) -> bool {
+    attachment_mime(path).is_some_and(|mime| mime.starts_with("video/"))
+}
+
+fn hls_error_response(error: crate::hls::HlsError) -> Response {
+    let status = match error {
+        crate::hls::HlsError::FfmpegMissing => StatusCode::SERVICE_UNAVAILABLE,
+        crate::hls::HlsError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        crate::hls::HlsError::Failed(_) => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    json_error(status, error.code(), &error.message())
+}
+
+async fn attachment_hls_playlist(
+    State(state): State<HostState>,
+    Query(query): Query<AttachmentQuery>,
+) -> Response {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "attachment not found" })),
+        )
+            .into_response()
+    };
+    let Ok(path) = state.service.attachment_path(&query.path) else {
+        return not_found();
+    };
+    if !attachment_is_video(&path) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media",
+            "HLS preview is only available for video attachments",
+        );
+    }
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return not_found(),
+    }
+    let job = match state.hls.ensure(&path) {
+        Ok(job) => job,
+        Err(error) => return hls_error_response(error),
+    };
+    if let Err(error) = job.wait_ready(std::time::Duration::from_secs(60)).await {
+        return hls_error_response(error);
+    }
+    let raw = match tokio::fs::read_to_string(job.dir.join("index.m3u8")).await {
+        Ok(raw) => raw,
+        Err(_) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "hls_playlist_missing",
+                "HLS playlist is not ready",
+            );
+        }
+    };
+    let rewritten = match crate::hls::rewrite_playlist(
+        &raw,
+        &crate::hls::encode_hls_path(&query.path),
+        job.is_complete(),
+    ) {
+        Ok(body) => body,
+        Err(message) => {
+            return json_error(StatusCode::UNPROCESSABLE_ENTITY, "hls_playlist", &message);
+        }
+    };
+    let mut response = Response::new(Body::from(rewritten));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl; charset=utf-8"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn attachment_hls_segment(
+    State(state): State<HostState>,
+    Query(query): Query<HlsSegmentQuery>,
+) -> Response {
+    let not_found = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "attachment not found" })),
+        )
+            .into_response()
+    };
+    if !crate::hls::is_hls_segment_name(&query.name) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_hls_segment",
+            "HLS segment name is invalid",
+        );
+    }
+    let Ok(path) = state.service.attachment_path(&query.path) else {
+        return not_found();
+    };
+    if !attachment_is_video(&path) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media",
+            "HLS preview is only available for video attachments",
+        );
+    }
+    let Some(job) = state.hls.job_for(&path) else {
+        // First segment request can race the playlist; start the job.
+        if let Err(error) = state.hls.ensure(&path) {
+            return hls_error_response(error);
+        }
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "hls_segment_missing",
+            "HLS segment is not ready",
+        );
+    };
+    let file = job.dir.join(&query.name);
+    if !file.is_file() {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "hls_segment_missing",
+            "HLS segment is not ready",
+        );
+    }
+    let bytes = match tokio::fs::read(&file).await {
+        Ok(bytes) => bytes,
+        Err(_) => return not_found(),
+    };
+    let mut response = Response::new(Body::from(bytes));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("video/mp2t"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 fn parse_range(value: &str, total: u64) -> Option<(u64, u64)> {

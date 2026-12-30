@@ -128,7 +128,9 @@ private fun ImageThumb(
 internal fun UserAttachment(attachment: AttachmentRef, onOpen: () -> Unit) {
     val name = attachment.name.ifBlank { attachment.path.substringAfterLast('/').substringAfterLast('\\') }
     val manager = (LocalContext.current.applicationContext as? XgrassApplication)?.container?.nodeManager
-    if (manager != null && attachment.path.isNotBlank() && PreviewKindClassifier.hasImageExtension(name)) {
+    if (manager != null && attachment.path.isNotBlank() &&
+        PreviewKindClassifier.hasImageExtension(name) && !PreviewKindClassifier.isSvg(name)
+    ) {
         val session by manager.info.collectAsState()
         val generation = session?.generation
         val loader = remember(manager) { MarkdownImageLoader(manager) }
@@ -148,7 +150,7 @@ internal fun DraftAttachment(file: PendingAttachment, onRemove: () -> Unit, onOp
     val name = file.name.ifBlank { if (en) "Attachment" else "附件" }
     val kind = PreviewKindClassifier.previewKind(name, file.mime.orEmpty())
     val removeLabel = if (en) "Remove $name" else "移除附件 $name"
-    if (kind == "image") {
+    if (kind == "image" && !PreviewKindClassifier.isSvg(name)) {
         Box {
             ImageThumb(name, UiMetrics.composerAttachmentHeight.dp, null, file.bytes, onOpen.takeIf { file.uri != null })
             Box(

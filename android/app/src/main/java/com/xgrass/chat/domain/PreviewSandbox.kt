@@ -19,7 +19,7 @@ object PreviewSandbox {
         val value = url?.trim().orEmpty()
         if (value.isEmpty()) return false
         val lower = value.lowercase()
-        if (lower.startsWith("about:") || lower.startsWith("data:")) return true
+        if (lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("blob:")) return true
         val withoutHash = value.substringBefore('#').trimEnd('/')
         return withoutHash.equals(BASE_URL.trimEnd('/'), ignoreCase = true)
     }

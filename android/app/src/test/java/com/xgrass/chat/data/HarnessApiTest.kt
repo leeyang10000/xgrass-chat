@@ -157,6 +157,8 @@ class HarnessApiTest {
         assertFalse(req.path!!.contains("xg_key"))
         assertEquals("Bearer xg_key", req.getHeader("Authorization"))
         assertTrue(api.mediaUrl("/a b.mp4").contains("%20"))
+        assertTrue(api.mediaUrl("/a b.mp4", hls = true).startsWith("/api/attachment/hls?path="))
+        assertTrue(api.mediaUrl("/a b.mp4", hls = true).contains("%20"))
 
         // Oversized Content-Length is rejected before reading the body.
         server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", (HarnessApi.MAX_DOCUMENT_BYTES + 10).toString()))

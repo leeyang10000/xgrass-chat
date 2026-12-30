@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   cssPointFromPhysical,
+  droppedFileErrorKind,
   fileDropAccepts,
   fileDropShowsOverlay,
+  html5DropAttachesFiles,
   pointInRect,
 } from "./fileDrop.ts";
 
@@ -68,5 +70,20 @@ describe("fileDropAccepts", () => {
     assert.equal(fileDropAccepts("task", 500, 200, rects), true);
     assert.equal(fileDropAccepts("task", 40, 200, rects), false);
     assert.equal(fileDropAccepts("chat", 500, 200, rects), false);
+  });
+});
+
+describe("html5DropAttachesFiles", () => {
+  it("defers to the native Tauri path", () => {
+    assert.equal(html5DropAttachesFiles(true), false);
+    assert.equal(html5DropAttachesFiles(false), true);
+  });
+});
+
+describe("droppedFileErrorKind", () => {
+  it("classifies the Tauri read errors", () => {
+    assert.equal(droppedFileErrorKind("File is larger than 50 MB"), "too_large");
+    assert.equal(droppedFileErrorKind(new Error("Dropped path is not a file")), "not_file");
+    assert.equal(droppedFileErrorKind("permission denied"), "read_failed");
   });
 });

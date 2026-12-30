@@ -5,6 +5,7 @@
 pub mod apps_proxy;
 pub mod auth;
 pub mod discovery;
+pub mod hls;
 pub mod keys;
 pub mod lan;
 pub mod notify;
@@ -280,6 +281,7 @@ async fn start_host_with_default_key(
         resolved.lan_managed_by_cli,
         resolved.lan_managed_by_cli || persisted_lan_enabled,
     ));
+    let shutdown = CancellationToken::new();
     let state = HostState {
         service,
         store,
@@ -291,7 +293,7 @@ async fn start_host_with_default_key(
         cancels: Arc::new(state::CancelRegistry::default()),
         revoked_tx,
         sync_notify: Arc::new(Notify::new()),
-        shutdown: CancellationToken::new(),
+        shutdown: shutdown.clone(),
         data_dir: data_dir.clone(),
         port: Arc::new(Mutex::new(None)),
         tunnel_port: Arc::new(Mutex::new(None)),
@@ -304,6 +306,7 @@ async fn start_host_with_default_key(
         relay: relay.clone(),
         gateway_http: crate::apps_proxy::loopback_http_client()
             .map_err(|error| format!("app gateway HTTP client: {error}"))?,
+        hls: Arc::new(crate::hls::HlsPackager::new(data_dir.clone(), shutdown)),
     };
 
     // Bind before announcing readiness. A port conflict is a startup error.

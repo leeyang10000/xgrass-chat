@@ -74,13 +74,33 @@ class RelayAccessTest {
         assertEquals("Bearer xg_key", nodeReq.getHeader("Authorization"))
         assertNull(nodeReq.getHeader("X-Xgrass-Relay-Access"))
 
+        // Streaming media uses the OkHttp client directly (no requestJson),
+        // so the interceptor must still attach the cached relay ticket.
+        server.enqueue(jsonResponse("""{"ok":true}"""))
+        harness.client().newCall(
+            okhttp3.Request.Builder().url("$origin/api/attachment?path=clip.mp4").build(),
+        ).execute().close()
+        val mediaReq = server.takeRequest()
+        assertEquals("/api/attachment?path=clip.mp4", mediaReq.path)
+        assertEquals("Bearer xg_key", mediaReq.getHeader("Authorization"))
+        assertEquals("xra_two", mediaReq.getHeader("X-Xgrass-Relay-Access"))
+
+        server.enqueue(jsonResponse("""{"ok":true}"""))
+        harness.client().newCall(
+            okhttp3.Request.Builder().url("$origin/api/attachment/hls?path=clip.mp4").build(),
+        ).execute().close()
+        val hlsReq = server.takeRequest()
+        assertEquals("/api/attachment/hls?path=clip.mp4", hlsReq.path)
+        assertEquals("Bearer xg_key", hlsReq.getHeader("Authorization"))
+        assertEquals("xra_two", hlsReq.getHeader("X-Xgrass-Relay-Access"))
+
         relayAccess.disconnect()
         val endReq = server.takeRequest(2, TimeUnit.SECONDS)
         assertNotNull(endReq)
         assertEquals("DELETE", endReq!!.method)
         assertEquals("/v1/relay/sessions/rls_1", endReq.path)
         assertEquals("Bearer xs_session", endReq.getHeader("Authorization"))
-        assertTrue(server.requestCount >= 6)
+        assertTrue(server.requestCount >= 7)
     }
 
     @Test

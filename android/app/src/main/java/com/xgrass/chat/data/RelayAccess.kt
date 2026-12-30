@@ -28,7 +28,21 @@ class RelayAccess(
 
     private val mutex = Mutex()
     private var ticket: Ticket? = null
+    @Volatile private var publishedToken: String? = null
+    @Volatile private var publishedExpiresAtMs: Long = 0L
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Cached ticket for interceptors that cannot await [ensureToken]. */
+    fun peekValidToken(): String? {
+        val token = publishedToken ?: return null
+        return if (publishedExpiresAtMs > System.currentTimeMillis()) token else null
+    }
+
+    private fun publish(next: Ticket?) {
+        ticket = next
+        publishedToken = next?.token
+        publishedExpiresAtMs = next?.expiresAtMs ?: 0L
+    }
 
     private fun parseTime(raw: String?, fallbackMs: Long): Long =
         runCatching { Instant.parse(raw).toEpochMilli() }.getOrNull() ?: (System.currentTimeMillis() + fallbackMs)
@@ -46,11 +60,11 @@ class RelayAccess(
                     renewAtMs = parseTime(renewed.renewAfter, 4 * 60 * 1000),
                     expiresAtMs = parseTime(renewed.expiresAt, 5 * 60 * 1000),
                 )
-                ticket = next
+                publish(next)
                 return next.token
             } catch (e: ServerError) {
                 if (e.status == 401 || e.status == 403 || e.status == 409) {
-                    ticket = null
+                    publish(null)
                 } else if (current.expiresAtMs > System.currentTimeMillis()) {
                     return current.token
                 }
@@ -76,14 +90,14 @@ class RelayAccess(
             renewAtMs = parseTime(created.renewAfter, 4 * 60 * 1000),
             expiresAtMs = parseTime(created.expiresAt, 5 * 60 * 1000),
         )
-        ticket = next
+        publish(next)
         next.token
     }
 
     /** Best-effort logical session release; never blocks disconnect. */
     fun disconnect() {
         val current = ticket ?: return
-        ticket = null
+        publish(null)
         cleanupScope.launch {
             runCatching { api.endRelaySession(current.id) }
         }

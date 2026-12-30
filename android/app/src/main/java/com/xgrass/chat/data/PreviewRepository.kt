@@ -125,18 +125,19 @@ class PreviewRepository private constructor(
     }
 
     /**
-     * Streaming media source for node audio/video: Range + 206 handled by OkHttp,
-     * Bearer attached only to the exact node origin, redirects refused by client.
+     * Streaming media source for node audio/video. Video uses HLS (`/api/attachment/hls`);
+     * audio stays on Range/206. Bearer is attached only to the exact node origin.
      */
     fun mediaStream(source: PreviewSource): MediaStreamInfo? {
         return when (source) {
             is PreviewSource.NodeFile -> {
                 val session = nodeManager.current() ?: return null
                 val mime = source.mime.ifBlank { PreviewKindClassifier.mimeForExtension(source.displayName) }
+                val hls = PreviewKindClassifier.previewKind(source.displayName, source.mime) == "video"
                 MediaStreamInfo(
-                    url = session.origin.trimEnd('/') + session.api.mediaUrl(source.path),
+                    url = session.origin.trimEnd('/') + session.api.mediaUrl(source.path, hls = hls),
                     dataSourceFactory = OkHttpDataSource.Factory(session.api.client()),
-                    mime = mime,
+                    mime = if (hls) "application/vnd.apple.mpegurl" else mime,
                 )
             }
             is PreviewSource.LocalContent -> {
@@ -189,9 +190,12 @@ class PreviewRepository private constructor(
         if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/') ?: "附件"
         val kind = PreviewKindClassifier.previewKind(name, mime)
         if (kind == "image" || kind == "audio" || kind == "video") {
+            val svgText = if (kind == "image" && PreviewKindClassifier.isSvg(name)) {
+                runCatching { resolver.openInputStream(uri)?.use { it.bufferedReader().readText() } }.getOrNull()
+            } else null
             return PreparedPreview(
                 displayName = name, kind = kind, mime = mime.ifBlank { PreviewKindClassifier.mimeForExtension(name) },
-                contentUri = source.uri, size = size.coerceAtLeast(0),
+                contentUri = source.uri, inlineText = svgText, size = size.coerceAtLeast(0),
             )
         }
         val archiveFormat = PreviewKindClassifier.archiveFormat(name)
@@ -313,6 +317,7 @@ class PreviewRepository private constructor(
         val kind = PreviewKindClassifier.previewKind(name, source.mime)
         if (kind == "audio" || kind == "video") {
             // Media streams directly from the node with Range; it never consumes the 64 MiB document limit.
+            session.api.ensureRelayTicket()
             return PreparedPreview(
                 displayName = name,
                 kind = kind,
@@ -421,6 +426,13 @@ class PreviewRepository private constructor(
         size: Long,
         sourcePath: String?,
     ): PreparedPreview {
+        if (kind == "image" && PreviewKindClassifier.isSvg(name)) {
+            val raw = file.readText(Charsets.UTF_8)
+            return PreparedPreview(
+                displayName = name, kind = kind, mime = mime, file = file, inlineText = raw,
+                size = size, truncatedText = raw.length > MAX_TEXT_CHARS, sourcePath = sourcePath,
+            )
+        }
         if (kind == "text") {
             // HTML/SVG previews need the whole document (a cut inside <script>
             // aborts rendering); only the source/save limit is 40k chars.

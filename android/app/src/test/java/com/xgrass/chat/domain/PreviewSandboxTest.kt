@@ -12,6 +12,7 @@ class PreviewSandboxTest {
         assertTrue(PreviewSandbox.isAllowedUrl("about:srcdoc"))
         assertTrue(PreviewSandbox.isAllowedUrl("data:text/html,<h1>Hi</h1>"))
         assertTrue(PreviewSandbox.isAllowedUrl("DATA:image/svg+xml,<svg/>"))
+        assertTrue(PreviewSandbox.isAllowedUrl("blob:https://xgrass-html-preview.invalid/abc"))
         assertTrue(PreviewSandbox.isAllowedUrl(PreviewSandbox.BASE_URL))
         assertTrue(PreviewSandbox.isAllowedUrl(PreviewSandbox.BASE_URL.trimEnd('/')))
         assertTrue(PreviewSandbox.isAllowedUrl(PreviewSandbox.BASE_URL + "#top"))

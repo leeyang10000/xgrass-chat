@@ -67,6 +67,7 @@ final class PreviewTests: XCTestCase {
         XCTAssertTrue(PreviewSandbox.isAllowedURLString("about:srcdoc"))
         XCTAssertTrue(PreviewSandbox.isAllowedURLString("data:text/html,<h1>Hi</h1>"))
         XCTAssertTrue(PreviewSandbox.isAllowedURLString("DATA:image/svg+xml,<svg/>"))
+        XCTAssertTrue(PreviewSandbox.isAllowedURLString("blob:https://xgrass-html-preview.invalid/abc"))
         XCTAssertTrue(PreviewSandbox.isAllowedURL(PreviewSandbox.baseURL))
         XCTAssertTrue(PreviewSandbox.isAllowedURLString("https://xgrass-html-preview.invalid"))
         XCTAssertTrue(PreviewSandbox.isAllowedURLString("https://xgrass-html-preview.invalid/#top"))

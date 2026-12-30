@@ -211,7 +211,8 @@ final class PreviewRepository: ObservableObject {
         guard let session = nodeManager.current else { return nil }
         switch source {
         case .nodeFile(let path, let name, let mime):
-            guard let url = session.api.mediaURL(path: path) else { return nil }
+            let hls = PreviewKindClassifier.previewKind(name, mime: mime) == "video"
+            guard let url = session.api.mediaURL(path: path, hls: hls) else { return nil }
             var headers: [String: String] = ["Accept": "*/*"]
             if let token = session.token as String?, !token.isEmpty {
                 headers["Authorization"] = "Bearer \(token)"
@@ -219,7 +220,9 @@ final class PreviewRepository: ObservableObject {
             if let relay = session.relayAccess, let ticket = try? await relay.ensureToken() {
                 headers["X-Xgrass-Relay-Access"] = ticket
             }
-            let effective = mime.isEmpty ? PreviewKindClassifier.mimeForExtension(name) : mime
+            let effective = hls
+                ? "application/vnd.apple.mpegurl"
+                : (mime.isEmpty ? PreviewKindClassifier.mimeForExtension(name) : mime)
             return MediaStreamInfo(url: url, headers: headers, mime: effective)
         case .localFile(let file):
             let url = makeCacheFile(account: "media", node: "local", extra: UUID().uuidString, name: file.name)

@@ -16,6 +16,7 @@ export const OPEN_SOURCE_LIBRARIES: OpenSourceLibrary[] = [
   ["micromark", "https://github.com/micromark/micromark", "MIT License"],
   ["mdast", "https://github.com/syntax-tree/mdast", "MIT License"],
   ["PDF.js", "https://mozilla.github.io/pdf.js/", "Apache-2.0 License"],
+  ["hls.js", "https://github.com/video-dev/hls.js", "Apache-2.0 License"],
   ["JSZip", "https://github.com/Stuk/jszip", "MIT / GPL-3.0 License"],
   ["ExcelJS", "https://github.com/exceljs/exceljs", "MIT License"],
   ["mammoth", "https://github.com/mwilliamson/mammoth.js", "BSD-2-Clause License"],

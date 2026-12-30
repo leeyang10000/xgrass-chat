@@ -30,7 +30,7 @@ import {
   type BuiltinSlashCommand,
 } from "../skills";
 import { mentionQuery, stripMentionQuery } from "../mentions";
-import { isImageFile } from "../preview";
+import { isImageFile, mimeForExtension } from "../preview";
 import { AddMenu } from "./composer/AddMenu";
 import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
