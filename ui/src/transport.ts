@@ -917,13 +917,13 @@ export const transport = {
   },
 
   /**
-   * Open a presented/attachment file outside the overlay. Local Tauri uses the
-   * OS handler; the web shell (and remote Tauri) fetch bytes and open a new tab.
-   * The placeholder tab is opened before any await so popup blockers allow it.
+   * Open a presented/attachment file outside the overlay. The desktop app always
+   * uses the OS default handler (a local path, or a temp copy of in-memory /
+   * remote bytes). The web shell opens a new tab.
    */
   async openInNewTab(source: TabFileSource): Promise<void> {
-    if (this.capabilities().openLocalPath && source.path) {
-      await this.openPath(source.path);
+    if (isTauri) {
+      await this.openExternally(source);
       return;
     }
     const tab = openPlaceholderTab();
@@ -961,6 +961,27 @@ export const transport = {
       }
       throw error;
     }
+  },
+
+  async openExternally(source: TabFileSource): Promise<void> {
+    if (this.capabilities().openLocalPath && source.path) {
+      await this.openPath(source.path);
+      return;
+    }
+    let bytes: Uint8Array;
+    if (source.bytes) {
+      bytes =
+        source.bytes instanceof Uint8Array ? source.bytes : new Uint8Array(source.bytes);
+    } else if (source.text != null) {
+      bytes = new TextEncoder().encode(source.text);
+    } else if (source.file) {
+      bytes = new Uint8Array(await source.file.arrayBuffer());
+    } else if (source.path) {
+      bytes = new Uint8Array(await loadAttachmentBytes(source.path));
+    } else {
+      throw new Error("没有可打开的内容");
+    }
+    await desktop.openTempFile(source.name, bytes);
   },
 
   /** Reveal a local workspace/uploads file in the platform file manager. */

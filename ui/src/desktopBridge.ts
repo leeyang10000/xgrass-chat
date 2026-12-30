@@ -53,6 +53,22 @@ export async function openLocalPath(path: string): Promise<void> {
   await invoke("desktop_open_path", { path });
 }
 
+/** Write in-memory preview bytes to a temp file and open with the OS handler. */
+export async function openTempFile(name: string, data: Uint8Array): Promise<void> {
+  requireTauri();
+  await invoke("desktop_open_bytes", { name, data: u8ToBase64(data) });
+}
+
+function u8ToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    const slice = bytes.subarray(offset, offset + chunk);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 export async function revealLocalPath(path: string): Promise<void> {
   requireTauri();
   await invoke("desktop_reveal_path", { path });

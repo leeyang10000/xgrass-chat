@@ -141,8 +141,16 @@ export function PresentedFiles({
                   <button
                     type="button"
                     className="presented-file-reveal"
-                    title={t("presented.openTab")}
-                    aria-label={t("presented.openTab")}
+                    title={
+                      transport.capabilities().openExternalUrl
+                        ? t("attachment.openExternal")
+                        : t("presented.openTab")
+                    }
+                    aria-label={
+                      transport.capabilities().openExternalUrl
+                        ? t("attachment.openExternal")
+                        : t("presented.openTab")
+                    }
                     onClick={(event) => {
                       event.stopPropagation();
                       openTab();

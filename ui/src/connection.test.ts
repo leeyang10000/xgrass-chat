@@ -482,6 +482,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   assert.equal(web.scanLan, false);
   assert.equal(web.sidecar, false);
   assert.equal(web.openLocalPath, false);
+  assert.equal(web.openExternalUrl, false);
   assert.equal(web.revealLocalPath, false);
   assert.equal(web.canManageKeys, false);
   assert.equal(web.apps, true);
@@ -506,6 +507,7 @@ test("capabilities hide desktop/local-only actions for web and remote Tauri node
   };
   const localTauri = deriveCapabilities("tauri", local);
   assert.equal(localTauri.openLocalPath, true);
+  assert.equal(localTauri.openExternalUrl, true);
   assert.equal(localTauri.revealLocalPath, true);
   assert.equal(localTauri.canManageKeys, true);
   assert.equal(managementTokenForActive(), null, "no module-level connection set");

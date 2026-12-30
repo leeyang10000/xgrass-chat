@@ -241,7 +241,7 @@ enum PreviewSandbox {
 
     static func withCSP(_ html: String, allowingScripts: Bool) -> String {
         let scripts = allowingScripts
-            ? "script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob: 'unsafe-inline';"
+            ? "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src blob: 'unsafe-inline';"
             : "script-src 'none';"
         let csp = #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; \#(scripts) style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">"#
         if let range = html.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {

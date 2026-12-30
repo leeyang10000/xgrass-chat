@@ -44,7 +44,7 @@ object PreviewSandbox {
         """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src $scripts; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">"""
 
     fun htmlDocument(source: String): String {
-        val prefix = policy("'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:") + STORAGE_SHIM
+        val prefix = policy("'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src blob:") + STORAGE_SHIM
         // Install policy before any supplied markup, even for malformed or headless documents.
         val header = HTML_HEADER.find(source)
         if (header != null) {

@@ -589,12 +589,12 @@ export function FilePreview({
               type="button"
               className="attachment-preview-action"
               aria-label={
-                transport.capabilities().openLocalPath && path
+                transport.capabilities().openExternalUrl
                   ? t("attachment.openExternal")
                   : t("attachment.openTab")
               }
               title={
-                transport.capabilities().openLocalPath && path
+                transport.capabilities().openExternalUrl
                   ? t("attachment.openExternal")
                   : t("attachment.openTab")
               }
@@ -616,7 +616,7 @@ export function FilePreview({
             >
               <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
               <span>
-                {transport.capabilities().openLocalPath && path
+                {transport.capabilities().openExternalUrl
                   ? t("attachment.openExternal")
                   : t("attachment.openTab")}
               </span>

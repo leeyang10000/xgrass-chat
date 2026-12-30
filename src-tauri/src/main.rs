@@ -129,6 +129,46 @@ fn desktop_open_path(path: String) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+/// Write bytes to a temp file and open them with the OS default handler.
+/// Used for fence previews and remote attachments that have no local path.
+#[tauri::command]
+fn desktop_open_bytes(name: String, data: String) -> Result<Value, String> {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|_| "文件内容无效".to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("文件过大，无法外部打开".into());
+    }
+    let file_name = safe_open_file_name(&name);
+    let dir = std::env::temp_dir()
+        .join("xgrass-open")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join(&file_name);
+    std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+    open_external(&path.to_string_lossy())?;
+    Ok(json!({ "ok": true }))
+}
+
+fn safe_open_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut cleaned = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "preview".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Reveal a local file in the platform file manager.
 #[tauri::command]
 fn desktop_reveal_path(path: String) -> Result<Value, String> {
@@ -1625,6 +1665,7 @@ fn main() {
             chat_read_file,
             chat_open_url,
             desktop_open_path,
+            desktop_open_bytes,
             desktop_reveal_path,
             desktop_open_directory,
             desktop_pref_get,
@@ -1676,4 +1717,19 @@ fn main() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_open_file_name;
+
+    #[test]
+    fn open_names_keep_the_extension_and_drop_path_segments() {
+        assert_eq!(safe_open_file_name("preview.svg"), "preview.svg");
+        assert_eq!(safe_open_file_name(r"C:\work\a.html"), "a.html");
+        assert_eq!(safe_open_file_name("../evil.txt"), "evil.txt");
+        assert_eq!(safe_open_file_name("a:b?.svg"), "a_b_.svg");
+        assert_eq!(safe_open_file_name("   "), "preview");
+        assert_eq!(safe_open_file_name("."), "preview");
+    }
 }
