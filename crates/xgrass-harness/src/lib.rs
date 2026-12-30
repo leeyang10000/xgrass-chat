@@ -12,6 +12,7 @@ pub mod mcp_sse;
 pub mod memory;
 pub mod plan_todo;
 pub mod pty;
+pub mod reasoning_guard;
 pub mod repeat_tool;
 pub mod session;
 pub mod skills;

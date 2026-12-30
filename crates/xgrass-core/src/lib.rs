@@ -29,6 +29,7 @@ pub mod mcp;
 pub mod memory;
 pub mod provider_catalog;
 pub mod reasoning;
+pub mod reasoning_calibration;
 pub mod recall;
 pub mod rrule;
 pub mod runtime;

@@ -26,8 +26,12 @@ use crate::llm::estimate::{
 };
 use crate::llm::{
     codes, AssistantStreamRecord, ContentBlock, FinishReason, GenerateOptions, LlmCallConfig,
-    LlmError, LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, StreamChunk,
-    TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
+    LlmError, LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, ReasoningRequestPolicy,
+    StreamChunk, TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
+};
+use crate::reasoning_guard::{
+    self, empty_response_reminder, progress_reminder, GuardOverrides, GuardSettings, InterruptKind,
+    ReasoningCalibrator, ReasoningSample, RequestStage, SampleClass,
 };
 use crate::memory::MemorySnapshot;
 use crate::session::SessionStoreConfig;
@@ -207,16 +211,20 @@ const TRANSPORT_BACKOFF: [Duration; TRANSPORT_RETRIES] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
-/// Consecutive `length` steps with no text and no tool calls before the turn
-/// fails instead of continuing forever.
-const MAX_EMPTY_MAX_TOKENS_STEPS: u32 = 2;
-
 /// Request-only developer reminder appended before the first replay after a
 /// reasoning or tool-argument cut-off.
 const STREAM_CONVERGENCE_SOURCE: &str = "stream-convergence";
 /// Request-only developer reminder appended before continuing an empty
 /// `length` step.
 const MAX_TOKENS_CONTINUATION_SOURCE: &str = "max-tokens-continuation";
+/// Why the next step should carry a request-only no-progress reminder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressReminder {
+    EmptyMaxTokens { empty_steps: u32 },
+    EmptyResponse,
+    ReasoningBudget,
+    ReasoningRepeat,
+}
 
 /// Which part of the response had started when the stream failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +287,10 @@ enum StepResult {
     /// `finish_reason` was `length` and the step produced neither visible text
     /// nor a tool call.
     EmptyMaxTokens,
+    /// The model stopped with neither visible text nor a tool call.
+    EmptyResponse,
+    /// Local thinking-only fuse fired before any visible output.
+    ReasoningGuard { kind: InterruptKind },
     Concluded,
 }
 
@@ -292,6 +304,11 @@ pub struct AgentLoop {
     host: Arc<dyn HostFs>,
     shell: Arc<dyn HostShell>,
     reasoning_effort: Option<String>,
+    reasoning_policy: Option<ReasoningRequestPolicy>,
+    reasoning_calibrator: Option<std::sync::Arc<dyn ReasoningCalibrator>>,
+    agent_role: &'static str,
+    guard_overrides: GuardOverrides,
+    recovery_downgrade: bool,
     max_tokens: Option<u64>,
     temperature: Option<f64>,
     inbox: Inbox,
@@ -378,6 +395,11 @@ impl AgentLoop {
             host,
             shell,
             reasoning_effort: None,
+            reasoning_policy: None,
+            reasoning_calibrator: None,
+            agent_role: "lead",
+            guard_overrides: GuardOverrides::default(),
+            recovery_downgrade: false,
             max_tokens: None,
             temperature: None,
             inbox: Inbox::default(),
@@ -490,7 +512,118 @@ impl AgentLoop {
 
     /// Replace the reasoning effort between turns.
     pub fn set_reasoning_effort(&mut self, effort: Option<String>) {
-        self.reasoning_effort = effort;
+        self.reasoning_effort = effort.clone();
+        if let Some(policy) = &mut self.reasoning_policy {
+            policy.wire = effort;
+        }
+    }
+
+    /// Replace the full effort policy (explicit choice, downgrade, toggle).
+    pub fn set_reasoning_policy(&mut self, policy: ReasoningRequestPolicy) {
+        self.reasoning_effort = policy.wire.clone();
+        self.reasoning_policy = Some(policy);
+    }
+
+    /// Attach the local thinking-budget calibrator.
+    pub fn set_reasoning_calibrator(&mut self, calibrator: std::sync::Arc<dyn ReasoningCalibrator>) {
+        self.reasoning_calibrator = Some(calibrator);
+    }
+
+    /// `"lead"` or `"worker"` for calibration buckets.
+    pub fn set_agent_role(&mut self, role: &'static str) {
+        self.agent_role = role;
+    }
+
+    /// Test-only guard knobs.
+    pub fn set_guard_overrides(&mut self, overrides: GuardOverrides) {
+        self.guard_overrides = overrides;
+    }
+
+    /// One shared no-progress recovery across empty limit, empty stop, and
+    /// thinking-only fuses. Transport thinking-break retries do not consume it.
+    fn recover_no_progress(
+        &mut self,
+        used: &mut bool,
+        reminder: ProgressReminder,
+        turn: u64,
+        step: u64,
+    ) -> Option<LlmError> {
+        if *used {
+            return Some(no_progress_failure(reminder));
+        }
+        *used = true;
+        self.recovery_downgrade = true;
+        if let Some(policy) = &mut self.reasoning_policy {
+            let _ = policy.apply_downgrade();
+            self.reasoning_effort = policy.wire.clone();
+        }
+        let (phase, reason) = match reminder {
+            ProgressReminder::EmptyMaxTokens { .. } => {
+                (StreamPhase::Reasoning, "empty-max-tokens")
+            }
+            ProgressReminder::EmptyResponse => (StreamPhase::Reasoning, "empty-response"),
+            ProgressReminder::ReasoningBudget => (StreamPhase::Reasoning, "reasoning-budget"),
+            ProgressReminder::ReasoningRepeat => (StreamPhase::Reasoning, "reasoning-repetition"),
+        };
+        self.emit(AgentEvent::Retry {
+            turn,
+            step,
+            attempt: 1,
+            max_attempts: 1,
+            phase,
+            reason: reason.into(),
+        });
+        None
+    }
+
+    fn record_reasoning_sample(
+        &self,
+        live: Option<&reasoning_guard::LiveGuard>,
+        stage: RequestStage,
+        open_sampled: bool,
+        recovery: bool,
+        truncated: bool,
+        visible: bool,
+        duration_ms: u64,
+        usage: &TokenUsage,
+    ) {
+        let Some(calibrator) = &self.reasoning_calibrator else {
+            return;
+        };
+        let reasoning_tokens = usage
+            .reasoning_tokens
+            .unwrap_or(0)
+            .max(live.map(|guard| guard.reasoning_tokens()).unwrap_or(0));
+        if reasoning_tokens == 0 && !truncated {
+            return;
+        }
+        let class = if recovery {
+            SampleClass::D
+        } else if truncated || !visible {
+            SampleClass::B
+        } else {
+            SampleClass::A
+        };
+        let effort = self
+            .reasoning_policy
+            .as_ref()
+            .and_then(|policy| policy.selected_id.clone())
+            .or_else(|| self.reasoning_effort.clone())
+            .unwrap_or_else(|| "default".into());
+        calibrator.record(ReasoningSample {
+            at_ms: reasoning_guard::now_unix_ms(),
+            provider: self.route.id.clone(),
+            api: self.route.api.clone(),
+            model: self.profile.id.clone(),
+            role: self.agent_role.to_string(),
+            effort,
+            stage,
+            class,
+            reasoning_tokens,
+            duration_ms,
+            truncated,
+            open_sampled,
+        });
     }
 
     /// Set an explicit output cap.
@@ -665,8 +798,9 @@ impl AgentLoop {
         let mut pending = Vec::new();
         let mut step = 0u64;
         let mut reason = TurnEndReason::Completed;
-        let mut empty_max_tokens_streak = 0u32;
+        let mut progress_recovery_used = false;
         let mut reminder: Option<Message> = None;
+        self.recovery_downgrade = false;
         loop {
             step += 1;
             self.step = step;
@@ -685,40 +819,90 @@ impl AgentLoop {
             self.append("step/end", json!({ "turn": turn, "step": step }), false)
                 .ok();
             self.emit(AgentEvent::StepEnd { turn, step });
+            let mut recovered = false;
             match result {
                 Ok(StepResult::MaxTokens) => {
-                    empty_max_tokens_streak = 0;
                     reason = TurnEndReason::MaxTokens;
                 }
                 Ok(StepResult::EmptyMaxTokens) => {
-                    empty_max_tokens_streak += 1;
-                    if empty_max_tokens_streak >= MAX_EMPTY_MAX_TOKENS_STEPS {
-                        let message = format!(
-                            "model hit the output token limit {empty_max_tokens_streak} times in a row without producing text or tool calls; stopped continuing"
-                        );
-                        let error = LlmError::code(codes::OUTPUT_LIMIT, message);
-                        reason = TurnEndReason::Error {
-                            error: error.failure.clone(),
-                        };
-                        self.emit(AgentEvent::Error {
-                            message: error.failure.message.clone(),
-                        });
-                        break;
+                    match self.recover_no_progress(
+                        &mut progress_recovery_used,
+                        ProgressReminder::EmptyMaxTokens { empty_steps: 1 },
+                        turn,
+                        step,
+                    ) {
+                        Some(error) => {
+                            reason = TurnEndReason::Error {
+                                error: error.failure.clone(),
+                            };
+                            self.emit(AgentEvent::Error {
+                                message: error.failure.message.clone(),
+                            });
+                            break;
+                        }
+                        None => {
+                            reminder = Some(max_tokens_continuation_reminder(1));
+                            recovered = true;
+                            reason = TurnEndReason::MaxTokens;
+                        }
                     }
-                    reminder = Some(max_tokens_continuation_reminder(empty_max_tokens_streak));
-                    reason = TurnEndReason::MaxTokens;
+                }
+                Ok(StepResult::EmptyResponse) => {
+                    match self.recover_no_progress(
+                        &mut progress_recovery_used,
+                        ProgressReminder::EmptyResponse,
+                        turn,
+                        step,
+                    ) {
+                        Some(error) => {
+                            reason = TurnEndReason::Error {
+                                error: error.failure.clone(),
+                            };
+                            self.emit(AgentEvent::Error {
+                                message: error.failure.message.clone(),
+                            });
+                            break;
+                        }
+                        None => {
+                            reminder = Some(empty_response_reminder());
+                            recovered = true;
+                        }
+                    }
+                }
+                Ok(StepResult::ReasoningGuard { kind }) => {
+                    let progress = match kind {
+                        InterruptKind::Budget => ProgressReminder::ReasoningBudget,
+                        InterruptKind::Repetition => ProgressReminder::ReasoningRepeat,
+                    };
+                    match self.recover_no_progress(
+                        &mut progress_recovery_used,
+                        progress,
+                        turn,
+                        step,
+                    ) {
+                        Some(error) => {
+                            reason = TurnEndReason::Error {
+                                error: error.failure.clone(),
+                            };
+                            self.emit(AgentEvent::Error {
+                                message: error.failure.message.clone(),
+                            });
+                            break;
+                        }
+                        None => {
+                            reminder = Some(progress_reminder(kind));
+                            recovered = true;
+                        }
+                    }
                 }
                 Ok(StepResult::Completed) => {
-                    empty_max_tokens_streak = 0;
                     reason = TurnEndReason::Completed;
                 }
                 Ok(StepResult::Concluded) => {
                     reason = TurnEndReason::Completed;
                     break;
                 }
-                Ok(StepResult::Continued) => {
-                    empty_max_tokens_streak = 0;
-                }
+                Ok(StepResult::Continued) => {}
                 Err(error) => {
                     reason = TurnEndReason::Error {
                         error: error.failure.clone(),
@@ -737,7 +921,8 @@ impl AgentLoop {
             }
             self.drain_external();
             let steering = self.inbox.take_next_step();
-            let continue_step = matches!(reason, TurnEndReason::MaxTokens)
+            let continue_step = recovered
+                || matches!(reason, TurnEndReason::MaxTokens)
                 || matches!(result, Ok(StepResult::Continued))
                 || !steering.is_empty();
             if !continue_step {
@@ -815,8 +1000,31 @@ impl AgentLoop {
             // gone from later steps and never shown as a user message.
             messages.push(reminder.clone());
         }
+        let recovery = self.recovery_downgrade;
+        let settings = GuardSettings::from_env();
+        let effort_id = self
+            .reasoning_policy
+            .as_ref()
+            .and_then(|policy| policy.selected_id.as_deref())
+            .or(self.reasoning_effort.as_deref());
+        let decision = reasoning_guard::decide_request(
+            &self.route,
+            &self.profile,
+            &messages,
+            recovery,
+            effort_id,
+            self.agent_role,
+            self.reasoning_calibrator.as_deref(),
+            &settings,
+            &self.guard_overrides,
+        );
+        let mut live_guard = decision.live;
+        let request_stage = decision.stage;
+        let open_sampled = decision.open_sampled;
+        let request_cancel = self.cancel.child_token();
         let mut options = GenerateOptions::new(self.route.id.clone(), self.profile.id.clone());
         options.reasoning_effort = self.reasoning_effort.clone();
+        options.reasoning_policy = self.reasoning_policy.clone();
         options.messages = messages;
         options.tools = tools;
         options.tool_history = Some(ToolHistory {
@@ -826,7 +1034,7 @@ impl AgentLoop {
         options.temperature = self.temperature;
         options.max_tokens = self.max_tokens;
         options.session_id = Some(self.session.id().to_string());
-        options.cancel = Some(self.cancel.clone());
+        options.cancel = Some(request_cancel.clone());
         options.stream_idle_timeout = self.stream_idle_timeout;
 
         let started = Instant::now();
@@ -888,16 +1096,33 @@ impl AgentLoop {
         use futures::StreamExt;
         // The adapter streams wake on cancellation too, but a provider can sit
         // silent for a long time while it thinks. Racing the token here means
-        // cancel always interrupts the step, whatever the adapter.
-        let cancel = self.cancel.clone();
+        // cancel always interrupts the step, whatever the adapter. The child
+        // token also lets the thinking fuse abort one request without the
+        // user/parent token looking cancelled.
+        let mut guard_hit: Option<InterruptKind> = None;
         loop {
+            let deadline = live_guard.as_ref().and_then(|guard| guard.deadline());
             let item = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
+                _ = self.cancel.cancelled() => {
                     finish_reason = Some(FinishReason::Aborted {
                         failure: LlmFailure::new(codes::ABORTED, "request aborted"),
                     });
                     break;
+                }
+                _ = wait_guard_deadline(deadline) => {
+                    if let Some(kind) = live_guard.as_ref().and_then(|guard| guard.check_budget()) {
+                        guard_hit = Some(kind);
+                        request_cancel.cancel();
+                        finish_reason = Some(FinishReason::Error {
+                            failure: kind.failure(),
+                        });
+                        break;
+                    }
+                    if let Some(guard) = live_guard.as_mut() {
+                        guard.time_limit = None;
+                    }
+                    continue;
                 }
                 item = stream.next() => item,
             };
@@ -948,6 +1173,9 @@ impl AgentLoop {
                 }
                 StreamChunk::TextDelta { index, text } => {
                     last_phase = StreamPhase::Text;
+                    if let Some(guard) = live_guard.as_mut() {
+                        guard.on_visible_output();
+                    }
                     let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
                         block_type: "text".into(),
                         text: String::new(),
@@ -984,6 +1212,15 @@ impl AgentLoop {
                         index: *index,
                         text: text.clone(),
                     });
+                    if let Some(guard) = live_guard.as_mut() {
+                        if let Some(kind) = guard.on_reasoning_delta(text) {
+                            guard_hit = Some(kind);
+                            request_cancel.cancel();
+                            finish_reason = Some(FinishReason::Error {
+                                failure: kind.failure(),
+                            });
+                        }
+                    }
                 }
                 StreamChunk::ToolCallDelta {
                     index,
@@ -992,6 +1229,9 @@ impl AgentLoop {
                     arguments_delta,
                 } => {
                     last_phase = StreamPhase::ToolArguments;
+                    if let Some(guard) = live_guard.as_mut() {
+                        guard.on_visible_output();
+                    }
                     let entry = blocks.entry(*index).or_insert_with(|| BlockAccum {
                         block_type: "tool-call".into(),
                         text: String::new(),
@@ -1046,6 +1286,9 @@ impl AgentLoop {
                     finish_reason = Some(reason.clone());
                 }
             }
+            if guard_hit.is_some() {
+                break;
+            }
         }
 
         let ended_at = Instant::now();
@@ -1069,6 +1312,25 @@ impl AgentLoop {
             }
         }
         let interrupted = matches!(reason, FinishReason::Aborted { .. });
+        if let Some(kind) = guard_hit {
+            let mut data = json!({ "turn": turn, "step": step, "stream": records });
+            if saw_usage {
+                data["usage"] = json!(usage);
+            }
+            self.append("assistant/attempt", data, true)?;
+            self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
+            self.record_reasoning_sample(
+                live_guard.as_ref(),
+                request_stage,
+                open_sampled,
+                recovery,
+                true,
+                false,
+                duration_ms,
+                &usage,
+            );
+            return Ok(StepResult::ReasoningGuard { kind });
+        }
 
         match &reason {
             FinishReason::Error { failure } | FinishReason::Aborted { failure } => {
@@ -1138,6 +1400,20 @@ impl AgentLoop {
         self.append_surface("assistant/message", data, SurfaceOp::Append)?;
         self.append_timing(turn, step, first_token_ms, decode_ms, duration_ms)?;
 
+        let visible = reasoning_guard::has_visible_output(&content);
+        self.record_reasoning_sample(
+            live_guard.as_ref(),
+            request_stage,
+            open_sampled,
+            recovery,
+            matches!(reason, FinishReason::MaxTokens) && !visible,
+            visible,
+            duration_ms,
+            &usage,
+        );
+        if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls) && !visible {
+            return Ok(StepResult::EmptyResponse);
+        }
         if matches!(reason, FinishReason::MaxTokens) {
             let has_text = content.iter().any(
                 |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
@@ -2166,6 +2442,41 @@ fn max_tokens_continuation_reminder(empty_steps: u32) -> Message {
     )
 }
 
+async fn wait_guard_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => {
+            let now = Instant::now();
+            if at > now {
+                tokio::time::sleep(at - now).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn no_progress_failure(reminder: ProgressReminder) -> LlmError {
+    match reminder {
+        ProgressReminder::EmptyMaxTokens { empty_steps } => LlmError::code(
+            codes::OUTPUT_LIMIT,
+            format!(
+                "model hit the output token limit {empty_steps} times in a row without producing text or tool calls; stopped continuing"
+            ),
+        ),
+        ProgressReminder::EmptyResponse => LlmError::code(
+            codes::EMPTY_RESPONSE,
+            "model finished reasoning without producing text or tool calls; stopped continuing",
+        ),
+        ProgressReminder::ReasoningBudget => LlmError::code(
+            codes::REASONING_BUDGET,
+            "reasoning budget exceeded before producing text or a tool call; stopped continuing",
+        ),
+        ProgressReminder::ReasoningRepeat => LlmError::code(
+            codes::REASONING_REPETITION,
+            "reasoning started repeating before producing text or a tool call; stopped continuing",
+        ),
+    }
+}
+
 struct BlockAccum {
     block_type: String,
     text: String,
@@ -2291,6 +2602,7 @@ mod tests {
     struct RecordingAdapter {
         responses: Mutex<Vec<Vec<Result<StreamChunk, LlmError>>>>,
         requests: Mutex<Vec<Vec<Message>>>,
+        efforts: Mutex<Vec<Option<String>>>,
     }
 
     impl RecordingAdapter {
@@ -2298,6 +2610,7 @@ mod tests {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
+                efforts: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2315,6 +2628,7 @@ mod tests {
             options: GenerateOptions,
         ) -> Result<crate::llm::LlmStream, LlmError> {
             self.requests.lock().unwrap().push(options.messages);
+            self.efforts.lock().unwrap().push(options.reasoning_effort);
             let mut responses = self.responses.lock().unwrap();
             let chunks = responses.remove(0);
             Ok(Box::pin(stream::iter(chunks)))
@@ -2332,6 +2646,60 @@ mod tests {
                 text: text.into(),
             }),
             Err(failure),
+        ]
+    }
+
+    fn reasoning_only_stop(text: &str) -> Vec<Result<StreamChunk, LlmError>> {
+        vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "reasoning".into(),
+            }),
+            Ok(StreamChunk::ReasoningDelta {
+                index: 0,
+                text: text.into(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::reasoning(text),
+            }),
+            Ok(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                replay_state: None,
+            }),
+        ]
+    }
+
+    fn reasoning_then_text(think: &str, text: &str) -> Vec<Result<StreamChunk, LlmError>> {
+        vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "reasoning".into(),
+            }),
+            Ok(StreamChunk::ReasoningDelta {
+                index: 0,
+                text: think.into(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::reasoning(think),
+            }),
+            Ok(StreamChunk::BlockStart {
+                index: 1,
+                block_type: "text".into(),
+            }),
+            Ok(StreamChunk::TextDelta {
+                index: 1,
+                text: text.into(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 1,
+                block: ContentBlock::text(text),
+            }),
+            Ok(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                replay_state: None,
+            }),
         ]
     }
 
@@ -4099,5 +4467,271 @@ mod tests {
         agent.followup(Message::user("again"));
         agent.run().await.unwrap();
         assert!(reminder_texts(&agent).is_empty());
+    }
+
+    fn arm_reasoning_guard(agent: &mut AgentLoop, budget: u64, sample_open: bool) {
+        agent.set_reasoning_effort(Some("high".into()));
+        agent.set_reasoning_policy(ReasoningRequestPolicy {
+            explicit: true,
+            selected_id: Some("high".into()),
+            wire: Some("high".into()),
+            lower_id: Some("low".into()),
+            lower_wire: Some("low".into()),
+            supports_explicit_toggle: false,
+        });
+        agent.set_guard_overrides(GuardOverrides {
+            budget: Some(budget),
+            sample_open: Some(sample_open),
+            force_apply: true,
+            time_limit: None,
+        });
+        agent.set_reasoning_calibrator(std::sync::Arc::new(
+            crate::reasoning_guard::MemoryCalibrator::new(),
+        ));
+    }
+
+    fn long_think() -> String {
+        "private reasoning about the same unresolved question continues. ".repeat(40)
+    }
+
+    #[tokio::test]
+    async fn thinking_budget_recovers_once_then_answers() {
+        let think = long_think();
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_only_stop(&think),
+            text_response("done").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("reasoning-budget", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        assert!(adapter.requests.lock().unwrap()[1]
+            .iter()
+            .any(|message| message.source().kind == crate::reasoning_guard::REASONING_GUARD_SOURCE));
+        assert_eq!(
+            adapter.efforts.lock().unwrap()[1].as_deref(),
+            Some("low")
+        );
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .unwrap();
+        assert_eq!(end.data["reason"]["kind"], "completed");
+        assert!(agent
+            .session()
+            .events()
+            .iter()
+            .any(|event| event.kind == "assistant/attempt"));
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                reason,
+                ..
+            } if reason == "reasoning-budget"
+        )));
+    }
+
+    #[tokio::test]
+    async fn second_thinking_budget_failure_stops_the_turn() {
+        let think = long_think();
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_only_stop(&think),
+            reasoning_only_stop(&think),
+            text_response("must not be requested")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, _events) = setup_adapter("reasoning-budget-twice", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .unwrap();
+        assert_eq!(end.data["reason"]["kind"], "error");
+        assert_eq!(
+            end.data["reason"]["error"]["code"],
+            codes::REASONING_BUDGET
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_stop_recovers_once_like_empty_max_tokens() {
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_only_stop("short think"),
+            text_response("done").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, _events) = setup_adapter("empty-stop", adapter.clone());
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        assert!(adapter.requests.lock().unwrap()[1].iter().any(|message| {
+            message.source().kind == crate::reasoning_guard::EMPTY_RESPONSE_SOURCE
+        }));
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .unwrap();
+        assert_eq!(end.data["reason"]["kind"], "completed");
+    }
+
+    #[tokio::test]
+    async fn first_call_open_sample_does_not_apply_a_budget() {
+        let think = long_think();
+        let adapter = Arc::new(RecordingAdapter::new(vec![reasoning_then_text(
+            &think, "answer",
+        )]));
+        let (mut agent, _events) = setup_adapter("first-call-open", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, true);
+        agent.followup(Message::injected(
+            crate::llm::MessageSource::human_input(),
+            vec![ContentBlock::text("hi")],
+        ));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+        let kinds: Vec<&str> = agent
+            .session()
+            .events()
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert!(kinds.contains(&"assistant/message"));
+        assert!(!kinds.contains(&"assistant/attempt"));
+    }
+
+    #[tokio::test]
+    async fn started_visible_text_is_not_cut_by_the_budget() {
+        let think = long_think();
+        let chunks = vec![
+            Ok(StreamChunk::BlockStart {
+                index: 0,
+                block_type: "text".into(),
+            }),
+            Ok(StreamChunk::TextDelta {
+                index: 0,
+                text: "kept".into(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 0,
+                block: ContentBlock::text("kept"),
+            }),
+            Ok(StreamChunk::BlockStart {
+                index: 1,
+                block_type: "reasoning".into(),
+            }),
+            Ok(StreamChunk::ReasoningDelta {
+                index: 1,
+                text: think.clone(),
+            }),
+            Ok(StreamChunk::BlockEnd {
+                index: 1,
+                block: ContentBlock::reasoning(think),
+            }),
+            Ok(StreamChunk::Finish {
+                reason: FinishReason::Stop,
+                replay_state: None,
+            }),
+        ];
+        let adapter = Arc::new(RecordingAdapter::new(vec![chunks]));
+        let (mut agent, _events) = setup_adapter("visible-kept", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        let derived = agent.session().derive_messages();
+        assert!(derived
+            .iter()
+            .any(|message| message.role() == "assistant" && message.text("").contains("kept")));
+    }
+
+    #[tokio::test]
+    async fn recovery_is_not_sampled_open() {
+        let think = long_think();
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_only_stop(&think),
+            reasoning_only_stop(&think),
+        ]));
+        let (mut agent, _events) = setup_adapter("recovery-closed", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, true);
+        agent.followup(Message::injected(
+            crate::llm::MessageSource::human_input(),
+            vec![ContentBlock::text("hi")],
+        ));
+        agent.run().await.unwrap();
+        // First-call is open so the first long think completes as empty-stop
+        // and recovers; the recovery must not stay open.
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .unwrap();
+        assert_eq!(end.data["reason"]["kind"], "error");
+        assert_eq!(
+            end.data["reason"]["error"]["code"],
+            codes::REASONING_BUDGET
+        );
+    }
+
+    #[tokio::test]
+    async fn repeating_think_trips_before_the_token_budget() {
+        let span = "the same private reasoning paragraph repeats here. ".repeat(80);
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            reasoning_only_stop(&span.repeat(6)),
+            text_response("done").into_iter().map(Ok).collect(),
+        ]));
+        let (mut agent, events) = setup_adapter("reasoning-repeat", adapter.clone());
+        arm_reasoning_guard(&mut agent, 100_000, false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::Retry {
+                reason,
+                ..
+            } if reason == "reasoning-repetition"
+        )));
+    }
+
+    #[tokio::test]
+    async fn empty_max_tokens_and_budget_share_one_recovery() {
+        let think = long_think();
+        let adapter = Arc::new(RecordingAdapter::new(vec![
+            empty_max_tokens_response("brief"),
+            reasoning_only_stop(&think),
+            text_response("must not be requested")
+                .into_iter()
+                .map(Ok)
+                .collect(),
+        ]));
+        let (mut agent, _events) = setup_adapter("shared-recovery", adapter.clone());
+        arm_reasoning_guard(&mut agent, 8, false);
+        agent.followup(Message::user("hi"));
+        agent.run().await.unwrap();
+        assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+        let end = agent
+            .session()
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == "turn/end")
+            .unwrap();
+        assert_eq!(end.data["reason"]["kind"], "error");
     }
 }

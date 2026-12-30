@@ -792,8 +792,31 @@ impl SubAgentRuntime {
     /// on that worker row, else the model's default. An unpinned task or a
     /// route that is not an enabled worker uses the chat choice.
     fn task_effort(&self, task: &TaskRecord) -> Option<String> {
+        self.task_reasoning_resolved(task).wire
+    }
+
+    fn task_reasoning_policy(
+        &self,
+        task: &TaskRecord,
+    ) -> xgrass_harness::llm::ReasoningRequestPolicy {
+        let (route, _) = self.task_route(task);
+        let resolved = self.task_reasoning_resolved(task);
         let settings = self.settings.read().ok();
-        effort_for_route(
+        let explicit = worker_thinking_explicit(
+            &self.env.config,
+            settings.as_deref(),
+            task.provider.as_deref(),
+            task.model.as_deref(),
+        );
+        resolved.to_request_policy(
+            explicit,
+            crate::reasoning::is_official_deepseek_completions(&route),
+        )
+    }
+
+    fn task_reasoning_resolved(&self, task: &TaskRecord) -> crate::reasoning::ResolvedReasoning {
+        let settings = self.settings.read().ok();
+        resolve_effort_for_route(
             &self.env.config,
             settings.as_deref(),
             task.provider.as_deref(),
@@ -1020,6 +1043,11 @@ impl SubAgentRuntime {
             sink,
         );
         agent.set_reasoning_effort(self.task_effort(&task));
+        agent.set_reasoning_policy(self.task_reasoning_policy(&task));
+        agent.set_reasoning_calibrator(crate::reasoning_calibration::sqlite_calibrator(
+            self.env.db.clone(),
+        ));
+        agent.set_agent_role("worker");
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         agent.set_plan_mode(handle.plan.clone());
         agent.set_workspace_changes(workspace_changes);
@@ -2881,19 +2909,6 @@ fn worker_sink(
     })
 }
 
-/// The effort the chat model sends: the user's explicit level when it is still
-/// valid, otherwise the model's default.
-fn chat_effort(config: &crate::config::Config) -> Option<String> {
-    crate::reasoning::resolve(
-        &config.provider,
-        &config.model,
-        config.reasoning_efforts.as_ref(),
-        config.thinking_explicit.then_some(config.thinking),
-    )
-    .ok()
-    .and_then(|resolved| resolved.wire)
-}
-
 /// The effort a task pinned to `provider`/`model` sends.
 ///
 /// An enabled worker row's own `thinking` wins, including when that row is
@@ -2906,28 +2921,68 @@ fn effort_for_route(
     provider: Option<&str>,
     model: Option<&str>,
 ) -> Option<String> {
+    resolve_effort_for_route(config, settings, provider, model).wire
+}
+
+fn worker_thinking_explicit(
+    config: &crate::config::Config,
+    settings: Option<&Settings>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> bool {
+    let (Some(provider), Some(model), Some(settings)) = (provider, model, settings) else {
+        return config.thinking_explicit;
+    };
+    let provider = provider.trim();
+    let model = model.trim();
+    if provider.is_empty()
+        || model.is_empty()
+        || settings.route_profile(provider, model).is_none()
+    {
+        return config.thinking_explicit;
+    }
+    settings
+        .configured_worker_models()
+        .into_iter()
+        .find(|entry| entry.provider == provider && entry.model == model)
+        .is_some_and(|entry| entry.thinking_level().is_some())
+}
+
+fn resolve_effort_for_route(
+    config: &crate::config::Config,
+    settings: Option<&Settings>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> crate::reasoning::ResolvedReasoning {
+    let fallback = || {
+        crate::reasoning::resolve(
+            &config.provider,
+            &config.model,
+            config.reasoning_efforts.as_ref(),
+            config.thinking_explicit.then_some(config.thinking),
+        )
+        .unwrap_or_default()
+    };
     let (Some(provider), Some(model)) = (provider, model) else {
-        return chat_effort(config);
+        return fallback();
     };
     let provider = provider.trim();
     let model = model.trim();
     if provider.is_empty() || model.is_empty() {
-        return chat_effort(config);
+        return fallback();
     }
     let Some(settings) = settings else {
-        return chat_effort(config);
+        return fallback();
     };
-    // A route whose model no longer resolves starts on the chat model, so it
-    // takes the chat effort with it.
     if settings.route_profile(provider, model).is_none() {
-        return chat_effort(config);
+        return fallback();
     }
     let Some(entry) = settings
         .configured_worker_models()
         .into_iter()
         .find(|entry| entry.provider == provider && entry.model == model)
     else {
-        return chat_effort(config);
+        return fallback();
     };
     let requested = entry
         .thinking_level()
@@ -2936,9 +2991,7 @@ fn effort_for_route(
         .provider(provider)
         .and_then(|row| row.models.iter().find(|entry| entry.id == model))
         .and_then(|entry| entry.reasoning_efforts.clone());
-    crate::reasoning::resolve(provider, model, overrides.as_ref(), requested)
-        .ok()
-        .and_then(|resolved| resolved.wire)
+    crate::reasoning::resolve(provider, model, overrides.as_ref(), requested).unwrap_or_default()
 }
 
 /// The `code`/`message` of the last turn's failure, when it ended as an error.

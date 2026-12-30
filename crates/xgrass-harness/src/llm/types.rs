@@ -167,6 +167,40 @@ pub fn tool_result_text(content: &[ContentBlock]) -> String {
         .join("\n")
 }
 
+/// Session-log mark for a real human composer/task-popup prompt. Internal:
+/// adapters project role and content only, so this never reaches the model.
+pub const HUMAN_INPUT_KEY: &str = "xgrassHumanInput";
+
+/// Effort actually sent on one request, plus the one allowed downgrade.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReasoningRequestPolicy {
+    /// The user (or worker row) named this level rather than inheriting a default.
+    pub explicit: bool,
+    /// Picker id (`off|low|high|max|…`).
+    pub selected_id: Option<String>,
+    /// Protocol spelling sent on the wire; `None` is the protocol's off state.
+    pub wire: Option<String>,
+    /// One-step lower picker id when a no-progress recovery may drop effort.
+    pub lower_id: Option<String>,
+    /// Wire spelling for [`Self::lower_id`]; `None` means dropping to off.
+    pub lower_wire: Option<String>,
+    /// Official DeepSeek Chat Completions: send `thinking.type` when explicit.
+    pub supports_explicit_toggle: bool,
+}
+
+impl ReasoningRequestPolicy {
+    /// Apply the one allowed downgrade in place. Returns whether anything changed.
+    pub fn apply_downgrade(&mut self) -> bool {
+        let Some(lower_id) = self.lower_id.take() else {
+            return false;
+        };
+        self.selected_id = Some(lower_id);
+        self.wire = self.lower_wire.take();
+        self.explicit = true;
+        true
+    }
+}
+
 /// Where a message came from. `kind` is an extensible namespace; the optional
 /// fields carry what the common producers need (`model` identity, a `tool`
 /// call id, or a rich `form`-typed context descriptor).
@@ -201,6 +235,31 @@ impl MessageSource {
             kind: "user".into(),
             ..Default::default()
         }
+    }
+
+    /// A composer/task-popup human prompt. Distinct from [`Self::user`] so
+    /// scheduled reminders and default `Message::user` tests are not treated
+    /// as a first-call.
+    pub fn human_input() -> Self {
+        let mut source = Self::user();
+        source.mark_human_input();
+        source
+    }
+
+    /// Persist the first-call provenance mark on this source.
+    pub fn mark_human_input(&mut self) {
+        self.extra
+            .insert(HUMAN_INPUT_KEY.to_string(), Value::Bool(true));
+    }
+
+    /// Whether this source is a real human composer/task-popup prompt.
+    pub fn is_human_input(&self) -> bool {
+        self.kind == "user"
+            && self
+                .extra
+                .get(HUMAN_INPUT_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
     }
 
     /// A source in an arbitrary producer namespace.
@@ -624,6 +683,8 @@ pub struct GenerateOptions {
     pub model: String,
     /// Adapter-owned reasoning effort.
     pub reasoning_effort: Option<String>,
+    /// Effort provenance and the one allowed recovery downgrade.
+    pub reasoning_policy: Option<ReasoningRequestPolicy>,
     /// Ordered conversation messages exactly as the provider sees them.
     pub messages: Vec<Message>,
     /// Optional one-shot system prompt.
@@ -653,6 +714,7 @@ impl GenerateOptions {
             provider: provider.into(),
             model: model.into(),
             reasoning_effort: None,
+            reasoning_policy: None,
             messages: Vec::new(),
             system: None,
             tools: Vec::new(),
@@ -742,6 +804,12 @@ pub mod codes {
     pub const CONTEXT_WINDOW_EXCEEDED: &str = "CONTEXT_WINDOW_EXCEEDED";
     /// Consecutive output-limit steps produced neither text nor tool calls.
     pub const OUTPUT_LIMIT: &str = "OUTPUT_LIMIT";
+    /// Thinking-only stream exceeded the local reasoning budget.
+    pub const REASONING_BUDGET: &str = "REASONING_BUDGET";
+    /// Thinking-only stream started repeating itself.
+    pub const REASONING_REPETITION: &str = "REASONING_REPETITION";
+    /// The model stopped with neither visible text nor a tool call.
+    pub const EMPTY_RESPONSE: &str = "EMPTY_RESPONSE";
 }
 
 /// JSON-schema for an empty object (`{}`), the common tool parameter shape.

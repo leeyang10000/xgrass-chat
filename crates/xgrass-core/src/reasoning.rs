@@ -85,6 +85,43 @@ impl ResolvedReasoning {
     pub fn has_reasoning(&self) -> bool {
         !self.efforts.is_empty()
     }
+
+    /// One-step drop used by a no-progress recovery. `max→high`, or `high→low`
+    /// when the model offers `low`. Off and the lowest non-off level stay put.
+    pub fn lower_from_selected(&self) -> Option<(String, Option<String>)> {
+        let selected = self.selected.as_deref()?;
+        let has = |id: &str| self.efforts.iter().any(|effort| effort.id == id);
+        let next = match selected {
+            "max" if has("high") => "high",
+            "high" if has("low") => "low",
+            _ => return None,
+        };
+        let effort = self.efforts.iter().find(|effort| effort.id == next)?;
+        Some((effort.id.clone(), effort.wire.clone()))
+    }
+
+    /// Policy the agent loop sends, including the one allowed recovery drop.
+    pub fn to_request_policy(
+        &self,
+        explicit: bool,
+        supports_explicit_toggle: bool,
+    ) -> xgrass_harness::llm::ReasoningRequestPolicy {
+        let lower = self.lower_from_selected();
+        xgrass_harness::llm::ReasoningRequestPolicy {
+            explicit,
+            selected_id: self.selected.clone(),
+            wire: self.wire.clone(),
+            lower_id: lower.as_ref().map(|(id, _)| id.clone()),
+            lower_wire: lower.and_then(|(_, wire)| wire),
+            supports_explicit_toggle,
+        }
+    }
+}
+
+/// Official DeepSeek Chat Completions host. Gateways and substring matches
+/// do not count.
+pub fn is_official_deepseek_completions(route: &xgrass_harness::llm::ProviderRoute) -> bool {
+    xgrass_harness::reasoning_guard::is_official_deepseek_completions(route)
 }
 
 fn wire_for(efforts: &[ReasoningEffort], id: &str) -> Option<String> {
@@ -404,6 +441,63 @@ mod tests {
             Some(&ModelReasoningEfforts::Levels(off_only)),
         )
         .is_err());
+    }
+
+    #[test]
+    fn max_drops_to_high_and_high_drops_to_low_when_offered() {
+        let dict = BTreeMap::from([
+            ("off".to_string(), None),
+            ("low".to_string(), Some("low".to_string())),
+            ("high".to_string(), Some("high".to_string())),
+            ("max".to_string(), Some("max".to_string())),
+        ]);
+        let max = resolve(
+            "custom",
+            "think",
+            Some(&ModelReasoningEfforts::Levels(dict.clone())),
+            Some(ThinkingLevel::Max),
+        )
+        .unwrap();
+        assert_eq!(
+            max.lower_from_selected(),
+            Some(("high".into(), Some("high".into())))
+        );
+        let high = resolve(
+            "custom",
+            "think",
+            Some(&ModelReasoningEfforts::Levels(dict.clone())),
+            Some(ThinkingLevel::High),
+        )
+        .unwrap();
+        assert_eq!(
+            high.lower_from_selected(),
+            Some(("low".into(), Some("low".into())))
+        );
+        let low = resolve(
+            "custom",
+            "think",
+            Some(&ModelReasoningEfforts::Levels(dict)),
+            Some(ThinkingLevel::Low),
+        )
+        .unwrap();
+        assert!(low.lower_from_selected().is_none());
+    }
+
+    #[test]
+    fn high_without_low_does_not_drop() {
+        let dict = BTreeMap::from([
+            ("off".to_string(), None),
+            ("high".to_string(), Some("high".to_string())),
+            ("max".to_string(), Some("max".to_string())),
+        ]);
+        let high = resolve(
+            "custom",
+            "think",
+            Some(&ModelReasoningEfforts::Levels(dict)),
+            Some(ThinkingLevel::High),
+        )
+        .unwrap();
+        assert!(high.lower_from_selected().is_none());
     }
 
     #[test]

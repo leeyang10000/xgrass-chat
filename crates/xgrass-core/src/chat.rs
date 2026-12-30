@@ -3871,6 +3871,14 @@ impl ChatService {
             sink,
         );
         agent.set_reasoning_effort(runtime.reasoning.wire.clone());
+        agent.set_reasoning_policy(runtime.reasoning.to_request_policy(
+            runtime.config.thinking_explicit,
+            crate::reasoning::is_official_deepseek_completions(&runtime.route),
+        ));
+        agent.set_reasoning_calibrator(crate::reasoning_calibration::sqlite_calibrator(
+            self.inner.db.clone(),
+        ));
+        agent.set_agent_role("lead");
         agent.set_cancel_token(runtime.cancel.clone());
         agent.set_summary_route_resolver(Some(self.summary_route_resolver()));
         agent.set_memory_snapshot(Arc::new(self.inner.memories.clone()));
@@ -7127,7 +7135,7 @@ fn build_user_message(
     plan: bool,
     image_read: &str,
 ) -> Result<Message, String> {
-    let mut source = MessageSource::user();
+    let mut source = MessageSource::human_input();
     if plan {
         // Persisted so a reload can draw the `/计划` chip inside the bubble.
         source.extra.insert("plan".to_string(), Value::Bool(true));

@@ -212,13 +212,38 @@ pub(crate) fn build_body(options: &GenerateOptions, profile: &ModelProfile) -> V
         body.insert("stop".into(), json!(options.stop));
     }
     if profile.supports_reasoning {
-        if let Some(effort) = options.reasoning_effort.as_deref() {
+        apply_reasoning_fields(&mut body, options);
+    }
+    Value::Object(body)
+}
+
+fn apply_reasoning_fields(body: &mut Map<String, Value>, options: &GenerateOptions) {
+    if let Some(policy) = &options.reasoning_policy {
+        if policy.supports_explicit_toggle && policy.explicit {
+            if policy.wire.is_none() {
+                body.insert("thinking".into(), json!({ "type": "disabled" }));
+            } else {
+                body.insert("thinking".into(), json!({ "type": "enabled" }));
+                if let Some(effort) = policy.wire.as_deref() {
+                    if !effort.is_empty() && effort != "off" {
+                        body.insert("reasoning_effort".into(), json!(effort));
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(effort) = policy.wire.as_deref().or(options.reasoning_effort.as_deref()) {
             if !effort.is_empty() && effort != "off" {
                 body.insert("reasoning_effort".into(), json!(effort));
             }
         }
+        return;
     }
-    Value::Object(body)
+    if let Some(effort) = options.reasoning_effort.as_deref() {
+        if !effort.is_empty() && effort != "off" {
+            body.insert("reasoning_effort".into(), json!(effort));
+        }
+    }
 }
 
 fn project_tool(tool: &ToolSchema) -> Value {
@@ -859,6 +884,69 @@ mod tests {
             ..Default::default()
         };
         assert!(opencode_session_header(&route, &options).is_none());
+    }
+
+    fn reasoning_profile() -> ModelProfile {
+        ModelProfile {
+            supports_reasoning: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn off_effort_is_omitted_without_an_explicit_toggle() {
+        let mut options = GenerateOptions::new("deepseek", "deepseek-v4-flash");
+        options.reasoning_effort = Some("off".into());
+        let body = build_body(&options, &reasoning_profile());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn explicit_off_on_official_deepseek_sends_thinking_disabled() {
+        let mut options = GenerateOptions::new("deepseek", "deepseek-v4-flash");
+        options.reasoning_policy = Some(crate::llm::ReasoningRequestPolicy {
+            explicit: true,
+            selected_id: Some("off".into()),
+            wire: None,
+            supports_explicit_toggle: true,
+            ..Default::default()
+        });
+        let body = build_body(&options, &reasoning_profile());
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn explicit_high_on_official_deepseek_enables_thinking() {
+        let mut options = GenerateOptions::new("deepseek", "deepseek-v4-flash");
+        options.reasoning_effort = Some("high".into());
+        options.reasoning_policy = Some(crate::llm::ReasoningRequestPolicy {
+            explicit: true,
+            selected_id: Some("high".into()),
+            wire: Some("high".into()),
+            supports_explicit_toggle: true,
+            ..Default::default()
+        });
+        let body = build_body(&options, &reasoning_profile());
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn gateway_deepseek_does_not_send_thinking_type() {
+        let mut options = GenerateOptions::new("opencode-go", "deepseek-v4.1-flash");
+        options.reasoning_effort = Some("high".into());
+        options.reasoning_policy = Some(crate::llm::ReasoningRequestPolicy {
+            explicit: true,
+            selected_id: Some("high".into()),
+            wire: Some("high".into()),
+            supports_explicit_toggle: false,
+            ..Default::default()
+        });
+        let body = build_body(&options, &reasoning_profile());
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["reasoning_effort"], "high");
     }
 
     fn jpeg_image(path: &str, data: &str) -> crate::llm::ContentBlock {

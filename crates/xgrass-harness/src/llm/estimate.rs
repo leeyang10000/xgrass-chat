@@ -213,7 +213,7 @@ pub fn estimate_message(message: &Message) -> u64 {
     }
 }
 
-fn is_cjk(ch: char) -> bool {
+pub(crate) fn is_cjk(ch: char) -> bool {
     matches!(
         ch,
         '\u{3400}'..='\u{9FFF}'
@@ -224,19 +224,37 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
+/// Incremental counterpart of [`estimate_completion_tokens`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompletionTokenCounter {
+    cjk: u64,
+    other: u64,
+}
+
+impl CompletionTokenCounter {
+    /// Fold one streamed span into the running totals.
+    pub fn push(&mut self, text: &str) {
+        for ch in text.chars() {
+            if is_cjk(ch) {
+                self.cjk += 1;
+            } else if !ch.is_whitespace() {
+                self.other += 1;
+            }
+        }
+    }
+
+    /// Current CJK-aware completion-token estimate.
+    pub fn tokens(&self) -> u64 {
+        (self.cjk * 2 + 2) / 3 + (self.other + 3) / 4
+    }
+}
+
 /// Streamed-completion density. CJK is counted denser than occupancy's
 /// 4-chars-per-token rule so thinking-only retries are not undercounted.
 pub fn estimate_completion_tokens(text: &str) -> u64 {
-    let mut cjk = 0u64;
-    let mut other = 0u64;
-    for ch in text.chars() {
-        if is_cjk(ch) {
-            cjk += 1;
-        } else if !ch.is_whitespace() {
-            other += 1;
-        }
-    }
-    (cjk * 2 + 2) / 3 + (other + 3) / 4
+    let mut counter = CompletionTokenCounter::default();
+    counter.push(text);
+    counter.tokens()
 }
 
 /// Fallback usage when a provider closes a stream without a usage trailer.
@@ -324,6 +342,16 @@ mod tests {
         );
         assert_eq!(parts.skills_tokens, 0);
         assert_eq!(parts.subagent_tokens, 0);
+    }
+
+    #[test]
+    fn incremental_counter_matches_one_shot() {
+        let text = "hello 世界 abcdefgh";
+        let mut counter = CompletionTokenCounter::default();
+        counter.push("hello ");
+        counter.push("世界 ");
+        counter.push("abcdefgh");
+        assert_eq!(counter.tokens(), estimate_completion_tokens(text));
     }
 
     #[test]
