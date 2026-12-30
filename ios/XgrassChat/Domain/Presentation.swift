@@ -97,7 +97,10 @@ enum Presentation {
     }
 
     static func visibleReplyText(_ entry: AssistantEntry, policy: PresentationPolicy, processExpanded: Bool) -> String {
-        if entry.live || processExpanded || !policy.foldNonFinalReplies { return entry.text }
+        _ = processExpanded
+        if !policy.foldNonFinalReplies { return entry.text }
+        let running = entry.live && (entry.thinkingRunning || entry.tools.contains { $0.running })
+        if running { return "" }
         let parts = entry.replyParts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return parts.count > 1 ? parts.last! : entry.text
     }

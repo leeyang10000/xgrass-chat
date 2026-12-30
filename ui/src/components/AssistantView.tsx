@@ -11,11 +11,11 @@ import type {
   Citation,
   ProcessBlock,
   TaskCard,
-  TurnBlock,
 } from "../types";
 import { Chevron } from "../icons";
 import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
+import { lastTextBlockIndex, textsOwnedByProcess } from "../lib/processOwnedText";
 import { formatCountBuckets, processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
@@ -41,29 +41,6 @@ import {
   StepRows,
   formatRunSummary,
 } from "./ProcessParts";
-
-/**
- * Text that ran between process groups belongs in the preceding group when
- * the policy hides non-final replies. The last text block stays outside as
- * the answer.
- */
-function textsOwnedByProcess(
-  blocks: readonly TurnBlock[],
-  processIndex: number,
-  lastTextIndex: number,
-  foldNonFinal: boolean,
-): number[] {
-  if (!foldNonFinal) return [];
-  const owned: number[] = [];
-  for (let index = processIndex + 1; index < blocks.length; index += 1) {
-    const block = blocks[index];
-    if (block.kind === "process") break;
-    if (block.kind !== "text") continue;
-    if (index === lastTextIndex) break;
-    owned.push(index);
-  }
-  return owned;
-}
 
 /**
  * One reply block. While it is the live tail, only the drained prefix reaches
@@ -202,10 +179,7 @@ export const AssistantView = memo(function AssistantView({
   const showProcessBar = live
     ? earlierSteps.length > 0
     : stepCount > 0 || Boolean(counts) || Boolean(entry.processPending);
-  const lastTextIndex = blocks.reduce(
-    (last, block, index) => (block.kind === "text" ? index : last),
-    -1,
-  );
+  const lastTextIndex = lastTextBlockIndex(blocks);
   const grouped = policy.stepGrouping !== "none";
   const defaultGroupOpen =
     policy.stepGrouping === "none"
@@ -221,12 +195,7 @@ export const AssistantView = memo(function AssistantView({
   if (foldNonFinal) {
     for (let index = 0; index < blocks.length; index += 1) {
       if (blocks[index].kind !== "process") continue;
-      for (const owned of textsOwnedByProcess(
-        blocks,
-        index,
-        lastTextIndex,
-        true,
-      )) {
+      for (const owned of textsOwnedByProcess(blocks, index, true)) {
         processOwnedText.add(owned);
       }
     }
@@ -347,22 +316,6 @@ export const AssistantView = memo(function AssistantView({
           ) : null}
           <ProcessBody open={open}>
             <StepRows steps={block.steps} />
-            {textsOwnedByProcess(blocks, index, lastTextIndex, foldNonFinal).map(
-              (textIndex) => {
-                const text = blocks[textIndex];
-                if (text.kind !== "text") return null;
-                return (
-                  <div key={text.id} className="assistant-content process-reply">
-                    <ReplyMarkdown
-                      text={text.text}
-                      streaming={false}
-                      citations={citations}
-                      tasks={taskMentions}
-                    />
-                  </div>
-                );
-              },
-            )}
           </ProcessBody>
         </div>
         {index === lastProcessIndex ? cards : null}
@@ -416,7 +369,7 @@ export const AssistantView = memo(function AssistantView({
     lastProcessIndex >= 0 &&
     !blocks
       .slice(0, lastProcessIndex)
-      .some((block) => block.kind === "text");
+      .some((block, index) => block.kind === "text" && !processOwnedText.has(index));
   const currentProcess =
     liveHeadFirst && blocks[lastProcessIndex]?.kind === "process"
       ? renderProcess(blocks[lastProcessIndex] as ProcessBlock, lastProcessIndex)

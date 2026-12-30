@@ -806,7 +806,14 @@ final class UiMetricsAndThemeTests: XCTestCase {
         let folded = AssistantEntry(id: "a", timestamp: 1, text: "draft\nfinal", replyParts: ["draft", "final"])
         let finalOnly = Presentation.policy(mode: "compact", foldedReplies: "final")
         XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: false), "final")
-        XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: true), "draft\nfinal")
+        XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: true), "final")
+        var live = folded
+        live.live = true
+        live.thinkingRunning = true
+        XCTAssertEqual(Presentation.visibleReplyText(live, policy: finalOnly, processExpanded: true), "")
+        let all = Presentation.policy(mode: "compact", foldedReplies: "all")
+        XCTAssertEqual(Presentation.visibleReplyText(folded, policy: all, processExpanded: false), "draft\nfinal")
+        XCTAssertEqual(Presentation.visibleReplyText(live, policy: all, processExpanded: true), "draft\nfinal")
     }
 
     func testSixPalettesResolveDesktopTokensAndKeepPrimary() throws {

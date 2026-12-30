@@ -35,13 +35,16 @@ class PresentationTest {
     }
 
     @Test
-    fun foldedFinalHidesEarlierRepliesUntilProcessExpands() {
+    fun foldedFinalKeepsEarlierRepliesInsideProcess() {
         val policy = presentationPolicyFor("compact", "completion", "final")
         val entry = AssistantEntry("a", 1, text = "draft\nfinal", replyParts = listOf("draft", "final"))
         assertEquals("final", visibleReplyText(entry, policy, processExpanded = false))
-        assertEquals("draft\nfinal", visibleReplyText(entry, policy, processExpanded = true))
+        assertEquals("final", visibleReplyText(entry, policy, processExpanded = true))
+        val live = entry.copy(live = true, thinkingRunning = true)
+        assertEquals("", visibleReplyText(live, policy, processExpanded = true))
         val all = presentationPolicyFor("compact", "completion", "all")
         assertEquals("draft\nfinal", visibleReplyText(entry, all, processExpanded = false))
+        assertEquals("draft\nfinal", visibleReplyText(live, all, processExpanded = true))
     }
 
     @Test

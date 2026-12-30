@@ -84,9 +84,19 @@ fun replyPartsOf(text: String, existing: List<String> = emptyList()): List<Strin
 fun mergeReplyParts(prev: AssistantEntry, incoming: AssistantEntry): List<String> =
     replyPartsOf(prev.text, prev.replyParts) + replyPartsOf(incoming.text, incoming.replyParts)
 
-/** Hide earlier assistant replies while the process row is folded. */
-fun visibleReplyText(entry: AssistantEntry, policy: PresentationPolicy, processExpanded: Boolean): String {
-    if (entry.live || processExpanded || !policy.foldNonFinalReplies) return entry.text
+/**
+ * Hide earlier assistant replies; they stay inside the process rows.
+ * [processExpanded] is kept so callers match the previous API; expansion no
+ * longer unhides process-owned commentary.
+ */
+fun visibleReplyText(
+    entry: AssistantEntry,
+    policy: PresentationPolicy,
+    @Suppress("UNUSED_PARAMETER") processExpanded: Boolean,
+): String {
+    if (!policy.foldNonFinalReplies) return entry.text
+    val running = entry.live && (entry.thinkingRunning || entry.tools.any { it.running })
+    if (running) return ""
     val parts = entry.replyParts.filter { it.isNotBlank() }
     return if (parts.size > 1) parts.last() else entry.text
 }
