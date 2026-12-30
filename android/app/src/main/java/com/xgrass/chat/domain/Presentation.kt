@@ -32,12 +32,12 @@ const val COLLAPSE_TIMING_NEXT_INPUT = "next-input"
 const val FOLDED_REPLIES_ALL = "all"
 const val FOLDED_REPLIES_FINAL = "final"
 
-const val DEFAULT_TRANSCRIPT_VIEW = TRANSCRIPT_VIEW_DETAILED
+const val DEFAULT_TRANSCRIPT_VIEW = TRANSCRIPT_VIEW_COMPACT
 const val DEFAULT_COLLAPSE_TIMING = COLLAPSE_TIMING_COMPLETION
-const val DEFAULT_FOLDED_REPLIES = FOLDED_REPLIES_ALL
+const val DEFAULT_FOLDED_REPLIES = FOLDED_REPLIES_FINAL
 
 fun normalizeTranscriptView(value: String?): String = when (value) {
-    "compact", "standard", "verbose" -> value
+    "compact", "standard", "detailed", "verbose" -> value
     "normal", "expanded" -> TRANSCRIPT_VIEW_DETAILED
     else -> DEFAULT_TRANSCRIPT_VIEW
 }
@@ -45,8 +45,10 @@ fun normalizeTranscriptView(value: String?): String = when (value) {
 fun normalizeCollapseTiming(value: String?): String =
     if (value == COLLAPSE_TIMING_NEXT_INPUT) COLLAPSE_TIMING_NEXT_INPUT else DEFAULT_COLLAPSE_TIMING
 
-fun normalizeFoldedReplies(value: String?): String =
-    if (value == FOLDED_REPLIES_FINAL) FOLDED_REPLIES_FINAL else DEFAULT_FOLDED_REPLIES
+fun normalizeFoldedReplies(value: String?): String = when (value) {
+    FOLDED_REPLIES_ALL, FOLDED_REPLIES_FINAL -> value
+    else -> DEFAULT_FOLDED_REPLIES
+}
 
 fun presentationPolicyFor(
     mode: String = DEFAULT_TRANSCRIPT_VIEW,

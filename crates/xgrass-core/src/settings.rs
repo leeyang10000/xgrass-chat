@@ -18,7 +18,7 @@ use xgrass_sandbox::SandboxMode;
 pub const BUILTIN_PROVIDER_ID: &str = "deepseek";
 
 /// The desktop screenshot hotkey used when none has been recorded yet.
-pub const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Alt+Shift+A";
+pub const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Control+Alt+Shift+A";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -237,8 +237,8 @@ pub struct Settings {
     /// path the model reads with `read_image`, `direct` inlines image bytes in
     /// the user message. Absent means tool.
     pub image_read: Option<String>,
-    /// Global desktop screenshot accelerator, e.g. `Alt+Shift+A`; absent means
-    /// [`DEFAULT_SCREENSHOT_SHORTCUT`]. Browser shells ignore it.
+    /// Global desktop screenshot accelerator, e.g. `Control+Alt+Shift+A`;
+    /// absent means [`DEFAULT_SCREENSHOT_SHORTCUT`]. Browser shells ignore it.
     pub screenshot_shortcut: Option<String>,
     /// Transcript font size in px (12/13/14/15/16/18).
     pub font_size: Option<String>,
@@ -286,13 +286,13 @@ pub struct Settings {
     /// inherits the chat ceiling so an older single slider still applies.
     pub worker_context_size_k: Option<u32>,
     /// Work-details presentation: `compact`, `standard`, `detailed` or
-    /// `verbose`; absent means detailed.
+    /// `verbose`; absent means compact.
     pub transcript_view: Option<String>,
     /// When a completed turn folds its process: `completion` or `next-input`;
     /// absent means completion.
     pub collapse_timing: Option<String>,
     /// Replies kept visible in a folded turn: `all` or `final`; absent means
-    /// all.
+    /// final.
     pub folded_replies: Option<String>,
     /// Whether code blocks start collapsed; absent means true.
     pub code_block_collapsed: Option<bool>,
@@ -642,13 +642,13 @@ impl Settings {
             .unwrap_or(13)
     }
 
-    /// The effective work-details presentation, defaulting to `detailed`.
+    /// The effective work-details presentation, defaulting to `compact`.
     pub fn transcript_view_name(&self) -> &'static str {
         match self.transcript_view.as_deref() {
-            Some("compact") => "compact",
             Some("standard") => "standard",
+            Some("detailed") => "detailed",
             Some("verbose") => "verbose",
-            _ => "detailed",
+            _ => "compact",
         }
     }
 
@@ -660,11 +660,11 @@ impl Settings {
         }
     }
 
-    /// Replies kept visible in a folded turn, defaulting to `all`.
+    /// Replies kept visible in a folded turn, defaulting to `final`.
     pub fn folded_replies_name(&self) -> &'static str {
         match self.folded_replies.as_deref() {
-            Some("final") => "final",
-            _ => "all",
+            Some("all") => "all",
+            _ => "final",
         }
     }
 
@@ -1752,9 +1752,9 @@ mod tests {
     #[test]
     fn transcript_display_settings_merge_with_valid_values() {
         let mut settings = Settings::default();
-        assert_eq!(settings.transcript_view_name(), "detailed");
+        assert_eq!(settings.transcript_view_name(), "compact");
         assert_eq!(settings.collapse_timing_name(), "completion");
-        assert_eq!(settings.folded_replies_name(), "all");
+        assert_eq!(settings.folded_replies_name(), "final");
 
         settings.merge(Settings {
             transcript_view: Some("verbose".into()),

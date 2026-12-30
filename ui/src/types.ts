@@ -225,7 +225,7 @@ export interface SettingsView {
   onInterrupt?: string | null;
   /** How attached images reach the model: `tool` (read_image) or `direct` (inline). */
   imageRead?: string | null;
-  /** Desktop global screenshot accelerator, e.g. `Alt+Shift+A`. */
+  /** Desktop global screenshot accelerator, e.g. `Control+Alt+Shift+A`. */
   screenshotShortcut?: string | null;
   fontSize?: string | number | null;
   /** Work-details presentation: compact / standard / detailed / verbose. */

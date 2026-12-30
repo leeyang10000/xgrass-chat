@@ -23,11 +23,13 @@ type Props = NativeStackScreenProps<RootStackParamList, 'General'>;
 const APPEARANCE_CHOICES: Array<{
   field: string;
   labelKey: string;
+  fallback?: string;
   options: Array<{ value: string; labelKey: string }>;
 }> = [
   {
     field: 'afterDispatch',
     labelKey: 'general.afterDispatch',
+    fallback: 'continue',
     options: [
       { value: 'wait', labelKey: 'general.afterDispatchWait' },
       { value: 'continue', labelKey: 'general.afterDispatchContinue' },
@@ -68,6 +70,7 @@ const APPEARANCE_CHOICES: Array<{
   {
     field: 'transcriptView',
     labelKey: 'general.transcriptView',
+    fallback: 'compact',
     options: [
       { value: 'compact', labelKey: 'general.transcriptCompact' },
       { value: 'standard', labelKey: 'general.transcriptStandard' },
@@ -86,6 +89,7 @@ const APPEARANCE_CHOICES: Array<{
   {
     field: 'foldedReplies',
     labelKey: 'general.foldedReplies',
+    fallback: 'final',
     options: [
       { value: 'all', labelKey: 'general.foldedAll' },
       { value: 'final', labelKey: 'general.foldedFinal' },
@@ -246,7 +250,7 @@ export function GeneralScreen({ navigation }: Props) {
                 testID={`general.${choice.field}`}
                 wrap
                 disabled={busy}
-                value={str(settings, choice.field, choice.options[0].value)}
+                value={str(settings, choice.field, choice.fallback ?? choice.options[0].value)}
                 onChange={next => void saveAppearance(choice.field, next)}
                 options={choice.options.map(option => ({
                   value: option.value,

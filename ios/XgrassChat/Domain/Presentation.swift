@@ -26,13 +26,13 @@ enum Presentation {
     static let foldedRepliesAll = "all"
     static let foldedRepliesFinal = "final"
 
-    static let defaultView = viewDetailed
+    static let defaultView = viewCompact
     static let defaultCollapse = collapseCompletion
-    static let defaultFoldedReplies = foldedRepliesAll
+    static let defaultFoldedReplies = foldedRepliesFinal
 
     static func normalizeTranscriptView(_ value: String?) -> String {
         switch value {
-        case "compact", "standard", "verbose": return value!
+        case "compact", "standard", "detailed", "verbose": return value!
         case "normal", "expanded": return viewDetailed
         default: return defaultView
         }
@@ -43,7 +43,10 @@ enum Presentation {
     }
 
     static func normalizeFoldedReplies(_ value: String?) -> String {
-        value == foldedRepliesFinal ? foldedRepliesFinal : defaultFoldedReplies
+        switch value {
+        case foldedRepliesAll, foldedRepliesFinal: return value!
+        default: return defaultFoldedReplies
+        }
     }
 
     static func policy(

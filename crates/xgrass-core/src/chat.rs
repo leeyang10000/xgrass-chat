@@ -1038,7 +1038,7 @@ impl ChatService {
             "reasoning": reasoning,
             "permission": permission.as_str(),
             "theme": crate::settings::effective_theme(stored.theme.as_deref()),
-            "palette": stored.palette,
+            "palette": crate::settings::effective_palette(stored.palette.as_deref()),
             "locale": stored.locale,
             "busySend": stored.busy_send_name(),
             "afterDispatch": stored.after_dispatch_name(),
@@ -11447,6 +11447,10 @@ mod tests {
         assert_eq!(service.settings()["afterDispatch"], "continue");
         assert_eq!(service.settings()["onCrashTasks"], "stop");
         assert_eq!(service.settings()["onInterrupt"], "stop");
+        assert_eq!(service.settings()["theme"], "dark");
+        assert_eq!(service.settings()["palette"], "neutral");
+        assert_eq!(service.settings()["transcriptView"], "compact");
+        assert_eq!(service.settings()["foldedReplies"], "final");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
         assert!(service.inner.interrupt_stop.load(Ordering::SeqCst));
 
@@ -11658,7 +11662,7 @@ mod tests {
     #[tokio::test]
     async fn saving_screenshot_shortcut_updates_the_view() {
         let (service, root) = test_service("screenshot-shortcut").await;
-        assert_eq!(service.settings()["screenshotShortcut"], "Alt+Shift+A");
+        assert_eq!(service.settings()["screenshotShortcut"], "Control+Alt+Shift+A");
 
         let saved = service
             .save_appearance(

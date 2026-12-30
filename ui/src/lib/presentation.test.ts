@@ -41,7 +41,7 @@ test("presentation policy matches the DSH capability table", () => {
 test("presentation policy carries timing and folded replies", () => {
   const completed = presentationPolicyFor("detailed");
   assert.equal(completed.collapseTiming, "completion");
-  assert.equal(completed.foldedReplies, "all");
+  assert.equal(completed.foldedReplies, "final");
 
   const nextInput = presentationPolicyFor("standard", "next-input", "final");
   assert.equal(nextInput.mode, "standard");
@@ -54,15 +54,17 @@ test("presentation policy carries timing and folded replies", () => {
   );
 });
 
-test("unknown persisted preferences fall back to the DSH defaults", () => {
+test("unknown persisted preferences fall back to the product defaults", () => {
   assert.equal(normalizeTranscriptView("verbose"), "verbose");
+  assert.equal(normalizeTranscriptView("detailed"), "detailed");
   assert.equal(normalizeTranscriptView("normal"), "detailed");
-  assert.equal(normalizeTranscriptView("nonsense"), "detailed");
-  assert.equal(normalizeTranscriptView(undefined), "detailed");
+  assert.equal(normalizeTranscriptView("nonsense"), "compact");
+  assert.equal(normalizeTranscriptView(undefined), "compact");
   assert.equal(normalizeCollapseTiming("next-input"), "next-input");
   assert.equal(normalizeCollapseTiming("later"), "completion");
+  assert.equal(normalizeFoldedReplies("all"), "all");
   assert.equal(normalizeFoldedReplies("final"), "final");
-  assert.equal(normalizeFoldedReplies("none"), "all");
+  assert.equal(normalizeFoldedReplies("none"), "final");
 });
 
 test("code blocks collapse unless explicitly expanded", () => {

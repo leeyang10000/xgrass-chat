@@ -46,10 +46,12 @@ class PresentationTest {
 
     @Test
     fun unknownPersistedValuesMatchTauriDefaults() {
-        assertEquals(TRANSCRIPT_VIEW_DETAILED, normalizeTranscriptView("nonsense"))
+        assertEquals(TRANSCRIPT_VIEW_COMPACT, normalizeTranscriptView("nonsense"))
+        assertEquals(TRANSCRIPT_VIEW_DETAILED, normalizeTranscriptView("detailed"))
         assertEquals(TRANSCRIPT_VIEW_DETAILED, normalizeTranscriptView("normal"))
         assertEquals(COLLAPSE_TIMING_COMPLETION, normalizeCollapseTiming("later"))
-        assertEquals(FOLDED_REPLIES_ALL, normalizeFoldedReplies("none"))
+        assertEquals(FOLDED_REPLIES_ALL, normalizeFoldedReplies("all"))
+        assertEquals(FOLDED_REPLIES_FINAL, normalizeFoldedReplies("none"))
         assertEquals(TRANSCRIPT_VIEW_COMPACT, normalizeTranscriptView("compact"))
     }
 }

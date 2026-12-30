@@ -32,7 +32,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Alt+Shift+A";
+const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Control+Alt+Shift+A";
 
 pub const WINDOW_LABEL: &str = "screenshot";
 /// Custom protocol that serves the frozen BMP to the overlay.

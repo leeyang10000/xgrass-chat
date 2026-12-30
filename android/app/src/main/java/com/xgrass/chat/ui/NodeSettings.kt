@@ -300,7 +300,7 @@ private val generalChoices = listOf(
         "transcriptView", "工作步骤展示",
         "选择希望看到多少工具调用细节",
         listOf("compact" to "简洁", "standard" to "标准", "detailed" to "详细", "verbose" to "完全展开"),
-        "standard",
+        "compact",
     ),
     GeneralChoice(
         "collapseTiming", "工作步骤收起时机",
@@ -311,6 +311,7 @@ private val generalChoices = listOf(
         "foldedReplies", "收起后显示的回复",
         "工作步骤收起后，保留哪些助手回复",
         listOf("all" to "全部回复", "final" to "仅最终回答"),
+        "final",
     ),
 )
 

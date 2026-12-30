@@ -7,7 +7,7 @@
  */
 
 /** Mirrors `xgrass_core::DEFAULT_SCREENSHOT_SHORTCUT`. */
-export const DEFAULT_SCREENSHOT_SHORTCUT = "Alt+Shift+A";
+export const DEFAULT_SCREENSHOT_SHORTCUT = "Control+Alt+Shift+A";
 
 export interface ShortcutKeyEvent {
   code: string

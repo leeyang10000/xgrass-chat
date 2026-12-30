@@ -666,12 +666,12 @@ object AppearanceDefaults {
     val CHAT_FONT_SIZES = listOf(12, 13, 14, 15, 16, 18)
     fun normalizeChatFontSize(value: Int?): Int = value?.takeIf { it in CHAT_FONT_SIZES } ?: CHAT_FONT_SIZE
     const val BUSY_SEND = "queue"
-    const val AFTER_DISPATCH = "wait"
+    const val AFTER_DISPATCH = "continue"
     const val MULTI_TASK = "parallel"
     const val ON_CRASH_TASKS = "stop"
     const val ON_INTERRUPT = "stop"
     const val IMAGE_READ = "tool"
-    const val TRANSCRIPT_VIEW = "standard"
+    const val TRANSCRIPT_VIEW = "compact"
     const val COLLAPSE_TIMING = "completion"
-    const val FOLDED_REPLIES = "all"
+    const val FOLDED_REPLIES = "final"
 }

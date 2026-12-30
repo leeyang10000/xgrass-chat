@@ -831,9 +831,9 @@ struct GeneralSettingsPage: View {
         ("onCrashTasks", "应用异常退出后的未完成任务", "应用异常退出后，启动时如何处理仍标记为运行中的任务。", "stop", [("stop", "停止"), ("continue", "继续")]),
         ("onInterrupt", "中断任务", "主智能体中断任务时，是让子智能体收尾，还是立即停止。", "stop", [("stop", "立即停止"), ("message", "告知停止")]),
         ("imageRead", "读取图片方式", "直接读把图片随消息一起发给模型；工具读只给文件路径，模型需要时再调用 read_image。", "tool", [("tool", "工具读"), ("direct", "直接读")]),
-        ("transcriptView", "工作步骤展示", "选择希望看到多少工具调用细节", "standard", [("compact", "简洁"), ("standard", "标准"), ("detailed", "详细"), ("verbose", "完全展开")]),
+        ("transcriptView", "工作步骤展示", "选择希望看到多少工具调用细节", "compact", [("compact", "简洁"), ("standard", "标准"), ("detailed", "详细"), ("verbose", "完全展开")]),
         ("collapseTiming", "工作步骤收起时机", "选择何时自动收起工作步骤", "completion", [("completion", "回答结束后"), ("next-input", "下次有新消息时")]),
-        ("foldedReplies", "收起后显示的回复", "工作步骤收起后，保留哪些助手回复", "all", [("all", "全部回复"), ("final", "仅最终回答")]),
+        ("foldedReplies", "收起后显示的回复", "工作步骤收起后，保留哪些助手回复", "final", [("all", "全部回复"), ("final", "仅最终回答")]),
     ]
 
     private var permissionOptions: [(String, String)] {

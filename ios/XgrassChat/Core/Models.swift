@@ -666,14 +666,14 @@ enum AppearanceDefaults {
         return value
     }
     static let busySend = "queue"
-    static let afterDispatch = "wait"
+    static let afterDispatch = "continue"
     static let multiTask = "parallel"
     static let onCrashTasks = "stop"
     static let onInterrupt = "stop"
     static let imageRead = "tool"
-    static let transcriptView = "standard"
+    static let transcriptView = "compact"
     static let collapseTiming = "completion"
-    static let foldedReplies = "all"
+    static let foldedReplies = "final"
 }
 
 struct AppearanceState: Equatable {

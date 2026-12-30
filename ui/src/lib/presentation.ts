@@ -22,13 +22,18 @@ export const FOLDED_REPLIES = ["all", "final"] as const;
 
 export type FoldedReplies = (typeof FOLDED_REPLIES)[number];
 
-export const DEFAULT_TRANSCRIPT_VIEW_MODE: TranscriptViewMode = "detailed";
+export const DEFAULT_TRANSCRIPT_VIEW_MODE: TranscriptViewMode = "compact";
 export const DEFAULT_COLLAPSE_TIMING: CollapseTiming = "completion";
-export const DEFAULT_FOLDED_REPLIES: FoldedReplies = "all";
+export const DEFAULT_FOLDED_REPLIES: FoldedReplies = "final";
 
-/** Unknown or missing persisted values read as the DSH defaults. */
+/** Unknown or missing persisted values read as the product defaults. */
 export function normalizeTranscriptView(value: unknown): TranscriptViewMode {
-  if (value === "compact" || value === "standard" || value === "verbose") {
+  if (
+    value === "compact" ||
+    value === "standard" ||
+    value === "detailed" ||
+    value === "verbose"
+  ) {
     return value;
   }
   // Legacy two-mode values from DSH read as detailed without being offered.
@@ -41,7 +46,7 @@ export function normalizeCollapseTiming(value: unknown): CollapseTiming {
 }
 
 export function normalizeFoldedReplies(value: unknown): FoldedReplies {
-  return value === "final" ? "final" : DEFAULT_FOLDED_REPLIES;
+  return value === "all" || value === "final" ? value : DEFAULT_FOLDED_REPLIES;
 }
 
 /** Only an explicit `false` expands code blocks; absent and other values collapse. */
