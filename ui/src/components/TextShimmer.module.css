@@ -29,6 +29,7 @@
   overflow: clip;
   pointer-events: none;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .sweep {

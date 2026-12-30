@@ -220,6 +220,7 @@ struct ChatMarkdownView: View {
                 .tracking(0)
                 .foregroundStyle(bodyColor)
                 .padding(.top, compact ? 0 : 2)
+                .textSelection(.enabled)
         case .paragraph(let text):
             Text(inlineText(text))
                 .font(.system(size: bodySize, weight: .regular))
@@ -240,6 +241,7 @@ struct ChatMarkdownView: View {
                     .tracking(0)
                     .foregroundStyle(bodyColor)
                     .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
+                    .textSelection(.enabled)
             }
         case .quote(let text):
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
@@ -249,6 +251,7 @@ struct ChatMarkdownView: View {
                     .tracking(0)
                     .foregroundStyle(c.secondary)
                     .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
+                    .textSelection(.enabled)
             }
             .padding(.vertical, compact ? 0 : 2)
         case .table(let rows):
@@ -262,6 +265,7 @@ struct ChatMarkdownView: View {
                                     .foregroundStyle(c.text)
                                     .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
                                     .frame(minWidth: 72, alignment: .leading)
+                                    .textSelection(.enabled)
                             }
                         }
                         .background(rowIndex == 0 ? c.bgSoft : Color.clear)

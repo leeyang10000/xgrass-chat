@@ -357,6 +357,9 @@ html.dark[data-palette="graphite"] {
 html,
 body {
   height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 /* WebView2 paints its default white behind the page. Give the root the theme
@@ -381,6 +384,26 @@ body {
 button,
 textarea {
   font: inherit;
+}
+
+/* Chrome is not selectable. Conversation, fields, and copyable values are. */
+input,
+textarea,
+[contenteditable="true"],
+.transcript,
+.task-preview-transcript,
+.queue-row-body,
+.file-diff-text,
+.file-diff-hunk-head,
+.attachment-preview-text,
+.attachment-preview-markdown,
+.attachment-preview-shiki,
+.attachment-preview-docx,
+.attachment-preview-sheet-table,
+.attachment-preview-slide-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
 }
 
 button {
@@ -944,6 +967,7 @@ html.dialog-open .topbar {
   color: var(--tertiary);
   font-size: 10.5px;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .settings-loading {
@@ -1193,6 +1217,7 @@ html.dialog-open .topbar {
   font-size: 10px;
   line-height: 1.5;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .provider-tag {
@@ -1612,6 +1637,7 @@ html.dialog-open .topbar {
   line-height: 1.4;
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .provider-fold-toggle:hover,
@@ -2612,6 +2638,7 @@ html.dialog-open .topbar {
   cursor: pointer;
   transition: color 100ms ease;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .turn-process:focus-visible {
@@ -2818,6 +2845,7 @@ html.dialog-open .topbar {
   cursor: pointer;
   transition: color 100ms ease;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .process-group-head:hover {
@@ -3193,6 +3221,7 @@ html.dialog-open .topbar {
 .terminal-prompt {
   color: var(--chat-link);
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .tool-terminal .terminal-output {
@@ -3305,6 +3334,7 @@ html.dialog-open .topbar {
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .running-status-head {
@@ -3365,6 +3395,7 @@ html.dialog-open .topbar {
   color: var(--chat-warning);
   font-size: 11px;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 /* -------------------------------------------------------------- markdown */
@@ -4709,11 +4740,13 @@ button.action-time:hover {
   color: var(--caption);
   text-align: right;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .file-diff-sign {
   text-align: center;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .file-diff-text {
@@ -7274,6 +7307,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   min-height: 22px;
   margin: 7px auto 0;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .composer-dock-caption {
@@ -7284,6 +7318,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   font-size: 10.5px;
   letter-spacing: 0.1px;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 /* ---------------------------------------------------------------- queue */
@@ -9295,6 +9330,7 @@ html.tauri .attachment-preview-overlay {
   padding: 0;
   color: inherit;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .quote-preview-marker {
@@ -9626,12 +9662,14 @@ html.tauri .attachment-preview-overlay {
   color: var(--caption);
   text-align: right;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .process-diff-sign {
   color: var(--tertiary);
   text-align: center;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .process-diff-text {
@@ -9730,6 +9768,7 @@ html.tauri .attachment-preview-overlay {
 
 .task-sidebar[data-dragging="true"] {
   user-select: none;
+  -webkit-user-select: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -9962,6 +10001,7 @@ html.tauri .attachment-preview-overlay {
 
 .app-pane-wrap[data-dragging="true"] {
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .app-pane-wrap[data-dragging="true"] .app-pane-frame {
@@ -10739,6 +10779,7 @@ html.tauri .attachment-preview-overlay {
   object-fit: cover;
   opacity: 0;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .builtin-app-logo[data-shown="true"] img {
@@ -10810,6 +10851,7 @@ html.tauri .attachment-preview-overlay {
   letter-spacing: 0.4px;
   line-height: 1;
   user-select: none;
+  -webkit-user-select: none;
 }
 
 .app-card-main {
@@ -11994,6 +12036,7 @@ html.tauri .attachment-preview-overlay {
   background: color-mix(in srgb, var(--xg-login-fg, var(--text)) 7%, transparent);
   word-break: break-all;
   user-select: all;
+  -webkit-user-select: all;
 }
 
 .connection-token-inline {
@@ -12383,6 +12426,7 @@ html.tauri .attachment-preview-overlay {
 .connection-server-details summary {
   cursor: pointer;
   user-select: none;
+  -webkit-user-select: none;
   font-weight: 500;
 }
 

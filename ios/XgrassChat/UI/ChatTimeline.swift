@@ -636,6 +636,7 @@ struct AssistantRow: View {
             }
             if let error = assistant.error {
                 XBanner(text: error, kind: .error)
+                    .textSelection(.enabled)
             }
             if !assistant.planCards.isEmpty {
                 VStack(spacing: 8) {

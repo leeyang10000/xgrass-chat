@@ -200,6 +200,7 @@
   text-align: end;
   content: counter(source-line);
   user-select: none;
+  -webkit-user-select: none;
 }
 
 /* Diff fences paint full-bleed rows with the Sidebar file diff's row colors;
