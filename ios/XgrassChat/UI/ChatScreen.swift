@@ -653,17 +653,17 @@ struct DrawerView: View {
             .buttonStyle(.plain)
         }
 
+        if taskHasMore && taskBeforeId != nil {
+            Color.clear
+                .frame(height: 1)
+                .accessibilityHidden(true)
+                .onAppear { Task { await loadOlderTasks() } }
+                .id(taskBeforeId)
+        }
         if taskLoading {
-            ProgressView().frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
-        } else if taskHasMore && taskBeforeId != nil {
-            Button { Task { await loadOlderTasks() } } label: {
-                Text(en ? "Load more tasks" : "加载更多任务")
-                    .font(.system(size: 14 * scale))
-                    .foregroundStyle(c.blueStrong)
-                    .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            ProgressView()
+                .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
+                .accessibilityLabel(en ? "Loading more tasks" : "正在加载任务")
         } else if tasks.isEmpty {
             Text(needle.isEmpty
                  ? (en ? "No tasks yet" : "暂无任务")

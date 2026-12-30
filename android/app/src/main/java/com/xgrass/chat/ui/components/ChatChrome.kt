@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -60,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -74,6 +76,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
@@ -207,6 +210,26 @@ fun ChatDrawer(
     var taskBeforeId by remember { mutableStateOf<Int?>(null) }
     var taskTotal by remember { mutableStateOf(0) }
     var taskLoading by remember { mutableStateOf(false) }
+    val taskListState = rememberLazyListState()
+    fun loadOlderTasks() {
+        val before = taskBeforeId
+        if (taskLoading || !taskHasMore || before == null) return
+        taskLoading = true
+        taskScope.launch {
+            try {
+                val page = runCatching { container.taskRepository.listTasks(before) }.getOrNull()
+                if (page != null) {
+                    val known = taskItems.map { it.taskId }.toSet()
+                    taskItems = taskItems + page.tasks.filter { it.taskId !in known }
+                    taskHasMore = page.hasMore
+                    taskBeforeId = page.beforeId
+                    taskTotal = page.total
+                }
+            } finally {
+                taskLoading = false
+            }
+        }
+    }
     LaunchedEffect(open, session?.generation) {
         if (!open || session == null) return@LaunchedEffect
         taskLoading = true
@@ -272,29 +295,35 @@ fun ChatDrawer(
                     DrawerTaskSearch(taskQuery, en) { taskQuery = it }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
+                    LaunchedEffect(open, taskListState, taskHasMore, taskBeforeId, taskItems.size) {
+                        if (!open) return@LaunchedEffect
+                        snapshotFlow {
+                            val info = taskListState.layoutInfo
+                            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                            val total = info.totalItemsCount
+                            total > 0 && last >= total - 2
+                        }.distinctUntilChanged().collect { nearEnd ->
+                            if (nearEnd) loadOlderTasks()
+                        }
+                    }
+                    LazyColumn(
+                        state = taskListState,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                    ) {
                         items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
                         item {
-                            val more = taskHasMore && taskBeforeId != null
-                            val load = if (more && !taskLoading) Modifier.clickable(role = Role.Button) {
-                                taskScope.launch {
-                                    taskLoading = true
-                                    val page = runCatching { container.taskRepository.listTasks(taskBeforeId) }.getOrNull()
-                                    if (page != null) {
-                                        val known = taskItems.map { it.taskId }.toSet()
-                                        taskItems = taskItems + page.tasks.filter { it.taskId !in known }
-                                        taskHasMore = page.hasMore
-                                        taskBeforeId = page.beforeId
-                                        taskTotal = page.total
-                                    }
-                                    taskLoading = false
-                                }
-                            } else Modifier
-                            Box(Modifier.fillMaxWidth().then(load).heightIn(min = 48.dp).padding(horizontal = 12.dp),
-                                contentAlignment = if (more || taskLoading) Alignment.Center else Alignment.CenterStart) {
+                            Box(
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+                                contentAlignment = if (taskLoading || tasks.isEmpty()) Alignment.Center else Alignment.CenterStart,
+                            ) {
                                 when {
-                                    taskLoading -> CircularProgressIndicator(Modifier.size(20.dp), color = c.secondary, strokeWidth = 2.dp)
-                                    more -> Text(if (en) "Load more tasks" else "加载更多任务", color = c.blueStrong, style = XType.body(scale))
+                                    taskLoading -> CircularProgressIndicator(
+                                        Modifier.size(20.dp).semantics {
+                                            contentDescription = if (en) "Loading more tasks" else "正在加载任务"
+                                        },
+                                        color = c.secondary,
+                                        strokeWidth = 2.dp,
+                                    )
                                     tasks.isEmpty() -> Text(
                                         if (needle.isNotEmpty()) (if (en) "No matching tasks" else "没有匹配的任务")
                                         else (if (en) "No tasks yet" else "暂无任务"),
