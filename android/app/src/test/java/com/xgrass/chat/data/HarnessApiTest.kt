@@ -175,6 +175,26 @@ class HarnessApiTest {
     }
 
     @Test
+    fun hlsPlaylistResponsesAreAbsolutizedToTheNodeOrigin() {
+        val playlist = "#EXTM3U\n#EXTINF:2.0,\n/api/attachment/hls/seg?path=clip.mp4&name=seg_00000.ts\n"
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/vnd.apple.mpegurl")
+                .setBody(playlist),
+        )
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val response = api.client().newCall(
+            okhttp3.Request.Builder().url(origin() + "/api/attachment/hls?path=clip.mp4").build(),
+        ).execute()
+        val body = response.body!!.string()
+        assertTrue(body.contains(origin() + "/api/attachment/hls/seg?path=clip.mp4&name=seg_00000.ts"))
+        assertFalse(body.lineSequence().any { it.startsWith("/api/") })
+        val req = server.takeRequest()
+        assertEquals("Bearer xg_key", req.getHeader("Authorization"))
+    }
+
+    @Test
     fun cueTracksListAndFileUseEncodedPathAndIgnoreUnsupportedNodes() {
         server.enqueue(
             jsonResponse(

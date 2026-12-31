@@ -54,6 +54,9 @@ struct MediaPlayerView: View {
     @State private var savedBrightness: CGFloat?
     @State private var timeObserver: Any? = nil
     @State private var endObserver: NSObjectProtocol? = nil
+    @State private var statusObserver: NSKeyValueObservation? = nil
+    @State private var mediaLoader: NodeMediaResourceLoader? = nil
+    @State private var errorText: String? = nil
     @State private var coverExpanded = true
     @State private var tracks: [CueTrack] = []
     @State private var trackId: String = "off"
@@ -118,8 +121,17 @@ struct MediaPlayerView: View {
                         .contentShape(Rectangle())
                         .gesture(videoGestures(size: geo.size))
                 }
-                if player != nil && !ready {
+                if player != nil && !ready && errorText == nil {
                     ProgressView()
+                }
+                if let errorText, !isAudio {
+                    Text(errorText)
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.red)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(c.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 24)
                 }
                 if let hud {
                     Text(hud)
@@ -273,7 +285,14 @@ struct MediaPlayerView: View {
                 }
                 .padding(.horizontal, 20)
             }
-            if player == nil {
+            if let errorText {
+                Text(errorText)
+                    .font(.system(size: 13 * scale))
+                    .foregroundStyle(c.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 8)
+            } else if player == nil {
                 Text("无法建立受控媒体流")
                     .font(.system(size: 13 * scale))
                     .foregroundStyle(c.secondary)
@@ -763,9 +782,26 @@ struct MediaPlayerView: View {
 
     private func setup() {
         guard let info else { return }
+        if info.hls {
+            let loader = NodeMediaResourceLoader(
+                origin: info.origin,
+                headers: info.headers,
+                pinnedPEM: info.pinnedPEM,
+                allowsHTTP: info.allowsHTTP
+            )
+            mediaLoader = loader
+            let asset = AVURLAsset(url: HlsPlaylist.playbackURL(from: info.url))
+            asset.resourceLoader.setDelegate(loader, queue: .global(qos: .userInitiated))
+            attach(asset: asset)
+            return
+        }
+        mediaLoader = nil
         var options: [String: Any] = [:]
         if !info.headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = info.headers }
-        let asset = AVURLAsset(url: info.url, options: options)
+        attach(asset: AVURLAsset(url: info.url, options: options))
+    }
+
+    private func attach(asset: AVURLAsset) {
         let item = AVPlayerItem(asset: asset)
         let next = AVPlayer(playerItem: item)
         next.actionAtItemEnd = .pause
@@ -787,6 +823,25 @@ struct MediaPlayerView: View {
             playing = false
             ended = true
         }
+        statusObserver = item.observe(\.status, options: [.new]) { item, _ in
+            DispatchQueue.main.async {
+                switch item.status {
+                case .readyToPlay:
+                    errorText = nil
+                    let loaded = item.duration
+                    if loaded.isNumeric, loaded.seconds > 0 {
+                        duration = loaded.seconds
+                    }
+                    ready = true
+                case .failed:
+                    errorText = item.error?.localizedDescription
+                        ?? (en ? "Could not read the media stream" : "无法读取媒体流")
+                    ready = true
+                default:
+                    break
+                }
+            }
+        }
         player = next
         Task {
             if let loaded = try? await asset.load(.duration), loaded.isNumeric, loaded.seconds > 0 {
@@ -805,10 +860,13 @@ struct MediaPlayerView: View {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
+        statusObserver?.invalidate()
         player?.pause()
         player = nil
+        mediaLoader = nil
         timeObserver = nil
         endObserver = nil
+        statusObserver = nil
         playing = false
         ready = false
         applyInterfaceOrientation(landscape: restoreLandscape)

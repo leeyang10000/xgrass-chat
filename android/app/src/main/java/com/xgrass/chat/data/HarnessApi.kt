@@ -21,6 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -175,6 +176,24 @@ class HarnessApi(
                     }
                 }
                 chain.proceed(next)
+            }
+            // HLS playlists emit root-absolute `/api/attachment/hls/seg` URIs.
+            // Native players resolve those against the host, dropping a relay
+            // prefix such as `/n/<label>`. Rewrite them onto this session origin.
+            builder.addInterceptor { chain ->
+                val request = chain.request()
+                val playlist = HlsPlaylist.isPlaylistPath(request.url.encodedPath)
+                val response = if (playlist) {
+                    chain.withReadTimeout(90, TimeUnit.SECONDS).proceed(request)
+                } else {
+                    chain.proceed(request)
+                }
+                if (!playlist || !response.isSuccessful) return@addInterceptor response
+                val body = response.body ?: return@addInterceptor response
+                val rewritten = HlsPlaylist.absolutize(body.string(), baseOrigin)
+                response.newBuilder()
+                    .body(rewritten.toResponseBody(body.contentType()))
+                    .build()
             }
         }
         builder.addNetworkInterceptor { chain ->

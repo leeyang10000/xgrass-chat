@@ -40,6 +40,10 @@ struct MediaStreamInfo {
     let url: URL
     let headers: [String: String]
     let mime: String
+    var hls: Bool = false
+    var origin: String = ""
+    var pinnedPEM: String? = nil
+    var allowsHTTP: Bool = false
 }
 
 @MainActor
@@ -224,7 +228,15 @@ final class PreviewRepository: ObservableObject {
             let effective = hls
                 ? "application/vnd.apple.mpegurl"
                 : (mime.isEmpty ? PreviewKindClassifier.mimeForExtension(name) : mime)
-            return MediaStreamInfo(url: url, headers: headers, mime: effective)
+            return MediaStreamInfo(
+                url: url,
+                headers: headers,
+                mime: effective,
+                hls: hls,
+                origin: session.origin,
+                pinnedPEM: session.api.pinnedCertPEM,
+                allowsHTTP: session.api.allowsLoopbackHTTP
+            )
         case .localFile(let file):
             let url = makeCacheFile(account: "media", node: "local", extra: UUID().uuidString, name: file.name)
             try? file.data.write(to: url, options: .atomic)

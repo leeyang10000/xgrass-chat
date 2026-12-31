@@ -70,6 +70,7 @@ data class MediaStreamInfo(
     val url: String,
     val dataSourceFactory: DataSource.Factory,
     val mime: String,
+    val hls: Boolean = false,
 )
 
 class PreviewRepository private constructor(
@@ -139,6 +140,7 @@ class PreviewRepository private constructor(
                     url = session.origin.trimEnd('/') + session.api.mediaUrl(source.path, hls = hls),
                     dataSourceFactory = OkHttpDataSource.Factory(session.api.client()),
                     mime = if (hls) "application/vnd.apple.mpegurl" else mime,
+                    hls = hls,
                 )
             }
             is PreviewSource.LocalContent -> {

@@ -169,11 +169,10 @@ internal fun MediaPreview(
     }
     LaunchedEffect(player, stream) {
         runCatching {
-            val isHls = (isVideo || prepared.kind == "audio") && request.source is PreviewSource.NodeFile
             val itemBuilder = MediaItem.Builder().setUri(stream.url)
-            if (isHls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            if (stream.hls) itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             else if (stream.mime.isNotBlank()) itemBuilder.setMimeType(stream.mime)
-            val mediaSource = if (isHls) {
+            val mediaSource = if (stream.hls) {
                 HlsMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
             } else {
                 ProgressiveMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
