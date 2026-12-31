@@ -73,6 +73,8 @@ final class MediaCuesTests: XCTestCase {
         XCTAssertEqual(MediaCues.sidecarExtOf("sidecar:vtt"), "vtt")
         XCTAssertEqual(MediaCues.sidecarExtOf("sidecar:srt"), "srt")
         XCTAssertEqual(MediaCues.sidecarExtOf("sidecar:lrc"), "lrc")
+        XCTAssertEqual(MediaCues.sidecarExtOf("sidecar:xml"), "xml")
+        XCTAssertEqual(MediaCues.sidecarExtOf("sidecar:json"), "json")
         XCTAssertNil(MediaCues.sidecarExtOf("sidecar:txt"))
         XCTAssertNil(MediaCues.sidecarExtOf("sidecar:vtt/../../secret"))
         XCTAssertNil(MediaCues.sidecarExtOf("embedded:0"))

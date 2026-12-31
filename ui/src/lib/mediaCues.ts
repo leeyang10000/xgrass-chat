@@ -5,7 +5,7 @@ export type MediaCue = {
   text: string;
 };
 
-export type CueTrackKind = "sidecar" | "embedded";
+export type CueTrackKind = "sidecar" | "embedded" | "danmaku";
 
 export type CueTrack = {
   id: string;
@@ -168,11 +168,24 @@ export function lyricsWindow(
   };
 }
 
+export function captionTracks(tracks: readonly CueTrack[]): CueTrack[] {
+  return tracks.filter((track) => track.kind !== "danmaku");
+}
+
+export function danmakuTracks(tracks: readonly CueTrack[]): CueTrack[] {
+  return tracks.filter((track) => track.kind === "danmaku");
+}
+
 export function defaultCueTrack(tracks: readonly CueTrack[]): CueTrack | null {
-  return tracks.find((track) => track.kind === "sidecar") ?? tracks[0] ?? null;
+  const captions = captionTracks(tracks);
+  return captions.find((track) => track.kind === "sidecar") ?? captions[0] ?? null;
+}
+
+export function defaultDanmakuTrack(tracks: readonly CueTrack[]): CueTrack | null {
+  return danmakuTracks(tracks)[0] ?? null;
 }
 
 export function sidecarExtOf(id: string): string | null {
-  const match = /^sidecar:(vtt|srt|lrc)$/.exec(id);
+  const match = /^sidecar:(vtt|srt|lrc|xml|json)$/.exec(id);
   return match?.[1] ?? null;
 }

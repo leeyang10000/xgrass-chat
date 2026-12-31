@@ -692,6 +692,7 @@ export const en: Record<LocaleKey, string> = {
   "player.collapseCover": "Shrink cover",
   "player.lyrics": "Lyrics",
   "player.captions": "Captions",
+  "player.danmaku": "Danmaku",
   "player.cuesOff": "Off",
   "player.cueSidecar": "Sidecar",
   "player.cueEmbedded": "Embedded",

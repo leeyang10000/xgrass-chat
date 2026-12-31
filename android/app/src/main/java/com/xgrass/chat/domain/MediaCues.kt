@@ -25,7 +25,7 @@ object MediaCues {
     private val srtBlockTime =
         Regex("""(\d{2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{1,3})""")
     private val lrcStamp = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]""")
-    private val sidecarId = Regex("""^sidecar:(vtt|srt|lrc)$""")
+    private val sidecarId = Regex("""^sidecar:(vtt|srt|lrc|xml|json)$""")
     private val tag = Regex("""</?[^>]+>""")
 
     fun parseCueTime(raw: String): Double? {
@@ -166,8 +166,18 @@ object MediaCues {
         )
     }
 
-    fun defaultCueTrack(tracks: List<CueTrack>): CueTrack? =
-        tracks.firstOrNull { it.kind == "sidecar" } ?: tracks.firstOrNull()
+    fun captionTracks(tracks: List<CueTrack>): List<CueTrack> =
+        tracks.filter { it.kind != "danmaku" }
+
+    fun danmakuTracks(tracks: List<CueTrack>): List<CueTrack> =
+        tracks.filter { it.kind == "danmaku" }
+
+    fun defaultCueTrack(tracks: List<CueTrack>): CueTrack? {
+        val captions = captionTracks(tracks)
+        return captions.firstOrNull { it.kind == "sidecar" } ?: captions.firstOrNull()
+    }
+
+    fun defaultDanmakuTrack(tracks: List<CueTrack>): CueTrack? = danmakuTracks(tracks).firstOrNull()
 
     fun sidecarExtOf(id: String): String? = sidecarId.matchEntire(id)?.groupValues?.get(1)
 

@@ -88,8 +88,10 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.PreparedPreview
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.CueTrack
+import com.xgrass.chat.domain.DanmakuItem
 import com.xgrass.chat.domain.MediaCue
 import com.xgrass.chat.domain.MediaCues
+import com.xgrass.chat.domain.MediaDanmaku
 import com.xgrass.chat.ui.components.ErrorBanner
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -132,6 +134,10 @@ internal fun MediaPreview(
     var tracks by remember(prepared) { mutableStateOf<List<CueTrack>>(emptyList()) }
     var trackId by remember(prepared) { mutableStateOf("off") }
     var cues by remember(prepared) { mutableStateOf<List<MediaCue>>(emptyList()) }
+    var danmakuOn by remember(prepared) { mutableStateOf(false) }
+    var danmakuItems by remember(prepared) { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    val captionTracks = remember(tracks) { MediaCues.captionTracks(tracks) }
+    val danmakuTracks = remember(tracks) { MediaCues.danmakuTracks(tracks) }
     val en = LocalAppLocale.current == "en"
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val reduceMotion = remember(context) {
@@ -211,11 +217,14 @@ internal fun MediaPreview(
             tracks = emptyList()
             trackId = "off"
             cues = emptyList()
+            danmakuOn = false
+            danmakuItems = emptyList()
             return@LaunchedEffect
         }
         val list = container.previewRepository.listCueTracks(cuePath)
         tracks = list
         trackId = MediaCues.defaultCueTrack(list)?.id ?: "off"
+        danmakuOn = MediaCues.defaultDanmakuTrack(list) != null
     }
     LaunchedEffect(cuePath, trackId) {
         if (cuePath.isNullOrBlank() || trackId == "off") {
@@ -224,6 +233,16 @@ internal fun MediaPreview(
         }
         cues = runCatching {
             MediaCues.parseCueSource(container.previewRepository.fetchCueFile(cuePath, trackId), trackId)
+        }.getOrDefault(emptyList())
+    }
+    LaunchedEffect(cuePath, danmakuOn, danmakuTracks) {
+        val id = MediaCues.defaultDanmakuTrack(danmakuTracks)?.id
+        if (cuePath.isNullOrBlank() || !danmakuOn || id == null) {
+            danmakuItems = emptyList()
+            return@LaunchedEffect
+        }
+        danmakuItems = runCatching {
+            MediaDanmaku.parseDanmakuSource(container.previewRepository.fetchCueFile(cuePath, id), id)
         }.getOrDefault(emptyList())
     }
     val restoreOrientation = remember { mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
@@ -308,6 +327,13 @@ internal fun MediaPreview(
                     }
                 },
                 update = { it.player = player },
+            )
+            DanmakuOverlay(
+                items = danmakuItems,
+                timeSec = timeSec,
+                playing = playing,
+                enabled = danmakuOn,
+                reduceMotion = reduceMotion,
             )
             if (lyrics.current.isNotBlank()) {
                 Text(
@@ -465,7 +491,7 @@ internal fun MediaPreview(
                     setSpeedMenu = { speedMenu = it },
                     cueMenu = cueMenu,
                     setCueMenu = { cueMenu = it },
-                    tracks = tracks,
+                    tracks = captionTracks,
                     trackId = trackId,
                     onTrack = { trackId = it },
                     sliderColors = sliderColors,
@@ -571,9 +597,12 @@ internal fun MediaPreview(
                         cueMenu = it
                         showControls = true
                     },
-                    tracks = tracks,
+                    tracks = captionTracks,
                     trackId = trackId,
                     onTrack = { trackId = it },
+                    danmakuOn = danmakuOn,
+                    hasDanmaku = danmakuTracks.isNotEmpty(),
+                    onDanmaku = { danmakuOn = it },
                     sliderColors = sliderColors,
                     en = en,
                     onSeek = { seekToMs(it) },
@@ -842,6 +871,9 @@ private fun VideoDock(
     tracks: List<CueTrack>,
     trackId: String,
     onTrack: (String) -> Unit,
+    danmakuOn: Boolean,
+    hasDanmaku: Boolean,
+    onDanmaku: (Boolean) -> Unit,
     sliderColors: androidx.compose.material3.SliderColors,
     en: Boolean,
     onSeek: (Long) -> Unit,
@@ -897,6 +929,14 @@ private fun VideoDock(
         ) {
             SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (hasDanmaku) {
+                    TextButton(onClick = { onDanmaku(!danmakuOn) }, modifier = Modifier.height(48.dp)) {
+                        Text(
+                            if (en) "Danmaku" else "弹幕",
+                            color = if (danmakuOn) c.blue else c.text,
+                        )
+                    }
+                }
                 CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
                 val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
                 IconButton(onClick = onFullscreen, modifier = Modifier.size(48.dp)) {

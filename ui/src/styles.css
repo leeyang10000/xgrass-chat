@@ -6173,6 +6173,83 @@ button.action-time:hover {
   }
 }
 
+.media-player-danmaku {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.media-player-danmaku-item {
+  position: absolute;
+  top: calc(8% + var(--danmaku-lane, 0) * 7%);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-shadow:
+    0 0 2px rgb(0 0 0),
+    0 1px 3px rgb(0 0 0 / 0.8);
+}
+
+.media-player-danmaku-item.is-scroll {
+  left: 100%;
+  animation-name: danmaku-scroll;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+.media-player-danmaku-item.is-top,
+.media-player-danmaku-item.is-bottom {
+  left: 50%;
+  max-width: 80%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transform: translateX(-50%);
+  animation-name: danmaku-hold;
+  animation-timing-function: ease;
+  animation-fill-mode: forwards;
+}
+
+.media-player-danmaku-item.is-bottom {
+  top: auto;
+  bottom: 18%;
+}
+
+.media-player-danmaku.is-paused .media-player-danmaku-item {
+  animation-play-state: paused;
+}
+
+@keyframes danmaku-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(calc(-100vw - 100%));
+  }
+}
+
+@keyframes danmaku-hold {
+  0%,
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .media-player-danmaku-item.is-scroll {
+    display: none;
+  }
+  .media-player-danmaku-item.is-top,
+  .media-player-danmaku-item.is-bottom {
+    animation: none;
+  }
+}
+
 .media-player-captions {
   position: absolute;
   bottom: 72px;
@@ -6196,7 +6273,14 @@ button.action-time:hover {
   right: 84px;
   bottom: 4px;
   z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   transition: opacity 150ms ease;
+}
+
+.media-player-cue-dock .player-cue-btn[aria-pressed="true"] {
+  background: rgb(255 255 255 / 0.16);
 }
 
 .media-player .player-cue-btn {

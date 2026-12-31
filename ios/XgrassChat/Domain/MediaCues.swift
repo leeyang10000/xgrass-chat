@@ -30,7 +30,7 @@ enum MediaCues {
     private static let lrcStamp = try! NSRegularExpression(
         pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
     )
-    private static let sidecarId = try! NSRegularExpression(pattern: #"^sidecar:(vtt|srt|lrc)$"#)
+    private static let sidecarId = try! NSRegularExpression(pattern: #"^sidecar:(vtt|srt|lrc|xml|json)$"#)
     private static let tag = try! NSRegularExpression(pattern: #"</?[^>]+>"#)
 
     static func parseCueTime(_ raw: String) -> Double? {
@@ -158,8 +158,21 @@ enum MediaCues {
         )
     }
 
+    static func captionTracks(_ tracks: [CueTrack]) -> [CueTrack] {
+        tracks.filter { $0.kind != "danmaku" }
+    }
+
+    static func danmakuTracks(_ tracks: [CueTrack]) -> [CueTrack] {
+        tracks.filter { $0.kind == "danmaku" }
+    }
+
     static func defaultCueTrack(_ tracks: [CueTrack]) -> CueTrack? {
-        tracks.first(where: { $0.kind == "sidecar" }) ?? tracks.first
+        let captions = captionTracks(tracks)
+        return captions.first(where: { $0.kind == "sidecar" }) ?? captions.first
+    }
+
+    static func defaultDanmakuTrack(_ tracks: [CueTrack]) -> CueTrack? {
+        danmakuTracks(tracks).first
     }
 
     static func sidecarExtOf(_ id: String) -> String? {

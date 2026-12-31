@@ -58,6 +58,8 @@ struct MediaPlayerView: View {
     @State private var tracks: [CueTrack] = []
     @State private var trackId: String = "off"
     @State private var cues: [MediaCue] = []
+    @State private var danmakuOn = false
+    @State private var danmakuItems: [DanmakuItem] = []
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -68,6 +70,8 @@ struct MediaPlayerView: View {
     private let rates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
     private var lyrics: LyricsWindow { MediaCues.lyricsWindow(cues, time: current) }
     private var staticLyrics: Bool { MediaCues.isStaticLyrics(cues) }
+    private var captionTracks: [CueTrack] { MediaCues.captionTracks(tracks) }
+    private var danmakuTracks: [CueTrack] { MediaCues.danmakuTracks(tracks) }
 
     var body: some View {
         GeometryReader { geo in
@@ -76,6 +80,13 @@ struct MediaPlayerView: View {
                 c.bg
                 if let player, !isAudio {
                     PlayerLayerView(player: player)
+                    DanmakuOverlay(
+                        items: danmakuItems,
+                        time: current,
+                        playing: playing,
+                        enabled: danmakuOn,
+                        reduceMotion: reduceMotion
+                    )
                     if !lyrics.current.isEmpty {
                         Text(lyrics.current)
                             .font(.system(size: 15 * scale, weight: .semibold))
@@ -138,11 +149,14 @@ struct MediaPlayerView: View {
                 tracks = []
                 trackId = "off"
                 cues = []
+                danmakuOn = false
+                danmakuItems = []
                 return
             }
             let list = await repository.listCueTracks(path: sourcePath)
             tracks = list
             trackId = MediaCues.defaultCueTrack(list)?.id ?? "off"
+            danmakuOn = MediaCues.defaultDanmakuTrack(list) != nil
         }
         .task(id: "\(sourcePath ?? "")|\(trackId)") {
             guard let sourcePath, let repository, trackId != "off" else {
@@ -150,6 +164,14 @@ struct MediaPlayerView: View {
                 return
             }
             cues = (try? MediaCues.parseCueSource(await repository.fetchCueFile(path: sourcePath, id: trackId), hint: trackId)) ?? []
+        }
+        .task(id: "\(sourcePath ?? "")|\(danmakuOn)") {
+            let id = MediaCues.defaultDanmakuTrack(danmakuTracks)?.id
+            guard let sourcePath, let repository, danmakuOn, let id else {
+                danmakuItems = []
+                return
+            }
+            danmakuItems = (try? MediaDanmaku.parseDanmakuSource(await repository.fetchCueFile(path: sourcePath, id: id), hint: id)) ?? []
         }
     }
 
@@ -448,6 +470,15 @@ struct MediaPlayerView: View {
                 HStack {
                     speedMenu
                     Spacer(minLength: 0)
+                    if !danmakuTracks.isEmpty {
+                        Button(en ? "Danmaku" : "弹幕") {
+                            danmakuOn.toggle()
+                        }
+                        .font(.system(size: 13 * scale, weight: .semibold))
+                        .foregroundStyle(danmakuOn ? c.blue : Color.white)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel(en ? "Danmaku" : "弹幕")
+                    }
                     cueMenu(lyrics: false)
                     XIconButton(
                         systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
@@ -483,12 +514,12 @@ struct MediaPlayerView: View {
 
     @ViewBuilder
     private func cueMenu(lyrics: Bool) -> some View {
-        if tracks.isEmpty {
+        if captionTracks.isEmpty {
             EmptyView()
         } else {
             Menu {
                 Button(en ? "Off" : "关闭") { trackId = "off" }
-                ForEach(tracks) { track in
+                ForEach(captionTracks) { track in
                     let source = track.kind == "sidecar" ? (en ? "Sidecar" : "侧车") : (en ? "Embedded" : "内嵌")
                     let lang = track.lang.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
                     Button {

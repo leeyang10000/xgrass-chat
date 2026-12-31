@@ -19,6 +19,7 @@ const EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SIDECAR_AUDIO: &[&str] = &["lrc", "vtt", "srt"];
 const SIDECAR_VIDEO: &[&str] = &["vtt", "srt"];
+const SIDECAR_DANMAKU: &[&str] = &["xml", "json"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueError {
@@ -80,7 +81,7 @@ pub fn parse_track_id(id: &str) -> Result<(&str, &str), CueError> {
         return Err(CueError::InvalidTrack);
     }
     match kind {
-        "sidecar" if matches!(rest, "vtt" | "srt" | "lrc") => Ok((kind, rest)),
+        "sidecar" if matches!(rest, "vtt" | "srt" | "lrc" | "xml" | "json") => Ok((kind, rest)),
         "embedded" if rest == "uslt" || rest.bytes().all(|byte| byte.is_ascii_digit()) => {
             Ok((kind, rest))
         }
@@ -90,7 +91,7 @@ pub fn parse_track_id(id: &str) -> Result<(&str, &str), CueError> {
 
 pub fn sidecar_path(media: &Path, ext: &str) -> Result<PathBuf, CueError> {
     let ext = ext.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "vtt" | "srt" | "lrc") {
+    if !matches!(ext.as_str(), "vtt" | "srt" | "lrc" | "xml" | "json") {
         return Err(CueError::InvalidTrack);
     }
     let parent = media.parent().ok_or(CueError::InvalidTrack)?;
@@ -120,6 +121,24 @@ pub fn list_sidecar_tracks(media: &Path, audio: bool) -> Vec<CueTrack> {
             Some(CueTrack {
                 id: format!("sidecar:{ext}"),
                 kind: "sidecar",
+                label: ext.to_ascii_uppercase(),
+                lang: None,
+            })
+        })
+        .collect()
+}
+
+pub fn list_danmaku_tracks(media: &Path) -> Vec<CueTrack> {
+    SIDECAR_DANMAKU
+        .iter()
+        .filter_map(|ext| {
+            let path = sidecar_path(media, ext).ok()?;
+            if !sidecar_exists(&path) {
+                return None;
+            }
+            Some(CueTrack {
+                id: format!("sidecar:{ext}"),
+                kind: "danmaku",
                 label: ext.to_ascii_uppercase(),
                 lang: None,
             })
@@ -296,8 +315,15 @@ pub async fn list_embedded_tracks(data_dir: &Path, media: &Path) -> Vec<CueTrack
 pub async fn list_tracks(data_dir: &Path, media: &Path) -> Vec<CueTrack> {
     let audio = is_audio_source(media);
     let mut tracks = list_sidecar_tracks(media, audio);
+    if !audio {
+        tracks.extend(list_danmaku_tracks(media));
+    }
     tracks.extend(list_embedded_tracks(data_dir, media).await);
     tracks
+}
+
+fn sidecar_allowed(audio: bool, ext: &str) -> bool {
+    sidecar_exts(audio).contains(&ext) || (!audio && SIDECAR_DANMAKU.contains(&ext))
 }
 
 fn read_sidecar_file(path: &Path) -> Result<String, CueError> {
@@ -319,7 +345,7 @@ pub async fn read_track(data_dir: &Path, media: &Path, id: &str) -> Result<Strin
     match kind {
         "sidecar" => {
             let audio = is_audio_source(media);
-            if !sidecar_exts(audio).contains(&rest) {
+            if !sidecar_allowed(audio, rest) {
                 return Err(CueError::InvalidTrack);
             }
             let path = sidecar_path(media, rest)?;
@@ -397,10 +423,30 @@ mod tests {
         assert!(sidecar_path(media, "vtt/../../etc").is_err());
         assert!(sidecar_path(media, "txt").is_err());
         assert!(parse_track_id("sidecar:lrc").is_ok());
+        assert!(parse_track_id("sidecar:xml").is_ok());
+        assert!(parse_track_id("sidecar:json").is_ok());
         assert!(parse_track_id("embedded:0").is_ok());
         assert!(parse_track_id("sidecar:vtt/../../x").is_err());
         assert!(parse_track_id("sidecar:txt").is_err());
         assert!(parse_track_id("file:///tmp").is_err());
+    }
+
+    #[test]
+    fn list_danmaku_tracks_uses_danmaku_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("clip.mp4");
+        std::fs::write(&media, b"not-a-real-mp4").unwrap();
+        std::fs::write(dir.path().join("clip.xml"), "<i><d p=\"1,1,25,16777215,0,0,0,0\">hi</d></i>").unwrap();
+        std::fs::write(dir.path().join("clip.json"), "[[1,0,16777215,\"\",\"hi\"]]").unwrap();
+        let listed = list_danmaku_tracks(&media);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "sidecar:xml");
+        assert_eq!(listed[0].kind, "danmaku");
+        assert_eq!(listed[1].id, "sidecar:json");
+        assert!(list_sidecar_tracks(&media, false)
+            .iter()
+            .all(|track| track.kind != "danmaku"));
+        assert!(list_danmaku_tracks(&dir.path().join("song.mp3")).is_empty());
     }
 
     #[test]

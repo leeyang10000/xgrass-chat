@@ -687,6 +687,7 @@ export const zh = {
   "player.collapseCover": "收起封面",
   "player.lyrics": "歌词",
   "player.captions": "字幕",
+  "player.danmaku": "弹幕",
   "player.cuesOff": "关闭",
   "player.cueSidecar": "侧车",
   "player.cueEmbedded": "内嵌",

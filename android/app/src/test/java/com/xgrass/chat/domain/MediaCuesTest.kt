@@ -81,6 +81,8 @@ class MediaCuesTest {
         assertEquals("vtt", MediaCues.sidecarExtOf("sidecar:vtt"))
         assertEquals("srt", MediaCues.sidecarExtOf("sidecar:srt"))
         assertEquals("lrc", MediaCues.sidecarExtOf("sidecar:lrc"))
+        assertEquals("xml", MediaCues.sidecarExtOf("sidecar:xml"))
+        assertEquals("json", MediaCues.sidecarExtOf("sidecar:json"))
         assertNull(MediaCues.sidecarExtOf("sidecar:txt"))
         assertNull(MediaCues.sidecarExtOf("sidecar:vtt/../../secret"))
         assertNull(MediaCues.sidecarExtOf("embedded:0"))

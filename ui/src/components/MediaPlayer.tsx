@@ -7,6 +7,7 @@ import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
 import { PLAYBACK_RATES } from "../lib/mediaClock";
 import { lyricsWindow } from "../lib/mediaCues";
+import { DanmakuLayer } from "./DanmakuLayer";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
 import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscreen";
 import { createPlayerClickGate, type PlayerClickGate } from "../lib/playerClick";
@@ -330,7 +331,24 @@ export function MediaPlayer({
           {caption}
         </div>
       ) : null}
+      <DanmakuLayer
+        items={cues.danmakuItems}
+        time={current}
+        paused={paused}
+        enabled={cues.danmakuOn}
+      />
       <div className="media-player-cue-dock">
+        {cues.danmakuTracks.length > 0 ? (
+          <button
+            type="button"
+            className="player-cue-btn"
+            aria-pressed={cues.danmakuOn}
+            aria-label={t("player.danmaku")}
+            onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
+          >
+            {t("player.danmaku")}
+          </button>
+        ) : null}
         <CueTrackMenu
           kind="captions"
           tracks={cues.tracks}

@@ -79,6 +79,8 @@ test("default track prefers sidecar and sidecar ids stay in the whitelist", () =
   assert.equal(sidecarExtOf("sidecar:vtt"), "vtt");
   assert.equal(sidecarExtOf("sidecar:srt"), "srt");
   assert.equal(sidecarExtOf("sidecar:lrc"), "lrc");
+  assert.equal(sidecarExtOf("sidecar:xml"), "xml");
+  assert.equal(sidecarExtOf("sidecar:json"), "json");
   assert.equal(sidecarExtOf("sidecar:txt"), null);
   assert.equal(sidecarExtOf("sidecar:vtt/../../secret"), null);
   assert.equal(sidecarExtOf("embedded:0"), null);

@@ -327,7 +327,7 @@ final class HarnessAPI: @unchecked Sendable {
         return payload.objects("tracks").compactMap { item in
             let id = item.str("id")
             let kind = item.str("kind")
-            guard !id.isEmpty, kind == "sidecar" || kind == "embedded" else { return nil }
+            guard !id.isEmpty, kind == "sidecar" || kind == "embedded" || kind == "danmaku" else { return nil }
             let lang = item.strOrNull("lang")
             return CueTrack(
                 id: id,

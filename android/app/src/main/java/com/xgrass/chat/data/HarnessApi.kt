@@ -543,7 +543,7 @@ class HarnessApi(
         return payload.arr("tracks").objects().mapNotNull { item ->
             val id = item.strOrNull("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val kind = item.str("kind")
-            if (kind != "sidecar" && kind != "embedded") return@mapNotNull null
+            if (kind != "sidecar" && kind != "embedded" && kind != "danmaku") return@mapNotNull null
             com.xgrass.chat.domain.CueTrack(
                 id = id,
                 kind = kind,

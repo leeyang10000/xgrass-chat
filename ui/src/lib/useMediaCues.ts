@@ -1,36 +1,61 @@
-import { useEffect, useState } from "react";
-import { initialCueTrackId, loadCueTracks, loadParsedCues } from "./cueTracks";
-import type { CueTrack, MediaCue } from "./mediaCues";
+import { useEffect, useMemo, useState } from "react";
+import {
+  initialCueTrackId,
+  initialDanmakuTrackId,
+  loadCueTracks,
+  loadParsedCues,
+  loadParsedDanmaku,
+} from "./cueTracks";
+import {
+  captionTracks,
+  danmakuTracks,
+  type CueTrack,
+  type MediaCue,
+} from "./mediaCues";
+import type { DanmakuItem } from "./mediaDanmaku";
 
 export function useMediaCues(path: string | undefined): {
   tracks: CueTrack[];
   trackId: string | "off";
   setTrackId: (id: string | "off") => void;
   cues: MediaCue[];
+  danmakuTracks: CueTrack[];
+  danmakuOn: boolean;
+  setDanmakuOn: (on: boolean) => void;
+  danmakuItems: DanmakuItem[];
 } {
-  const [tracks, setTracks] = useState<CueTrack[]>([]);
+  const [allTracks, setAllTracks] = useState<CueTrack[]>([]);
   const [trackId, setTrackId] = useState<string | "off">("off");
   const [cues, setCues] = useState<MediaCue[]>([]);
+  const [danmakuId, setDanmakuId] = useState<string | "off">("off");
+  const [danmakuItems, setDanmakuItems] = useState<DanmakuItem[]>([]);
+  const captions = useMemo(() => captionTracks(allTracks), [allTracks]);
+  const danmaku = useMemo(() => danmakuTracks(allTracks), [allTracks]);
 
   useEffect(() => {
     if (!path) {
-      setTracks([]);
+      setAllTracks([]);
       setTrackId("off");
       setCues([]);
+      setDanmakuId("off");
+      setDanmakuItems([]);
       return;
     }
     let cancelled = false;
     void loadCueTracks(path)
       .then((list) => {
         if (cancelled) return;
-        setTracks(list);
+        setAllTracks(list);
         setTrackId(initialCueTrackId(list));
+        setDanmakuId(initialDanmakuTrackId(list));
       })
       .catch(() => {
         if (cancelled) return;
-        setTracks([]);
+        setAllTracks([]);
         setTrackId("off");
         setCues([]);
+        setDanmakuId("off");
+        setDanmakuItems([]);
       });
     return () => {
       cancelled = true;
@@ -55,5 +80,32 @@ export function useMediaCues(path: string | undefined): {
     };
   }, [path, trackId]);
 
-  return { tracks, trackId, setTrackId, cues };
+  useEffect(() => {
+    if (!path || danmakuId === "off") {
+      setDanmakuItems([]);
+      return;
+    }
+    let cancelled = false;
+    void loadParsedDanmaku(path, danmakuId)
+      .then((parsed) => {
+        if (!cancelled) setDanmakuItems(parsed);
+      })
+      .catch(() => {
+        if (!cancelled) setDanmakuItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path, danmakuId]);
+
+  return {
+    tracks: captions,
+    trackId,
+    setTrackId,
+    cues,
+    danmakuTracks: danmaku,
+    danmakuOn: danmakuId !== "off",
+    setDanmakuOn: (on) => setDanmakuId(on ? (danmaku[0]?.id ?? "off") : "off"),
+    danmakuItems,
+  };
 }
