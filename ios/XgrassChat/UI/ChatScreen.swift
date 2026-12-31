@@ -37,7 +37,6 @@ struct ChatScreen: View {
                 generation: session.generation,
                 size: size,
                 drawerWidth: drawerW,
-                insets: insets,
                 drawerContent: IsolatedStageContent(
                     key: DrawerPanelKey(
                         generation: session.generation,
@@ -253,13 +252,11 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     let generation: Int64
     let size: CGSize
     let drawerWidth: CGFloat
-    let insets: EdgeInsets
     let drawerContent: DrawerContent
     let chatContent: ChatContent
 
     @StateObject private var motion = DrawerMotionModel()
     @State private var dragState = DrawerDragPolicy()
-    @GestureState private var dragActive = false
     @Environment(\.xColors) private var c
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -297,17 +294,18 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture { closeDrawer() }
-                        .gesture(drawerDragGesture(width: drawerWidth))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Color.clear
-                    .frame(width: 28)
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
-                    .contentShape(Rectangle())
-                    .gesture(drawerDragGesture(width: drawerWidth))
-                    .padding(.top, insets.top + UiMetrics.headerHeight)
             }
+        }
+        .background {
+            DrawerSwipeCatcher(
+                width: drawerWidth,
+                size: size,
+                onChanged: { translation in handleDrawerDragChanged(translation, width: drawerWidth) },
+                onEnded: { translation, predicted in handleDrawerDragEnded(translation: translation, predicted: predicted, width: drawerWidth) },
+                onCancel: { cancelDrawerDrag() }
+            )
         }
         .frame(width: size.width, height: size.height)
         .clipped()
@@ -324,14 +322,6 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
                 closeDrawer()
             } else {
                 motion.setProgress(0)
-            }
-        }
-        .onChange(of: dragActive) { _, active in
-            guard !active else { return }
-            // onEnded runs synchronously before the next main turn. If it did
-            // not run, the gesture was cancelled by the system.
-            DispatchQueue.main.async {
-                if dragState.isActive { cancelDrawerDrag() }
             }
         }
         .onDisappear {
@@ -356,31 +346,27 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
         }
     }
 
-    private func drawerDragGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .updating($dragActive) { _, active, _ in active = true }
-            .onChanged { value in
-                if !dragState.isActive { dragState.begin() }
-                let visible = motion.progress
-                let changed = dragState.update(translation: value.translation, width: width,
-                                               visibleProgress: visible)
-                if dragState.dragging {
-                    if motion.isAnimating {
-                        motion.setDragProgress(dragState.progress)
-                    } else if changed {
-                        motion.setDragProgress(dragState.progress)
-                    }
-                }
+    private func handleDrawerDragChanged(_ translation: CGSize, width: CGFloat) {
+        if !dragState.isActive { dragState.begin() }
+        let changed = dragState.update(translation: translation, width: width,
+                                       visibleProgress: motion.progress)
+        if dragState.dragging {
+            if motion.isAnimating {
+                motion.setDragProgress(dragState.progress)
+            } else if changed {
+                motion.setDragProgress(dragState.progress)
             }
-            .onEnded { value in
-                if let open = dragState.settle(translation: value.translation,
-                                               predictedEndTranslation: value.predictedEndTranslation,
-                                               width: width) {
-                    setDrawer(open)
-                } else {
-                    dragState.reset()
-                }
-            }
+        }
+    }
+
+    private func handleDrawerDragEnded(translation: CGSize, predicted: CGSize, width: CGFloat) {
+        if let open = dragState.settle(translation: translation,
+                                       predictedEndTranslation: predicted,
+                                       width: width) {
+            setDrawer(open)
+        } else {
+            dragState.reset()
+        }
     }
 }
 

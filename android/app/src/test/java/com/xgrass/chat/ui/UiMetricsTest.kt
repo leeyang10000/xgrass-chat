@@ -8,6 +8,7 @@ import com.xgrass.chat.ui.components.toolDisplayName
 import com.xgrass.chat.data.TaskCard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,6 +77,16 @@ class UiMetricsTest {
         assertFalse(UiMetrics.drawerShouldOpen(0.8f, -800f))
         assertTrue(UiMetrics.drawerShouldOpen(0.6f, 0f))
         assertFalse(UiMetrics.drawerShouldOpen(0.4f, 0f))
+    }
+
+    @Test
+    fun drawerSwipeClaimsFullScreenHorizontalExceptConsumedChildScroll() {
+        assertTrue(DrawerSwipePolicy.isHorizontalIntent(16f, 4f))
+        assertFalse(DrawerSwipePolicy.isHorizontalIntent(4f, 16f))
+        assertNull(DrawerSwipePolicy.shouldClaim(4f, 1f, slop = 8f, childConsumed = false))
+        assertEquals(true, DrawerSwipePolicy.shouldClaim(16f, 4f, slop = 8f, childConsumed = false))
+        assertEquals(false, DrawerSwipePolicy.shouldClaim(16f, 4f, slop = 8f, childConsumed = true))
+        assertEquals(false, DrawerSwipePolicy.shouldClaim(4f, 16f, slop = 8f, childConsumed = false))
     }
 
     @Test

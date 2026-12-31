@@ -2,6 +2,25 @@ import XCTest
 @testable import XgrassChat
 
 final class DrawerInteractionPolicyTests: XCTestCase {
+    func testDrawerSwipeClaimsFullScreenHorizontalExceptOverflowingScrollers() {
+        XCTAssertTrue(DrawerSwipePolicy.isHorizontalIntent(
+            translation: CGSize(width: 16, height: 4)))
+        XCTAssertFalse(DrawerSwipePolicy.isHorizontalIntent(
+            translation: CGSize(width: 4, height: 16)))
+        XCTAssertTrue(DrawerSwipePolicy.isHorizontalIntent(
+            translation: .zero, velocity: CGSize(width: 400, height: 40)))
+        XCTAssertFalse(DrawerSwipePolicy.isHorizontalIntent(
+            translation: .zero, velocity: CGSize(width: 40, height: 400)))
+        XCTAssertTrue(DrawerSwipePolicy.scrollViewBlocksDrawerSwipe(
+            contentWidth: 720, boundsWidth: 320, isScrollEnabled: true),
+                      "a table that can scroll sideways must keep the pan")
+        XCTAssertFalse(DrawerSwipePolicy.scrollViewBlocksDrawerSwipe(
+            contentWidth: 320, boundsWidth: 320, isScrollEnabled: true),
+                       "a vertical chat list must not reserve the pan")
+        XCTAssertFalse(DrawerSwipePolicy.scrollViewBlocksDrawerSwipe(
+            contentWidth: 720, boundsWidth: 320, isScrollEnabled: false))
+    }
+
     func testHorizontalIntentMustBeConfirmedBeforeAnyMovement() {
         var drag = DrawerDragPolicy()
         drag.begin(at: 0)

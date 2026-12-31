@@ -200,6 +200,25 @@ object UiMetrics {
     const val userBubbleAttachmentGap: Float = 8f
 }
 
+/**
+ * Full-screen drawer swipe: claim a horizontal pan unless a child already
+ * consumed it (horizontally overflowing tables, chips, code).
+ */
+object DrawerSwipePolicy {
+    fun isHorizontalIntent(dx: Float, dy: Float): Boolean = kotlin.math.abs(dx) >= kotlin.math.abs(dy)
+
+    /**
+     * `null` while still under slop; `true` when this pan should drive the
+     * drawer; `false` when it is vertical or a child scroller already took it.
+     */
+    fun shouldClaim(dx: Float, dy: Float, slop: Float, childConsumed: Boolean): Boolean? {
+        if (maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) < slop) return null
+        if (!isHorizontalIntent(dx, dy)) return false
+        if (childConsumed) return false
+        return true
+    }
+}
+
 /** Tracks one interactive drawer gesture without launching work per delta. */
 class DrawerDragTracker(initialProgress: Float = 0f) {
     var progress: Float = initialProgress.coerceIn(0f, 1f)

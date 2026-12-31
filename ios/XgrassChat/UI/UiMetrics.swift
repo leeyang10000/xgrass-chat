@@ -146,6 +146,42 @@ enum DrawerDragAxis: Equatable {
     case vertical
 }
 
+/// Full-screen drawer swipe: claim horizontal pans except inside a view that
+/// can actually scroll horizontally (overflowing content, not a vertical list).
+enum DrawerSwipePolicy {
+    static func isHorizontalIntent(translation: CGSize, velocity: CGSize = .zero) -> Bool {
+        let translationMag = abs(translation.width) + abs(translation.height)
+        let velocityMag = abs(velocity.width) + abs(velocity.height)
+        let dx: CGFloat
+        let dy: CGFloat
+        if velocityMag > translationMag {
+            dx = velocity.width
+            dy = velocity.height
+        } else {
+            dx = translation.width
+            dy = translation.height
+        }
+        return abs(dx) >= abs(dy)
+    }
+
+    static func scrollViewBlocksDrawerSwipe(
+        contentWidth: CGFloat,
+        boundsWidth: CGFloat,
+        isScrollEnabled: Bool
+    ) -> Bool {
+        guard isScrollEnabled, boundsWidth > 0 else { return false }
+        return contentWidth > boundsWidth + 1
+    }
+
+    static func scrollViewBlocksDrawerSwipe(_ scroll: UIScrollView) -> Bool {
+        scrollViewBlocksDrawerSwipe(
+            contentWidth: scroll.contentSize.width,
+            boundsWidth: scroll.bounds.width,
+            isScrollEnabled: scroll.isScrollEnabled
+        )
+    }
+}
+
 /// Pure drawer drag state machine. Horizontal intent must be confirmed before
 /// moving the panel; a vertical gesture never settles the drawer. Progress is
 /// always derived from the visible progress at confirmation time.
@@ -378,6 +414,179 @@ func dismissKeyboard() {
 struct WindowKeyboardDismissTap: UIViewRepresentable {
     func makeUIView(context: Context) -> KeyboardDismissInstaller { KeyboardDismissInstaller() }
     func updateUIView(_ uiView: KeyboardDismissInstaller, context: Context) {}
+}
+
+/// Installs a pan on the chat stage so a right swipe anywhere can open the
+/// drawer, except when the touch starts on a horizontally overflowing scroller.
+struct DrawerSwipeCatcher: UIViewRepresentable {
+    var width: CGFloat
+    var size: CGSize
+    var onChanged: (CGSize) -> Void
+    var onEnded: (CGSize, CGSize) -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> DrawerSwipeInstaller {
+        let view = DrawerSwipeInstaller()
+        view.coordinator = context.coordinator
+        updateCoordinator(context.coordinator)
+        return view
+    }
+
+    func updateUIView(_ uiView: DrawerSwipeInstaller, context: Context) {
+        uiView.coordinator = context.coordinator
+        updateCoordinator(context.coordinator)
+        uiView.reattachIfNeeded()
+    }
+
+    private func updateCoordinator(_ coordinator: Coordinator) {
+        coordinator.width = width
+        coordinator.size = size
+        coordinator.onChanged = onChanged
+        coordinator.onEnded = onEnded
+        coordinator.onCancel = onCancel
+    }
+
+    final class Coordinator {
+        var width: CGFloat = 0
+        var size: CGSize = .zero
+        var onChanged: (CGSize) -> Void = { _ in }
+        var onEnded: (CGSize, CGSize) -> Void = { _, _ in }
+        var onCancel: () -> Void = {}
+    }
+}
+
+final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
+    var coordinator: DrawerSwipeCatcher.Coordinator?
+    private var pan: UIPanGestureRecognizer?
+    private weak var host: UIView?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        isAccessibilityElement = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        detach()
+        attach()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil && pan == nil { attach() }
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil { detach() }
+        super.willMove(toWindow: newWindow)
+    }
+
+    private func stageHost() -> UIView? {
+        let size = coordinator?.size ?? bounds.size
+        var match: UIView?
+        var current: UIView? = self
+        while let view = current {
+            if size.width > 1, size.height > 1,
+               abs(view.bounds.width - size.width) < 2,
+               abs(view.bounds.height - size.height) < 2 {
+                match = view
+            }
+            if view is UIWindow { break }
+            current = view.superview
+        }
+        return match ?? superview
+    }
+
+    func reattachIfNeeded() {
+        let next = stageHost()
+        if next !== host {
+            detach()
+            attach()
+        }
+    }
+
+    private func attach() {
+        guard pan == nil, let host = stageHost() else { return }
+        let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan))
+        recognizer.delegate = self
+        recognizer.cancelsTouchesInView = true
+        recognizer.maximumNumberOfTouches = 1
+        host.addGestureRecognizer(recognizer)
+        pan = recognizer
+        self.host = host
+    }
+
+    private func detach() {
+        if let pan {
+            pan.view?.removeGestureRecognizer(pan)
+            self.pan = nil
+        }
+    }
+
+    @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+        guard let coordinator, let view = pan.view else { return }
+        let translation = Self.size(pan.translation(in: view))
+        switch pan.state {
+        case .began, .changed:
+            coordinator.onChanged(translation)
+        case .ended:
+            let velocity = pan.velocity(in: view)
+            let predicted = CGSize(
+                width: translation.width + velocity.x * 0.25,
+                height: translation.height + velocity.y * 0.25
+            )
+            coordinator.onEnded(translation, predicted)
+        case .cancelled, .failed:
+            coordinator.onCancel()
+        default:
+            break
+        }
+    }
+
+    private static func size(_ point: CGPoint) -> CGSize {
+        CGSize(width: point.x, height: point.y)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let host else { return false }
+        var view: UIView? = touch.view
+        var insideHost = false
+        while let current = view {
+            if current === host { insideHost = true }
+            if let scroll = current as? UIScrollView,
+               DrawerSwipePolicy.scrollViewBlocksDrawerSwipe(scroll) {
+                return false
+            }
+            view = current.superview
+        }
+        return insideHost
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return false }
+        return DrawerSwipePolicy.isHorizontalIntent(
+            translation: Self.size(pan.translation(in: view)),
+            velocity: Self.size(pan.velocity(in: view))
+        )
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if let pan = otherGestureRecognizer as? UIPanGestureRecognizer,
+           let scroll = pan.view as? UIScrollView,
+           DrawerSwipePolicy.scrollViewBlocksDrawerSwipe(scroll) {
+            return false
+        }
+        return true
+    }
 }
 
 final class KeyboardDismissInstaller: UIView, UIGestureRecognizerDelegate {

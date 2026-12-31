@@ -8,9 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.Orientation
-import androidx.compose.foundation.gestures.draggable
-import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,6 +69,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
@@ -80,7 +80,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -106,6 +111,7 @@ import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.LocalXFontScale
+import com.xgrass.chat.ui.DrawerSwipePolicy
 import com.xgrass.chat.ui.UiMetrics
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XType
@@ -306,10 +312,6 @@ fun ChatDrawer(
         val left = safe.calculateLeftPadding(LocalLayoutDirection.current)
         val width = UiMetrics.drawerWidth(maxWidth.value, left.value).dp
         val widthPx = with(LocalDensity.current) { width.toPx() }
-        val drawerDrag = rememberDraggableState { delta ->
-            if (widthPx <= 0f || !draggingDrawer) return@rememberDraggableState
-            progress = UiMetrics.drawerDragProgress(progress, delta, widthPx)
-        }
         fun settleFromDrag(velocity: Float) {
             val shouldOpen = UiMetrics.drawerShouldOpen(progress, velocity)
             draggingDrawer = false
@@ -327,6 +329,30 @@ fun ChatDrawer(
                 focus.requestFocus()
             }
         }
+        Box(
+            Modifier.fillMaxSize().drawerSwipeGesture(
+                widthPx = widthPx,
+                onStart = {
+                    animJob?.cancel()
+                    animTarget = null
+                    draggingDrawer = true
+                    onDragActiveChange(true)
+                },
+                onDelta = { delta ->
+                    if (widthPx > 0f) {
+                        progress = UiMetrics.drawerDragProgress(progress, delta, widthPx)
+                    }
+                },
+                onStop = { velocity -> settleFromDrag(velocity) },
+                onCancel = {
+                    if (draggingDrawer) {
+                        draggingDrawer = false
+                        onDragActiveChange(false)
+                        animateDrawerTo(UiMetrics.drawerShouldOpen(progress, 0f))
+                    }
+                },
+            ),
+        ) {
         Column(
                 Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress - 1f) * size.width }
                     .padding(start = left).statusBarsPadding().navigationBarsPadding()
@@ -421,36 +447,65 @@ fun ChatDrawer(
             Box(
                 Modifier.fillMaxSize().padding(start = width)
                     .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onDismiss)
-                    .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" }
-                    .draggable(
-                        state = drawerDrag,
-                        orientation = Orientation.Horizontal,
-                        onDragStarted = {
-                            animJob?.cancel()
-                            animTarget = null
-                            draggingDrawer = true
-                            onDragActiveChange(true)
-                        },
-                        // A pointer cancel is reported as onDragStopped(0f), which cleans the drag state.
-                        onDragStopped = { velocity -> settleFromDrag(velocity) },
-                    ),
+                    .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" },
             )
-        } else {
-            Box(
-                Modifier.padding(top = safe.calculateTopPadding() + UiMetrics.headerHeight.dp)
-                    .width(28.dp).fillMaxHeight()
-                    .draggable(
-                        state = drawerDrag,
-                        orientation = Orientation.Horizontal,
-                        onDragStarted = {
-                            animJob?.cancel()
-                            animTarget = null
-                            draggingDrawer = true
-                            onDragActiveChange(true)
-                        },
-                        onDragStopped = { velocity -> settleFromDrag(velocity) },
-                    ),
-            )
+        }
+        }
+    }
+}
+
+private fun Modifier.drawerSwipeGesture(
+    widthPx: Float,
+    onStart: () -> Unit,
+    onDelta: (Float) -> Unit,
+    onStop: (Float) -> Unit,
+    onCancel: () -> Unit,
+): Modifier = composed {
+    val start = rememberUpdatedState(onStart)
+    val delta = rememberUpdatedState(onDelta)
+    val stop = rememberUpdatedState(onStop)
+    val cancel = rememberUpdatedState(onCancel)
+    pointerInput(widthPx) {
+        if (widthPx <= 0f) return@pointerInput
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val velocityTracker = VelocityTracker()
+            velocityTracker.addPosition(down.uptimeMillis, down.position)
+            var total = Offset.Zero
+            var dragging = false
+            var settled = false
+            val slop = viewConfiguration.touchSlop
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Final)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (change.changedToUpIgnoreConsumed()) {
+                    if (dragging) {
+                        stop.value(velocityTracker.calculateVelocity().x)
+                        settled = true
+                    }
+                    break
+                }
+                val step = change.position - change.previousPosition
+                total += Offset(step.x, step.y)
+                if (!dragging) {
+                    when (DrawerSwipePolicy.shouldClaim(total.x, total.y, slop, change.isConsumed)) {
+                        null -> continue
+                        false -> break
+                        true -> {
+                            dragging = true
+                            start.value()
+                            change.consume()
+                            delta.value(step.x)
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        }
+                    }
+                } else {
+                    change.consume()
+                    delta.value(step.x)
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                }
+            }
+            if (dragging && !settled) cancel.value()
         }
     }
 }
