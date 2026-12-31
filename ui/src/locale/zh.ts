@@ -688,6 +688,7 @@ export const zh = {
   "player.lyrics": "歌词",
   "player.captions": "字幕",
   "player.danmaku": "弹幕",
+  "player.danmakuMissing": "没有同名 .xml / .json 弹幕文件",
   "player.cuesOff": "关闭",
   "player.cueSidecar": "侧车",
   "player.cueEmbedded": "内嵌",

@@ -693,6 +693,7 @@ export const en: Record<LocaleKey, string> = {
   "player.lyrics": "Lyrics",
   "player.captions": "Captions",
   "player.danmaku": "Danmaku",
+  "player.danmakuMissing": "No sidecar .xml / .json danmaku file",
   "player.cuesOff": "Off",
   "player.cueSidecar": "Sidecar",
   "player.cueEmbedded": "Embedded",

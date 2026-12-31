@@ -6276,11 +6276,22 @@ button.action-time:hover {
   display: flex;
   align-items: center;
   gap: 4px;
+  pointer-events: none;
   transition: opacity 150ms ease;
+}
+
+.media-player-cue-dock .player-cue-btn,
+.media-player-cue-dock .player-cue-menu {
+  pointer-events: auto;
 }
 
 .media-player-cue-dock .player-cue-btn[aria-pressed="true"] {
   background: rgb(255 255 255 / 0.16);
+}
+
+.media-player-cue-dock .player-cue-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .media-player .player-cue-btn {

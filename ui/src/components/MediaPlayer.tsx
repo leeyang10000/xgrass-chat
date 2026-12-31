@@ -338,17 +338,17 @@ export function MediaPlayer({
         enabled={cues.danmakuOn}
       />
       <div className="media-player-cue-dock">
-        {cues.danmakuTracks.length > 0 ? (
-          <button
-            type="button"
-            className="player-cue-btn"
-            aria-pressed={cues.danmakuOn}
-            aria-label={t("player.danmaku")}
-            onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
-          >
-            {t("player.danmaku")}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className="player-cue-btn"
+          aria-pressed={cues.danmakuOn}
+          aria-label={t("player.danmaku")}
+          title={cues.danmakuTracks.length > 0 ? t("player.danmaku") : t("player.danmakuMissing")}
+          disabled={cues.danmakuTracks.length === 0}
+          onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
+        >
+          {t("player.danmaku")}
+        </button>
         <CueTrackMenu
           kind="captions"
           tracks={cues.tracks}
