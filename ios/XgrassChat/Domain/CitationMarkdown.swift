@@ -450,5 +450,5 @@ func stripCitationsForCopy(_ text: String) -> String {
 }
 
 func visibleCitationNumbers(_ text: String, scope: CitationAnswerScope) -> [Int] {
-    projectCitationMarkdown(text, scope).visibleNumbers
+    projectCitationMarkdown(text, scope: scope).visibleNumbers
 }

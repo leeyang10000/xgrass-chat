@@ -149,7 +149,7 @@ enum MediaCues {
     }
 
     static func lyricsWindow(_ cues: [MediaCue], time: Double) -> LyricsWindow {
-        let index = activeCueIndex(cues, time)
+        let index = activeCueIndex(cues, time: time)
         return LyricsWindow(
             previous: index > 0 ? cues[index - 1].text : "",
             current: index >= 0 ? cues[index].text : "",

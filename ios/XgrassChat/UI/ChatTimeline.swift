@@ -428,14 +428,8 @@ struct ChatTimelineView: View {
             case .user(let user):
                 userRow(user, width: width)
             case .assistant(let assistant):
-                var display = assistant
-                if state.entries.dropFirst(index + 1).contains(where: { $0.isUser }) {
-                    display.live = false
-                    display.finalized = true
-                    display.thinkingRunning = false
-                }
-                AssistantRow(assistant: display,
-                             footer: turnFooters[display.id],
+                AssistantRow(assistant: settledAssistant(assistant, index: index),
+                             footer: turnFooters[assistant.id],
                              isLatest: assistant.id == latestAssistantId,
                              codeCollapsed: codeCollapsed,
                              onOpenTask: onOpenTask,
@@ -460,6 +454,16 @@ struct ChatTimelineView: View {
         .padding(.horizontal, UiMetrics.readingGutter)
         .frame(maxWidth: min(UiMetrics.readingMaxWidth, max(0, width - 0)), alignment: .center)
         .frame(maxWidth: .infinity)
+    }
+
+    private func settledAssistant(_ assistant: AssistantEntry, index: Int) -> AssistantEntry {
+        var display = assistant
+        if state.entries.dropFirst(index + 1).contains(where: { $0.isUser }) {
+            display.live = false
+            display.finalized = true
+            display.thinkingRunning = false
+        }
+        return display
     }
 
     private func kindOf(_ entry: ChatEntry) -> TimelineRowKind {

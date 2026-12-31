@@ -306,7 +306,7 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
 }
 
 struct Citation: Codable, Equatable, Hashable, Sendable {
-    let index: Int
+    var index: Int
     var kind: String = "web"
     var title: String? = nil
     var url: String? = nil

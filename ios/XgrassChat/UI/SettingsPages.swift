@@ -1558,9 +1558,9 @@ struct SkillsSettingsPage: View {
                 XTextField(
                     placeholder: "npx skills add gamedev-skills/awesome-gamedev-agent-skills -y",
                     text: $importSource,
-                    enabled: !busy && importFileData == nil,
                     axis: .vertical,
-                    lineLimit: 3...8
+                    lineLimit: 3...8,
+                    enabled: !busy && importFileData == nil
                 )
             } actions: {
                 XButton(text: "取消", kind: .secondary, enabled: !busy) { closeImport() }

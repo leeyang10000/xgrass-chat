@@ -835,5 +835,5 @@ struct MediaPlayerView: View {
 }
 
 private extension CGFloat {
-    func clamped(lo: CGFloat, hi: CGFloat) -> CGFloat { min(hi, max(lo, self)) }
+    func clamped(lo: CGFloat, hi: CGFloat) -> CGFloat { Swift.min(hi, Swift.max(lo, self)) }
 }

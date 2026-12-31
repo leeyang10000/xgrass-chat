@@ -542,9 +542,9 @@ struct PptxPreviewView: View {
 }
 
 private extension CGFloat {
-    func clamped(lo: CGFloat, hi: CGFloat) -> CGFloat { min(hi, max(lo, self)) }
+    func clamped(lo: CGFloat, hi: CGFloat) -> CGFloat { Swift.min(hi, Swift.max(lo, self)) }
 }
 
 private extension Double {
-    func clamped(lo: Double, hi: Double) -> Double { min(hi, max(lo, self)) }
+    func clamped(lo: Double, hi: Double) -> Double { Swift.min(hi, Swift.max(lo, self)) }
 }
