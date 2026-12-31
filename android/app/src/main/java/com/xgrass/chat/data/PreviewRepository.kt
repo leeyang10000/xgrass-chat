@@ -164,6 +164,16 @@ class PreviewRepository private constructor(
         return session.api.fetchCueFile(path, id)
     }
 
+    suspend fun searchDanmaku(path: String, q: String = ""): com.xgrass.chat.domain.DanmakuSearchResponse {
+        val session = nodeManager.current() ?: return com.xgrass.chat.domain.DanmakuSearchResponse("", emptyList())
+        return session.api.searchDanmaku(path, q)
+    }
+
+    suspend fun syncDanmaku(path: String, repo: String, file: String): com.xgrass.chat.domain.CueTrack {
+        val session = nodeManager.current() ?: throw HarnessError("节点连接已断开", code = "disconnected")
+        return session.api.syncDanmaku(path, repo, file)
+    }
+
     private fun prepareInline(name: String, text: String, mime: String): PreparedPreview {
         // A Markdown fence named `preview.svg` is source text rendered in the
         // sandboxed SVG viewer, never an attachment image.

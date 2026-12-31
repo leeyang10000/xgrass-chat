@@ -60,6 +60,15 @@ struct MediaPlayerView: View {
     @State private var cues: [MediaCue] = []
     @State private var danmakuOn = false
     @State private var danmakuItems: [DanmakuItem] = []
+    @State private var tracksReady = false
+    @State private var danmakuSearchOpen = false
+    @State private var danmakuQuery = ""
+    @State private var danmakuResults: [DanmakuHit] = []
+    @State private var danmakuSuggestedId: String? = nil
+    @State private var danmakuStatus: DanmakuBoxStatus = .idle
+    @State private var danmakuSyncingId: String? = nil
+    @State private var autoSearchedPath: String? = nil
+    @State private var searchGeneration = 0
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -134,10 +143,10 @@ struct MediaPlayerView: View {
         .onChange(of: fullscreen) { _, on in
             applyInterfaceOrientation(landscape: on && !isAudio ? true : restoreLandscape && !isAudio)
         }
-        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)") {
-            guard showControls, playing, !isAudio, !locked else { return }
+        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)-\(danmakuSearchOpen)") {
+            guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if playing && !locked { showControls = false }
+            if playing && !locked && !danmakuSearchOpen { showControls = false }
         }
         .task(id: hud ?? "") {
             guard let hud, hud != "2.0x" else { return }
@@ -145,18 +154,46 @@ struct MediaPlayerView: View {
             self.hud = nil
         }
         .task(id: sourcePath ?? "") {
+            searchGeneration += 1
+            autoSearchedPath = nil
+            danmakuSearchOpen = false
+            danmakuQuery = ""
+            danmakuResults = []
+            danmakuSuggestedId = nil
+            danmakuStatus = .idle
+            danmakuSyncingId = nil
             guard let sourcePath, let repository else {
                 tracks = []
                 trackId = "off"
                 cues = []
                 danmakuOn = false
                 danmakuItems = []
+                tracksReady = false
                 return
             }
             let list = await repository.listCueTracks(path: sourcePath)
             tracks = list
             trackId = MediaCues.defaultCueTrack(list)?.id ?? "off"
             danmakuOn = MediaCues.defaultDanmakuTrack(list) != nil
+            tracksReady = true
+        }
+        .task(id: "auto-dm-\(sourcePath ?? "")-\(tracksReady)-\(danmakuTracks.isEmpty)-\(isAudio)") {
+            guard !isAudio, let sourcePath, let repository, tracksReady, danmakuTracks.isEmpty else { return }
+            guard autoSearchedPath != sourcePath else { return }
+            autoSearchedPath = sourcePath
+            await runDanmakuSearch("", auto: true)
+        }
+        .sheet(isPresented: $danmakuSearchOpen) {
+            DanmakuSearchSheet(
+                query: $danmakuQuery,
+                results: danmakuResults,
+                suggestedId: danmakuSuggestedId,
+                status: danmakuStatus,
+                syncingId: danmakuSyncingId,
+                onSearch: { Task { await runDanmakuSearch(danmakuQuery, auto: false) } },
+                onSelect: { hit in Task { await pickDanmaku(hit) } },
+                onClose: { danmakuSearchOpen = false }
+            )
         }
         .task(id: "\(sourcePath ?? "")|\(trackId)") {
             guard let sourcePath, let repository, trackId != "off" else {
@@ -470,15 +507,33 @@ struct MediaPlayerView: View {
                 HStack {
                     speedMenu
                     Spacer(minLength: 0)
-                    Button(en ? "Danmaku" : "弹幕") {
+                    Button {
                         guard !danmakuTracks.isEmpty else { return }
                         danmakuOn.toggle()
+                    } label: {
+                        DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
+                            .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.system(size: 13 * scale, weight: .semibold))
-                    .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
-                    .frame(minWidth: 44, minHeight: 44)
+                    .buttonStyle(.plain)
                     .disabled(danmakuTracks.isEmpty)
-                    .accessibilityLabel(en ? "Danmaku" : "弹幕")
+                    .accessibilityLabel(danmakuOn ? (en ? "Hide danmaku" : "关闭弹幕") : (en ? "Show danmaku" : "开启弹幕"))
+                    .accessibilityAddTraits(danmakuOn && !danmakuTracks.isEmpty ? .isSelected : [])
+                    if sourcePath != nil {
+                        Button {
+                            showControls = true
+                            danmakuSearchOpen = true
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
+                    }
                     cueMenu(lyrics: false)
                     XIconButton(
                         systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
@@ -644,6 +699,66 @@ struct MediaPlayerView: View {
         speed = rate
         if playing { player?.rate = rate }
         hud = rate == 1 ? (en ? "Normal" : "正常") : String(format: "%gx", rate)
+    }
+
+    private func runDanmakuSearch(_ nextQuery: String, auto: Bool) async {
+        guard !isAudio, let sourcePath, let repository else { return }
+        let gen = searchGeneration
+        danmakuStatus = .searching
+        do {
+            let body = try await repository.searchDanmaku(path: sourcePath, q: nextQuery)
+            guard gen == searchGeneration else { return }
+            danmakuQuery = body.query
+            danmakuResults = body.results
+            danmakuSuggestedId = body.suggested?.id
+            if body.results.isEmpty {
+                danmakuStatus = .empty
+                return
+            }
+            danmakuStatus = .ready
+            if auto, let suggested = body.suggested, danmakuTracks.isEmpty {
+                danmakuSyncingId = suggested.id
+                danmakuStatus = .syncing
+                do {
+                    _ = try await repository.syncDanmaku(path: sourcePath, repo: suggested.repo, file: suggested.file)
+                    guard gen == searchGeneration else { return }
+                    await reloadDanmakuTracks()
+                    danmakuStatus = .ready
+                } catch {
+                    guard gen == searchGeneration else { return }
+                    danmakuStatus = .error
+                }
+                danmakuSyncingId = nil
+            }
+        } catch {
+            guard gen == searchGeneration else { return }
+            danmakuStatus = .error
+        }
+    }
+
+    private func pickDanmaku(_ hit: DanmakuHit) async {
+        guard let sourcePath, let repository else { return }
+        let gen = searchGeneration
+        danmakuSyncingId = hit.id
+        danmakuStatus = .syncing
+        do {
+            _ = try await repository.syncDanmaku(path: sourcePath, repo: hit.repo, file: hit.file)
+            guard gen == searchGeneration else { return }
+            await reloadDanmakuTracks()
+            danmakuSearchOpen = false
+            danmakuStatus = .ready
+        } catch {
+            guard gen == searchGeneration else { return }
+            danmakuStatus = .error
+        }
+        danmakuSyncingId = nil
+    }
+
+    private func reloadDanmakuTracks() async {
+        guard let sourcePath, let repository else { return }
+        let list = await repository.listCueTracks(path: sourcePath)
+        tracks = list
+        danmakuOn = MediaCues.defaultDanmakuTrack(list) != nil
     }
 
     private func setup() {

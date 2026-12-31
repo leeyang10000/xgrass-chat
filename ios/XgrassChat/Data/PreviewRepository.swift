@@ -247,6 +247,20 @@ final class PreviewRepository: ObservableObject {
         return try await session.api.fetchCueFile(path: path, id: id)
     }
 
+    func searchDanmaku(path: String, q: String = "") async throws -> DanmakuSearchResponse {
+        guard let session = nodeManager.current else {
+            return DanmakuSearchResponse(query: "", results: [])
+        }
+        return try await session.api.searchDanmaku(path: path, q: q)
+    }
+
+    func syncDanmaku(path: String, repo: String, file: String) async throws -> CueTrack {
+        guard let session = nodeManager.current else {
+            throw XgrassError.node("节点连接已断开", code: "disconnected")
+        }
+        return try await session.api.syncDanmaku(path: path, repo: repo, file: file)
+    }
+
     private func ensureCurrent(_ gen: Int64) throws {
         guard nodeManager.isCurrent(gen), nodeManager.current?.generation == gen else {
             throw XgrassError(message: "连接已切换，旧请求已取消", code: "stale_connection", aborted: true, stale: true)

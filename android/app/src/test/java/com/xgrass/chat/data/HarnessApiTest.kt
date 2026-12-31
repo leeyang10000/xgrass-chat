@@ -204,6 +204,51 @@ class HarnessApiTest {
     }
 
     @Test
+    fun danmakuSearchEncodesPathAndDropsInvalidHits() {
+        server.enqueue(
+            jsonResponse(
+                """{"query":"巨人","results":[{"name":"ok","repo":"repo001","file":"01/aabbccddeeff00112233445566778899","size":12,"score":900},{"name":"bad","repo":"repo001","file":"../x"}]}""",
+            ),
+        )
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val body = runBlocking { api.searchDanmaku("/山间 来信.mp4", "巨人") }
+        assertEquals("巨人", body.query)
+        assertEquals(1, body.results.size)
+        assertEquals("ok", body.results[0].name)
+        val req = server.takeRequest()
+        assertTrue(req.path!!.startsWith("/api/attachment/danmaku/search?path="))
+        assertTrue(req.path!!.contains("q="))
+        assertEquals("Bearer xg_key", req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun danmakuSyncRejectsPathEscapingTargetsWithoutNetwork() {
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        try {
+            runBlocking { api.syncDanmaku("/clip.mp4", "repo001", "../secret") }
+            fail("expected invalid_danmaku_target")
+        } catch (e: HarnessError) {
+            assertEquals("invalid_danmaku_target", e.code)
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun danmakuSyncPostsJsonAndReadsTrack() {
+        server.enqueue(jsonResponse("""{"track":{"id":"sidecar:xml","kind":"danmaku","label":"XML"}}"""))
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val track = runBlocking {
+            api.syncDanmaku("/clip.mp4", "repo001", "01/aabbccddeeff00112233445566778899")
+        }
+        assertEquals("sidecar:xml", track.id)
+        assertEquals("danmaku", track.kind)
+        val req = server.takeRequest()
+        assertEquals("/api/attachment/danmaku/sync", req.path)
+        assertEquals("POST", req.method)
+        assertTrue(req.body.readUtf8().contains("\"repo\":\"repo001\""))
+    }
+
+    @Test
     fun archiveListRequestsMetadataRouteEncodesWindowsPathAndMapsErrors() {
         server.enqueue(
             jsonResponse(

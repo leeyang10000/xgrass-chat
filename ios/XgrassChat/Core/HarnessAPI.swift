@@ -301,6 +301,63 @@ final class HarnessAPI: @unchecked Sendable {
         return components?.url
     }
 
+    func danmakuSearchURL(path: String, q: String = "") -> URL? {
+        var components = URLComponents(string: origin + "/api/attachment/danmaku/search")
+        var items = [URLQueryItem(name: "path", value: path)]
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { items.append(URLQueryItem(name: "q", value: trimmed)) }
+        components?.queryItems = items
+        return components?.url
+    }
+
+    func searchDanmaku(path: String, q: String = "") async throws -> DanmakuSearchResponse {
+        guard let url = danmakuSearchURL(path: path, q: q) else {
+            throw XgrassError.node("弹幕搜索地址无效", code: "invalid_attachment_path", phase: .attachment)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let ticket = try await relayTicket(for: "/api/attachment/danmaku/search", tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        let response: HTTPResponseData
+        do {
+            response = try await http.send(request)
+        } catch let error as XgrassError {
+            var mapped = error
+            if error.network || error.certificate { mapped.phase = .attachment }
+            throw mapped
+        }
+        let text = String(data: response.body, encoding: .utf8) ?? ""
+        guard (200..<300).contains(response.status) else {
+            throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
+        }
+        return DanmakuBox.parseSearch(JSONValue.parse(response.body))
+    }
+
+    func syncDanmaku(path: String, repo: String, file: String) async throws -> CueTrack {
+        guard DanmakuBox.validTarget(repo: repo, file: file) else {
+            throw XgrassError.node("弹幕下载目标无效", code: "invalid_danmaku_target", phase: .attachment)
+        }
+        guard let payload = try await requestJSON(
+            "POST",
+            "/api/attachment/danmaku/sync",
+            body: JSONValue.obj([
+                ("path", .string(path)),
+                ("repo", .string(repo)),
+                ("file", .string(file)),
+            ]),
+            phase: .attachment
+        ) else {
+            throw XgrassError.node("弹幕同步响应无效", code: "invalid_response", phase: .attachment)
+        }
+        guard let track = parseCueTrack(payload.obj("track") ?? .null) else {
+            throw XgrassError.node("弹幕写入失败", code: "danmaku_write", phase: .attachment)
+        }
+        return track
+    }
+
     func listCueTracks(path: String) async throws -> [CueTrack] {
         guard let url = cuesURL(path: path) else { return [] }
         var request = URLRequest(url: url)
@@ -324,18 +381,20 @@ final class HarnessAPI: @unchecked Sendable {
             throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
         }
         guard let payload = JSONValue.parse(response.body) else { return [] }
-        return payload.objects("tracks").compactMap { item in
-            let id = item.str("id")
-            let kind = item.str("kind")
-            guard !id.isEmpty, kind == "sidecar" || kind == "embedded" || kind == "danmaku" else { return nil }
-            let lang = item.strOrNull("lang")
-            return CueTrack(
-                id: id,
-                kind: kind,
-                label: item.str("label").isEmpty ? id : item.str("label"),
-                lang: (lang?.isEmpty == false) ? lang : nil
-            )
-        }
+        return payload.objects("tracks").compactMap(parseCueTrack)
+    }
+
+    private func parseCueTrack(_ item: JSONValue) -> CueTrack? {
+        let id = item.str("id")
+        let kind = item.str("kind")
+        guard !id.isEmpty, kind == "sidecar" || kind == "embedded" || kind == "danmaku" else { return nil }
+        let lang = item.strOrNull("lang")
+        return CueTrack(
+            id: id,
+            kind: kind,
+            label: item.str("label").isEmpty ? id : item.str("label"),
+            lang: (lang?.isEmpty == false) ? lang : nil
+        )
     }
 
     func fetchCueFile(path: String, id: String) async throws -> String {

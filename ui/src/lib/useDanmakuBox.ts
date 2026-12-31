@@ -15,6 +15,7 @@ export function useDanmakuBox(
   close: () => void;
   query: string;
   setQuery: (value: string) => void;
+  search: () => void;
   results: DanmakuHit[];
   suggestedId: string | null;
   status: DanmakuBoxStatus;
@@ -32,7 +33,7 @@ export function useDanmakuBox(
   const autoKey = useRef<string | null>(null);
   const lastPath = useRef<string | undefined>(undefined);
   const abortRef = useRef<AbortController | null>(null);
-  const skipDebounce = useRef(false);
+  const queryRef = useRef("");
 
   const runSearch = useCallback(
     async (nextQuery: string, auto: boolean) => {
@@ -45,10 +46,13 @@ export function useDanmakuBox(
       try {
         const body = await searchDanmaku(path, nextQuery, controller.signal);
         if (controller.signal.aborted) return;
+        setQueryState(body.query);
+        queryRef.current = body.query;
         setResults(body.results);
         setSuggestedId(body.suggested?.id ?? null);
         if (body.results.length === 0) {
           setStatus("empty");
+          if (!auto) setOpen(true);
           return;
         }
         setStatus("ready");
@@ -63,7 +67,6 @@ export function useDanmakuBox(
             setStatus("ready");
           } catch {
             if (controller.signal.aborted) return;
-            skipDebounce.current = true;
             setOpen(true);
             setStatus("error");
             setError("sync");
@@ -72,18 +75,11 @@ export function useDanmakuBox(
           }
           return;
         }
-        if (auto && body.results.length > 0) {
-          skipDebounce.current = true;
-          setOpen(true);
-        }
       } catch (failure) {
         if (controller.signal.aborted) return;
         setStatus("error");
         setError(failure instanceof Error ? failure.message : "search");
-        if (!auto) {
-          skipDebounce.current = true;
-          setOpen(true);
-        }
+        if (!auto) setOpen(true);
       }
     },
     [hasSidecar, path, reloadTracks],
@@ -96,6 +92,7 @@ export function useDanmakuBox(
     abortRef.current?.abort();
     setOpen(false);
     setQueryState("");
+    queryRef.current = "";
     setResults([]);
     setSuggestedId(null);
     setStatus("idle");
@@ -109,18 +106,6 @@ export function useDanmakuBox(
     autoKey.current = path;
     void runSearch("", true);
   }, [hasSidecar, path, runSearch, tracksReady]);
-
-  useEffect(() => {
-    if (!open || !path) return;
-    if (skipDebounce.current) {
-      skipDebounce.current = false;
-      return;
-    }
-    const handle = window.setTimeout(() => {
-      void runSearch(query, false);
-    }, 400);
-    return () => window.clearTimeout(handle);
-  }, [open, path, query, runSearch]);
 
   const pick = useCallback(
     (hit: DanmakuHit) => {
@@ -152,7 +137,15 @@ export function useDanmakuBox(
     },
     close: () => setOpen(false),
     query,
-    setQuery: setQueryState,
+    setQuery: (value) => {
+      queryRef.current = value;
+      setQueryState(value);
+    },
+    search: () => {
+      if (!path) return;
+      setOpen(true);
+      void runSearch(queryRef.current, false);
+    },
     results,
     suggestedId,
     status,

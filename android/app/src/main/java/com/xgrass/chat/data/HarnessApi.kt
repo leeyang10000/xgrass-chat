@@ -533,6 +533,30 @@ class HarnessApi(
     fun cueFileUrl(path: String, id: String): String =
         "/api/attachment/cues/file?path=${encodeUrlComponent(path)}&id=${encodeUrlComponent(id)}"
 
+    fun danmakuSearchUrl(path: String, q: String = ""): String {
+        val query = q.trim().takeIf { it.isNotEmpty() }?.let { "&q=${encodeUrlComponent(it)}" }.orEmpty()
+        return "/api/attachment/danmaku/search?path=${encodeUrlComponent(path)}$query"
+    }
+
+    suspend fun searchDanmaku(path: String, q: String = ""): com.xgrass.chat.domain.DanmakuSearchResponse {
+        val payload = requestJson("GET", danmakuSearchUrl(path, q), phase = RequestPhase.ATTACHMENT)
+        return com.xgrass.chat.domain.DanmakuBox.parseSearch(payload)
+    }
+
+    suspend fun syncDanmaku(path: String, repo: String, file: String): com.xgrass.chat.domain.CueTrack {
+        if (!com.xgrass.chat.domain.DanmakuBox.validTarget(repo, file)) {
+            throw HarnessError("弹幕下载目标无效", code = "invalid_danmaku_target", phase = RequestPhase.ATTACHMENT)
+        }
+        val payload = requestJson(
+            "POST",
+            "/api/attachment/danmaku/sync",
+            Json.obj("path" to path, "repo" to repo, "file" to file),
+            phase = RequestPhase.ATTACHMENT,
+        ) ?: throw HarnessError("弹幕同步响应无效", code = "invalid_response", phase = RequestPhase.ATTACHMENT)
+        return parseCueTrack(payload.obj("track"))
+            ?: throw HarnessError("弹幕写入失败", code = "danmaku_write", phase = RequestPhase.ATTACHMENT)
+    }
+
     suspend fun listCueTracks(path: String): List<com.xgrass.chat.domain.CueTrack> {
         val payload = try {
             requestJson("GET", cuesUrl(path), phase = RequestPhase.ATTACHMENT) ?: return emptyList()
@@ -540,17 +564,19 @@ class HarnessApi(
             if (e.status == 404 || e.status == 415) return emptyList()
             throw e
         }
-        return payload.arr("tracks").objects().mapNotNull { item ->
-            val id = item.strOrNull("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val kind = item.str("kind")
-            if (kind != "sidecar" && kind != "embedded" && kind != "danmaku") return@mapNotNull null
-            com.xgrass.chat.domain.CueTrack(
-                id = id,
-                kind = kind,
-                label = item.str("label").ifBlank { id },
-                lang = item.strOrNull("lang")?.takeIf { it.isNotBlank() },
-            )
-        }
+        return payload.arr("tracks").objects().mapNotNull { parseCueTrack(it) }
+    }
+
+    private fun parseCueTrack(item: JsonObject?): com.xgrass.chat.domain.CueTrack? {
+        val id = item?.strOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
+        val kind = item.str("kind")
+        if (kind != "sidecar" && kind != "embedded" && kind != "danmaku") return null
+        return com.xgrass.chat.domain.CueTrack(
+            id = id,
+            kind = kind,
+            label = item.str("label").ifBlank { id },
+            lang = item.strOrNull("lang")?.takeIf { it.isNotBlank() },
+        )
     }
 
     suspend fun fetchCueFile(path: String, id: String): String = withContext(Dispatchers.IO) {

@@ -386,6 +386,10 @@ export function FilePreview({
       closeRef.current?.focus();
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      const nestedModal = Array.from(document.querySelectorAll('[aria-modal="true"]')).find(
+        (node) => node !== cardRef.current,
+      );
+      if (nestedModal) return;
       if (event.key === "Escape") {
         if (document.fullscreenElement) return;
         if (overlayRef.current?.classList.contains("is-player-fullscreen")) return;

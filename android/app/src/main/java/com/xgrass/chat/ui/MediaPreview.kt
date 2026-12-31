@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +57,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +69,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -136,8 +140,10 @@ internal fun MediaPreview(
     var cues by remember(prepared) { mutableStateOf<List<MediaCue>>(emptyList()) }
     var danmakuOn by remember(prepared) { mutableStateOf(false) }
     var danmakuItems by remember(prepared) { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    var tracksReady by remember(prepared) { mutableStateOf(false) }
     val captionTracks = remember(tracks) { MediaCues.captionTracks(tracks) }
     val danmakuTracks = remember(tracks) { MediaCues.danmakuTracks(tracks) }
+    val scope = rememberCoroutineScope()
     val en = LocalAppLocale.current == "en"
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val reduceMotion = remember(context) {
@@ -207,8 +213,25 @@ internal fun MediaPreview(
             delay(250)
         }
     }
-    LaunchedEffect(showControls, playing, locked, isVideo, cueMenu, speedMenu) {
-        if (!isVideo || !showControls || !playing || locked || cueMenu || speedMenu) return@LaunchedEffect
+    val danmakuSearch = rememberDanmakuSearch(
+        path = cuePath,
+        hasSidecar = danmakuTracks.isNotEmpty(),
+        tracksReady = tracksReady,
+        enabled = isVideo,
+        repository = container.previewRepository,
+        onSynced = {
+            val target = cuePath
+            if (target != null) {
+                scope.launch {
+                    val list = container.previewRepository.listCueTracks(target)
+                    tracks = list
+                    danmakuOn = MediaCues.defaultDanmakuTrack(list) != null
+                }
+            }
+        },
+    )
+    LaunchedEffect(showControls, playing, locked, isVideo, cueMenu, speedMenu, danmakuSearch.open) {
+        if (!isVideo || !showControls || !playing || locked || cueMenu || speedMenu || danmakuSearch.open) return@LaunchedEffect
         delay(3_000)
         showControls = false
     }
@@ -219,12 +242,14 @@ internal fun MediaPreview(
             cues = emptyList()
             danmakuOn = false
             danmakuItems = emptyList()
+            tracksReady = false
             return@LaunchedEffect
         }
         val list = container.previewRepository.listCueTracks(cuePath)
         tracks = list
         trackId = MediaCues.defaultCueTrack(list)?.id ?: "off"
         danmakuOn = MediaCues.defaultDanmakuTrack(list) != null
+        tracksReady = true
     }
     LaunchedEffect(cuePath, trackId) {
         if (cuePath.isNullOrBlank() || trackId == "off") {
@@ -603,6 +628,12 @@ internal fun MediaPreview(
                     danmakuOn = danmakuOn,
                     hasDanmaku = danmakuTracks.isNotEmpty(),
                     onDanmaku = { danmakuOn = it },
+                    canSearch = cuePath != null,
+                    searchOpen = danmakuSearch.open,
+                    onSearch = {
+                        showControls = true
+                        danmakuSearch.openSearch()
+                    },
                     sliderColors = sliderColors,
                     en = en,
                     onSeek = { seekToMs(it) },
@@ -632,6 +663,7 @@ internal fun MediaPreview(
                 )
             }
         }
+        DanmakuSearchDialog(state = danmakuSearch, en = en)
     }
 
     LaunchedEffect(hud) {
@@ -874,6 +906,9 @@ private fun VideoDock(
     danmakuOn: Boolean,
     hasDanmaku: Boolean,
     onDanmaku: (Boolean) -> Unit,
+    canSearch: Boolean,
+    searchOpen: Boolean,
+    onSearch: () -> Unit,
     sliderColors: androidx.compose.material3.SliderColors,
     en: Boolean,
     onSeek: (Long) -> Unit,
@@ -929,15 +964,36 @@ private fun VideoDock(
         ) {
             SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(
+                IconButton(
                     onClick = { onDanmaku(!danmakuOn) },
                     enabled = hasDanmaku,
-                    modifier = Modifier.height(48.dp),
+                    modifier = Modifier.size(48.dp).semantics {
+                        contentDescription = if (danmakuOn) {
+                            if (en) "Hide danmaku" else "关闭弹幕"
+                        } else {
+                            if (en) "Show danmaku" else "开启弹幕"
+                        }
+                        toggleableState = if (hasDanmaku && danmakuOn) ToggleableState.On else ToggleableState.Off
+                    },
                 ) {
-                    Text(
-                        if (en) "Danmaku" else "弹幕",
-                        color = if (hasDanmaku && danmakuOn) c.blue else c.text.copy(alpha = if (hasDanmaku) 1f else 0.45f),
+                    DanmakuToggleIcon(
+                        on = hasDanmaku && danmakuOn,
+                        tint = if (hasDanmaku && danmakuOn) c.blue else c.text.copy(alpha = if (hasDanmaku) 1f else 0.45f),
                     )
+                }
+                if (canSearch) {
+                    IconButton(
+                        onClick = onSearch,
+                        modifier = Modifier.size(48.dp).semantics {
+                            contentDescription = if (en) "Search danmaku" else "搜索弹幕"
+                        },
+                    ) {
+                        Icon(
+                            Icons.Outlined.Search,
+                            contentDescription = null,
+                            tint = if (searchOpen) c.blue else c.text,
+                        )
+                    }
                 }
                 CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
                 val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")

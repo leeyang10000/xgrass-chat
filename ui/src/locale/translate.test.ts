@@ -47,6 +47,7 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "player.lyrics"), "歌词");
   assert.equal(translate("en", "player.captions"), "Captions");
   assert.equal(translate("zh", "player.danmaku"), "弹幕");
+  assert.equal(translate("zh", "player.danmakuHide"), "关闭弹幕");
   assert.equal(translate("en", "player.danmakuSearch"), "Search danmaku");
   assert.equal(translate("zh", "player.danmakuSearchHint"), "按片名模糊搜索");
   assert.equal(translate("en", "composer.dropNeedsPath", { name: "a.mp4" }), "a.mp4 needs a local file path. Drag the file in from disk.");
