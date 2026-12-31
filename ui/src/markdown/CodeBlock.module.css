@@ -22,7 +22,7 @@
 
 .bannerWrap {
   position: sticky;
-  top: 0;
+  top: var(--chat-header-height, 0px);
   z-index: 6;
   /* Page --bg, not --code-bg: tokens sliding under the stuck bar must not show through. */
   background-color: var(--dsw-alias-bg-base);

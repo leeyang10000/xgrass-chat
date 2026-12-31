@@ -19,7 +19,7 @@ export function TaskMentionScope({
   return <OpenTaskMention.Provider value={onOpen}>{children}</OpenTaskMention.Provider>;
 }
 
-/** Inline highlighted task ref in the main-agent reply; click opens the overlay. */
+/** Inline highlighted task ref in the main-agent reply; click opens that task. */
 export function TaskMention({
   task,
   quiet,

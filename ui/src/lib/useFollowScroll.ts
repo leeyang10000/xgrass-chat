@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type RefObject,
@@ -126,8 +127,38 @@ export function applyUserScroll(input: {
  */
 export function useFollowScroll(
   scrollRef: RefObject<HTMLElement | null>,
-  { contentRef }: { contentRef?: RefObject<HTMLElement | null> } = {},
+  { contentRef, active = true }: {
+    contentRef?: RefObject<HTMLElement | null>;
+    active?: boolean;
+  } = {},
 ) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    const header = headerRef.current;
+    const composer = composerRef.current;
+    if (!active || !scroll || !header || !composer) return;
+
+    const syncInsets = () => {
+      const top = header.offsetHeight;
+      const bottom = composer.offsetHeight;
+      scroll.style.setProperty("--chat-header-height", `${top}px`);
+      scroll.style.setProperty("--chat-composer-height", `${bottom}px`);
+    };
+    syncInsets();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncInsets) : null;
+    observer?.observe(header);
+    observer?.observe(composer);
+    return () => {
+      observer?.disconnect();
+      scroll.style.removeProperty("--chat-header-height");
+      scroll.style.removeProperty("--chat-composer-height");
+    };
+  }, [active, scrollRef]);
+
   const followRef = useRef(true);
   const pinningRef = useRef(false);
   const pinClearFrameRef = useRef<number | null>(null);
@@ -184,7 +215,11 @@ export function useFollowScroll(
     });
   }, [scrollTo]);
 
-  const lastTurnHidden = useCallback((node: HTMLElement) => lastRoundOffscreen(node), []);
+  // The scroller can extend behind floating controls beyond the readable viewport.
+  const lastTurnHidden = useCallback(
+    (node: HTMLElement) => lastRoundOffscreen(viewportRef?.current ?? node),
+    [viewportRef],
+  );
 
   const syncBack = useCallback(() => {
     const node = scrollRef.current;
@@ -272,6 +307,7 @@ export function useFollowScroll(
   }, [scrollRef]);
 
   useEffect(() => {
+    if (!active) return;
     const scroll = scrollRef.current;
     const content = contentRef?.current ?? null;
     let cancelled = false;
@@ -300,7 +336,7 @@ export function useFollowScroll(
       for (const observer of observers) observer.disconnect();
       window.removeEventListener("resize", onResize);
     };
-  }, [contentRef, scrollRef, scrollTo, syncBack]);
+  }, [active, contentRef, scrollRef, scrollTo, syncBack]);
 
   useEffect(() => {
     return () => {
@@ -314,6 +350,9 @@ export function useFollowScroll(
   }, []);
 
   return {
+    viewportRef,
+    headerRef,
+    composerRef,
     showBack,
     followRef,
     scrollTo,

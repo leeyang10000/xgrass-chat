@@ -156,6 +156,9 @@ test("new interface keys reach both dictionaries", () => {
   );
   assert.equal(translate("zh", "usage.provider"), "提供方");
   assert.equal(translate("en", "usage.model"), "Model");
+  assert.equal(translate("zh", "tasklist.mainAgent"), "主智能体");
+  assert.equal(translate("en", "tasklist.mainAgentName"), "Xgrass");
+  assert.equal(translate("zh", "tasklist.showMain"), "显示主智能体对话");
   assert.equal(translate("zh", "tasklist.showSidebar"), "显示任务列表");
   assert.equal(translate("en", "tasklist.hideSidebar"), "Hide task list");
   assert.equal(translate("zh", "tasklist.empty"), "暂无任务");

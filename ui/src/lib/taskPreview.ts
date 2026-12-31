@@ -3,6 +3,7 @@ import type { TaskPreviewPayload } from "../types";
 /** Fields the chat cards already have before `/preview` returns. */
 export type TaskPreviewHint = {
   task?: string;
+  title?: string;
   status?: string;
   subAgentId?: number;
   subAgentName?: string;

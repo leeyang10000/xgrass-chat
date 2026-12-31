@@ -29,7 +29,7 @@
    reachable. Compact Markdown code banners stay in flow below this header. */
 .root[data-open] [data-disclosure-header] {
   position: sticky;
-  top: 0;
+  top: var(--chat-header-height, 0px);
   z-index: 1;
   background: var(--dsw-alias-bg-base);
 }
@@ -68,15 +68,8 @@
 }
 
 /* Static streaming summaries keep the start and fade the cut-off tail. */
-.summary[data-streaming]:not([data-drain]) {
+.summary[data-streaming] {
   mask-image: linear-gradient(to right, black calc(100% - 48px), transparent);
-}
-
-/* Drained summaries follow the newest characters: the left edge fades where
-   older text has scrolled out, the right edge is always fully visible. */
-.summary[data-drain][data-overflow] {
-  mask-image: linear-gradient(to right, transparent 0, black 48px);
-  -webkit-mask-image: linear-gradient(to right, transparent 0, black 48px);
 }
 
 .summary[data-streaming] .summaryText {
@@ -87,10 +80,9 @@
 /* The live group-head tail preview: one line that scrolls with the newest
    output instead of truncating to an ellipsis. */
 .groupPreview {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 0;
-  max-width: 28ch;
-  margin-left: 6px;
+  margin-left: 8px;
   overflow: hidden;
   color: var(--tertiary);
   font-size: inherit;
@@ -99,9 +91,21 @@
   white-space: nowrap;
 }
 
+.summary[data-overflow],
 .groupPreview[data-overflow] {
-  mask-image: linear-gradient(to right, transparent 0, black 48px);
-  -webkit-mask-image: linear-gradient(to right, transparent 0, black 48px);
+  mask-image: linear-gradient(to right, transparent, black min(48px, 30%));
+}
+
+.tailText {
+  display: block;
+  width: max-content;
+  transform: translateX(var(--tail-offset, 0px));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-overflow][data-follow] > .tailText {
+    transition: transform 90ms ease-out;
+  }
 }
 
 .thinkBody {

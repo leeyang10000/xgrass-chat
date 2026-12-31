@@ -8,8 +8,9 @@ import {
   type PointerEvent,
   type ReactNode,
 } from "react";
-import { ListChecks, Search } from "lucide-react";
+import { Activity, ListChecks, Search } from "lucide-react";
 import type { TaskCard } from "../types";
+import { BrandMark } from "../brand/BrandMark";
 import { formatDateTime, formatExactDateTime } from "../format";
 import {
   MAX_TASK_SIDEBAR_WIDTH,
@@ -18,6 +19,7 @@ import {
   filterTaskCards,
   saveTaskSidebarWidth,
   taskListShouldPage,
+  taskSidebarDragMax,
   taskSidebarWidthForKey,
   taskSidebarWidthFromPointer,
 } from "../lib/taskList";
@@ -30,15 +32,17 @@ import { TodoMark } from "./TodoListPanel";
 const CHAT_PANE_MIN = 280;
 
 /**
- * Main-agent left rail: every dispatched sub-agent task in this conversation.
- * Clicking a row opens the same TaskPreview the transcript card opens.
- * Rows come from GET /api/tasks and page on this list's own scroll, not chat history.
+ * Main-agent left rail: a brand card for the lead conversation, then every
+ * dispatched sub-agent task. Clicking a row swaps the chat pane to that
+ * worker; the brand card returns to the main agent. Rows page on this list's
+ * own scroll, not chat history.
  */
 export function TaskSidebar({
   tasks,
   total,
   selectedId,
   onOpen,
+  onOpenMain,
   chrome,
   hasMore = false,
   loading = false,
@@ -49,6 +53,7 @@ export function TaskSidebar({
   total?: number;
   selectedId?: number | null;
   onOpen: (taskId: number) => void;
+  onOpenMain?: () => void;
   chrome?: ReactNode;
   hasMore?: boolean;
   loading?: boolean;
@@ -66,6 +71,10 @@ export function TaskSidebar({
   const latestWidthRef = useRef(width);
   const count = Math.max(total ?? 0, tasks.length);
   const running = tasks.filter((task) => isRunningTaskStatus(task.status)).length;
+  const summary = running > 0
+    ? t("tasklist.running", { count: running })
+    : t("tasklist.count", { count });
+  const SummaryIcon = running > 0 ? Activity : ListChecks;
   const visible = useMemo(
     () => filterTaskCards(tasks, query, (status) => t(taskStatusKey(status))),
     [tasks, query, t],
@@ -121,16 +130,16 @@ export function TaskSidebar({
   const beginDrag = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const sidebar = sidebarRef.current;
-    const body = sidebar?.parentElement;
-    if (!sidebar || !body) return;
+    const frame = sidebar?.closest(".app-body");
+    if (!sidebar || !(frame instanceof HTMLElement)) return;
     const rect = sidebar.getBoundingClientRect();
-    const bodyWidth = body.getBoundingClientRect().width;
+    const frameWidth = frame.getBoundingClientRect().width;
     if (rect.width <= 0) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
       left: rect.left,
-      max: Math.max(MIN_TASK_SIDEBAR_WIDTH, bodyWidth - CHAT_PANE_MIN),
+      max: taskSidebarDragMax(frameWidth, CHAT_PANE_MIN),
     };
     setDragging(true);
   };
@@ -170,19 +179,32 @@ export function TaskSidebar({
       data-dragging={dragging || undefined}
       style={{ width }}
     >
-      <header className="task-sidebar-head">
-        <ListChecks size={14} strokeWidth={1.75} aria-hidden="true" />
-        <span className="task-sidebar-title">{t("tasklist.title")}</span>
-        {running > 0 ? (
-          <span className="task-sidebar-count">
-            {t("tasklist.running", { count: running })}
-          </span>
-        ) : count > 0 ? (
-          <span className="task-sidebar-count">
-            {t("tasklist.count", { count })}
+      <button
+        type="button"
+        className="main-agent-card"
+        data-selected={selectedId == null || undefined}
+        aria-current={selectedId == null ? "true" : undefined}
+        aria-label={`${t("tasklist.mainAgentName")} · ${t("tasklist.showMain")}`}
+        aria-description={count > 0 ? summary : undefined}
+        onClick={() => onOpenMain?.()}
+      >
+        <BrandMark className="main-agent-mark" size={32} />
+        <span className="main-agent-copy">
+          <span className="main-agent-name">{t("tasklist.mainAgentName")}</span>
+          <span className="main-agent-meta">{t("tasklist.mainAgent")}</span>
+        </span>
+        {count > 0 ? (
+          <span
+            className="main-agent-summary"
+            data-running={running > 0 || undefined}
+            title={summary}
+          >
+            <SummaryIcon size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span className="main-agent-summary-text">{summary}</span>
+            <span className="main-agent-number">{running || count}</span>
           </span>
         ) : null}
-      </header>
+      </button>
       {count > 0 || searching ? (
         <label className="task-sidebar-search">
           <Search size={14} strokeWidth={1.8} aria-hidden="true" />

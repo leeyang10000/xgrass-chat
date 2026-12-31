@@ -1,6 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { nextDrainLength } from "./stream-drain.ts";
+import { drainFrame, nextDrainLength } from "./stream-drain.ts";
+
+test("paced output advances equally over 500ms at different refresh rates", () => {
+  for (const hz of [30, 60, 90, 120, 144, 240]) {
+    let shown = 0;
+    let remainder = 0;
+    const full = "x".repeat(240);
+    for (let i = 0; i < hz / 2; i++) {
+      ({ shown, remainder } = drainFrame(full, shown, 1000 / hz + remainder, { mode: "pace" }));
+    }
+    assert.equal(shown, 120);
+  }
+});
+
+test("sub-frame deltas accumulate while the source keeps growing", () => {
+  let shown = 0;
+  let remainder = 0;
+  for (let i = 1; i <= 20; i++) {
+    const full = "x".repeat(i);
+    ({ shown, remainder } = drainFrame(full, shown, 5 + remainder, { mode: "pace" }));
+  }
+  assert.equal(shown, 6);
+});
+
+test("a long frame catches up without dumping the entire backlog", () => {
+  const full = "x".repeat(24);
+  const next = drainFrame(full, 0, 1000, { mode: "pace" });
+  assert.equal(next.shown, 3);
+  assert.equal(drainFrame(full, next.shown, 1000 / 60 + next.remainder, { mode: "pace" }).shown, 4);
+});
 
 test("a finished source stays at its full length", () => {
   assert.equal(nextDrainLength("hello", 5), 5);

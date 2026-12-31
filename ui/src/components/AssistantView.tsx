@@ -45,6 +45,7 @@ import { AppMessageCard } from "./AppMessageCard";
 import { CitationSources } from "./CitationSources";
 import {
   MessageActions,
+  ProcessPreviewProvider,
   ProcessGroupHeader,
   RunningStatus,
   StepRows,
@@ -380,17 +381,19 @@ export const AssistantView = memo(function AssistantView({
     return (
       <Fragment key={block.id}>
         <div className="process-section" hidden={!visible}>
-          {showHeader ? (
-            <ProcessGroupHeader
-              steps={block.steps}
-              live={current}
-              open={open}
-              onToggle={toggle}
-            />
-          ) : null}
-          <ProcessBody open={open}>
-            <StepRows steps={block.steps} />
-          </ProcessBody>
+          <ProcessPreviewProvider steps={block.steps} live={current}>
+            {showHeader ? (
+              <ProcessGroupHeader
+                steps={block.steps}
+                live={current}
+                open={open}
+                onToggle={toggle}
+              />
+            ) : null}
+            <ProcessBody open={open}>
+              <StepRows steps={block.steps} />
+            </ProcessBody>
+          </ProcessPreviewProvider>
         </div>
         {index === lastProcessIndex ? cards : null}
       </Fragment>

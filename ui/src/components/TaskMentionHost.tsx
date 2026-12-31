@@ -1,30 +1,26 @@
-import { useState, type ReactNode } from "react";
-import type { TaskMentionRef } from "../lib/taskMentions";
+import { type ReactNode } from "react";
+import { useTaskView } from "../lib/taskView";
 import { TaskMentionScope } from "./TaskMention";
-import { TaskPreview } from "./TaskPreview";
 
-/** Owns the task overlay so markdown chips can open it without a render cycle. */
+/** Routes markdown task chips into the host chat pane. */
 export function TaskMentionHost({ children }: { children: ReactNode }) {
-  const [preview, setPreview] = useState<TaskMentionRef | null>(null);
+  const { openTask } = useTaskView();
   return (
-    <TaskMentionScope onOpen={setPreview}>
+    <TaskMentionScope
+      onOpen={(preview) =>
+        openTask(preview.taskId, {
+          task: preview.task,
+          title: preview.title,
+          status: preview.status,
+          subAgentId: preview.subAgentId,
+          subAgentName: preview.subAgentName,
+          classId: preview.classId,
+          className: preview.className,
+          sessionId: preview.sessionId,
+        })
+      }
+    >
       {children}
-      {preview ? (
-        <TaskPreview
-          key={preview.taskId}
-          taskId={preview.taskId}
-          hint={{
-            task: preview.task,
-            status: preview.status,
-            subAgentId: preview.subAgentId,
-            subAgentName: preview.subAgentName,
-            classId: preview.classId,
-            className: preview.className,
-            sessionId: preview.sessionId,
-          }}
-          onClose={() => setPreview(null)}
-        />
-      ) : null}
     </TaskMentionScope>
   );
 }

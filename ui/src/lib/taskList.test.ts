@@ -7,6 +7,7 @@ import {
   clampTaskSidebarWidth,
   detectTaskSidebarOpen,
   filterTaskCards,
+  taskSidebarDragMax,
   latestTaskCards,
   mergeTaskCards,
   nearTaskListBottom,
@@ -254,6 +255,10 @@ test("task sidebar width clamps, follows the pointer, and has keyboard steps", (
   assert.equal(taskSidebarWidthFromPointer(40, 100), MIN_TASK_SIDEBAR_WIDTH);
   assert.equal(taskSidebarWidthFromPointer(700, 100), MAX_TASK_SIDEBAR_WIDTH);
   assert.equal(taskSidebarWidthFromPointer(500, 100, 300), 300);
+  assert.equal(taskSidebarDragMax(240, 280), MIN_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarDragMax(1200, 280), MAX_TASK_SIDEBAR_WIDTH);
+  assert.equal(taskSidebarDragMax(600, 280), 320);
+  assert.equal(taskSidebarDragMax(0, 280), MIN_TASK_SIDEBAR_WIDTH);
   assert.equal(taskSidebarWidthForKey(240, "ArrowRight"), 256);
   assert.equal(taskSidebarWidthForKey(240, "ArrowLeft"), 224);
   assert.equal(taskSidebarWidthForKey(200, "Home"), MIN_TASK_SIDEBAR_WIDTH);

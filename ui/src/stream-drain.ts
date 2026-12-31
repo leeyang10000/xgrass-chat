@@ -4,7 +4,7 @@
  * replacing the line with the whole batch makes it jump. This spreads the
  * burst over a few frames and shows the newest characters as they arrive.
  */
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 /**
  * `catchup` drains the backlog in a handful of frames so a collapsed preview
@@ -66,79 +66,89 @@ function atCodePointBoundary(full: string, next: number): number {
   return next;
 }
 
-type DrainState = { source: string; shown: number };
+const FRAME_MS = 1000 / 60;
 
-/**
- * Reveal a streaming string frame by frame.
- *
- * A growing source keeps its position: only the new tail is drained. A
- * different source (a new line, step or row) restarts from the beginning so a
- * line never appears with a chunk of unrelated text already filled in.
- */
+/** Carry fractional frames on fast displays and bound catch-up after a stall. */
+export function drainFrame(full: string, shown: number, elapsed: number, options: DrainOptions) {
+  const frames = Math.floor(elapsed / FRAME_MS + 1e-6);
+  for (let i = 0; i < Math.min(frames, 3) && shown < full.length; i++) {
+    shown = nextDrainLength(full, shown, options);
+  }
+  return { shown, remainder: Math.max(0, elapsed - frames * FRAME_MS) };
+}
+
 export function useDrainedText(
   full: string,
   streaming: boolean,
   options: DrainOptions = {},
 ): string {
-  // A streaming mount often already holds the first backend batch. Starting
-  // at `full.length` would paint that burst in one frame — the jump this
-  // hook exists to hide. Settled text still opens at its full length.
-  const [state, setState] = useState<DrainState>({
-    source: full,
-    shown: streaming ? 0 : full.length,
-  });
+  const [text, setText] = useState(streaming ? "" : full);
+  const cursor = useRef({ full, shown: text.length });
   const { catchUpFrames, maxStepPerFrame, snapThreshold, mode } = options;
+  const pending = streaming && text !== full;
 
-  if (state.source !== full) {
-    // Adjusting state during render is React's documented pattern for deriving
-    // from props; it re-renders before anything reaches the screen.
-    setState(
-      full.startsWith(state.source)
-        ? { source: full, shown: Math.min(state.shown, full.length) }
-        : { source: full, shown: 0 },
-    );
-  }
-  const shown = state.source === full ? Math.min(state.shown, full.length) : 0;
-
-  useEffect(() => {
-    if (!streaming || shown >= full.length) return;
-    const frame = requestAnimationFrame(() => {
-      setState((current) =>
-        current.source === full
-          ? {
-              source: full,
-              shown: nextDrainLength(full, current.shown, {
-                catchUpFrames,
-                maxStepPerFrame,
-                snapThreshold,
-                mode,
-              }),
-            }
-          : current,
-      );
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [full, streaming, shown, catchUpFrames, maxStepPerFrame, snapThreshold, mode]);
-
-  return streaming ? full.slice(0, shown) : full;
-}
-
-/**
- * Keep a single-line container scrolled to its newest characters and report
- * whether it currently overflows. The dependency is the drained text, so the
- * tail follows every frame.
- */
-export function useTailFollow<T extends HTMLElement>(text: string) {
-  const ref = useRef<T>(null);
-  const [overflowing, setOverflowing] = useState(false);
+  // Incoming deltas must not cancel the pending frame, even if they arrive
+  // faster than the display refreshes.
+  useLayoutEffect(() => {
+    const previous = cursor.current;
+    const shown = full.startsWith(previous.full) ? previous.shown : 0;
+    cursor.current = { full, shown: pending ? shown : full.length };
+  }, [full, pending]);
 
   useLayoutEffect(() => {
-    const node = ref.current;
-    if (!node) return;
-    node.scrollLeft = node.scrollWidth;
-    const next = node.scrollWidth > node.clientWidth + 1;
-    setOverflowing((current) => (current === next ? current : next));
-  }, [text]);
+    if (!pending) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const settings = { catchUpFrames, maxStepPerFrame, snapThreshold, mode };
+    let previous: number | undefined;
+    let remainder = 0;
+    const tick = (now: number) => {
+      const current = cursor.current;
+      const elapsed = previous === undefined ? FRAME_MS : remainder + now - previous;
+      previous = now;
+      const next = drainFrame(current.full, current.shown, elapsed, settings);
+      remainder = next.remainder;
+      if (next.shown !== current.shown || motion.matches || current.shown === current.full.length) {
+        current.shown = motion.matches ? current.full.length : next.shown;
+        setText(current.full.slice(0, current.shown));
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    let frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [pending, catchUpFrames, maxStepPerFrame, snapThreshold, mode]);
 
-  return { ref, overflowing };
+  if (!streaming) return full;
+  return full.startsWith(text) ? text : full.slice(0, nextDrainLength(full, 0, options));
+}
+
+/** Observe both widths after layout instead of forcing layout on every character. */
+export function useTailFollow() {
+  const ref = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const viewport = ref.current;
+    const line = viewport?.firstElementChild;
+    if (!viewport || !line) return;
+    let width = 0;
+    let content = 0;
+    let offset = 0;
+    const observer = new ResizeObserver((entries) => {
+      const previousWidth = width;
+      for (const entry of entries) {
+        if (entry.target === viewport) width = entry.contentRect.width;
+        else content = entry.contentRect.width;
+      }
+      const next = Math.min(0, width - content);
+      if (next === offset) return;
+      // Reopening a hidden row or resizing a pane should not replay its history.
+      const follow = width === previousWidth && next < offset && offset - next < width;
+      viewport.toggleAttribute("data-follow", follow);
+      viewport.toggleAttribute("data-overflow", next < 0);
+      viewport.style.setProperty("--tail-offset", `${next}px`);
+      offset = next;
+    });
+    observer.observe(viewport);
+    observer.observe(line);
+    return () => observer.disconnect();
+  }, []);
+  return ref;
 }

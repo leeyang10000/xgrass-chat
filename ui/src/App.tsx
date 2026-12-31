@@ -122,6 +122,8 @@ import { SettingsDialog, type SettingsSection } from "./components/SettingsDialo
 import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
 import { chatComposerDraftKey } from "./lib/composerDraft";
+import type { TaskPreviewHint } from "./lib/taskPreview";
+import { TaskViewProvider, type TaskViewOpen } from "./lib/taskView";
 import { useComposerDraft } from "./lib/useComposerDraft";
 import { useFollowScroll } from "./lib/useFollowScroll";
 import { attachmentRefsFromFiles } from "./lib/localAttachment";
@@ -459,9 +461,9 @@ export default function App() {
   );
   const [appsActionError, setAppsActionError] = useState<string | null>(null);
   const [subscriptionError, setSubscriptionError] = useState<string | null>(null);
-  // Host-level TaskPreview opened from the built-in Tasks app (board/mind map
-  // clicks and worker focus). Chat cards keep their own existing previews.
-  const [taskPreviewId, setTaskPreviewId] = useState<number | null>(null);
+  // Host-level task conversation shown in the chat pane (sidebar, cards,
+  // mentions, and the built-in Tasks app). Null = main-agent transcript.
+  const [taskView, setTaskView] = useState<TaskViewOpen | null>(null);
   // Cross-built-in navigation requests validated by AppPane from trusted
   // iframes: Library -> Knowledge import and Tasks -> Library filtered files.
   const [knowledgeImportRequest, setKnowledgeImportRequest] = useState<{
@@ -476,6 +478,12 @@ export default function App() {
   // Highest accepted focus sequence per Tasks run, keyed by the in-memory run
   // URL. Never logged or persisted; a stop/restart URL change resets it.
   const tasksFocusSeqRef = useRef(emptyTasksFocusSeqState());
+  const openTask = useCallback((taskId: number, hint?: TaskPreviewHint) => {
+    setTaskView({ taskId, hint });
+  }, []);
+  const closeTask = useCallback(() => {
+    setTaskView(null);
+  }, []);
   const handleOpenTaskPreview = useCallback(
     (preview: TasksOpenTaskPreview & { recordUrl: string }) => {
       if (preview.focusSeq !== undefined) {
@@ -487,9 +495,9 @@ export default function App() {
         tasksFocusSeqRef.current = next.state;
         if (!next.accepted) return;
       }
-      setTaskPreviewId(preview.taskId);
+      openTask(preview.taskId);
     },
-    [],
+    [openTask],
   );
   const [busySend, setBusySend] = useState<BusySend>("queue");
   const [transcriptView, setTranscriptView] = useState<TranscriptViewMode>(
@@ -517,6 +525,9 @@ export default function App() {
   const transcriptRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const {
+    viewportRef,
+    headerRef,
+    composerRef,
     showBack,
     followRef,
     scrollTo: scrollTranscriptTo,
@@ -526,7 +537,10 @@ export default function App() {
     pinFollow,
     stickOnOpen,
     releaseFollow,
-  } = useFollowScroll(transcriptRef, { contentRef: messagesRef });
+  } = useFollowScroll(transcriptRef, {
+    contentRef: messagesRef,
+    active: connectionReady && !taskView,
+  });
   // Lazy history cursor: the next page seq plus its in-flight guard.
   const olderBeforeSeqRef = useRef<number | null>(null);
   const hasOlderRef = useRef(false);
@@ -2240,7 +2254,7 @@ export default function App() {
     setAppsState(EMPTY_RESOURCE_LOAD_STATE);
     setAppsActionError(null);
     setSubscriptionError(null);
-    setTaskPreviewId(null);
+    setTaskView(null);
     setAppActivity({});
     dispatchApps({ type: "reset" });
     pendingAppOpensRef.current = [];
@@ -3016,39 +3030,34 @@ export default function App() {
       value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
     >
       <CitationSourcesProvider sessionKey={connection?.id ?? "disconnected"}>
+      <TaskViewProvider active={taskView} onOpen={openTask} onClose={closeTask}>
       <div className="app">
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true" {...dragRegion}>
-            <BrandMark size={21} />
-          </span>
-          <span className="brand-name" {...dragRegion}>Xgrass</span>
-          <button
-            type="button"
-            className="settings-trigger"
-            aria-label={
-              taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
-            }
-            title={
-              taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
-            }
-            aria-expanded={taskSidebarOpen}
-            aria-controls={taskSidebarOpen ? "task-sidebar" : undefined}
-            onClick={() => {
-              setTaskSidebarOpen((current) => {
-                const next = !current;
-                saveTaskSidebarOpen(next);
-                return next;
-              });
-            }}
-          >
-            {taskSidebarOpen ? (
-              <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
-            ) : (
-              <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
-            )}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="settings-trigger"
+          aria-label={
+            taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
+          }
+          title={
+            taskSidebarOpen ? t("tasklist.hideSidebar") : t("tasklist.showSidebar")
+          }
+          aria-expanded={taskSidebarOpen}
+          aria-controls={taskSidebarOpen ? "task-sidebar" : undefined}
+          onClick={() => {
+            setTaskSidebarOpen((current) => {
+              const next = !current;
+              saveTaskSidebarOpen(next);
+              return next;
+            });
+          }}
+        >
+          {taskSidebarOpen ? (
+            <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
+          ) : (
+            <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
+          )}
+        </button>
         <div className="topbar-drag" {...dragRegion} />
         <div className="topbar-actions">
           {taskSidebarOpen ? null : chromeActions}
@@ -3069,8 +3078,26 @@ export default function App() {
           <TaskSidebar
             tasks={sidebarTasks}
             total={sidebarTotal}
-            selectedId={taskPreviewId}
-            onOpen={setTaskPreviewId}
+            selectedId={taskView?.taskId ?? null}
+            onOpen={(taskId) => {
+              const row = sidebarTasks.find((item) => item.taskId === taskId);
+              openTask(
+                taskId,
+                row
+                  ? {
+                      task: row.task,
+                      title: row.title,
+                      status: row.status,
+                      subAgentId: row.subAgentId,
+                      subAgentName: row.subAgentName,
+                      classId: row.classId,
+                      className: row.className,
+                      sessionId: row.sessionId,
+                    }
+                  : undefined,
+              );
+            }}
+            onOpenMain={closeTask}
             chrome={taskSidebarOpen ? chromeActions : undefined}
             hasMore={sidebarHasMore}
             loading={sidebarLoading}
@@ -3078,8 +3105,20 @@ export default function App() {
             onLoadOlder={loadOlderTasks}
           />
         </TaskSidebarHost>
-        <div className="chat-pane">
-      <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
+        <div className="chat-pane" data-task-view={taskView ? "" : undefined}>
+          {taskView ? null : (
+            <header ref={headerRef} className="chat-overlay-header">
+              <h1 className="attachment-preview-title">{t("tasklist.mainAgent")}</h1>
+              <span className="chat-header-agent">{t("tasklist.mainAgentName")}</span>
+            </header>
+          )}
+          <div ref={viewportRef} className="chat-viewport" hidden={Boolean(taskView)}>
+      <main
+        id="transcript"
+        className="transcript"
+        ref={transcriptRef}
+        onScroll={handleScroll}
+      >
         <div id="messages" className="column" ref={messagesRef}>
           {subscriptionError ? (
             <div className="transcript-error" role="alert">
@@ -3162,23 +3201,40 @@ export default function App() {
         </div>
       </main>
 
-      <TurnRail
-        entries={entries}
-        scrollRef={transcriptRef}
-        onJump={jumpToRound}
-        onLoadOlder={loadOlder}
-        hasOlder={hasOlder}
-        loadingOlder={loadingOlder}
-      />
+            {taskView ? null : (
+              <TurnRail
+                entries={entries}
+                scrollRef={transcriptRef}
+                onJump={jumpToRound}
+                onLoadOlder={loadOlder}
+                hasOlder={hasOlder}
+                loadingOlder={loadingOlder}
+              />
+            )}
+            {!taskView && showBack ? (
+              <div className="back-bottom">
+                <button type="button" aria-label={t("app.backToBottom")} onClick={backToBottom}>
+                  <ArrowDown size={16} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+          </div>
 
-      {showBack ? (
-        <div className="back-bottom">
-          <button type="button" aria-label={t("app.backToBottom")} onClick={backToBottom}>
-            <ArrowDown size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-        </div>
-      ) : null}
-
+      {taskView ? (
+        <TaskPreview
+          key={taskView.taskId}
+          taskId={taskView.taskId}
+          hint={taskView.hint}
+          layout="pane"
+          onClose={closeTask}
+          onOpenLibrary={(id) => {
+            closeTask();
+            handleOpenLibraryTask(id);
+          }}
+        />
+      ) : (
+        <>
+      <div ref={composerRef} className="chat-overlay-footer">
       <Composer
         running={running}
         value={draft}
@@ -3211,7 +3267,10 @@ export default function App() {
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
       />
+      </div>
       <CitationPanelHost />
+        </>
+      )}
         </div>
         {appPlatform.open.length > 0 ? (
           <AppPane
@@ -3277,18 +3336,8 @@ export default function App() {
           void launchApp(key);
         }}
       />
-      {taskPreviewId !== null ? (
-        <TaskPreview
-          key={taskPreviewId}
-          taskId={taskPreviewId}
-          onClose={() => setTaskPreviewId(null)}
-          onOpenLibrary={(id) => {
-            setTaskPreviewId(null);
-            handleOpenLibraryTask(id);
-          }}
-        />
-      ) : null}
       </div>
+      </TaskViewProvider>
       </CitationSourcesProvider>
     </TranscriptPreferencesProvider>
   );

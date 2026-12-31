@@ -11,7 +11,7 @@ export interface DisclosureRowProps {
   open: boolean;
   expandable: boolean;
   onToggle: () => void;
-  /** Animate the complete header while its owning operation is running. */
+  /** Animate the title without duplicating the streaming summary. */
   running?: boolean | undefined;
   /** Semantic row state; colors running and failed operations. */
   state?: "running" | "done" | "error" | undefined;
@@ -21,7 +21,6 @@ export interface DisclosureRowProps {
   children?: ReactNode;
   className?: string | undefined;
   rowClassName?: string | undefined;
-  contentClassName?: string | undefined;
   leadingClassName?: string | undefined;
   titleClassName?: string | undefined;
 }
@@ -44,7 +43,6 @@ export const DisclosureRow = memo(function DisclosureRow({
   children,
   className,
   rowClassName,
-  contentClassName,
   leadingClassName,
   titleClassName,
 }: DisclosureRowProps) {
@@ -96,10 +94,10 @@ export const DisclosureRow = memo(function DisclosureRow({
           ) : (
             <span className={clsx(css.leading, leadingClassName)}>{leading}</span>
           )}
-          <TextShimmer active={running} className={contentClassName}>
-            <TextShimmer className={clsx(css.title, titleClassName)}>{title}</TextShimmer>
-            {!open && collapsedContent}
+          <TextShimmer active={running} className={clsx(css.title, titleClassName)}>
+            {title}
           </TextShimmer>
+          {!open && collapsedContent}
         </div>
       </div>
       {open && children}

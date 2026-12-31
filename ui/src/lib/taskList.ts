@@ -167,6 +167,18 @@ export function clampTaskSidebarWidth(
   return Math.min(hi, Math.max(MIN_TASK_SIDEBAR_WIDTH, Math.round(value)));
 }
 
+/** Max rail width that still leaves `paneMin` px for the chat column. */
+export function taskSidebarDragMax(
+  containerWidth: number,
+  paneMin: number,
+  cap = MAX_TASK_SIDEBAR_WIDTH,
+): number {
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return MIN_TASK_SIDEBAR_WIDTH;
+  }
+  return clampTaskSidebarWidth(containerWidth - paneMin, cap);
+}
+
 export function normalizeTaskSidebarWidth(value: unknown): number {
   if (typeof value === "number") return clampTaskSidebarWidth(value);
   if (typeof value === "string" && value.trim() !== "") {

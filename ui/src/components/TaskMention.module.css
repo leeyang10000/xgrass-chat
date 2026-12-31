@@ -3,9 +3,11 @@
   margin: 0;
   padding: 0 0.35em;
   border: 0;
-  border-radius: 4px;
-  background: var(--blue-soft);
-  color: var(--blue);
+  border-radius: var(--radius-md);
+  background: var(--task-glass);
+  box-shadow: var(--task-glass-edge);
+  backdrop-filter: blur(5px);
+  color: color-mix(in srgb, var(--blue) 85%, var(--text));
   font: inherit;
   font-weight: 600;
   line-height: inherit;
@@ -13,13 +15,23 @@
   vertical-align: baseline;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .mention {
+    transition: background-color 150ms ease;
+  }
+}
+
 .mention:hover {
-  background: color-mix(in srgb, var(--blue) 22%, transparent);
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.mention:active {
+  background-color: color-mix(in srgb, currentColor 12%, transparent);
 }
 
 .mention:focus-visible {
   outline: none;
-  box-shadow: var(--focus-ring);
+  box-shadow: var(--task-glass-edge), var(--focus-ring);
 }
 
 .quiet {

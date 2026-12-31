@@ -8,6 +8,8 @@ import {
   liveHeadTitle,
   processCounts,
   processKind,
+  runningPreview,
+  thinkingPreview,
 } from "./process-titles.ts";
 import { translate } from "./locale/translate.ts";
 import type { Step } from "./types.ts";
@@ -83,6 +85,22 @@ test("live head names the running tool or the next step, never the finished work
     liveHeadTitle([thinking(), tool("web_fetch")], en),
     "Thinking about the next step",
   );
+});
+
+test("compact group preview follows the same live line as the thinking row", () => {
+  const step = thinking({ running: true, text: "first\n**latest**\n" });
+  assert.equal(step.kind, "thinking");
+  const steps = [tool("bash"), step, inject()];
+  assert.equal(runningPreview(steps, t, false), "latest");
+  assert.equal(runningPreview(steps, t, false), thinkingPreview(step));
+  assert.equal(runningPreview([thinking()], t, false), "");
+  assert.equal(runningPreview([thinking({ running: true, text: "  " })], t, false), "");
+});
+
+test("compact group preview keeps tool output hidden without showing stale thinking", () => {
+  const steps = [thinking({ running: true }), tool("bash", true, "first\noutput")];
+  assert.equal(runningPreview(steps, t, false), "");
+  assert.equal(runningPreview(steps, t, true), "output");
 });
 
 test("harness web and search kinds map to their own titles", () => {

@@ -86,6 +86,12 @@
   --chat-code-surface: color-mix(in srgb, var(--text) var(--chat-code-mix), var(--chat-canvas));
   --chat-code-border: color-mix(in srgb, var(--text) 7%, transparent);
   --chat-link: color-mix(in srgb, var(--blue) 70%, var(--text));
+  --task-glass: linear-gradient(
+    135deg,
+    color-mix(in srgb, currentColor 9%, transparent),
+    color-mix(in srgb, currentColor 3%, transparent)
+  );
+  --task-glass-edge: inset 0 0 0 0.5px color-mix(in srgb, currentColor 24%, transparent);
   --chat-selection: color-mix(in srgb, var(--green) var(--chat-selection-mix), var(--chat-canvas));
   --chat-focus-ring: color-mix(in srgb, var(--text) 50%, var(--chat-canvas));
   --chat-warning: color-mix(in srgb, var(--amber) 70%, var(--text));
@@ -464,8 +470,8 @@ html.tauri .app {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 0 8px 0 14px;
+  gap: 8px;
+  padding: 0 8px 0 8px;
   border-bottom: 0.5px solid var(--border);
   background: color-mix(in srgb, var(--bg) 86%, transparent);
   backdrop-filter: blur(14px);
@@ -505,18 +511,22 @@ html.tauri .app {
   letter-spacing: 0.01em;
 }
 
-.brand .settings-trigger {
+.brand .settings-trigger,
+.topbar > .settings-trigger {
   flex: none;
 }
 
 /* The sidebar is a persistent rail, not a menu: keep the toggle quiet while open. */
-.brand .settings-trigger[aria-expanded="true"] {
+.brand .settings-trigger[aria-expanded="true"],
+.topbar > .settings-trigger[aria-expanded="true"] {
   background: transparent;
   color: var(--secondary);
 }
 
 .brand .settings-trigger:hover,
-.brand .settings-trigger[aria-expanded="true"]:hover {
+.brand .settings-trigger[aria-expanded="true"]:hover,
+.topbar > .settings-trigger:hover,
+.topbar > .settings-trigger[aria-expanded="true"]:hover {
   background: var(--hover);
   color: var(--text);
 }
@@ -2370,7 +2380,7 @@ html.dialog-open .topbar {
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  padding-top: var(--transcript-pad-top);
+  padding-top: calc(var(--top-inset, 0px) + var(--transcript-pad-top));
   padding-bottom: 6px;
 }
 
@@ -2724,6 +2734,10 @@ html.dialog-open .topbar {
   flex: none;
   padding: 1px 8px;
   border-radius: 999px;
+  background: var(--task-glass);
+  box-shadow: var(--task-glass-edge);
+  backdrop-filter: blur(5px);
+  color: var(--secondary);
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
@@ -2733,22 +2747,14 @@ html.dialog-open .topbar {
 
 .turn-task-status[data-status="completed"] {
   color: var(--green);
-  background: color-mix(in srgb, var(--green) 12%, transparent);
 }
 
 .turn-task-status[data-status="interrupted"] {
-  color: var(--amber);
-  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: var(--chat-warning);
 }
 
 .turn-task-status[data-status="failed"] {
-  color: var(--red);
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-}
-
-.turn-task-status:not([data-status="completed"]):not([data-status="interrupted"]):not([data-status="failed"]) {
-  color: var(--tertiary);
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: color-mix(in srgb, var(--red) 85%, var(--text));
 }
 
 .turn-task-ref {
@@ -2769,7 +2775,8 @@ html.dialog-open .topbar {
 }
 
 .turn-task-ref:hover {
-  background: var(--hover);
+  background: var(--task-glass);
+  backdrop-filter: blur(5px);
 }
 
 .turn-task-ref:focus-visible {
@@ -3406,6 +3413,9 @@ html.dialog-open .topbar {
   min-height: 28px;
   margin-top: 16px;
   color: var(--tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
   opacity: 0;
   transition: opacity 110ms ease;
   user-select: none;
@@ -3845,7 +3855,7 @@ button.action-time:hover {
   min-height: 0;
 }
 
-.task-preview-chat {
+.chat-viewport {
   position: relative;
   flex: 1 1 auto;
   min-height: 0;
@@ -3976,10 +3986,11 @@ button.action-time:hover {
   overflow-y: auto;
   overflow-anchor: none;
   overscroll-behavior: none;
+  scrollbar-gutter: stable both-edges;
 }
 
-.task-preview-chat:has(.turn-rail) .task-preview-body,
-.task-preview-chat:has(.turn-rail) .task-preview-composer .composer-wrap {
+.chat-viewport:has(.turn-rail) .task-preview-body,
+.task-preview-main:has(.turn-rail) .task-preview-composer .composer-wrap {
   padding-right: 32px;
 }
 
@@ -4012,10 +4023,6 @@ button.action-time:hover {
   margin-top: 0;
 }
 
-.task-preview-chat .back-bottom {
-  bottom: 16px;
-}
-
 .task-preview-composer {
   flex: none;
   min-width: 0;
@@ -4026,17 +4033,6 @@ button.action-time:hover {
 .task-preview-composer .composer-wrap {
   padding: 8px 20px 10px;
   background: transparent;
-}
-
-.task-preview-composer .composer-wrap::before {
-  content: none;
-}
-
-.task-preview-composer .composer,
-.task-preview-composer .queue-panel,
-.task-preview-composer .composer-dock,
-.task-preview-composer .composer-dock-caption {
-  max-width: none;
 }
 
 .task-preview-composer .queue-panel {
@@ -4883,25 +4879,6 @@ button.action-time:hover {
   padding: 0 var(--composer-wrap-pad-right) calc(10px + env(safe-area-inset-bottom))
     var(--composer-wrap-pad-left);
   background: none;
-}
-
-.composer-wrap::before {
-  content: "";
-  position: absolute;
-  left: var(--composer-wrap-pad-left);
-  right: var(--composer-wrap-pad-right);
-  top: -16px;
-  bottom: 0;
-  max-width: var(--chat-column-max);
-  margin-inline: auto;
-  background: linear-gradient(
-    to top,
-    var(--chat-canvas) 0%,
-    var(--chat-canvas) 40%,
-    transparent 100%
-  );
-  pointer-events: none;
-  z-index: -1;
 }
 
 .composer {
@@ -8572,8 +8549,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 160px;
-  /* Above composer-wrap::before fade (wrap is z-index 3). */
+  bottom: 16px;
   z-index: 4;
   display: flex;
   justify-content: center;
@@ -8849,11 +8825,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   max-height: 8px;
 }
 
-.chat-pane .turn-rail {
-  top: 20px;
-  bottom: 168px;
-}
-
 .chat-pane:has(.turn-rail) .transcript {
   padding-right: 36px;
 }
@@ -9015,9 +8986,6 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   }
   .empty-title {
     font-size: 22px;
-  }
-  .back-bottom {
-    bottom: 132px;
   }
 }
 
@@ -10784,13 +10752,21 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   overflow: hidden;
   overscroll-behavior-x: none;
   --task-sidebar-progress: 0;
+  --agent-card-height: 56px;
+  --agent-card-gap: 8px;
 }
 
+/* Flex + min-height:0 stretch the rail to this slot so `.task-sidebar-rows`
+   can overflow and scroll. A block child otherwise grows with the list, and
+   this clip (`overflow: hidden`) hides the rest with no scroller. */
 .task-sidebar-slot {
   position: relative;
   flex: 0 0 auto;
+  display: flex;
+  align-self: stretch;
   width: 0;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   pointer-events: none;
 }
@@ -10811,6 +10787,8 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 .task-sidebar-slot .task-sidebar {
   width: var(--task-sidebar-width, 240px);
   min-width: var(--task-sidebar-width, 240px);
+  min-height: 0;
+  align-self: stretch;
 }
 
 .task-sidebar-scrim,
@@ -10835,7 +10813,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   position: absolute;
   top: 0;
   bottom: 0;
-  right: -4px;
+  right: 0;
   width: 8px;
   z-index: 4;
   cursor: col-resize;
@@ -10847,7 +10825,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   position: absolute;
   top: 0;
   bottom: 0;
-  right: 3px;
+  right: 0;
   width: 2px;
   background: transparent;
   transition: background-color 120ms ease;
@@ -10892,6 +10870,132 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   color: var(--secondary);
 }
 
+.main-agent-card {
+  --agent-gray: color-mix(in srgb, var(--primary) 5%, var(--primary-foreground));
+  container-type: inline-size;
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  min-height: var(--agent-card-height);
+  margin: var(--agent-card-gap) 10px 0;
+  padding: 9px;
+  border: 1px solid var(--primary);
+  border-radius: var(--radius-lg);
+  background: var(--agent-gray) padding-box;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+html.dark .main-agent-card {
+  --agent-gray: color-mix(in srgb, var(--primary-foreground) 35%, var(--bg));
+  --agent-highlight: var(--ring);
+  border-color: var(--dialog-mask);
+}
+
+html.dark .main-agent-card[data-selected] {
+  --agent-gray: color-mix(in srgb, var(--primary-foreground) 80%, var(--bg));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .main-agent-card {
+    transition: background-color 150ms ease, box-shadow 150ms ease;
+  }
+}
+
+.main-agent-card[data-selected] {
+  --agent-gray: color-mix(in srgb, var(--primary) 15%, var(--primary-foreground));
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+}
+
+.main-agent-card:hover {
+  background-color: color-mix(in srgb, var(--agent-highlight, var(--primary)) 4%, var(--agent-gray));
+}
+
+.main-agent-card:active {
+  background-color: color-mix(in srgb, var(--agent-highlight, var(--primary)) 8%, var(--agent-gray));
+}
+
+.main-agent-card:focus-visible {
+  outline: 1px solid var(--ring);
+  box-shadow: var(--focus-ring);
+}
+
+.main-agent-mark {
+  flex: none;
+}
+
+.main-agent-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 0 auto;
+  margin-inline: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.main-agent-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.main-agent-meta {
+  color: color-mix(in srgb, var(--secondary) 70%, var(--text));
+  font-size: 12px;
+}
+
+.main-agent-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: color-mix(in srgb, var(--secondary) 75%, var(--text));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.main-agent-summary[data-running] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.main-agent-number {
+  display: none;
+}
+
+@container (max-width: 180px) {
+  .main-agent-mark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .main-agent-copy {
+    margin-inline: 5px;
+  }
+
+  .main-agent-summary {
+    gap: 3px;
+    padding-inline: 4px;
+  }
+}
+
+@container (max-width: 224px) {
+  .main-agent-summary-text {
+    display: none;
+  }
+
+  .main-agent-number {
+    display: inline;
+  }
+}
+
 .task-sidebar-title {
   color: var(--text);
   font-size: 13px;
@@ -10914,12 +11018,17 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   align-items: center;
   gap: 6px;
   height: 30px;
-  margin: 8px 10px 4px;
+  margin: var(--agent-card-gap) 10px 4px;
   padding: 0 9px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
   background: var(--surface);
   color: var(--tertiary);
+}
+
+.task-sidebar-search:focus-within {
+  border-color: var(--ring);
+  box-shadow: var(--focus-ring);
 }
 
 .task-sidebar-search input {
@@ -10947,6 +11056,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   margin: 0;
   padding: 6px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
 }
 
@@ -11062,6 +11172,139 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+
+.chat-viewport[hidden] {
+  display: none;
+}
+
+.attachment-preview-card.task-preview-pane,
+.task-preview-pane {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  align-self: stretch;
+  justify-self: stretch;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: var(--chat-canvas);
+  box-shadow: none;
+}
+
+.task-preview-pane .task-preview-split,
+.task-preview-pane .task-preview-main,
+.task-preview-pane .chat-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Only the scrollport extends behind the controls. Its parent stays the
+   visible viewport for the turn rail and back-to-bottom button. */
+.chat-viewport > :is(.transcript, .task-preview-body) {
+  --top-inset: var(--chat-header-height, 0px);
+  --bottom-inset: var(--chat-composer-height, 0px);
+  margin-block: calc(-1 * var(--top-inset)) calc(-1 * var(--bottom-inset));
+  scroll-padding-block: var(--top-inset) var(--bottom-inset);
+  isolation: isolate;
+}
+
+.chat-viewport > .transcript {
+  padding-bottom: calc(var(--bottom-inset) + 16px);
+}
+
+.chat-viewport > .task-preview-body {
+  padding-block: calc(var(--top-inset) + 14px) calc(var(--bottom-inset) + 8px);
+}
+
+.chat-overlay-header,
+.chat-overlay-footer {
+  position: relative;
+  flex: none;
+  min-width: 0;
+  z-index: 3;
+  pointer-events: none;
+  border: 0;
+  background: transparent;
+}
+
+.chat-overlay-header::before,
+.chat-overlay-footer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: color-mix(in srgb, var(--chat-canvas) 48%, transparent);
+  backdrop-filter: blur(10px);
+  mask-image: linear-gradient(to bottom, var(--text) 45%, transparent);
+}
+
+.chat-overlay-footer::before {
+  top: auto;
+  height: min(100%, 64px);
+  mask-image: linear-gradient(to top, var(--text) 32px, transparent);
+}
+
+.chat-overlay-footer .composer:not([data-dragging]) {
+  background: color-mix(in srgb, var(--composer-bg) 72%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.chat-overlay-header :is(button, [title]),
+.chat-overlay-footer :is(.composer, .queue-panel, .task-preview-note),
+.chat-overlay-footer .composer-dock button {
+  pointer-events: auto;
+}
+
+.chat-overlay-header {
+  container-type: inline-size;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 10px 4px 20px;
+}
+
+@media (width > 820px) {
+  .app-body.has-task-sidebar .chat-overlay-header {
+    min-height: calc(var(--agent-card-height) + 2 * var(--agent-card-gap));
+  }
+}
+
+.chat-overlay-header .attachment-preview-title {
+  margin: 0;
+}
+
+.chat-header-agent {
+  flex: none;
+  overflow: hidden;
+  max-width: 28%;
+  color: var(--secondary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 440px) {
+  .chat-overlay-header .task-preview-brand {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+
+  .chat-overlay-header .task-preview-brand .attachment-preview-title {
+    flex-basis: 100%;
+  }
+
+  .chat-header-agent {
+    max-width: 45%;
+  }
 }
 
 .app-body.has-app-pane .chat-pane {

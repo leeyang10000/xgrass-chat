@@ -55,6 +55,7 @@ import {
   type TaskPreviewHint,
 } from "../lib/taskPreview";
 import { taskComposerDraftKey } from "../lib/composerDraft";
+import { taskRowTitle } from "../lib/taskTitle";
 import {
   appendUniqueAttachment,
   registerTaskAttachmentSink,
@@ -240,24 +241,28 @@ function modeLabel(t: ReturnType<typeof useLocale>["t"], status: string): string
 }
 
 /**
- * Sub-agent chat popup: the same transcript + full Composer shape as the main
- * chat pane, bound to one task's child session.
+ * Sub-agent conversation: the same transcript + Composer as the main chat
+ * pane, bound to one task's child session. `pane` fills the host chat column;
+ * `dialog` is the legacy overlay (unused by the host shell).
  */
 export function TaskPreview({
   taskId,
   hint,
+  layout = "dialog",
   onClose,
   onOpenLibrary,
 }: {
   taskId: number;
   hint?: TaskPreviewHint;
+  layout?: "dialog" | "pane";
   onClose: () => void;
   onOpenLibrary?: (taskId: number) => void;
 }) {
   const { t } = useLocale();
   const tRef = useRef(t);
   tRef.current = t;
-  useDialogChrome(true);
+  const pane = layout === "pane";
+  useDialogChrome(!pane);
   const presentationPolicy = usePresentationPolicy();
   const codeBlockCollapsed = useCodeBlockCollapsedDefault();
   const hintRef = useRef(hint);
@@ -334,19 +339,19 @@ export function TaskPreview({
   const wasRunningRef = useRef(false);
   const stopRequestedRef = useRef(false);
 
-  // Main chat behind the modal must not receive keyboard/input/drop events.
-  // Declared before useDialogFocus so its cleanup removes `inert` before focus
-  // returns to the opener.
+  // Overlay must inert the host chat so keyboard/input/drop stay in the dialog.
+  // The inline pane *is* the chat column, so it must not lock itself out.
   useEffect(() => {
-    const pane = document.querySelector<HTMLElement>(".chat-pane");
-    if (!pane) return;
-    pane.setAttribute("inert", "");
+    if (pane) return;
+    const host = document.querySelector<HTMLElement>(".chat-pane");
+    if (!host) return;
+    host.setAttribute("inert", "");
     return () => {
-      pane.removeAttribute("inert");
+      host.removeAttribute("inert");
     };
-  }, []);
+  }, [pane]);
 
-  const dialogRef = useDialogFocus(true);
+  const dialogRef = useDialogFocus(!pane);
   // useDialogFocus lands on the first chrome button; move to the composer.
   useEffect(() => {
     dialogRef.current
@@ -356,6 +361,9 @@ export function TaskPreview({
   const scrollRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const {
+    viewportRef,
+    headerRef,
+    composerRef,
     showBack,
     followRef,
     scrollTo,
@@ -406,12 +414,13 @@ export function TaskPreview({
   useEscapeLayer(true, () => onCloseRef.current());
 
   useEffect(() => {
+    if (pane) return;
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previous;
     };
-  }, []);
+  }, [pane]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1489,21 +1498,89 @@ export function TaskPreview({
     [commitQueue],
   );
 
-  return createPortal(
-    <CitationSourcesProvider sessionKey={`task-${taskId}`}>
-    <div
-      className="attachment-preview-overlay"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+  const todoToggle = hasTodos ? (
+    <button
+      type="button"
+      className="settings-trigger"
+      aria-label={
+        todoSidebarOpen
+          ? t("todolist.hideSidebar")
+          : t("todolist.showSidebar")
+      }
+      title={
+        todoSidebarOpen
+          ? t("todolist.hideSidebar")
+          : t("todolist.showSidebar")
+      }
+      aria-expanded={todoSidebarOpen}
+      aria-controls={todoSidebarOpen ? "todo-sidebar" : undefined}
+      onClick={() => {
+        setTodoSidebarOpen((open) => {
+          const next = !open;
+          saveTodoSidebarOpen(next);
+          return next;
+        });
       }}
     >
+      {todoSidebarOpen ? (
+        <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
+      ) : (
+        <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
+      )}
+    </button>
+  ) : null;
+
+  const libraryAction = onOpenLibrary ? (
+    <button
+      type="button"
+      className="attachment-preview-action task-preview-library"
+      onClick={() => onOpenLibrary(taskId)}
+    >
+      {t("task.viewDeliveries")}
+    </button>
+  ) : null;
+
+  const paneTitle = taskRowTitle(
+    taskId,
+    task?.task ?? hint?.task ?? "",
+    hint?.title ?? payload?.summary?.title,
+  );
+  const paneAgent = subAgent?.name || hint?.subAgentName;
+  const paneStatus = status || hint?.status;
+
+  const card = (
       <div
         ref={dialogRef}
-        className="attachment-preview-card task-preview-card"
-        role="dialog"
-        aria-modal="true"
+        className={
+          pane
+            ? "attachment-preview-card task-preview-card task-preview-pane"
+            : "attachment-preview-card task-preview-card"
+        }
+        role={pane ? "region" : "dialog"}
+        aria-modal={pane ? undefined : "true"}
         aria-label={t("task.previewTitle", { id: taskId })}
       >
+        {pane ? (
+          <header ref={headerRef} className="chat-overlay-header">
+            <div className="task-preview-brand">
+              <h1 className="attachment-preview-title" title={paneTitle}>
+                {paneTitle}
+              </h1>
+              {paneAgent ? (
+                <span className="chat-header-agent" title={paneAgent}>
+                  {paneAgent}
+                </span>
+              ) : null}
+              {paneStatus ? (
+                <span className="task-preview-status" data-status={paneStatus}>
+                  {modeLabel(t, paneStatus)}
+                </span>
+              ) : null}
+            </div>
+            {todoToggle}
+            {libraryAction}
+          </header>
+        ) : (
         <header className="attachment-preview-head task-preview-head">
           <div className="task-preview-brand">
             <span className="attachment-preview-title task-preview-title">
@@ -1520,47 +1597,9 @@ export function TaskPreview({
                 </span>
               ) : null}
             </span>
-            {hasTodos ? (
-              <button
-                type="button"
-                className="settings-trigger"
-                aria-label={
-                  todoSidebarOpen
-                    ? t("todolist.hideSidebar")
-                    : t("todolist.showSidebar")
-                }
-                title={
-                  todoSidebarOpen
-                    ? t("todolist.hideSidebar")
-                    : t("todolist.showSidebar")
-                }
-                aria-expanded={todoSidebarOpen}
-                aria-controls={todoSidebarOpen ? "todo-sidebar" : undefined}
-                onClick={() => {
-                  setTodoSidebarOpen((open) => {
-                    const next = !open;
-                    saveTodoSidebarOpen(next);
-                    return next;
-                  });
-                }}
-              >
-                {todoSidebarOpen ? (
-                  <PanelLeftClose size={15} strokeWidth={1.5} aria-hidden="true" />
-                ) : (
-                  <PanelLeft size={15} strokeWidth={1.5} aria-hidden="true" />
-                )}
-              </button>
-            ) : null}
+            {todoToggle}
           </div>
-          {onOpenLibrary ? (
-            <button
-              type="button"
-              className="attachment-preview-action task-preview-library"
-              onClick={() => onOpenLibrary(taskId)}
-            >
-              {t("task.viewDeliveries")}
-            </button>
-          ) : null}
+          {libraryAction}
           <button
             type="button"
             className="attachment-preview-close"
@@ -1571,11 +1610,12 @@ export function TaskPreview({
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>
         </header>
+        )}
 
         <div className="task-preview-split">
           {showTodoSidebar ? <TodoSidebar todos={todos} /> : null}
           <div className="task-preview-main">
-            <div className="task-preview-chat">
+            <div ref={viewportRef} className="chat-viewport">
           <div
             className="attachment-preview-body task-preview-body"
             ref={scrollRef}
@@ -1631,7 +1671,10 @@ export function TaskPreview({
               ) : null}
             </div>
 
-            <div className="task-preview-composer">
+            <div
+              ref={composerRef}
+              className={pane ? "task-preview-composer chat-overlay-footer" : "task-preview-composer"}
+            >
           {deleted ? (
             <div className="attachment-preview-note task-preview-note">
               {t("task.agentDeleted")}
@@ -1682,8 +1725,25 @@ export function TaskPreview({
         </div>
         <CitationPanelHost />
       </div>
-    </div>
-    </CitationSourcesProvider>,
+  );
+
+  const tree = (
+    <CitationSourcesProvider sessionKey={`task-${taskId}`}>
+      {card}
+    </CitationSourcesProvider>
+  );
+
+  if (pane) return tree;
+
+  return createPortal(
+    <div
+      className="attachment-preview-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {tree}
+    </div>,
     dialogPortalTarget(),
   );
 }

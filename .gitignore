@@ -26,3 +26,5 @@ ios/Config/GoogleService-Info.plist
 ios/XgrassChat/Resources/GoogleService-Info.plist
 *.xcuserstate
 xcuserdata/
+__pycache__/
+*.pyc

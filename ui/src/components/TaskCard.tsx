@@ -5,13 +5,13 @@ import type { TaskCard as TaskCardModel } from "../types";
 import { useLocale } from "../lib/locale";
 import { taskRowTitle } from "../lib/taskTitle";
 import { taskStatusKey, isLiveTaskStatus } from "../lib/taskStatus";
+import { useTaskView } from "../lib/taskView";
 import { transport } from "../transport";
-import { TaskPreview } from "./TaskPreview";
 
 /**
  * One dispatched task, shaped like a plan file card. The compact row shows
- * only the task title and current status; the execution transcript opens in a
- * dedicated overlay instead of expanding nested tool rows in the main chat.
+ * only the task title and current status; opening swaps the chat pane to the
+ * worker instead of expanding nested tool rows in the main chat.
  *
  * A live task also offers `中断` before `打开`. The interrupt is confirmed in
  * the same overlay the MCP delete flow uses and then goes through the backend
@@ -19,12 +19,23 @@ import { TaskPreview } from "./TaskPreview";
  */
 export function TaskCard({ card }: { card: TaskCardModel }) {
   const { t } = useLocale();
-  const [open, setOpen] = useState(false);
+  const { openTask } = useTaskView();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const title = taskRowTitle(card.taskId, card.task, card.title);
   const live = isLiveTaskStatus(card.status);
+  const hint = {
+    task: card.task,
+    title: card.title,
+    status: card.status,
+    subAgentId: card.subAgentId,
+    subAgentName: card.subAgentName,
+    classId: card.classId,
+    className: card.className,
+    sessionId: card.sessionId,
+  };
+  const open = () => openTask(card.taskId, hint);
 
   const confirmInterrupt = async () => {
     if (busy) return;
@@ -52,7 +63,7 @@ export function TaskCard({ card }: { card: TaskCardModel }) {
           type="button"
           className="task-card-open"
           aria-label={title}
-          onClick={() => setOpen(true)}
+          onClick={open}
         >
           <span className="plan-file-icon" aria-hidden="true">
             <Bot size={20} strokeWidth={1.7} />
@@ -86,26 +97,11 @@ export function TaskCard({ card }: { card: TaskCardModel }) {
         <button
           type="button"
           className="plan-file-open"
-          onClick={() => setOpen(true)}
+          onClick={open}
         >
           {t("task.open")}
         </button>
       </div>
-      {open ? (
-        <TaskPreview
-          taskId={card.taskId}
-          hint={{
-            task: card.task,
-            status: card.status,
-            subAgentId: card.subAgentId,
-            subAgentName: card.subAgentName,
-            classId: card.classId,
-            className: card.className,
-            sessionId: card.sessionId,
-          }}
-          onClose={() => setOpen(false)}
-        />
-      ) : null}
       {confirming
         ? createPortal(
             <div

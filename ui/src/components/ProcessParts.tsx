@@ -1,4 +1,12 @@
-import { memo, useCallback, useState } from "react";
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import clsx from "clsx";
 import type {
   AssistantMetrics,
@@ -14,12 +22,9 @@ import {
   formatDuration,
   iconForTool,
   parseJsonResult,
-  resultPreview,
-  stripAnsi,
   toolPresentation,
 } from "../format";
 import { TimestampToggle } from "./TimestampToggle";
-import { firstLine, lastLine } from "../reasoning";
 import {
   editFilePreview,
   previewPatch,
@@ -41,6 +46,8 @@ import {
   liveHeadTitle,
   processCounts,
   runningKind,
+  runningPreview,
+  thinkingPreview,
   type ProcessKind,
 } from "../process-titles";
 import { DisclosureRow } from "./DisclosureRow";
@@ -69,66 +76,59 @@ const PROCESS_ICON: Record<ProcessKind, IconName> = {
   tools: "wrench",
 };
 
-/** The collapsed thinking preview: the live last line while running. */
-function thinkingPreview(step: ThinkingStep): string {
-  return (step.running ? lastLine(step.text) : firstLine(step.text))
-    .replaceAll("**", "")
-    .trim();
+const ProcessPreview = createContext({ source: "", text: "" });
+
+/** Only the two preview lines subscribe to animation frames, not the step list. */
+export function ProcessPreviewProvider({
+  steps,
+  live,
+  children,
+}: {
+  steps: Step[];
+  live: boolean;
+  children: ReactNode;
+}) {
+  const { t } = useLocale();
+  const { liveProcessDetail } = usePresentationPolicy();
+  const source = useMemo(
+    () => live ? runningPreview(steps, t, liveProcessDetail) : "",
+    [steps, live, t, liveProcessDetail],
+  );
+  const text = useDrainedText(source, live, { mode: "pace" });
+  return <ProcessPreview.Provider value={{ source, text }}>{children}</ProcessPreview.Provider>;
 }
 
-/**
- * The last line of whatever is running now: thinking text or tool output.
- * Falls back to the tool's args summary before any output has streamed.
- */
-function runningPreview(steps: Step[], t: Translator): string {
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    const step = steps[index];
-    if (step.kind === "inject" || !step.running) continue;
-    if (step.kind === "thinking") {
-      return lastLine(step.text).replaceAll("**", "").trim();
-    }
-    if (step.kind === "tool") {
-      const content = stripAnsi(step.content);
-      if (parseJsonResult(content) !== undefined) return resultPreview(content);
-      const output = lastLine(content).trim();
-      if (output !== "" && !/^[{}\[\]]$/.test(output)) return output;
-      const preview = resultPreview(content);
-      if (preview !== "") return preview;
-      return toolPresentation(step.name, step.args, true, step.content, t).summary;
-    }
-  }
-  return "";
+function PreviewLine({ summary }: { summary?: string }) {
+  const preview = useContext(ProcessPreview);
+  const header = summary === undefined;
+  const text = header || summary === preview.source ? preview.text : summary;
+  const ref = useTailFollow();
+  return (
+    <span ref={ref} className={header ? css.groupPreview : css.summary} aria-hidden={header}>
+      <span className={css.tailText}>{text}</span>
+    </span>
+  );
 }
 
-/**
- * One collapsed-row detail: separator dot plus a masked single-line summary.
- * `drain` spreads streaming deltas over frames and follows the newest text.
- */
 function RowSummary({
   children,
   streaming,
-  drain = false,
+  follow,
 }: {
   children: string;
   streaming?: boolean;
-  drain?: boolean;
+  follow?: boolean;
 }) {
-  const text = useDrainedText(children, Boolean(streaming) && drain);
-  const tail = useTailFollow<HTMLSpanElement>(drain ? text : "");
   return (
     <>
-      <span className={css.separator} data-shimmer-decoration aria-hidden="true" />
-      <span
-        className={css.summary}
-        data-streaming={streaming || undefined}
-        data-drain={drain || undefined}
-        data-overflow={tail.overflowing || undefined}
-        ref={drain ? tail.ref : undefined}
-      >
-        <span className={css.summaryText}>
-          <TextShimmer>{text}</TextShimmer>
+      <span className={css.separator} aria-hidden="true" />
+      {follow ? (
+        <PreviewLine summary={children} />
+      ) : (
+        <span className={css.summary} data-streaming={streaming || undefined}>
+          <span className={css.summaryText}>{children}</span>
         </span>
-      </span>
+      )}
     </>
   );
 }
@@ -145,9 +145,7 @@ const ThinkingRow = memo(
   }) {
     const { t } = useLocale();
     const policy = usePresentationPolicy();
-    // Drain the expanded body too: the row's `step.text` stays whole, only the
-    // Markdown source grows a frame at a time while the step is running.
-    const body = useDrainedText(step.text, step.running, { mode: "pace" });
+    const body = useDrainedText(step.text, open && step.running, { mode: "pace" });
     const { copied, onCopy } = useClipboardCopy(step.text);
     if (!step.text.trim() && !step.running) return null;
     const summary =
@@ -168,9 +166,7 @@ const ThinkingRow = memo(
         onToggle={() => onToggle(step.id)}
         collapsedContent={
           summary !== "" ? (
-            <RowSummary streaming drain>
-              {summary}
-            </RowSummary>
+            <RowSummary follow={step.running}>{summary}</RowSummary>
           ) : undefined
         }
       >
@@ -702,7 +698,6 @@ export function StepRows({ steps }: { steps: Step[] }) {
   );
 }
 
-/** The inner process-group header: composed title, no step count. */
 export function ProcessGroupHeader({
   steps,
   live,
@@ -715,14 +710,10 @@ export function ProcessGroupHeader({
   onToggle?: () => void;
 }) {
   const { t } = useLocale();
-  const policy = usePresentationPolicy();
   const activity = groupActivity(steps, live);
   const label = live ? liveHeadTitle(steps, t) : groupTitle(steps, t);
   const counts = processCounts(steps, t);
   const shimmer = live && runningKind(steps) === undefined;
-  const preview = live && policy.liveProcessDetail ? runningPreview(steps, t) : "";
-  const previewText = useDrainedText(preview, live && preview !== "");
-  const tail = useTailFollow<HTMLSpanElement>(previewText);
   return (
     <button
       type="button"
@@ -738,17 +729,8 @@ export function ProcessGroupHeader({
         {shimmer ? <TextShimmer active>{label}</TextShimmer> : label}
       </span>
       {counts ? <span className="process-counts">{counts}</span> : null}
-      {previewText ? (
-        <span
-          className={css.groupPreview}
-          data-overflow={tail.overflowing || undefined}
-          ref={tail.ref}
-          aria-hidden="true"
-        >
-          {previewText}
-        </span>
-      ) : null}
       {onToggle ? <Chevron className="process-group-chevron" /> : null}
+      {live ? <PreviewLine /> : null}
     </button>
   );
 }

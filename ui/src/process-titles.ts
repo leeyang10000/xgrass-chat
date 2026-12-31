@@ -4,9 +4,10 @@
  * the active translator; a group is titled by the kinds of work it contains,
  * not by a step count.
  */
-import { toolPresentation } from "./format.ts";
+import { parseJsonResult, resultPreview, stripAnsi, toolPresentation } from "./format.ts";
 import type { Translator } from "./locale/translate.ts";
-import type { ProcessCountBuckets, Step, ToolStep } from "./types";
+import { firstLine, lastLine } from "./reasoning.ts";
+import type { ProcessCountBuckets, Step, ThinkingStep, ToolStep } from "./types";
 
 export type ProcessKind =
   | "thinking"
@@ -242,6 +243,29 @@ export function liveHeadTitle(steps: Step[], t: Translator): string {
   });
   if (work.length === 0) return t(LIVE.thinking);
   return t("process.live.nextStep");
+}
+
+export function thinkingPreview(step: ThinkingStep): string {
+  return (step.running ? lastLine(step.text) : firstLine(step.text))
+    .replaceAll("**", "")
+    .trim();
+}
+
+export function runningPreview(steps: Step[], t: Translator, includeTools = true): string {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index];
+    if (step.kind === "inject" || !step.running) continue;
+    if (step.kind === "thinking") return thinkingPreview(step);
+    if (!includeTools) return "";
+    const content = stripAnsi(step.content);
+    if (parseJsonResult(content) !== undefined) return resultPreview(content);
+    const output = lastLine(content).trim();
+    if (output !== "" && !/^[{}\[\]]$/.test(output)) return output;
+    const preview = resultPreview(content);
+    if (preview !== "") return preview;
+    return toolPresentation(step.name, step.args, true, step.content, t).summary;
+  }
+  return "";
 }
 
 /** The icon-relevant activity for a live or settled header. */

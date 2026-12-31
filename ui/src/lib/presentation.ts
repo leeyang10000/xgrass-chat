@@ -66,7 +66,7 @@ export interface PresentationPolicy {
   readonly foldCompletedTurns: boolean;
   /** Collapsible group headers for all turns, historical turns only, or none. */
   readonly stepGrouping: "collapsed" | "history" | "none";
-  /** Show the running command, path, query, or reasoning detail in group titles. */
+  /** Include tool details in group titles in addition to live thinking. */
   readonly liveProcessDetail: boolean;
   /** Whether a settled reasoning row previews its first line beside the title. */
   readonly settledReasoningPreview: boolean;
