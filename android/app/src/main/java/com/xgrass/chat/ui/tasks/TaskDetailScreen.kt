@@ -62,6 +62,7 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.TaskPreviewPayload
 import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.CitationSheetRequest
 import com.xgrass.chat.domain.TimelineItemBounds
 import com.xgrass.chat.domain.lastTurnHidden
 import com.xgrass.chat.domain.lastTurnStartIndex
@@ -78,6 +79,7 @@ import com.xgrass.chat.ui.XType
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatTimeline
+import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.EmptyChatState
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.LoadingChatState
@@ -119,6 +121,11 @@ fun TaskDetailScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val state by controller.stateFlow.collectAsState()
+    var citationSheet by remember(taskId, session?.generation) { mutableStateOf<CitationSheetRequest?>(null) }
+    LaunchedEffect(state.entries, citationSheet) {
+        val active = citationSheet
+        if (active != null && state.entries.none { it.id == active.answerId }) citationSheet = null
+    }
     val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
     val codeState = remember(controller) { ChatCodeBlockState() }
     LaunchedEffect(defaultCollapsed, codeState) { codeState.defaultCollapsed = defaultCollapsed }
@@ -166,8 +173,16 @@ fun TaskDetailScreen(
                 container = container,
                 onOpenPreview = onOpenPreview,
                 onOpenTask = onOpenTask,
+                onOpenCitation = { citationSheet = it },
             )
         }
+    }
+    citationSheet?.let { request ->
+        CitationBottomSheet(
+            request = request,
+            onDismiss = { citationSheet = null },
+            loadKbPage = container.taskRepository::loadKbPage,
+        )
     }
 }
 
@@ -179,6 +194,7 @@ private fun TaskChatPane(
     container: AppContainer,
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenTask: (Int) -> Unit,
+    onOpenCitation: (CitationSheetRequest) -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -303,6 +319,7 @@ private fun TaskChatPane(
                             onOpenApp = { key -> container.appsController.openApp(key) },
                             onQuote = { },
                             onRevealProcess = { controller.revealProcess(it) },
+                            onOpenCitation = onOpenCitation,
                         )
                     }
                     if (showBackToBottom) {

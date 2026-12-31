@@ -145,7 +145,10 @@ struct ChatScreen: View {
                              onQuote: { chat.addQuote($0) },
                              onRetryHistory: { chat.retryHistory() },
                              onLoadOlder: { chat.loadOlder() },
-                             loadImage: { path in await chat.fetchAttachmentBytes(path: path) })
+                             loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
+                             loadKbPage: { docId, pageNo in
+                                 try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
+                             })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }
             if let notice = chat.state.notice {

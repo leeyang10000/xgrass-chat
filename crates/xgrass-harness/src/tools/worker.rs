@@ -87,13 +87,18 @@ impl Tool for SummaryTool {
             .await
         {
             Ok(value) => {
+                let mut event = json!({ "title": title, "summary": summary, "files": files });
+                if let Some(citations) = value
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .filter(|citations| !citations.is_empty())
+                {
+                    event["citations"] = json!(citations);
+                }
                 let mut outcome = ToolOutcome::success(
                     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
                 )
-                .with_log_event(
-                    "subagent/summary",
-                    json!({ "title": title, "summary": summary, "files": files }),
-                );
+                .with_log_event("subagent/summary", event);
                 outcome.conclude_turn = true;
                 outcome
             }

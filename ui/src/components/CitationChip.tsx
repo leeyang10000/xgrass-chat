@@ -12,10 +12,13 @@ import {
   citationHost,
   citationLabel,
   citationTitle,
-  groupCitationsByHost,
 } from "../citations";
 import { copyText } from "../clipboard";
 import { useLocale } from "../lib/locale";
+import {
+  citationFloatingTarget,
+  useEscapeLayer,
+} from "../lib/useDialogChrome";
 import { transport } from "../transport";
 import type { Citation } from "../types";
 import { KbPageModal } from "./KbPageModal";
@@ -23,78 +26,81 @@ import css from "./CitationChip.module.css";
 
 const PANEL_GAP = 6;
 const VIEWPORT_PAD = 8;
+const PANEL_WIDTH = 340;
 
-/** Host that shares a stacking context with the composer, so z-index: 2
- *  actually sits under the input. `document.body` would paint above it. */
-function panelHost(): HTMLElement {
-  return document.querySelector(".app") ?? document.body;
+/** Place the preview above and centered on its badge, flipping below when needed. */
+export function placePanel(
+  chip: HTMLElement,
+  size: { width: number; height: number },
+) {
+  const box = chip.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const maxWidth = Math.max(240, vw - VIEWPORT_PAD * 2);
+  const width =
+    size.width > 0 ? Math.min(size.width, maxWidth) : Math.min(PANEL_WIDTH, maxWidth);
+  const height = size.height > 0 ? size.height : 180;
+  const topbar = document.querySelector<HTMLElement>(".topbar");
+  const topbarBox = topbar?.getBoundingClientRect();
+  const topPad =
+    topbarBox && topbarBox.height > 0 && topbarBox.bottom < vh / 2
+      ? topbarBox.bottom + 4
+      : VIEWPORT_PAD;
+  const left = Math.min(
+    Math.max(VIEWPORT_PAD, box.left + box.width / 2 - width / 2),
+    Math.max(VIEWPORT_PAD, vw - width - VIEWPORT_PAD),
+  );
+  const above = box.top - PANEL_GAP - height;
+  const below = box.bottom + PANEL_GAP;
+  const composer = document.querySelector<HTMLElement>(".composer-wrap");
+  const composerTop = composer?.getBoundingClientRect().top;
+  const bottomLimit =
+    composerTop !== undefined && composerTop > 0 && composerTop < vh
+      ? Math.min(vh - VIEWPORT_PAD, composerTop - PANEL_GAP)
+      : vh - VIEWPORT_PAD;
+  const fitsAbove = above >= topPad;
+  const fitsBelow = below + height <= bottomLimit;
+  let top: number;
+  if (fitsAbove) top = above;
+  else if (fitsBelow) top = below;
+  else {
+    const spaceAbove = box.top - PANEL_GAP - topPad;
+    const spaceBelow = bottomLimit - box.bottom - PANEL_GAP;
+    top = spaceAbove >= spaceBelow ? above : below;
+  }
+  top = Math.max(topPad, Math.min(top, Math.max(topPad, vh - height - VIEWPORT_PAD)));
+  return { top, left, width };
 }
 
-function Favicon({ citation, className }: { citation: Citation; className: string }) {
-  const domain = citationHost(citation);
-  const [failed, setFailed] = useState(false);
-  if (citation.kind === "kb") {
-    return (
-      <span className={`${className} ${css.faviconFallback}`} aria-hidden="true">
-        <FileText size={12} strokeWidth={1.75} />
-      </span>
-    );
-  }
-  if (!domain || failed) {
-    // Keep the logo slot: a missing or blocked favicon gets a globe instead of
-    // collapsing the chip.
-    return (
-      <span className={`${className} ${css.faviconFallback}`} aria-hidden="true">
-        <Globe size={12} strokeWidth={1.75} />
-      </span>
-    );
-  }
+/** A badge that scrolled fully out of view (or collapsed to zero) needs no preview. */
+function anchorInViewport(anchor: HTMLElement) {
+  const box = anchor.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) return false;
   return (
-    <img
-      src={`https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(domain)}`}
-      alt=""
-      className={className}
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-    />
+    box.bottom > 0 &&
+    box.top < window.innerHeight &&
+    box.right > 0 &&
+    box.left < window.innerWidth
   );
 }
 
-/** 56px page image, or a document-cover tile for knowledge-base pages. */
-function Thumbnail({ citation }: { citation: Citation }) {
-  const image = (citation.image || "").trim();
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [image]);
+function SourceIcon({ citation, size = 13 }: { citation: Citation; size?: number }) {
   if (citation.kind === "kb") {
-    return (
-      <span className={`${css.thumb} ${css.thumbPlaceholder}`} aria-hidden="true">
-        <FileText size={22} strokeWidth={1.5} />
-      </span>
-    );
+    return <FileText size={size} strokeWidth={1.75} aria-hidden="true" />;
   }
-  if (!image || failed) return null;
-  return (
-    <img
-      src={image}
-      alt=""
-      className={css.thumb}
-      loading="lazy"
-      referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
-    />
-  );
+  return <Globe size={size} strokeWidth={1.75} aria-hidden="true" />;
 }
 
-function CitationCard({
+/** One source card used by the badge preview and the full results panel. */
+export function CitationCard({
   citation,
+  number,
   onPicked,
   onOpenKb,
 }: {
   citation: Citation;
-  onPicked: () => void;
+  number?: number;
+  onPicked?: () => void;
   onOpenKb: (citation: Citation) => void;
 }) {
   const { t } = useLocale();
@@ -104,57 +110,66 @@ function CitationCard({
     : (citation.siteName || "").trim() || citationHost(citation);
   const title = citationTitle(citation);
   const rawTitle = (citation.title || "").trim();
-  const showTitle = Boolean(title) && title !== site && (isKb || Boolean(rawTitle));
+  const showTitle =
+    Boolean(title) &&
+    title !== site &&
+    (isKb ? Boolean(citation.titlePath?.length) || Boolean(rawTitle) : Boolean(rawTitle));
   const snippet = (citation.snippet || "").trim();
+  const published = (citation.published || "").trim();
+  const section = (citation.titlePath ?? []).join(" / ").trim();
+  const pageNo = citation.pageNo;
+  const siteLabel = site || citationLabel(citation);
   const [menuOpen, setMenuOpen] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
+  const kebabRef = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback((restoreFocus = false) => {
+    setMenuOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => kebabRef.current?.focus());
+    }
+  }, []);
+
+  useEscapeLayer(menuOpen, () => closeMenu(true));
 
   useEffect(() => {
     if (!menuOpen) return;
     const onPointer = (event: MouseEvent) => {
       if (!cardRef.current?.contains(event.target as Node)) setMenuOpen(false);
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
-    };
     document.addEventListener("mousedown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onPointer);
   }, [menuOpen]);
 
   const open = () => {
-    onPicked();
+    onPicked?.();
     if (isKb) {
-      if (citation.docId && citation.pageNo) onOpenKb(citation);
+      if (citation.docId && pageNo) onOpenKb(citation);
       return;
     }
     if (citation.url) void transport.openUrl(citation.url).catch(() => {});
   };
 
   const openReader = () => {
-    setMenuOpen(false);
-    onPicked();
+    closeMenu();
+    onPicked?.();
     onOpenKb(citation);
   };
 
   const openBrowser = () => {
-    setMenuOpen(false);
-    onPicked();
+    closeMenu();
+    onPicked?.();
     if (citation.url) void transport.openUrl(citation.url).catch(() => {});
   };
 
   const copy = (value: string) => {
-    setMenuOpen(false);
+    closeMenu();
     if (value) void copyText(value);
   };
 
-  const canOpenReader = Boolean(citation.docId && citation.pageNo);
+  const canOpenReader = Boolean(citation.docId && pageNo);
 
   return (
-    <div ref={cardRef} className={css.card}>
+    <div ref={cardRef} className={css.card} data-citation-card="">
       <button
         type="button"
         className={css.cardMain}
@@ -164,19 +179,41 @@ function CitationCard({
           open();
         }}
       >
-        <span className={css.cardHeader}>
-          <Favicon citation={citation} className={css.cardFavicon} />
-          <span className={css.cardSite}>{site || citationLabel(citation)}</span>
-        </span>
-        <span className={css.cardBody}>
-          <span className={css.cardText}>
-            {showTitle ? <span className={css.rowTitle}>{title}</span> : null}
-            {snippet ? <span className={css.rowSnippet}>{snippet}</span> : null}
+        {number !== undefined ? <span className={css.cardNumber}>{number}</span> : null}
+        <span className={css.cardContent}>
+          <span className={css.cardHeader}>
+            <span className={css.cardIcon} aria-hidden="true">
+              <SourceIcon citation={citation} />
+            </span>
+            {siteLabel ? <span className={css.cardSite}>{siteLabel}</span> : null}
+            {!isKb && published ? (
+              <>
+                {siteLabel ? (
+                  <span className={css.metaDot} aria-hidden="true">
+                    ·
+                  </span>
+                ) : null}
+                <span className={css.cardDate}>{published}</span>
+              </>
+            ) : null}
           </span>
-          <Thumbnail citation={citation} />
+          {isKb ? (
+            pageNo || section ? (
+              <span className={css.kbMeta}>
+                {pageNo ? (
+                  <span className={css.pageTag}>{t("citation.page", { n: pageNo })}</span>
+                ) : null}
+                {section ? <span className={css.cardSection}>{section}</span> : null}
+              </span>
+            ) : null
+          ) : showTitle ? (
+            <span className={css.rowTitle}>{title}</span>
+          ) : null}
+          {snippet ? <span className={css.rowSnippet}>{snippet}</span> : null}
         </span>
       </button>
       <button
+        ref={kebabRef}
         type="button"
         className={css.kebab}
         aria-label={t("citation.more")}
@@ -245,214 +282,7 @@ function CitationCard({
   );
 }
 
-/** Place the measured panel below the chip when it fits, otherwise above. */
-function placePanel(chip: HTMLElement, size: { width: number; height: number }) {
-  const box = chip.getBoundingClientRect();
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const width = size.width > 0 ? size.width : Math.min(360, Math.max(280, vw - 24));
-  const height = size.height;
-  const left = Math.min(
-    Math.max(VIEWPORT_PAD, box.left),
-    Math.max(VIEWPORT_PAD, vw - width - VIEWPORT_PAD),
-  );
-  const below = box.bottom + PANEL_GAP;
-  const above = box.top - PANEL_GAP - height;
-  const fitsBelow = below + height <= vh - VIEWPORT_PAD;
-  const fitsAbove = above >= VIEWPORT_PAD;
-  const top = fitsBelow || !fitsAbove ? below : above;
-  return {
-    top: Math.max(
-      VIEWPORT_PAD,
-      Math.min(top, Math.max(VIEWPORT_PAD, vh - height - VIEWPORT_PAD)),
-    ),
-    left,
-  };
-}
-
-/** A chip that scrolled fully out of view (or collapsed to zero) needs no panel. */
-function chipInViewport(chip: HTMLElement) {
-  const box = chip.getBoundingClientRect();
-  if (box.width === 0 && box.height === 0) return false;
-  return (
-    box.bottom > 0 &&
-    box.top < window.innerHeight &&
-    box.right > 0 &&
-    box.left < window.innerWidth
-  );
-}
-
-function CitationChipEntries({ entries }: { entries: Citation[] }) {
-  const [open, setOpen] = useState(false);
-  const [reader, setReader] = useState<Citation | null>(null);
-  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const chipRef = useRef<HTMLSpanElement>(null);
-  const panelRef = useRef<HTMLSpanElement>(null);
-  const [panel, setPanel] = useState<{ top: number; left: number } | null>(null);
-
-  const reposition = useCallback(() => {
-    const chip = chipRef.current;
-    if (!chip) return;
-    if (!chipInViewport(chip)) {
-      setOpen(false);
-      return;
-    }
-    const rect = panelRef.current?.getBoundingClientRect();
-    const next = placePanel(chip, {
-      width: rect?.width ?? 0,
-      height: rect?.height ?? 0,
-    });
-    setPanel((previous) =>
-      previous &&
-      Math.abs(previous.top - next.top) < 0.5 &&
-      Math.abs(previous.left - next.left) < 0.5
-        ? previous
-        : next,
-    );
-  }, []);
-
-  const show = useCallback(() => {
-    if (hideTimer.current) window.clearTimeout(hideTimer.current);
-    reposition();
-    setOpen(true);
-  }, [reposition]);
-
-  const hide = () => {
-    if (hideTimer.current) window.clearTimeout(hideTimer.current);
-    hideTimer.current = setTimeout(() => {
-      // Keep the panel while a kebab menu is open so choosing an action
-      // is not a race with the hover delay.
-      if (panelRef.current?.querySelector('[aria-expanded="true"]')) return;
-      setOpen(false);
-    }, 160);
-  };
-
-  // While open, follow scrolling, resizing and size changes.
-  useEffect(() => {
-    if (!open) return;
-    reposition();
-    const observer =
-      typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(() => {
-            reposition();
-          });
-    if (observer) {
-      if (chipRef.current) observer.observe(chipRef.current);
-      if (panelRef.current) observer.observe(panelRef.current);
-    }
-    const onScroll = () => {
-      reposition();
-    };
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onScroll);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onScroll);
-    };
-  }, [open, reposition]);
-
-  useEffect(
-    () => () => {
-      if (hideTimer.current) window.clearTimeout(hideTimer.current);
-    },
-    [],
-  );
-
-  // A click outside the chip and its panel, or Escape, closes it.
-  useEffect(() => {
-    if (!open) return;
-    const onPointer = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (
-        (target && chipRef.current?.contains(target)) ||
-        (target && panelRef.current?.contains(target))
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onPointer);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onPointer);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  if (entries.length === 0) return null;
-  const groups = groupCitationsByHost(entries);
-  const first = groups[0]?.[0];
-  if (!first) return null;
-  const label = citationLabel(first);
-  const extra = groups.length - 1;
-
-  return (
-    <>
-      <span
-        ref={chipRef}
-        className={css.chipWrap}
-        onMouseEnter={show}
-        onMouseLeave={hide}
-      >
-        <button
-          type="button"
-          className={css.chip}
-          aria-label={groups.map((group) => citationLabel(group[0])).join(", ")}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            show();
-          }}
-        >
-          <Favicon citation={first} className={css.favicon} />
-          <span className={css.label}>{label}</span>
-          {extra > 0 ? <span className={css.extra}>+{extra}</span> : null}
-        </button>
-      </span>
-      {open && panel
-        ? createPortal(
-            <span
-              ref={panelRef}
-              className={css.panel}
-              style={{ top: panel.top, left: panel.left }}
-              onMouseEnter={show}
-              onMouseLeave={hide}
-            >
-              <span className={css.list}>
-                {entries.map((citation) => (
-                  <CitationCard
-                    key={`${citation.kind}-${citation.index}`}
-                    citation={citation}
-                    onPicked={() => setOpen(false)}
-                    onOpenKb={setReader}
-                  />
-                ))}
-              </span>
-            </span>,
-            panelHost(),
-          )
-        : null}
-      {reader?.docId && reader.pageNo ? (
-        <KbPageModal
-          docId={reader.docId}
-          page={reader.pageNo}
-          snippet={reader.snippet}
-          onClose={() => setReader(null)}
-        />
-      ) : null}
-    </>
-  );
-}
-
-/**
- * Sentence-end source chip: the first site plus `+N`; hover or click lists
- * every source as a source card with title, snippet and thumbnail.
- */
+/** One badge group: every number is its own native button and preview. */
 export function CitationChip({
   indices,
   citations,
@@ -460,9 +290,319 @@ export function CitationChip({
   indices: number[];
   citations: readonly Citation[];
 }) {
-  const entries = indices
+  const { t } = useLocale();
+  const entries = [...new Set(indices)]
     .map((index) => citations.find((citation) => citation.index === index))
     .filter((citation): citation is Citation => Boolean(citation))
     .sort((left, right) => left.index - right.index);
-  return <CitationChipEntries entries={entries} />;
+  const [active, setActive] = useState<{ number: number; pinned: boolean } | null>(
+    null,
+  );
+  const [panel, setPanel] = useState<{ top: number; left: number; width: number } | null>(
+    null,
+  );
+  const [reader, setReader] = useState<Citation | null>(null);
+  const chipRef = useRef<HTMLSpanElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const buttonRefs = useRef(new Map<number, HTMLButtonElement>());
+  const hideTimer = useRef<number | undefined>(undefined);
+  const suppressFocus = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  const anchorFor = useCallback((number: number) => {
+    return buttonRefs.current.get(number) ?? null;
+  }, []);
+
+  const reposition = useCallback(() => {
+    const current = activeRef.current;
+    if (!current) return;
+    const anchor = anchorFor(current.number);
+    if (!anchor) {
+      setActive(null);
+      return;
+    }
+    if (!anchorInViewport(anchor)) {
+      setActive(null);
+      setPanel(null);
+      return;
+    }
+    const rect = panelRef.current?.getBoundingClientRect();
+    const next = placePanel(anchor, {
+      width: rect?.width ?? 0,
+      height: rect?.height ?? 0,
+    });
+    setPanel((previous) =>
+      previous &&
+      Math.abs(previous.top - next.top) < 0.5 &&
+      Math.abs(previous.left - next.left) < 0.5 &&
+      Math.abs(previous.width - next.width) < 0.5
+        ? previous
+        : next,
+    );
+  }, [anchorFor]);
+
+  const clearHideTimer = () => {
+    if (hideTimer.current !== undefined) {
+      window.clearTimeout(hideTimer.current);
+      hideTimer.current = undefined;
+    }
+  };
+
+  const restoreFocus = useCallback((number: number) => {
+    suppressFocus.current = true;
+    anchorFor(number)?.focus({ preventScroll: true });
+    window.requestAnimationFrame(() => {
+      suppressFocus.current = false;
+    });
+  }, [anchorFor]);
+
+  const closePreview = useCallback((restore = false) => {
+    clearHideTimer();
+    const current = activeRef.current;
+    const focused =
+      document.activeElement instanceof Node &&
+      (Boolean(chipRef.current?.contains(document.activeElement)) ||
+        Boolean(panelRef.current?.contains(document.activeElement)));
+    setActive(null);
+    setPanel(null);
+    if (restore && current && focused) restoreFocus(current.number);
+  }, [restoreFocus]);
+
+  const showHover = (number: number) => {
+    if (activeRef.current?.pinned) return;
+    clearHideTimer();
+    setActive((previous) =>
+      previous?.number === number && !previous.pinned
+        ? previous
+        : { number, pinned: false },
+    );
+  };
+
+  const focusBadge = (number: number) => {
+    if (suppressFocus.current) return;
+    if (activeRef.current?.pinned) return;
+    clearHideTimer();
+    setActive((previous) =>
+      previous?.number === number && !previous.pinned
+        ? previous
+        : { number, pinned: false },
+    );
+  };
+
+  const togglePinned = (number: number) => {
+    clearHideTimer();
+    if (activeRef.current?.number === number && activeRef.current.pinned) {
+      closePreview(true);
+      return;
+    }
+    setActive({ number, pinned: true });
+  };
+
+  const hideSoon = () => {
+    if (activeRef.current?.pinned) return;
+    clearHideTimer();
+    hideTimer.current = window.setTimeout(() => {
+      if (!activeRef.current?.pinned) {
+        setActive(null);
+        setPanel(null);
+      }
+    }, 160);
+  };
+
+  // While open, follow scrolling, resizing, and panel size changes.
+  const panelReady = panel !== null;
+  useEffect(() => {
+    if (!active) return;
+    const number = active.number;
+    reposition();
+    const observer =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(() => reposition());
+    if (observer) {
+      const anchor = anchorFor(number);
+      if (anchor) observer.observe(anchor);
+      if (panelRef.current) observer.observe(panelRef.current);
+    }
+    const onScroll = () => reposition();
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [active, anchorFor, reposition, panelReady]);
+
+  useEffect(() => {
+    if (active && !entries.some((entry) => entry.index === active.number)) {
+      setActive(null);
+      setPanel(null);
+    }
+  }, [active, entries]);
+
+  useEffect(
+    () => () => {
+      clearHideTimer();
+    },
+    [],
+  );
+
+  useEscapeLayer(Boolean(active), () => closePreview(true));
+
+  // Clicking outside the badge group and its preview closes it.
+  useEffect(() => {
+    if (!active) return;
+    const onPointer = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (chipRef.current?.contains(target)) return;
+      if (panelRef.current?.contains(target)) return;
+      closePreview(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    return () => document.removeEventListener("mousedown", onPointer);
+  }, [active, closePreview]);
+
+  if (entries.length === 0) return null;
+  const activeCitation = active
+    ? entries.find((entry) => entry.index === active.number) ?? null
+    : null;
+
+  const onPanelKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Tab" || !panelRef.current || !active) return;
+    const items = Array.from(
+      panelRef.current.querySelectorAll<HTMLElement>(
+        'button, input, select, textarea, a[href], [tabindex], [contenteditable="true"]',
+      ),
+    ).filter((el) => el.tabIndex >= 0 && !el.matches(":disabled") && el.getClientRects().length);
+    if (items.length === 0) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      anchorFor(active.number)?.focus({ preventScroll: true });
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const focusFirstInPanel = (number: number) => {
+    window.requestAnimationFrame(() => {
+      const first = panelRef.current?.querySelector<HTMLElement>(
+        'button:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])',
+      );
+      first?.focus({ preventScroll: true });
+    });
+  };
+
+  return (
+    <>
+      <span
+        ref={chipRef}
+        className={css.chipGroup}
+        data-citation-badge=""
+        onMouseEnter={() => {
+          // Keep the preview open while moving into the panel.
+        }}
+      >
+        {entries.map((citation) => {
+          const number = citation.index;
+          const title = citationTitle(citation) || citationLabel(citation);
+          const isActive = active?.number === number;
+          return (
+            <button
+              key={number}
+              ref={(node) => {
+                if (node) buttonRefs.current.set(number, node);
+                else buttonRefs.current.delete(number);
+              }}
+              type="button"
+              className={css.badge}
+              data-active={isActive || undefined}
+              data-citation-number={number}
+              aria-label={t("citation.badgeLabel", {
+                n: number,
+                title: title || t("citation.untitled"),
+              })}
+              aria-haspopup="dialog"
+              aria-expanded={isActive}
+              aria-controls={isActive ? `citation-preview-${number}` : undefined}
+              onPointerEnter={(event) => {
+                if (event.pointerType === "mouse") showHover(number);
+              }}
+              onPointerLeave={(event) => {
+                if (event.pointerType === "mouse") hideSoon();
+              }}
+              onFocus={() => focusBadge(number)}
+              onBlur={(event) => {
+                const next = event.relatedTarget as Node | null;
+                if (next && (chipRef.current?.contains(next) || panelRef.current?.contains(next))) {
+                  return;
+                }
+                if (!activeRef.current?.pinned) hideSoon();
+              }}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                togglePinned(number);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Tab" && !event.shiftKey && active && active.number === number) {
+                  if (panelRef.current) {
+                    event.preventDefault();
+                    focusFirstInPanel(number);
+                  }
+                }
+              }}
+            >
+              {number}
+            </button>
+          );
+        })}
+      </span>
+      {active && panel && activeCitation
+        ? createPortal(
+            <div
+              ref={panelRef}
+              id={`citation-preview-${active.number}`}
+              className={css.panel}
+              role="dialog"
+              aria-label={t("citation.previewTitle", {
+                n: active.number,
+                title: citationTitle(activeCitation) || citationLabel(activeCitation),
+              })}
+              data-pinned={active.pinned || undefined}
+              style={{ top: panel.top, left: panel.left, width: panel.width }}
+              onMouseEnter={clearHideTimer}
+              onMouseLeave={hideSoon}
+              onFocus={clearHideTimer}
+              onKeyDown={onPanelKeyDown}
+            >
+              <CitationCard
+                citation={activeCitation}
+                number={active.number}
+                onPicked={() => closePreview(false)}
+                onOpenKb={setReader}
+              />
+            </div>,
+            citationFloatingTarget(),
+          )
+        : null}
+      {reader?.docId && reader.pageNo ? (
+        <KbPageModal
+          docId={reader.docId}
+          pageNo={reader.pageNo}
+          snippet={reader.snippet}
+          onClose={() => {
+            const number = reader.index;
+            setReader(null);
+            window.requestAnimationFrame(() => restoreFocus(number));
+          }}
+        />
+      ) : null}
+    </>
+  );
 }

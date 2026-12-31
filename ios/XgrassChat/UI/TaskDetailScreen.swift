@@ -76,7 +76,10 @@ struct TaskDetailScreen: View {
                     loadingProcess: state.loadingProcess,
                     processErrors: state.processErrors,
                     onRevealProcess: { controller.revealProcess($0) },
-                    onRetryProcess: { assistant, seq in controller.retryProcess(assistant, seq: seq) }
+                    onRetryProcess: { assistant, seq in controller.retryProcess(assistant, seq: seq) },
+                    loadKbPage: { docId, pageNo in
+                        try await controller.loadKbPage(docId: docId, pageNo: pageNo)
+                    }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }

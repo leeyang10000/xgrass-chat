@@ -19,13 +19,21 @@ class MarkdownTaskMentionPlugin(
     private val textColor: Int,
     private val backgroundColor: Int,
     private val onOpenTask: (Int) -> Unit,
+    private val citationTextColor: Int = textColor,
+    private val citationBackgroundColor: Int = backgroundColor,
+    private val onOpenCitation: (Int) -> Unit = {},
 ) : AbstractMarkwonPlugin() {
 
     override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
         val fallback = LinkResolverDef()
         builder.linkResolver { view, link ->
             val id = taskIdFromHref(link)
-            if (id != null) onOpenTask(id) else fallback.resolve(view, link)
+            val cite = citationNumberFromHref(link)
+            when {
+                id != null -> onOpenTask(id)
+                cite != null -> onOpenCitation(cite)
+                else -> fallback.resolve(view, link)
+            }
         }
     }
 
@@ -34,10 +42,21 @@ class MarkdownTaskMentionPlugin(
         builder.setFactory(Link::class.java) { configuration, props ->
             val href = CoreProps.LINK_DESTINATION.get(props).orEmpty()
             val id = taskIdFromHref(href)
-            if (id != null) TaskMentionClickSpan(id, textColor, backgroundColor, onOpenTask)
-            else origin?.getSpans(configuration, props)
+            val cite = citationNumberFromHref(href)
+            when {
+                id != null -> TaskMentionClickSpan(id, textColor, backgroundColor, onOpenTask)
+                cite != null -> CitationBadgeSpan(cite, citationTextColor, citationBackgroundColor, onOpenCitation)
+                else -> origin?.getSpans(configuration, props)
+            }
         }
     }
+}
+
+const val CITATION_HREF_PREFIX = "xgrass-cite:"
+
+private fun citationNumberFromHref(href: String): Int? {
+    if (!href.startsWith(CITATION_HREF_PREFIX)) return null
+    return href.removePrefix(CITATION_HREF_PREFIX).substringBefore('/').toIntOrNull()?.takeIf { it > 0 }
 }
 
 private fun taskIdFromHref(href: String): Int? {
@@ -60,5 +79,24 @@ private class TaskMentionClickSpan(
         ds.bgColor = backgroundColor
         ds.isFakeBoldText = true
         ds.isUnderlineText = false
+    }
+}
+
+private class CitationBadgeSpan(
+    private val number: Int,
+    private val textColor: Int,
+    private val backgroundColor: Int,
+    private val onOpenCitation: (Int) -> Unit,
+) : ClickableSpan() {
+    override fun onClick(widget: View) {
+        onOpenCitation(number)
+    }
+
+    override fun updateDrawState(ds: TextPaint) {
+        ds.color = textColor
+        ds.bgColor = backgroundColor
+        ds.isFakeBoldText = false
+        ds.isUnderlineText = false
+        if (ds.textSize > 0f) ds.textSize *= 0.86f
     }
 }

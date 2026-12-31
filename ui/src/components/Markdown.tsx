@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { MarkdownText, type MarkdownLabels } from "../markdown/MarkdownText";
 import { useLocale } from "../lib/locale";
 import type { Citation } from "../types";
+import type { CitationResolver } from "../markdown/list-citations";
 import type { TaskMentionRef } from "../lib/taskMentions";
 import { FilePreview } from "./FilePreview";
 import { ImageLightbox } from "./ImageLightbox";
@@ -16,6 +17,7 @@ export const Markdown = memo(function Markdown({
   variant = "default",
   streaming = false,
   citations,
+  citationResolver,
   tasks,
   textInteractionSource = false,
 }: {
@@ -23,6 +25,7 @@ export const Markdown = memo(function Markdown({
   variant?: "default" | "compact";
   streaming?: boolean;
   citations?: readonly Citation[];
+  citationResolver?: CitationResolver;
   tasks?: readonly TaskMentionRef[];
   textInteractionSource?: boolean;
 }) {
@@ -61,6 +64,7 @@ export const Markdown = memo(function Markdown({
         streaming={streaming}
         variant={variant === "compact" ? "compact" : "body"}
         citations={citations}
+        citationResolver={citationResolver}
         tasks={tasks}
         onImageClick={openImage}
         onCodePreview={openCodePreview}

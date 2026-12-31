@@ -90,3 +90,56 @@ export function useDialogChrome(active: boolean) {
 export function dialogPortalTarget(): Element {
   return document.querySelector(".app") ?? document.body;
 }
+
+type EscapeLayer = { id: symbol; onEscape: () => void };
+const escapeLayers: EscapeLayer[] = [];
+let escapeListenerInstalled = false;
+
+function handleEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.isComposing) return;
+  const top = escapeLayers[escapeLayers.length - 1];
+  if (!top) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  top.onEscape();
+}
+
+/**
+ * Register one dismissible layer in the window-capture Escape stack. Only the
+ * topmost layer handles each Escape, so readers close before their preview,
+ * previews before panels, and panels before the task dialog.
+ */
+export function pushEscapeLayer(onEscape: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  if (!escapeListenerInstalled) {
+    window.addEventListener("keydown", handleEscape, true);
+    escapeListenerInstalled = true;
+  }
+  const layer: EscapeLayer = { id: Symbol("escape-layer"), onEscape };
+  escapeLayers.push(layer);
+  return () => {
+    const index = escapeLayers.findIndex((item) => item.id === layer.id);
+    if (index !== -1) escapeLayers.splice(index, 1);
+  };
+}
+
+/** Hook wrapper around {@link pushEscapeLayer}; `active` gates registration. */
+export function useEscapeLayer(active: boolean, onEscape: () => void) {
+  const callback = useRef(onEscape);
+  callback.current = onEscape;
+  useEffect(() => {
+    if (!active) return;
+    return pushEscapeLayer(() => callback.current());
+  }, [active]);
+}
+
+/** Stacking host for citation hover-card portals above task dialogs. */
+export function citationFloatingTarget(): HTMLElement {
+  const existing = document.getElementById("citation-floating-layer");
+  if (existing) return existing;
+  const layer = document.createElement("div");
+  layer.id = "citation-floating-layer";
+  layer.className = "citation-floating-layer";
+  (document.querySelector(".app") ?? document.body).appendChild(layer);
+  return layer;
+}

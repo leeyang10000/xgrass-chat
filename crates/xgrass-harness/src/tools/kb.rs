@@ -259,7 +259,7 @@ impl Tool for SearchDocumentsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "search_documents",
-            "Search the knowledge base. Default mode keyword runs SQLite FTS over page text with HowNet/WordNet synonym expansion and returns matching documents with {page, snippet}. Each match carries an `index`; put one merged citation marker at the end of each paragraph, e.g. `...down 3.6%. [1,3]` or `[down 3.6%.](cite:1,3)`. Use metadata mode when the user filters or aggregates typed fields (year, company, form type); call get_metadata_schema first to see declared fields. group_by aggregates with $count, $sum, and $avg.",
+            "Search the knowledge base. Default mode keyword runs SQLite FTS over page text with HowNet/WordNet synonym expansion and returns matching documents with {page, snippet}. Each match carries an `index`. When a list item uses a match, put one merged citation marker after its final punctuation, e.g. `- **Fact**: ... . [1,3]`. Cite only items that use the source, not items without one. Use metadata mode when the user filters or aggregates typed fields (year, company, form type); call get_metadata_schema first to see declared fields. group_by aggregates with $count, $sum, and $avg.",
             json!({
                 "type": "object",
                 "properties": {
@@ -419,7 +419,7 @@ impl Tool for GetPageContentTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "get_page_content",
-            "Extract page text from an indexed document. Use tight, targeted page ranges, never the whole document at once. For large documents call get_document_structure first to locate sections. Each returned page carries an `index`; put one merged citation marker at the end of each paragraph, e.g. `...down 3.6%. [1,3]` or `[down 3.6%.](cite:1,3)`.",
+            "Extract page text from an indexed document. Use tight, targeted page ranges, never the whole document at once. For large documents call get_document_structure first to locate sections. Each returned page carries an `index`; when an answer item uses a page, put one merged citation marker after its final punctuation, e.g. `- **Fact**: ... . [1,3]`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -647,8 +647,10 @@ mod tests {
         assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 2);
         assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["kind"], "kb");
         let description = search.schema().description;
-        assert!(description.contains("one merged citation marker at the end of each paragraph"));
-        assert!(description.contains("`[down 3.6%.](cite:1,3)`"));
+        assert!(description.contains("one merged citation marker after its final punctuation"));
+        assert!(description.contains("Cite only items that use the source"));
+        assert!(description.contains("`- **Fact**: ... . [1,3]`"));
+        assert!(!description.contains("each paragraph"));
 
         let page = GetPageContentTool::new(backend);
         let outcome = page
@@ -659,8 +661,9 @@ mod tests {
             .await;
         assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 4);
         let description = page.schema().description;
-        assert!(description.contains("one merged citation marker at the end of each paragraph"));
-        assert!(description.contains("`...down 3.6%. [1,3]`"));
+        assert!(description.contains("one merged citation marker after its final punctuation"));
+        assert!(description.contains("`- **Fact**: ... . [1,3]`"));
+        assert!(!description.contains("each paragraph"));
     }
 
     #[tokio::test]

@@ -1717,3 +1717,40 @@ test("an older page prepends in order without colliding ids", () => {
   const ids = combined.map((entry) => entry.id);
   assert.equal(new Set(ids).size, ids.length);
 });
+
+test("worker summary snapshots keep their own citations across resumed rounds", () => {
+  const { entries } = historyToEntries(
+    payload([
+      { role: "user", text: "first", timestamp: 1 },
+      assistant({
+        text: "round one",
+        timestamp: 2,
+        workerSummary: {
+          title: "Round 1",
+          summary: "First [1].",
+          files: [],
+          citations: [{ index: 1, kind: "web", url: "https://old.test/1" }],
+        },
+      }),
+      { role: "user", text: "continue", timestamp: 3 },
+      assistant({
+        text: "round two",
+        timestamp: 4,
+        workerSummary: {
+          title: "Round 2",
+          summary: "Second [1].",
+          files: [],
+          citations: [{ index: 1, kind: "kb", docId: "kb-1", pageNo: 2 }],
+        },
+      }),
+    ]),
+  );
+  const first = entries[1];
+  const second = entries[3];
+  assert.equal(first.kind, "assistant");
+  assert.equal(second.kind, "assistant");
+  if (first.kind !== "assistant" || second.kind !== "assistant") return;
+  assert.equal(first.workerSummary?.citations?.[0]?.url, "https://old.test/1");
+  assert.equal(second.workerSummary?.citations?.[0]?.url, undefined);
+  assert.equal(second.workerSummary?.citations?.[0]?.docId, "kb-1");
+});

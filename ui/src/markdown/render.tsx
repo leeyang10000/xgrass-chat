@@ -21,13 +21,13 @@ import { FenceCodeBlock, FenceMathBlock } from "./FenceBlocks";
 import { renderTexToReact } from "./katex";
 import type {} from "./math";
 import type { PositionedBlock } from "./incremental";
-import {
-  citationIndices,
-  citationNumberIndices,
-  splitCitationText,
-} from "../citations";
 import type { Citation } from "../types";
 import { CitationChip } from "../components/CitationChip";
+import {
+  isCitationUrl,
+  projectCitationBlocks,
+  type CitationResolver,
+} from "./list-citations";
 import { TaskMention } from "../components/TaskMention";
 import {
   splitTaskMentions,
@@ -131,8 +131,12 @@ export interface MarkdownRenderContext {
   readonly omitHtml: boolean;
   /** Inside an anchor's children: interactive mentions must not nest there. */
   readonly inLink?: boolean;
-  /** Web sources this turn can cite from `cite:n` links. */
+  /** Display-numbered sources this answer can cite. */
   readonly citations?: readonly Citation[];
+  /** Task-scoped resolver used to project citation markers into list badges. */
+  readonly citationResolver?: CitationResolver;
+  /** Citations per projected list item, populated by renderBlocks. */
+  readonly itemNumbers?: WeakMap<Md.ListItem, number[]>;
   /** Dispatched tasks this turn can highlight as `任务 #13 · name`. */
   readonly tasks?: readonly TaskMentionRef[];
   /** Reference targets visible to this pass. */
@@ -151,8 +155,20 @@ export function renderBlocks(
   blocks: readonly PositionedBlock[],
   context: MarkdownRenderContext,
 ): ReactNode[] {
-  return blocks
-    .map((block) => renderNode(block.node, block.key, context))
+  const projection = projectCitationBlocks(
+    blocks.map((block) => block.node),
+    context.citationResolver,
+    {
+      hasDefinition: (identifier) =>
+        context.targets.definitions.has(identifier),
+    },
+  );
+  const projectedContext: MarkdownRenderContext = {
+    ...context,
+    itemNumbers: projection.itemNumbers,
+  };
+  return projection.blocks
+    .map((node, index) => renderNode(node, blocks[index]?.key ?? index, projectedContext))
     .filter((element) => element !== null);
 }
 
@@ -352,6 +368,25 @@ function renderListItem(
       entries.unshift({ paragraph: [checkbox] });
     }
   }
+  const numbers = context.itemNumbers?.get(item);
+  const citations = context.citations ?? context.citationResolver?.citations;
+  if (numbers && numbers.length > 0 && citations && citations.length > 0) {
+    let lastParagraph: { paragraph: ReactNode[] } | undefined;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if ("paragraph" in entry) {
+        lastParagraph = entry;
+        break;
+      }
+    }
+    lastParagraph?.paragraph.push(
+      <CitationChip
+        key="citations"
+        indices={numbers}
+        citations={citations}
+      />,
+    );
+  }
   const parts: ReactNode[] = [];
   for (const [index, entry] of entries.entries()) {
     const isParagraph = "paragraph" in entry;
@@ -451,7 +486,7 @@ function renderInlineText(
   const taskParts =
     tasks && tasks.length > 0 ? splitTaskMentions(value, tasks) : null;
   if (!taskParts || (taskParts.length === 1 && taskParts[0].kind === "text")) {
-    return renderCitedText(value, key, context);
+    return value;
   }
   return (
     <Fragment key={key}>
@@ -459,32 +494,7 @@ function renderInlineText(
         part.kind === "task" ? (
           <TaskMention key={`task-${index}`} task={part.task} />
         ) : (
-          renderCitedText(part.value, `text-${index}`, context)
-        ),
-      )}
-    </Fragment>
-  );
-}
-
-function renderCitedText(
-  value: string,
-  key: Key,
-  context: MarkdownRenderContext,
-): ReactNode {
-  const citations = context.citations;
-  if (citations === undefined || citations.length === 0) return value;
-  const parts = splitCitationText(value, citations);
-  if (parts.length === 1 && parts[0].kind === "text") return value;
-  return (
-    <Fragment key={key}>
-      {parts.map((part, index) =>
-        part.kind === "text" ? (
           <Fragment key={`text-${index}`}>{part.value}</Fragment>
-        ) : (
-          <Fragment key={`cite-${index}`}>
-            {part.label}
-            <CitationChip indices={part.indices} citations={citations} />
-          </Fragment>
         ),
       )}
     </Fragment>
@@ -495,22 +505,10 @@ function renderAnchor(
   url: string,
   children: ReactNode[],
   key: Key,
-  context: MarkdownRenderContext,
+  _context: MarkdownRenderContext,
   glyph = true,
 ): ReactNode {
-  const indices = citationIndices(url);
-  if (indices !== null) {
-    const citations = context.citations;
-    if (citations === undefined || citations.length === 0) {
-      return <Fragment key={key}>{children}</Fragment>;
-    }
-    return (
-      <Fragment key={key}>
-        {children}
-        <CitationChip indices={indices} citations={citations} />
-      </Fragment>
-    );
-  }
+  if (isCitationUrl(url)) return <Fragment key={key}>{children}</Fragment>;
   return renderSafeLink(normalizeUri(url), children, key, glyph);
 }
 
@@ -582,26 +580,6 @@ function renderLinkReference(
 ): ReactNode {
   const definition = context.targets.definitions.get(node.identifier.toUpperCase());
   if (definition === undefined) {
-    const indices = citationNumberIndices(node.identifier);
-    const citations = context.citations;
-    if (indices !== null && citations !== undefined && citations.length > 0) {
-      // Only the numbers in this turn's catalogue become chips, so an unrelated
-      // `[1]` footnote or `arr[1]` stays literal.
-      const known = indices.filter((index) =>
-        citations.some((citation) => citation.index === index),
-      );
-      if (known.length > 0) {
-        // `[1]` / `[1,3]` show the chip alone; `[CoinGecko][1]` keeps its label.
-        const label =
-          node.referenceType === "full" ? renderChildren(node.children, context) : null;
-        return (
-          <Fragment key={key}>
-            {label}
-            <CitationChip indices={known} citations={citations} />
-          </Fragment>
-        );
-      }
-    }
     return (
       <Fragment key={key}>
         {"["}

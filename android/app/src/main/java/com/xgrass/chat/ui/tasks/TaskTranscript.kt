@@ -68,7 +68,12 @@ internal fun attachTrailingSummary(entries: List<ChatEntry>, payload: TaskPrevie
     return entries + AssistantEntry(
         id = "task-summary-${payload.taskId}", timestamp = System.currentTimeMillis(), finalized = true,
         presented = mergePresentedFiles(emptyList(), payload.summaryFiles),
-        workerSummary = WorkerSummaryCard(payload.summaryTitle, payload.summary.orEmpty(), payload.summaryFiles),
+        workerSummary = WorkerSummaryCard(
+            payload.summaryTitle,
+            payload.summary.orEmpty(),
+            payload.summaryFiles,
+            citations = payload.summaryCitations,
+        ),
     )
 }
 
@@ -80,12 +85,15 @@ internal fun applyWorkerSummary(entries: List<ChatEntry>, summary: WorkerSummary
         workerSummary = summary,
     )
     val assistant = entries[index] as AssistantEntry
+    val effective = if (summary.citations.isEmpty() && assistant.citations.isNotEmpty()) {
+        summary.copy(citations = assistant.citations)
+    } else summary
     return entries.toMutableList().apply {
         set(
             index,
             assistant.copy(
-                presented = mergePresentedFiles(assistant.presented, summary.files),
-                workerSummary = summary,
+                presented = mergePresentedFiles(assistant.presented, effective.files),
+                workerSummary = effective,
             ),
         )
     }

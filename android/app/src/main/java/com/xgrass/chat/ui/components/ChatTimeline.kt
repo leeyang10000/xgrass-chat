@@ -68,7 +68,12 @@ import com.xgrass.chat.data.TodoItem
 import com.xgrass.chat.data.WorkerSummaryCard
 import com.xgrass.chat.data.WorkspaceChangesView
 import com.xgrass.chat.domain.AssistantEntry
+import com.xgrass.chat.domain.CitationAnswerScope
+import com.xgrass.chat.domain.CitationSheetRequest
 import com.xgrass.chat.domain.ChatEntry
+import com.xgrass.chat.domain.answerScopeForEntry
+import com.xgrass.chat.domain.answerScopeForWorkerSummary
+import com.xgrass.chat.domain.visibleCitationNumbers
 import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.CompactEntry
 import com.xgrass.chat.domain.JobEntry
@@ -121,6 +126,7 @@ fun ChatTimeline(
     onOpenApp: (String) -> Unit = {},
     onQuote: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
+    onOpenCitation: (CitationSheetRequest) -> Unit = {},
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
@@ -158,6 +164,7 @@ fun ChatTimeline(
                                 onOpenApp = onOpenApp,
                                 onQuote = onQuote,
                                 onRevealProcess = onRevealProcess,
+                                onOpenCitation = onOpenCitation,
                             )
                         }
                     }
@@ -402,6 +409,7 @@ private fun AssistantMessage(
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
     onQuote: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
+    onOpenCitation: (CitationSheetRequest) -> Unit = {},
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -413,6 +421,24 @@ private fun AssistantMessage(
     val processExpanded = userOverride ?: defaultProcessExpanded(policy, entry.live, isLatest)
     val hasProcess = entry.hasProcessBar || todos.isNotEmpty()
     val body = visibleReplyText(entry, policy, processExpanded)
+    val mainScope = remember(entry.taskReports, entry.citations) { answerScopeForEntry(entry) }
+    val summary = entry.workerSummary
+    val summaryScope = remember(summary, entry.citations) {
+        if (summary != null) answerScopeForWorkerSummary(entry, summary) else CitationAnswerScope()
+    }
+    val visibleCitations = remember(body, mainScope, summary, summaryScope) {
+        val numbers = LinkedHashSet<Int>()
+        if (body.isNotBlank()) numbers.addAll(visibleCitationNumbers(body, mainScope))
+        if (summary != null && summary.summary.isNotBlank()) numbers.addAll(visibleCitationNumbers(summary.summary, summaryScope))
+        numbers.sorted()
+    }
+    val entryCitationScope = if (body.isNotBlank() || summary == null) mainScope else summaryScope
+    val openSingleMain: (Int) -> Unit = remember(entry.id, mainScope, onOpenCitation) {
+        { number -> onOpenCitation(CitationSheetRequest.Single(entry.id, number, mainScope)) }
+    }
+    val openSingleSummary: (Int) -> Unit = remember(entry.id, summaryScope, onOpenCitation) {
+        { number -> onOpenCitation(CitationSheetRequest.Single(entry.id, number, summaryScope)) }
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(UiSpace.inTurn)) {
         val mentions = remember(entry.taskCards, entry.taskReports) {
             taskMentionsFromEntry(entry.taskCards, entry.taskReports)
@@ -449,6 +475,8 @@ private fun AssistantMessage(
                     messageKey = entry.id,
                     tasks = mentions,
                     onOpenTask = onOpenTask,
+                    citationScope = mainScope,
+                    onOpenCitation = openSingleMain,
                 )
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
@@ -471,7 +499,14 @@ private fun AssistantMessage(
             }
         }
         for (schedule in entry.cards) ReminderCard(schedule, schedule.nextAt, schedule.prompt, chatStyle = true)
-        entry.workerSummary?.let { WorkerSummaryCardView(it, entry.id) }
+        entry.workerSummary?.let {
+            WorkerSummaryCardView(
+                it,
+                entry.id,
+                citationScope = summaryScope,
+                onOpenCitation = openSingleSummary,
+            )
+        }
         if (entry.presented.isNotEmpty()) {
             PresentedFiles(entry.presented, chatStyle = true) { file -> onOpenPreview(PreviewRequest(PreviewSource.NodeFile(file.path))) }
         }
@@ -487,12 +522,25 @@ private fun AssistantMessage(
             )
         }
         if (entry.live) RunningStatus(entry)
+        if (!entry.live && visibleCitations.isNotEmpty()) {
+            CitationSourcesRow(
+                visibleNumbers = visibleCitations,
+                scope = entryCitationScope,
+                answerId = entry.id,
+                onOpen = onOpenCitation,
+            )
+        }
         if (footer != null) ReplyActionRow(target = footer)
     }
 }
 
 @Composable
-private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String) {
+private fun WorkerSummaryCardView(
+    summary: WorkerSummaryCard,
+    messageKey: String,
+    citationScope: CitationAnswerScope = CitationAnswerScope(),
+    onOpenCitation: ((Int) -> Unit)? = null,
+) {
     val c = LocalXColors.current
     val shape = RoundedCornerShape(UiRadius.md)
     Column(
@@ -505,6 +553,8 @@ private fun WorkerSummaryCardView(summary: WorkerSummaryCard, messageKey: String
             CollapsibleMarkdownText(
                 text = summary.summary,
                 messageKey = "$messageKey#worker",
+                citationScope = citationScope,
+                onOpenCitation = onOpenCitation,
                 leading = if (title.isEmpty()) null else {
                     {
                         Icon(Icons.Outlined.Memory, null, tint = c.green, modifier = Modifier.size(16.dp))

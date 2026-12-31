@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileText, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
-import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
+import {
+  dialogPortalTarget,
+  useDialogChrome,
+  useEscapeLayer,
+} from "../lib/useDialogChrome";
 import { snippetRange } from "../citations";
 import { transport } from "../transport";
 import type { KbPage } from "../types";
@@ -11,12 +15,12 @@ import css from "./KbPageModal.module.css";
 /** Read-only text peek at one cited knowledge-base page. */
 export function KbPageModal({
   docId,
-  page,
+  pageNo,
   snippet,
   onClose,
 }: {
   docId: string;
-  page: number;
+  pageNo: number;
   snippet?: string;
   onClose: () => void;
 }) {
@@ -30,13 +34,14 @@ export function KbPageModal({
   const restoreRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  useEscapeLayer(true, () => onCloseRef.current());
 
   useEffect(() => {
     let disposed = false;
     setData(null);
     setError("");
     transport
-      .kbPage({ docId, page })
+      .kbPage({ docId, page: pageNo })
       .then((value) => {
         if (!disposed) setData(value);
       })
@@ -47,17 +52,13 @@ export function KbPageModal({
     return () => {
       disposed = true;
     };
-  }, [docId, page]);
+  }, [docId, pageNo]);
 
   useEffect(() => {
     restoreRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onCloseRef.current();
-      }
       if (event.key === "Tab") {
         event.preventDefault();
         closeRef.current?.focus();
@@ -110,7 +111,7 @@ export function KbPageModal({
               {title}
             </div>
             <div className={css.meta}>
-              <span className={css.pageTag}>{t("citation.page", { n: page })}</span>
+              <span className={css.pageTag}>{t("citation.page", { n: pageNo })}</span>
               {section ? <span className={css.section}>{section}</span> : null}
             </div>
           </div>

@@ -36,6 +36,7 @@ import {
   withLiveAssistant,
 } from "./turns.ts";
 import type { AssistantEntry, Entry, LiveSnapshotEvent, ToolStep } from "./types";
+import { buildAnswerCitations } from "./citations.ts";
 
 const usage = {
   input_tokens: 16274,
@@ -1088,4 +1089,53 @@ test("settleLiveAssistants freezes every still-live row", () => {
   assert.equal(closed.stopReason, "aborted");
   const step = assistantSteps(closed)[0];
   if (step?.kind === "thinking") assert.equal(step.running, false);
+});
+
+test("reports from different tasks keep their own citation snapshots and numbering", () => {
+  const live = newAssistant();
+  const first = applyTaskReportEvent([live], {
+    taskId: 17,
+    status: "completed",
+    report: {
+      taskId: 17,
+      subAgentId: 1,
+      subAgentName: "agent-1",
+      task: "one",
+      summary: "one",
+      status: "completed",
+      citations: [
+        { index: 1, kind: "web", url: "https://a.test/1" },
+        { index: 2, kind: "kb", docId: "doc", pageNo: 2 },
+      ],
+    },
+  });
+  const second = applyTaskReportEvent(first, {
+    taskId: 24,
+    status: "completed",
+    report: {
+      taskId: 24,
+      subAgentId: 2,
+      subAgentName: "agent-2",
+      task: "two",
+      summary: "two",
+      status: "completed",
+      citations: [
+        { index: 1, kind: "web", url: "https://b.test/1" },
+        { index: 3, kind: "web", url: "https://b.test/3" },
+      ],
+    },
+  });
+  const row = assistantAt(second, 0);
+  assert.deepEqual(
+    row.taskReports.map((report) => report.taskId),
+    [17, 24],
+  );
+  assert.equal(row.taskReports[0]?.citations?.[0]?.url, "https://a.test/1");
+  assert.equal(row.taskReports[1]?.citations?.[1]?.url, "https://b.test/3");
+  const scope = buildAnswerCitations({ taskReports: row.taskReports });
+  assert.equal(scope.resolveTask(17, 2), 2);
+  assert.equal(scope.resolveTask(24, 1), 4);
+  assert.equal(scope.resolveTask(24, 3), 3);
+  assert.equal(scope.web.length, 3);
+  assert.equal(scope.kb.length, 1);
 });

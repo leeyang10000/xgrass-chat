@@ -1,4 +1,5 @@
 import type { Citation, HistoryTool } from "./types";
+import { stripCitationMarkdown } from "./markdown/list-citations.ts";
 
 /** Parse one comma-separated source-number list, dropping junk and repeats. */
 function parseCitationNumbers(value: string): number[] | null {
@@ -86,10 +87,7 @@ export function splitCitationText(
  * `[1]` / `[1,3]` markers. A normal `[text](url)` link is left alone.
  */
 export function stripCitationLinks(text: string): string {
-  return text
-    .replace(/\[([^\]\n]+)\]\[(\d+(?:\s*,\s*\d+)*)\]/g, "$1")
-    .replace(/\[([^\]\n]*)\]\(\s*cite:[\d,\s]+\)/gi, "$1")
-    .replace(/\[(\d+(?:\s*,\s*\d+)*)\](?!\()/g, "");
+  return stripCitationMarkdown(text);
 }
 
 /**
@@ -98,7 +96,7 @@ export function stripCitationLinks(text: string): string {
  */
 export function sanitizeStreamingCitations(text: string, streaming: boolean): string {
   if (!streaming) return text;
-  return text.replace(/\[([^\]]*)\]\(\s*cite:[\d,\s]*$/i, "$1");
+  return text.replace(/\[([^\]\n]*)\]\(\s*cite:[^)\s]*$/gi, "$1");
 }
 
 /** Compare web sources without fragment or letter-case noise. */
@@ -121,6 +119,198 @@ export function citationKey(citation: Citation): string {
     return `kb:${document}:${citation.pageNo ?? 0}`;
   }
   return citationUrlKey(citation.url);
+}
+
+/** One worker delivery's task-scoped source snapshot. */
+export interface CitationTaskScope {
+  taskId: number;
+  citations?: readonly Citation[];
+}
+
+export interface CitationAnswerInput {
+  /** Legacy or direct turn catalogue, used when no task report supplies sources. */
+  citations?: readonly Citation[];
+  /** Task reports attached to this answer; each keeps its own task-local numbering. */
+  taskReports?: readonly CitationTaskScope[];
+}
+
+export interface CitationAnswerScope {
+  /** Deduplicated sources indexed by their displayed number. */
+  citations: Citation[];
+  /** Citation identity -> displayed number. */
+  numberByKey: Map<string, number>;
+  /** Displayed number -> source. */
+  byNumber: Map<number, Citation>;
+  /** Task id -> task-local index -> displayed number. */
+  taskIndex: Map<number, Map<number, number>>;
+  /** Legacy unscoped index -> displayed number, only when unambiguous. */
+  legacyIndex: Map<number, number>;
+  /** Every deduplicated web source, sorted by displayed number. */
+  web: Citation[];
+  /** Every deduplicated knowledge-base page, sorted by displayed number. */
+  kb: Citation[];
+  resolveTask(taskId: number, index: number): number | null;
+  resolveLegacy(index: number): number | null;
+}
+
+function mergeCitationFields(base: Citation, incoming: Citation): Citation {
+  const fill = (current?: string, next?: string) =>
+    (current || "").trim() ? current : (next || "").trim() ? next : current;
+  const merged: Citation = {
+    ...base,
+    title: fill(base.title, incoming.title),
+    url: fill(base.url, incoming.url),
+    snippet: fill(base.snippet, incoming.snippet),
+    published: fill(base.published, incoming.published),
+    host: fill(base.host, incoming.host),
+    siteName: fill(base.siteName, incoming.siteName),
+    image: fill(base.image, incoming.image),
+    filename: fill(base.filename, incoming.filename),
+    docId: fill(base.docId, incoming.docId),
+    pageNo: base.pageNo ?? incoming.pageNo,
+    titlePath:
+      base.titlePath && base.titlePath.length > 0
+        ? base.titlePath
+        : incoming.titlePath,
+  };
+  return merged;
+}
+
+interface AnswerSourceRecord {
+  key: string;
+  citation: Citation;
+  aliases: Array<{ taskId?: number; index: number }>;
+  display?: number;
+}
+
+/**
+ * Build one answer's shared web/KB numbering from its task reports.
+ *
+ * A single task keeps its original numbers. With multiple tasks, sources are
+ * ordered by task id and original index; the first source for a number keeps
+ * it, and later conflicting sources receive fresh numbers after the largest
+ * original number. Report arrival order therefore cannot change the mapping.
+ * Repeated sources keep every old number as an alias so legacy markers remain
+ * resolvable. Legacy unscoped markers resolve only when every owning task
+ * agrees on the same source.
+ */
+export function buildAnswerCitations(
+  input: CitationAnswerInput,
+): CitationAnswerScope {
+  const reports = new Map<number, Citation[]>();
+  for (const report of input.taskReports ?? []) {
+    if (!Number.isFinite(report.taskId) || !report.citations?.length) continue;
+    const list = reports.get(report.taskId) ?? [];
+    list.push(...report.citations);
+    reports.set(report.taskId, list);
+  }
+  const scopes: Array<{ taskId?: number; citations: readonly Citation[] }> = [];
+  for (const taskId of [...reports.keys()].sort((left, right) => left - right)) {
+    const citations = [...(reports.get(taskId) ?? [])].sort(
+      (left, right) => left.index - right.index,
+    );
+    scopes.push({ taskId, citations });
+  }
+  if (scopes.length === 0 && input.citations && input.citations.length > 0) {
+    scopes.push({
+      citations: [...input.citations].sort((left, right) => left.index - right.index),
+    });
+  }
+
+  const records: AnswerSourceRecord[] = [];
+  const byKey = new Map<string, AnswerSourceRecord>();
+  let sequence = 0;
+  for (const scope of scopes) {
+    for (const citation of scope.citations) {
+      if (!Number.isFinite(citation.index) || citation.index < 1) continue;
+      const key =
+        citationKey(citation) ||
+        `#${scope.taskId ?? "legacy"}:${sequence++}:${citation.index}`;
+      const alias = { taskId: scope.taskId, index: citation.index };
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.aliases.push(alias);
+        existing.citation = mergeCitationFields(existing.citation, citation);
+      } else {
+        const record: AnswerSourceRecord = {
+          key,
+          citation: { ...citation },
+          aliases: [alias],
+        };
+        byKey.set(key, record);
+        records.push(record);
+      }
+    }
+  }
+
+  const used = new Set<number>();
+  const pending: AnswerSourceRecord[] = [];
+  let maxOriginal = 0;
+  for (const record of records) {
+    const original = record.citation.index;
+    maxOriginal = Math.max(maxOriginal, original);
+    if (!used.has(original)) {
+      used.add(original);
+      record.display = original;
+    } else {
+      pending.push(record);
+    }
+  }
+  let next = maxOriginal + 1;
+  for (const record of pending) {
+    while (used.has(next)) next += 1;
+    record.display = next;
+    used.add(next);
+    next += 1;
+  }
+
+  const ordered = [...records].sort(
+    (left, right) => (left.display ?? 0) - (right.display ?? 0),
+  );
+  const citations: Citation[] = [];
+  const numberByKey = new Map<string, number>();
+  const byNumber = new Map<number, Citation>();
+  const taskIndex = new Map<number, Map<number, number>>();
+  const legacyCandidates = new Map<number, Set<number>>();
+  for (const record of ordered) {
+    const display = record.display ?? record.citation.index;
+    const citation: Citation = { ...record.citation, index: display };
+    citations.push(citation);
+    if (!record.key.startsWith("#")) numberByKey.set(record.key, display);
+    else numberByKey.set(record.key, display);
+    byNumber.set(display, citation);
+    for (const alias of record.aliases) {
+      if (alias.taskId !== undefined) {
+        const map = taskIndex.get(alias.taskId) ?? new Map<number, number>();
+        map.set(alias.index, display);
+        taskIndex.set(alias.taskId, map);
+      }
+      const candidates = legacyCandidates.get(alias.index) ?? new Set<number>();
+      candidates.add(display);
+      legacyCandidates.set(alias.index, candidates);
+    }
+  }
+  const legacyIndex = new Map<number, number>();
+  for (const [index, candidates] of legacyCandidates) {
+    if (candidates.size === 1) legacyIndex.set(index, [...candidates][0]);
+  }
+  const web = citations.filter((citation) => citation.kind !== "kb");
+  const kb = citations.filter((citation) => citation.kind === "kb");
+  return {
+    citations,
+    numberByKey,
+    byNumber,
+    taskIndex,
+    legacyIndex,
+    web,
+    kb,
+    resolveTask(taskId, index) {
+      return taskIndex.get(taskId)?.get(index) ?? null;
+    },
+    resolveLegacy(index) {
+      return legacyIndex.get(index) ?? null;
+    },
+  };
 }
 
 function asCitation(entry: unknown): Citation | null {

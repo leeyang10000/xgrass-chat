@@ -1,6 +1,7 @@
 package com.xgrass.chat.ui.tasks
 
 import com.google.gson.JsonObject
+import com.xgrass.chat.data.Citation
 import com.xgrass.chat.data.PresentedFile
 import com.xgrass.chat.data.TaskCard
 import com.xgrass.chat.data.TaskPreviewPayload
@@ -85,5 +86,25 @@ class TaskTranscriptTest {
         assertEquals(summary, (updated.last() as AssistantEntry).workerSummary)
         assertEquals(rows.first(), updated.first())
         assertEquals(summary, (applyWorkerSummary(emptyList(), summary).single() as AssistantEntry).workerSummary)
+    }
+
+
+    @Test
+    fun trailingAndLiveSummariesCarryTheirOwnCitationSnapshots() {
+        val snapshot = listOf(Citation(index = 1, kind = "web", url = "https://snapshot.test/1"))
+        val payload = TaskPreviewPayload.fromJson(JsonObject()).copy(
+            summary = "done [1]",
+            summaryCitations = snapshot,
+        )
+        val rows = attachTrailingSummary(emptyList(), payload)
+        val row = rows.single() as AssistantEntry
+        assertEquals(snapshot, row.workerSummary?.citations)
+
+        val live = WorkerSummaryCard("live", "done [1]", emptyList())
+        val withFallback = applyWorkerSummary(
+            listOf(AssistantEntry("a", 1, finalized = true, citations = snapshot)),
+            live,
+        )
+        assertEquals(snapshot, (withFallback.single() as AssistantEntry).workerSummary?.citations)
     }
 }

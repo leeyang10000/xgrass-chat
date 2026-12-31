@@ -88,6 +88,8 @@ struct WorkerReport {
     title: String,
     summary: String,
     files: Vec<Value>,
+    /// Sources gathered during this specific execution, before its summary.
+    citations: Vec<Value>,
     /// Every `workspace/changes` event of this child session merged by path.
     workspace_changes: Option<xgrass_harness::workspace_changes::WorkspaceChangesSummary>,
 }
@@ -906,6 +908,10 @@ impl SubAgentRuntime {
             task_id: task.id,
             name: sub.name.clone(),
             session_id: session_id.clone(),
+            session_store: SessionStoreConfig::new(
+                self.env.config.data_dir.join("sessions"),
+            ),
+            cwd: self.cwd.clone(),
         });
         let asker: Arc<dyn xgrass_harness::tools::product::QuestionAsker> =
             Arc::new(WorkerQuestionAsker {
@@ -1332,7 +1338,13 @@ impl SubAgentRuntime {
             .as_ref()
             .map(|report| json!(report.files))
             .unwrap_or_else(|| json!([]));
-        let citations = crate::history::harvest_citations(agent.session().events());
+        let citations = report
+            .as_ref()
+            .map(|report| report.citations.clone())
+            .filter(|citations| !citations.is_empty())
+            .unwrap_or_else(|| {
+                crate::history::harvest_citations_for_last_summary(agent.session().events())
+            });
         let merged_changes = report
             .as_ref()
             .and_then(|report| report.workspace_changes.clone())
@@ -2434,6 +2446,8 @@ struct WorkerTaskTools {
     task_id: i64,
     name: String,
     session_id: String,
+    session_store: SessionStoreConfig,
+    cwd: String,
 }
 
 #[async_trait]
@@ -2448,10 +2462,20 @@ impl SummaryBackend for WorkerTaskTools {
             return Ok(json!({ "recorded": false, "reason": "summary already recorded" }));
         }
         let files = files.as_array().cloned().unwrap_or_default();
+        let citations = xgrass_harness::session::read_session_events(
+            &self.session_store,
+            Some(&self.cwd),
+            &self.session_id,
+        )
+        .map(|(_header, events)| {
+            crate::history::harvest_citations_since_last_summary(&events)
+        })
+        .unwrap_or_default();
         *self.progress.report.lock().expect("worker report lock") = Some(WorkerReport {
             title: title.to_string(),
             summary: summary.to_string(),
             files: files.clone(),
+            citations: citations.clone(),
             workspace_changes: None,
         });
         // TaskPreview folds the report from this event; the lead transcript gets
@@ -2465,9 +2489,14 @@ impl SummaryBackend for WorkerTaskTools {
                 "title": title,
                 "summary": summary,
                 "files": files,
+                "citations": citations,
             }),
         });
-        Ok(json!({ "recorded": true, "taskId": self.task_id }))
+        Ok(json!({
+            "recorded": true,
+            "taskId": self.task_id,
+            "citations": citations,
+        }))
     }
 }
 
@@ -3449,6 +3478,8 @@ mod tests {
             task_id: task.id,
             name: sub.name.clone(),
             session_id: "session-1".into(),
+            session_store: SessionStoreConfig::new(dir.join("sessions")),
+            cwd: dir.to_string_lossy().into_owned(),
         };
         tools
             .record_summary("Report", "All done", json!([]))
@@ -3473,6 +3504,89 @@ mod tests {
             .expect("captured report");
         assert_eq!(report.summary, "All done");
         assert_eq!(classes.get_task(task.id).unwrap().status, "pending");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn live_summary_snapshot_only_contains_the_current_execution_sources() {
+        let (classes, dir) = temp_store();
+        let class = classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
+        let task = classes.create_task(class.id, sub.id, "search again", None).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let store = SessionStoreConfig::new(dir.join("sessions"));
+        let session_id = "session-live-citations";
+        let mut session = Session::create(
+            store.clone(),
+            SessionHeader::new(session_id.to_string(), Some(cwd.clone())),
+        )
+        .unwrap();
+        session
+            .append(
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://old.test/1" },
+                            { "index": 2, "kind": "web", "url": "https://old.test/2" }
+                        ]
+                    }
+                }),
+                Default::default(),
+            )
+            .unwrap();
+        session
+            .append(
+                "subagent/summary",
+                json!({ "title": "Old", "summary": "Old done.", "files": [] }),
+                Default::default(),
+            )
+            .unwrap();
+        session
+            .append(
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "kb", "docId": "doc-1", "pageNo": 3 }
+                        ]
+                    }
+                }),
+                Default::default(),
+            )
+            .unwrap();
+        drop(session);
+        let (events, mut rx) = crate::events::ChatEventBus::channel(4);
+        let progress = Arc::new(RunProgress::default());
+        let tools = WorkerTaskTools {
+            classes: classes.clone(),
+            events,
+            progress: progress.clone(),
+            class_id: class.id,
+            sub_agent_id: sub.id,
+            task_id: task.id,
+            name: sub.name,
+            session_id: session_id.into(),
+            session_store: store,
+            cwd,
+        };
+        let result = tools
+            .record_summary("New", "New done [1].", json!([]))
+            .await
+            .unwrap();
+        assert_eq!(result["citations"][0]["docId"], "doc-1");
+        assert_eq!(result["citations"].as_array().unwrap().len(), 1);
+        let event = rx.recv().await.unwrap();
+        let ChatEvent::SubagentSummary { agent } = event else {
+            panic!("expected SubagentSummary");
+        };
+        assert_eq!(agent["citations"].as_array().unwrap().len(), 1);
+        assert_eq!(agent["citations"][0]["docId"], "doc-1");
+        let report = progress.report.lock().unwrap().clone().expect("report");
+        assert_eq!(report.citations.len(), 1);
+        assert_eq!(report.citations[0]["docId"], "doc-1");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3631,6 +3745,8 @@ mod tests {
             task_id: task.id,
             name: sub.name.clone(),
             session_id: "session-1".into(),
+            session_store: SessionStoreConfig::new(dir.join("sessions")),
+            cwd: dir.to_string_lossy().into_owned(),
         };
 
         for payload in [
@@ -3676,6 +3792,8 @@ mod tests {
             task_id: task.id,
             name: sub.name.clone(),
             session_id: "session-1".into(),
+            session_store: SessionStoreConfig::new(dir.join("sessions")),
+            cwd: dir.to_string_lossy().into_owned(),
         };
         tools
             .promote(json!({ "no_change": true, "rationale": "fine" }))
@@ -3731,6 +3849,8 @@ mod tests {
             task_id: task.id,
             name: sub.name,
             session_id: "weather-session".into(),
+            session_store: SessionStoreConfig::new(dir.join("sessions")),
+            cwd: dir.to_string_lossy().into_owned(),
         };
         let name = "learned-weather-lookup";
         for content in [

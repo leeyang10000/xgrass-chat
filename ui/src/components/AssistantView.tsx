@@ -2,6 +2,7 @@ import {
   Fragment,
   memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -19,7 +20,14 @@ import { lastTextBlockIndex, textsOwnedByProcess } from "../lib/processOwnedText
 import { formatCountBuckets, processCounts } from "../process-titles";
 import { useDrainedText } from "../stream-drain";
 import { assistantSteps, assistantText } from "../turns";
-import { mergeCitations, stripCitationLinks } from "../citations";
+import {
+  buildAnswerCitations,
+  mergeCitations,
+  stripCitationLinks,
+  type CitationAnswerScope,
+} from "../citations";
+import { visibleCitationNumbersInRoot } from "../markdown/list-citations";
+import { parseGfmWithMath } from "../markdown/parse";
 import {
   mergeTaskMentionRefs,
   taskMentionsFromEntry,
@@ -34,6 +42,7 @@ import { ChangedFiles } from "./ChangedFiles";
 import { TaskMentionHost } from "./TaskMentionHost";
 import { TurnTaskHeaders } from "./TurnTaskHeader";
 import { AppMessageCard } from "./AppMessageCard";
+import { CitationSources } from "./CitationSources";
 import {
   MessageActions,
   ProcessGroupHeader,
@@ -51,11 +60,13 @@ function ReplyMarkdown({
   text,
   streaming,
   citations,
+  citationResolver,
   tasks,
 }: {
   text: string;
   streaming: boolean;
   citations: readonly Citation[];
+  citationResolver: CitationAnswerScope;
   tasks: readonly TaskMentionRef[];
 }) {
   const shown = useDrainedText(text, streaming, { mode: "pace" });
@@ -64,6 +75,7 @@ function ReplyMarkdown({
       text={shown}
       streaming={streaming}
       citations={citations}
+      citationResolver={citationResolver}
       tasks={tasks}
       textInteractionSource={!streaming}
     />
@@ -129,10 +141,40 @@ export const AssistantView = memo(function AssistantView({
   const aborted = entry.stopReason === "aborted";
   const interrupted = entry.stopReason === "interrupted";
   const text = assistantText(entry);
-  const citations =
-    sessionCitations && sessionCitations.length > 0
+  const reportScopes = useMemo(
+    () =>
+      entry.taskReports
+        .filter((report) => (report.citations?.length ?? 0) > 0)
+        .map((report) => ({
+          taskId: report.taskId,
+          citations: report.citations ?? [],
+        })),
+    [entry.taskReports],
+  );
+  const summarySnapshot = entry.workerSummary?.citations;
+  const directCitations = useMemo(() => {
+    if (reportScopes.length > 0) return [];
+    if (summarySnapshot && summarySnapshot.length > 0) return summarySnapshot;
+    return sessionCitations && sessionCitations.length > 0
       ? mergeCitations([...sessionCitations], entry.citations)
       : entry.citations;
+  }, [entry.citations, reportScopes, sessionCitations, summarySnapshot]);
+  const replyScope = useMemo(
+    () =>
+      buildAnswerCitations(
+        reportScopes.length > 0
+          ? { taskReports: reportScopes }
+          : { citations: directCitations },
+      ),
+    [directCitations, reportScopes],
+  );
+  const summaryScope = useMemo(
+    () =>
+      summarySnapshot && summarySnapshot.length > 0
+        ? buildAnswerCitations({ citations: summarySnapshot })
+        : replyScope,
+    [replyScope, summarySnapshot],
+  );
   const copyText = [
     text,
     ...entry.taskReports.map((report) =>
@@ -200,6 +242,34 @@ export const AssistantView = memo(function AssistantView({
       }
     }
   }
+  const visibleCitationNumbers = useMemo(() => {
+    if (live) return [];
+    const numbers = new Set<number>();
+    blocks.forEach((block, index) => {
+      if (block.kind !== "text") return;
+      if (processOwnedText.has(index)) return;
+      if (finalReplyOnly && index !== lastTextIndex) return;
+      if (!block.text.trim()) return;
+      for (const number of visibleCitationNumbersInRoot(
+        parseGfmWithMath(block.text),
+        replyScope,
+      )) {
+        numbers.add(number);
+      }
+    });
+    if (entry.workerSummary?.summary) {
+      for (const number of visibleCitationNumbersInRoot(
+        parseGfmWithMath(entry.workerSummary.summary),
+        summaryScope,
+      )) {
+        numbers.add(number);
+      }
+    }
+    return [...numbers].sort((left, right) => left - right);
+    // `blocks` and `processOwnedText` are derived from the entry/policy each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, entry, policy, replyScope, summaryScope, processOpen]);
+
   // One alignment row per card kind: schedules stay left, plan files stretch
   // across the column like a DSH file row, and answered questions already live
   // inside their `ask_user_question` process step. Task cards are highlighted
@@ -404,7 +474,8 @@ export const AssistantView = memo(function AssistantView({
             <ReplyMarkdown
               text={block.text}
               streaming={live && index === blocks.length - 1}
-              citations={citations}
+              citations={replyScope.citations}
+              citationResolver={replyScope}
               tasks={taskMentions}
             />
           </div>
@@ -418,7 +489,8 @@ export const AssistantView = memo(function AssistantView({
           {entry.workerSummary.title ? <h5>{entry.workerSummary.title}</h5> : null}
           <Markdown
             text={entry.workerSummary.summary}
-            citations={citations}
+            citations={summaryScope.citations}
+            citationResolver={summaryScope}
             tasks={taskMentions}
             textInteractionSource
           />
@@ -484,6 +556,14 @@ export const AssistantView = memo(function AssistantView({
       !entry.error &&
       !aborted ? (
         <div className="turn-error">{t("turn.empty")}</div>
+      ) : null}
+
+      {!live && visibleCitationNumbers.length > 0 ? (
+        <CitationSources
+          answerId={entry.id}
+          scope={replyScope}
+          visibleNumbers={visibleCitationNumbers}
+        />
       ) : null}
 
       {!live ? (

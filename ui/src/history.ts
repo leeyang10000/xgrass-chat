@@ -267,10 +267,12 @@ export function workerSummaryFromRecord(raw: unknown): WorkerSummary | undefined
   const record = raw as Record<string, unknown>;
   if (typeof record.summary !== "string") return undefined;
   const files = presentedFilesFrom(record.files);
+  const citations = citationsFromDetails(record);
   return {
     title: typeof record.title === "string" ? record.title : undefined,
     summary: record.summary,
     ...(files.length > 0 ? { files } : {}),
+    ...(citations.length > 0 ? { citations } : {}),
   };
 }
 

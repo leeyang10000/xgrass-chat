@@ -100,6 +100,20 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
         }
     }
 
+    /** Load one cited knowledge-base page through the current node client. */
+    suspend fun loadKbPage(docId: String, pageNo: Int): KbPage {
+        if (docId.isBlank() || pageNo <= 0) throw HarnessError("无效的知识库页面", code = "invalid_kb_page")
+        val session = nodeManager.current() ?: throw HarnessError("尚未连接节点", code = "not_connected")
+        val gen = session.generation
+        val encodedDoc = java.net.URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
+        val raw = session.api.getJson("/api/kb/page?docId=$encodedDoc&page=$pageNo")
+            ?: throw HarnessError("知识库页面响应为空", code = "empty_kb_page")
+        if (!nodeManager.isCurrent(gen)) {
+            throw HarnessError("连接已切换，响应已丢弃", code = "stale_connection", stale = true, aborted = true)
+        }
+        return KbPage.fromJson(raw)
+    }
+
     suspend fun loadOutline(taskId: Int): TaskPreviewPayload = loadView(taskId, "outline")
 
     suspend fun loadMeta(taskId: Int): TaskPreviewPayload = loadView(taskId, "meta")

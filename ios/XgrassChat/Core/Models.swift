@@ -305,6 +305,67 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+struct Citation: Codable, Equatable, Hashable, Sendable {
+    let index: Int
+    var kind: String = "web"
+    var title: String? = nil
+    var url: String? = nil
+    var snippet: String? = nil
+    var published: String? = nil
+    var host: String? = nil
+    var siteName: String? = nil
+    var image: String? = nil
+    var filename: String? = nil
+    var docId: String? = nil
+    var pageNo: Int? = nil
+    var titlePath: [String] = []
+
+    static func from(_ o: JSONValue) -> Citation? {
+        guard let index = o.intOrNull("index"), index > 0 else { return nil }
+        let url = o.strOrNull("url")
+        let rawKind = o.str("kind").trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = rawKind.isEmpty ? ((url ?? "").isEmpty ? "" : "web") : rawKind
+        guard !kind.isEmpty else { return nil }
+        let page = o.intOrNull("pageNo").flatMap { $0 > 0 ? $0 : nil }
+        return Citation(
+            index: index, kind: kind,
+            title: o.strOrNull("title"), url: url,
+            snippet: o.strOrNull("snippet"), published: o.strOrNull("published"),
+            host: o.strOrNull("host"), siteName: o.strOrNull("siteName"),
+            image: o.strOrNull("image"), filename: o.strOrNull("filename"),
+            docId: o.strOrNull("docId"), pageNo: page,
+            titlePath: o.strList("titlePath").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        )
+    }
+
+    static func parse(_ values: [JSONValue]) -> [Citation] {
+        var seen = Set<Int>()
+        var out: [Citation] = []
+        for value in values {
+            guard let citation = Citation.from(value), seen.insert(citation.index).inserted else { continue }
+            out.append(citation)
+        }
+        return out.sorted { $0.index < $1.index }
+    }
+}
+
+struct KbPage: Equatable, Sendable {
+    var filename: String = ""
+    var page: Int = 0
+    var pageCount: Int? = nil
+    var titlePath: [String] = []
+    var text: String = ""
+
+    static func from(_ o: JSONValue) -> KbPage {
+        KbPage(
+            filename: o.str("filename"), page: o.int("page"),
+            pageCount: o.intOrNull("pageCount").flatMap { $0 > 0 ? $0 : nil },
+            titlePath: o.strList("titlePath").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            text: o.str("text")
+        )
+    }
+}
+
 struct TaskReportCard: Codable, Equatable, Sendable {
     let taskId: Int
     var subAgentName: String = ""
@@ -313,12 +374,14 @@ struct TaskReportCard: Codable, Equatable, Sendable {
     var title: String? = nil
     var summary: String = ""
     var status: String = "completed"
+    var citations: [Citation] = []
     static func from(_ o: JSONValue) -> TaskReportCard {
         TaskReportCard(taskId: o.int("taskId", o.int("task_id")),
                        subAgentName: o.str("subAgentName"), task: o.str("task"),
                        shortTitle: o.strOrNull("shortTitle"),
                        title: o.strOrNull("title"), summary: o.str("summary"),
-                       status: o.str("status", "completed"))
+                       status: o.str("status", "completed"),
+                       citations: Citation.parse(o.arr("citations")))
     }
 }
 
@@ -333,6 +396,7 @@ struct WorkerSummaryCard: Equatable, Sendable {
     let title: String?
     let summary: String
     let files: [PresentedFile]
+    var citations: [Citation] = []
 }
 
 struct WorkspaceChangedFileView: Equatable, Sendable, Identifiable {
@@ -491,6 +555,7 @@ struct TaskPreviewPayload: Equatable {
     var summary: String? = nil
     var summaryTitle: String? = nil
     var summaryFiles: [PresentedFile] = []
+    var summaryCitations: [Citation] = []
     var pendingQuestion: QuestionAsk? = nil
 
     static func from(_ o: JSONValue) -> TaskPreviewPayload {
@@ -515,6 +580,7 @@ struct TaskPreviewPayload: Equatable {
             messages: o.objects("messages"),
             summary: summary?.strOrNull("summary"), summaryTitle: summary?.strOrNull("title"),
             summaryFiles: summary?.objects("files").compactMap { presentedFileFrom($0) } ?? [],
+            summaryCitations: Citation.parse(summary?.arr("citations") ?? []),
             pendingQuestion: pending.map { p in
                 QuestionAsk(requestId: p.str("requestId"), questions: p.objects("questions").map { QuestionSpec.from($0) })
             })

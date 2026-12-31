@@ -49,18 +49,18 @@ enum TurnActions {
     static func copyText(of assistant: AssistantEntry) -> String {
         var parts: [String] = []
         let body = assistant.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !body.isEmpty { parts.append(assistant.text) }
+        if !body.isEmpty { parts.append(stripCitationsForCopy(assistant.text)) }
         for report in assistant.taskReports {
             let chunk = [report.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                          report.summary.trimmingCharacters(in: .whitespacesAndNewlines)]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            if !chunk.isEmpty { parts.append(chunk) }
+            if !chunk.isEmpty { parts.append(stripCitationsForCopy(chunk)) }
         }
         if let worker = assistant.workerSummary {
             let chunk = [worker.title?.trimmingCharacters(in: .whitespacesAndNewlines),
                          worker.summary.trimmingCharacters(in: .whitespacesAndNewlines)]
                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            if !chunk.isEmpty { parts.append(chunk) }
+            if !chunk.isEmpty { parts.append(stripCitationsForCopy(chunk)) }
         }
         return parts.joined(separator: "\n\n")
     }

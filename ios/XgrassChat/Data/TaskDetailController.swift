@@ -17,6 +17,7 @@ final class TaskDetailController: ObservableObject {
         var summaryTitle: String? = nil
         var summary: String? = nil
         var summaryFiles: [PresentedFile] = []
+        var summaryCitations: [Citation] = []
         var retryText: String? = nil
         var live = false
         /// Outline (`view=outline`) has been accepted. Execution waits on this,
@@ -193,6 +194,10 @@ final class TaskDetailController: ObservableObject {
         loadTask = Task { await load(silent: false, allowRefetch: true) }
     }
 
+    func loadKbPage(docId: String, pageNo: Int) async throws -> KbPage {
+        try await repository.loadKbPage(docId: docId, pageNo: pageNo)
+    }
+
     func close() {
         if let listenerId { chat.removeEventListener(listenerId) }
         listenerId = nil
@@ -341,6 +346,7 @@ final class TaskDetailController: ObservableObject {
             if let summary = payload.summary { state.summary = summary }
             if let title = payload.summaryTitle { state.summaryTitle = title }
             if !payload.summaryFiles.isEmpty { state.summaryFiles = payload.summaryFiles }
+            if !payload.summaryCitations.isEmpty { state.summaryCitations = payload.summaryCitations }
             state.live = ["running", "waiting_user", "retrying"].contains(payload.status)
             loadingInitial = false
             let pending = buffered
@@ -388,9 +394,13 @@ final class TaskDetailController: ObservableObject {
             state.summary = text
             let files = agent.objects("files").compactMap { presentedFileFrom($0) }
             if !files.isEmpty { state.summaryFiles = files }
+            let snapshot = Citation.parse(agent.arr("citations"))
+            let fallback = state.entries.reversed().compactMap(\.assistant).first?.citations ?? []
+            let citations = snapshot.isEmpty ? fallback : snapshot
+            state.summaryCitations = citations
             state.entries = TaskPreview.applyWorkerSummary(
                 state.entries,
-                summary: WorkerSummaryCard(title: agent.strOrNull("title"), summary: text, files: files)
+                summary: WorkerSummaryCard(title: agent.strOrNull("title"), summary: text, files: files, citations: citations)
             )
         case "subagent-settled":
             guard let agent = event.agent else { return }
@@ -422,6 +432,17 @@ final class TaskDetailController: ObservableObject {
             }
             if let title = report?.title { state.summaryTitle = title }
             if !event.files.isEmpty { state.summaryFiles = event.files }
+            let snapshot = report?.citations ?? []
+            let fallback = state.entries.reversed().compactMap(\.assistant).first?.citations ?? []
+            let citations = snapshot.isEmpty ? fallback : snapshot
+            if !citations.isEmpty { state.summaryCitations = citations }
+            state.entries = TaskPreview.applyWorkerSummary(
+                state.entries,
+                summary: WorkerSummaryCard(title: report?.title ?? state.summaryTitle,
+                                           summary: report?.summary ?? state.summary ?? "",
+                                           files: event.files.isEmpty ? state.summaryFiles : event.files,
+                                           citations: citations)
+            )
             state.live = false
             loadTask = Task { await load(silent: true, allowRefetch: false) }
         case "subagent":
@@ -507,18 +528,28 @@ final class TaskDetailController: ObservableObject {
             let details = agent.obj("details")
             let todos = ChatReducer.parseTodos(details)
             let files = details?.objects("files").compactMap { presentedFileFrom($0) } ?? []
+            let toolCitations = Citation.parse(details?.arr("citations") ?? [])
             updateLive { assistant in
                 var next = assistant
+                var found = false
                 next.tools = next.tools.map { tool in
                     guard tool.id == id else { return tool }
+                    found = true
                     var updated = tool
                     updated.content = content.isEmpty ? tool.content : content
                     updated.isError = agent.bool("isError") || agent.bool("is_error")
                     updated.running = false
                     if !todos.isEmpty { updated.todos = todos }
+                    if !toolCitations.isEmpty { updated.citations = toolCitations }
                     return updated
                 }
+                if !found {
+                    next.tools.append(ToolUI(id: id, name: agent.str("tool"), content: content,
+                                             isError: agent.bool("isError") || agent.bool("is_error"),
+                                             running: false, todos: todos, citations: toolCitations))
+                }
                 next.presented = mergePresentedFiles(next.presented, files)
+                next.citations = mergeDirectCitations(next.citations, toolCitations)
                 return next
             }
             state.status = "running"
@@ -632,6 +663,7 @@ final class TaskDetailController: ObservableObject {
             var seenTasks = Set(entry.taskCards.map(\.taskId))
             next.taskCards = entry.taskCards + parsed.taskCards.filter { seenTasks.insert($0.taskId).inserted }
             next.taskReports = entry.taskReports + parsed.taskReports
+            next.citations = mergeDirectCitations(entry.citations, parsed.citations)
             next.presented = mergePresentedFiles(entry.presented, parsed.presented)
             var seenCards = Set(entry.cards.map(\.id))
             next.cards = entry.cards + parsed.cards.filter { seenCards.insert($0.id).inserted }

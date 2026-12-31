@@ -102,6 +102,7 @@ struct ChatTimelineView: View {
     var processErrors: [Int: String] = [:]
     var onRevealProcess: ((AssistantEntry) -> Void)? = nil
     var onRetryProcess: ((AssistantEntry, Int) -> Void)? = nil
+    var loadKbPage: ((String, Int) async throws -> KbPage)? = nil
 
     @State private var following = true
     @State private var pinningBottom = false
@@ -115,6 +116,7 @@ struct ChatTimelineView: View {
     @State private var lastEntryCount = 0
     @State private var metrics: [String: AssistantMetrics] = [:]
     @State private var usageMetrics: UsageBox? = nil
+    @State private var citationRequest: CitationSheetRequest? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -340,6 +342,14 @@ struct ChatTimelineView: View {
                 }
                 .frame(width: outer.size.width, height: outer.size.height)
                 .clipped()
+                .onChange(of: state.entries.map(\.id)) { _, ids in
+                    if let request = citationRequest, !ids.contains(request.answerId) {
+                        citationRequest = nil
+                    }
+                }
+                .sheet(item: $citationRequest) { request in
+                    CitationBottomSheet(request: request, loadKbPage: loadKbPage)
+                }
             }
         }
     }
@@ -436,7 +446,8 @@ struct ChatTimelineView: View {
                              loadingProcess: loadingProcess,
                              processErrors: processErrors,
                              onRevealProcess: { onRevealProcess?(assistant) },
-                             onRetryProcess: { seq in onRetryProcess?(assistant, seq) })
+                             onRetryProcess: { seq in onRetryProcess?(assistant, seq) },
+                             onOpenCitation: { request in citationRequest = request })
             case .compact(let compact):
                 compactRow(compact)
             case .reminder(let reminder):
@@ -592,6 +603,7 @@ struct AssistantRow: View {
     var processErrors: [Int: String] = [:]
     var onRevealProcess: (() -> Void)? = nil
     var onRetryProcess: ((Int) -> Void)? = nil
+    var onOpenCitation: (CitationSheetRequest) -> Void = { _ in }
 
     @State private var processToggled: Bool? = nil
     @State private var copied = false
@@ -610,6 +622,35 @@ struct AssistantRow: View {
         Presentation.visibleReplyText(assistant, policy: policy, processExpanded: processExpanded)
     }
 
+    private var mainCitationScope: CitationAnswerScope {
+        answerScopeForEntry(assistant)
+    }
+
+    private var summaryCitationScope: CitationAnswerScope {
+        guard let worker = assistant.workerSummary else { return CitationAnswerScope() }
+        return answerScopeForWorkerSummary(assistant, summary: worker)
+    }
+
+    private var displayedCitationNumbers: [Int] {
+        var numbers = Set<Int>()
+        if !visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            numbers.formUnion(visibleCitationNumbers(visibleText, scope: mainCitationScope))
+        }
+        if showWorkerSummary, let worker = assistant.workerSummary,
+           !worker.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            numbers.formUnion(visibleCitationNumbers(worker.summary, scope: summaryCitationScope))
+        }
+        return numbers.sorted()
+    }
+
+    private var entryCitationScope: CitationAnswerScope {
+        let hasBody = !visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasBody || assistant.workerSummary == nil || !showWorkerSummary {
+            return mainCitationScope
+        }
+        return summaryCitationScope
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(headerTasks, id: \.taskId) { task in
@@ -625,7 +666,12 @@ struct AssistantRow: View {
             }
             if !visibleText.isEmpty {
                 AssistantMarkdownBubble(text: visibleText, defaultCollapseCode: codeCollapsed,
-                                        onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask)
+                                        onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask,
+                                        citationScope: mainCitationScope,
+                                        onOpenCitation: { number in
+                                            onOpenCitation(.single(answerId: assistant.id, number: number,
+                                                                   scope: mainCitationScope))
+                                        })
                     .contextMenu {
                         Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
                     }
@@ -666,7 +712,12 @@ struct AssistantRow: View {
             }
             if showWorkerSummary, let worker = assistant.workerSummary {
                 WorkerSummaryCardView(worker: worker, codeCollapsed: codeCollapsed,
-                                      onPreviewFence: onPreviewFence, onOpenPreview: onOpenPreview)
+                                      onPreviewFence: onPreviewFence, onOpenPreview: onOpenPreview,
+                                      citationScope: summaryCitationScope,
+                                      onOpenCitation: { number in
+                                          onOpenCitation(.single(answerId: assistant.id, number: number,
+                                                                 scope: summaryCitationScope))
+                                      })
             }
             if !assistant.presented.isEmpty {
                 PresentedFilesRow(files: assistant.presented, onOpenPreview: onOpenPreview)
@@ -715,6 +766,12 @@ struct AssistantRow: View {
             }
             if assistant.live {
                 RunningStatusView(assistant: assistant)
+            }
+            if !assistant.live && !displayedCitationNumbers.isEmpty {
+                CitationSourcesRow(visibleNumbers: displayedCitationNumbers,
+                                   scope: entryCitationScope,
+                                   answerId: assistant.id,
+                                   onOpen: onOpenCitation)
             }
             if let footer {
                 HStack(spacing: 4) {
@@ -1143,6 +1200,8 @@ struct WorkerSummaryCardView: View {
     let codeCollapsed: Bool
     var onPreviewFence: (String, String) -> Void
     var onOpenPreview: (String, String, String) -> Void
+    var citationScope: CitationAnswerScope? = nil
+    var onOpenCitation: ((Int) -> Void)? = nil
     @Environment(\.xColors) private var c
 
     var body: some View {
@@ -1151,7 +1210,9 @@ struct WorkerSummaryCardView: View {
                 text: worker.summary,
                 title: worker.title,
                 defaultCollapseCode: codeCollapsed,
-                onPreviewFence: onPreviewFence
+                onPreviewFence: onPreviewFence,
+                citationScope: citationScope,
+                onOpenCitation: onOpenCitation
             )
         }
         .padding(.horizontal, 14)

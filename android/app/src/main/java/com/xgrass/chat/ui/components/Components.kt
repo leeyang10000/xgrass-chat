@@ -165,8 +165,11 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     val defaultCollapsed by collapsedFlow.collectAsState()
     val openPreview = LocalOpenPreview.current
     val openTask = LocalOpenTask.current
+    val openCitation = LocalOpenCitation.current
     val openTaskRef = remember { java.util.concurrent.atomic.AtomicReference(openTask) }
     openTaskRef.set(openTask)
+    val openCitationRef = remember { java.util.concurrent.atomic.AtomicReference(openCitation) }
+    openCitationRef.set(openCitation)
     val expansionState = remember(defaultCollapsed) { MarkdownPreviewState(defaultCollapsed) }
     val version = remember(expansionState) { androidx.compose.runtime.mutableIntStateOf(0) }
     val styleKey = listOf(
@@ -244,6 +247,9 @@ internal fun rememberMarkwon(): MarkdownRenderer {
                 textColor = colors.blue.toArgb(),
                 backgroundColor = colors.blueSoft.toArgb(),
                 onOpenTask = { id -> openTaskRef.get().invoke(id) },
+                citationTextColor = colors.secondary.toArgb(),
+                citationBackgroundColor = colors.bgSoft.toArgb(),
+                onOpenCitation = { number -> openCitationRef.get()?.invoke(number) },
             ),
         )
         MarkdownRenderer(builder.build(), previewPlugin, styleKey, version)

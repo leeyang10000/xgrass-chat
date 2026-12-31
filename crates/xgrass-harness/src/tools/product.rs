@@ -373,7 +373,7 @@ impl Tool for WebSearchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_search",
-            "Search the web for current information. Returns an optional summary answer and numbered `[n]` sources; put one merged citation marker at the end of each paragraph, e.g. `...down 3.6%. [1,3]` or `[down 3.6%.](cite:1,3)`.",
+            "Search the web for current information. Returns an optional summary answer and numbered `[n]` sources. When a list item uses a source, put one merged citation marker after its final punctuation, e.g. `- **Fact**: ... . [1,3]`. Cite only items that use the source, not items without one.",
             json!({
                 "type": "object",
                 "properties": {
@@ -430,7 +430,7 @@ impl Tool for WebFetchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             "web_fetch",
-            "Fetch the content of a specific HTTP(S) URL and return it decoded to text. Put its `[n]` in the one merged citation marker at the end of the paragraph, e.g. `...down 3.6%. [1]` or `[down 3.6%.](cite:1)`.",
+            "Fetch the content of a specific HTTP(S) URL and return it decoded to text. When an answer item uses this page, put its `[n]` in one merged citation marker after the item's final punctuation, e.g. `- **Fact**: ... . [1]`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -612,8 +612,10 @@ mod tests {
         let web = Arc::new(CitedWeb);
         let search = WebSearchTool::new(web.clone());
         let description = search.schema().description;
-        assert!(description.contains("one merged citation marker at the end of each paragraph"));
-        assert!(description.contains("`...down 3.6%. [1,3]`"));
+        assert!(description.contains("one merged citation marker after its final punctuation"));
+        assert!(description.contains("Cite only items that use the source"));
+        assert!(description.contains("`- **Fact**: ... . [1,3]`"));
+        assert!(!description.contains("each paragraph"));
         let outcome = search.execute(&ctx(), json!({ "queries": ["a"] })).await;
         assert_eq!(outcome.meta.as_ref().unwrap()["citations"][0]["index"], 1);
         assert_eq!(
@@ -623,8 +625,9 @@ mod tests {
 
         let fetch = WebFetchTool::new(web);
         let description = fetch.schema().description;
-        assert!(description.contains("one merged citation marker at the end of the paragraph"));
-        assert!(description.contains("`[down 3.6%.](cite:1)`"));
+        assert!(description.contains("one merged citation marker after the item's final punctuation"));
+        assert!(description.contains("`- **Fact**: ... . [1]`"));
+        assert!(!description.contains("end of the paragraph"));
         let outcome = fetch
             .execute(&ctx(), json!({ "url": "https://b.test" }))
             .await;

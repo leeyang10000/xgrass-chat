@@ -136,6 +136,7 @@ struct ToolUI: Equatable, Sendable, Identifiable {
     var isError: Bool = false
     var running: Bool = false
     var todos: [TodoItem] = []
+    var citations: [Citation] = []
 }
 
 struct AssistantEntry: Equatable, Sendable {
@@ -167,6 +168,8 @@ struct AssistantEntry: Equatable, Sendable {
     var workerSummary: WorkerSummaryCard? = nil
     var workspaceChanges: [WorkspaceChangesView] = []
     var appMessages: [AppMessageView] = []
+    /// Direct tool citations for this answer (legacy/plain answers only).
+    var citations: [Citation] = []
 
     /// Outline counts, pending seqs, or already-loaded steps — one process bar.
     var hasProcessBar: Bool {
@@ -426,7 +429,8 @@ enum ChatReducer {
                     let idValue = t.str("id")
                     return ToolUI(id: idValue.isEmpty ? "\(item.intOrNull("seq") ?? ordinal)-tool" : idValue,
                                   name: t.str("name"), args: t.obj("args") ?? .object([:]), content: t.str("content"),
-                                  isError: t.bool("isError"), running: false, todos: parseTodos(details))
+                                  isError: t.bool("isError"), running: false, todos: parseTodos(details),
+                                  citations: Citation.parse(details?.arr("citations") ?? []))
                 }
                 var planCards: [PlanCard] = []
                 var taskCards: [TaskCard] = []
@@ -466,7 +470,13 @@ enum ChatReducer {
                 let processSummary = processCounts.formatted()
                 let workerSummary: WorkerSummaryCard? = item.obj("workerSummary").map { ws in
                     WorkerSummaryCard(title: ws.strOrNull("title"), summary: ws.str("summary"),
-                                      files: ws.objects("files").compactMap { presentedFileFrom($0) })
+                                      files: ws.objects("files").compactMap { presentedFileFrom($0) },
+                                      citations: Citation.parse(ws.arr("citations")))
+                }
+                var directCitations = Citation.parse(item.arr("citations"))
+                for t in toolObjects {
+                    guard let details = t.obj("details") else { continue }
+                    directCitations = mergeDirectCitations(directCitations, Citation.parse(details.arr("citations")))
                 }
                 if let files = workerSummary?.files {
                     presented = mergePresentedFiles(presented, stampPresentedTaskId(files, report?.taskId))
@@ -491,7 +501,8 @@ enum ChatReducer {
                     durationMs: usageDuration ?? max(0, ts - (roundStart ?? ts)),
                     finalized: true, metrics: metrics, processSeqs: processSeqs,
                     processPending: processPending, processCounts: processCounts, processSummary: processSummary,
-                    workerSummary: workerSummary, workspaceChanges: workspaceChanges, appMessages: appMessages)
+                    workerSummary: workerSummary, workspaceChanges: workspaceChanges, appMessages: appMessages,
+                    citations: directCitations)
                 if let prev = entries.last?.assistant, isReportOnlyAssistant(prev) {
                     entries[entries.count - 1] = .assistant(foldReportIntoReply(prev, assistant))
                 } else if let prev = entries.last?.assistant, report == nil {
@@ -868,7 +879,7 @@ enum ChatReducer {
             ToolUI(id: t.str("tool_call_id").isEmpty ? "tool-\(t.hashValue)" : t.str("tool_call_id"),
                    name: t.str("tool_name"), args: t.obj("args") ?? .object([:]),
                    content: t.str("content"), isError: t.bool("is_error"),
-                   running: t.bool("running", true), todos: parseTodos(t.obj("details")))
+                   running: t.bool("running", true), todos: parseTodos(t.obj("details")), citations: Citation.parse(t.obj("details")?.arr("citations") ?? []))
         }
         let approvals = raw.objects("approvals").map { a in
             ApprovalAsk(requestId: a.str("request_id"), toolName: a.str("tool_name"),
@@ -909,6 +920,7 @@ enum ChatReducer {
         base.thinkingRunning = !thinking.isEmpty || tools.contains { $0.running }
         base.text = raw.str("text")
         base.tools = tools
+        base.citations = mergeDirectCitations(base.citations, tools.flatMap(\.citations))
         if let existingIndex { entries[existingIndex] = .assistant(base) } else { entries.append(.assistant(base)) }
         var next = state
         next.entries = entries
@@ -942,6 +954,7 @@ enum ChatReducer {
             }
             if let value = details.obj("schedule") { schedule = ScheduleRecord.from(value) }
         }
+        let toolCitations = Citation.parse(details?.arr("citations") ?? [])
         var next = withLive(state) { a in
             var copy = a
             if let index = copy.tools.firstIndex(where: { $0.id == event.toolCallId }) {
@@ -950,11 +963,13 @@ enum ChatReducer {
                 copy.tools[index].isError = event.isError
                 copy.tools[index].running = false
                 if !todos.isEmpty { copy.tools[index].todos = todos }
+                if !toolCitations.isEmpty { copy.tools[index].citations = toolCitations }
             } else {
                 copy.tools.append(ToolUI(id: event.toolCallId.isEmpty ? "tool-\(copy.tools.count)" : event.toolCallId,
                                          name: event.toolName, content: event.content, isError: event.isError,
-                                         running: false, todos: todos))
+                                         running: false, todos: todos, citations: toolCitations))
             }
+            copy.citations = mergeDirectCitations(copy.citations, toolCitations)
             if let planCard, !copy.planCards.contains(where: { $0.id == planCard.id }) { copy.planCards.append(planCard) }
             copy.taskCards = mergeTaskCards(copy.taskCards, newTasks)
             copy.presented = mergePresentedFiles(copy.presented, files)
@@ -1127,6 +1142,7 @@ enum ChatReducer {
         next.taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports)
         next.presented = mergePresentedFiles(reportRow.presented, reply.presented)
         next.workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges
+        next.citations = mergeDirectCitations(reportRow.citations, reply.citations)
         return next
     }
 
@@ -1162,6 +1178,7 @@ enum ChatReducer {
         merged.processCounts = prev.processCounts.adding(incoming.processCounts)
         merged.processSummary = merged.processCounts.formatted()
         merged.workerSummary = incoming.workerSummary ?? prev.workerSummary
+        merged.citations = mergeDirectCitations(prev.citations, incoming.citations)
         var seenWorkspace = Set<String>()
         merged.workspaceChanges = (prev.workspaceChanges + incoming.workspaceChanges).filter {
             seenWorkspace.insert("\($0.turn)|\($0.cwd)|\($0.added)|\($0.deleted)|\($0.files.count)").inserted

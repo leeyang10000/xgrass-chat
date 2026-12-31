@@ -83,6 +83,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.PendingAttachment
 import com.xgrass.chat.data.PreviewSource
+import com.xgrass.chat.domain.CitationSheetRequest
 import com.xgrass.chat.domain.TimelineItemBounds
 import com.xgrass.chat.domain.lastTurnHidden
 import com.xgrass.chat.domain.lastTurnStartIndex
@@ -91,6 +92,7 @@ import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
 import com.xgrass.chat.ui.components.ChatCodeBlockState
 import com.xgrass.chat.ui.components.ChatTimeline
+import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
@@ -137,6 +139,11 @@ fun ChatScreen(
     val chatState = rememberUpdatedState(chat)
     val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
     val codeBlockState = remember(session?.generation) { ChatCodeBlockState() }
+    var citationSheet by remember(session?.generation) { mutableStateOf<CitationSheetRequest?>(null) }
+    LaunchedEffect(chat.entries, citationSheet) {
+        val active = citationSheet
+        if (active != null && chat.entries.none { it.id == active.answerId }) citationSheet = null
+    }
     LaunchedEffect(defaultCollapsed) { codeBlockState.defaultCollapsed = defaultCollapsed }
     DisposableEffect(session?.generation) {
         MarkdownRenderCache.clear()
@@ -395,6 +402,7 @@ fun ChatScreen(
                                 onOpenPreview = onOpenPreview,
                                 onOpenApp = { key -> container.appsController.openApp(key) },
                                 onQuote = { container.chatController.addQuote(it) },
+                                onOpenCitation = { citationSheet = it },
                             )
                         }
                     }
@@ -520,6 +528,13 @@ fun ChatScreen(
                 }
             }
         }
+    }
+    citationSheet?.let { request ->
+        CitationBottomSheet(
+            request = request,
+            onDismiss = { citationSheet = null },
+            loadKbPage = container.taskRepository::loadKbPage,
+        )
     }
 }
 

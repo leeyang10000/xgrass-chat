@@ -519,6 +519,8 @@ export interface WorkerSummary {
   title?: string;
   summary: string;
   files?: PresentedFile[];
+  /** Per-delivery source snapshot. Older logs may omit it. */
+  citations?: Citation[];
 }
 
 export interface HistoryTool {

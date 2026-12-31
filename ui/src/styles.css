@@ -13802,3 +13802,40 @@ html[data-reduce-effects] .connection-panel {
     background: var(--surface);
   }
 }
+
+/* ------------------------------------------------- citation source panels */
+
+.citation-floating-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1050;
+  pointer-events: none;
+}
+
+.citation-floating-layer > * {
+  pointer-events: auto;
+}
+
+.task-preview-split {
+  position: relative;
+}
+
+.chat-pane:has(> [data-citation-panel-host][data-mode="docked"]) .transcript {
+  padding-right: 364px;
+}
+
+.chat-pane:has(> [data-citation-panel-host][data-mode="docked"]) .composer-wrap {
+  --composer-wrap-pad-right: 364px;
+}
+
+.chat-pane:has(> [data-citation-panel-host][data-mode="docked"]) .turn-rail {
+  right: 350px;
+}
+
+.chat-pane:has(> [data-citation-panel-host][data-mode="docked"]) .back-bottom {
+  right: 356px;
+}
+
+.task-preview-split:has(> [data-citation-panel-host][data-mode="docked"]) .task-preview-main {
+  margin-right: 340px;
+}

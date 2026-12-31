@@ -56,7 +56,8 @@ enum TaskPreview {
         row.workerSummary = WorkerSummaryCard(
             title: payload.summaryTitle,
             summary: text,
-            files: payload.summaryFiles
+            files: payload.summaryFiles,
+            citations: payload.summaryCitations
         )
         return entries + [.assistant(row)]
     }
@@ -66,8 +67,13 @@ enum TaskPreview {
     static func applyWorkerSummary(_ entries: [ChatEntry], summary: WorkerSummaryCard) -> [ChatEntry] {
         if let index = entries.lastIndex(where: { $0.assistant != nil }),
            var assistant = entries[index].assistant {
-            assistant.workerSummary = summary
-            assistant.presented = mergePresentedFiles(assistant.presented, summary.files)
+            var effective = summary
+            if effective.citations.isEmpty && !assistant.citations.isEmpty {
+                effective = WorkerSummaryCard(title: summary.title, summary: summary.summary,
+                                              files: summary.files, citations: assistant.citations)
+            }
+            assistant.workerSummary = effective
+            assistant.presented = mergePresentedFiles(assistant.presented, effective.files)
             var next = entries
             next[index] = .assistant(assistant)
             return next

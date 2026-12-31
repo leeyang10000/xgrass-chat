@@ -40,6 +40,8 @@ class TaskPreviewTest {
         assertEquals("汇总结果", payload.summaryTitle)
         assertEquals("已合并三份记录。[1]", payload.summary)
         assertEquals("/workspace/汇总.md", payload.summaryFiles.single().path)
+        assertEquals(1, payload.summaryCitations.size)
+        assertEquals("https://example.test", payload.summaryCitations.single().url)
         val question = payload.pendingQuestion
         assertNotNull(question)
         assertEquals("保留原始日期格式吗？", question!!.questions.single().question)
@@ -89,5 +91,25 @@ class TaskPreviewTest {
         assertNull(payload.pendingQuestion)
         assertEquals(0, payload.messages.size)
         assertTrue(TaskDetailState(taskId = 7, entries = emptyList()).latestTodos.isEmpty())
+    }
+
+
+    @Test
+    fun historyParsesTaskReportWorkerSummaryAndToolCitations() {
+        val raw = JsonParser.parseString(
+            """
+            {"messages":[
+              {"role":"assistant","seq":2,"timestamp":2000,"taskReport":{"taskId":17,"status":"completed","summary":"done","citations":[{"index":1,"kind":"web","url":"https://task.test/1"}]}},
+              {"role":"assistant","seq":3,"timestamp":3000,"workerSummary":{"title":"W","summary":"done [1]","files":[],"citations":[{"index":1,"kind":"kb","docId":"doc-1","pageNo":2,"filename":"doc.pdf"}]}},
+              {"role":"assistant","seq":4,"timestamp":4000,"tools":[{"id":"t1","name":"web_search","args":{},"content":"ok","details":{"citations":[{"index":2,"kind":"web","url":"https://tool.test/2"}]}}]}
+            ]}
+            """.trimIndent()
+        ).asJsonObject
+        val entries = ChatReducer.fromHistory(HistoryPayload.fromJson(raw), generation = 1).entries
+        val assistant = entries.first() as com.xgrass.chat.domain.AssistantEntry
+        assertEquals("https://task.test/1", assistant.taskReports.single().citations.single().url)
+        assertEquals("doc-1", assistant.workerSummary?.citations?.single()?.docId)
+        assertEquals("https://tool.test/2", assistant.citations.single().url)
+        assertEquals("https://tool.test/2", assistant.tools.single().citations.single().url)
     }
 }

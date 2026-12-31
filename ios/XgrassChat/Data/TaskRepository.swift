@@ -91,6 +91,16 @@ final class TaskRepository: ObservableObject {
         }
     }
 
+    func loadKbPage(docId: String, pageNo: Int) async throws -> KbPage {
+        guard !docId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, pageNo > 0 else {
+            throw XgrassError.node("Invalid knowledge base page", code: "invalid_kb_page")
+        }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = docId.addingPercentEncoding(withAllowedCharacters: allowed) ?? docId
+        let raw = try await getJSON("/api/kb/page?docId=\(encoded)&page=\(pageNo)")
+        return KbPage.from(raw)
+    }
+
     func load(taskId: Int) async throws -> TaskPreviewPayload { try await loadView(taskId, "full") }
     func loadOutline(taskId: Int) async throws -> TaskPreviewPayload { try await loadView(taskId, "outline") }
     func loadMeta(taskId: Int) async throws -> TaskPreviewPayload { try await loadView(taskId, "meta") }

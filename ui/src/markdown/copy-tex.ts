@@ -1,5 +1,3 @@
-import { stripCitationLinks } from '../citations'
-
 /** Clipboard projection that copies rendered KaTeX formulas as their TeX source. */
 
 /** The whole formula around a node, including the display wrapper that marks display math. */
@@ -24,14 +22,15 @@ export function copyKatexAsTex(event: ClipboardEvent, root: HTMLElement): void {
   if (event.defaultPrevented || event.clipboardData === null || selection === null
     || selection.rangeCount !== 1 || selection.isCollapsed) return
   const range = selection.getRangeAt(0).cloneRange()
-  if (!root.contains(range.commonAncestorContainer)) return
   const startFormula = closestFormula(range.startContainer)
   if (startFormula !== null) range.setStartBefore(startFormula)
   const endFormula = closestFormula(range.endContainer)
   if (endFormula !== null) range.setEndAfter(endFormula)
   const fragment = range.cloneContents()
   const formulas = [...fragment.querySelectorAll('.katex')]
-  if (formulas.length === 0) return
+  const badges = [...fragment.querySelectorAll('[data-citation-badge]')]
+  if (formulas.length === 0 && badges.length === 0) return
+  for (const badge of badges) badge.remove()
   for (const formula of formulas) {
     const tex = formula.querySelector('annotation[encoding="application/x-tex"]')?.textContent?.trim()
     if (tex === undefined) continue
@@ -55,24 +54,10 @@ export function copyKatexAsTex(event: ClipboardEvent, root: HTMLElement): void {
 }
 
 /**
- * Copy the current Markdown selection: formulas as TeX, citation links as the
- * claim text only. A copy that already has neither stays with the browser.
+ * Copy the current Markdown selection: formulas become TeX and citation badge
+ * buttons are omitted. Rendered citation markers are already plain body text,
+ * so selections without formulas or badges keep the browser's own clipboard.
  */
 export function copyMarkdownSelection(event: ClipboardEvent, root: HTMLElement): void {
   copyKatexAsTex(event, root)
-  const data = event.clipboardData
-  if (data === null) return
-  let plain = data.getData('text/plain')
-  if (!plain) {
-    const selection = root.ownerDocument.getSelection()
-    if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed) return
-    if (!root.contains(selection.getRangeAt(0).commonAncestorContainer)) return
-    plain = selection.toString()
-  }
-  const stripped = stripCitationLinks(plain)
-  if (stripped === plain) return
-  data.setData('text/plain', stripped)
-  const html = data.getData('text/html')
-  if (html) data.setData('text/html', stripCitationLinks(html))
-  event.preventDefault()
 }

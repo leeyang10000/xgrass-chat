@@ -287,6 +287,57 @@ data class TaskCard(
     }
 }
 
+/** One numbered web or knowledge-base source shared by an answer. */
+data class Citation(
+    val index: Int,
+    val kind: String = "web",
+    val title: String? = null,
+    val url: String? = null,
+    val snippet: String? = null,
+    val published: String? = null,
+    val host: String? = null,
+    val siteName: String? = null,
+    val image: String? = null,
+    val filename: String? = null,
+    val docId: String? = null,
+    val pageNo: Int? = null,
+    val titlePath: List<String> = emptyList(),
+)
+
+fun citationFromJson(o: JsonObject): Citation? {
+    val index = o.intOrNull("index") ?: return null
+    if (index <= 0) return null
+    val url = o.strOrNull("url")
+    val kind = o.str("kind").ifBlank { if (!url.isNullOrBlank()) "web" else "" }
+    if (kind.isBlank()) return null
+    return Citation(
+        index = index,
+        kind = kind,
+        title = o.strOrNull("title"),
+        url = url,
+        snippet = o.strOrNull("snippet"),
+        published = o.strOrNull("published"),
+        host = o.strOrNull("host"),
+        siteName = o.strOrNull("siteName"),
+        image = o.strOrNull("image"),
+        filename = o.strOrNull("filename"),
+        docId = o.strOrNull("docId"),
+        pageNo = o.intOrNull("pageNo")?.takeIf { it > 0 },
+        titlePath = o.arr("titlePath").strings().map { it.trim() }.filter { it.isNotEmpty() },
+    )
+}
+
+fun parseCitations(arr: JsonArray): List<Citation> {
+    val seen = HashSet<Int>()
+    val out = ArrayList<Citation>()
+    for (o in arr.objects()) {
+        val c = citationFromJson(o) ?: continue
+        if (seen.add(c.index)) out.add(c)
+    }
+    out.sortBy { it.index }
+    return out
+}
+
 data class TaskReportCard(
     val taskId: Int,
     val subAgentName: String = "",
@@ -295,6 +346,7 @@ data class TaskReportCard(
     val title: String? = null,
     val summary: String = "",
     val status: String = "completed",
+    val citations: List<Citation> = emptyList(),
 ) {
     companion object {
         fun fromJson(o: JsonObject) = TaskReportCard(
@@ -305,6 +357,7 @@ data class TaskReportCard(
             title = o.strOrNull("title"),
             summary = o.str("summary"),
             status = o.str("status", "completed"),
+            citations = parseCitations(o.arr("citations")),
         )
     }
 }
@@ -326,6 +379,7 @@ data class WorkerSummaryCard(
     val title: String? = null,
     val summary: String = "",
     val files: List<PresentedFile> = emptyList(),
+    val citations: List<Citation> = emptyList(),
 )
 
 data class WorkspaceChangedFileView(
@@ -357,6 +411,25 @@ data class AppMessageView(
     val markdown: String? = null,
     val timestamp: Long = 0,
 )
+
+/** One knowledge-base page fetched on demand for the in-app reader. */
+data class KbPage(
+    val filename: String = "",
+    val page: Int = 0,
+    val pageCount: Int? = null,
+    val titlePath: List<String> = emptyList(),
+    val text: String = "",
+) {
+    companion object {
+        fun fromJson(o: JsonObject) = KbPage(
+            filename = o.str("filename"),
+            page = o.int("page"),
+            pageCount = o.intOrNull("pageCount")?.takeIf { it > 0 },
+            titlePath = o.arr("titlePath").strings().map { it.trim() }.filter { it.isNotEmpty() },
+            text = o.str("text"),
+        )
+    }
+}
 
 /** Per-turn usage folded from history `usage`, live `context` notes and the `done` fallback. */
 data class AssistantMetrics(
@@ -495,6 +568,7 @@ data class TaskPreviewPayload(
     val summaryTitle: String?,
     val summaryFiles: List<PresentedFile>,
     val pendingQuestion: QuestionAsk?,
+    val summaryCitations: List<Citation> = emptyList(),
 ) {
     companion object {
         fun fromJson(o: JsonObject): TaskPreviewPayload {
@@ -532,6 +606,7 @@ data class TaskPreviewPayload(
                         it.arr("questions").objects().map { q -> QuestionSpec.fromJson(q) },
                     )
                 },
+                summaryCitations = summaryObj?.let { parseCitations(it.arr("citations")) } ?: emptyList(),
             )
         }
     }

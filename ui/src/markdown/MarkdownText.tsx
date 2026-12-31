@@ -28,6 +28,7 @@ import type {
   ReferenceTargets,
 } from "./render";
 import type { Citation } from "../types";
+import type { CitationResolver } from "./list-citations";
 import type { TaskMentionRef } from "../lib/taskMentions";
 import "katex/dist/katex.min.css";
 import "./tokens.css";
@@ -41,6 +42,7 @@ function renderSettled(
   labels: MarkdownLabels,
   omitHtml: boolean,
   citations: readonly Citation[] | undefined,
+  citationResolver: CitationResolver | undefined,
   tasks: readonly TaskMentionRef[] | undefined,
 ): ReactNode[] {
   const root = parseGfmWithMath(text);
@@ -51,6 +53,7 @@ function renderSettled(
     labels,
     omitHtml,
     citations,
+    citationResolver,
     tasks,
     targets,
     footnoteOrder: [],
@@ -90,6 +93,7 @@ class StreamingRenderer {
     private readonly labels: MarkdownLabels,
     readonly omitHtml: boolean,
     readonly citations: readonly Citation[] | undefined,
+    readonly citationResolver: CitationResolver | undefined,
     readonly tasks: readonly TaskMentionRef[] | undefined,
   ) {}
 
@@ -128,6 +132,7 @@ class StreamingRenderer {
         labels: this.labels,
         omitHtml: this.omitHtml,
         citations: this.citations,
+        citationResolver: this.citationResolver,
         tasks: this.tasks,
         targets: frameTargets,
         footnoteOrder: this.frozenFootnoteOrder,
@@ -146,6 +151,7 @@ class StreamingRenderer {
       labels: this.labels,
       omitHtml: this.omitHtml,
       citations: this.citations,
+      citationResolver: this.citationResolver,
       tasks: this.tasks,
       targets: frameTargets,
       footnoteOrder: [...this.frozenFootnoteOrder],
@@ -177,6 +183,7 @@ export const MarkdownText = memo(function MarkdownText({
   variant = "body",
   omitHtml = false,
   citations,
+  citationResolver,
   tasks,
   onImageClick,
   onCodePreview,
@@ -188,6 +195,7 @@ export const MarkdownText = memo(function MarkdownText({
   variant?: "body" | "compact";
   omitHtml?: boolean;
   citations?: readonly Citation[];
+  citationResolver?: CitationResolver;
   tasks?: readonly TaskMentionRef[];
   onImageClick?: (src: string, alt: string) => void;
   onCodePreview?: (name: string, content: string) => void;
@@ -196,26 +204,35 @@ export const MarkdownText = memo(function MarkdownText({
   const streamRef = useRef<StreamingRenderer | null>(null);
   const streamLabelsRef = useRef<MarkdownLabels>(labels);
   const streamCitationsRef = useRef<readonly Citation[] | undefined>(citations);
+  const streamResolverRef = useRef<CitationResolver | undefined>(citationResolver);
   const streamTasksRef = useRef<readonly TaskMentionRef[] | undefined>(tasks);
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null;
-      return renderSettled(text, labels, omitHtml, citations, tasks);
+      return renderSettled(text, labels, omitHtml, citations, citationResolver, tasks);
     }
     if (
       streamRef.current === null ||
       streamLabelsRef.current !== labels ||
       streamRef.current.omitHtml !== omitHtml ||
       streamCitationsRef.current !== citations ||
+      streamResolverRef.current !== citationResolver ||
       streamTasksRef.current !== tasks
     ) {
-      streamRef.current = new StreamingRenderer(labels, omitHtml, citations, tasks);
+      streamRef.current = new StreamingRenderer(
+        labels,
+        omitHtml,
+        citations,
+        citationResolver,
+        tasks,
+      );
       streamLabelsRef.current = labels;
       streamCitationsRef.current = citations;
+      streamResolverRef.current = citationResolver;
       streamTasksRef.current = tasks;
     }
     return streamRef.current.render(text);
-  }, [text, streaming, labels, omitHtml, citations, tasks]);
+  }, [text, streaming, labels, omitHtml, citations, citationResolver, tasks]);
   return (
     <div
       className={clsx("markdown", css.markdown, variant === "compact" && css.compact)}

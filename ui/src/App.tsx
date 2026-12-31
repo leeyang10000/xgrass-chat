@@ -196,6 +196,10 @@ import { planCardFromDetails } from "./plan";
 import { presentedFromDetails } from "./present";
 import { citationsFromDetails, mergeCitations } from "./citations";
 import {
+  CitationPanelHost,
+  CitationSourcesProvider,
+} from "./components/CitationSources";
+import {
   EMPTY_LIVE_STREAM,
   EMPTY_SESSION_STATS,
   clearLiveMeter,
@@ -3010,6 +3014,7 @@ export default function App() {
     <TranscriptPreferencesProvider
       value={{ transcriptView, collapseTiming, foldedReplies, codeBlockCollapsed }}
     >
+      <CitationSourcesProvider sessionKey={connection?.id ?? "disconnected"}>
       <div className="app">
       <header className="topbar">
         <div className="brand">
@@ -3199,6 +3204,7 @@ export default function App() {
         onEnterPlan={() => void changeMode(true)}
         onExitPlan={() => void changeMode(false)}
       />
+      <CitationPanelHost />
         </div>
         {appPlatform.open.length > 0 ? (
           <AppPane
@@ -3276,6 +3282,7 @@ export default function App() {
         />
       ) : null}
       </div>
+      </CitationSourcesProvider>
     </TranscriptPreferencesProvider>
   );
 }

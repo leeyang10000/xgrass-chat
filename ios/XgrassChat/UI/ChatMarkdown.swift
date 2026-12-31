@@ -1,16 +1,30 @@
 import SwiftUI
 import UIKit
 
+struct MarkdownListItem: Equatable {
+    let ordered: Bool
+    let number: Int
+    let text: String
+    let depth: Int
+}
+
 enum MarkdownBlock: Equatable {
     case heading(Int, String)
     case paragraph(String)
     case code(lang: String, text: String)
     case listItem(ordered: Bool, number: Int, text: String)
+    case listBlock([MarkdownListItem])
     case quote(String)
     case table([[String]])
 }
 
 enum MarkdownBlocks {
+    private struct ListMarker {
+        let ordered: Bool
+        let number: Int
+        let text: String
+    }
+
     static func parse(_ source: String) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         let lines = source.components(separatedBy: "\n")
@@ -24,17 +38,20 @@ enum MarkdownBlocks {
         while i < lines.count {
             let line = lines[i]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                flushParagraph()
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                var code: [String] = []
-                i += 1
-                while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    code.append(lines[i]); i += 1
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                // Keep the original fence behavior for triple backticks.
+                if trimmed.hasPrefix("```") {
+                    flushParagraph()
+                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    var code: [String] = []
+                    i += 1
+                    while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        code.append(lines[i]); i += 1
+                    }
+                    if i < lines.count { i += 1 }
+                    blocks.append(.code(lang: lang, text: code.joined(separator: "\n")))
+                    continue
                 }
-                if i < lines.count { i += 1 }
-                blocks.append(.code(lang: lang, text: code.joined(separator: "\n")))
-                continue
             }
             if trimmed.isEmpty { flushParagraph(); i += 1; continue }
             if let heading = headingLevel(trimmed) {
@@ -64,14 +81,75 @@ enum MarkdownBlocks {
                 }
                 blocks.append(.table(rows)); continue
             }
-            if let item = listItem(trimmed) {
+            if listMarker(trimmed) != nil {
                 flushParagraph()
-                blocks.append(.listItem(ordered: item.ordered, number: item.number, text: item.text)); i += 1; continue
+                let parsed = parseList(lines, &i)
+                if !parsed.isEmpty { blocks.append(.listBlock(parsed)) }
+                continue
             }
             paragraph.append(line); i += 1
         }
         flushParagraph()
         return blocks
+    }
+
+    private static func parseList(_ lines: [String], _ i: inout Int) -> [MarkdownListItem] {
+        var items: [MarkdownListItem] = []
+        var indentStack: [Int] = []
+        var pendingBlank = false
+        while i < lines.count {
+            let raw = lines[i]
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                var j = i + 1
+                while j < lines.count && lines[j].trimmingCharacters(in: .whitespaces).isEmpty { j += 1 }
+                guard j < lines.count else { break }
+                let nextRaw = lines[j]
+                let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
+                let nextLead = leadingSpaces(nextRaw)
+                if listMarker(nextTrimmed) != nil || nextLead >= 2 {
+                    pendingBlank = true
+                    i = j
+                    continue
+                }
+                break
+            }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") || headingLevel(trimmed) != nil ||
+                trimmed.hasPrefix(">") || trimmed.hasPrefix("|") || isTableSeparator(trimmed) {
+                break
+            }
+            let lead = leadingSpaces(raw)
+            if let marker = listMarker(trimmed) {
+                while let last = indentStack.last, last >= lead { indentStack.removeLast() }
+                let depth = indentStack.count
+                indentStack.append(lead)
+                items.append(MarkdownListItem(ordered: marker.ordered, number: marker.number, text: marker.text, depth: depth))
+                pendingBlank = false
+                i += 1
+                continue
+            }
+            if let last = items.indices.last, lead >= 2 || !pendingBlank {
+                let separator = pendingBlank ? "\n\n" : "\n"
+                let previous = items[last]
+                items[last] = MarkdownListItem(ordered: previous.ordered, number: previous.number,
+                                               text: previous.text + separator + trimmed, depth: previous.depth)
+                pendingBlank = false
+                i += 1
+                continue
+            }
+            break
+        }
+        return items
+    }
+
+    private static func leadingSpaces(_ line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " { count += 1 }
+            else if ch == "\t" { count += 4 }
+            else { break }
+        }
+        return count
     }
 
     private static func headingLevel(_ line: String) -> Int? {
@@ -81,9 +159,9 @@ enum MarkdownBlocks {
         return count
     }
 
-    private static func listItem(_ line: String) -> (ordered: Bool, number: Int, text: String)? {
+    private static func listMarker(_ line: String) -> ListMarker? {
         for marker in ["- ", "* ", "+ "] where line.hasPrefix(marker) {
-            return (false, 0, String(line.dropFirst(marker.count)))
+            return ListMarker(ordered: false, number: 0, text: String(line.dropFirst(marker.count)))
         }
         var digits = ""
         for ch in line {
@@ -92,7 +170,7 @@ enum MarkdownBlocks {
         if !digits.isEmpty {
             let rest = line.dropFirst(digits.count)
             if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
-                return (true, Int(digits) ?? 1, String(rest.dropFirst(2)))
+                return ListMarker(ordered: true, number: Int(digits) ?? 1, text: String(rest.dropFirst(2)))
             }
         }
         return nil
@@ -128,11 +206,14 @@ struct AssistantMarkdownBubble: View {
     var onPreviewFence: ((String, String) -> Void)? = nil
     var tasks: [TaskMentionRef] = []
     var onOpenTask: ((Int) -> Void)? = nil
+    var citationScope: CitationAnswerScope? = nil
+    var onOpenCitation: ((Int) -> Void)? = nil
     @Environment(\.xColors) private var c
 
     var body: some View {
         ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
-                         onPreviewFence: onPreviewFence, tasks: tasks, onOpenTask: onOpenTask)
+                         onPreviewFence: onPreviewFence, tasks: tasks, onOpenTask: onOpenTask,
+                         citationScope: citationScope, onOpenCitation: onOpenCitation)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -151,6 +232,8 @@ struct ChatMarkdownView: View {
     var onPreviewFence: ((String, String) -> Void)? = nil
     var tasks: [TaskMentionRef] = []
     var onOpenTask: ((Int) -> Void)? = nil
+    var citationScope: CitationAnswerScope? = nil
+    var onOpenCitation: ((Int) -> Void)? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -159,7 +242,8 @@ struct ChatMarkdownView: View {
     private var bodyColor: Color { compact ? c.secondary : c.text }
 
     var body: some View {
-        let blocks = MarkdownBlocks.parse(text)
+        let projected = citationScope.map { projectCitationMarkdown(text, scope: $0).markdown } ?? text
+        let blocks = MarkdownBlocks.parse(projected)
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
@@ -167,6 +251,12 @@ struct ChatMarkdownView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == "xgrass-cite" {
+                let raw = url.absoluteString.replacingOccurrences(of: "xgrass-cite:", with: "")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if let number = Int(raw), number > 0 { onOpenCitation?(number) }
+                return .handled
+            }
             guard url.scheme == "xgrass-task" else { return .systemAction }
             let raw = url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if let id = Int(raw) {
@@ -177,11 +267,12 @@ struct ChatMarkdownView: View {
         })
     }
 
-    private func inlineText(_ text: String) -> AttributedString {
-        guard !tasks.isEmpty else { return styleInlineMarkdown(inlineMarkdown(text)) }
+    private func inlineText(_ text: String, baseSize: CGFloat? = nil) -> AttributedString {
+        let size = baseSize ?? bodySize
+        guard !tasks.isEmpty else { return styleInlineMarkdown(inlineMarkdown(text), baseSize: size) }
         let parts = TaskMentions.split(text, tasks: tasks)
         if !parts.contains(where: { if case .task = $0 { return true }; return false }) {
-            return styleInlineMarkdown(inlineMarkdown(text))
+            return styleInlineMarkdown(inlineMarkdown(text), baseSize: size)
         }
         var result = AttributedString()
         for part in parts {
@@ -197,13 +288,21 @@ struct ChatMarkdownView: View {
                 result += chip
             }
         }
-        return styleInlineMarkdown(result)
+        return styleInlineMarkdown(result, baseSize: size)
     }
 
-    private func styleInlineMarkdown(_ text: AttributedString) -> AttributedString {
+    private func styleInlineMarkdown(_ text: AttributedString, baseSize: CGFloat? = nil, citationBadgeSize: CGFloat? = nil) -> AttributedString {
         var styled = text
         let codeSize = (compact ? 12 : 13) * scale
+        let size = baseSize ?? bodySize
+        let badgeSize = citationBadgeSize ?? max(10, size * 0.78)
         for run in styled.runs {
+            if run.link?.scheme == "xgrass-cite" {
+                styled[run.range].font = .system(size: badgeSize, weight: .medium)
+                styled[run.range].foregroundColor = c.secondary
+                styled[run.range].backgroundColor = c.bgSoft
+                continue
+            }
             guard run.inlinePresentationIntent?.contains(.code) == true else { continue }
             styled[run.range].font = .system(size: codeSize, design: .monospaced)
             styled[run.range].backgroundColor = c.codeBg
@@ -231,17 +330,12 @@ struct ChatMarkdownView: View {
         case .code(let lang, let text):
             CodeBlockView(lang: lang, code: text, defaultCollapsed: defaultCollapseCode, onPreview: onPreviewFence)
         case .listItem(let ordered, let number, let text):
-            HStack(alignment: .top, spacing: compact ? 6 : 8) {
-                Text(ordered ? "\(number)." : "•")
-                    .font(.system(size: bodySize, weight: .regular))
-                    .foregroundStyle(c.tertiary)
-                    .frame(minWidth: compact ? 14 : 16, alignment: .trailing)
-                Text(inlineText(text))
-                    .font(.system(size: bodySize, weight: .regular))
-                    .tracking(0)
-                    .foregroundStyle(bodyColor)
-                    .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
-                    .textSelection(.enabled)
+            listRow(ordered: ordered, number: number, text: text, depth: 0)
+        case .listBlock(let items):
+            VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    listRow(ordered: item.ordered, number: item.number, text: item.text, depth: item.depth)
+                }
             }
         case .quote(let text):
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
@@ -260,7 +354,7 @@ struct ChatMarkdownView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(styleInlineMarkdown(inlineMarkdown(cell)))
+                                Text(styleInlineMarkdown(inlineMarkdown(cell), baseSize: 13 * scale, citationBadgeSize: 10 * scale))
                                     .font(.system(size: 13 * scale, weight: rowIndex == 0 ? .semibold : .regular))
                                     .foregroundStyle(c.text)
                                     .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
@@ -276,6 +370,24 @@ struct ChatMarkdownView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
         }
+    }
+
+    @ViewBuilder
+    private func listRow(ordered: Bool, number: Int, text: String, depth: Int) -> some View {
+        HStack(alignment: .top, spacing: compact ? 6 : 8) {
+            Text(ordered ? "\(number)." : "•")
+                .font(.system(size: bodySize, weight: .regular))
+                .foregroundStyle(c.tertiary)
+                .frame(minWidth: compact ? 14 : 16, alignment: .trailing)
+            Text(inlineText(text, baseSize: bodySize))
+                .font(.system(size: bodySize, weight: .regular))
+                .tracking(0)
+                .foregroundStyle(bodyColor)
+                .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, CGFloat(depth) * 14)
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
@@ -326,18 +438,23 @@ struct CollapsibleMarkdownView: View {
     var defaultCollapseCode: Bool = true
     var compact: Bool = false
     var onPreviewFence: ((String, String) -> Void)? = nil
+    var citationScope: CitationAnswerScope? = nil
+    var onOpenCitation: ((Int) -> Void)? = nil
     @State private var collapsed: Bool
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
     init(text: String, title: String? = nil, defaultCollapseCode: Bool = true, compact: Bool = false,
-         onPreviewFence: ((String, String) -> Void)? = nil, defaultCollapsed: Bool = true) {
+         onPreviewFence: ((String, String) -> Void)? = nil, defaultCollapsed: Bool = true,
+         citationScope: CitationAnswerScope? = nil, onOpenCitation: ((Int) -> Void)? = nil) {
         self.text = text
         self.title = title
         self.defaultCollapseCode = defaultCollapseCode
         self.compact = compact
         self.onPreviewFence = onPreviewFence
+        self.citationScope = citationScope
+        self.onOpenCitation = onOpenCitation
         self._collapsed = State(initialValue: defaultCollapsed)
     }
 
@@ -383,7 +500,8 @@ struct CollapsibleMarkdownView: View {
             }
             if !text.isEmpty {
                 ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
-                                 compact: compact, onPreviewFence: onPreviewFence)
+                                 compact: compact, onPreviewFence: onPreviewFence,
+                                 citationScope: citationScope, onOpenCitation: onOpenCitation)
                     .frame(maxHeight: isCollapsed
                            ? CodeBlockChrome.peekHeight(fontSize: fontSize, lineSpacing: compact ? 2 : 4)
                            : nil,

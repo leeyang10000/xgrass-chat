@@ -1,5 +1,6 @@
 package com.xgrass.chat.domain
 
+import com.xgrass.chat.data.Citation
 import com.xgrass.chat.data.TaskReportCard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -255,4 +256,29 @@ class TurnActionsTest {
     }
 
     private fun <K, V> Map<K, V>.getValueOrNull(key: K): V? = this[key]
+
+
+    @Test
+    fun footerCopyStripsCitationProtocolsButKeepsBodyAndOtherMarkdown() {
+        val entry = assistant(
+            id = "a",
+            text = "- Fact [](cite:t17:1,3) and `arr[1]`.\n- No source.",
+            reports = listOf(
+                TaskReportCard(
+                    taskId = 17,
+                    title = "Report",
+                    summary = "- Point [](cite:t17:2)",
+                    citations = listOf(Citation(1, "web", url = "https://a.test/1")),
+                ),
+            ),
+        )
+        val footer = deriveTurnFooters(listOf(user("u"), entry)).getValue("a")
+        assertEquals(
+            "- Fact  and `arr[1]`.\n- No source.",
+            footer.text.lines().take(2).joinToString("\n"),
+        )
+        assertFalse(footer.text.contains("cite:"))
+        assertEquals(true, footer.text.contains("Report"))
+        assertEquals(true, footer.text.contains("- Point"))
+    }
 }

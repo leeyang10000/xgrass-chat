@@ -25,14 +25,14 @@ data class TurnFooterTarget(
 )
 
 private fun AssistantEntry.copyText(): String = buildList {
-    if (text.isNotBlank()) add(text)
+    if (text.isNotBlank()) add(stripCitationsForCopy(text))
     for (report in taskReports) {
-        report.title?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
-        report.summary.trim().takeIf { it.isNotEmpty() && it != text.trim() }?.let(::add)
+        report.title?.trim()?.takeIf { it.isNotEmpty() }?.let { add(stripCitationsForCopy(it)) }
+        report.summary.trim().takeIf { it.isNotEmpty() && it != text.trim() }?.let { add(stripCitationsForCopy(it)) }
     }
     workerSummary?.let { worker ->
-        worker.title?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
-        worker.summary.trim().takeIf { it.isNotEmpty() }?.let(::add)
+        worker.title?.trim()?.takeIf { it.isNotEmpty() }?.let { add(stripCitationsForCopy(it)) }
+        worker.summary.trim().takeIf { it.isNotEmpty() }?.let { add(stripCitationsForCopy(it)) }
     }
 }.joinToString("\n\n")
 

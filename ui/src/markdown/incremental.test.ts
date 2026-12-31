@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { IncrementalMarkdownParser } from "./incremental.ts";
+import { sanitizeStreamingCitations } from "../citations.ts";
+import { buildAnswerCitations } from "../citations.ts";
+import { projectCitationBlocks } from "./list-citations.ts";
 
 function parse(text: string) {
   return fromMarkdown(text);
@@ -47,4 +50,58 @@ test("appending to a frozen document only reparses the tail", () => {
   assert.equal(after.frozen.length, before.frozen.length);
   assert.equal(after.frozen[0]?.key, before.frozen[0]?.key);
   assert.ok(after.tail.length >= 1);
+});
+
+test("citation markers split across chunks resolve only when complete and sources arrive", () => {
+  const parser = new IncrementalMarkdownParser(parse);
+  const scope = buildAnswerCitations({
+    taskReports: [
+      {
+        taskId: 17,
+        citations: [
+          { index: 1, kind: "web", url: "https://a.test/1" },
+          { index: 3, kind: "web", url: "https://a.test/3" },
+        ],
+      },
+    ],
+  });
+  const chunks = [
+    "Intro\n\nSecond\n\n- Fact [](cite:t17:1",
+    ",3)",
+  ];
+  let text = "";
+  let partialVisible: number[] = [];
+  for (const [index, chunk] of chunks.entries()) {
+    text += chunk;
+    const safe = sanitizeStreamingCitations(text, true);
+    const { frozen, tail } = parser.update(safe);
+    const projection = projectCitationBlocks(
+      [...frozen, ...tail].map((block) => block.node),
+      scope,
+    );
+    if (index === 0) partialVisible = projection.visible;
+    else assert.deepEqual(projection.visible, [1, 3]);
+  }
+  assert.deepEqual(partialVisible, []);
+  assert.ok(text.includes("[](cite:t17:1,3)"));
+});
+
+test("frozen blocks pick up a late source catalogue on the next render", () => {
+  const parser = new IncrementalMarkdownParser(parse);
+  const first = parser.update(
+    "- **First**: value [](cite:t17:1)\n\n- **Second**: other\n\nTail\n\nMore\n\nEnd\n\n",
+  );
+  const blocks = [...first.frozen, ...first.tail].map((block) => block.node);
+  const empty = buildAnswerCitations({ taskReports: [{ taskId: 17, citations: [] }] });
+  assert.deepEqual(projectCitationBlocks(blocks, empty).visible, []);
+  const late = buildAnswerCitations({
+    taskReports: [
+      {
+        taskId: 17,
+        citations: [{ index: 1, kind: "web", url: "https://a.test/1" }],
+      },
+    ],
+  });
+  assert.deepEqual(projectCitationBlocks(blocks, late).visible, [1]);
+  assert.ok(first.frozen.some((block) => block.node.type === "list"));
 });

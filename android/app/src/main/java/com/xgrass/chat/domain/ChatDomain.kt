@@ -6,7 +6,9 @@ import com.xgrass.chat.data.AssistantMetrics
 import com.xgrass.chat.data.AttachmentRef
 import com.xgrass.chat.data.ApprovalAsk
 import com.xgrass.chat.data.ChatEvent
+import com.xgrass.chat.data.Citation
 import com.xgrass.chat.data.HistoryPayload
+import com.xgrass.chat.data.parseCitations
 import com.xgrass.chat.data.Json
 import com.xgrass.chat.data.PlanCard
 import com.xgrass.chat.data.PlanReviewAsk
@@ -148,6 +150,7 @@ data class ToolUi(
     val isError: Boolean = false,
     val running: Boolean = false,
     val todos: List<TodoItem> = emptyList(),
+    val citations: List<Citation> = emptyList(),
 )
 
 data class AssistantEntry(
@@ -180,6 +183,8 @@ data class AssistantEntry(
     val workerSummary: WorkerSummaryCard? = null,
     val workspaceChanges: List<WorkspaceChangesView> = emptyList(),
     val appMessages: List<AppMessageView> = emptyList(),
+    /** Direct tool citations for this answer (legacy/plain answers only). */
+    val citations: List<Citation> = emptyList(),
 ) : ChatEntry {
     /** Outline counts, pending seqs, or already-loaded steps — one process bar. */
     val hasProcessBar: Boolean
@@ -458,7 +463,14 @@ object ChatReducer {
                             isError = t.bool("isError"),
                             running = false,
                             todos = parseTodos(details),
+                            citations = details?.let { parseCitations(it.arr("citations")) } ?: emptyList(),
                         )
+                    }
+                    val directCitations = ArrayList<Citation>()
+                    for (c in parseCitations(item.arr("citations"))) directCitations.add(c)
+                    for (t in item.arr("tools").objects()) {
+                        val details = t.obj("details") ?: continue
+                        for (c in parseCitations(details.arr("citations"))) directCitations.add(c)
                     }
                     val planCards = ArrayList<PlanCard>()
                     val taskCards = ArrayList<TaskCard>()
@@ -503,6 +515,7 @@ object ChatReducer {
                             title = ws.strOrNull("title"),
                             summary = ws.str("summary"),
                             files = ws.arr("files").objects().mapNotNull { f -> presentedFileFrom(f) },
+                            citations = parseCitations(ws.arr("citations")),
                         )
                     }
                     mergedPresented = mergePresentedFiles(
@@ -550,6 +563,7 @@ object ChatReducer {
                         workerSummary = workerSummary,
                         workspaceChanges = workspaceChanges,
                         appMessages = appMessages,
+                        citations = mergeDirectCitations(emptyList(), directCitations),
                     )
                     val prev = entries.lastOrNull() as? AssistantEntry
                     when {
@@ -893,6 +907,7 @@ object ChatReducer {
                 isError = t.bool("is_error"),
                 running = t.bool("running", true),
                 todos = parseTodos(t.obj("details")),
+                citations = t.obj("details")?.let { parseCitations(it.arr("citations")) } ?: emptyList(),
             )
         }
         val approvals = raw.arr("approvals").objects().map { a ->
@@ -928,6 +943,7 @@ object ChatReducer {
         val hydrated = reopenLiveAssistant(base).copy(
             thinking = thinking, thinkingRunning = thinking.isNotEmpty() || tools.any { it.running },
             text = text, tools = tools,
+            citations = mergeDirectCitations(base.citations, tools.flatMap { it.citations }),
         )
         val entries = if (existingIndex >= 0) baseEntries.toMutableList().also { it[existingIndex] = hydrated }
         else baseEntries + hydrated
@@ -944,6 +960,7 @@ object ChatReducer {
     private fun applyToolEnd(state: ChatState, event: ChatEvent): ChatState {
         val details = event.details
         val todos = parseTodos(details)
+        val toolCitations = details?.let { parseCitations(it.arr("citations")) } ?: emptyList()
         val planCard: PlanCard?
         val newTasks = ArrayList<TaskCard>()
         val files = ArrayList<PresentedFile>()
@@ -973,10 +990,12 @@ object ChatReducer {
                     isError = event.isError,
                     running = false,
                     todos = if (todos.isNotEmpty()) todos else it.todos,
+                    citations = if (toolCitations.isNotEmpty()) toolCitations else it.citations,
                 ) else it
             } else a.tools + ToolUi(
                 event.toolCallId.ifEmpty { "tool-${a.tools.size}" }, event.toolName,
                 content = event.content, isError = event.isError, running = false, todos = todos,
+                citations = toolCitations,
             )
             var next = a.copy(
                 tools = updatedTools,
@@ -984,6 +1003,7 @@ object ChatReducer {
                 taskCards = mergeTaskCards(a.taskCards, newTasks),
                 presented = mergePresentedFiles(a.presented, files),
                 cards = schedule?.let { if (a.cards.any { c -> c.id == it.id }) a.cards else a.cards + it } ?: a.cards,
+                citations = mergeDirectCitations(a.citations, toolCitations),
             )
             next
         }.let { s ->
@@ -1189,6 +1209,7 @@ object ChatReducer {
             taskReports = mergeTaskReports(reportRow.taskReports, reply.taskReports),
             presented = mergePresentedFiles(reportRow.presented, reply.presented),
             workspaceChanges = reportRow.workspaceChanges + reply.workspaceChanges,
+            citations = mergeDirectCitations(reportRow.citations, reply.citations),
         )
 
     private fun foldTrailingReportOnly(entries: MutableList<ChatEntry>) {
@@ -1231,6 +1252,7 @@ object ChatReducer {
             processCounts = processCounts,
             processSummary = processCounts.formatted(),
             workerSummary = incoming.workerSummary ?: prev.workerSummary,
+            citations = mergeDirectCitations(prev.citations, incoming.citations),
             workspaceChanges = (prev.workspaceChanges + incoming.workspaceChanges)
                 .distinctBy { "${it.turn}|${it.cwd}|${it.added}|${it.deleted}|${it.files.size}" },
             appMessages = (prev.appMessages + incoming.appMessages).distinctBy { it.id },

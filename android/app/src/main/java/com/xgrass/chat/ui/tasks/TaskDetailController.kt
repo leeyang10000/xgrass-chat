@@ -2,7 +2,9 @@ package com.xgrass.chat.ui.tasks
 
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.ChatEvent
+import com.xgrass.chat.data.Citation
 import com.xgrass.chat.data.HarnessError
+import com.xgrass.chat.data.parseCitations
 import com.xgrass.chat.data.HistoryPayload
 import com.google.gson.JsonObject
 import com.xgrass.chat.data.PresentedFile
@@ -22,6 +24,7 @@ import com.xgrass.chat.data.str
 import com.xgrass.chat.data.strOrNull
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
+import com.xgrass.chat.domain.mergeDirectCitations
 import com.xgrass.chat.domain.ChatReducer
 import com.xgrass.chat.domain.reopenLiveAssistant
 import com.xgrass.chat.domain.ComposerCommands
@@ -55,6 +58,7 @@ data class TaskDetailState(
     val summaryTitle: String? = null,
     val summary: String? = null,
     val summaryFiles: List<PresentedFile> = emptyList(),
+    val summaryCitations: List<Citation> = emptyList(),
     val retryText: String? = null,
     val live: Boolean = false,
     /** Outline seqs currently loading their tool bodies. */
@@ -324,6 +328,7 @@ class TaskDetailController(
             planCards = if (parsed.planCards.isNotEmpty()) parsed.planCards else entry.planCards,
             taskCards = (entry.taskCards + parsed.taskCards).distinctBy { it.taskId },
             taskReports = entry.taskReports + parsed.taskReports,
+            citations = mergeDirectCitations(entry.citations, parsed.citations),
             presented = mergePresentedFiles(entry.presented, parsed.presented),
             cards = (entry.cards + parsed.cards).distinctBy { it.id },
             processSeqs = remaining,
@@ -482,7 +487,14 @@ class TaskDetailController(
             adjusted[lastIndex] = reopenLiveAssistant(a)
         }
         val fallback = if (payload.summary.isNullOrBlank() && payload.summaryFiles.isEmpty()) {
-            payload.copy(summary = state.summary, summaryTitle = state.summaryTitle, summaryFiles = state.summaryFiles)
+            payload.copy(
+                summary = state.summary,
+                summaryTitle = state.summaryTitle,
+                summaryFiles = state.summaryFiles,
+                summaryCitations = state.summaryCitations,
+            )
+        } else if (payload.summaryCitations.isEmpty()) {
+            payload.copy(summaryCitations = state.summaryCitations)
         } else payload
         return attachTrailingSummary(applyCachedTurns(adjusted, gen), fallback)
     }
@@ -494,11 +506,18 @@ class TaskDetailController(
                 val text = agent.strOrNull("summary")?.takeIf { it.isNotBlank() } ?: return
                 val files = agent.arr("files").objects().mapNotNull { f -> presentedFileFrom(f) }
                 val title = agent.strOrNull("title")
+                val snapshot = parseCitations(agent.arr("citations"))
+                val fallback = state.entries.lastOrNull { it is AssistantEntry }?.let { (it as AssistantEntry).citations } ?: emptyList()
+                val citations = if (snapshot.isNotEmpty()) snapshot else fallback
                 publish(state.copy(
-                    entries = applyWorkerSummary(state.entries, WorkerSummaryCard(title, text, files)),
+                    entries = applyWorkerSummary(
+                        state.entries,
+                        WorkerSummaryCard(title, text, files, citations = citations),
+                    ),
                     summaryTitle = title,
                     summary = text,
                     summaryFiles = files,
+                    summaryCitations = citations,
                 ))
             }
             "subagent-settled" -> {
@@ -526,14 +545,21 @@ class TaskDetailController(
                 val text = report?.summary?.takeIf { it.isNotBlank() } ?: event.summary.ifBlank { state.summary }
                 val title = report?.title ?: state.summaryTitle
                 val files = event.files.ifEmpty { state.summaryFiles }
+                val reportCitations = report?.citations ?: emptyList()
+                val fallback = state.entries.lastOrNull { it is AssistantEntry }?.let { (it as AssistantEntry).citations } ?: emptyList()
+                val citations = if (reportCitations.isNotEmpty()) reportCitations else fallback
                 val settled = settleLive(state.entries, status)
                 val entries = if (text.isNullOrBlank() && files.isEmpty()) settled
-                    else applyWorkerSummary(settled, WorkerSummaryCard(title, text.orEmpty(), files))
+                    else applyWorkerSummary(
+                        settled,
+                        WorkerSummaryCard(title, text.orEmpty(), files, citations = citations),
+                    )
                 publish(state.copy(
                     status = status,
                     summary = text,
                     summaryTitle = title,
                     summaryFiles = files,
+                    summaryCitations = citations,
                     entries = entries,
                     pendingQuestion = null,
                     retryText = null,
@@ -605,12 +631,23 @@ class TaskDetailController(
                 val content = agent.str("content")
                 val details = agent.obj("details")
                 val todos = parseTodos(details)
+                val toolCitations = details?.let { parseCitations(it.arr("citations")) } ?: emptyList()
                 val files = details?.arr("files")?.objects()?.mapNotNull { f -> presentedFileFrom(f) } ?: emptyList()
                 val entries = updateLive { a ->
                     val tools = a.tools.map {
-                        if (it.id == id) it.copy(content = content.ifEmpty { it.content }, isError = agent.bool("isError") || agent.bool("is_error"), running = false, todos = if (todos.isNotEmpty()) todos else it.todos) else it
+                        if (it.id == id) it.copy(
+                            content = content.ifEmpty { it.content },
+                            isError = agent.bool("isError") || agent.bool("is_error"),
+                            running = false,
+                            todos = if (todos.isNotEmpty()) todos else it.todos,
+                            citations = if (toolCitations.isNotEmpty()) toolCitations else it.citations,
+                        ) else it
                     }
-                    a.copy(tools = tools, presented = mergePresentedFiles(a.presented, files))
+                    a.copy(
+                        tools = tools,
+                        presented = mergePresentedFiles(a.presented, files),
+                        citations = mergeDirectCitations(a.citations, toolCitations),
+                    )
                 }
                 publish(state.copy(entries = entries, status = "running"))
                 return

@@ -46,7 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.PreviewSource
+import com.xgrass.chat.domain.CitationAnswerScope
 import com.xgrass.chat.domain.PreviewKindClassifier
+import com.xgrass.chat.domain.projectCitationMarkdown
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalOpenTask
@@ -71,6 +73,7 @@ class ChatCodeBlockState {
 }
 
 val LocalChatCodeBlockState = compositionLocalOf<ChatCodeBlockState?> { null }
+val LocalOpenCitation = compositionLocalOf<((Int) -> Unit)?> { null }
 
 internal sealed interface ChatMarkdownSegment {
     data class Prose(val text: String) : ChatMarkdownSegment
@@ -157,6 +160,8 @@ internal fun CollapsibleMarkdownText(
     text: String,
     messageKey: String,
     leading: (@Composable RowScope.() -> Unit)? = null,
+    citationScope: CitationAnswerScope? = null,
+    onOpenCitation: ((Int) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -186,7 +191,7 @@ internal fun CollapsibleMarkdownText(
         }
         if (text.isNotBlank()) {
             Box(Modifier.fillMaxWidth().then(if (collapsed) Modifier.heightIn(max = peek).clipToBounds() else Modifier)) {
-                ChatMarkdownText(text, messageKey)
+                ChatMarkdownText(text, messageKey, citationScope = citationScope, onOpenCitation = onOpenCitation)
                 if (collapsed) {
                     Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                         0.3f to c.surface.copy(alpha = 0f), 0.7f to c.surface.copy(alpha = 0.72f), 1f to c.surface,
@@ -206,9 +211,14 @@ fun ChatMarkdownText(
     compact: Boolean = false,
     tasks: List<com.xgrass.chat.domain.TaskMentionRef> = emptyList(),
     onOpenTask: ((Int) -> Unit)? = null,
+    citationScope: CitationAnswerScope? = null,
+    onOpenCitation: ((Int) -> Unit)? = null,
 ) {
     val inheritedOpenTask = LocalOpenTask.current
-    CompositionLocalProvider(LocalOpenTask provides (onOpenTask ?: inheritedOpenTask)) {
+    CompositionLocalProvider(
+        LocalOpenTask provides (onOpenTask ?: inheritedOpenTask),
+        LocalOpenCitation provides onOpenCitation,
+    ) {
         ChatMarkdownTextBody(
             text = text,
             messageKey = messageKey,
@@ -216,6 +226,7 @@ fun ChatMarkdownText(
             selectable = selectable,
             compact = compact,
             tasks = tasks,
+            citationScope = citationScope,
         )
     }
 }
@@ -228,6 +239,7 @@ private fun ChatMarkdownTextBody(
     selectable: Boolean,
     compact: Boolean,
     tasks: List<com.xgrass.chat.domain.TaskMentionRef>,
+    citationScope: CitationAnswerScope?,
 ) {
     val segments = remember(text) { splitChatMarkdown(text) }
     val renderer = rememberMarkwon()
@@ -240,9 +252,13 @@ private fun ChatMarkdownTextBody(
         for (segment in segments) {
             when (segment) {
                 is ChatMarkdownSegment.Prose -> {
-                    val source = remember(segment.text, tasks, locale) {
-                        if (tasks.isEmpty()) segment.text
-                        else com.xgrass.chat.domain.withTaskMentionMarkdown(segment.text, tasks, locale)
+                    val projected = remember(segment.text, citationScope) {
+                        if (citationScope == null) segment.text
+                        else projectCitationMarkdown(segment.text, citationScope).markdown
+                    }
+                    val source = remember(projected, tasks, locale) {
+                        if (tasks.isEmpty()) projected
+                        else com.xgrass.chat.domain.withTaskMentionMarkdown(projected, tasks, locale)
                     }
                     MarkdownText(
                         text = source,
@@ -278,6 +294,8 @@ fun AssistantMarkdownBubble(
     selectable: Boolean = true,
     tasks: List<com.xgrass.chat.domain.TaskMentionRef> = emptyList(),
     onOpenTask: ((Int) -> Unit)? = null,
+    citationScope: CitationAnswerScope? = null,
+    onOpenCitation: ((Int) -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
@@ -287,6 +305,8 @@ fun AssistantMarkdownBubble(
         selectable = selectable,
         tasks = tasks,
         onOpenTask = onOpenTask,
+        citationScope = citationScope,
+        onOpenCitation = onOpenCitation,
         modifier = modifier
             .fillMaxWidth()
             .background(c.surfaceStrong, shape)

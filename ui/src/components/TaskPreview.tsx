@@ -31,7 +31,12 @@ import { citationsFromDetails, mergeCitations } from "../citations";
 import { presentedFilesFrom, presentedFromDetails, stampPresentedTaskId } from "../present";
 import { useFollowScroll } from "../lib/useFollowScroll";
 import { useLocale } from "../lib/locale";
-import { dialogPortalTarget, useDialogChrome, useDialogFocus } from "../lib/useDialogChrome";
+import {
+  dialogPortalTarget,
+  useDialogChrome,
+  useDialogFocus,
+  useEscapeLayer,
+} from "../lib/useDialogChrome";
 import {
   TranscriptPreferencesProvider,
   useCodeBlockCollapsedDefault,
@@ -94,6 +99,10 @@ import {
   withLatestAssistant,
 } from "../turns";
 import { AssistantView } from "./AssistantView";
+import {
+  CitationPanelHost,
+  CitationSourcesProvider,
+} from "./CitationSources";
 import { Composer } from "./Composer";
 import type { QueuedMessage } from "./QueuePanel";
 import {
@@ -118,15 +127,6 @@ function summaryFiles(value: unknown, taskId?: number): PresentedFile[] {
 function summaryCitations(value: unknown): Citation[] {
   if (!value || typeof value !== "object") return [];
   return citationsFromDetails(value as Record<string, unknown>);
-}
-
-function catalogFromEntries(entries: Entry[], extra: Citation[] = []): Citation[] {
-  let catalog = extra;
-  for (const entry of entries) {
-    if (entry.kind !== "assistant" || entry.citations.length === 0) continue;
-    catalog = mergeCitations(catalog, entry.citations);
-  }
-  return catalog;
 }
 
 /** The newest `todo_write` checklist in the child transcript, if any. */
@@ -403,18 +403,7 @@ export function TaskPreview({
     };
   }, [taskId]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, []);
+  useEscapeLayer(true, () => onCloseRef.current());
 
   useEffect(() => {
     const previous = document.body.style.overflow;
@@ -515,10 +504,19 @@ export function TaskPreview({
         const agent = event.agent;
         const text = typeof agent.summary === "string" ? agent.summary : "";
         if (!text) return;
+        const snapshot =
+          agent.citations &&
+          typeof agent.citations === "object" &&
+          Array.isArray(agent.citations)
+            ? citationsFromDetails(agent as Record<string, unknown>)
+            : [];
+        const citations =
+          snapshot.length > 0 ? snapshot : [...catalogRef.current];
         const workerSummary: WorkerSummary = {
           title: typeof agent.title === "string" ? agent.title : undefined,
           summary: text,
           files: summaryFiles(agent.files, taskId),
+          ...(citations.length > 0 ? { citations } : {}),
         };
         setEntries((previous) => {
           if (latestAssistantIndex(previous) === -1) {
@@ -541,6 +539,8 @@ export function TaskPreview({
         return;
       }
       if (event.type === "subagent-settled") {
+        catalogRef.current = [];
+        setCatalog([]);
         commitLiveStream(settleLiveMeter(liveStreamRef.current));
         setRetry(null);
         setQuestion(null);
@@ -900,14 +900,6 @@ export function TaskPreview({
             data.task.status,
           ),
         ];
-        const initialCatalog = catalogFromEntries(
-          entries,
-          summaryCitations(data.summary),
-        );
-        if (initialCatalog.length > 0) {
-          catalogRef.current = initialCatalog;
-          setCatalog(initialCatalog);
-        }
         if (data.pendingQuestion) {
           setQuestion(
             normalizeQuestionAsk(
@@ -938,6 +930,9 @@ export function TaskPreview({
                   : undefined,
               summary: data.summary.summary,
               files: summaryFiles(data.summary.files, taskId),
+              ...(summaryCitations(data.summary).length > 0
+                ? { citations: summaryCitations(data.summary) }
+                : {}),
             },
           });
         }
@@ -1487,6 +1482,7 @@ export function TaskPreview({
   );
 
   return createPortal(
+    <CitationSourcesProvider sessionKey={`task-${taskId}`}>
     <div
       className="attachment-preview-overlay"
       onMouseDown={(event) => {
@@ -1676,8 +1672,10 @@ export function TaskPreview({
             </div>
           </div>
         </div>
+        <CitationPanelHost />
       </div>
-    </div>,
+    </div>
+    </CitationSourcesProvider>,
     dialogPortalTarget(),
   );
 }

@@ -162,10 +162,27 @@ struct WorkerSummaryView {
     title: String,
     summary: String,
     files: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    citations: Vec<Value>,
 }
 
-fn worker_summary_view(data: &Value) -> Option<WorkerSummaryView> {
+fn worker_summary_view_at(
+    events: &[xgrass_harness::session::SessionEvent],
+    index: usize,
+) -> Option<WorkerSummaryView> {
+    let data = &events.get(index)?.data;
     let summary = data.get("summary").and_then(Value::as_str)?;
+    let mut citations = data
+        .get("citations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if citations.is_empty() {
+        // Older logs did not persist the per-delivery source snapshot. Tool
+        // results between the previous summary and this one belong only to
+        // this summary, so backfill that bounded span without rewriting logs.
+        citations = harvest_citations_for_summary_at(events, index);
+    }
     Some(WorkerSummaryView {
         title: data
             .get("title")
@@ -178,6 +195,7 @@ fn worker_summary_view(data: &Value) -> Option<WorkerSummaryView> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
+        citations,
     })
 }
 
@@ -640,21 +658,20 @@ pub fn build_task_preview_turn(
 }
 
 fn preview_summary(events: &[xgrass_harness::session::SessionEvent]) -> Value {
-    let mut summary = Value::Null;
-    if let Some(event) = events
+    let Some(index) = events
         .iter()
-        .rev()
-        .find(|event| event.kind == "subagent/summary")
-    {
-        summary = event.data.clone();
-    }
+        .rposition(|event| event.kind == "subagent/summary")
+    else {
+        return Value::Null;
+    };
+    let mut summary = events[index].data.clone();
     if let Some(object) = summary.as_object_mut() {
         let has_citations = object
             .get("citations")
             .and_then(Value::as_array)
             .is_some_and(|citations| !citations.is_empty());
         if !has_citations {
-            let citations = harvest_citations(events);
+            let citations = harvest_citations_for_summary_at(events, index);
             if !citations.is_empty() {
                 object.insert("citations".into(), json!(citations));
             }
@@ -956,7 +973,7 @@ fn transcript_outline(
         None => true,
     };
 
-    for event in events {
+    for (event_index, event) in events.iter().enumerate() {
         if is_human_user(event) {
             last_round_assistant = None;
         }
@@ -964,7 +981,7 @@ fn transcript_outline(
             if !summary_in_page(event.seq) {
                 continue;
             }
-            let Some(summary) = worker_summary_view(&event.data) else {
+            let Some(summary) = worker_summary_view_at(events, event_index) else {
                 continue;
             };
             if let Some(index) = last_round_assistant {
@@ -1407,6 +1424,32 @@ fn overlay_card(card: &mut Value, statuses: &HashMap<i64, String>) {
 /// rebuilt per round, so a later call overwrites the same index: the final
 /// summary's numbers always point at the sources it actually cited.
 pub(crate) fn harvest_citations(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Value> {
+    harvest_citations_span(events)
+}
+
+fn merge_citation(existing: Option<&Value>, incoming: &Value) -> Value {
+    let Some(existing) = existing else {
+        return incoming.clone();
+    };
+    let (Some(base), Some(next)) = (existing.as_object(), incoming.as_object()) else {
+        return incoming.clone();
+    };
+    let mut merged = base.clone();
+    for (key, value) in next {
+        let keep_existing = match value {
+            Value::Null => true,
+            Value::String(text) => text.trim().is_empty(),
+            Value::Array(items) => items.is_empty(),
+            _ => false,
+        };
+        if !keep_existing || !merged.contains_key(key) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+fn harvest_citations_span(events: &[xgrass_harness::session::SessionEvent]) -> Vec<Value> {
     let mut by_index: BTreeMap<u64, Value> = BTreeMap::new();
     for event in events {
         if event.kind != "tool/result" {
@@ -1422,11 +1465,66 @@ pub(crate) fn harvest_citations(events: &[xgrass_harness::session::SessionEvent]
         };
         for citation in citations {
             if let Some(index) = citation.get("index").and_then(Value::as_u64) {
-                by_index.insert(index, citation.clone());
+                let merged = merge_citation(by_index.get(&index), citation);
+                by_index.insert(index, merged);
             }
         }
     }
     by_index.into_values().collect()
+}
+
+/// Sources from the current worker execution up to (but not including) a new
+/// summary. Used while a live worker is recording its summary, before the
+/// summary event is appended to the log.
+pub(crate) fn harvest_citations_since_last_summary(
+    events: &[xgrass_harness::session::SessionEvent],
+) -> Vec<Value> {
+    let start = events
+        .iter()
+        .rposition(|event| event.kind == "subagent/summary")
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    harvest_citations_span(&events[start..])
+}
+
+/// Sources for the summary event at `index`: only tool results after the
+/// previous summary and up to this summary belong to that delivery. This keeps
+/// one resumed execution's numbers from overwriting an earlier delivery.
+pub(crate) fn harvest_citations_for_summary_at(
+    events: &[xgrass_harness::session::SessionEvent],
+    index: usize,
+) -> Vec<Value> {
+    let Some(summary) = events.get(index).filter(|event| event.kind == "subagent/summary") else {
+        return Vec::new();
+    };
+    let start = events[..index]
+        .iter()
+        .rposition(|event| event.kind == "subagent/summary")
+        .map(|previous| previous + 1)
+        .unwrap_or(0);
+    let end = events[..index]
+        .iter()
+        .rposition(|event| event.seq < summary.seq)
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    if start >= end {
+        return Vec::new();
+    }
+    harvest_citations_span(&events[start..end])
+}
+
+/// Sources for the most recent summary event, used by live settlement when the
+/// worker report itself did not carry a snapshot.
+pub(crate) fn harvest_citations_for_last_summary(
+    events: &[xgrass_harness::session::SessionEvent],
+) -> Vec<Value> {
+    let Some(index) = events
+        .iter()
+        .rposition(|event| event.kind == "subagent/summary")
+    else {
+        return harvest_citations(events);
+    };
+    harvest_citations_for_summary_at(events, index)
 }
 
 fn transcript_items(
@@ -1462,7 +1560,7 @@ fn transcript_items(
         None => true,
     };
 
-    for event in events {
+    for (event_index, event) in events.iter().enumerate() {
         if is_human_user(event) {
             last_round_assistant = None;
         }
@@ -1470,7 +1568,7 @@ fn transcript_items(
             if !summary_in_page(event.seq) {
                 continue;
             }
-            let Some(summary) = worker_summary_view(&event.data) else {
+            let Some(summary) = worker_summary_view_at(events, event_index) else {
                 continue;
             };
             if let Some(index) = last_round_assistant {
@@ -2813,6 +2911,163 @@ mod tests {
         assert_eq!(citations[0]["url"], "https://new.test");
         assert_eq!(citations[0]["title"], "New");
         assert_eq!(citations[1]["index"], 2);
+    }
+
+    #[test]
+    fn delivery_citation_spans_survive_resume_and_fill_metadata_within_one_run() {
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("first batch")).unwrap(),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://old.test/1", "title": "" },
+                            { "index": 2, "kind": "web", "url": "https://old.test/2" },
+                            { "index": 3, "kind": "kb", "docId": "doc-1", "pageNo": 2 },
+                            { "index": 4, "kind": "kb", "docId": "doc-1", "pageNo": 3 }
+                        ]
+                    }
+                }),
+            ),
+            event(
+                2,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://old.test/1", "title": "Filled", "snippet": "meta" },
+                            { "index": 2, "kind": "web", "url": "https://old.test/2", "snippet": "second" }
+                        ]
+                    }
+                }),
+            ),
+            event(3, "assistant/message", json!({
+                "turn": 1,
+                "message": Message::assistant(vec![ContentBlock::text("old answer")], "p", "m"),
+            })),
+            event(4, "subagent/summary", json!({
+                "title": "First",
+                "summary": "First done [1].",
+                "files": [],
+            })),
+            event(
+                5,
+                "user/message",
+                serde_json::to_value(Message::user("resume")).unwrap(),
+            ),
+            event(
+                6,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://new.test/1", "title": "Newest" }
+                        ]
+                    }
+                }),
+            ),
+            event(7, "assistant/message", json!({
+                "turn": 2,
+                "message": Message::assistant(vec![ContentBlock::text("new answer")], "p", "m"),
+            })),
+            event(8, "subagent/summary", json!({
+                "title": "Second",
+                "summary": "Second done [1].",
+                "files": [],
+            })),
+        ];
+        let first = harvest_citations_for_summary_at(&events, 4);
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0]["url"], "https://old.test/1");
+        assert_eq!(first[0]["title"], "Filled");
+        assert_eq!(first[0]["snippet"], "meta");
+        let second = harvest_citations_for_summary_at(&events, 8);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["url"], "https://new.test/1");
+
+        for (messages, summary) in [
+            build_task_preview(&events),
+            build_task_preview_full(&events),
+        ] {
+            let messages = messages.as_array().unwrap();
+            let first_summary = messages
+                .iter()
+                .find(|item| item["workerSummary"]["title"] == "First")
+                .expect("first summary row");
+            assert_eq!(
+                first_summary["workerSummary"]["citations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                4
+            );
+            let second_summary = messages
+                .iter()
+                .find(|item| item["workerSummary"]["title"] == "Second")
+                .expect("second summary row");
+            let citations = second_summary["workerSummary"]["citations"]
+                .as_array()
+                .unwrap();
+            assert_eq!(citations.len(), 1);
+            assert_eq!(citations[0]["url"], "https://new.test/1");
+            assert_eq!(summary["title"], "Second");
+            assert_eq!(summary["citations"][0]["url"], "https://new.test/1");
+        }
+    }
+
+    #[test]
+    fn persisted_summary_snapshot_wins_over_later_tool_results() {
+        let explicit = json!([
+            { "index": 1, "kind": "web", "url": "https://explicit.test/1" }
+        ]);
+        let events = vec![
+            event(
+                0,
+                "user/message",
+                serde_json::to_value(Message::user("first batch")).unwrap(),
+            ),
+            event(
+                1,
+                "tool/result",
+                json!({
+                    "meta": {
+                        "citations": [
+                            { "index": 1, "kind": "web", "url": "https://first.test/1" },
+                            { "index": 2, "kind": "web", "url": "https://first.test/2" }
+                        ]
+                    }
+                }),
+            ),
+            event(2, "assistant/message", json!({
+                "turn": 1,
+                "message": Message::assistant(vec![ContentBlock::text("stored answer")], "p", "m"),
+            })),
+            event(3, "subagent/summary", json!({
+                "title": "Stored",
+                "summary": "Stored done [1].",
+                "files": [],
+                "citations": explicit,
+            })),
+        ];
+        let (messages, summary) = build_task_preview(&events);
+        let row = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["workerSummary"]["title"] == "Stored")
+            .expect("stored summary row");
+        assert_eq!(row["workerSummary"]["citations"][0]["url"], "https://explicit.test/1");
+        assert_eq!(
+            row["workerSummary"]["citations"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(summary["citations"][0]["url"], "https://explicit.test/1");
     }
 
     #[test]

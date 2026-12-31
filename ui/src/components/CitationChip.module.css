@@ -1,99 +1,106 @@
-/* Sentence-end web citation chip and its hover panel. */
+/* Inline numeric citation badges and their source preview card. */
 
-.chipWrap {
+.chipGroup {
   display: inline-flex;
-  align-items: center;
-  position: relative;
-  vertical-align: middle;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px;
+  margin-left: 3px;
+  vertical-align: baseline;
+  line-height: 1;
+  white-space: normal;
 }
 
-.chip {
+.badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 220px;
-  margin: 0 3px;
-  padding: 2px 8px 2px 5px;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 1.5em;
+  height: 1.6em;
+  margin: 0;
+  padding: 0 0.32em;
   border: 0;
-  border-radius: 999px;
-  background: var(--bg-soft);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 18px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 7%, var(--surface));
+  color: var(--secondary);
+  font: 500 0.78em/1 var(--sans);
+  font-variant-numeric: tabular-nums;
   vertical-align: baseline;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    background 140ms ease,
+    color 140ms ease;
 }
 
-.chip:hover,
-.chip:focus-visible {
-  background: var(--hover);
+.badge:hover,
+.badge[data-active] {
+  background: color-mix(in srgb, var(--text) 13%, var(--surface));
   color: var(--text);
 }
 
-.chip:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid
-    var(--dsw-focus-ring-color, var(--blue));
+.badge:focus-visible {
+  outline: 2px solid var(--blue);
   outline-offset: 1px;
 }
 
-.favicon {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-}
+@media (pointer: coarse), (max-width: 640px) {
+  .chipGroup {
+    gap: 4px;
+  }
 
-.faviconFallback {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  background: var(--hover);
-  color: var(--tertiary);
-}
-
-.label {
-  overflow: hidden;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.extra {
-  flex: none;
-  font-weight: 500;
-  color: var(--tertiary);
+  .badge {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 0.45em;
+    font-size: 0.8em;
+  }
 }
 
 .panel {
   position: fixed;
-  /* Below `.composer-wrap` (3) and `.topbar` (4) so a chip near the
-     bottom tucks under the input instead of covering it. */
-  z-index: 2;
-  display: block;
+  z-index: 1;
   box-sizing: border-box;
-  width: 360px;
-  max-width: min(360px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 10px;
   background: var(--surface);
   box-shadow: var(--menu-shadow);
-  text-align: left;
+  color: var(--text);
   font: 400 12px/1.5 var(--sans);
+  text-align: left;
 }
 
-.list {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+.panelClose {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--tertiary);
+  cursor: pointer;
+}
+
+.panelClose:hover,
+.panelClose:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.panelClose:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
 }
 
 .card {
@@ -107,8 +114,8 @@
 
 .cardMain {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
+  align-items: flex-start;
+  gap: 8px;
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -122,7 +129,7 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 120ms ease;
+  transition: background 140ms ease;
 }
 
 .cardMain:hover,
@@ -131,24 +138,32 @@
 }
 
 .cardMain:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid
-    var(--dsw-focus-ring-color, var(--blue));
+  outline: 2px solid var(--blue);
   outline-offset: -2px;
 }
 
-.cardBody {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-width: 0;
+.cardNumber {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, var(--surface));
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
-.cardText {
+.cardContent {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -157,22 +172,69 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  padding-right: 18px;
+  padding-right: 22px;
 }
 
-.cardFavicon {
+.cardIcon {
+  display: inline-flex;
   flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 3px;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+  color: var(--tertiary);
 }
 
 .cardSite {
+  flex: 0 1 auto;
   overflow: hidden;
   font-size: 12px;
   font-weight: 500;
   line-height: 16px;
   color: var(--secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.metaDot {
+  flex: none;
+  color: var(--tertiary);
+}
+
+.cardDate {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kbMeta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.pageTag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.cardSection {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -184,10 +246,10 @@
   -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
   word-break: break-word;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
   color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
 }
 
 .rowSnippet {
@@ -197,28 +259,9 @@
   -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
   word-break: break-word;
+  color: var(--secondary);
   font-size: 12px;
   line-height: 17px;
-  color: var(--secondary);
-}
-
-.thumb {
-  flex: none;
-  align-self: flex-start;
-  width: 56px;
-  height: 56px;
-  max-width: 56px;
-  border-radius: 8px;
-  object-fit: cover;
-  background: var(--hover);
-}
-
-.thumbPlaceholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-soft);
-  color: var(--tertiary);
 }
 
 .kebab {
@@ -228,8 +271,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -245,14 +288,13 @@
 }
 
 .kebab:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid
-    var(--dsw-focus-ring-color, var(--blue));
-  outline-offset: -1px;
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
 }
 
 .menu {
   position: absolute;
-  top: 30px;
+  top: 32px;
   right: 6px;
   z-index: 3;
   display: flex;
@@ -288,9 +330,8 @@
 }
 
 .menuItem:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid
-    var(--dsw-focus-ring-color, var(--blue));
-  outline-offset: -1px;
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
 }
 
 .menuItem:disabled {

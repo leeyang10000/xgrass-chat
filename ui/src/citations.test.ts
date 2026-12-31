@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildAnswerCitations,
   citationHost,
   citationIndices,
   citationLabel,
@@ -381,4 +382,111 @@ test("snippetRange finds a page run with flexible whitespace", () => {
   assert.ok(range);
   assert.equal(text.slice(range.start, range.end), "Install  the   agent");
   assert.equal(snippetRange(text, "missing text that is not there"), null);
+});
+
+test("buildAnswerCitations keeps single-task numbers and aliases duplicate sources", () => {
+  const scope = buildAnswerCitations({
+    taskReports: [
+      {
+        taskId: 17,
+        citations: [
+          citation(1, "https://a.test/x"),
+          citation(2, "https://a.test/x#frag"),
+          kbCitation(3, "kb-1", 2, ["One"]),
+          kbCitation(4, "kb-1", 3, ["Two"]),
+        ],
+      },
+    ],
+  });
+  assert.equal(scope.citations.length, 3);
+  assert.equal(scope.resolveTask(17, 1), 1);
+  assert.equal(scope.resolveTask(17, 2), 1);
+  assert.equal(scope.resolveLegacy(2), 1);
+  assert.deepEqual(
+    scope.web.map((entry) => entry.index),
+    [1],
+  );
+  assert.deepEqual(
+    scope.kb.map((entry) => entry.index),
+    [3, 4],
+  );
+  // Panel lists contain every deduped source of the answer, not only cited ones.
+  const all = buildAnswerCitations({
+    taskReports: [
+      {
+        taskId: 7,
+        citations: Array.from({ length: 18 }, (_, index) =>
+          citation(index + 1, `https://site${index}.test/page`),
+        ),
+      },
+    ],
+  });
+  assert.equal(all.web.length, 18);
+  assert.equal(all.resolveTask(7, 7), 7);
+});
+
+test("buildAnswerCitations renumbers later conflicting tasks after the max original", () => {
+  const task17 = {
+    taskId: 17,
+    citations: [citation(1, "https://a.test/1"), citation(2, "https://a.test/2")],
+  };
+  const task24 = {
+    taskId: 24,
+    citations: [citation(1, "https://b.test/1"), citation(3, "https://b.test/3")],
+  };
+  const forward = buildAnswerCitations({ taskReports: [task17, task24] });
+  const reverse = buildAnswerCitations({ taskReports: [task24, task17] });
+  for (const scope of [forward, reverse]) {
+    assert.equal(scope.resolveTask(17, 1), 1);
+    assert.equal(scope.resolveTask(17, 2), 2);
+    assert.equal(scope.resolveTask(24, 3), 3);
+    assert.equal(scope.resolveTask(24, 1), 4);
+    assert.equal(scope.byNumber.get(4)?.url, "https://b.test/1");
+    assert.equal(scope.resolveLegacy(1), null);
+    assert.equal(scope.resolveLegacy(2), 2);
+  }
+});
+
+test("buildAnswerCitations requires an unambiguous legacy scope", () => {
+  const direct = buildAnswerCitations({ citations: [citation(1, "https://a.test")] });
+  assert.equal(direct.resolveLegacy(1), 1);
+  assert.equal(direct.resolveTask(99, 1), null);
+  const shared = buildAnswerCitations({
+    taskReports: [
+      { taskId: 1, citations: [citation(1, "https://a.test")] },
+      { taskId: 2, citations: [citation(1, "https://A.test#x")] },
+    ],
+  });
+  assert.equal(shared.citations.length, 1);
+  assert.equal(shared.resolveLegacy(1), 1);
+  assert.equal(shared.resolveTask(2, 1), 1);
+});
+
+test("new task-scoped streaming fragments never leak internal ids or labels", () => {
+  assert.equal(
+    sanitizeStreamingCitations("正文[](cite:t17:1,3;t24:", true),
+    "正文",
+  );
+  assert.equal(
+    sanitizeStreamingCitations("正文[结论](cite:t17:1,", true),
+    "正文结论",
+  );
+  assert.equal(
+    sanitizeStreamingCitations("正文 [](cite:t17:1,3;t24:1)。", false),
+    "正文 [](cite:t17:1,3;t24:1)。",
+  );
+});
+
+test("stripCitationLinks removes task markers and keeps non-citation syntax", () => {
+  const text = [
+    "- 结论 [](cite:t17:2,3) 与 [claim](cite:t24:1)。",
+    "- 代码 `arr[1]` 和数组 arr[1] 与 $x[1]$。",
+    "- 普通链接 [官网](https://example.com/a) 与 [1][3]。",
+  ].join("\n");
+  const stripped = stripCitationLinks(text);
+  assert.ok(stripped.includes("- 结论  与 claim。"));
+  assert.ok(stripped.includes("`arr[1]` 和数组 arr[1] 与 $x[1]$"));
+  assert.ok(stripped.includes("[官网](https://example.com/a)"));
+  assert.ok(!stripped.includes("cite:"));
+  assert.ok(!stripped.includes("[1][3]"));
 });
