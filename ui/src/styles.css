@@ -7786,7 +7786,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
 }
 
 .mic-secondary {
-  border: 1px solid var(--border-strong);
+  border: 0;
 }
 
 .composer-mic.mic-listening svg {
@@ -11229,16 +11229,18 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   --top-inset: var(--chat-header-height, 0px);
   --bottom-inset: var(--chat-composer-height, 0px);
   margin-block: calc(-1 * var(--top-inset)) calc(-1 * var(--bottom-inset));
-  scroll-padding-block: var(--top-inset) var(--bottom-inset);
+  /* Overlay chrome already occupies flex space. Extra scroll-padding here
+     shrinks the reachable range on mobile WebKit by about one composer. */
+  scroll-padding-block: 0;
   isolation: isolate;
 }
 
 .chat-viewport > .transcript {
-  padding-bottom: calc(var(--bottom-inset) + 16px);
+  padding-bottom: 16px;
 }
 
 .chat-viewport > .task-preview-body {
-  padding-block: calc(var(--top-inset) + 14px) calc(var(--bottom-inset) + 8px);
+  padding-block: calc(var(--top-inset) + 14px) 8px;
 }
 
 .chat-overlay-header,
@@ -11270,13 +11272,24 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 .chat-overlay-footer::before {
   top: auto;
   height: min(100%, 80px);
-  background: color-mix(in srgb, var(--chat-canvas) 95%, transparent);
-  mask-image: linear-gradient(to top, var(--text) 78%, transparent);
+  background: color-mix(in srgb, var(--chat-canvas) 48%, transparent);
+  mask-image: linear-gradient(to top, var(--text) 32px, transparent);
 }
 
 .chat-overlay-footer .composer:not([data-dragging]) {
-  background: color-mix(in srgb, var(--composer-bg) 95%, transparent);
+  background: color-mix(in srgb, var(--composer-bg) 72%, transparent);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+/* Desktop Tauri keeps the lighter header veil; composer glass is shared. */
+html.tauri .chat-overlay-header::before {
+  background: color-mix(in srgb, var(--chat-canvas) 48%, transparent);
+  mask-image: linear-gradient(to bottom, var(--text) 45%, transparent);
+}
+
+html.tauri .chat-overlay-footer::before {
+  height: min(100%, 64px);
 }
 
 .chat-overlay-header :is(button, [title]),

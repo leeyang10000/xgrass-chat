@@ -109,14 +109,16 @@ export function applyUserScroll(input: {
   distance: number;
   overflow: boolean;
   viewportHeight: number;
+  showBack?: boolean;
 }): { following: boolean; showBack: boolean } {
-  const showBack =
+  const far =
     input.overflow &&
     input.viewportHeight > 0 &&
     input.distance >= input.viewportHeight * SHOW_BACK_VIEWPORT_FRACTION;
   if (input.distance <= FOLLOW_BOTTOM_PX) {
     return { following: true, showBack: false };
   }
+  const showBack = far || Boolean(input.showBack);
   if (input.scrollTop < input.previousTop) {
     return { following: false, showBack };
   }
@@ -166,6 +168,7 @@ export function useFollowScroll(
   }, [active, scrollRef]);
 
   const followRef = useRef(true);
+  const showBackRef = useRef(false);
   const pinningRef = useRef(false);
   const pinClearFrameRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
@@ -223,7 +226,15 @@ export function useFollowScroll(
 
   const syncBack = useCallback(() => {
     const node = scrollRef.current;
-    setShowBack(node ? shouldShowBack(node) : false);
+    if (!node || followRef.current) {
+      showBackRef.current = false;
+      setShowBack(false);
+      return;
+    }
+    const atBottom = distanceFromBottom(node) <= FOLLOW_BOTTOM_PX;
+    const next = !atBottom && (shouldShowBack(node) || showBackRef.current);
+    showBackRef.current = next;
+    setShowBack(next);
   }, [scrollRef]);
 
   const handleScroll = useCallback((): "pin" | "user" => {
@@ -241,15 +252,18 @@ export function useFollowScroll(
       distance: distanceFromBottom(node),
       overflow: hasScrollbar(node),
       viewportHeight: node.clientHeight,
+      showBack: showBackRef.current,
     });
     lastScrollTopRef.current = node.scrollTop;
     followRef.current = next.following;
+    showBackRef.current = next.showBack;
     setShowBack(next.showBack);
     return "user";
   }, [scrollRef]);
 
   const pinFollow = useCallback(() => {
     followRef.current = true;
+    showBackRef.current = false;
     setShowBack(false);
   }, []);
 
@@ -281,20 +295,24 @@ export function useFollowScroll(
 
   const backToBottom = useCallback(() => {
     pinFollow();
-    const mobile =
-      typeof window !== "undefined" &&
-      window.matchMedia("(pointer: coarse), (max-width: 640px)").matches;
-    // Smooth `scrollTo` on mobile often stops short of max by about the
-    // overlay height (composer + veil ≈ half a phone screen with the keyboard).
-    scrollTo(undefined, !isTauri && !mobile);
     const jump = () => {
-      if (followRef.current) scrollTo();
+      if (!followRef.current) return;
+      const node = scrollRef.current;
+      if (!node) return;
+      // Assign past the end so the browser clamps to the true max. Smooth
+      // `scrollTo` plus scroll-padding on mobile stops about a composer short.
+      node.scrollTop = node.scrollHeight;
+      lastScrollTopRef.current = node.scrollTop;
     };
+    armPin();
+    jump();
     window.requestAnimationFrame(() => {
       jump();
       window.requestAnimationFrame(jump);
     });
-  }, [pinFollow, scrollTo]);
+    window.setTimeout(jump, 80);
+    window.setTimeout(jump, 250);
+  }, [armPin, pinFollow, scrollRef]);
 
   const releaseFollow = useCallback(() => {
     followRef.current = false;

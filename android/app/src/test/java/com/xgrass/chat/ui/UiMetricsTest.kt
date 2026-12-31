@@ -210,6 +210,33 @@ class UiMetricsTest {
             drawerActive = false,
         )
         assertFalse(near.showBackToBottom)
+        val dragging = ChatFollowPolicy.onDragStarted(
+            ChatFollowState(following = false, showBackToBottom = true),
+        )
+        assertTrue(dragging.showBackToBottom)
+        val stillShown = ChatFollowPolicy.onViewport(
+            dragging,
+            atBottom = false,
+            farFromBottom = false,
+            drawerActive = false,
+        )
+        assertTrue(stillShown.showBackToBottom)
+        assertTrue(
+            ChatFollowPolicy.nextShowBack(
+                following = false,
+                atBottom = false,
+                farFromBottom = false,
+                currentlyShown = true,
+            ),
+        )
+        assertFalse(
+            ChatFollowPolicy.nextShowBack(
+                following = true,
+                atBottom = false,
+                farFromBottom = true,
+                currentlyShown = true,
+            ),
+        )
     }
 
     @Test
@@ -277,7 +304,10 @@ class UiMetricsTest {
     fun composerRadiiAndSharedDimensionsAreFrozen() {
         assertEquals(12f, UiMetrics.composerRadius)
         assertEquals(12f, UiMetrics.composerMultilineRadius)
-        assertEquals(0.95f, UiMetrics.composerFillOpacity)
+        assertEquals(0.72f, UiMetrics.composerFillOpacity)
+        assertEquals(0.48f, UiMetrics.footerVeilOpacity)
+        assertEquals(0.14f, UiMetrics.composerBorderAlpha(false))
+        assertEquals(0.15f, UiMetrics.composerBorderAlpha(true))
         assertEquals(0.90f, UiMetrics.veilOpacity)
         assertEquals(0.78f, UiMetrics.headerVeilStop)
         assertEquals(16f, UiMetrics.headerVeilPad)

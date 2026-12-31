@@ -355,7 +355,8 @@ fun ChatComposer(
                 .chatSurface(ChatSurface.Composer)
                 .border(
                     1.dp,
-                    if (inputFocused) c.green.copy(alpha = 0.45f) else c.borderStrong,
+                    if (inputFocused) c.green.copy(alpha = 0.45f)
+                    else c.text.copy(alpha = UiMetrics.composerBorderAlpha(c.dark)),
                     panelShape,
                 )
                 .padding(UiMetrics.composerInnerPadding.dp),
@@ -704,8 +705,7 @@ private fun ComposerSeatActions(
                     }
                 } else {
                     Box(
-                        Modifier.size(UiMetrics.composerKey.dp)
-                            .border(1.dp, c.borderStrong, CircleShape),
+                        Modifier.size(UiMetrics.composerKey.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = c.text, modifier = Modifier.size(18.dp))

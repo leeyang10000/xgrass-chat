@@ -53,7 +53,9 @@ private final class TimelineScroller {
 
     @discardableResult
     func toBottom(animated: Bool) -> Bool {
-        guard let scroll = scrollView, let y = bottomTargetOffset() else { return false }
+        guard let scroll = scrollView else { return false }
+        scroll.layoutIfNeeded()
+        guard let y = bottomTargetOffset() else { return false }
         if abs(scroll.contentOffset.y - y) < 1 { return false }
         scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: animated)
         return true
@@ -67,6 +69,7 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
     @Published private(set) var following = true
     @Published private(set) var inPrefetchZone = false
     @Published private(set) var farFromBottom = false
+    @Published private(set) var showBackToBottom = false
 
     let scroller = TimelineScroller()
     var alignmentHandler: ((TimelineAlignmentRequest, Bool) -> Void)?
@@ -203,8 +206,16 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
         let scrollTop = max(0, scroll.contentOffset.y)
         let zone = needsOlderHistoryBuffer(contentMinY: -scrollTop, viewportHeight: viewport)
         if zone != inPrefetchZone { inPrefetchZone = zone }
-        let far = ChatFollowPolicy.shouldShowBack(distance: currentDistance(), viewportHeight: viewport)
+        let distance = currentDistance()
+        let far = ChatFollowPolicy.shouldShowBack(distance: distance, viewportHeight: viewport)
         if far != farFromBottom { farFromBottom = far }
+        let nextShow = ChatFollowPolicy.nextShowBack(
+            following: policy.following,
+            atBottom: distance <= ChatFollowPolicy.atBottomThreshold,
+            farFromBottom: far,
+            currentlyShown: showBackToBottom
+        )
+        if nextShow != showBackToBottom { showBackToBottom = nextShow }
     }
 
     private var overlays = EdgeInsets()
@@ -383,6 +394,8 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
         cancelAnchorCompensation()
         initialAttempts = 0
         requestAlignment(.explicit)
+        publishFollowing()
+        refreshDerivedState()
     }
 
     func handleLocalSend() {
@@ -792,8 +805,14 @@ struct ChatTimelineView: View {
             // fold, which is behind the composer overlay. Explicit jumps must
             // use the UIKit max offset so padding below the last row is consumed.
             if request.kind == .explicit {
-                scroller.toBottom(animated: animated)
+                scroller.toBottom(animated: false)
                 DispatchQueue.main.async { _ = scroller.toBottom(animated: false) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    _ = scroller.toBottom(animated: false)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                    _ = scroller.toBottom(animated: false)
+                }
                 return
             }
             if request.kind != .initial {
@@ -866,7 +885,7 @@ struct ChatTimelineView: View {
             .coordinateSpace(name: "timeline")
             .scrollDismissesKeyboard(.never)
             Group {
-                if !coordinator.following && coordinator.farFromBottom && !state.entries.isEmpty {
+                if coordinator.showBackToBottom && !state.entries.isEmpty {
                     Button {
                         coordinator.requestExplicitBackToBottom()
                     } label: {

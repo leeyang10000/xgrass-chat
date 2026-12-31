@@ -128,6 +128,20 @@ test("a short transcript cannot consume any vertical wheel", () => {
   assert.equal(shouldPreventEdgeWheel(short, 0), false);
 });
 
+test("once shown, the back control stays until the latest row", () => {
+  const down = applyUserScroll({
+    following: false,
+    scrollTop: 1100,
+    previousTop: 1000,
+    distance: 200,
+    overflow: true,
+    viewportHeight: 600,
+    showBack: true,
+  });
+  assert.equal(down.following, false);
+  assert.equal(down.showBack, true);
+});
+
 test("content growth while following does not look like a user scroll-up", () => {
   const grew = applyUserScroll({
     following: true,

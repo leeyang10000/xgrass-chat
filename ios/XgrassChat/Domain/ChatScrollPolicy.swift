@@ -28,6 +28,13 @@ struct ChatFollowPolicy: Equatable {
         return distance >= viewportHeight * showBackViewportFraction
     }
 
+    /// Once shown, keep the jump control until the latest row — not only while idle.
+    static func nextShowBack(following: Bool, atBottom: Bool, farFromBottom: Bool,
+                             currentlyShown: Bool) -> Bool {
+        if following || atBottom { return false }
+        return farFromBottom || currentlyShown
+    }
+
     private(set) var following: Bool
     private(set) var userScrolling = false
     private(set) var generation: Int64

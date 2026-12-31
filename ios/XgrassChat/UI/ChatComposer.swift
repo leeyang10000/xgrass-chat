@@ -279,7 +279,7 @@ struct ChatComposerView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))
+            .stroke(glow ? c.green.opacity(0.45) : c.text.opacity(UiMetrics.composerBorderAlpha(dark: c.dark)), lineWidth: 1))
         .shadow(
             color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
             radius: glow ? 8 : UiMetrics.composerShadow,
@@ -675,7 +675,6 @@ struct ChatComposerView: View {
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(c.text)
                             .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
-                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 1))
                             .frame(width: UiMetrics.touchTarget, height: UiMetrics.composerFieldMinHeight)
                             .contentShape(Rectangle())
                             .accessibilityLabel("语音输入")

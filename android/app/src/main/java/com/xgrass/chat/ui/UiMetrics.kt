@@ -126,10 +126,13 @@ object UiMetrics {
     const val composerShadowAlphaLight: Float = 0.08f
     const val composerShadowAlphaDark: Float = 0.22f
     const val composerPadBottom: Float = 8f
-    const val composerFillOpacity: Float = 0.95f
+    const val composerFillOpacity: Float = 0.72f
+    const val footerVeilOpacity: Float = 0.48f
 
     fun composerShadowAlpha(dark: Boolean): Float =
         if (dark) composerShadowAlphaDark else composerShadowAlphaLight
+
+    fun composerBorderAlpha(dark: Boolean): Float = if (dark) 0.15f else 0.14f
 
     /** Settings. */
     const val settingsInset: Float = 16f

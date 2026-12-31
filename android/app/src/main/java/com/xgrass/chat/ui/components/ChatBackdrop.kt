@@ -73,7 +73,11 @@ internal fun Modifier.chatSurface(surface: ChatSurface): Modifier {
         val top = size.height - height
         val strip = IntSize(size.width.roundToInt(), height.roundToInt())
         val tint = canvas.copy(
-            alpha = if (composer || footer) UiMetrics.composerFillOpacity else UiMetrics.veilOpacity,
+            alpha = when {
+                composer -> UiMetrics.composerFillOpacity
+                footer -> UiMetrics.footerVeilOpacity
+                else -> UiMetrics.veilOpacity
+            },
         )
         val stop = UiMetrics.headerVeilStop
         fun fade(color: Color) = Brush.verticalGradient(

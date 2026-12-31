@@ -78,10 +78,15 @@ enum UiMetrics {
     static let composerShadowAlphaLight: CGFloat = 0.08
     static let composerShadowAlphaDark: CGFloat = 0.22
     static let composerPadBottom: CGFloat = 8
-    static let composerFillOpacity: CGFloat = 0.95
+    static let composerFillOpacity: CGFloat = 0.72
+    static let footerVeilOpacity: CGFloat = 0.48
 
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
+    }
+
+    static func composerBorderAlpha(dark: Bool) -> CGFloat {
+        dark ? 0.15 : 0.14
     }
     static let settingsInset: CGFloat = 16
     static let settingsGroupGap: CGFloat = 24
@@ -451,7 +456,7 @@ struct ChatOverlayVeil: View {
         let footer = edge == .bottom
         return Rectangle()
             .fill(.ultraThinMaterial)
-            .overlay(c.bg.opacity(footer ? UiMetrics.composerFillOpacity : UiMetrics.veilOpacity))
+            .overlay(c.bg.opacity(footer ? UiMetrics.footerVeilOpacity : UiMetrics.veilOpacity))
             .mask {
                 LinearGradient(
                     stops: [

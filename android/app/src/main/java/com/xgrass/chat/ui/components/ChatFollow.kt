@@ -45,9 +45,19 @@ object ChatFollowPolicy {
         return distancePx >= viewportHeightPx * showBackViewportFraction
     }
 
+    /** Once shown, keep the jump control until the latest row — not only while idle. */
+    fun nextShowBack(
+        following: Boolean,
+        atBottom: Boolean,
+        farFromBottom: Boolean,
+        currentlyShown: Boolean,
+    ): Boolean {
+        if (following || atBottom) return false
+        return farFromBottom || currentlyShown
+    }
+
     fun onDragStarted(state: ChatFollowState): ChatFollowState = state.copy(
         following = false,
-        showBackToBottom = false,
         userDragging = true,
         userFlinging = false,
     )
@@ -67,12 +77,18 @@ object ChatFollowPolicy {
         drawerActive: Boolean,
     ): ChatFollowState {
         if (drawerActive) return state
+        val show = nextShowBack(
+            following = state.following && !state.userActive,
+            atBottom = atBottom,
+            farFromBottom = farFromBottom,
+            currentlyShown = state.showBackToBottom,
+        )
         if (state.userActive) {
-            return state.copy(showBackToBottom = !state.following && farFromBottom)
+            return state.copy(showBackToBottom = show)
         }
         return when {
             atBottom -> state.copy(following = true, showBackToBottom = false)
-            !state.following -> state.copy(showBackToBottom = farFromBottom)
+            !state.following -> state.copy(showBackToBottom = show)
             else -> state
         }
     }
@@ -130,6 +146,7 @@ internal suspend fun alignChatLastEnd(
     listState: LazyListState,
     entriesProvider: () -> List<ChatEntry>,
     canAlign: () -> Boolean,
+    pinToEnd: Boolean = false,
 ): Boolean {
     if (!canAlign()) return false
     val entries = entriesProvider()
@@ -139,9 +156,12 @@ internal suspend fun alignChatLastEnd(
     val before = listState.layoutInfo
     // Wait for layout to reflect the newest entries instead of scrolling stale indices.
     if (before.totalItemsCount <= lastIndex) return false
-    if (before.visibleItemsInfo.lastOrNull()?.index != lastIndex) {
+    val lastNotVisible = before.visibleItemsInfo.lastOrNull()?.index != lastIndex
+    if (lastNotVisible || pinToEnd) {
         if (!canAlign()) return false
-        listState.scrollToItem(lastIndex)
+        // A huge item offset clamps to the padded list end. `scrollToItem(index)`
+        // alone parks a short last row at the top and leaves a composer-sized gap.
+        listState.scrollToItem(lastIndex, scrollOffset = 100_000)
         withFrameNanos { }
     }
     if (!canAlign()) return false
@@ -236,15 +256,15 @@ class ChatFollowController internal constructor(
             // A user-priority no-op cancels any ongoing fling before the alignment pass.
             runCatching { listState.scroll(MutatePriority.UserInput) { } }
             withFrameNanos { }
-            alignIfNeeded()
+            alignIfNeeded(pinToEnd = true)
             withFrameNanos { }
-            alignIfNeeded()
+            alignIfNeeded(pinToEnd = true)
         }
     }
 
-    internal suspend fun alignIfNeeded(): Boolean = alignMutex.withLock {
+    internal suspend fun alignIfNeeded(pinToEnd: Boolean = false): Boolean = alignMutex.withLock {
         val canAlign = { ChatFollowPolicy.canAutoAlign(state, generationMatches(), drawerActiveProvider()) }
-        alignChatLastEnd(listState, entriesProvider, canAlign)
+        alignChatLastEnd(listState, entriesProvider, canAlign, pinToEnd)
     }
 }
 
