@@ -94,6 +94,24 @@ class RelayAccessTest {
         assertEquals("Bearer xg_key", hlsReq.getHeader("Authorization"))
         assertEquals("xra_two", hlsReq.getHeader("X-Xgrass-Relay-Access"))
 
+        server.enqueue(jsonResponse("""{"tracks":[]}"""))
+        harness.client().newCall(
+            okhttp3.Request.Builder().url("$origin/api/attachment/cues?path=clip.mp4").build(),
+        ).execute().close()
+        val cuesReq = server.takeRequest()
+        assertEquals("/api/attachment/cues?path=clip.mp4", cuesReq.path)
+        assertEquals("Bearer xg_key", cuesReq.getHeader("Authorization"))
+        assertEquals("xra_two", cuesReq.getHeader("X-Xgrass-Relay-Access"))
+
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/plain").setBody("WEBVTT"))
+        harness.client().newCall(
+            okhttp3.Request.Builder().url("$origin/api/attachment/cues/file?path=clip.mp4&id=sidecar%3Avtt").build(),
+        ).execute().close()
+        val cueFileReq = server.takeRequest()
+        assertEquals("/api/attachment/cues/file?path=clip.mp4&id=sidecar%3Avtt", cueFileReq.path)
+        assertEquals("Bearer xg_key", cueFileReq.getHeader("Authorization"))
+        assertEquals("xra_two", cueFileReq.getHeader("X-Xgrass-Relay-Access"))
+
         relayAccess.disconnect()
         val endReq = server.takeRequest(2, TimeUnit.SECONDS)
         assertNotNull(endReq)

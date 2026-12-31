@@ -286,6 +286,80 @@ final class HarnessAPI: @unchecked Sendable {
         return components?.url
     }
 
+    func cuesURL(path: String) -> URL? {
+        var components = URLComponents(string: origin + "/api/attachment/cues")
+        components?.queryItems = [URLQueryItem(name: "path", value: path)]
+        return components?.url
+    }
+
+    func cueFileURL(path: String, id: String) -> URL? {
+        var components = URLComponents(string: origin + "/api/attachment/cues/file")
+        components?.queryItems = [
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "id", value: id),
+        ]
+        return components?.url
+    }
+
+    func listCueTracks(path: String) async throws -> [CueTrack] {
+        guard let url = cuesURL(path: path) else { return [] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let ticket = try await relayTicket(for: "/api/attachment/cues", tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        let response: HTTPResponseData
+        do {
+            response = try await http.send(request)
+        } catch let error as XgrassError {
+            var mapped = error
+            if error.network || error.certificate { mapped.phase = .attachment }
+            throw mapped
+        }
+        if response.status == 404 || response.status == 415 { return [] }
+        let text = String(data: response.body, encoding: .utf8) ?? ""
+        guard (200..<300).contains(response.status) else {
+            throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
+        }
+        guard let payload = JSONValue.parse(response.body) else { return [] }
+        return payload.objects("tracks").compactMap { item in
+            let id = item.str("id")
+            let kind = item.str("kind")
+            guard !id.isEmpty, kind == "sidecar" || kind == "embedded" else { return nil }
+            let lang = item.strOrNull("lang")
+            return CueTrack(
+                id: id,
+                kind: kind,
+                label: item.str("label").isEmpty ? id : item.str("label"),
+                lang: (lang?.isEmpty == false) ? lang : nil
+            )
+        }
+    }
+
+    func fetchCueFile(path: String, id: String) async throws -> String {
+        guard let url = cueFileURL(path: path, id: id) else {
+            throw XgrassError.node("字幕地址无效", code: "invalid_attachment_path")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("text/plain", forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let ticket = try await relayTicket(for: "/api/attachment/cues/file", tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        let response = try await http.send(request)
+        let text = String(data: response.body, encoding: .utf8) ?? ""
+        guard (200..<300).contains(response.status) else {
+            throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
+        }
+        if response.body.count > 1024 * 1024 {
+            throw XgrassError.node("字幕文件过大", code: "too_large", phase: .attachment)
+        }
+        return text
+    }
+
     func archiveList(path: String) async throws -> ArchiveList {
         var components = URLComponents(url: try urlFor("/api/attachment/archive"), resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "path", value: path)]

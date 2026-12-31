@@ -153,6 +153,17 @@ class PreviewRepository private constructor(
         }
     }
 
+    suspend fun listCueTracks(path: String?): List<com.xgrass.chat.domain.CueTrack> {
+        val session = nodeManager.current() ?: return emptyList()
+        if (path.isNullOrBlank()) return emptyList()
+        return runCatching { session.api.listCueTracks(path) }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchCueFile(path: String, id: String): String {
+        val session = nodeManager.current() ?: return ""
+        return session.api.fetchCueFile(path, id)
+    }
+
     private fun prepareInline(name: String, text: String, mime: String): PreparedPreview {
         // A Markdown fence named `preview.svg` is source text rendered in the
         // sandboxed SVG viewer, never an attachment image.

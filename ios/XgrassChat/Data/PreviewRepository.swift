@@ -237,6 +237,16 @@ final class PreviewRepository: ObservableObject {
         }
     }
 
+    func listCueTracks(path: String?) async -> [CueTrack] {
+        guard let path, !path.isEmpty, let session = nodeManager.current else { return [] }
+        return (try? await session.api.listCueTracks(path: path)) ?? []
+    }
+
+    func fetchCueFile(path: String, id: String) async throws -> String {
+        guard let session = nodeManager.current else { return "" }
+        return try await session.api.fetchCueFile(path: path, id: id)
+    }
+
     private func ensureCurrent(_ gen: Int64) throws {
         guard nodeManager.isCurrent(gen), nodeManager.current?.generation == gen else {
             throw XgrassError(message: "连接已切换，旧请求已取消", code: "stale_connection", aborted: true, stale: true)

@@ -159,6 +159,10 @@ class HarnessApiTest {
         assertTrue(api.mediaUrl("/a b.mp4").contains("%20"))
         assertTrue(api.mediaUrl("/a b.mp4", hls = true).startsWith("/api/attachment/hls?path="))
         assertTrue(api.mediaUrl("/a b.mp4", hls = true).contains("%20"))
+        assertTrue(api.cuesUrl("/a b.mp4").startsWith("/api/attachment/cues?path="))
+        assertTrue(api.cuesUrl("/a b.mp4").contains("%20"))
+        assertTrue(api.cueFileUrl("/a b.mp4", "sidecar:vtt").contains("/api/attachment/cues/file?"))
+        assertTrue(api.cueFileUrl("/a b.mp4", "sidecar:vtt").contains("id=sidecar"))
 
         // Oversized Content-Length is rejected before reading the body.
         server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", (HarnessApi.MAX_DOCUMENT_BYTES + 10).toString()))
@@ -168,6 +172,35 @@ class HarnessApiTest {
         } catch (e: HarnessError) {
             assertEquals("too_large", e.code)
         }
+    }
+
+    @Test
+    fun cueTracksListAndFileUseEncodedPathAndIgnoreUnsupportedNodes() {
+        server.enqueue(
+            jsonResponse(
+                """{"tracks":[{"id":"sidecar:lrc","kind":"sidecar","label":"LRC","lang":"zh"},{"id":"embedded:0","kind":"embedded","label":"eng"}]}""",
+            ),
+        )
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        val tracks = runBlocking { api.listCueTracks("/山间 来信.mp3") }
+        assertEquals(2, tracks.size)
+        assertEquals("sidecar:lrc", tracks[0].id)
+        assertEquals("sidecar", tracks[0].kind)
+        val listReq = server.takeRequest()
+        assertTrue(listReq.path!!.startsWith("/api/attachment/cues?path="))
+        assertTrue(listReq.path!!.contains("%20") || listReq.path!!.contains("来信"))
+        assertEquals("Bearer xg_key", listReq.getHeader("Authorization"))
+
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/plain").setBody("[00:01.00]Hello"))
+        val body = runBlocking { api.fetchCueFile("/山间 来信.mp3", "sidecar:lrc") }
+        assertEquals("[00:01.00]Hello", body)
+        val fileReq = server.takeRequest()
+        assertTrue(fileReq.path!!.startsWith("/api/attachment/cues/file?"))
+        assertTrue(fileReq.path!!.contains("id=sidecar"))
+
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"not found"}"""))
+        val missing = runBlocking { api.listCueTracks("/none.mp3") }
+        assertTrue(missing.isEmpty())
     }
 
     @Test

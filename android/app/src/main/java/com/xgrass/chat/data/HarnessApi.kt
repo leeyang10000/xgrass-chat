@@ -527,6 +527,74 @@ class HarnessApi(
         return "$route?path=${encodeUrlComponent(path)}"
     }
 
+    fun cuesUrl(path: String): String =
+        "/api/attachment/cues?path=${encodeUrlComponent(path)}"
+
+    fun cueFileUrl(path: String, id: String): String =
+        "/api/attachment/cues/file?path=${encodeUrlComponent(path)}&id=${encodeUrlComponent(id)}"
+
+    suspend fun listCueTracks(path: String): List<com.xgrass.chat.domain.CueTrack> {
+        val payload = try {
+            requestJson("GET", cuesUrl(path), phase = RequestPhase.ATTACHMENT) ?: return emptyList()
+        } catch (e: HarnessError) {
+            if (e.status == 404 || e.status == 415) return emptyList()
+            throw e
+        }
+        return payload.arr("tracks").objects().mapNotNull { item ->
+            val id = item.strOrNull("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val kind = item.str("kind")
+            if (kind != "sidecar" && kind != "embedded") return@mapNotNull null
+            com.xgrass.chat.domain.CueTrack(
+                id = id,
+                kind = kind,
+                label = item.str("label").ifBlank { id },
+                lang = item.strOrNull("lang")?.takeIf { it.isNotBlank() },
+            )
+        }
+    }
+
+    suspend fun fetchCueFile(path: String, id: String): String = withContext(Dispatchers.IO) {
+        val ticket = relayTicketFor("/api/attachment/cues/file", null)
+        val response = try {
+            val builder = Request.Builder()
+                .url(urlFor(cueFileUrl(path, id)))
+                .header("Accept", "text/plain")
+            if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+            okHttpClient.newCall(builder.build()).execute()
+        } catch (e: IOException) {
+            throw networkError(e, RequestPhase.ATTACHMENT)
+        }
+        response.use { resp ->
+            if (!resp.isSuccessful) {
+                val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.ATTACHMENT)
+            }
+            val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
+            val declared = body.contentLength()
+            if (declared > MAX_CUE_BYTES) {
+                throw HarnessError("字幕文件过大", code = "too_large")
+            }
+            val out = java.io.ByteArrayOutputStream(
+                if (declared in 1..MAX_CUE_BYTES) declared.toInt() else 4096,
+            )
+            val buffer = ByteArray(8 * 1024)
+            var total = 0L
+            body.byteStream().use { input ->
+                while (true) {
+                    if (!coroutineContext.isActive) throw HarnessError("请求已取消", code = "aborted", aborted = true)
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_CUE_BYTES) {
+                        throw HarnessError("字幕文件过大", code = "too_large")
+                    }
+                    out.write(buffer, 0, read)
+                }
+            }
+            out.toString(Charsets.UTF_8)
+        }
+    }
+
     /** Warm the cached relay ticket so media Range requests can attach it. */
     suspend fun ensureRelayTicket() {
         relayAccess?.ensureToken()
@@ -714,6 +782,7 @@ class HarnessApi(
 
     companion object {
         const val MAX_DOCUMENT_BYTES = 64L * 1024 * 1024
+        const val MAX_CUE_BYTES = 1024L * 1024
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         fun normalizeOrigin(raw: String, allowLoopbackHttp: Boolean = false): HttpUrl {

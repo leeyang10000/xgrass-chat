@@ -255,7 +255,11 @@ fun PreviewScreen(
     val mediaKind = prepared?.kind == "audio" || prepared?.kind == "video"
     Column(Modifier.fillMaxSize().background(c.bg)) {
         if (!videoFullscreen && !mediaKind) header()
-        Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
+        Box(
+            Modifier.weight(1f).fillMaxWidth().then(
+                if (videoFullscreen) Modifier else Modifier.navigationBarsPadding(),
+            ),
+        ) {
             when {
                 loading -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     Text("正在加载文件…", color = c.muted, style = MaterialTheme.typography.bodyMedium)
