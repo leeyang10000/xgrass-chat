@@ -42,8 +42,8 @@ enum UiMetrics {
     static let transcriptBottomFade: CGFloat = 16
     static let drawerWidth: CGFloat = 320
     static let drawerMinResidual: CGFloat = 56
-    /// Chat card scale while the drawer is open (Doubao-style stacked page).
-    static let drawerCardScale: CGFloat = 0.88
+    /// Chat stays full size while the drawer is open; only translation + radius.
+    static let drawerCardScale: CGFloat = 1
     static let drawerCardRadius: CGFloat = 16
     static let userBubbleMaxFraction: CGFloat = 0.70
     static let userBubbleRadius: CGFloat = 12
@@ -77,6 +77,18 @@ enum UiMetrics {
     static let composerShadowAlphaDark: CGFloat = 0.42
     static let composerPadTop: CGFloat = 12
     static let composerPadBottom: CGFloat = 20
+    /// Surface mix over ultra-thin material so messages remain visible under the pill.
+    static let composerFillOpacity: CGFloat = 0.55
+    /// Soft veil from the composer into the home-indicator area.
+    static let composerDockOpacity: CGFloat = 0.28
+
+    static func transcriptReserve(overlayHeight: CGFloat) -> CGFloat {
+        max(transcriptBottomFade, overlayHeight)
+    }
+
+    static func jumpToBottomLift(overlayHeight: CGFloat) -> CGFloat {
+        max(transcriptBottomFade, overlayHeight - composerPadTop + 8)
+    }
 
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
@@ -97,7 +109,7 @@ enum UiMetrics {
         return min(drawerWidth + max(0, leftInset), max(0, windowWidth - drawerMinResidual))
     }
 
-    /// After leading-edge scale, shift the card right by the drawer width so the pages stack.
+    /// Shift the chat right by the drawer width so the panel slides as a full-size page.
     static func drawerCardOffsetX(drawerWidth: CGFloat, open: Bool) -> CGFloat {
         open ? max(0, drawerWidth) : 0
     }
@@ -404,6 +416,48 @@ func composerSendEnabled(canSend: Bool, submitting: Bool) -> Bool { canSend && !
 
 func composerShowsExpand(lineCount: Int, expanded: Bool) -> Bool {
     expanded || lineCount > UiMetrics.composerExpandAfterLines
+}
+
+enum ComposerOverlayHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+enum HeaderOverlayHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Frosted strip for the floating chat header so transcript rows show through.
+struct ChatHeaderVeil: View {
+    @Environment(\.xColors) private var c
+    var body: some View {
+        Rectangle()
+            .fill(.ultraThinMaterial)
+            .overlay {
+                LinearGradient(
+                    colors: [
+                        c.surface.opacity(UiMetrics.composerFillOpacity),
+                        c.surface.opacity(UiMetrics.composerDockOpacity),
+                        c.bg.opacity(0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .mask {
+                LinearGradient(
+                    colors: [.black, .black, .black.opacity(0.4), .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .allowsHitTesting(false)
+    }
 }
 
 func dismissKeyboard() {

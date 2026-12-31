@@ -15,6 +15,8 @@ struct TaskDetailScreen: View {
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
     @Environment(\.scenePhase) private var scenePhase
+    @State private var composerOverlayHeight: CGFloat = 0
+    @State private var headerOverlayHeight: CGFloat = 0
 
     init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
          store: SecureStore, settings: SettingsRepository, appearance: AppearanceController,
@@ -39,21 +41,28 @@ struct TaskDetailScreen: View {
     private var en: Bool { locale == "en" }
     private var chatUi: ChatState { state.asChatState() }
 
+    @ViewBuilder
+    private var screenHeader: some View {
+        XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
+                      onBack: onBack,
+                      trailing: (payload?.subAgentId ?? 0) > 0
+                      ? AnyView(XIconButton(
+                          systemName: "stop.circle",
+                          label: en ? "Interrupt sub-agent" : "中断子代理",
+                          tint: c.red,
+                          action: { controller.interruptSubAgent() }))
+                      : nil,
+                      fillBackground: false)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            XScreenHeader(title: "任务 #\(taskId)", subtitle: statusLabel(state.status, locale: locale),
-                          onBack: onBack,
-                          trailing: (payload?.subAgentId ?? 0) > 0
-                          ? AnyView(XIconButton(
-                              systemName: "stop.circle",
-                              label: en ? "Interrupt sub-agent" : "中断子代理",
-                              tint: c.red,
-                              action: { controller.interruptSubAgent() }))
-                          : nil)
             if state.loading && payload == nil {
+                screenHeader
                 LoadingPane(text: en ? "Loading task…" : "加载任务详情…")
                 Spacer()
             } else if let error = state.error, payload == nil {
+                screenHeader
                 ContentUnavailableViewSimple(icon: "exclamationmark.triangle", title: en ? "Failed to load" : "加载失败",
                                              subtitle: error)
                 if !state.notFound && !state.forbidden {
@@ -79,47 +88,86 @@ struct TaskDetailScreen: View {
                     onRetryProcess: { assistant, seq in controller.retryProcess(assistant, seq: seq) },
                     loadKbPage: { docId, pageNo in
                         try await controller.loadKbPage(docId: docId, pageNo: pageNo)
-                    }
+                    },
+                    topReserve: UiMetrics.transcriptReserve(overlayHeight: headerOverlayHeight),
+                    bottomReserve: UiMetrics.transcriptReserve(overlayHeight: composerOverlayHeight)
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }
-                if let notice = chatUi.notice {
-                    Text(notice)
-                        .font(.system(size: 12 * scale))
-                        .foregroundStyle(c.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(c.bgSoft)
-                }
-                if !chatUi.awaitingSessionData {
-                    if let question = chatUi.questions.first {
-                        QuestionPromptView(
-                            question: question,
-                            onSubmit: { answers in chat.answerQuestion(requestId: question.requestId, answers: answers) },
-                            onCancel: { chat.cancelQuestion(requestId: question.requestId) }
-                        )
-                    } else {
-                        ChatComposerView(
-                            chat: chat,
-                            appearance: appearance,
-                            onPreviewAttachment: { _ in },
-                            enableSkills: true,
-                            skills: payload?.skills ?? [],
-                            hostedState: chatUi,
-                            onHostedDraft: { controller.updateDraft($0) },
-                            onHostedSend: { controller.sendDraft(); return true },
-                            onHostedCompact: { controller.compactTask() },
-                            onHostedSetMode: { active in
-                                if active != state.planModeActive { controller.togglePlanMode() }
-                            },
-                            onHostedAbort: { controller.interruptSubAgent() },
-                            onHostedSkill: { skill in
-                                controller.updateDraft("/\(skill.name)")
-                                controller.sendDraft()
+                .ignoresSafeArea(edges: [.top, .bottom])
+                .overlay(alignment: .top) {
+                    screenHeader
+                        .safeAreaPadding(.top)
+                        .frame(maxWidth: .infinity)
+                        .background { ChatHeaderVeil().ignoresSafeArea(edges: .top) }
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
                             }
+                        }
+                }
+                .overlay(alignment: .bottom) {
+                    VStack(spacing: 0) {
+                        if let notice = chatUi.notice {
+                            Text(notice)
+                                .font(.system(size: 12 * scale))
+                                .foregroundStyle(c.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(c.bgSoft.opacity(0.92))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 6)
+                        }
+                        if !chatUi.awaitingSessionData {
+                            if let question = chatUi.questions.first {
+                                QuestionPromptView(
+                                    question: question,
+                                    onSubmit: { answers in chat.answerQuestion(requestId: question.requestId, answers: answers) },
+                                    onCancel: { chat.cancelQuestion(requestId: question.requestId) }
+                                )
+                            } else {
+                                ChatComposerView(
+                                    chat: chat,
+                                    appearance: appearance,
+                                    onPreviewAttachment: { _ in },
+                                    enableSkills: true,
+                                    skills: payload?.skills ?? [],
+                                    hostedState: chatUi,
+                                    onHostedDraft: { controller.updateDraft($0) },
+                                    onHostedSend: { controller.sendDraft(); return true },
+                                    onHostedCompact: { controller.compactTask() },
+                                    onHostedSetMode: { active in
+                                        if active != state.planModeActive { controller.togglePlanMode() }
+                                    },
+                                    onHostedAbort: { controller.interruptSubAgent() },
+                                    onHostedSkill: { skill in
+                                        controller.updateDraft("/\(skill.name)")
+                                        controller.sendDraft()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .safeAreaPadding(.bottom)
+                    .background {
+                        LinearGradient(
+                            colors: [c.bg.opacity(0), c.bg.opacity(0.1), c.surface.opacity(UiMetrics.composerDockOpacity)],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    }
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                        }
                     }
                 }
+                .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
+                .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
             }
         }
         .background(c.bg.ignoresSafeArea())

@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.data.AppMessageView
 import com.xgrass.chat.data.PreviewSource
@@ -127,6 +128,8 @@ fun ChatTimeline(
     onQuote: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
+    topReserve: Dp = UiSpace.md,
+    bottomReserve: Dp = UiMetrics.transcriptBottomFade.dp,
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
@@ -134,7 +137,7 @@ fun ChatTimeline(
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = UiSpace.md, bottom = UiMetrics.transcriptBottomFade.dp),
+        contentPadding = PaddingValues(top = maxOf(UiSpace.md, topReserve), bottom = bottomReserve),
     ) {
         itemsIndexed(entries, key = { _, entry -> entry.id }, contentType = { _, entry -> rowKind(entry) }) { index, entry ->
             val previous = entries.getOrNull(index - 1)?.let(::rowKind)

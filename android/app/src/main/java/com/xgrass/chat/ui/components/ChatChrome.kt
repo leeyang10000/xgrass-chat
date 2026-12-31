@@ -78,7 +78,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
@@ -130,6 +129,16 @@ fun StatusDot(tone: StatusTone, size: Int = 6) {
     }
     Box(Modifier.size(size.dp).background(color, CircleShape))
 }
+
+fun chatHeaderVeilBrush(surface: Color, bg: Color): Brush =
+    Brush.verticalGradient(
+        listOf(
+            surface.copy(alpha = UiMetrics.composerFillOpacity),
+            surface.copy(alpha = UiMetrics.composerDockOpacity),
+            bg.copy(alpha = 0.06f),
+            Color.Transparent,
+        ),
+    )
 
 @Composable
 fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit) {
@@ -192,7 +201,6 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
     }
     if (showUsage && stats.hasData) UsageSheet(stats.metrics, stats) { showUsage = false }
 }
@@ -435,9 +443,6 @@ fun ChatDrawer(
         // Transform the existing layer only: changing its constraints would reflow the transcript.
         Box(Modifier.fillMaxSize().graphicsLayer {
             val t = progress
-            transformOrigin = TransformOrigin(0f, 0.5f)
-            scaleX = 1f - (1f - UiMetrics.drawerCardScale) * t
-            scaleY = scaleX
             translationX = width.toPx() * t
             shadowElevation = 24.dp.toPx() * t
             shape = RoundedCornerShape((UiMetrics.drawerCardRadius * t).dp)

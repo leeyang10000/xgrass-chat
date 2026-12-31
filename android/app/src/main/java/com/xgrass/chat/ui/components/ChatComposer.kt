@@ -358,7 +358,7 @@ fun ChatComposer(
                     ambientColor = shadowTint.copy(alpha = shadowAlpha),
                     spotColor = shadowTint.copy(alpha = shadowAlpha * 0.85f),
                 )
-                .background(c.surface, panelShape)
+                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), panelShape)
                 .border(
                     1.dp,
                     if (inputFocused) c.green.copy(alpha = 0.45f) else c.borderStrong,

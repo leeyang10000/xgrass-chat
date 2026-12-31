@@ -81,7 +81,8 @@ object UiMetrics {
     /** Left drawer. */
     const val drawerWidth: Float = 320f
     const val drawerMinResidual: Float = 56f
-    const val drawerCardScale: Float = 0.88f
+    /** Chat stays full size while the drawer is open; only translation + radius. */
+    const val drawerCardScale: Float = 1f
     const val drawerCardRadius: Float = 16f
 
     /** Chat timeline. */
@@ -126,6 +127,15 @@ object UiMetrics {
     const val composerShadowAlphaDark: Float = 0.42f
     const val composerPadTop: Float = 12f
     const val composerPadBottom: Float = 20f
+    /** Surface alpha over the floating composer so transcript rows show through. */
+    const val composerFillOpacity: Float = 0.72f
+    const val composerDockOpacity: Float = 0.28f
+
+    fun transcriptReserve(overlayHeightDp: Float): Float =
+        maxOf(transcriptBottomFade, overlayHeightDp)
+
+    fun jumpToBottomLift(overlayHeightDp: Float): Float =
+        maxOf(transcriptBottomFade, overlayHeightDp - composerPadTop + 8f)
 
     fun composerShadowAlpha(dark: Boolean): Float =
         if (dark) composerShadowAlphaDark else composerShadowAlphaLight

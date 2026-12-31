@@ -723,6 +723,8 @@ struct ChatTimelineView: View {
     var onRevealProcess: ((AssistantEntry) -> Void)? = nil
     var onRetryProcess: ((AssistantEntry, Int) -> Void)? = nil
     var loadKbPage: ((String, Int) async throws -> KbPage)? = nil
+    var topReserve: CGFloat = 0
+    var bottomReserve: CGFloat = 0
 
     @StateObject private var coordinator = TimelineCoordinator()
     @State private var metrics: [String: AssistantMetrics] = [:]
@@ -834,7 +836,9 @@ struct ChatTimelineView: View {
 
     private func timelineStack(snapshot: TimelineSnapshot, outer: GeometryProxy,
                               reader: ScrollViewProxy) -> some View {
-        ZStack(alignment: .bottom) {
+        let reserve = UiMetrics.transcriptReserve(overlayHeight: bottomReserve)
+        let jumpLift = UiMetrics.jumpToBottomLift(overlayHeight: bottomReserve)
+        return ZStack(alignment: .bottom) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let error = state.historyError {
@@ -860,26 +864,16 @@ struct ChatTimelineView: View {
                     }
                     Color.clear.frame(height: 1).id(bottomId)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, UiMetrics.transcriptBottomFade)
+                .padding(.top, max(8, topReserve))
+                .padding(.bottom, reserve)
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
                 .background(ScrollViewLocator(coordinator: coordinator).frame(width: 0, height: 0))
             }
             .coordinateSpace(name: "timeline")
             .scrollDismissesKeyboard(.never)
-            if !state.awaitingSessionData && !state.entries.isEmpty {
-                LinearGradient(
-                    colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(maxWidth: UiMetrics.composerMaxWidth)
-                .frame(height: UiMetrics.transcriptBottomFade)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
             HStack(spacing: 10) {
+                Spacer(minLength: 0)
                 if !coordinator.following && coordinator.lastTurnOffscreen && !state.entries.isEmpty {
                     Button {
                         coordinator.requestExplicitBackToBottom()
@@ -888,7 +882,8 @@ struct ChatTimelineView: View {
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(c.text)
                             .frame(width: 44, height: 44)
-                            .background(c.surface)
+                            .background(.ultraThinMaterial)
+                            .background(c.surface.opacity(0.72))
                             .clipShape(Circle())
                             .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
                             .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
@@ -898,7 +893,8 @@ struct ChatTimelineView: View {
                     .accessibilityLabel("回到底部")
                 }
             }
-            .padding(.bottom, UiMetrics.transcriptBottomFade)
+            .padding(.trailing, UiMetrics.readingGutter)
+            .padding(.bottom, jumpLift)
             .zIndex(20)
         }
         .frame(width: outer.size.width, height: outer.size.height)

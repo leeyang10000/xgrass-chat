@@ -254,6 +254,11 @@ class UiMetricsTest {
     fun composerRadiiAndSharedDimensionsAreFrozen() {
         assertEquals(16f, UiMetrics.composerRadius)
         assertEquals(16f, UiMetrics.composerMultilineRadius)
+        assertEquals(0.72f, UiMetrics.composerFillOpacity)
+        assertEquals(0.28f, UiMetrics.composerDockOpacity)
+        assertEquals(120f, UiMetrics.transcriptReserve(120f), 0.001f)
+        assertEquals(16f, UiMetrics.transcriptReserve(0f), 0.001f)
+        assertEquals(116f, UiMetrics.jumpToBottomLift(120f), 0.001f)
         assertEquals(696f, UiMetrics.composerMaxWidth)
         assertEquals(48f, UiMetrics.composerInputMinHeight)
         assertEquals(34f, UiMetrics.composerKey)
@@ -273,8 +278,8 @@ class UiMetricsTest {
     }
 
     @Test
-    fun drawerUsesScaledCardAndKeepsAndroidTouchTargets() {
-        assertEquals(0.88f, UiMetrics.drawerCardScale)
+    fun drawerTranslatesFullSizeCardAndKeepsAndroidTouchTargets() {
+        assertEquals(1f, UiMetrics.drawerCardScale)
         assertEquals(16f, UiMetrics.drawerCardRadius)
         assertEquals(48f, UiMetrics.touchTarget)
     }

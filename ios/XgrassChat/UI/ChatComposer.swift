@@ -270,7 +270,14 @@ struct ChatComposerView: View {
             }
         }
         .padding(6)
-        .background(c.surface)
+        .background {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(c.surface.opacity(UiMetrics.composerFillOpacity))
+                }
+        }
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
             .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))

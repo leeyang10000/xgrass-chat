@@ -20,6 +20,8 @@ struct ChatScreen: View {
 
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @State private var composerOverlayHeight: CGFloat = 0
+    @State private var headerOverlayHeight: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -94,40 +96,72 @@ struct ChatScreen: View {
     }
 
     private func chatColumn(topInset: CGFloat, bottomInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            ChatHeader(nodeName: session.label, streamStatus: chat.state.streamStatus, stats: chat.state.stats,
-                       onOpenDrawer: { setDrawer(true) })
-                .id(session.generation)
-            ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
-                             streamStatus: chat.state.streamStatus,
-                             onOpenTask: onOpenTask,
-                             onOpenPreview: onOpenNodePreview,
-                             onPreviewFence: { name, code in onPreviewInline(name, code) },
-                             onQuote: { chat.addQuote($0) },
-                             onRetryHistory: { chat.retryHistory() },
-                             onLoadOlder: { retry in chat.loadOlder(retryAfterFailure: retry) },
-                             loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
-                             loadKbPage: { docId, pageNo in
-                                 try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
-                             })
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transaction { $0.animation = nil }
-            if let notice = chat.state.notice {
-                HStack(spacing: 8) {
-                    Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                    Spacer()
-                    Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
-                        .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(c.bgSoft).padding(.horizontal, 12)
+        ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
+                         streamStatus: chat.state.streamStatus,
+                         onOpenTask: onOpenTask,
+                         onOpenPreview: onOpenNodePreview,
+                         onPreviewFence: { name, code in onPreviewInline(name, code) },
+                         onQuote: { chat.addQuote($0) },
+                         onRetryHistory: { chat.retryHistory() },
+                         onLoadOlder: { retry in chat.loadOlder(retryAfterFailure: retry) },
+                         loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
+                         loadKbPage: { docId, pageNo in
+                             try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
+                         },
+                         topReserve: UiMetrics.transcriptReserve(overlayHeight: headerOverlayHeight),
+                         bottomReserve: UiMetrics.transcriptReserve(overlayHeight: composerOverlayHeight))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transaction { $0.animation = nil }
+            .overlay(alignment: .top) {
+                ChatHeader(nodeName: session.label, streamStatus: chat.state.streamStatus, stats: chat.state.stats,
+                           onOpenDrawer: { setDrawer(true) })
+                    .id(session.generation)
+                    .padding(.top, topInset)
+                    .frame(maxWidth: .infinity)
+                    .background { ChatHeaderVeil().ignoresSafeArea(edges: .top) }
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
+                        }
+                    }
             }
-            promptOrComposer
-        }
-        .padding(.top, topInset)
-        .padding(.bottom, bottomInset)
-        .padding(.leading, leadingInset)
-        .padding(.trailing, trailingInset)
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    if let notice = chat.state.notice {
+                        HStack(spacing: 8) {
+                            Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                            Spacer()
+                            Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(c.bgSoft.opacity(0.92)).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                    }
+                    promptOrComposer
+                }
+                .padding(.bottom, bottomInset)
+                .frame(maxWidth: .infinity)
+                .background {
+                    LinearGradient(
+                        colors: [c.bg.opacity(0), c.bg.opacity(0.1), c.surface.opacity(UiMetrics.composerDockOpacity)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                    }
+                }
+            }
+            .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
+            .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
+            .padding(.leading, leadingInset)
+            .padding(.trailing, trailingInset)
     }
 
     private func setDrawer(_ open: Bool) {
@@ -262,12 +296,11 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
 
     var body: some View {
         let progress = motion.progress
-        let cardScale = 1 - (1 - UiMetrics.drawerCardScale) * progress
         let cardOffset = max(0, drawerWidth) * progress
         let cardRadius = UiMetrics.drawerCardRadius * progress
         ZStack(alignment: .leading) {
             c.bg
-            // Drawer sits behind the scaled chat card and fills the screen,
+            // Drawer sits behind the sliding chat card and fills the screen,
             // including the status-bar and home-indicator regions.
             EquatableView(content: drawerContent)
                 .frame(width: drawerWidth, height: size.height)
@@ -282,7 +315,6 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
                 .geometryGroup()
                 .compositingGroup()
                 .shadow(color: Color.black.opacity(0.18 * progress), radius: 24 * progress, x: -8, y: 0)
-                .scaleEffect(cardScale, anchor: .leading)
                 .offset(x: cardOffset)
                 .allowsHitTesting(!open)
                 .accessibilityHidden(open)
@@ -454,7 +486,6 @@ private struct ChatHeader: View {
         .padding(.horizontal, UiSpace.lg)
         .padding(.vertical, UiSpace.xs)
         .frame(minHeight: UiMetrics.headerHeight)
-        .overlay(alignment: .bottom) { c.border.frame(height: 0.5) }
     }
 
     private func contextUsage(_ percent: Int) -> some View {

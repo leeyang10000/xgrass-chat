@@ -40,12 +40,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -62,6 +61,7 @@ import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.UiMetrics
+import com.xgrass.chat.ui.components.chatHeaderVeilBrush
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XType
@@ -119,24 +119,11 @@ fun TaskDetailScreen(
     LaunchedEffect(defaultCollapsed, codeState) { codeState.defaultCollapsed = defaultCollapsed }
     val payload = state.payload
     val status = state.status.ifBlank { payload?.status.orEmpty() }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
-        TopBar(
-            title = if (en) "Task #$taskId" else "任务 #$taskId",
-            subtitle = status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) },
-            onBack = onBack,
-            actions = {
-                if (state.subAgentId > 0) {
-                    XInlineIconButton(
-                        icon = Icons.Outlined.StopCircle,
-                        contentDescription = if (en) "Interrupt sub-agent" else "中断子代理",
-                        onClick = controller::interruptSubAgent,
-                        tint = c.red,
-                    )
-                }
-            },
-        )
-        DividerLine()
+    var headerOverlayHeightPx by remember { mutableStateOf(0) }
+    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
         if (payload == null) {
+            TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+            DividerLine()
             Column(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -153,16 +140,28 @@ fun TaskDetailScreen(
             }
             return@Column
         }
-        CompositionLocalProvider(LocalChatCodeBlockState provides codeState, LocalOpenPreview provides onOpenPreview) {
-            TaskChatPane(
-                state = state,
-                payload = payload,
-                controller = controller,
-                container = container,
-                onOpenPreview = onOpenPreview,
-                onOpenTask = onOpenTask,
-                onOpenCitation = { citationSheet = it },
-            )
+        Box(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalChatCodeBlockState provides codeState, LocalOpenPreview provides onOpenPreview) {
+                TaskChatPane(
+                    state = state,
+                    payload = payload,
+                    controller = controller,
+                    container = container,
+                    onOpenPreview = onOpenPreview,
+                    onOpenTask = onOpenTask,
+                    onOpenCitation = { citationSheet = it },
+                    headerOverlayHeightPx = headerOverlayHeightPx,
+                )
+            }
+            Column(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { headerOverlayHeightPx = it.height }
+                    .background(chatHeaderVeilBrush(c.surface, c.bg)),
+            ) {
+                TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
+            }
         }
     }
     citationSheet?.let { request ->
@@ -183,6 +182,7 @@ private fun TaskChatPane(
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenTask: (Int) -> Unit,
     onOpenCitation: (CitationSheetRequest) -> Unit,
+    headerOverlayHeightPx: Int,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
@@ -196,56 +196,44 @@ private fun TaskChatPane(
         generation = state.generation,
     )
 
-    val transcriptFade = !chat.awaitingSessionData && chat.entries.isNotEmpty()
-    val canvas = c.bg
+    var composerOverlayHeightPx by remember { mutableStateOf(0) }
+    val density = LocalDensity.current
+    val overlayDp = with(density) { composerOverlayHeightPx.toDp() }
+    val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
+    val reserve = UiMetrics.transcriptReserve(overlayDp.value).dp
+    val topReserve = UiMetrics.transcriptReserve(headerOverlayDp.value).dp
+    val jumpLift = UiMetrics.jumpToBottomLift(overlayDp.value).dp
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 chat.awaitingSessionData -> LoadingChatState()
                 chat.entries.isEmpty() -> EmptyChatState()
                 else -> {
-                    Box(
-                        Modifier.fillMaxSize().then(
-                            if (transcriptFade) Modifier.drawWithContent {
-                                drawContent()
-                                val fadeH = UiMetrics.transcriptBottomFade.dp.toPx()
-                                val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
-                                val left = (size.width - w) / 2f
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        0.4f to canvas.copy(alpha = 0.55f),
-                                        1f to canvas,
-                                        startY = size.height - fadeH,
-                                        endY = size.height,
-                                    ),
-                                    topLeft = Offset(left, size.height - fadeH),
-                                    size = Size(w, fadeH),
-                                )
-                            } else Modifier
-                        ),
-                    ) {
-                        ChatTimeline(
-                            entries = chat.entries,
-                            todos = chat.todos,
-                            listState = listState,
-                            onOpenTask = onOpenTask,
-                            onOpenPreview = onOpenPreview,
-                            onOpenApp = { key -> container.appsController.openApp(key) },
-                            onQuote = { },
-                            onRevealProcess = { controller.revealProcess(it) },
-                            onOpenCitation = onOpenCitation,
-                        )
-                    }
+                    ChatTimeline(
+                        entries = chat.entries,
+                        todos = chat.todos,
+                        listState = listState,
+                        onOpenTask = onOpenTask,
+                        onOpenPreview = onOpenPreview,
+                        onOpenApp = { key -> container.appsController.openApp(key) },
+                        onQuote = { },
+                        onRevealProcess = { controller.revealProcess(it) },
+                        onOpenCitation = onOpenCitation,
+                        topReserve = topReserve,
+                        bottomReserve = reserve,
+                    )
                     if (follow.showBackToBottom) {
                         Box(
                             Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = UiMetrics.transcriptBottomFade.dp)
+                                .align(Alignment.BottomEnd)
+                                .padding(
+                                    end = UiMetrics.readingGutter.dp,
+                                    bottom = jumpLift,
+                                )
                                 .zIndex(1f)
                                 .size(44.dp)
                                 .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surface, CircleShape)
+                                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), CircleShape)
                                 .border(UiRadius.hairline, c.borderStrong, CircleShape)
                                 .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
@@ -263,6 +251,7 @@ private fun TaskChatPane(
             chat.historyError?.let { message ->
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                        .padding(top = headerOverlayDp)
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -276,61 +265,107 @@ private fun TaskChatPane(
                     )
                 }
             }
-        }
 
-        chat.notice?.let { message ->
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp).background(c.bgSoft).padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption())
-            }
-        }
-
-        if (!chat.awaitingSessionData) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
-                val pending = chat.questions.firstOrNull()
-                if (pending != null) {
-                    Box(Modifier.padding(horizontal = 12.dp)) {
-                        QuestionCardView(
-                            ask = pending,
-                            onSubmit = { answers -> container.chatController.answerQuestion(pending.requestId, answers) },
-                            onCancel = { container.chatController.cancelQuestion(pending.requestId) },
-                            busy = false,
-                        )
-                    }
-                } else {
-                    ChatComposer(
-                        chat = chat,
-                        container = container,
-                        recording = false,
-                        onPickFiles = {},
-                        onPickMedia = {},
-                        onPickCamera = {},
-                        onSpeech = {},
-                        onOpenPreview = onOpenPreview,
-                        enableSkills = true,
-                        skills = payload.skills,
-                        onChooseSkill = { skill ->
-                            controller.updateDraft("/${skill.name}")
-                            if (controller.sendDraft()) follow.requestBackToBottom()
-                        },
-                        onCompact = controller::compactTask,
-                        onSetMode = { active ->
-                            if (active != state.planModeActive) controller.togglePlanMode()
-                        },
-                        onSend = {
-                            val sent = controller.sendDraft()
-                            if (sent) follow.requestBackToBottom()
-                            sent
-                        },
-                        onAbort = controller::interruptSubAgent,
-                        onUpdateDraft = controller::updateDraft,
+            Column(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .onSizeChanged { composerOverlayHeightPx = it.height }
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                c.bg.copy(alpha = 0.1f),
+                                c.surface.copy(alpha = UiMetrics.composerDockOpacity),
+                            ),
+                        ),
                     )
+                    .navigationBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                chat.notice?.let { message ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                            .background(c.bgSoft.copy(alpha = 0.92f), RoundedCornerShape(UiRadius.sm))
+                            .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption())
+                    }
+                }
+                if (!chat.awaitingSessionData) {
+                    Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
+                        val pending = chat.questions.firstOrNull()
+                        if (pending != null) {
+                            Box(Modifier.padding(horizontal = 12.dp)) {
+                                QuestionCardView(
+                                    ask = pending,
+                                    onSubmit = { answers -> container.chatController.answerQuestion(pending.requestId, answers) },
+                                    onCancel = { container.chatController.cancelQuestion(pending.requestId) },
+                                    busy = false,
+                                )
+                            }
+                        } else {
+                            ChatComposer(
+                                chat = chat,
+                                container = container,
+                                recording = false,
+                                onPickFiles = {},
+                                onPickMedia = {},
+                                onPickCamera = {},
+                                onSpeech = {},
+                                onOpenPreview = onOpenPreview,
+                                enableSkills = true,
+                                skills = payload.skills,
+                                onChooseSkill = { skill ->
+                                    controller.updateDraft("/${skill.name}")
+                                    if (controller.sendDraft()) follow.requestBackToBottom()
+                                },
+                                onCompact = controller::compactTask,
+                                onSetMode = { active ->
+                                    if (active != state.planModeActive) controller.togglePlanMode()
+                                },
+                                onSend = {
+                                    val sent = controller.sendDraft()
+                                    if (sent) follow.requestBackToBottom()
+                                    sent
+                                },
+                                onAbort = controller::interruptSubAgent,
+                                onUpdateDraft = controller::updateDraft,
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun TaskDetailHeader(
+    taskId: Int,
+    en: Boolean,
+    status: String,
+    subAgentId: Int,
+    onBack: () -> Unit,
+    onInterrupt: () -> Unit,
+) {
+    val c = LocalXColors.current
+    TopBar(
+        title = if (en) "Task #$taskId" else "任务 #$taskId",
+        subtitle = status.takeIf { it.isNotBlank() }?.let { statusLabel(it, en) },
+        onBack = onBack,
+        actions = {
+            if (subAgentId > 0) {
+                XInlineIconButton(
+                    icon = Icons.Outlined.StopCircle,
+                    contentDescription = if (en) "Interrupt sub-agent" else "中断子代理",
+                    onClick = onInterrupt,
+                    tint = c.red,
+                )
+            }
+        },
+    )
 }
 
 private fun statusLabel(status: String, en: Boolean): String = if (!en) taskStatusLabel(status) else when (status) {

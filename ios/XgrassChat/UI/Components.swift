@@ -305,6 +305,7 @@ struct XScreenHeader: View {
     var subtitle: String? = nil
     var onBack: (() -> Void)? = nil
     var trailing: AnyView? = nil
+    var fillBackground: Bool = true
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     var body: some View {
@@ -323,7 +324,7 @@ struct XScreenHeader: View {
         }
         .padding(.horizontal, onBack == nil ? 16 : 4)
         .frame(minHeight: 52)
-        .background(c.bg)
+        .background(fillBackground ? c.bg : Color.clear)
     }
 }
 

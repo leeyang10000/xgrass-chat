@@ -62,11 +62,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -92,6 +90,7 @@ import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
+import com.xgrass.chat.ui.components.chatHeaderVeilBrush
 import com.xgrass.chat.ui.components.EmptyChatState
 import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.ErrorBanner
@@ -157,6 +156,8 @@ fun ChatScreen(
     }
 
     var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
+    var composerOverlayHeightPx by remember { mutableStateOf(0) }
+    var headerOverlayHeightPx by remember { mutableStateOf(0) }
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -303,64 +304,47 @@ fun ChatScreen(
                     detectTapGestures(onTap = { focusManager.clearFocus(); keyboard?.hide() })
                 }
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                .imePadding()
-                .navigationBarsPadding(),
+                .imePadding(),
         ) {
-            ChatTopBar(session, chat, onOpenDrawer)
-
-            // ---------------------------------------------------------- transcript
-            val transcriptFade = !chat.awaitingSessionData && chat.entries.isNotEmpty()
-            val canvas = c.bg
             Box(Modifier.weight(1f).fillMaxWidth()) {
+                val density = LocalDensity.current
+                val overlayDp = with(density) { composerOverlayHeightPx.toDp() }
+                val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
+                val reserve = UiMetrics.transcriptReserve(overlayDp.value).dp
+                val topReserve = UiMetrics.transcriptReserve(headerOverlayDp.value).dp
+                val jumpLift = UiMetrics.jumpToBottomLift(overlayDp.value).dp
                 val historyError = chat.historyError
                 if (chat.awaitingSessionData) {
                     LoadingChatState()
                 } else if (chat.entries.isEmpty()) {
                     EmptyChatState()
                 } else {
-                    Box(
-                        Modifier.fillMaxSize().then(
-                            if (transcriptFade) Modifier.drawWithContent {
-                                drawContent()
-                                val fadeH = UiMetrics.transcriptBottomFade.dp.toPx()
-                                val w = size.width.coerceAtMost(UiMetrics.composerMaxWidth.dp.toPx())
-                                val left = (size.width - w) / 2f
-                                drawRect(
-                                    brush = Brush.verticalGradient(
-                                        0f to Color.Transparent,
-                                        0.4f to canvas.copy(alpha = 0.55f),
-                                        1f to canvas,
-                                        startY = size.height - fadeH,
-                                        endY = size.height,
-                                    ),
-                                    topLeft = Offset(left, size.height - fadeH),
-                                    size = Size(w, fadeH),
-                                )
-                            } else Modifier
-                        ),
-                    ) {
-                        CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
-                            ChatTimeline(
-                                entries = chat.entries,
-                                todos = chat.todos,
-                                listState = listState,
-                                onOpenTask = onOpenTask,
-                                onOpenPreview = onOpenPreview,
-                                onOpenApp = { key -> container.appsController.openApp(key) },
-                                onQuote = { container.chatController.addQuote(it) },
-                                onOpenCitation = { citationSheet = it },
-                            )
-                        }
+                    CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
+                        ChatTimeline(
+                            entries = chat.entries,
+                            todos = chat.todos,
+                            listState = listState,
+                            onOpenTask = onOpenTask,
+                            onOpenPreview = onOpenPreview,
+                            onOpenApp = { key -> container.appsController.openApp(key) },
+                            onQuote = { container.chatController.addQuote(it) },
+                            onOpenCitation = { citationSheet = it },
+                            topReserve = topReserve,
+                            bottomReserve = reserve,
+                        )
                     }
                     if (follow.showBackToBottom) {
                         Box(
                             Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = UiMetrics.transcriptBottomFade.dp)
+                                .align(Alignment.BottomEnd)
+                                .padding(
+                                    end = UiMetrics.readingGutter.dp,
+                                    bottom = jumpLift,
+                                )
                                 .zIndex(1f)
                                 .size(44.dp)
                                 .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surface, CircleShape)
+                                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), CircleShape)
                                 .border(UiRadius.hairline, c.borderStrong, CircleShape)
                                 .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
@@ -377,6 +361,7 @@ fun ChatScreen(
                 if (historyError != null) {
                     Row(
                         Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                            .padding(top = headerOverlayDp)
                             .padding(horizontal = 16.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -392,86 +377,115 @@ fun ChatScreen(
                         )
                     }
                 }
-            }
 
-            chat.notice?.let { message ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).background(c.bgSoft).padding(start = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption(LocalXFontScale.current))
-                    XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), { container.chatController.setNotice(null) }, iconSize = 16.dp)
-                }
-            }
-
-            // ----------------------------------------------------- composer/overlay
-            val approval = chat.approvals.firstOrNull()
-            val question = chat.questions.firstOrNull()
-            val planReview = chat.planReviews.firstOrNull()
-            if (!chat.awaitingSessionData) Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
-                    (chat.submitError ?: attachError)?.let { message ->
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                            .background(c.red.copy(alpha = 0.08f), RoundedCornerShape(UiRadius.sm)).padding(start = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(message, color = c.red, style = XType.caption(LocalXFontScale.current),
-                                maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), {
-                                container.chatController.clearSubmitError()
-                                attachError = null
-                            }, iconSize = 16.dp)
-                        }
-                    }
-                    when {
-                        approval != null -> {
-                            Box(Modifier.padding(horizontal = 12.dp)) {
-                                ApprovalCardView(
-                                    ask = approval,
-                                    onAnswer = { allowed, always ->
-                                        container.chatController.answerApproval(approval.requestId, allowed, always)
-                                    },
-                                    busy = false,
-                                )
-                            }
-                        }
-                        question != null -> {
-                            Box(Modifier.padding(horizontal = 12.dp)) {
-                                QuestionCardView(
-                                    ask = question,
-                                    onSubmit = { answers -> container.chatController.answerQuestion(question.requestId, answers) },
-                                    onCancel = { container.chatController.cancelQuestion(question.requestId) },
-                                    busy = false,
-                                )
-                            }
-                        }
-                        planReview != null -> {
-                            Box(Modifier.padding(horizontal = 12.dp)) {
-                                PlanReviewCardView(
-                                    ask = planReview,
-                                    onAnswer = { approved, feedback ->
-                                        container.chatController.answerPlanReview(planReview.requestId, approved, feedback)
-                                    },
-                                    busy = false,
-                                )
-                            }
-                        }
-                        else -> ChatComposer(
-                            chat = chat,
-                            container = container,
-                            recording = recording,
-                            onPickFiles = { pickingFor = chat.streamGeneration; pickFiles.launch(arrayOf("*/*")) },
-                            onPickMedia = {
-                                pickingFor = chat.streamGeneration
-                                pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                            },
-                            onPickCamera = { launchCamera() },
-                            onSpeech = { attachError = null; toggleVoice() },
-                            onOpenPreview = onOpenPreview,
-                            onSend = {
-                                val sent = container.chatController.sendCurrentDraft()
-                                if (sent) follow.requestBackToBottom()
-                                sent
-                            },
+                val approval = chat.approvals.firstOrNull()
+                val question = chat.questions.firstOrNull()
+                val planReview = chat.planReviews.firstOrNull()
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .onSizeChanged { composerOverlayHeightPx = it.height }
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    c.bg.copy(alpha = 0.1f),
+                                    c.surface.copy(alpha = UiMetrics.composerDockOpacity),
+                                ),
+                            ),
                         )
+                        .navigationBarsPadding(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    chat.notice?.let { message ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                                .background(c.bgSoft.copy(alpha = 0.92f), RoundedCornerShape(UiRadius.sm))
+                                .padding(start = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(message, modifier = Modifier.weight(1f), color = c.secondary, style = XType.caption(LocalXFontScale.current))
+                            XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), { container.chatController.setNotice(null) }, iconSize = 16.dp)
+                        }
                     }
+                    if (!chat.awaitingSessionData) {
+                        Column(Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()) {
+                            (chat.submitError ?: attachError)?.let { message ->
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .background(c.red.copy(alpha = 0.08f), RoundedCornerShape(UiRadius.sm)).padding(start = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(message, color = c.red, style = XType.caption(LocalXFontScale.current),
+                                        maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    XInlineIconButton(Icons.Outlined.Close, L("关闭", "Close"), {
+                                        container.chatController.clearSubmitError()
+                                        attachError = null
+                                    }, iconSize = 16.dp)
+                                }
+                            }
+                            when {
+                                approval != null -> {
+                                    Box(Modifier.padding(horizontal = 12.dp)) {
+                                        ApprovalCardView(
+                                            ask = approval,
+                                            onAnswer = { allowed, always ->
+                                                container.chatController.answerApproval(approval.requestId, allowed, always)
+                                            },
+                                            busy = false,
+                                        )
+                                    }
+                                }
+                                question != null -> {
+                                    Box(Modifier.padding(horizontal = 12.dp)) {
+                                        QuestionCardView(
+                                            ask = question,
+                                            onSubmit = { answers -> container.chatController.answerQuestion(question.requestId, answers) },
+                                            onCancel = { container.chatController.cancelQuestion(question.requestId) },
+                                            busy = false,
+                                        )
+                                    }
+                                }
+                                planReview != null -> {
+                                    Box(Modifier.padding(horizontal = 12.dp)) {
+                                        PlanReviewCardView(
+                                            ask = planReview,
+                                            onAnswer = { approved, feedback ->
+                                                container.chatController.answerPlanReview(planReview.requestId, approved, feedback)
+                                            },
+                                            busy = false,
+                                        )
+                                    }
+                                }
+                                else -> ChatComposer(
+                                    chat = chat,
+                                    container = container,
+                                    recording = recording,
+                                    onPickFiles = { pickingFor = chat.streamGeneration; pickFiles.launch(arrayOf("*/*")) },
+                                    onPickMedia = {
+                                        pickingFor = chat.streamGeneration
+                                        pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                                    },
+                                    onPickCamera = { launchCamera() },
+                                    onSpeech = { attachError = null; toggleVoice() },
+                                    onOpenPreview = onOpenPreview,
+                                    onSend = {
+                                        val sent = container.chatController.sendCurrentDraft()
+                                        if (sent) follow.requestBackToBottom()
+                                        sent
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                Column(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .onSizeChanged { headerOverlayHeightPx = it.height }
+                        .background(chatHeaderVeilBrush(c.surface, c.bg)),
+                ) {
+                    ChatTopBar(session, chat, onOpenDrawer)
                 }
             }
         }
