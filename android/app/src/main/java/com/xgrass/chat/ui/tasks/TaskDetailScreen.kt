@@ -6,8 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,11 +37,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -52,7 +46,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -61,11 +54,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.TaskPreviewPayload
-import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.CitationSheetRequest
-import com.xgrass.chat.domain.TimelineItemBounds
-import com.xgrass.chat.domain.lastTurnHidden
-import com.xgrass.chat.domain.lastTurnStartIndex
 import com.xgrass.chat.ui.DividerLine
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalOpenPreview
@@ -86,9 +75,8 @@ import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.QuestionCardView
 import com.xgrass.chat.ui.components.XInlineIconButton
+import com.xgrass.chat.ui.components.rememberChatFollowController
 import com.xgrass.chat.ui.components.taskStatusLabel
-import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.launch
 
 @Composable
 fun TaskDetailScreen(
@@ -198,88 +186,15 @@ private fun TaskChatPane(
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
-    val density = LocalDensity.current
-    val scope = rememberCoroutineScope()
     val chat = remember(state) { state.toChatState(state.entries) }
-    val chatState = rememberUpdatedState(chat)
     val listState = androidx.compose.runtime.key(state.generation) {
         rememberLazyListState(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f))
     }
-    var followBottom by remember(state.generation) { mutableStateOf(true) }
-    var showBackToBottom by remember(state.generation) { mutableStateOf(false) }
-
-    suspend fun alignLastEnd() {
-        val count = chatState.value.entries.size
-        if (count == 0) return
-        val lastIndex = count - 1
-        val before = listState.layoutInfo
-        if (before.visibleItemsInfo.lastOrNull()?.index != lastIndex) {
-            listState.scrollToItem(lastIndex)
-            withFrameNanos { }
-        }
-        val info = listState.layoutInfo
-        val lastVisibleInfo = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
-        val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size + info.afterContentPadding - info.viewportEndOffset
-        if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
-    }
-
-    val dragging by listState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(listState, dragging, state.generation) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val lastIndex = info.totalItemsCount - 1
-            val last = info.visibleItemsInfo.lastOrNull()
-            val distance = when {
-                lastIndex < 0 -> 0
-                last == null || last.index != lastIndex -> Int.MAX_VALUE
-                else -> (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
-            }
-            val hidden = lastTurnHidden(
-                turnStart = lastTurnStartIndex(chatState.value.entries),
-                lastIndex = lastIndex,
-                viewportStart = info.viewportStartOffset,
-                viewportEnd = info.viewportEndOffset,
-                visible = info.visibleItemsInfo.map { TimelineItemBounds(it.index, it.offset, it.size) },
-            )
-            distance to hidden
-        }.collect { (distance, hidden) ->
-            val thresholdPx = with(density) { 80.dp.toPx() }
-            val atBottom = distance <= thresholdPx
-            if (atBottom) {
-                followBottom = true
-                showBackToBottom = false
-            } else if (dragging || !followBottom) {
-                if (dragging) followBottom = false
-                showBackToBottom = !followBottom && hidden
-            }
-        }
-    }
-
-    LaunchedEffect(chat.busy, state.generation) {
-        if (chat.busy) {
-            followBottom = true
-            showBackToBottom = false
-            alignLastEnd()
-        }
-    }
-
-    LaunchedEffect(listState, followBottom, dragging, state.generation) {
-        if (!followBottom || dragging) return@LaunchedEffect
-        snapshotFlow {
-            val entries = chatState.value.entries
-            val last = entries.lastOrNull()
-            val version = when (last) {
-                is AssistantEntry ->
-                    "${last.id}:${last.text.length}:${last.thinking.length}:${last.tools.size}:${last.tools.sumOf { it.content.length }}:${last.taskCards.size}:${last.processPending}"
-                else -> last?.id
-            }
-            val layout = listState.layoutInfo
-            Triple(entries.size, version, layout.viewportEndOffset to layout.visibleItemsInfo.lastOrNull()?.size)
-        }.conflate().collect {
-            withFrameNanos { }
-            alignLastEnd()
-        }
-    }
+    val follow = rememberChatFollowController(
+        listState = listState,
+        entries = chat.entries,
+        generation = state.generation,
+    )
 
     val transcriptFade = !chat.awaitingSessionData && chat.entries.isNotEmpty()
     val canvas = c.bg
@@ -312,7 +227,7 @@ private fun TaskChatPane(
                     ) {
                         ChatTimeline(
                             entries = chat.entries,
-                            chat = chat,
+                            todos = chat.todos,
                             listState = listState,
                             onOpenTask = onOpenTask,
                             onOpenPreview = onOpenPreview,
@@ -322,7 +237,7 @@ private fun TaskChatPane(
                             onOpenCitation = onOpenCitation,
                         )
                     }
-                    if (showBackToBottom) {
+                    if (follow.showBackToBottom) {
                         Box(
                             Modifier
                                 .align(Alignment.BottomCenter)
@@ -332,11 +247,7 @@ private fun TaskChatPane(
                                 .shadow(3.dp, CircleShape, clip = false)
                                 .background(c.surface, CircleShape)
                                 .border(UiRadius.hairline, c.borderStrong, CircleShape)
-                                .clickable {
-                                    followBottom = true
-                                    showBackToBottom = false
-                                    scope.launch { alignLastEnd() }
-                                },
+                                .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -402,15 +313,16 @@ private fun TaskChatPane(
                         skills = payload.skills,
                         onChooseSkill = { skill ->
                             controller.updateDraft("/${skill.name}")
-                            controller.sendDraft()
+                            if (controller.sendDraft()) follow.requestBackToBottom()
                         },
                         onCompact = controller::compactTask,
                         onSetMode = { active ->
                             if (active != state.planModeActive) controller.togglePlanMode()
                         },
                         onSend = {
-                            controller.sendDraft()
-                            true
+                            val sent = controller.sendDraft()
+                            if (sent) follow.requestBackToBottom()
+                            sent
                         },
                         onAbort = controller::interruptSubAgent,
                         onUpdateDraft = controller::updateDraft,

@@ -74,7 +74,6 @@ import com.xgrass.chat.domain.ChatEntry
 import com.xgrass.chat.domain.answerScopeForEntry
 import com.xgrass.chat.domain.answerScopeForWorkerSummary
 import com.xgrass.chat.domain.visibleCitationNumbers
-import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.domain.CompactEntry
 import com.xgrass.chat.domain.JobEntry
 import com.xgrass.chat.domain.PreviewKindClassifier
@@ -84,6 +83,7 @@ import com.xgrass.chat.domain.UserEntry
 import com.xgrass.chat.domain.TaskMentionRef
 import com.xgrass.chat.domain.defaultProcessExpanded
 import com.xgrass.chat.domain.deriveTurnFooters
+import com.xgrass.chat.domain.lastUserEntryIndex
 import com.xgrass.chat.domain.visibleReplyText
 import com.xgrass.chat.domain.taskMentionLabel
 import com.xgrass.chat.domain.taskMentionsFromEntry
@@ -119,7 +119,7 @@ internal fun rowKind(entry: ChatEntry): TimelineRowKind = when (entry) {
 @OptIn(ExperimentalFoundationApi::class)
 fun ChatTimeline(
     entries: List<ChatEntry>,
-    chat: ChatState,
+    todos: List<TodoItem>,
     listState: LazyListState,
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
@@ -130,6 +130,7 @@ fun ChatTimeline(
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
+    val lastUserIndex = remember(entries) { lastUserEntryIndex(entries) }
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -149,15 +150,14 @@ fun ChatTimeline(
                         is CompactEntry -> CompactSummary(entry)
                         is JobEntry -> JobMessage(entry)
                         is AssistantEntry -> {
-                            val stale = index + 1 < entries.size &&
-                                entries.subList(index + 1, entries.size).any { it is UserEntry }
+                            val stale = index < lastUserIndex
                             val display = if (stale && (entry.live || !entry.finalized || entry.thinkingRunning)) {
                                 entry.copy(live = false, finalized = true, thinkingRunning = false)
                             } else entry
                             AssistantMessage(
                                 entry = display,
                                 footer = footers[display.id],
-                                todos = if (display.live && index == entries.lastIndex) chat.todos else emptyList(),
+                                todos = if (display.live && index == entries.lastIndex) todos else emptyList(),
                                 isLatest = display.id == latestAssistantId,
                                 onOpenTask = onOpenTask,
                                 onOpenPreview = onOpenPreview,

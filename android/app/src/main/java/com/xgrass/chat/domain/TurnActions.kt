@@ -78,6 +78,9 @@ fun deriveTurnFooters(entries: List<ChatEntry>): Map<String, TurnFooterTarget> {
     return targets
 }
 
+/** Index of the last user prompt, or -1 when the transcript has no user row. */
+fun lastUserEntryIndex(entries: List<ChatEntry>): Int = entries.indexOfLast { it is UserEntry }
+
 /**
  * First row of the latest conversation round: the last user prompt, or the
  * first row after a trailing compact/reminder separator. Matches Tauri

@@ -1,12 +1,23 @@
 import Foundation
 import Combine
 
+/// Projection consumed by the drawer so ordinary streaming deltas do not
+/// rescan or re-render the task list.
+final class ChatTaskProjection: ObservableObject {
+    @Published private(set) var recentTasks: [TaskCard] = []
+
+    func update(_ tasks: [TaskCard]) {
+        if recentTasks != tasks { recentTasks = tasks }
+    }
+}
+
 /// App-scoped chat controller: one SSE stream per node generation, buffered
 /// initial history merge, single-shot writes, approval/question/plan actions
 /// and notification hooks. All state mutation happens on the main actor.
 @MainActor
 final class ChatController: ObservableObject {
     @Published private(set) var state = ChatState()
+    let taskProjection = ChatTaskProjection()
 
     private let nodeManager: NodeSessionManager
     private let store: SecureStore
@@ -15,6 +26,9 @@ final class ChatController: ObservableObject {
     private var initialBuffer: [ChatEvent] = []
     private var historyLoaded = false
     private var olderCursorInFlight: Int?
+    private var failedOlderCursor: Int?
+    private var projectedTaskGeneration: Int64 = -1
+    private var projectedTaskRevision: Int = -1
     private var sseTask: Task<Void, Never>?
     private var eventListeners: [UUID: (Int64, ChatEvent) -> Void] = [:]
     private var savedDraftRaw: String = ""
@@ -40,6 +54,11 @@ final class ChatController: ObservableObject {
 
     private func publish(_ next: ChatState) {
         state = next
+        if projectedTaskGeneration != next.streamGeneration || projectedTaskRevision != next.taskRevision {
+            projectedTaskGeneration = next.streamGeneration
+            projectedTaskRevision = next.taskRevision
+            taskProjection.update(next.recentTasks)
+        }
         persistDraftIfNeeded(next)
     }
 
@@ -94,6 +113,7 @@ final class ChatController: ObservableObject {
         buffering = false
         historyLoaded = false
         olderCursorInFlight = nil
+        failedOlderCursor = nil
         var fresh = ChatState(streamStatus: "connecting", streamGeneration: generation, loadingHistory: true)
         if let session = nodeManager.current, session.generation == generation {
             let draft = restoreDraft(harnessId: session.harnessId)
@@ -468,6 +488,7 @@ final class ChatController: ObservableObject {
         next.entries.append(.user(UserEntry(id: "local-\(UUID().uuidString)", text: text,
                                             timestamp: Int64(Date().timeIntervalSince1970 * 1000),
                                             attachments: attachments, plan: plan, serverId: nil)))
+        next.localSendTick &+= 1
         publish(next)
         do {
             let body: JSONValue = [
@@ -586,14 +607,19 @@ final class ChatController: ObservableObject {
         }
     }
 
-    func loadOlder() {
-        guard let session = nodeManager.current else { return }
-        requestOlder(session, gen: session.generation, silent: true)
+    @discardableResult
+    func loadOlder(retryAfterFailure: Bool = false) -> Bool {
+        guard let session = nodeManager.current else { return false }
+        return requestOlder(session, gen: session.generation, silent: true,
+                            retryAfterFailure: retryAfterFailure)
     }
 
-    private func requestOlder(_ session: NodeSession, gen: Int64, silent: Bool) {
+    @discardableResult
+    private func requestOlder(_ session: NodeSession, gen: Int64, silent: Bool,
+                              retryAfterFailure: Bool = false) -> Bool {
         guard gen == activeGeneration, olderCursorInFlight == nil,
-              !state.loadingOlder, state.hasMore, let cursor = state.beforeSeq else { return }
+              !state.loadingOlder, state.hasMore, let cursor = state.beforeSeq else { return false }
+        if !retryAfterFailure, failedOlderCursor == cursor { return false }
         olderCursorInFlight = cursor
         var next = state
         next.loadingOlder = true
@@ -604,6 +630,7 @@ final class ChatController: ObservableObject {
                 guard let raw = try await session.api.getJSON("/api/history?beforeSeq=\(cursor)") else {
                     if self.isActive(gen) {
                         self.olderCursorInFlight = nil
+                        self.failedOlderCursor = cursor
                         var s = self.state
                         s.loadingOlder = false
                         if !silent { s.historyError = "历史响应为空" }
@@ -613,15 +640,19 @@ final class ChatController: ObservableObject {
                 }
                 guard self.isActive(gen) else { return }
                 self.olderCursorInFlight = nil
-                self.publish(ChatReducer.prependHistory(self.state, payload: HistoryPayload.from(raw), pageBoundary: cursor))
+                let updated = ChatReducer.prependHistory(self.state, payload: HistoryPayload.from(raw), pageBoundary: cursor)
+                self.failedOlderCursor = (updated.beforeSeq == cursor && updated.hasMore) ? cursor : nil
+                self.publish(updated)
             } catch let error as XgrassError {
                 if error.isNodeAuthRejected, self.isActive(gen) {
                     self.olderCursorInFlight = nil
+                    self.failedOlderCursor = cursor
                     self.nodeManager.reportAuthFailure(gen, status: 401)
                     return
                 }
                 if self.isActive(gen) {
                     self.olderCursorInFlight = nil
+                    self.failedOlderCursor = cursor
                     var s = self.state
                     s.loadingOlder = false
                     if !silent { s.historyError = self.friendlyError(error) }
@@ -630,6 +661,7 @@ final class ChatController: ObservableObject {
             } catch {
                 if self.isActive(gen) {
                     self.olderCursorInFlight = nil
+                    self.failedOlderCursor = cursor
                     var s = self.state
                     s.loadingOlder = false
                     if !silent { s.historyError = self.friendlyError(error) }
@@ -637,6 +669,7 @@ final class ChatController: ObservableObject {
                 }
             }
         }
+        return true
     }
 
     func retryHistory() {

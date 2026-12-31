@@ -177,6 +177,13 @@ object UiMetrics {
         return progress >= 0.5f
     }
 
+    /** Accumulates one drag delta directly into the displayed progress (clamped 0..1). */
+    fun drawerDragProgress(current: Float, deltaPx: Float, widthPx: Float): Float {
+        val base = current.coerceIn(0f, 1f)
+        if (widthPx <= 0f) return base
+        return (base + deltaPx / widthPx).coerceIn(0f, 1f)
+    }
+
     /**
      * Composer input max lines derived from the keyboard-adjusted available
      * height (40% of it), clamped to 2..6.
@@ -191,6 +198,89 @@ object UiMetrics {
     const val userBubblePaddingV: Float = 8f
     const val userBubbleRadius: Float = 12f
     const val userBubbleAttachmentGap: Float = 8f
+}
+
+/** Tracks one interactive drawer gesture without launching work per delta. */
+class DrawerDragTracker(initialProgress: Float = 0f) {
+    var progress: Float = initialProgress.coerceIn(0f, 1f)
+        private set
+    var dragging: Boolean = false
+        private set
+    var lastValidProgress: Float = progress
+        private set
+
+    fun startDrag() {
+        dragging = true
+        lastValidProgress = progress
+    }
+
+    fun dragBy(deltaPx: Float, widthPx: Float) {
+        if (!dragging) return
+        progress = UiMetrics.drawerDragProgress(progress, deltaPx, widthPx)
+        lastValidProgress = progress
+    }
+
+    fun cancelDrag() {
+        dragging = false
+        lastValidProgress = progress
+    }
+
+    fun settle(velocityPxPerSec: Float): Boolean {
+        dragging = false
+        return UiMetrics.drawerShouldOpen(lastValidProgress, velocityPxPerSec)
+    }
+}
+
+/**
+ * Incremental per-key height tracker for the prefetch estimate. Keys come from the
+ * laid-out Lazy item, never from re-indexing a freshly prepended list.
+ */
+class TimelineHeightTracker(private val maxEntries: Int = 320) {
+    private val heights = LinkedHashMap<String, Int>()
+    private var totalPx: Long = 0L
+
+    val size: Int get() = heights.size
+
+    fun record(key: String?, heightPx: Int) {
+        if (key.isNullOrEmpty() || heightPx <= 0) return
+        heights.remove(key)?.let { totalPx -= it }
+        heights[key] = heightPx
+        totalPx += heightPx
+        while (heights.size > maxEntries) {
+            val iterator = heights.entries.iterator()
+            if (!iterator.hasNext()) break
+            totalPx -= iterator.next().value
+            iterator.remove()
+        }
+    }
+
+    fun averageOrNull(): Float? =
+        if (heights.isEmpty()) null else totalPx.toFloat() / heights.size
+
+    fun clear() {
+        heights.clear()
+        totalPx = 0L
+    }
+}
+
+/** Prefetch zone gate: one attempt per cursor until leaving the zone or advancing the cursor. */
+class ChatPrefetchGate {
+    private var attemptedCursor: Int? = null
+
+    fun shouldRequest(withinZone: Boolean, cursor: Int?, enabled: Boolean): Boolean {
+        if (!withinZone) {
+            attemptedCursor = null
+            return false
+        }
+        if (!enabled || cursor == null) return false
+        if (attemptedCursor == cursor) return false
+        attemptedCursor = cursor
+        return true
+    }
+
+    fun reset() {
+        attemptedCursor = null
+    }
 }
 
 /** Composer primary action resolved from chat state (pure, unit tested). */

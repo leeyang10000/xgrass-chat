@@ -106,8 +106,14 @@ enum UiMetrics {
 
     /// Interactive drawer progress 0...1 from a horizontal drag.
     static func drawerProgress(open: Bool, translation: CGFloat, width: CGFloat) -> CGFloat {
-        guard width > 0 else { return open ? 1 : 0 }
-        let base: CGFloat = open ? 1 : 0
+        drawerProgress(base: open ? 1 : 0, translation: translation, width: width)
+    }
+
+    /// Drag progress from the currently visible progress, so reversing or
+    /// cancelling mid-gesture never jumps back to the open/closed endpoint.
+    static func drawerProgress(base: CGFloat, translation: CGFloat, width: CGFloat) -> CGFloat {
+        let base = min(1, max(0, base))
+        guard width > 0 else { return base }
         return min(1, max(0, base + translation / width))
     }
 
@@ -131,6 +137,200 @@ enum UiMetrics {
         guard lineHeight > 0, availableHeight > 0 else { return composerMaxLinesMin }
         let lines = Int((availableHeight * 0.4) / lineHeight)
         return min(composerMaxLinesMax, max(composerMaxLinesMin, lines))
+    }
+}
+
+enum DrawerDragAxis: Equatable {
+    case undecided
+    case horizontal
+    case vertical
+}
+
+/// Pure drawer drag state machine. Horizontal intent must be confirmed before
+/// moving the panel; a vertical gesture never settles the drawer. Progress is
+/// always derived from the visible progress at confirmation time.
+struct DrawerDragPolicy: Equatable {
+    private(set) var axis: DrawerDragAxis = .undecided
+    private(set) var isActive = false
+    private(set) var dragging = false
+    private(set) var baseProgress: CGFloat = 0
+    private(set) var progress: CGFloat = 0
+
+    mutating func begin() {
+        axis = .undecided
+        isActive = true
+        dragging = false
+        baseProgress = 0
+        progress = 0
+    }
+
+    mutating func begin(at progress: CGFloat) {
+        begin()
+        let clamped = min(1, max(0, progress))
+        baseProgress = clamped
+        self.progress = clamped
+    }
+
+    /// Returns true when visible progress changed.
+    @discardableResult
+    mutating func update(translation: CGSize, width: CGFloat,
+                         visibleProgress: CGFloat? = nil) -> Bool {
+        guard isActive else { return false }
+        if axis == .undecided {
+            let dx = abs(translation.width)
+            let dy = abs(translation.height)
+            if max(dx, dy) < 8 { return false }
+            if dx >= dy {
+                axis = .horizontal
+                dragging = true
+                let base = min(1, max(0, visibleProgress ?? progress))
+                baseProgress = base
+                progress = base
+            } else {
+                axis = .vertical
+                dragging = false
+                return false
+            }
+        }
+        guard axis == .horizontal else { return false }
+        let next = UiMetrics.drawerProgress(base: baseProgress, translation: translation.width, width: width)
+        guard abs(next - progress) > 0.0001 else { return false }
+        progress = next
+        return true
+    }
+
+    /// Returns the settled open state, or nil when the gesture was vertical or
+    /// never confirmed a horizontal intent.
+    mutating func settle(translation: CGSize, predictedEndTranslation: CGSize,
+                         width: CGFloat) -> Bool? {
+        guard isActive else { return nil }
+        defer { reset() }
+        guard axis == .horizontal else { return nil }
+        let projected = UiMetrics.drawerProgress(base: baseProgress,
+                                                 translation: predictedEndTranslation.width,
+                                                 width: width)
+        let velocity = predictedEndTranslation.width - translation.width
+        return UiMetrics.drawerShouldOpen(progress: projected, velocity: velocity)
+    }
+
+    /// Cancellation settles from the current visible progress without fling.
+    mutating func cancel() -> Bool? {
+        guard isActive else { return nil }
+        defer { reset() }
+        guard axis == .horizontal else { return nil }
+        return UiMetrics.drawerShouldOpen(progress: progress, velocity: 0)
+    }
+
+    mutating func reset() {
+        axis = .undecided
+        isActive = false
+        dragging = false
+        baseProgress = 0
+        progress = 0
+    }
+}
+
+/// Analytic target spring matching the drawer's prior response/damping.
+struct DrawerSpring: Equatable {
+    static let response: CGFloat = 0.34
+    static let dampingFraction: CGFloat = 0.9
+
+    var value: CGFloat
+    var velocity: CGFloat = 0
+    var target: CGFloat
+    var elapsed: CGFloat = 0
+
+    static func settled(_ value: CGFloat) -> DrawerSpring {
+        DrawerSpring(value: value, velocity: 0, target: value)
+    }
+
+    var isSettled: Bool {
+        abs(value - target) < 0.001 && abs(velocity) < 0.01
+    }
+
+    /// Advances one display-frame step. Returns false when settled.
+    mutating func step(dt: CGFloat) -> Bool {
+        guard dt > 0 else { return !isSettled }
+        let total = min(dt, 1.0 / 30.0)
+        let h: CGFloat = 1.0 / 240.0
+        let k = pow(2 * .pi / Self.response, 2)
+        let c = 2 * Self.dampingFraction * sqrt(k)
+        var remaining = total
+        while remaining > 0 {
+            let step = min(h, remaining)
+            let accel = -k * (value - target) - c * velocity
+            velocity += accel * step
+            value += velocity * step
+            remaining -= step
+        }
+        elapsed += total
+        if isSettled || elapsed > 2.0 {
+            value = target
+            velocity = 0
+            return false
+        }
+        return true
+    }
+}
+
+/// Shared derived task list for the drawer. Counts, filtering and row display
+/// are computed from one snapshot and reused until inputs actually change.
+struct DrawerTaskDerivation: Equatable {
+    let baseTasks: [TaskCard]
+    let visibleTasks: [TaskCard]
+    let runningCount: Int
+    let totalCount: Int
+
+    static func derive(pageTasks: [TaskCard], recentTasks: [TaskCard], pageTotal: Int,
+                       query: String, locale: String) -> DrawerTaskDerivation {
+        let base = pageTasks.isEmpty ? recentTasks : pageTasks
+        let running = base.reduce(0) { count, task in
+            switch task.status {
+            case "pending", "running", "waiting_user", "sleeping": return count + 1
+            default: return count
+            }
+        }
+        let total = max(pageTotal, base.count)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let visible: [TaskCard]
+        if needle.isEmpty {
+            visible = base
+        } else {
+            visible = base.filter { task in
+                [task.title, task.task, task.subAgentName, task.className, "#\(task.taskId)", task.status,
+                 statusLabel(task.status, locale: locale)]
+                    .joined(separator: "\n").lowercased().contains(needle)
+            }
+        }
+        return DrawerTaskDerivation(baseTasks: base, visibleTasks: visible,
+                                    runningCount: running, totalCount: total)
+    }
+}
+
+final class DrawerTaskDerivationCache {
+    private struct Key: Equatable {
+        let pageTasks: [TaskCard]
+        let recentTasks: [TaskCard]
+        let pageTotal: Int
+        let query: String
+        let locale: String
+    }
+
+    private var key: Key?
+    private var cached = DrawerTaskDerivation.derive(pageTasks: [], recentTasks: [], pageTotal: 0,
+                                                     query: "", locale: "zh")
+    private(set) var computeCount = 0
+
+    func derivation(pageTasks: [TaskCard], recentTasks: [TaskCard], pageTotal: Int,
+                    query: String, locale: String) -> DrawerTaskDerivation {
+        let next = Key(pageTasks: pageTasks, recentTasks: recentTasks, pageTotal: pageTotal,
+                       query: query, locale: locale)
+        if next == key { return cached }
+        key = next
+        computeCount += 1
+        cached = DrawerTaskDerivation.derive(pageTasks: pageTasks, recentTasks: recentTasks,
+                                             pageTotal: pageTotal, query: query, locale: locale)
+        return cached
     }
 }
 

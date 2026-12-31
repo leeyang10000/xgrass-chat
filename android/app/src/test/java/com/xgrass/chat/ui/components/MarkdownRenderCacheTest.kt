@@ -30,6 +30,12 @@ class MarkdownRenderCacheTest {
     }
 
     @Test
+    fun streamedRowsKeepStaticFirstParseImmediateAndDebounceLaterUpdates() {
+        assertEquals(0L, markdownParseDelayMs(hasRendered = false))
+        assertEquals(8L, markdownParseDelayMs(hasRendered = true))
+    }
+
+    @Test
     fun splitChatMarkdownSeparatesFencesAndPreservesProseAndUnclosedTail() {
         val text = "intro\n```kotlin\nval a = 1\n\nval b = 2\n```\nmid\n~~~~\nstreaming tail"
         val segments = splitChatMarkdown(text)

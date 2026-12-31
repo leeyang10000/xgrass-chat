@@ -256,6 +256,8 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     }
 }
 
+internal fun markdownParseDelayMs(hasRendered: Boolean): Long = if (hasRendered) 8L else 0L
+
 @Composable
 fun MarkdownText(
     text: String,
@@ -272,6 +274,7 @@ fun MarkdownText(
     val version = activeRenderer.version.intValue
     val initialKey = "${activeRenderer.styleKey}|$spSize|$selectable|$version|$text"
     var rendered by remember(activeRenderer) { mutableStateOf<CharSequence?>(MarkdownRenderCache.get(initialKey)) }
+    var hasRendered by remember(activeRenderer) { mutableStateOf(rendered != null) }
     val textState = androidx.compose.runtime.rememberUpdatedState(text)
     val versionState = androidx.compose.runtime.rememberUpdatedState(version)
     LaunchedEffect(activeRenderer, spSize, selectable) {
@@ -282,15 +285,26 @@ fun MarkdownText(
                 val cached = MarkdownRenderCache.get(key)
                 if (cached != null) {
                     rendered = cached
+                    hasRendered = true
                     return@collectLatest
                 }
-                // Debounce a burst of streaming deltas by one frame before parsing.
-                delay(8)
+                // Debounce streaming deltas; a static first render skips the extra delay.
+                val waitMs = markdownParseDelayMs(hasRendered)
+                if (waitMs > 0L) {
+                    delay(waitMs)
+                    val afterWait = MarkdownRenderCache.get(key)
+                    if (afterWait != null) {
+                        rendered = afterWait
+                        hasRendered = true
+                        return@collectLatest
+                    }
+                }
                 val prepared = withContext(Dispatchers.Default) {
                     synchronized(activeRenderer.renderLock) { activeRenderer.markwon.toMarkdown(currentText) }
                 }
                 MarkdownRenderCache.put(key, prepared)
                 rendered = prepared
+                hasRendered = true
             }
     }
     val content: @Composable () -> Unit = {
@@ -310,9 +324,16 @@ fun MarkdownText(
             },
             update = { tv ->
                 if (tv.isTextSelectable != selectable) tv.setTextIsSelectable(selectable)
-                tv.setTextColor(textColor.toArgb())
-                tv.setLinkTextColor(colors.blue.toArgb())
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
+                val colorArgb = textColor.toArgb()
+                if (tv.currentTextColor != colorArgb) tv.setTextColor(colorArgb)
+                val linkArgb = colors.blue.toArgb()
+                if (tv.linkTextColors.defaultColor != linkArgb) tv.setLinkTextColor(linkArgb)
+                val textSizePx = TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP, spSize, tv.resources.displayMetrics,
+                )
+                if (kotlin.math.abs(tv.paint.textSize - textSizePx) > 0.01f) {
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize)
+                }
                 applyLineHeight(tv, lineRatio)
                 val value = rendered
                 if (tv.tag !== value) {
@@ -334,7 +355,9 @@ private fun applyLineHeight(tv: TextView, ratio: Float) {
     val paint = tv.paint
     val desired = paint.textSize * ratio
     val extra = (desired - paint.fontSpacing).coerceAtLeast(0f)
-    tv.setLineSpacing(extra, 1f)
+    if (kotlin.math.abs(tv.lineSpacingExtra - extra) > 0.01f || tv.lineSpacingMultiplier != 1f) {
+        tv.setLineSpacing(extra, 1f)
+    }
 }
 
 @Composable

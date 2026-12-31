@@ -19,8 +19,6 @@ import java.io.File
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -53,6 +51,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
@@ -60,7 +59,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +68,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -84,9 +83,6 @@ import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.PendingAttachment
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.CitationSheetRequest
-import com.xgrass.chat.domain.TimelineItemBounds
-import com.xgrass.chat.domain.lastTurnHidden
-import com.xgrass.chat.domain.lastTurnStartIndex
 import com.xgrass.chat.ui.components.ApprovalCardView
 import com.xgrass.chat.ui.components.ChatComposer
 import com.xgrass.chat.ui.components.ChatDrawer
@@ -102,9 +98,10 @@ import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.PlanReviewCardView
 import com.xgrass.chat.ui.components.QuestionCardView
 import com.xgrass.chat.ui.components.XInlineIconButton
+import com.xgrass.chat.ui.components.rememberChatFollowController
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 @Composable
@@ -136,7 +133,16 @@ fun ChatScreen(
         rememberLazyListState(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f))
     }
     val density = LocalDensity.current
-    val chatState = rememberUpdatedState(chat)
+    val configuration = LocalConfiguration.current
+    val latestChat = rememberUpdatedState(chat)
+    var drawerDragging by remember { mutableStateOf(false) }
+    val drawerActive = drawerOpen || drawerDragging
+    val follow = rememberChatFollowController(
+        listState = listState,
+        entries = chat.entries,
+        generation = chat.streamGeneration,
+        drawerActive = drawerActive,
+    )
     val defaultCollapsed by container.settingsRepository.codeBlockCollapsed.collectAsState()
     val codeBlockState = remember(session?.generation) { ChatCodeBlockState() }
     var citationSheet by remember(session?.generation) { mutableStateOf<CitationSheetRequest?>(null) }
@@ -151,8 +157,6 @@ fun ChatScreen(
     }
 
     var attachError by remember(session?.generation) { mutableStateOf<String?>(null) }
-    var followBottom by remember(session?.generation) { mutableStateOf(true) }
-    var showBackToBottom by remember(session?.generation) { mutableStateOf(false) }
     // Suppress local notifications while the chat for this node is actually focused.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, session?.harnessId, focused) {
@@ -174,109 +178,50 @@ fun ChatScreen(
         }
     }
 
-    suspend fun alignLastEnd() {
-        val count = chatState.value.entries.size
-        if (count == 0) return
-        val lastIndex = count - 1
-        val before = listState.layoutInfo
-        if (before.visibleItemsInfo.lastOrNull()?.index != lastIndex) {
-            listState.scrollToItem(lastIndex)
-            withFrameNanos { }
-        }
-        val info = listState.layoutInfo
-        val lastVisibleInfo = info.visibleItemsInfo.lastOrNull { it.index == lastIndex } ?: return
-        val overshoot = lastVisibleInfo.offset + lastVisibleInfo.size + info.afterContentPadding - info.viewportEndOffset
-        if (overshoot > 0) listState.scrollBy(overshoot.toFloat())
-    }
-
-    // Observe the real viewport: drag up pauses follow; the jump control waits
-    // until the last conversation round is fully off-screen.
-    val dragging by listState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(listState, dragging, session?.generation) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val lastIndex = info.totalItemsCount - 1
-            val last = info.visibleItemsInfo.lastOrNull()
-            val distance = when {
-                lastIndex < 0 -> 0
-                last == null || last.index != lastIndex -> Int.MAX_VALUE
-                else -> (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
-            }
-            val hidden = lastTurnHidden(
-                turnStart = lastTurnStartIndex(chatState.value.entries),
-                lastIndex = lastIndex,
-                viewportStart = info.viewportStartOffset,
-                viewportEnd = info.viewportEndOffset,
-                visible = info.visibleItemsInfo.map { TimelineItemBounds(it.index, it.offset, it.size) },
-            )
-            distance to hidden
-        }.collect { (distance, hidden) ->
-            val thresholdPx = with(density) { 80.dp.toPx() }
-            val atBottom = distance <= thresholdPx
-            if (atBottom) {
-                followBottom = true
-                showBackToBottom = false
-            } else if (dragging || !followBottom) {
-                if (dragging) followBottom = false
-                showBackToBottom = !followBottom && hidden
-            }
-        }
-    }
-
-    LaunchedEffect(chat.busy, session?.generation) {
-        if (chat.busy) {
-            followBottom = true
-            showBackToBottom = false
-            alignLastEnd()
-        }
-    }
-
-    // Frame-coalesced follow: conflate streaming updates and align once per frame.
-    LaunchedEffect(listState, followBottom, dragging, drawerOpen, session?.generation) {
-        if (!followBottom || dragging || drawerOpen) return@LaunchedEffect
-        snapshotFlow {
-            val entries = chatState.value.entries
-            val last = entries.lastOrNull()
-            val version = when (last) {
-                is com.xgrass.chat.domain.AssistantEntry ->
-                    "${last.id}:${last.text.length}:${last.thinking.length}:${last.tools.size}:${last.tools.sumOf { it.content.length }}:${last.taskCards.size}:${last.processPending}"
-                else -> last?.id
-            }
-            val layout = listState.layoutInfo
-            Triple(entries.size, version, layout.viewportEndOffset to layout.visibleItemsInfo.lastOrNull()?.size)
-        }.conflate().collect {
-            withFrameNanos { }
-            alignLastEnd()
-        }
-    }
-
     // Auto-prefetch when the reader is within two message viewports of the
-    // loaded top. Stops on no-more/error; retry stays explicit.
-    val measuredHeights = remember(session?.generation) { LinkedHashMap<String, Int>() }
-    LaunchedEffect(listState, chat.hasMore, chat.loadingOlder, chat.historyError, chat.beforeSeq, chat.entries.size, drawerOpen) {
-        if (drawerOpen || !chat.hasMore || chat.loadingOlder || chat.historyError != null || chat.beforeSeq == null) return@LaunchedEffect
+    // loaded top. Heights are tracked by laid-out item key; failures gate the
+    // same cursor until the reader leaves and re-enters the zone.
+    val latestDrawerActive = rememberUpdatedState(drawerActive)
+    val prefetchDrawer = remember { derivedStateOf { latestDrawerActive.value } }
+    val prefetchCursor = remember { derivedStateOf { latestChat.value.beforeSeq } }
+    val heightTrackerKey = density.fontScale to (LocalXFontScale.current to configuration.screenWidthDp)
+    val heightTracker = remember(session?.generation, heightTrackerKey) { TimelineHeightTracker() }
+    val prefetchGate = remember(session?.generation, heightTracker) { ChatPrefetchGate() }
+    LaunchedEffect(listState, chat.streamGeneration, heightTracker) {
         snapshotFlow {
             val info = listState.layoutInfo
-            val entries = chatState.value.entries
-            var visibleSum = 0
-            for (item in info.visibleItemsInfo) {
-                visibleSum += item.size
-                entries.getOrNull(item.index)?.id?.let { key ->
-                    measuredHeights[key] = item.size
-                    if (measuredHeights.size > 320) measuredHeights.remove(measuredHeights.keys.first())
-                }
-            }
             val first = info.visibleItemsInfo.firstOrNull()
-            val firstIndex = first?.index ?: 0
-            val viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
-            val average = if (measuredHeights.isNotEmpty()) measuredHeights.values.average().toFloat()
-            else if (info.visibleItemsInfo.isNotEmpty()) visibleSum.toFloat() / info.visibleItemsInfo.size
-            else viewport / 4f
-            val offsetAbove = if (first != null) (info.viewportStartOffset - first.offset).coerceAtLeast(0) else 0
-            val remaining = firstIndex * average + offsetAbove
-            remaining < viewport * 2f
-        }.distinctUntilChanged().collect { withinBuffer ->
-            if (withinBuffer && chatState.value.hasMore && !chatState.value.loadingOlder && chatState.value.historyError == null) {
+            PrefetchFrame(
+                firstIndex = first?.index ?: 0,
+                offsetAbove = if (first != null) (info.viewportStartOffset - first.offset).coerceAtLeast(0) else 0,
+                viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1),
+                visible = info.visibleItemsInfo.map { it.key as? String to it.size },
+                cursor = prefetchCursor.value,
+                drawerActive = prefetchDrawer.value,
+            )
+        }.map { frame ->
+            // Mutate the height cache only after the snapshot read block.
+            var visibleSum = 0
+            for ((key, size) in frame.visible) {
+                visibleSum += size
+                heightTracker.record(key, size)
+            }
+            val average = heightTracker.averageOrNull()
+                ?: if (frame.visible.isNotEmpty()) visibleSum.toFloat() / frame.visible.size
+                else frame.viewport / 4f
+            val remaining = frame.firstIndex * average + frame.offsetAbove
+            PrefetchSignal(
+                withinZone = remaining < frame.viewport * 2f,
+                cursor = frame.cursor,
+                drawerActive = frame.drawerActive,
+            )
+        }.distinctUntilChanged().collect { signal ->
+            val current = latestChat.value
+            val enabled = !signal.drawerActive && !latestDrawerActive.value &&
+                current.streamGeneration == chat.streamGeneration &&
+                current.hasMore && !current.loadingOlder && current.historyError == null &&
+                current.beforeSeq != null
+            if (prefetchGate.shouldRequest(signal.withinZone, current.beforeSeq, enabled)) {
                 container.chatController.loadOlder()
             }
         }
@@ -349,6 +294,7 @@ fun ChatScreen(
         onOpenApps = onOpenApps,
         onOpenSettings = onOpenSettings,
         onOpenTask = onOpenTask,
+        onDragActiveChange = { drawerDragging = it },
     ) {
         Column(
             Modifier
@@ -396,7 +342,7 @@ fun ChatScreen(
                         CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
                             ChatTimeline(
                                 entries = chat.entries,
-                                chat = chat,
+                                todos = chat.todos,
                                 listState = listState,
                                 onOpenTask = onOpenTask,
                                 onOpenPreview = onOpenPreview,
@@ -406,7 +352,7 @@ fun ChatScreen(
                             )
                         }
                     }
-                    if (showBackToBottom) {
+                    if (follow.showBackToBottom) {
                         Box(
                             Modifier
                                 .align(Alignment.BottomCenter)
@@ -416,11 +362,7 @@ fun ChatScreen(
                                 .shadow(3.dp, CircleShape, clip = false)
                                 .background(c.surface, CircleShape)
                                 .border(UiRadius.hairline, c.borderStrong, CircleShape)
-                                .clickable {
-                                    followBottom = true
-                                    showBackToBottom = false
-                                    scope.launch { alignLastEnd() }
-                                },
+                                .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -523,6 +465,11 @@ fun ChatScreen(
                             onPickCamera = { launchCamera() },
                             onSpeech = { attachError = null; toggleVoice() },
                             onOpenPreview = onOpenPreview,
+                            onSend = {
+                                val sent = container.chatController.sendCurrentDraft()
+                                if (sent) follow.requestBackToBottom()
+                                sent
+                            },
                         )
                     }
                 }
@@ -537,6 +484,21 @@ fun ChatScreen(
         )
     }
 }
+
+private data class PrefetchFrame(
+    val firstIndex: Int,
+    val offsetAbove: Int,
+    val viewport: Int,
+    val visible: List<Pair<String?, Int>>,
+    val cursor: Int?,
+    val drawerActive: Boolean,
+)
+
+private data class PrefetchSignal(
+    val withinZone: Boolean,
+    val cursor: Int?,
+    val drawerActive: Boolean,
+)
 
 private const val MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 

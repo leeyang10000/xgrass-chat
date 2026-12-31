@@ -52,6 +52,35 @@ class ChatDomainRegressionTest {
     }
 
     @Test
+    fun successfulShortPageAdvancesCursorWhileEmptyAndDuplicatePagesStop() {
+        val latest = history(
+            """{"messages":[{"role":"user","seq":21,"text":"q2","timestamp":3000}],"hasMore":true,"beforeSeq":20}""",
+        )
+        val shortOlder = history(
+            """{"messages":[{"role":"user","seq":11,"text":"q1","timestamp":1000}],"hasMore":true,"beforeSeq":10}""",
+        )
+        val advancing = ChatReducer.prependHistory(ChatReducer.fromHistory(latest, 1), shortOlder, pageBoundary = 20)
+        assertTrue(advancing.hasMore)
+        assertEquals(10, advancing.beforeSeq)
+        assertFalse(advancing.loadingOlder)
+        assertEquals(2, advancing.entries.size)
+
+        val duplicateWithNewCursor = history(
+            """{"messages":[{"role":"user","seq":21,"text":"q2","timestamp":3000}],"hasMore":true,"beforeSeq":9}""",
+        )
+        val stalledDuplicate = ChatReducer.prependHistory(advancing, duplicateWithNewCursor, pageBoundary = 10)
+        assertFalse(stalledDuplicate.hasMore)
+        assertEquals(10, stalledDuplicate.beforeSeq)
+        assertEquals(2, stalledDuplicate.entries.size)
+
+        val emptyPage = history("""{"messages":[],"hasMore":true,"beforeSeq":8}""")
+        val stalledEmpty = ChatReducer.prependHistory(advancing, emptyPage, pageBoundary = 10)
+        assertFalse(stalledEmpty.hasMore)
+        assertEquals(10, stalledEmpty.beforeSeq)
+        assertEquals(2, stalledEmpty.entries.size)
+    }
+
+    @Test
     fun historyWithoutServerIdsFallsBackToPageBoundaryRoleAndOrdinal() {
         val page1 = history(
             """{"messages":[{"role":"user","text":"same","timestamp":1},{"role":"assistant","text":"reply","timestamp":2}],"hasMore":true,"beforeSeq":50}""",

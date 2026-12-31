@@ -40,14 +40,19 @@ data class TaskListPage(
 
 class TaskRepository(private val nodeManager: NodeSessionManager) {
     suspend fun listTasks(beforeId: Int? = null): TaskListPage {
+        val gen = nodeManager.current()?.generation
         val path = if (beforeId != null) "/api/tasks?beforeId=$beforeId" else "/api/tasks"
         val raw = getRawJson(path)
-        return TaskListPage(
+        val page = TaskListPage(
             tasks = raw.arr("tasks").objects().map { TaskCard.fromJson(it) },
             hasMore = raw.bool("hasMore", false),
             beforeId = raw.intOrNull("beforeId"),
             total = raw.int("total", 0).coerceAtLeast(0),
         )
+        if (gen == null || !nodeManager.isCurrent(gen)) {
+            throw HarnessError("连接已切换，旧响应已丢弃", code = "stale_connection", stale = true, aborted = true)
+        }
+        return page
     }
 
     suspend fun load(taskId: Int): TaskPreviewPayload = loadView(taskId, "full")

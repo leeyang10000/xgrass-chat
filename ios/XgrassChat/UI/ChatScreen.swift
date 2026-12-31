@@ -10,8 +10,6 @@ struct ChatScreen: View {
     let session: SessionInfo
     @ObservedObject var taskRepository: TaskRepository
     @Binding var drawerOpen: Bool
-    @State private var drawerProgress: CGFloat = 0
-    @State private var drawerDragging = false
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
     var onOpenApps: () -> Void
@@ -29,84 +27,46 @@ struct ChatScreen: View {
             let insets = resolvedInsets(geo.safeAreaInsets, window: windowInsets)
             let size = geo.size
             let drawerW = UiMetrics.drawerWidth(windowWidth: size.width, leftInset: insets.leading)
-            let progress = drawerProgress
-            let cardScale = 1 - (1 - UiMetrics.drawerCardScale) * progress
-            let cardOffset = max(0, drawerW) * progress
-            let cardRadius = UiMetrics.drawerCardRadius * progress
+            let topInset = UiMetrics.drawerChatTopPadding(safeTop: insets.top)
             let bottomInset = UiMetrics.drawerChatBottomPadding(
                 safeBottom: windowInsets.bottom,
                 heightGap: max(0, windowBounds().height - size.height)
             )
-            ZStack(alignment: .leading) {
-                c.bg
-                // Drawer sits behind the scaled chat card and fills the screen,
-                // including the status-bar and home-indicator regions.
-                DrawerView(connections: connections, session: session, state: chat.state,
-                           repository: taskRepository,
-                           safeInsets: insets,
-                           onClose: { closeDrawer() },
-                           onOpenConnection: { closeDrawer(); onOpenConnection() },
-                           onOpenSettings: { closeDrawer(); onOpenSettings() },
-                           onOpenApps: { closeDrawer(); onOpenApps() },
-                           onOpenTask: { id in closeDrawer(); onOpenTask(id) },
-                           onLoadOlder: { chat.loadOlder() })
-                    .frame(width: drawerW, height: size.height)
-                    .offset(x: (progress - 1) * drawerW)
-                    .allowsHitTesting(progress > 0.02)
-                    .accessibilityHidden(progress < 0.02)
-                    .accessibilityAction(.escape) { closeDrawer() }
-                chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top),
-                           bottomInset: bottomInset,
-                           leadingInset: insets.leading,
-                           trailingInset: insets.trailing)
-                    .frame(width: size.width, height: size.height)
-                    .background(c.bg)
-                    .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
-                    .geometryGroup()
-                    .compositingGroup()
-                    .shadow(color: Color.black.opacity(0.18 * progress), radius: 24 * progress, x: -8, y: 0)
-                    .scaleEffect(cardScale, anchor: .leading)
-                    .offset(x: cardOffset)
-                    .allowsHitTesting(!drawerOpen)
-                    .accessibilityHidden(drawerOpen)
-                if drawerOpen {
-                    HStack(spacing: 0) {
-                        Color.clear
-                            .frame(width: drawerW)
-                            .allowsHitTesting(false)
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { closeDrawer() }
-                            .gesture(drawerDragGesture(width: drawerW))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Color.clear
-                        .frame(width: 28)
-                        .frame(maxHeight: .infinity, alignment: .topLeading)
-                        .contentShape(Rectangle())
-                        .gesture(drawerDragGesture(width: drawerW))
-                        .padding(.top, insets.top + UiMetrics.headerHeight)
-                }
-            }
-            .frame(width: size.width, height: size.height)
-            .clipped()
+            DrawerStage(
+                open: $drawerOpen,
+                generation: session.generation,
+                size: size,
+                drawerWidth: drawerW,
+                insets: insets,
+                drawerContent: IsolatedStageContent(
+                    key: DrawerPanelKey(
+                        generation: session.generation,
+                        label: session.label,
+                        insets: insets,
+                        isPresented: drawerOpen,
+                        appearance: appearance.state,
+                        dark: c.dark
+                    ),
+                    content: DrawerView(
+                        connections: connections,
+                        session: session,
+                        tasks: chat.taskProjection,
+                        repository: taskRepository,
+                        safeInsets: insets,
+                        isPresented: drawerOpen,
+                        onClose: { closeDrawer() },
+                        onOpenConnection: { closeDrawer(); onOpenConnection() },
+                        onOpenSettings: { closeDrawer(); onOpenSettings() },
+                        onOpenApps: { closeDrawer(); onOpenApps() },
+                        onOpenTask: { id in closeDrawer(); onOpenTask(id) }
+                    )
+                ),
+                chatContent: chatColumn(topInset: topInset, bottomInset: bottomInset,
+                                       leadingInset: insets.leading, trailingInset: insets.trailing)
+            )
         }
         .ignoresSafeArea(.container)
         .background(c.bg.ignoresSafeArea(.container))
-        .onAppear {
-            drawerProgress = drawerOpen ? 1 : 0
-        }
-        .onChange(of: drawerOpen) { _, open in
-            let target: CGFloat = open ? 1 : 0
-            guard !drawerDragging, abs(drawerProgress - target) > 0.001 else { return }
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
-                drawerProgress = target
-            }
-        }
-        .onChange(of: session.generation) { _, _ in
-            if drawerOpen { setDrawer(false) }
-        }
     }
 
     private func resolvedInsets(_ reported: EdgeInsets, window: EdgeInsets) -> EdgeInsets {
@@ -146,7 +106,7 @@ struct ChatScreen: View {
                              onPreviewFence: { name, code in onPreviewInline(name, code) },
                              onQuote: { chat.addQuote($0) },
                              onRetryHistory: { chat.retryHistory() },
-                             onLoadOlder: { chat.loadOlder() },
+                             onLoadOlder: { retry in chat.loadOlder(retryAfterFailure: retry) },
                              loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
                              loadKbPage: { docId, pageNo in
                                  try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
@@ -172,33 +132,7 @@ struct ChatScreen: View {
     }
 
     private func setDrawer(_ open: Bool) {
-        drawerDragging = false
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
-            drawerProgress = open ? 1 : 0
-            drawerOpen = open
-        }
-    }
-
-    private func drawerDragGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .local)
-            .onChanged { value in
-                if abs(value.translation.height) > abs(value.translation.width) + 8 { return }
-                drawerDragging = true
-                drawerProgress = UiMetrics.drawerProgress(
-                    open: drawerOpen,
-                    translation: value.translation.width,
-                    width: width
-                )
-            }
-            .onEnded { value in
-                let projected = UiMetrics.drawerProgress(
-                    open: drawerOpen,
-                    translation: value.predictedEndTranslation.width,
-                    width: width
-                )
-                let velocity = value.predictedEndTranslation.width - value.translation.width
-                setDrawer(UiMetrics.drawerShouldOpen(progress: projected, velocity: velocity))
-            }
+        drawerOpen = open
     }
 
     private func closeDrawer() { setDrawer(false) }
@@ -222,6 +156,231 @@ struct ChatScreen: View {
         } else {
             ChatComposerView(chat: chat, appearance: appearance, onPreviewAttachment: onPreviewLocal)
         }
+    }
+}
+
+private struct DrawerPanelKey: Equatable {
+    let generation: Int64
+    let label: String
+    let insets: EdgeInsets
+    let isPresented: Bool
+    let appearance: AppearanceState
+    let dark: Bool
+}
+
+private struct IsolatedStageContent<Content: View, Key: Equatable>: View, Equatable {
+    let key: Key
+    let content: Content
+
+    var body: some View { content }
+
+    static func == (lhs: IsolatedStageContent, rhs: IsolatedStageContent) -> Bool {
+        lhs.key == rhs.key
+    }
+}
+
+private final class DrawerMotionModel: NSObject, ObservableObject {
+    @Published private(set) var progress: CGFloat = 0
+    private var spring = DrawerSpring.settled(0)
+    private var link: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+
+    var isAnimating: Bool { link != nil }
+
+    deinit {
+        link?.invalidate()
+    }
+
+    func setProgress(_ value: CGFloat) {
+        stopAnimation()
+        let value = min(1, max(0, value))
+        spring = DrawerSpring.settled(value)
+        if progress != value { progress = value }
+    }
+
+    func setDragProgress(_ value: CGFloat) {
+        stopAnimation()
+        let value = min(1, max(0, value))
+        if spring.value != value {
+            spring.value = value
+            spring.velocity = 0
+            spring.target = value
+        }
+        if progress != value { progress = value }
+    }
+
+    func animate(to target: CGFloat, animated: Bool) {
+        let target = min(1, max(0, target))
+        if !animated || abs(progress - target) < 0.0005 {
+            setProgress(target)
+            return
+        }
+        if link != nil && abs(spring.target - target) < 0.0005 { return }
+        stopAnimation()
+        spring = DrawerSpring(value: progress, velocity: 0, target: target, elapsed: 0)
+        lastTimestamp = 0
+        let display = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        display.add(to: .main, forMode: .common)
+        link = display
+    }
+
+    private func stopAnimation() {
+        link?.invalidate()
+        link = nil
+        lastTimestamp = 0
+    }
+
+    @objc private func tick(_ display: CADisplayLink) {
+        guard lastTimestamp > 0 else {
+            lastTimestamp = display.timestamp
+            return
+        }
+        let dt = CGFloat(display.timestamp - lastTimestamp)
+        lastTimestamp = display.timestamp
+        let active = spring.step(dt: dt)
+        let value = min(1, max(0, spring.value))
+        if progress != value { progress = value }
+        if !active {
+            stopAnimation()
+            let final = min(1, max(0, spring.target))
+            if progress != final { progress = final }
+        }
+    }
+}
+
+private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: View {
+    @Binding var open: Bool
+    let generation: Int64
+    let size: CGSize
+    let drawerWidth: CGFloat
+    let insets: EdgeInsets
+    let drawerContent: DrawerContent
+    let chatContent: ChatContent
+
+    @StateObject private var motion = DrawerMotionModel()
+    @State private var dragState = DrawerDragPolicy()
+    @GestureState private var dragActive = false
+    @Environment(\.xColors) private var c
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let progress = motion.progress
+        let cardScale = 1 - (1 - UiMetrics.drawerCardScale) * progress
+        let cardOffset = max(0, drawerWidth) * progress
+        let cardRadius = UiMetrics.drawerCardRadius * progress
+        ZStack(alignment: .leading) {
+            c.bg
+            // Drawer sits behind the scaled chat card and fills the screen,
+            // including the status-bar and home-indicator regions.
+            EquatableView(content: drawerContent)
+                .frame(width: drawerWidth, height: size.height)
+                .offset(x: (progress - 1) * drawerWidth)
+                .allowsHitTesting(progress > 0.02)
+                .accessibilityHidden(progress < 0.02)
+                .accessibilityAction(.escape) { closeDrawer() }
+            chatContent
+                .frame(width: size.width, height: size.height)
+                .background(c.bg)
+                .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
+                .geometryGroup()
+                .compositingGroup()
+                .shadow(color: Color.black.opacity(0.18 * progress), radius: 24 * progress, x: -8, y: 0)
+                .scaleEffect(cardScale, anchor: .leading)
+                .offset(x: cardOffset)
+                .allowsHitTesting(!open)
+                .accessibilityHidden(open)
+            if open {
+                HStack(spacing: 0) {
+                    Color.clear
+                        .frame(width: drawerWidth)
+                        .allowsHitTesting(false)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeDrawer() }
+                        .gesture(drawerDragGesture(width: drawerWidth))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
+                    .frame(width: 28)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .contentShape(Rectangle())
+                    .gesture(drawerDragGesture(width: drawerWidth))
+                    .padding(.top, insets.top + UiMetrics.headerHeight)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+        .onAppear {
+            motion.setProgress(open ? 1 : 0)
+        }
+        .onChange(of: open) { _, next in
+            guard !dragState.dragging else { return }
+            motion.animate(to: next ? 1 : 0, animated: !reduceMotion)
+        }
+        .onChange(of: generation) { _, _ in
+            dragState.reset()
+            if open {
+                closeDrawer()
+            } else {
+                motion.setProgress(0)
+            }
+        }
+        .onChange(of: dragActive) { _, active in
+            guard !active else { return }
+            // onEnded runs synchronously before the next main turn. If it did
+            // not run, the gesture was cancelled by the system.
+            DispatchQueue.main.async {
+                if dragState.isActive { cancelDrawerDrag() }
+            }
+        }
+        .onDisappear {
+            dragState.reset()
+            motion.setProgress(0)
+        }
+    }
+
+    private func setDrawer(_ open: Bool) {
+        dragState.reset()
+        self.open = open
+        motion.animate(to: open ? 1 : 0, animated: !reduceMotion)
+    }
+
+    private func closeDrawer() { setDrawer(false) }
+
+    private func cancelDrawerDrag() {
+        if let open = dragState.cancel() {
+            setDrawer(open)
+        } else {
+            dragState.reset()
+        }
+    }
+
+    private func drawerDragGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .local)
+            .updating($dragActive) { _, active, _ in active = true }
+            .onChanged { value in
+                if !dragState.isActive { dragState.begin() }
+                let visible = motion.progress
+                let changed = dragState.update(translation: value.translation, width: width,
+                                               visibleProgress: visible)
+                if dragState.dragging {
+                    if motion.isAnimating {
+                        motion.setDragProgress(dragState.progress)
+                    } else if changed {
+                        motion.setDragProgress(dragState.progress)
+                    }
+                }
+            }
+            .onEnded { value in
+                if let open = dragState.settle(translation: value.translation,
+                                               predictedEndTranslation: value.predictedEndTranslation,
+                                               width: width) {
+                    setDrawer(open)
+                } else {
+                    dragState.reset()
+                }
+            }
     }
 }
 
@@ -482,15 +641,15 @@ struct PlanReviewPromptView: View {
 struct DrawerView: View {
     @ObservedObject var connections: ConnectionController
     let session: SessionInfo
-    let state: ChatState
+    @ObservedObject var tasks: ChatTaskProjection
     @ObservedObject var repository: TaskRepository
     var safeInsets: EdgeInsets = EdgeInsets()
+    let isPresented: Bool
     var onClose: () -> Void
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
     var onOpenApps: () -> Void
     var onOpenTask: (Int) -> Void
-    var onLoadOlder: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -500,49 +659,52 @@ struct DrawerView: View {
     @State private var taskBeforeId: Int? = nil
     @State private var taskTotal = 0
     @State private var taskLoading = false
+    @State private var taskCache = DrawerTaskDerivationCache()
 
     private var en: Bool { locale == "en" }
 
-    private var baseTasks: [TaskCard] { taskItems.isEmpty ? state.recentTasks : taskItems }
-
-    private var visibleTasks: [TaskCard] {
-        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if needle.isEmpty { return baseTasks }
-        return baseTasks.filter { task in
-            [task.title, task.task, task.subAgentName, task.className, "#\(task.taskId)", task.status,
-             statusLabel(task.status, locale: locale)]
-                .joined(separator: "\n").lowercased().contains(needle)
-        }
+    private var derivedTasks: DrawerTaskDerivation {
+        taskCache.derivation(pageTasks: taskItems, recentTasks: tasks.recentTasks,
+                             pageTotal: taskTotal, query: taskQuery, locale: locale)
     }
 
     @MainActor
     private func loadFirstTasks() async {
         taskLoading = true
-        if let page = try? await repository.listTasks(beforeId: nil) {
+        if let page = try? await repository.listTasks(beforeId: nil), !Task.isCancelled {
             taskItems = page.tasks
             taskHasMore = page.hasMore
             taskBeforeId = page.beforeId
             taskTotal = page.total
+            taskLoading = false
+        } else if !Task.isCancelled {
+            taskLoading = false
         }
-        taskLoading = false
     }
 
     @MainActor
     private func loadOlderTasks() async {
-        guard taskHasMore, let before = taskBeforeId, !taskLoading else { return }
+        guard taskHasMore, let before = taskBeforeId, !taskLoading, isPresented else { return }
         taskLoading = true
-        if let page = try? await repository.listTasks(beforeId: before) {
+        if let page = try? await repository.listTasks(beforeId: before), !Task.isCancelled {
+            guard isPresented else {
+                taskLoading = false
+                return
+            }
             let known = Set(taskItems.map(\.taskId))
             taskItems += page.tasks.filter { !known.contains($0.taskId) }
             taskHasMore = page.hasMore
             taskBeforeId = page.beforeId
             taskTotal = page.total
+            taskLoading = false
+        } else if !Task.isCancelled {
+            taskLoading = false
         }
-        taskLoading = false
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let derived = derivedTasks
+        return VStack(spacing: 0) {
             HStack(alignment: .center) {
                 Text("Xgrass")
                     .font(.system(size: 26 * scale, weight: .semibold))
@@ -560,11 +722,11 @@ struct DrawerView: View {
             }
             .padding(.horizontal, 10)
 
-            taskListChrome
+            taskListChrome(derived)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    taskRows
+                    taskRows(derived)
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, UiSpace.huge)
@@ -609,13 +771,20 @@ struct DrawerView: View {
         .padding(.leading, safeInsets.leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(c.bg)
-        .task(id: session.generation) { await loadFirstTasks() }
+        .task(id: session.generation) {
+            taskItems = []
+            taskHasMore = false
+            taskBeforeId = nil
+            taskTotal = 0
+            taskLoading = false
+            await loadFirstTasks()
+        }
     }
 
     @ViewBuilder
-    private var taskListChrome: some View {
-        let running = baseTasks.filter { ["pending", "running", "waiting_user", "sleeping"].contains($0.status) }.count
-        let total = max(taskTotal, baseTasks.count)
+    private func taskListChrome(_ derived: DrawerTaskDerivation) -> some View {
+        let running = derived.runningCount
+        let total = derived.totalCount
         HStack {
             Text(en ? "Tasks" : "任务")
                 .font(.system(size: 13 * scale, weight: .medium))
@@ -654,8 +823,8 @@ struct DrawerView: View {
     }
 
     @ViewBuilder
-    private var taskRows: some View {
-        let tasks = visibleTasks
+    private func taskRows(_ derived: DrawerTaskDerivation) -> some View {
+        let tasks = derived.visibleTasks
         let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         ForEach(tasks) { task in
             Button { onOpenTask(task.taskId) } label: {
@@ -684,11 +853,14 @@ struct DrawerView: View {
             .buttonStyle(.plain)
         }
 
-        if taskHasMore && taskBeforeId != nil {
+        if isPresented && taskHasMore && taskBeforeId != nil {
             Color.clear
                 .frame(height: 1)
                 .accessibilityHidden(true)
-                .onAppear { Task { await loadOlderTasks() } }
+                .onAppear {
+                    guard isPresented else { return }
+                    Task { await loadOlderTasks() }
+                }
                 .id(taskBeforeId)
         }
         if taskLoading {

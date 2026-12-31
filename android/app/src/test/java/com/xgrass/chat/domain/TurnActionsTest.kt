@@ -213,6 +213,22 @@ class TurnActionsTest {
     }
 
     @Test
+    fun lastUserEntryIndexDistinguishesStaleAssistants() {
+        val entries = listOf(
+            user("u1"),
+            assistant("a1", "old reply"),
+            user("u2"),
+            assistant("a2", "current reply"),
+            ReminderEntry("r", com.xgrass.chat.data.ScheduleRecord("s", "提醒", "p"), 1L, "p"),
+            CompactEntry("c", 1L, count = 1, summary = "summary"),
+        )
+        assertEquals(2, lastUserEntryIndex(entries))
+        assertTrue(entries.indices.filter { it < lastUserEntryIndex(entries) }.contains(1))
+        assertEquals(-1, lastUserEntryIndex(listOf(assistant("a", "orphan"))))
+        assertEquals(-1, lastUserEntryIndex(emptyList()))
+    }
+
+    @Test
     fun lastTurnHiddenOnlyWhenTheRoundLeavesTheViewport() {
         assertFalse(
             lastTurnHidden(

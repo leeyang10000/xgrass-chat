@@ -25,7 +25,68 @@ enum MarkdownBlocks {
         let text: String
     }
 
-    static func parse(_ source: String) -> [MarkdownBlock] {
+    private static let cacheLock = NSLock()
+    private static var cache: [String: [MarkdownBlock]] = [:]
+    private static var insertionOrder: [String] = []
+    private static var cachedBytes = 0
+    private static let maxCachedBytes = 512 * 1024
+
+    static func clearCache() {
+        cacheLock.lock()
+        cache.removeAll(keepingCapacity: false)
+        insertionOrder.removeAll(keepingCapacity: false)
+        cachedBytes = 0
+        cacheLock.unlock()
+    }
+
+    static var cachedEntryCount: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cache.count
+    }
+
+    /// Unstyled block parse. Settled replies are cached by exact source;
+    /// streaming intermediates (`cacheable: false`) never occupy the LRU.
+    static func parse(_ source: String, cacheable: Bool = true) -> [MarkdownBlock] {
+        if cacheable {
+            cacheLock.lock()
+            if let cached = cache[source] {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+        }
+        let parsed = parseUncached(source)
+        if cacheable {
+            store(source, parsed)
+        }
+        return parsed
+    }
+
+    private static func store(_ source: String, _ parsed: [MarkdownBlock]) {
+        let estimate = source.utf8.count + 64
+        cacheLock.lock()
+        if cache[source] == nil {
+            cache[source] = parsed
+            insertionOrder.append(source)
+            cachedBytes += estimate
+            var index = 0
+            while cachedBytes > maxCachedBytes, index < insertionOrder.count {
+                let key = insertionOrder[index]
+                index += 1
+                if let removed = cache.removeValue(forKey: key) {
+                    _ = removed
+                    cachedBytes -= key.utf8.count + 64
+                }
+            }
+            if index > 0 {
+                insertionOrder.removeFirst(index)
+            }
+        }
+        cacheLock.unlock()
+    }
+
+    private static func parseUncached(_ source: String) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         let lines = source.components(separatedBy: "\n")
         var i = 0
@@ -203,6 +264,7 @@ func inlineMarkdown(_ text: String) -> AttributedString {
 struct AssistantMarkdownBubble: View {
     let text: String
     var defaultCollapseCode: Bool = true
+    var cacheable: Bool = true
     var onPreviewFence: ((String, String) -> Void)? = nil
     var tasks: [TaskMentionRef] = []
     var onOpenTask: ((Int) -> Void)? = nil
@@ -211,7 +273,7 @@ struct AssistantMarkdownBubble: View {
     @Environment(\.xColors) private var c
 
     var body: some View {
-        ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode,
+        ChatMarkdownView(text: text, defaultCollapseCode: defaultCollapseCode, cacheable: cacheable,
                          onPreviewFence: onPreviewFence, tasks: tasks, onOpenTask: onOpenTask,
                          citationScope: citationScope, onOpenCitation: onOpenCitation)
             .padding(.horizontal, 12)
@@ -229,6 +291,7 @@ struct ChatMarkdownView: View {
     let text: String
     var defaultCollapseCode: Bool = true
     var compact: Bool = false
+    var cacheable: Bool = true
     var onPreviewFence: ((String, String) -> Void)? = nil
     var tasks: [TaskMentionRef] = []
     var onOpenTask: ((Int) -> Void)? = nil
@@ -243,7 +306,7 @@ struct ChatMarkdownView: View {
 
     var body: some View {
         let projected = citationScope.map { projectCitationMarkdown(text, scope: $0).markdown } ?? text
-        let blocks = MarkdownBlocks.parse(projected)
+        let blocks = MarkdownBlocks.parse(projected, cacheable: cacheable)
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)

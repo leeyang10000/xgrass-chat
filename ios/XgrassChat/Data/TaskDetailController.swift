@@ -27,6 +27,7 @@ final class TaskDetailController: ObservableObject {
         var processErrors: [Int: String] = [:]
         var draft: String = ""
         var planModeActive = false
+        var localSendTick: UInt64 = 0
 
         var latestTodos: [TodoItem] {
             entries.compactMap(\.assistant).flatMap(\.tools)
@@ -54,6 +55,7 @@ final class TaskDetailController: ObservableObject {
             chat.todos = latestTodos
             chat.planModeActive = planModeActive
             chat.draft = draft
+            chat.localSendTick = localSendTick
             chat.historyError = payload != nil ? error : nil
             chat.loadingHistory = loadingTranscript
             chat.notice = retryText
@@ -111,6 +113,7 @@ final class TaskDetailController: ObservableObject {
         guard !text.isEmpty else { return }
         let plan = state.planModeActive
         updateDraft("")
+        state.localSendTick &+= 1
         Task { [weak self] in
             guard let self else { return }
             do {

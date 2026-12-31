@@ -1,30 +1,6 @@
 import SwiftUI
 import UIKit
 
-private struct TimelineMetrics: Equatable {
-    var minY: CGFloat = 0
-    var height: CGFloat = 0
-}
-
-private struct TimelineMetricsKey: PreferenceKey {
-    static var defaultValue = TimelineMetrics()
-    static func reduce(value: inout TimelineMetrics, nextValue: () -> TimelineMetrics) {
-        let next = nextValue()
-        if next.height > 0 { value = next }
-    }
-}
-
-private struct LastTurnFrameKey: PreferenceKey {
-    static var defaultValue = TurnActions.LastTurnBounds()
-    static func reduce(value: inout TurnActions.LastTurnBounds, nextValue: () -> TurnActions.LastTurnBounds) {
-        let next = nextValue()
-        guard next.present else { return }
-        value.present = true
-        value.minY = min(value.minY, next.minY)
-        value.maxY = max(value.maxY, next.maxY)
-    }
-}
-
 /// UIKit offset is the only reliable way to cancel an in-flight pan and pin
 /// a LazyVStack chat to the last row. ScrollViewReader.scrollTo often no-ops
 /// while the view is decelerating.
@@ -61,29 +37,673 @@ private final class TimelineScroller {
         return scroll.isDragging || scroll.isTracking || scroll.isDecelerating
     }
 
-    func toBottom(animated: Bool) {
-        guard let scroll = scrollView else { return }
-        scroll.layoutIfNeeded()
+    func bottomTargetOffset() -> CGFloat? {
+        guard let scroll = scrollView else { return nil }
         let boundsH = scroll.bounds.height
-        guard boundsH > 1 else { return }
-        let y = timelineBottomOffset(contentHeight: scroll.contentSize.height,
-                                     boundsHeight: boundsH,
-                                     topInset: scroll.adjustedContentInset.top)
-        if abs(scroll.contentOffset.y - y) < 1 { return }
-        scroll.setContentOffset(CGPoint(x: 0, y: y), animated: animated)
+        guard boundsH > 1 else { return nil }
+        return timelineBottomOffset(contentHeight: scroll.contentSize.height,
+                                    boundsHeight: boundsH,
+                                    topInset: scroll.adjustedContentInset.top)
+    }
+
+    func bottomDelta() -> CGFloat? {
+        guard let scroll = scrollView, let target = bottomTargetOffset() else { return nil }
+        return target - scroll.contentOffset.y
+    }
+
+    @discardableResult
+    func toBottom(animated: Bool) -> Bool {
+        guard let scroll = scrollView, let y = bottomTargetOffset() else { return false }
+        if abs(scroll.contentOffset.y - y) < 1 { return false }
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: animated)
+        return true
+    }
+}
+
+/// Owns all high-frequency scroll observation (UIScrollView KVO, pan target,
+/// row frame registry) and publishes only coarse state changes to SwiftUI:
+/// follow/read-history, prefetch zone and last-turn visibility.
+private final class TimelineCoordinator: NSObject, ObservableObject {
+    @Published private(set) var following = true
+    @Published private(set) var inPrefetchZone = false
+    @Published private(set) var lastTurnOffscreen = false
+
+    let scroller = TimelineScroller()
+    var alignmentHandler: ((TimelineAlignmentRequest, Bool) -> Void)?
+
+    private(set) var lastEntryId: String?
+    private var lastTurnStartId: String?
+    private var policy = ChatFollowPolicy()
+    private var generation: Int64 = 0
+    private var hasStarted = false
+    private var initialAttempts = 0
+
+    private var workItem: DispatchWorkItem?
+    private var refreshScheduled = false
+    private var anchorCheckScheduled = false
+    private var lastContentHeight: CGFloat = 0
+    private var lastViewportHeight: CGFloat = 0
+    private var lastKnownDistance: CGFloat = 0
+
+    private weak var observedScrollView: UIScrollView?
+    private var offsetObservation: NSKeyValueObservation?
+    private var sizeObservation: NSKeyValueObservation?
+    private var boundsObservation: NSKeyValueObservation?
+    private var panObserverInstalled = false
+    private var interactionLink: CADisplayLink?
+
+    private struct WeakRowView {
+        weak var view: TimelineRowMarkerView?
+    }
+    private var rowViews: [String: WeakRowView] = [:]
+    private var anchorTracking = false
+    private var visibleAnchor: TimelineAnchor?
+    private var anchorGeneration: Int64 = 0
+
+    private struct PendingAnchor {
+        let anchor: TimelineAnchor
+        let generation: Int64
+        let epoch: UInt64
+        var checksRemaining: Int
+    }
+    private var pendingAnchor: PendingAnchor?
+
+    override init() {
+        super.init()
+    }
+
+    deinit {
+        offsetObservation?.invalidate()
+        sizeObservation?.invalidate()
+        boundsObservation?.invalidate()
+        if panObserverInstalled {
+            observedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+        }
+        interactionLink?.invalidate()
+    }
+
+    // MARK: UIScrollView binding
+
+    func bind(from view: UIView) {
+        scroller.bind(from: view)
+        guard let scroll = scroller.scrollView else { return }
+        if observedScrollView === scroll { return }
+        teardownScrollObservers()
+        observedScrollView = scroll
+        scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        panObserverInstalled = true
+        offsetObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+            self?.handleScrollChanged()
+        }
+        sizeObservation = scroll.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+            self?.handleLayoutMetrics(contentChanged: true)
+        }
+        boundsObservation = scroll.observe(\.frame, options: [.new]) { [weak self] _, _ in
+            self?.handleLayoutMetrics(contentChanged: false)
+        }
+        lastContentHeight = scroll.contentSize.height
+        lastViewportHeight = scroll.bounds.height
+        lastKnownDistance = currentDistance()
+        handleScrollChanged()
+        handleLayoutMetrics(contentChanged: true)
+    }
+
+    private func teardownScrollObservers() {
+        offsetObservation?.invalidate()
+        offsetObservation = nil
+        sizeObservation?.invalidate()
+        sizeObservation = nil
+        boundsObservation?.invalidate()
+        boundsObservation = nil
+        if panObserverInstalled {
+            observedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+        }
+        panObserverInstalled = false
+        stopInteractionWatch()
+        observedScrollView = nil
+    }
+
+    // MARK: Row registry / last-turn visibility
+
+    func registerRow(_ view: TimelineRowMarkerView, id: String) {
+        if let existing = rowViews[id]?.view, existing === view { return }
+        rowViews[id] = WeakRowView(view: view)
+        scheduleRefresh()
+    }
+
+    func unregisterRow(_ view: TimelineRowMarkerView, id: String) {
+        guard rowViews[id]?.view === view else { return }
+        rowViews.removeValue(forKey: id)
+        scheduleRefresh()
+    }
+
+    func setEntryIds(firstOfLastTurn: String?, last: String?) {
+        if lastTurnStartId != firstOfLastTurn || lastEntryId != last {
+            lastTurnStartId = firstOfLastTurn
+            lastEntryId = last
+            scheduleRefresh()
+        }
+    }
+
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refreshDerivedState()
+            if self.anchorTracking { self.captureVisibleAnchor() }
+            if self.pendingAnchor != nil { self.scheduleAnchorCheck() }
+        }
+    }
+
+    private func refreshDerivedState() {
+        guard let scroll = scroller.scrollView else { return }
+        let viewport = scroll.bounds.height
+        let scrollTop = max(0, scroll.contentOffset.y)
+        let zone = needsOlderHistoryBuffer(contentMinY: -scrollTop, viewportHeight: viewport)
+        if zone != inPrefetchZone { inPrefetchZone = zone }
+        let offscreen = computeLastTurnOffscreen(scroll)
+        if offscreen != lastTurnOffscreen { lastTurnOffscreen = offscreen }
+    }
+
+    private func computeLastTurnOffscreen(_ scroll: UIScrollView) -> Bool {
+        let viewport = scroll.bounds.height
+        guard viewport > 1 else { return false }
+        guard let startId = lastTurnStartId,
+              let startView = rowViews[startId]?.view,
+              startView.window != nil else {
+            return TurnActions.lastTurnOffscreen(viewportHeight: viewport, bounds: TurnActions.LastTurnBounds())
+        }
+        let viewportTop = scroll.bounds.minY
+        let startFrame = startView.convert(startView.bounds, to: scroll)
+        let minY = startFrame.minY - viewportTop
+        let maxY: CGFloat
+        if let endId = lastEntryId, let endView = rowViews[endId]?.view, endView.window != nil {
+            let endFrame = endView.convert(endView.bounds, to: scroll)
+            maxY = endFrame.maxY - viewportTop
+        } else {
+            maxY = max(minY + 1, viewport)
+        }
+        return TurnActions.lastTurnOffscreen(
+            viewportHeight: viewport,
+            bounds: TurnActions.LastTurnBounds(minY: minY, maxY: maxY, present: true)
+        )
+    }
+
+    // MARK: Scroll observation
+
+    private func currentDistance() -> CGFloat {
+        guard let delta = scroller.bottomDelta() else { return 0 }
+        return max(0, delta)
+    }
+
+    private func publishFollowing() {
+        if following != policy.following { following = policy.following }
+    }
+
+    private func handleScrollChanged() {
+        guard scroller.scrollView != nil else { return }
+        let scrolling = scroller.userScrolling
+        if scrolling, !policy.userScrolling {
+            policy.userGestureBegan(distance: lastKnownDistance)
+            cancelAlignmentWork()
+            cancelAnchorCompensation()
+            startInteractionWatch()
+        }
+        if scrolling, interactionLink == nil {
+            startInteractionWatch()
+        }
+        let distance = currentDistance()
+        lastKnownDistance = distance
+        policy.noteScroll(distance: distance, userScrolling: scrolling)
+        publishFollowing()
+        if anchorTracking { captureVisibleAnchor() }
+        refreshDerivedState()
+        if !scrolling, policy.userScrolling {
+            finishUserScroll()
+        }
+    }
+
+    private func handleLayoutMetrics(contentChanged: Bool) {
+        guard let scroll = scroller.scrollView else { return }
+        let height = scroll.contentSize.height
+        let viewport = scroll.bounds.height
+        let grew = contentChanged && height > lastContentHeight + 0.5
+        let viewportChanged = abs(viewport - lastViewportHeight) > 0.5
+        lastContentHeight = height
+        lastViewportHeight = viewport
+        let distance = currentDistance()
+        lastKnownDistance = distance
+        if scroller.userScrolling {
+            if !policy.userScrolling {
+                policy.userGestureBegan(distance: distance)
+                cancelAlignmentWork()
+                cancelAnchorCompensation()
+                startInteractionWatch()
+            }
+            policy.noteScroll(distance: distance, userScrolling: true)
+            if anchorTracking { captureVisibleAnchor() }
+        } else {
+            policy.noteScroll(distance: distance, userScrolling: false)
+        }
+        publishFollowing()
+        refreshDerivedState()
+        if (grew || viewportChanged), !scroller.userScrolling, policy.following {
+            requestAlignment(.autoFollow)
+        }
+        if pendingAnchor != nil { scheduleAnchorCheck() }
+    }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            let distance = currentDistance()
+            lastKnownDistance = distance
+            policy.userGestureBegan(distance: distance)
+            cancelAlignmentWork()
+            cancelAnchorCompensation()
+            publishFollowing()
+            startInteractionWatch()
+        case .ended, .cancelled, .failed:
+            if !scroller.userScrolling {
+                if policy.userScrolling { finishUserScroll() }
+            } else {
+                startInteractionWatch()
+            }
+        default:
+            break
+        }
+    }
+
+    private func finishUserScroll() {
+        stopInteractionWatch()
+        let distance = currentDistance()
+        lastKnownDistance = distance
+        policy.endUserScroll(distance: distance)
+        publishFollowing()
+        if anchorTracking { captureVisibleAnchor() }
+        refreshDerivedState()
+        if pendingAnchor != nil { scheduleAnchorCheck() }
+    }
+
+    private func startInteractionWatch() {
+        guard interactionLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(interactionTick(_:)))
+        link.add(to: .main, forMode: .common)
+        interactionLink = link
+    }
+
+    private func stopInteractionWatch() {
+        interactionLink?.invalidate()
+        interactionLink = nil
+    }
+
+    @objc private func interactionTick(_ link: CADisplayLink) {
+        guard let scroll = scroller.scrollView else {
+            stopInteractionWatch()
+            return
+        }
+        if scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
+            refreshDerivedState()
+            if anchorTracking { captureVisibleAnchor() }
+            return
+        }
+        if policy.userScrolling {
+            finishUserScroll()
+        } else {
+            stopInteractionWatch()
+        }
+        if pendingAnchor != nil { scheduleAnchorCheck() }
+    }
+
+    // MARK: Follow scheduling
+
+    func start(generation: Int64) {
+        hasStarted = true
+        self.generation = generation
+        policy.reset(generation: generation)
+        cancelAlignmentWork()
+        policy.cancelPending()
+        initialAttempts = 0
+        pendingAnchor = nil
+        visibleAnchor = nil
+        anchorGeneration = generation
+        anchorTracking = false
+        publishFollowing()
+        scheduleRefresh()
+    }
+
+    func updateGeneration(_ generation: Int64) {
+        guard !hasStarted || self.generation != generation else { return }
+        start(generation: generation)
+    }
+
+    func pause() {
+        cancelAlignmentWork()
+        policy.cancelPending()
+        pendingAnchor = nil
+        anchorTracking = false
+        stopInteractionWatch()
+    }
+
+    func requestInitialAlignment() {
+        initialAttempts = 0
+        requestAlignment(.initial)
+    }
+
+    func requestAutoFollow() {
+        requestAlignment(.autoFollow)
+    }
+
+    func requestExplicitBackToBottom() {
+        cancelAnchorCompensation()
+        initialAttempts = 0
+        requestAlignment(.explicit)
+    }
+
+    func handleLocalSend() {
+        policy.followForLocalSend()
+        publishFollowing()
+        requestAlignment(.autoFollow)
+    }
+
+    private func requestAlignment(_ kind: TimelineAlignmentKind) {
+        guard let request = policy.request(kind, generation: generation,
+                                           scrollViewScrolling: scroller.userScrolling) else { return }
+        schedule(request)
+    }
+
+    private func schedule(_ request: TimelineAlignmentRequest) {
+        workItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.execute(request) }
+        workItem = item
+        DispatchQueue.main.async(execute: item)
+    }
+
+    private func cancelAlignmentWork() {
+        workItem?.cancel()
+        workItem = nil
+    }
+
+    private func execute(_ request: TimelineAlignmentRequest) {
+        workItem = nil
+        guard policy.take(request, scrollViewScrolling: scroller.userScrolling) else { return }
+        let animated = request.kind == .explicit
+        if request.kind == .explicit { scroller.stop() }
+        alignmentHandler?(request, animated)
+        if request.kind == .initial, policy.epoch == request.epoch {
+            scheduleInitialRetryCheck(request)
+        }
+    }
+
+    private func scheduleInitialRetryCheck(_ request: TimelineAlignmentRequest) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.policy.generation == request.generation,
+                  self.policy.epoch == request.epoch,
+                  self.policy.following,
+                  !self.policy.userScrolling,
+                  !self.scroller.userScrolling else { return }
+            guard self.initialAttempts < 3 else { return }
+            guard let scroll = self.scroller.scrollView,
+                  scroll.contentSize.height > scroll.bounds.height + 1 else { return }
+            guard let delta = self.scroller.bottomDelta(), abs(delta) > 1 else { return }
+            self.initialAttempts += 1
+            guard let next = self.policy.request(.initial, generation: request.generation,
+                                                 scrollViewScrolling: false) else { return }
+            self.schedule(next)
+        }
+    }
+
+    // MARK: Visible-row anchor and prepend compensation
+
+    func beginPagingAnchorCapture() {
+        anchorTracking = true
+        captureVisibleAnchor()
+    }
+
+    func setLoadingOlder(_ loading: Bool) {
+        anchorTracking = loading
+        if loading { captureVisibleAnchor() }
+    }
+
+    private func captureVisibleAnchor() {
+        guard let scroll = scroller.scrollView else { return }
+        let viewportTop = scroll.bounds.minY
+        let viewportBottom = scroll.bounds.maxY
+        var rows: [TimelineAnchorPolicy.RowFrame] = []
+        rows.reserveCapacity(rowViews.count)
+        for (id, box) in rowViews {
+            guard let view = box.view, view.window != nil, !view.isHidden else { continue }
+            let frame = view.convert(view.bounds, to: scroll)
+            guard frame.height > 0.5 else { continue }
+            rows.append(TimelineAnchorPolicy.RowFrame(id: id, minY: frame.minY, maxY: frame.maxY))
+        }
+        if let anchor = TimelineAnchorPolicy.selectVisibleAnchor(rows: rows, viewportTop: viewportTop,
+                                                                 viewportBottom: viewportBottom) {
+            visibleAnchor = anchor
+            anchorGeneration = generation
+        }
+    }
+
+    func armAnchorCompensation(oldFirstId: String?, newIndexById: [String: Int],
+                               previousCount: Int, newCount: Int, generation: Int64) {
+        guard generation == self.generation, anchorGeneration == generation,
+              let anchor = visibleAnchor,
+              TimelineAnchorPolicy.isRealPrepend(oldFirstId: oldFirstId, newIndexById: newIndexById,
+                                                  previousCount: previousCount, newCount: newCount,
+                                                  sameGeneration: true),
+              newIndexById[anchor.id] != nil,
+              scroller.scrollView != nil else {
+            pendingAnchor = nil
+            return
+        }
+        pendingAnchor = PendingAnchor(anchor: anchor, generation: generation, epoch: policy.epoch,
+                                      checksRemaining: 2)
+        scheduleAnchorCheck()
+    }
+
+    func cancelAnchorCompensation() {
+        pendingAnchor = nil
+    }
+
+    private func scheduleAnchorCheck() {
+        guard pendingAnchor != nil, !anchorCheckScheduled else { return }
+        anchorCheckScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.anchorCheckScheduled = false
+            self.attemptAnchorCorrection()
+        }
+    }
+
+    private func attemptAnchorCorrection() {
+        guard let pending = pendingAnchor else { return }
+        guard pending.generation == generation, pending.epoch == policy.epoch else {
+            pendingAnchor = nil
+            return
+        }
+        guard let scroll = scroller.scrollView,
+              let view = rowViews[pending.anchor.id]?.view,
+              view.window != nil else {
+            if (pendingAnchor?.checksRemaining ?? 0) > 1 {
+                pendingAnchor?.checksRemaining -= 1
+                scheduleAnchorCheck()
+            } else {
+                pendingAnchor = nil
+            }
+            return
+        }
+        if scroller.userScrolling {
+            // Do not interrupt drag/deceleration; retry after it ends.
+            return
+        }
+        let frame = view.convert(view.bounds, to: scroll)
+        let currentOffset = frame.minY - scroll.bounds.minY
+        if let delta = TimelineAnchorPolicy.correctionDelta(currentOffset: currentOffset,
+                                                            desiredOffset: pending.anchor.offset) {
+            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x,
+                                            y: scroll.contentOffset.y + delta), animated: false)
+            pendingAnchor = nil
+        } else if (pendingAnchor?.checksRemaining ?? 0) > 1 {
+            pendingAnchor?.checksRemaining -= 1
+            scheduleAnchorCheck()
+        } else {
+            pendingAnchor = nil
+        }
+    }
+}
+
+private final class TimelineRowMarkerView: UIView {
+    weak var coordinator: TimelineCoordinator?
+    var rowId = ""
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let coordinator, !rowId.isEmpty else { return }
+        if window == nil {
+            coordinator.unregisterRow(self, id: rowId)
+        } else {
+            coordinator.registerRow(self, id: rowId)
+        }
+    }
+}
+
+private struct TimelineRowAnchor: UIViewRepresentable {
+    let id: String
+    let coordinator: TimelineCoordinator
+
+    func makeUIView(context: Context) -> TimelineRowMarkerView {
+        let view = TimelineRowMarkerView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.rowId = id
+        view.coordinator = coordinator
+        coordinator.registerRow(view, id: id)
+        return view
+    }
+
+    func updateUIView(_ uiView: TimelineRowMarkerView, context: Context) {
+        if uiView.rowId != id || uiView.coordinator !== coordinator {
+            if let old = uiView.coordinator, !uiView.rowId.isEmpty {
+                old.unregisterRow(uiView, id: uiView.rowId)
+            }
+            uiView.rowId = id
+            uiView.coordinator = coordinator
+            coordinator.registerRow(uiView, id: id)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TimelineRowMarkerView,
+                      context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    static func dismantleUIView(_ uiView: TimelineRowMarkerView, coordinator: Void) {
+        if let owner = uiView.coordinator, !uiView.rowId.isEmpty {
+            owner.unregisterRow(uiView, id: uiView.rowId)
+        }
+        uiView.coordinator = nil
     }
 }
 
 private struct ScrollViewLocator: UIViewRepresentable {
-    let scroller: TimelineScroller
+    let coordinator: TimelineCoordinator
+
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
         return view
     }
+
     func updateUIView(_ uiView: UIView, context: Context) {
-        DispatchQueue.main.async { scroller.bind(from: uiView) }
+        if coordinator.scroller.scrollView == nil {
+            DispatchQueue.main.async { coordinator.bind(from: uiView) }
+        }
+    }
+}
+
+private struct TimelineStructureKey: Equatable {
+    let firstId: String?
+    let lastId: String?
+    let count: Int
+    let generation: Int64
+    let lastTurnStartId: String?
+}
+
+/// Per-snapshot derived timeline data. Computed once in the view body and
+/// passed down so rows never rescan entries or recompute turn footers.
+private struct TimelineSnapshot {
+    let entries: [ChatEntry]
+    let indexById: [String: Int]
+    let kinds: [TimelineRowKind]
+    let turnFooters: [String: TurnFooterTarget]
+    let latestAssistantId: String?
+    let lastUserIndex: Int?
+    let lastTurnStart: Int
+    let lastTurnStartId: String?
+    let lastEntryId: String?
+    let lastToolFingerprint: Int
+
+    init(entries: [ChatEntry]) {
+        self.entries = entries
+        var indexById: [String: Int] = [:]
+        var kinds: [TimelineRowKind] = []
+        indexById.reserveCapacity(entries.count)
+        kinds.reserveCapacity(entries.count)
+        var latestAssistant: String?
+        var lastUser: Int?
+        var hasAssistant = false
+        for (index, entry) in entries.enumerated() {
+            indexById[entry.id] = index
+            kinds.append(Self.kind(of: entry))
+            if entry.assistant != nil {
+                latestAssistant = entry.id
+                hasAssistant = true
+            }
+            if entry.isUser { lastUser = index }
+        }
+        self.indexById = indexById
+        self.kinds = kinds
+        latestAssistantId = latestAssistant
+        lastUserIndex = lastUser
+        let start = TurnActions.lastTurnStartIndex(entries)
+        lastTurnStart = start
+        lastTurnStartId = entries.indices.contains(start) ? entries[start].id : nil
+        lastEntryId = entries.last?.id
+        turnFooters = hasAssistant ? TurnActions.deriveTurnFooters(entries) : [:]
+        lastToolFingerprint = Self.toolFingerprint(entries.last?.assistant?.tools)
+    }
+
+    static func kind(of entry: ChatEntry) -> TimelineRowKind {
+        switch entry {
+        case .user: return .user
+        case .compact: return .compact
+        case .reminder: return .reminder
+        case .job: return .assistantProcess
+        case .assistant(let a):
+            if !a.text.isEmpty { return .assistantBody }
+            if !a.taskCards.isEmpty || !a.taskReports.isEmpty { return .taskOrReport }
+            if !a.planCards.isEmpty || !a.presented.isEmpty || !a.workspaceChanges.isEmpty { return .assistantCard }
+            return .assistantProcess
+        }
+    }
+
+    static func toolFingerprint(_ tools: [ToolUI]?) -> Int {
+        guard let tools else { return 0 }
+        var hasher = Hasher()
+        hasher.combine(tools.count)
+        for tool in tools {
+            hasher.combine(tool.id)
+            hasher.combine(tool.running)
+            hasher.combine(tool.content.count)
+            hasher.combine(tool.todos.count)
+        }
+        return hasher.finalize()
     }
 }
 
@@ -96,7 +716,7 @@ struct ChatTimelineView: View {
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
     var onRetryHistory: () -> Void
-    var onLoadOlder: () -> Void
+    var onLoadOlder: (Bool) -> Bool
     var loadImage: ((String) async -> Data?)? = nil
     var loadingProcess: Set<Int> = []
     var processErrors: [Int: String] = [:]
@@ -104,262 +724,255 @@ struct ChatTimelineView: View {
     var onRetryProcess: ((AssistantEntry, Int) -> Void)? = nil
     var loadKbPage: ((String, Int) async throws -> KbPage)? = nil
 
-    @State private var following = true
-    @State private var pinningBottom = false
-    @State private var scroller = TimelineScroller()
-    @State private var viewportHeight: CGFloat = 0
-    @State private var contentHeight: CGFloat = 0
-    @State private var contentMinY: CGFloat = 0
-    @State private var lastTurnBounds = TurnActions.LastTurnBounds()
-    @State private var lastFirstId: String? = nil
-    @State private var lastEntryId: String? = nil
-    @State private var lastEntryCount = 0
+    @StateObject private var coordinator = TimelineCoordinator()
     @State private var metrics: [String: AssistantMetrics] = [:]
     @State private var usageMetrics: UsageBox? = nil
     @State private var citationRequest: CitationSheetRequest? = nil
+    @State private var pagination = OlderPaginationGuard()
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
     private let bottomId = "xgrass-timeline-bottom"
-    private var turnFooters: [String: TurnFooterTarget] { TurnActions.deriveTurnFooters(state.entries) }
-    private var latestAssistantId: String? { state.entries.last(where: { $0.assistant != nil })?.id }
-    private var lastToolFingerprint: Int {
-        guard let tools = state.entries.last?.assistant?.tools else { return 0 }
-        var hasher = Hasher()
-        hasher.combine(tools.count)
-        for tool in tools {
-            hasher.combine(tool.id)
-            hasher.combine(tool.running)
-            hasher.combine(tool.content.count)
-            hasher.combine(tool.todos.count)
-        }
-        return hasher.finalize()
-    }
-
-    private var distanceToBottom: CGFloat {
-        max(0, contentMinY + contentHeight - viewportHeight)
-    }
-
-    private var lastTurnOffscreen: Bool {
-        TurnActions.lastTurnOffscreen(viewportHeight: viewportHeight, bounds: lastTurnBounds)
-    }
 
     var body: some View {
+        let snapshot = TimelineSnapshot(entries: state.entries)
+        let structureKey = TimelineStructureKey(
+            firstId: snapshot.entries.first?.id,
+            lastId: snapshot.lastEntryId,
+            count: snapshot.entries.count,
+            generation: state.streamGeneration,
+            lastTurnStartId: snapshot.lastTurnStartId
+        )
+        let citationMissing = citationRequest.map { snapshot.indexById[$0.answerId] == nil } ?? false
         GeometryReader { outer in
             ScrollViewReader { reader in
-                ZStack(alignment: .bottom) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        let turnStart = TurnActions.lastTurnStartIndex(state.entries)
-                        if let error = state.historyError {
-                            XBanner(text: error, kind: .error)
-                                .overlay(alignment: .trailing) {
-                                    Button("重试") { onRetryHistory() }
-                                        .font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.blue)
-                                        .padding(.trailing, 10)
-                                }
-                                .padding(.horizontal, 16).padding(.vertical, 6)
-                        }
-                        if state.awaitingSessionData {
-                            loadingState
-                                .frame(minHeight: max(180, outer.size.height - 24))
-                        } else if state.entries.isEmpty && !state.loadingHistory {
-                            emptyState
-                        }
-                        ForEach(Array(state.entries.enumerated()), id: \.element.id) { index, entry in
-                            entryRow(entry, index: index, width: outer.size.width)
-                                .id(entry.id)
-                                .background {
-                                    if index >= turnStart {
-                                        GeometryReader { geo in
-                                            let frame = geo.frame(in: .named("timeline"))
-                                            Color.clear.preference(
-                                                key: LastTurnFrameKey.self,
-                                                value: TurnActions.LastTurnBounds(
-                                                    minY: frame.minY,
-                                                    maxY: frame.maxY,
-                                                    present: true
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                        }
-                        Color.clear.frame(height: 1).id(bottomId)
+                timelineStack(snapshot: snapshot, outer: outer, reader: reader)
+                    .onChange(of: structureKey) { old, new in
+                        if old.generation != new.generation { MarkdownBlocks.clearCache() }
+                        handleStructureChange(old: old, new: new, snapshot: snapshot)
                     }
-                    .padding(.top, 8)
-                    .padding(.bottom, UiMetrics.transcriptBottomFade)
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear.preference(key: TimelineMetricsKey.self,
-                                                   value: TimelineMetrics(minY: geo.frame(in: .named("timeline")).minY,
-                                                                          height: geo.size.height))
-                        }
-                    )
-                    .background(ScrollViewLocator(scroller: scroller).frame(width: 0, height: 0))
-                }
-                .coordinateSpace(name: "timeline")
-                .scrollDismissesKeyboard(.never)
-                .onPreferenceChange(LastTurnFrameKey.self) { lastTurnBounds = $0 }
-                .onPreferenceChange(TimelineMetricsKey.self) { value in
-                    guard viewportHeight > 1, value.height > 0 else { return }
-                    let grew = value.height > contentHeight + 1
-                    contentHeight = value.height
-                    contentMinY = value.minY
-                    maybeLoadOlder()
-                    let distance = max(0, value.minY + value.height - viewportHeight)
-                    if scroller.userScrolling {
-                        following = distance < 80
-                        return
+                    .onChange(of: state.loadingHistory) { _, loading in
+                        handleLoadingHistoryChange(loading)
                     }
-                    if following {
-                        // Only pin when content actually grew. Distance jitter
-                        // during keyboard animation is not growth and used to
-                        // overscroll the timeline into a blank frame.
-                        if !pinningBottom, grew {
-                            pinToBottom(reader, animated: false)
-                        }
-                    } else if distance < 80 {
-                        following = true
+                    .onChange(of: state.loadingOlder) { _, loading in
+                        handleLoadingOlderChange(loading)
                     }
-                }
-                .onChange(of: outer.size.height) { _, newValue in
-                    let previous = viewportHeight
-                    viewportHeight = newValue
-                    if following, newValue > 1, abs(newValue - previous) > 1 {
-                        pinToBottom(reader, animated: false, settle: false)
+                    .onChange(of: state.localSendTick) { _, _ in
+                        coordinator.handleLocalSend()
                     }
-                }
-                .onChange(of: state.loadingHistory) { _, loading in
-                    if !loading {
-                        following = true
-                        pinToBottom(reader, animated: false)
-                        maybeLoadOlder()
+                    .onChange(of: snapshot.lastToolFingerprint) { _, _ in
+                        coordinator.requestAutoFollow()
                     }
-                }
-                .onChange(of: state.entries.first?.id) { oldValue, newValue in
-                    if !following, let oldValue, oldValue != newValue,
-                       state.entries.contains(where: { $0.id == oldValue }),
-                       state.entries.count > lastEntryCount, lastFirstId == oldValue {
-                        // History prepended while reading older turns: keep
-                        // the previously visible row where it was.
-                        reader.scrollTo(oldValue, anchor: .top)
+                    .onChange(of: coordinator.inPrefetchZone) { _, inside in
+                        handlePrefetchZoneChange(inside)
                     }
-                    lastFirstId = newValue
-                    maybeLoadOlder()
-                }
-                .onChange(of: state.loadingOlder) { _, loading in
-                    if !loading { maybeLoadOlder() }
-                }
-                .onChange(of: state.entries.count) { _, newCount in
-                    if newCount < lastEntryCount {
-                        following = true
+                    .onChange(of: citationMissing) { _, missing in
+                        if missing { citationRequest = nil }
                     }
-                    if following, lastEntryCount == 0, newCount > 0 {
-                        pinToBottom(reader, animated: false)
+                    .onChange(of: outer.size.height) { _, _ in
+                        coordinator.requestAutoFollow()
                     }
-                    lastEntryCount = newCount
-                }
-                .onChange(of: state.entries.last?.id) { _, newValue in
-                    lastEntryId = newValue
-                    if following { pinToBottom(reader, animated: false) }
-                }
-                .onChange(of: state.busy) { _, busy in
-                    if busy {
-                        following = true
-                        pinToBottom(reader, animated: false)
+                    .onAppear {
+                        configureOnAppear(reader: reader, snapshot: snapshot)
                     }
-                }
-                .onChange(of: state.entries.last?.assistant?.text) { _, _ in
-                    if following { pinToBottom(reader, animated: false) }
-                }
-                .onChange(of: state.entries.last?.assistant?.thinking) { _, _ in
-                    if following { pinToBottom(reader, animated: false) }
-                }
-                .onChange(of: state.entries.last?.assistant?.tools.count) { _, _ in
-                    if following { pinToBottom(reader, animated: false) }
-                }
-                .onChange(of: lastToolFingerprint) { _, _ in
-                    if following { pinToBottom(reader, animated: false) }
-                }
-                .onChange(of: state.streamGeneration) { _, _ in
-                    following = true
-                    lastFirstId = state.entries.first?.id
-                    lastEntryCount = state.entries.count
-                }
-                .onAppear {
-                    following = true
-                    viewportHeight = outer.size.height
-                    lastFirstId = state.entries.first?.id
-                    lastEntryId = state.entries.last?.id
-                    lastEntryCount = state.entries.count
-                    pinToBottom(reader, animated: false)
-                    maybeLoadOlder()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                    if following { pinToBottom(reader, animated: false, settle: false) }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                    if following { pinToBottom(reader, animated: false, settle: false) }
-                }
-                .sheet(item: $usageMetrics) { box in
-                    UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
-                }
-                if !state.awaitingSessionData && !state.entries.isEmpty {
-                    LinearGradient(
-                        colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(maxWidth: UiMetrics.composerMaxWidth)
-                    .frame(height: UiMetrics.transcriptBottomFade)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-                HStack(spacing: 10) {
-                    if !following && lastTurnOffscreen {
-                        Button {
-                            pinToBottom(reader, animated: true)
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(c.text)
-                                .frame(width: 44, height: 44)
-                                .background(c.surface)
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
-                                .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .contentShape(Circle())
-                        .accessibilityLabel("回到底部")
+                    .onDisappear {
+                        coordinator.pause()
                     }
-                }
-                .padding(.bottom, UiMetrics.transcriptBottomFade)
-                .zIndex(20)
-                }
-                .frame(width: outer.size.width, height: outer.size.height)
-                .clipped()
-                .onChange(of: state.entries.map(\.id)) { _, ids in
-                    if let request = citationRequest, !ids.contains(request.answerId) {
-                        citationRequest = nil
+                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                        coordinator.requestAutoFollow()
                     }
-                }
-                .sheet(item: $citationRequest) { request in
-                    CitationBottomSheet(request: request, loadKbPage: loadKbPage)
-                }
+                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                        coordinator.requestAutoFollow()
+                    }
+                    .sheet(item: $usageMetrics) { box in
+                        UsageSheet(metrics: box.metrics, durationMs: box.durationMs)
+                    }
+                    .sheet(item: $citationRequest) { request in
+                        CitationBottomSheet(request: request, loadKbPage: loadKbPage)
+                    }
             }
         }
     }
 
-    private func maybeLoadOlder() {
-        guard state.hasMore, !state.loadingOlder, !state.loadingHistory, state.beforeSeq != nil else { return }
-        guard viewportHeight > 1 else { return }
-        if needsOlderHistoryBuffer(contentMinY: contentMinY, viewportHeight: viewportHeight) {
-            onLoadOlder()
+    private func configureOnAppear(reader: ScrollViewProxy, snapshot: TimelineSnapshot) {
+        let coordinator = self.coordinator
+        let bottomId = self.bottomId
+        coordinator.alignmentHandler = { [weak coordinator] request, animated in
+            guard let coordinator else { return }
+            let scroller = coordinator.scroller
+            if request.kind != .initial {
+                guard let delta = scroller.bottomDelta(), abs(delta) > 1 else { return }
+            }
+            if let lastId = coordinator.lastEntryId {
+                reader.scrollTo(lastId, anchor: .bottom)
+            }
+            reader.scrollTo(bottomId, anchor: .bottom)
+            scroller.toBottom(animated: animated)
         }
+        coordinator.start(generation: state.streamGeneration)
+        coordinator.setEntryIds(firstOfLastTurn: snapshot.lastTurnStartId, last: snapshot.lastEntryId)
+        coordinator.setLoadingOlder(state.loadingOlder)
+        pagination.reset()
+        if state.loadingOlder, let cursor = state.beforeSeq {
+            pagination.noteInFlight(cursor: cursor)
+        }
+        pagination.updateZone(coordinator.inPrefetchZone)
+        coordinator.requestInitialAlignment()
+        maybeLoadOlder()
+    }
+
+    private func handleLoadingHistoryChange(_ loading: Bool) {
+        guard !loading else { return }
+        coordinator.requestAutoFollow()
+        maybeLoadOlder()
+    }
+
+    private func handlePrefetchZoneChange(_ inside: Bool) {
+        updatePaginationZone(inside)
+        if inside { maybeLoadOlder() }
+    }
+
+    private func timelineStack(snapshot: TimelineSnapshot, outer: GeometryProxy,
+                              reader: ScrollViewProxy) -> some View {
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if let error = state.historyError {
+                        XBanner(text: error, kind: .error)
+                            .overlay(alignment: .trailing) {
+                                Button("重试") { onRetryHistory() }
+                                    .font(.system(size: 12 * scale, weight: .medium)).foregroundStyle(c.blue)
+                                    .padding(.trailing, 10)
+                            }
+                            .padding(.horizontal, 16).padding(.vertical, 6)
+                    }
+                    if state.awaitingSessionData {
+                        loadingState
+                            .frame(minHeight: max(180, outer.size.height - 24))
+                    } else if state.entries.isEmpty && !state.loadingHistory {
+                        emptyState
+                    }
+                    ForEach(snapshot.entries, id: \.id) { entry in
+                        let index = snapshot.indexById[entry.id] ?? 0
+                        entryRow(entry, index: index, width: outer.size.width, snapshot: snapshot)
+                            .id(entry.id)
+                            .background(TimelineRowAnchor(id: entry.id, coordinator: coordinator))
+                    }
+                    Color.clear.frame(height: 1).id(bottomId)
+                }
+                .padding(.top, 8)
+                .padding(.bottom, UiMetrics.transcriptBottomFade)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+                .background(ScrollViewLocator(coordinator: coordinator).frame(width: 0, height: 0))
+            }
+            .coordinateSpace(name: "timeline")
+            .scrollDismissesKeyboard(.never)
+            if !state.awaitingSessionData && !state.entries.isEmpty {
+                LinearGradient(
+                    colors: [c.bg.opacity(0), c.bg.opacity(0.55), c.bg],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(maxWidth: UiMetrics.composerMaxWidth)
+                .frame(height: UiMetrics.transcriptBottomFade)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            HStack(spacing: 10) {
+                if !coordinator.following && coordinator.lastTurnOffscreen && !state.entries.isEmpty {
+                    Button {
+                        coordinator.requestExplicitBackToBottom()
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(c.text)
+                            .frame(width: 44, height: 44)
+                            .background(c.surface)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .contentShape(Circle())
+                    .accessibilityLabel("回到底部")
+                }
+            }
+            .padding(.bottom, UiMetrics.transcriptBottomFade)
+            .zIndex(20)
+        }
+        .frame(width: outer.size.width, height: outer.size.height)
+        .clipped()
+    }
+
+    private func handleStructureChange(old: TimelineStructureKey, new: TimelineStructureKey,
+                                       snapshot: TimelineSnapshot) {
+        if old.generation != new.generation {
+            coordinator.updateGeneration(new.generation)
+            pagination.reset()
+            coordinator.setEntryIds(firstOfLastTurn: new.lastTurnStartId, last: new.lastId)
+            coordinator.requestInitialAlignment()
+            return
+        }
+        coordinator.setEntryIds(firstOfLastTurn: new.lastTurnStartId, last: new.lastId)
+        if new.count == 0, old.count > 0 {
+            coordinator.cancelAnchorCompensation()
+            return
+        }
+        if old.count == 0, new.count > 0 {
+            coordinator.requestInitialAlignment()
+            maybeLoadOlder()
+            return
+        }
+        if !coordinator.following, old.firstId != nil, old.firstId != new.firstId,
+           let oldFirst = old.firstId, snapshot.indexById[oldFirst] != nil, new.count > old.count {
+            coordinator.armAnchorCompensation(oldFirstId: oldFirst, newIndexById: snapshot.indexById,
+                                              previousCount: old.count, newCount: new.count,
+                                              generation: new.generation)
+        } else if old.firstId != new.firstId || new.count < old.count || coordinator.following {
+            coordinator.cancelAnchorCompensation()
+        }
+        if old.lastId != new.lastId {
+            coordinator.requestAutoFollow()
+        }
+        maybeLoadOlder()
+    }
+
+    private func handleLoadingOlderChange(_ loading: Bool) {
+        coordinator.setLoadingOlder(loading)
+        var next = pagination
+        if loading {
+            if let cursor = state.beforeSeq { next.noteInFlight(cursor: cursor) }
+        } else {
+            next.finishAttempt(currentCursor: state.beforeSeq)
+        }
+        pagination = next
+        if !loading, coordinator.inPrefetchZone {
+            maybeLoadOlder()
+        }
+    }
+
+    private func updatePaginationZone(_ inside: Bool) {
+        var next = pagination
+        next.updateZone(inside)
+        pagination = next
+    }
+
+    private func maybeLoadOlder() {
+        guard state.hasMore, !state.loadingOlder, !state.loadingHistory,
+              let cursor = state.beforeSeq else { return }
+        guard coordinator.inPrefetchZone else { return }
+        var next = pagination
+        let decision = next.beginAttempt(cursor: cursor)
+        guard decision.allowed else {
+            pagination = next
+            return
+        }
+        coordinator.beginPagingAnchorCapture()
+        if !onLoadOlder(decision.retryAfterFailure) {
+            next.cancelAttempt()
+        }
+        pagination = next
     }
 
     private var loadingState: some View {
@@ -393,44 +1006,20 @@ struct ChatTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func pinToBottom(_ reader: ScrollViewProxy, animated: Bool, settle: Bool = true) {
-        following = true
-        pinningBottom = true
-        if scroller.userScrolling { scroller.stop() }
-        let lastId = state.entries.last?.id
-        let apply: () -> Void = {
-            if let lastId { reader.scrollTo(lastId, anchor: .bottom) }
-            reader.scrollTo(bottomId, anchor: .bottom)
-            scroller.toBottom(animated: animated)
-        }
-        apply()
-        DispatchQueue.main.async {
-            apply()
-            guard settle else {
-                pinningBottom = false
-                return
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { apply() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                apply()
-                pinningBottom = false
-            }
-        }
-    }
-
     @ViewBuilder
-    private func entryRow(_ entry: ChatEntry, index: Int, width: CGFloat) -> some View {
-        let previous: TimelineRowKind? = index > 0 ? kindOf(state.entries[index - 1]) : nil
-        let current = kindOf(entry)
+    private func entryRow(_ entry: ChatEntry, index: Int, width: CGFloat,
+                          snapshot: TimelineSnapshot) -> some View {
+        let previous: TimelineRowKind? = index > 0 ? snapshot.kinds[index - 1] : nil
+        let current = snapshot.kinds[index]
         let gap = timelineGapBefore(previous: previous, current: current)
         Group {
             switch entry {
             case .user(let user):
                 userRow(user, width: width)
             case .assistant(let assistant):
-                AssistantRow(assistant: settledAssistant(assistant, index: index),
-                             footer: turnFooters[assistant.id],
-                             isLatest: assistant.id == latestAssistantId,
+                AssistantRow(assistant: settledAssistant(assistant, index: index, snapshot: snapshot),
+                             footer: snapshot.turnFooters[assistant.id],
+                             isLatest: assistant.id == snapshot.latestAssistantId,
                              codeCollapsed: codeCollapsed,
                              onOpenTask: onOpenTask,
                              onOpenPreview: onOpenPreview,
@@ -456,28 +1045,15 @@ struct ChatTimelineView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func settledAssistant(_ assistant: AssistantEntry, index: Int) -> AssistantEntry {
+    private func settledAssistant(_ assistant: AssistantEntry, index: Int,
+                                  snapshot: TimelineSnapshot) -> AssistantEntry {
         var display = assistant
-        if state.entries.dropFirst(index + 1).contains(where: { $0.isUser }) {
+        if let lastUser = snapshot.lastUserIndex, index < lastUser {
             display.live = false
             display.finalized = true
             display.thinkingRunning = false
         }
         return display
-    }
-
-    private func kindOf(_ entry: ChatEntry) -> TimelineRowKind {
-        switch entry {
-        case .user: return .user
-        case .compact: return .compact
-        case .reminder: return .reminder
-        case .job: return .assistantProcess
-        case .assistant(let a):
-            if !a.text.isEmpty { return .assistantBody }
-            if !a.taskCards.isEmpty || !a.taskReports.isEmpty { return .taskOrReport }
-            if !a.planCards.isEmpty || !a.presented.isEmpty || !a.workspaceChanges.isEmpty { return .assistantCard }
-            return .assistantProcess
-        }
     }
 
     private func userRow(_ user: UserEntry, width: CGFloat) -> some View {
@@ -670,6 +1246,7 @@ struct AssistantRow: View {
             }
             if !visibleText.isEmpty {
                 AssistantMarkdownBubble(text: visibleText, defaultCollapseCode: codeCollapsed,
+                                        cacheable: !assistant.live,
                                         onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask,
                                         citationScope: mainCitationScope,
                                         onOpenCitation: { number in
@@ -873,7 +1450,9 @@ struct AssistantRow: View {
                             defaultOpen: policy.programCallsOpen
                         ) {
                             ChatMarkdownView(text: assistant.thinking, defaultCollapseCode: true,
-                                             compact: true, onPreviewFence: onPreviewFence)
+                                             compact: true,
+                                             cacheable: !assistant.live && !assistant.thinkingRunning,
+                                             onPreviewFence: onPreviewFence)
                         }
                     }
                     ForEach(assistant.tools) { tool in

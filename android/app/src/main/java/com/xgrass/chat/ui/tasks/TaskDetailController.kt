@@ -126,9 +126,9 @@ class TaskDetailController(
         return ComposerCommands.decodeDraft(container.store.getPref(key, "")).text
     }
 
-    fun sendDraft() {
+    fun sendDraft(): Boolean {
         val text = state.draft.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty()) return false
         val plan = state.planModeActive
         updateDraft("")
         scope.launch {
@@ -138,6 +138,7 @@ class TaskDetailController(
                     if (state.draft.isEmpty()) updateDraft(text)
                 }
         }
+        return true
     }
 
     fun togglePlanMode() {

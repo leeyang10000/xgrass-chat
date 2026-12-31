@@ -41,6 +41,8 @@ class ChatController(
     private var refreshJob: Job? = null
     /** Cursor currently being fetched; the same cursor allows only one request. */
     private var olderCursorInFlight: Int? = null
+    /** Identifies the active older-page request so a late finally cannot clear a newer one. */
+    private var olderRequestToken = 0L
     private var savedDraftRaw = ""
 
     /** (kind, harnessId, eventId) for local notification fan-out. */
@@ -74,6 +76,7 @@ class ChatController(
             buffering = false
             historyLoaded = false
             olderCursorInFlight = null
+            olderRequestToken += 1L
             refreshJob = null
             streamJob = null
             var fresh = ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting")
@@ -573,22 +576,26 @@ class ChatController(
     }
 
     private fun requestOlder(session: NodeSession, gen: Long, silent: Boolean) {
-        val before = synchronized(lock) {
+        val request = synchronized(lock) {
             if (gen != activeGeneration) return
             if (state.loadingOlder || olderCursorInFlight != null) return
             if (!state.hasMore || state.beforeSeq == null) return
             val cursor = state.beforeSeq!!
             olderCursorInFlight = cursor
+            olderRequestToken += 1L
+            val requestToken = olderRequestToken
             publish(state.copy(loadingOlder = true, historyError = null))
-            cursor
+            cursor to requestToken
         }
+        val before = request.first
+        val token = request.second
         session.scope.launch {
             try {
                 val payload = session.api.getJson("/api/history?beforeSeq=$before")?.let { HistoryPayload.fromJson(it) }
                 if (!isActive(gen)) return@launch
                 if (payload == null) {
                     synchronized(lock) {
-                        if (gen == activeGeneration) {
+                        if (gen == activeGeneration && olderRequestToken == token) {
                             olderCursorInFlight = null
                             publish(state.copy(loadingOlder = false, historyError = if (silent) null else "历史响应为空"))
                         }
@@ -596,7 +603,7 @@ class ChatController(
                     return@launch
                 }
                 synchronized(lock) {
-                    if (gen == activeGeneration) {
+                    if (gen == activeGeneration && olderRequestToken == token) {
                         olderCursorInFlight = null
                         publish(ChatReducer.prependHistory(state, payload, pageBoundary = before))
                     }
@@ -604,7 +611,7 @@ class ChatController(
             } catch (e: HarnessError) {
                 if (e.isNodeAuthRejected) {
                     synchronized(lock) {
-                        if (gen == activeGeneration) {
+                        if (gen == activeGeneration && olderRequestToken == token) {
                             olderCursorInFlight = null
                             publish(state.copy(loadingOlder = false, historyError = friendlyError(e)))
                         }
@@ -614,9 +621,9 @@ class ChatController(
                 }
                 if (isActive(gen)) {
                     synchronized(lock) {
-                        if (gen == activeGeneration) {
+                        if (gen == activeGeneration && olderRequestToken == token) {
                             olderCursorInFlight = null
-                            // Keep beforeSeq so the same cursor can be retried.
+                            // Keep beforeSeq so the same cursor can be retried explicitly.
                             publish(state.copy(loadingOlder = false, historyError = if (silent) null else friendlyError(e)))
                         }
                     }
@@ -624,7 +631,7 @@ class ChatController(
             } catch (e: Throwable) {
                 if (isActive(gen)) {
                     synchronized(lock) {
-                        if (gen == activeGeneration) {
+                        if (gen == activeGeneration && olderRequestToken == token) {
                             olderCursorInFlight = null
                             publish(state.copy(loadingOlder = false, historyError = if (silent) null else friendlyError(e)))
                         }
@@ -632,7 +639,7 @@ class ChatController(
                 }
             } finally {
                 synchronized(lock) {
-                    if (gen == activeGeneration && olderCursorInFlight == before) {
+                    if (gen == activeGeneration && olderRequestToken == token && olderCursorInFlight == before) {
                         olderCursorInFlight = null
                         if (state.loadingOlder) publish(state.copy(loadingOlder = false))
                     }

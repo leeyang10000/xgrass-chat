@@ -1,7 +1,7 @@
 package com.xgrass.chat.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,11 +56,14 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -78,6 +82,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
@@ -199,34 +204,65 @@ fun ChatDrawer(
     onOpenApps: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenTask: (Int) -> Unit,
+    onDragActiveChange: (Boolean) -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val focusManager = LocalFocusManager.current
     val taskScope = rememberCoroutineScope()
-    val progress = remember { Animatable(if (open) 1f else 0f) }
+    var progress by remember { mutableFloatStateOf(if (open) 1f else 0f) }
     val drawerSpring = spring<Float>(dampingRatio = 0.9f, stiffness = 340f)
     var draggingDrawer by remember { mutableStateOf(false) }
+    var animTarget by remember { mutableStateOf<Boolean?>(null) }
+    var animJob by remember { mutableStateOf<Job?>(null) }
+    fun animateDrawerTo(targetOpen: Boolean, initialVelocity: Float = 0f) {
+        animJob?.cancel()
+        animTarget = targetOpen
+        val start = progress
+        val end = if (targetOpen) 1f else 0f
+        if (start == end) {
+            progress = end
+            return
+        }
+        animJob = taskScope.launch {
+            animate(start, end, initialVelocity = initialVelocity, animationSpec = drawerSpring) { value, _ ->
+                progress = value.coerceIn(0f, 1f)
+            }
+        }
+    }
     LaunchedEffect(open) {
         if (draggingDrawer) return@LaunchedEffect
-        progress.animateTo(if (open) 1f else 0f, drawerSpring)
+        // Drag settlement already started the single animation toward this target.
+        if (animTarget == open && animJob?.isActive == true) return@LaunchedEffect
+        animateDrawerTo(open)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            animJob?.cancel()
+            onDragActiveChange(false)
+        }
     }
     var taskQuery by rememberSaveable { mutableStateOf("") }
-    var taskItems by remember { mutableStateOf<List<TaskCard>>(emptyList()) }
-    var taskHasMore by remember { mutableStateOf(false) }
-    var taskBeforeId by remember { mutableStateOf<Int?>(null) }
-    var taskTotal by remember { mutableStateOf(0) }
-    var taskLoading by remember { mutableStateOf(false) }
+    var taskItems by remember(session?.generation) { mutableStateOf<List<TaskCard>>(emptyList()) }
+    var taskHasMore by remember(session?.generation) { mutableStateOf(false) }
+    var taskBeforeId by remember(session?.generation) { mutableStateOf<Int?>(null) }
+    var taskTotal by remember(session?.generation) { mutableStateOf(0) }
+    var taskLoading by remember(session?.generation) { mutableStateOf(session != null) }
+    val paginationJob = remember(session?.generation) { mutableStateOf<Job?>(null) }
     val taskListState = rememberLazyListState()
+    DisposableEffect(session?.generation) {
+        onDispose { paginationJob.value?.cancel() }
+    }
     fun loadOlderTasks() {
         val before = taskBeforeId
-        if (taskLoading || !taskHasMore || before == null) return
+        val gen = session?.generation
+        if (gen == null || taskLoading || !taskHasMore || before == null) return
         taskLoading = true
-        taskScope.launch {
+        val job = taskScope.launch {
             try {
                 val page = runCatching { container.taskRepository.listTasks(before) }.getOrNull()
-                if (page != null) {
+                if (page != null && container.nodeManager.current()?.generation == gen) {
                     val known = taskItems.map { it.taskId }.toSet()
                     taskItems = taskItems + page.tasks.filter { it.taskId !in known }
                     taskHasMore = page.hasMore
@@ -234,21 +270,35 @@ fun ChatDrawer(
                     taskTotal = page.total
                 }
             } finally {
-                taskLoading = false
+                if (container.nodeManager.current()?.generation == gen) taskLoading = false
             }
         }
+        paginationJob.value = job
     }
     LaunchedEffect(session?.generation) {
-        if (session == null) return@LaunchedEffect
-        taskLoading = true
-        val page = runCatching { container.taskRepository.listTasks(null) }.getOrNull()
-        if (page != null) {
-            taskItems = page.tasks
-            taskHasMore = page.hasMore
-            taskBeforeId = page.beforeId
-            taskTotal = page.total
+        val gen = session?.generation
+        paginationJob.value?.cancel()
+        paginationJob.value = null
+        taskItems = emptyList()
+        taskHasMore = false
+        taskBeforeId = null
+        taskTotal = 0
+        if (gen == null) {
+            taskLoading = false
+            return@LaunchedEffect
         }
-        taskLoading = false
+        taskLoading = true
+        try {
+            val page = runCatching { container.taskRepository.listTasks(null) }.getOrNull()
+            if (page != null && container.nodeManager.current()?.generation == gen) {
+                taskItems = page.tasks
+                taskHasMore = page.hasMore
+                taskBeforeId = page.beforeId
+                taskTotal = page.total
+            }
+        } finally {
+            if (container.nodeManager.current()?.generation == gen) taskLoading = false
+        }
     }
     BackHandler(enabled = open, onBack = onDismiss)
     BoxWithConstraints(modifier.fillMaxSize().background(c.bg).clipToBounds()) {
@@ -257,48 +307,46 @@ fun ChatDrawer(
         val width = UiMetrics.drawerWidth(maxWidth.value, left.value).dp
         val widthPx = with(LocalDensity.current) { width.toPx() }
         val drawerDrag = rememberDraggableState { delta ->
-            if (widthPx <= 0f) return@rememberDraggableState
-            taskScope.launch {
-                progress.snapTo((progress.value + delta / widthPx).coerceIn(0f, 1f))
-            }
+            if (widthPx <= 0f || !draggingDrawer) return@rememberDraggableState
+            progress = UiMetrics.drawerDragProgress(progress, delta, widthPx)
         }
         fun settleFromDrag(velocity: Float) {
-            val shouldOpen = UiMetrics.drawerShouldOpen(progress.value, velocity)
+            val shouldOpen = UiMetrics.drawerShouldOpen(progress, velocity)
             draggingDrawer = false
+            onDragActiveChange(false)
             if (shouldOpen != open) {
                 if (shouldOpen) onOpen() else onDismiss()
-            } else {
-                taskScope.launch { progress.animateTo(if (shouldOpen) 1f else 0f, drawerSpring) }
             }
+            // One settlement animation using the last valid progress and fling velocity.
+            animateDrawerTo(shouldOpen, if (widthPx > 0f) velocity / widthPx else 0f)
         }
         val focus = remember { FocusRequester() }
         LaunchedEffect(open) {
-            if (open) {
+            if (open && !draggingDrawer) {
                 focusManager.clearFocus(force = true)
                 focus.requestFocus()
             }
         }
         Column(
-                Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress.value - 1f) * size.width }
+                Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress - 1f) * size.width }
                     .padding(start = left).statusBarsPadding().navigationBarsPadding()
                     .focusRequester(focus).focusable().semantics { paneTitle = if (en) "Navigation drawer" else "导航抽屉" },
             ) {
                 val scale = LocalXFontScale.current
                 Text("Xgrass", color = c.text, style = XType.base(26 * scale, 1.25f, FontWeight.SemiBold),
                     modifier = Modifier.padding(start = 20.dp, top = 6.dp, bottom = 18.dp))
-                val baseTasks = remember(taskItems, chat.entries) { if (taskItems.isNotEmpty()) taskItems else chat.recentTasks }
-                val needle = taskQuery.trim().lowercase()
-                val tasks = remember(baseTasks, needle) {
-                    if (needle.isEmpty()) baseTasks else baseTasks.filter { task ->
-                        listOf(
-                            task.title, task.task, task.subAgentName, task.className,
-                            "#${task.taskId}", task.status, taskStatusLabel(task.status),
-                        ).joinToString("\n").lowercase().contains(needle)
-                    }
+                val recentFallback = rememberFallbackTasks(
+                    chat = chat,
+                    enabled = taskItems.isEmpty(),
+                    key = session?.generation,
+                )
+                val baseTasks = if (taskItems.isNotEmpty()) taskItems else recentFallback
+                val summary = remember(baseTasks, taskQuery, en to taskTotal) {
+                    deriveDrawerTaskSummary(baseTasks, taskQuery, en, taskTotal)
                 }
-                val running = baseTasks.count { it.status == "pending" || it.status == "running" || it.status == "waiting_user" || it.status == "sleeping" }
-                val countLabel = if (en) "$running running · ${maxOf(taskTotal, baseTasks.size)} total"
-                else "运行中 $running · 共 ${maxOf(taskTotal, baseTasks.size)}"
+                val tasks = summary.tasks
+                val countLabel = if (en) "${summary.running} running · ${summary.total} total"
+                else "运行中 ${summary.running} · 共 ${summary.total}"
                 Column(Modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss)
                     DrawerEntry(Icons.Outlined.Wifi, if (en) "Connection" else "连接与设备", onOpenConnection)
@@ -329,34 +377,14 @@ fun ChatDrawer(
                             if (nearEnd) loadOlderTasks()
                         }
                     }
-                    LazyColumn(
-                        state = taskListState,
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp),
-                    ) {
-                        items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
-                        item {
-                            Box(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
-                                contentAlignment = if (taskLoading || tasks.isEmpty()) Alignment.Center else Alignment.CenterStart,
-                            ) {
-                                when {
-                                    taskLoading -> CircularProgressIndicator(
-                                        Modifier.size(20.dp).semantics {
-                                            contentDescription = if (en) "Loading more tasks" else "正在加载任务"
-                                        },
-                                        color = c.secondary,
-                                        strokeWidth = 2.dp,
-                                    )
-                                    tasks.isEmpty() -> Text(
-                                        if (needle.isNotEmpty()) (if (en) "No matching tasks" else "没有匹配的任务")
-                                        else (if (en) "No tasks yet" else "暂无任务"),
-                                        color = c.secondary, style = XType.body(scale),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(32.dp))
-                        }
-                    }
+                    DrawerTaskListBody(
+                        tasks = tasks,
+                        loading = taskLoading,
+                        query = taskQuery,
+                        en = en,
+                        listState = taskListState,
+                        onOpenTask = onOpenTask,
+                    )
                     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(32.dp)
                         .background(Brush.verticalGradient(listOf(Color.Transparent, c.bg))))
                 }
@@ -380,7 +408,7 @@ fun ChatDrawer(
             }
         // Transform the existing layer only: changing its constraints would reflow the transcript.
         Box(Modifier.fillMaxSize().graphicsLayer {
-            val t = progress.value
+            val t = progress
             transformOrigin = TransformOrigin(0f, 0.5f)
             scaleX = 1f - (1f - UiMetrics.drawerCardScale) * t
             scaleY = scaleX
@@ -397,7 +425,13 @@ fun ChatDrawer(
                     .draggable(
                         state = drawerDrag,
                         orientation = Orientation.Horizontal,
-                        onDragStarted = { draggingDrawer = true },
+                        onDragStarted = {
+                            animJob?.cancel()
+                            animTarget = null
+                            draggingDrawer = true
+                            onDragActiveChange(true)
+                        },
+                        // A pointer cancel is reported as onDragStopped(0f), which cleans the drag state.
                         onDragStopped = { velocity -> settleFromDrag(velocity) },
                     ),
             )
@@ -408,10 +442,74 @@ fun ChatDrawer(
                     .draggable(
                         state = drawerDrag,
                         orientation = Orientation.Horizontal,
-                        onDragStarted = { draggingDrawer = true },
+                        onDragStarted = {
+                            animJob?.cancel()
+                            animTarget = null
+                            draggingDrawer = true
+                            onDragActiveChange(true)
+                        },
                         onDragStopped = { velocity -> settleFromDrag(velocity) },
                     ),
             )
+        }
+    }
+}
+
+@Composable
+private fun rememberFallbackTasks(chat: ChatState, enabled: Boolean, key: Any?): List<TaskCard> {
+    val latest = rememberUpdatedState(chat)
+    var fallback by remember(key) { mutableStateOf(if (enabled) chat.recentTasks else emptyList()) }
+    // When the task first page exists, streaming entry changes must not restart this effect.
+    val entriesKey: Any = if (enabled) chat.entries else Unit
+    LaunchedEffect(enabled, key, entriesKey) {
+        if (!enabled) {
+            if (fallback.isNotEmpty()) fallback = emptyList()
+            return@LaunchedEffect
+        }
+        val next = latest.value.recentTasks
+        if (next != fallback) fallback = next
+    }
+    return fallback
+}
+
+@Composable
+internal fun DrawerTaskListBody(
+    tasks: List<TaskCard>,
+    loading: Boolean,
+    query: String,
+    en: Boolean,
+    listState: LazyListState,
+    modifier: Modifier = Modifier,
+    onOpenTask: (Int) -> Unit,
+) {
+    val c = LocalXColors.current
+    val scale = LocalXFontScale.current
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxSize().padding(horizontal = 10.dp),
+    ) {
+        items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
+        item {
+            Box(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
+                contentAlignment = if (loading || tasks.isEmpty()) Alignment.Center else Alignment.CenterStart,
+            ) {
+                when {
+                    loading -> CircularProgressIndicator(
+                        Modifier.size(20.dp).semantics {
+                            contentDescription = if (en) "Loading more tasks" else "正在加载任务"
+                        },
+                        color = c.secondary,
+                        strokeWidth = 2.dp,
+                    )
+                    tasks.isEmpty() -> Text(
+                        if (query.trim().isNotEmpty()) (if (en) "No matching tasks" else "没有匹配的任务")
+                        else (if (en) "No tasks yet" else "暂无任务"),
+                        color = c.secondary, style = XType.body(scale),
+                    )
+                }
+            }
+            Spacer(Modifier.height(32.dp))
         }
     }
 }

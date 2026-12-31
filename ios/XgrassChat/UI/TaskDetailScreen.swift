@@ -71,7 +71,7 @@ struct TaskDetailScreen: View {
                     onPreviewFence: onPreviewFence,
                     onQuote: { _ in },
                     onRetryHistory: { controller.retry() },
-                    onLoadOlder: {},
+                    onLoadOlder: { _ in false },
                     loadImage: { path in await chat.fetchAttachmentBytes(path: path) },
                     loadingProcess: state.loadingProcess,
                     processErrors: state.processErrors,

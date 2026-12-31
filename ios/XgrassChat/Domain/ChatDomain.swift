@@ -308,6 +308,11 @@ struct ChatState: Equatable, Sendable {
     /// Bumped when the app returns to the foreground so the timeline can
     /// re-anchor. Not part of the node protocol.
     var resumeTick: UInt64 = 0
+    /// Incremented only when task cards/reports may have changed, so the
+    /// drawer projection does not rescan chat entries on text deltas.
+    var taskRevision: Int = 0
+    /// Incremented for a real local send (not remote events or queueing).
+    var localSendTick: UInt64 = 0
 
     /// Session exists but history/stream has not arrived — show a loading pane, not the empty composer.
     var awaitingSessionData: Bool {
@@ -517,7 +522,7 @@ enum ChatReducer {
         if let live = keepLive, live.live { entries.append(.assistant(live)) }
         return ChatState(entries: entries, schedules: payload.schedules, streamGeneration: generation,
                          stats: SessionStats(history: payload.raw["stats"]),
-                         hasMore: payload.hasMore, beforeSeq: payload.beforeSeq)
+                         hasMore: payload.hasMore, beforeSeq: payload.beforeSeq, taskRevision: 1)
     }
 
     /// Keep composer, plan mode, and in-flight prompts when the transcript is
@@ -537,6 +542,8 @@ enum ChatReducer {
         next.loadingOlder = preserved.loadingOlder
         next.historyError = nil
         next.resumeTick = preserved.resumeTick
+        next.taskRevision = preserved.taskRevision + 1
+        next.localSendTick = preserved.localSendTick
         next.planModeActive = preserved.planModeActive
         next.planModePending = preserved.planModePending
         next.todos = preserved.todos
@@ -579,6 +586,7 @@ enum ChatReducer {
             seen.insert(entry.id)
         }
         next.entries = merged
+        next.taskRevision = merged == state.entries ? state.taskRevision : state.taskRevision + 1
         if state.entries.count > incoming.entries.count {
             next.hasMore = state.hasMore
             next.beforeSeq = state.beforeSeq
@@ -594,6 +602,7 @@ enum ChatReducer {
         let cursorStalled = payload.beforeSeq == state.beforeSeq || fresh.isEmpty
         var next = state
         next.entries = fresh + state.entries
+        if !fresh.isEmpty { next.taskRevision = state.taskRevision + 1 }
         next.schedules = mergeSchedules(older.schedules, state.schedules)
         next.hasMore = payload.hasMore && !cursorStalled
         if !cursorStalled { next.beforeSeq = payload.beforeSeq }
@@ -723,11 +732,11 @@ enum ChatReducer {
                 return copy
             }
             return next
-        case "subagent": return applySubagentEvent(state, event, settled: false)
-        case "subagent-settled": return applySubagentEvent(state, event, settled: true)
+        case "subagent": return markTaskChange(state, applySubagentEvent(state, event, settled: false))
+        case "subagent-settled": return markTaskChange(state, applySubagentEvent(state, event, settled: true))
         case "subagent-summary":
-            return applyTaskStatus(state, event.agent.flatMap { taskIdOf($0) }, status: "completed")
-        case "subagent-report": return applySubagentReport(state, event, now: now)
+            return markTaskChange(state, applyTaskStatus(state, event.agent.flatMap { taskIdOf($0) }, status: "completed"))
+        case "subagent-report": return markTaskChange(state, applySubagentReport(state, event, now: now))
         case "schedule-created":
             guard let schedule = event.schedule else { return state }
             var next = state
@@ -978,6 +987,14 @@ enum ChatReducer {
         }
         if !todos.isEmpty { next.todos = todos }
         if let schedule { next.schedules = mergeSchedules(next.schedules, [schedule]) }
+        if !newTasks.isEmpty { next.taskRevision = state.taskRevision + 1 }
+        return next
+    }
+
+    private static func markTaskChange(_ before: ChatState, _ after: ChatState) -> ChatState {
+        guard after != before else { return after }
+        var next = after
+        next.taskRevision = before.taskRevision + 1
         return next
     }
 

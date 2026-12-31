@@ -1,6 +1,11 @@
 package com.xgrass.chat.ui
 
+import com.xgrass.chat.ui.components.ChatFollowPolicy
+import com.xgrass.chat.ui.components.ChatFollowState
+import com.xgrass.chat.ui.components.chatAlignOvershoot
+import com.xgrass.chat.ui.components.deriveDrawerTaskSummary
 import com.xgrass.chat.ui.components.toolDisplayName
+import com.xgrass.chat.data.TaskCard
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -71,6 +76,125 @@ class UiMetricsTest {
         assertFalse(UiMetrics.drawerShouldOpen(0.8f, -800f))
         assertTrue(UiMetrics.drawerShouldOpen(0.6f, 0f))
         assertFalse(UiMetrics.drawerShouldOpen(0.4f, 0f))
+    }
+
+    @Test
+    fun drawerDragAccumulatesRapidIncrementsReversesAndCancels() {
+        val tracker = DrawerDragTracker(0f)
+        // Rapid deltas accumulate in order without queuing a coroutine per delta.
+        tracker.startDrag()
+        repeat(10) { tracker.dragBy(14f, 280f) }
+        assertEquals(0.5f, tracker.progress, 0.001f)
+        tracker.dragBy(140f, 280f)
+        assertEquals(1f, tracker.progress, 0.001f)
+        tracker.dragBy(-70f, 280f)
+        assertEquals(0.75f, tracker.progress, 0.001f)
+        // Reverse gesture from the visible position.
+        tracker.dragBy(-70f, 280f)
+        assertEquals(0.5f, tracker.progress, 0.001f)
+        // Cancel keeps the current displayed position and leaves dragging for a takeover.
+        tracker.dragBy(28f, 280f)
+        assertEquals(0.6f, tracker.progress, 0.001f)
+        val beforeCancel = tracker.progress
+        tracker.cancelDrag()
+        assertFalse(tracker.dragging)
+        assertEquals(beforeCancel, tracker.lastValidProgress, 0.001f)
+        // A new gesture starts from the displayed progress rather than resetting to 0.
+        tracker.startDrag()
+        assertTrue(tracker.dragging)
+        tracker.dragBy(-56f, 280f)
+        assertEquals(0.4f, tracker.progress, 0.001f)
+        assertFalse(tracker.settle(0f))
+        assertFalse(tracker.dragging)
+        assertEquals(0.5f, UiMetrics.drawerDragProgress(1f, 20f, 280f), 0.001f)
+        assertEquals(0f, UiMetrics.drawerDragProgress(0f, -20f, 0f), 0.001f)
+    }
+
+    @Test
+    fun heightTrackerUpdatesByKeyIncrementallyAndEvictsOldKeys() {
+        val tracker = TimelineHeightTracker(maxEntries = 2)
+        tracker.record("a", 100)
+        tracker.record("b", 200)
+        assertEquals(150f, tracker.averageOrNull()!!, 0.001f)
+        // Same key updates in place without double counting.
+        tracker.record("a", 300)
+        assertEquals(250f, tracker.averageOrNull()!!, 0.001f)
+        // Adding a third key evicts the least-recently-used entry (b, 200).
+        tracker.record("c", 100)
+        assertEquals(2, tracker.size)
+        assertEquals(200f, tracker.averageOrNull()!!, 0.001f)
+        tracker.clear()
+        assertTrue(tracker.averageOrNull() == null)
+        assertEquals(0f, chatAlignOvershoot(lastOffset = 50, lastSize = 20, afterContentPadding = 8, viewportEndOffset = 78).toFloat(), 0f)
+        assertEquals(10, chatAlignOvershoot(lastOffset = 50, lastSize = 40, afterContentPadding = 8, viewportEndOffset = 88))
+    }
+
+    @Test
+    fun prefetchGateBlocksRepeatedSameCursorUntilLeavingZoneOrAdvancing() {
+        val gate = ChatPrefetchGate()
+        assertTrue(gate.shouldRequest(withinZone = true, cursor = 30, enabled = true))
+        // Silent failure returns loadingOlder to false with the same cursor: no immediate retry.
+        assertFalse(gate.shouldRequest(withinZone = true, cursor = 30, enabled = true))
+        // Leaving the prefetch zone re-arms the same cursor.
+        assertFalse(gate.shouldRequest(withinZone = false, cursor = 30, enabled = true))
+        assertTrue(gate.shouldRequest(withinZone = true, cursor = 30, enabled = true))
+        assertFalse(gate.shouldRequest(withinZone = true, cursor = 30, enabled = false))
+        // A successful page advances the cursor and may continue filling a short page.
+        assertTrue(gate.shouldRequest(withinZone = true, cursor = 20, enabled = true))
+        assertFalse(gate.shouldRequest(withinZone = true, cursor = 20, enabled = true))
+    }
+
+    @Test
+    fun followPolicyKeepsUserDragAndFlingAuthoritativeOverViewportAndDrawer() {
+        var state = ChatFollowState()
+        state = ChatFollowPolicy.onDragStarted(state)
+        assertFalse(state.following)
+        assertTrue(state.userDragging)
+        // Even at bottom, the active gesture keeps follow off until it settles.
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = false, drawerActive = false)
+        assertFalse(state.following)
+        // Release with fling still in progress must not resume follow or align.
+        state = ChatFollowPolicy.onDragEnded(state, scrollInProgress = true)
+        assertTrue(state.userFlinging)
+        assertFalse(ChatFollowPolicy.canAutoAlign(state, generationMatches = true, drawerActive = false))
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = true, drawerActive = false)
+        assertFalse(state.following)
+        // Fling ends at the bottom: viewport recovers follow on idle.
+        state = ChatFollowPolicy.onScrollIdle(state)
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = true, drawerActive = false)
+        assertTrue(state.following)
+        assertFalse(state.showBackToBottom)
+        // Drawer active blocks auto alignment even when following.
+        state = ChatFollowPolicy.onDragStarted(state)
+        state = ChatFollowPolicy.onDragEnded(state, scrollInProgress = false)
+        assertFalse(ChatFollowPolicy.canAutoAlign(state, generationMatches = true, drawerActive = true))
+        // Explicit jump cancels fling and restores following.
+        val flinging = ChatFollowState(following = false, userFlinging = true, showBackToBottom = true)
+        val explicit = ChatFollowPolicy.onExplicitBackToBottom(flinging)
+        assertTrue(explicit.following)
+        assertFalse(explicit.userFlinging)
+        assertFalse(explicit.showBackToBottom)
+        assertTrue(ChatFollowPolicy.canAutoAlign(explicit, generationMatches = true, drawerActive = false))
+        assertFalse(ChatFollowPolicy.canAutoAlign(explicit.copy(following = false), generationMatches = true, drawerActive = false))
+    }
+
+    @Test
+    fun drawerTaskSummarySharesFilterAndCountDerivation() {
+        val tasks = listOf(
+            TaskCard(taskId = 1, title = "Fix", task = "fix lint", status = "running", className = "code"),
+            TaskCard(taskId = 2, title = "Done", task = "ship", status = "completed"),
+        )
+        val all = deriveDrawerTaskSummary(tasks, query = " ", en = false, remoteTotal = 5)
+        assertEquals(2, all.tasks.size)
+        assertEquals(1, all.running)
+        assertEquals(5, all.total)
+        val filtered = deriveDrawerTaskSummary(tasks, query = "fix", en = false, remoteTotal = 0)
+        assertEquals(listOf(1), filtered.tasks.map { it.taskId })
+        assertEquals(1, filtered.running)
+        assertEquals(2, filtered.total)
+        val english = deriveDrawerTaskSummary(tasks, query = "running", en = true, remoteTotal = 0)
+        assertEquals(listOf(1), english.tasks.map { it.taskId })
+        assertEquals(listOf(1), deriveDrawerTaskSummary(tasks, query = "运行中", en = false, remoteTotal = 0).tasks.map { it.taskId })
     }
 
     @Test

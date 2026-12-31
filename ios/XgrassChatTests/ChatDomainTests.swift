@@ -456,11 +456,11 @@ final class ChatDomainTests: XCTestCase {
     }
 
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
-        XCTAssertTrue(ChatState(loadingHistory: true, streamStatus: "connecting").awaitingSessionData)
-        XCTAssertTrue(ChatState(loadingHistory: false, streamStatus: "connecting").awaitingSessionData)
-        XCTAssertTrue(ChatState(loadingHistory: false, streamStatus: "reconnecting").awaitingSessionData)
-        XCTAssertFalse(ChatState(loadingHistory: false, streamStatus: "open").awaitingSessionData)
-        var failed = ChatState(loadingHistory: false, streamStatus: "connecting")
+        XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: true).awaitingSessionData)
+        XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: false).awaitingSessionData)
+        XCTAssertTrue(ChatState(streamStatus: "reconnecting", loadingHistory: false).awaitingSessionData)
+        XCTAssertFalse(ChatState(streamStatus: "open", loadingHistory: false).awaitingSessionData)
+        var failed = ChatState(streamStatus: "connecting", loadingHistory: false)
         failed.historyError = "超时"
         XCTAssertFalse(failed.awaitingSessionData)
         let payload = HistoryPayload.from([
@@ -808,13 +808,13 @@ final class UiMetricsAndThemeTests: XCTestCase {
         let finalOnly = Presentation.policy(mode: "compact", foldedReplies: "final")
         XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: false), "final")
         XCTAssertEqual(Presentation.visibleReplyText(folded, policy: finalOnly, processExpanded: true), "final")
-        var live = folded
-        live.live = true
-        live.thinkingRunning = true
-        XCTAssertEqual(Presentation.visibleReplyText(live, policy: finalOnly, processExpanded: true), "")
+        var liveFolded = folded
+        liveFolded.live = true
+        liveFolded.thinkingRunning = true
+        XCTAssertEqual(Presentation.visibleReplyText(liveFolded, policy: finalOnly, processExpanded: true), "")
         let all = Presentation.policy(mode: "compact", foldedReplies: "all")
         XCTAssertEqual(Presentation.visibleReplyText(folded, policy: all, processExpanded: false), "draft\nfinal")
-        XCTAssertEqual(Presentation.visibleReplyText(live, policy: all, processExpanded: true), "draft\nfinal")
+        XCTAssertEqual(Presentation.visibleReplyText(liveFolded, policy: all, processExpanded: true), "draft\nfinal")
     }
 
     func testSixPalettesResolveDesktopTokensAndKeepPrimary() throws {
