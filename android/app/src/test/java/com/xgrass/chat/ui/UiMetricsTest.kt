@@ -135,8 +135,14 @@ class UiMetricsTest {
         assertEquals(200f, tracker.averageOrNull()!!, 0.001f)
         tracker.clear()
         assertTrue(tracker.averageOrNull() == null)
-        assertEquals(0f, chatAlignOvershoot(lastOffset = 50, lastSize = 20, afterContentPadding = 8, viewportEndOffset = 78).toFloat(), 0f)
+    }
+
+    @Test
+    fun chatAlignOvershootIsSignedSoAShortLastRowCanBePulledDown() {
+        assertEquals(0, chatAlignOvershoot(lastOffset = 50, lastSize = 20, afterContentPadding = 8, viewportEndOffset = 78))
         assertEquals(10, chatAlignOvershoot(lastOffset = 50, lastSize = 40, afterContentPadding = 8, viewportEndOffset = 88))
+        // scrollToItem parks the last row at the top; negative delta pulls it to the padded fold.
+        assertEquals(-400, chatAlignOvershoot(lastOffset = 80, lastSize = 120, afterContentPadding = 200, viewportEndOffset = 800))
     }
 
     @Test

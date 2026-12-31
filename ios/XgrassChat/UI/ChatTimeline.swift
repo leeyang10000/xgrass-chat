@@ -788,6 +788,14 @@ struct ChatTimelineView: View {
         coordinator.alignmentHandler = { [weak coordinator] request, animated in
             guard let coordinator else { return }
             let scroller = coordinator.scroller
+            // SwiftUI `scrollTo(..., .bottom)` pins the last row to the visible
+            // fold, which is behind the composer overlay. Explicit jumps must
+            // use the UIKit max offset so padding below the last row is consumed.
+            if request.kind == .explicit {
+                scroller.toBottom(animated: animated)
+                DispatchQueue.main.async { _ = scroller.toBottom(animated: false) }
+                return
+            }
             if request.kind != .initial {
                 guard let delta = scroller.bottomDelta(), abs(delta) > 1 else { return }
             }

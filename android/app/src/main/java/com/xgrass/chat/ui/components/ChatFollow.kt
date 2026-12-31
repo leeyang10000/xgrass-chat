@@ -114,12 +114,13 @@ internal fun chatTailVersion(entries: List<ChatEntry>): ChatTailVersion {
     }
 }
 
+/** Signed pixels to shift the last row so its padded end matches the fold. Negative pulls a short last row down from `scrollToItem`. */
 fun chatAlignOvershoot(
     lastOffset: Int,
     lastSize: Int,
     afterContentPadding: Int,
     viewportEndOffset: Int,
-): Int = (lastOffset + lastSize + afterContentPadding - viewportEndOffset).coerceAtLeast(0)
+): Int = lastOffset + lastSize + afterContentPadding - viewportEndOffset
 
 /**
  * Aligns the last transcript row only when it is actually out of position.
@@ -155,7 +156,7 @@ internal suspend fun alignChatLastEnd(
         afterContentPadding = info.afterContentPadding,
         viewportEndOffset = info.viewportEndOffset,
     )
-    if (overshoot <= 0) return false
+    if (overshoot == 0) return false
     if (!canAlign()) return false
     listState.scrollBy(overshoot.toFloat())
     return true
@@ -234,6 +235,8 @@ class ChatFollowController internal constructor(
         jumpJob = scope.launch {
             // A user-priority no-op cancels any ongoing fling before the alignment pass.
             runCatching { listState.scroll(MutatePriority.UserInput) { } }
+            withFrameNanos { }
+            alignIfNeeded()
             withFrameNanos { }
             alignIfNeeded()
         }

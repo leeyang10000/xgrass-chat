@@ -281,7 +281,19 @@ export function useFollowScroll(
 
   const backToBottom = useCallback(() => {
     pinFollow();
-    scrollTo(undefined, !isTauri);
+    const mobile =
+      typeof window !== "undefined" &&
+      window.matchMedia("(pointer: coarse), (max-width: 640px)").matches;
+    // Smooth `scrollTo` on mobile often stops short of max by about the
+    // overlay height (composer + veil ≈ half a phone screen with the keyboard).
+    scrollTo(undefined, !isTauri && !mobile);
+    const jump = () => {
+      if (followRef.current) scrollTo();
+    };
+    window.requestAnimationFrame(() => {
+      jump();
+      window.requestAnimationFrame(jump);
+    });
   }, [pinFollow, scrollTo]);
 
   const releaseFollow = useCallback(() => {
