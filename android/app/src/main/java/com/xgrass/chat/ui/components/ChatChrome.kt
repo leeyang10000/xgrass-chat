@@ -1,14 +1,16 @@
 package com.xgrass.chat.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,7 +80,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
@@ -202,8 +204,14 @@ fun ChatDrawer(
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val focusManager = LocalFocusManager.current
-    val progress = animateFloatAsState(if (open) 1f else 0f, spring(dampingRatio = 0.9f, stiffness = 340f), label = "drawer")
     val taskScope = rememberCoroutineScope()
+    val progress = remember { Animatable(if (open) 1f else 0f) }
+    val drawerSpring = spring<Float>(dampingRatio = 0.9f, stiffness = 340f)
+    var draggingDrawer by remember { mutableStateOf(false) }
+    LaunchedEffect(open) {
+        if (draggingDrawer) return@LaunchedEffect
+        progress.animateTo(if (open) 1f else 0f, drawerSpring)
+    }
     var taskQuery by rememberSaveable { mutableStateOf("") }
     var taskItems by remember { mutableStateOf<List<TaskCard>>(emptyList()) }
     var taskHasMore by remember { mutableStateOf(false) }
@@ -230,8 +238,8 @@ fun ChatDrawer(
             }
         }
     }
-    LaunchedEffect(open, session?.generation) {
-        if (!open || session == null) return@LaunchedEffect
+    LaunchedEffect(session?.generation) {
+        if (session == null) return@LaunchedEffect
         taskLoading = true
         val page = runCatching { container.taskRepository.listTasks(null) }.getOrNull()
         if (page != null) {
@@ -247,15 +255,30 @@ fun ChatDrawer(
         val safe = WindowInsets.safeDrawing.asPaddingValues()
         val left = safe.calculateLeftPadding(LocalLayoutDirection.current)
         val width = UiMetrics.drawerWidth(maxWidth.value, left.value).dp
-        if (open || progress.value > 0f) {
-            val focus = remember { FocusRequester() }
-            LaunchedEffect(open) {
-                if (open) {
-                    focusManager.clearFocus(force = true)
-                    focus.requestFocus()
-                }
+        val widthPx = with(LocalDensity.current) { width.toPx() }
+        val drawerDrag = rememberDraggableState { delta ->
+            if (widthPx <= 0f) return@rememberDraggableState
+            taskScope.launch {
+                progress.snapTo((progress.value + delta / widthPx).coerceIn(0f, 1f))
             }
-            Column(
+        }
+        fun settleFromDrag(velocity: Float) {
+            val shouldOpen = UiMetrics.drawerShouldOpen(progress.value, velocity)
+            draggingDrawer = false
+            if (shouldOpen != open) {
+                if (shouldOpen) onOpen() else onDismiss()
+            } else {
+                taskScope.launch { progress.animateTo(if (shouldOpen) 1f else 0f, drawerSpring) }
+            }
+        }
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(open) {
+            if (open) {
+                focusManager.clearFocus(force = true)
+                focus.requestFocus()
+            }
+        }
+        Column(
                 Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress.value - 1f) * size.width }
                     .padding(start = left).statusBarsPadding().navigationBarsPadding()
                     .focusRequester(focus).focusable().semantics { paneTitle = if (en) "Navigation drawer" else "导航抽屉" },
@@ -355,7 +378,6 @@ fun ChatDrawer(
                     XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.text, iconSize = 20.dp)
                 }
             }
-        }
         // Transform the existing layer only: changing its constraints would reflow the transcript.
         Box(Modifier.fillMaxSize().graphicsLayer {
             val t = progress.value
@@ -368,28 +390,30 @@ fun ChatDrawer(
             clip = t > 0f
         }.background(c.bg).then(if (open) Modifier.clearAndSetSemantics {} else Modifier)) { content() }
         if (open) {
-            Box(Modifier.fillMaxSize().padding(start = width)
-                .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onDismiss)
-                .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" }
-                .drawerSwipe(false, onDismiss))
+            Box(
+                Modifier.fillMaxSize().padding(start = width)
+                    .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onDismiss)
+                    .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" }
+                    .draggable(
+                        state = drawerDrag,
+                        orientation = Orientation.Horizontal,
+                        onDragStarted = { draggingDrawer = true },
+                        onDragStopped = { velocity -> settleFromDrag(velocity) },
+                    ),
+            )
         } else {
-            Box(Modifier.padding(top = safe.calculateTopPadding() + UiMetrics.headerHeight.dp)
-                .width(16.dp).fillMaxHeight().drawerSwipe(true, onOpen))
+            Box(
+                Modifier.padding(top = safe.calculateTopPadding() + UiMetrics.headerHeight.dp)
+                    .width(28.dp).fillMaxHeight()
+                    .draggable(
+                        state = drawerDrag,
+                        orientation = Orientation.Horizontal,
+                        onDragStarted = { draggingDrawer = true },
+                        onDragStopped = { velocity -> settleFromDrag(velocity) },
+                    ),
+            )
         }
     }
-}
-
-private fun Modifier.drawerSwipe(opening: Boolean, action: () -> Unit) = pointerInput(opening, action) {
-    var start = 0f
-    var distance = 0f
-    detectHorizontalDragGestures(
-        onDragStart = { start = it.x; distance = 0f },
-        onHorizontalDrag = { change, _ -> distance = change.position.x - start },
-        onDragEnd = {
-            val crossed = if (opening) distance > 56.dp.toPx() else distance < -64.dp.toPx()
-            if (crossed) action()
-        },
-    )
 }
 
 @Composable

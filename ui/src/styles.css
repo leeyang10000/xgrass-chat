@@ -10781,6 +10781,40 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   min-height: 0;
   width: 100%;
   overflow: hidden;
+  overscroll-behavior-x: none;
+  --task-sidebar-progress: 0;
+}
+
+.task-sidebar-slot {
+  position: relative;
+  flex: 0 0 auto;
+  width: 0;
+  min-width: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.app-body.has-task-sidebar .task-sidebar-slot {
+  width: var(--task-sidebar-width, 240px);
+  pointer-events: auto;
+}
+
+.app-body[data-sidebar-motion] .task-sidebar-slot {
+  transition: width 260ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.app-body .task-sidebar-slot:has(.task-sidebar[data-dragging="true"]) {
+  transition: none;
+}
+
+.task-sidebar-slot .task-sidebar {
+  width: var(--task-sidebar-width, 240px);
+  min-width: var(--task-sidebar-width, 240px);
+}
+
+.task-sidebar-scrim,
+.task-sidebar-edge {
+  display: none;
 }
 
 .task-sidebar {
@@ -10836,6 +10870,12 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 @media (prefers-reduced-motion: reduce) {
   .task-sidebar-resizer::after {
     transition: none;
+  }
+
+  .task-sidebar-slot,
+  .task-sidebar-slot .task-sidebar,
+  .task-sidebar-scrim {
+    transition: none !important;
   }
 }
 
@@ -12366,6 +12406,19 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 /* Narrow windows: the side pane becomes a full-width overlay beneath the
    topbar instead of squeezing the conversation to an unusable width. */
 @media (max-width: 820px) {
+  .task-sidebar-slot {
+    width: 0 !important;
+    min-width: 0 !important;
+    overflow: visible;
+    pointer-events: none !important;
+    transition: none !important;
+  }
+
+  .app-body.has-task-sidebar .task-sidebar-slot,
+  .app-body[data-sidebar-dragging] .task-sidebar-slot {
+    pointer-events: auto !important;
+  }
+
   .task-sidebar {
     position: fixed;
     top: 42px;
@@ -12373,9 +12426,57 @@ html.tauri .attachment-preview-card[data-kind="video"] {
     bottom: 0;
     z-index: 8;
     width: min(280px, 85vw) !important;
+    min-width: 0 !important;
     max-width: none;
     flex-basis: auto;
     box-shadow: var(--menu-shadow);
+    transform: translate3d(calc(-100% * (1 - var(--task-sidebar-progress, 0))), 0, 0);
+    will-change: transform;
+    pointer-events: auto;
+    transition: transform 280ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .app-body[data-sidebar-dragging] .task-sidebar,
+  .app-body[data-sidebar-dragging] .task-sidebar-scrim {
+    transition: none;
+  }
+
+  .task-sidebar-scrim {
+    display: block;
+    position: fixed;
+    top: 42px;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 7;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: color-mix(in srgb, var(--bg) 45%, transparent);
+    opacity: var(--task-sidebar-progress, 0);
+    pointer-events: none;
+    cursor: pointer;
+    transition: opacity 280ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .app-body.has-task-sidebar .task-sidebar-scrim,
+  .app-body[data-sidebar-dragging] .task-sidebar-scrim {
+    pointer-events: auto;
+  }
+
+  .task-sidebar-edge {
+    display: block;
+    position: fixed;
+    top: 42px;
+    left: 0;
+    bottom: 0;
+    z-index: 9;
+    width: 28px;
+    touch-action: none;
+  }
+
+  .task-sidebar-edge[hidden] {
+    display: none;
   }
 
   .task-preview-card .task-sidebar {
@@ -12385,8 +12486,12 @@ html.tauri .attachment-preview-card[data-kind="video"] {
     bottom: auto;
     z-index: 0;
     width: min(200px, 38%) !important;
+    min-width: 0;
     max-width: 42%;
     box-shadow: none;
+    transform: none;
+    will-change: auto;
+    transition: none;
   }
 
   .task-sidebar-resizer {

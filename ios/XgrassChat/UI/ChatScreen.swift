@@ -10,6 +10,8 @@ struct ChatScreen: View {
     let session: SessionInfo
     @ObservedObject var taskRepository: TaskRepository
     @Binding var drawerOpen: Bool
+    @State private var drawerProgress: CGFloat = 0
+    @State private var drawerDragging = false
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
     var onOpenApps: () -> Void
@@ -27,9 +29,10 @@ struct ChatScreen: View {
             let insets = resolvedInsets(geo.safeAreaInsets, window: windowInsets)
             let size = geo.size
             let drawerW = UiMetrics.drawerWidth(windowWidth: size.width, leftInset: insets.leading)
-            let cardScale = drawerOpen ? UiMetrics.drawerCardScale : 1
-            let cardOffset = UiMetrics.drawerCardOffsetX(drawerWidth: drawerW, open: drawerOpen)
-            let cardRadius = drawerOpen ? UiMetrics.drawerCardRadius : 0
+            let progress = drawerProgress
+            let cardScale = 1 - (1 - UiMetrics.drawerCardScale) * progress
+            let cardOffset = max(0, drawerW) * progress
+            let cardRadius = UiMetrics.drawerCardRadius * progress
             let bottomInset = UiMetrics.drawerChatBottomPadding(
                 safeBottom: windowInsets.bottom,
                 heightGap: max(0, windowBounds().height - size.height)
@@ -38,20 +41,20 @@ struct ChatScreen: View {
                 c.bg
                 // Drawer sits behind the scaled chat card and fills the screen,
                 // including the status-bar and home-indicator regions.
-                if drawerOpen {
-                    DrawerView(connections: connections, session: session, state: chat.state,
-                               repository: taskRepository,
-                               safeInsets: insets,
-                               onClose: { closeDrawer() },
-                               onOpenConnection: { closeDrawer(); onOpenConnection() },
-                               onOpenSettings: { closeDrawer(); onOpenSettings() },
-                               onOpenApps: { closeDrawer(); onOpenApps() },
-                               onOpenTask: { id in closeDrawer(); onOpenTask(id) },
-                               onLoadOlder: { chat.loadOlder() })
-                        .frame(width: drawerW, height: size.height)
-                        .accessibilityAction(.escape) { closeDrawer() }
-                        .transition(.move(edge: .leading))
-                }
+                DrawerView(connections: connections, session: session, state: chat.state,
+                           repository: taskRepository,
+                           safeInsets: insets,
+                           onClose: { closeDrawer() },
+                           onOpenConnection: { closeDrawer(); onOpenConnection() },
+                           onOpenSettings: { closeDrawer(); onOpenSettings() },
+                           onOpenApps: { closeDrawer(); onOpenApps() },
+                           onOpenTask: { id in closeDrawer(); onOpenTask(id) },
+                           onLoadOlder: { chat.loadOlder() })
+                    .frame(width: drawerW, height: size.height)
+                    .offset(x: (progress - 1) * drawerW)
+                    .allowsHitTesting(progress > 0.02)
+                    .accessibilityHidden(progress < 0.02)
+                    .accessibilityAction(.escape) { closeDrawer() }
                 chatColumn(topInset: UiMetrics.drawerChatTopPadding(safeTop: insets.top),
                            bottomInset: bottomInset,
                            leadingInset: insets.leading,
@@ -61,7 +64,7 @@ struct ChatScreen: View {
                     .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
                     .geometryGroup()
                     .compositingGroup()
-                    .shadow(color: Color.black.opacity(drawerOpen ? 0.18 : 0), radius: drawerOpen ? 24 : 0, x: -8, y: 0)
+                    .shadow(color: Color.black.opacity(0.18 * progress), radius: 24 * progress, x: -8, y: 0)
                     .scaleEffect(cardScale, anchor: .leading)
                     .offset(x: cardOffset)
                     .allowsHitTesting(!drawerOpen)
@@ -74,36 +77,35 @@ struct ChatScreen: View {
                         Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture { closeDrawer() }
-                            .gesture(
-                                DragGesture(minimumDistance: 20)
-                                    .onEnded { value in
-                                        if value.translation.width < -64 { closeDrawer() }
-                                    }
-                            )
+                            .gesture(drawerDragGesture(width: drawerW))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     Color.clear
-                        .frame(width: 16)
+                        .frame(width: 28)
                         .frame(maxHeight: .infinity, alignment: .topLeading)
                         .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 16)
-                                .onEnded { value in
-                                    if value.translation.width > 56 { setDrawer(true) }
-                                }
-                        )
+                        .gesture(drawerDragGesture(width: drawerW))
                         .padding(.top, insets.top + UiMetrics.headerHeight)
                 }
             }
             .frame(width: size.width, height: size.height)
             .clipped()
-            .animation(.spring(response: 0.34, dampingFraction: 0.9), value: drawerOpen)
         }
         .ignoresSafeArea(.container)
         .background(c.bg.ignoresSafeArea(.container))
+        .onAppear {
+            drawerProgress = drawerOpen ? 1 : 0
+        }
+        .onChange(of: drawerOpen) { _, open in
+            let target: CGFloat = open ? 1 : 0
+            guard !drawerDragging, abs(drawerProgress - target) > 0.001 else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
+                drawerProgress = target
+            }
+        }
         .onChange(of: session.generation) { _, _ in
-            if drawerOpen { drawerOpen = false }
+            if drawerOpen { setDrawer(false) }
         }
     }
 
@@ -170,7 +172,33 @@ struct ChatScreen: View {
     }
 
     private func setDrawer(_ open: Bool) {
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) { drawerOpen = open }
+        drawerDragging = false
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.9)) {
+            drawerProgress = open ? 1 : 0
+            drawerOpen = open
+        }
+    }
+
+    private func drawerDragGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 8, coordinateSpace: .local)
+            .onChanged { value in
+                if abs(value.translation.height) > abs(value.translation.width) + 8 { return }
+                drawerDragging = true
+                drawerProgress = UiMetrics.drawerProgress(
+                    open: drawerOpen,
+                    translation: value.translation.width,
+                    width: width
+                )
+            }
+            .onEnded { value in
+                let projected = UiMetrics.drawerProgress(
+                    open: drawerOpen,
+                    translation: value.predictedEndTranslation.width,
+                    width: width
+                )
+                let velocity = value.predictedEndTranslation.width - value.translation.width
+                setDrawer(UiMetrics.drawerShouldOpen(progress: projected, velocity: velocity))
+            }
     }
 
     private func closeDrawer() { setDrawer(false) }

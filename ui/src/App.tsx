@@ -115,6 +115,7 @@ import {
 } from "./lib/compactJob";
 import { CompactRow, ReminderRow, UserRow } from "./components/UserRow";
 import { TaskSidebar } from "./components/TaskSidebar";
+import { TaskSidebarHost } from "./components/TaskSidebarHost";
 import { TurnRail } from "./components/TurnRail";
 import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
@@ -3034,8 +3035,8 @@ export default function App() {
             aria-expanded={taskSidebarOpen}
             aria-controls={taskSidebarOpen ? "task-sidebar" : undefined}
             onClick={() => {
-              setTaskSidebarOpen((open) => {
-                const next = !open;
+              setTaskSidebarOpen((current) => {
+                const next = !current;
                 saveTaskSidebarOpen(next);
                 return next;
               });
@@ -3058,19 +3059,25 @@ export default function App() {
       <div
         className={`app-body${taskSidebarOpen ? " has-task-sidebar" : ""}${appPlatform.open.length > 0 && appPaneVisible ? " has-app-pane" : ""}`}
       >
-        {taskSidebarOpen ? (
+        <TaskSidebarHost
+          open={taskSidebarOpen}
+          onOpenChange={(next) => {
+            saveTaskSidebarOpen(next);
+            setTaskSidebarOpen(next);
+          }}
+        >
           <TaskSidebar
             tasks={sidebarTasks}
             total={sidebarTotal}
             selectedId={taskPreviewId}
             onOpen={setTaskPreviewId}
-            chrome={chromeActions}
+            chrome={taskSidebarOpen ? chromeActions : undefined}
             hasMore={sidebarHasMore}
             loading={sidebarLoading}
             loadingOlder={sidebarLoadingOlder}
             onLoadOlder={loadOlderTasks}
           />
-        ) : null}
+        </TaskSidebarHost>
         <div className="chat-pane">
       <main id="transcript" className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         <div id="messages" className="column" ref={messagesRef}>

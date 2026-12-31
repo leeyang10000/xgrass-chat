@@ -81,6 +81,13 @@ export function TaskSidebar({
   };
 
   useLayoutEffect(() => {
+    const slot = sidebarRef.current?.closest(".task-sidebar-slot");
+    if (slot instanceof HTMLElement) {
+      slot.style.setProperty("--task-sidebar-width", `${width}px`);
+    }
+  }, [width]);
+
+  useLayoutEffect(() => {
     if (!hasMore || loadingOlderRef.current || !onLoadOlder) return;
     if (searching && visible.length === 0) {
       onLoadOlder();

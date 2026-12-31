@@ -162,6 +162,21 @@ object UiMetrics {
         return minOf(desired, (windowWidth - drawerMinResidual).coerceAtLeast(0f))
     }
 
+    const val drawerSettleVelocity: Float = 700f
+
+    /** Interactive drawer progress 0..1 from a horizontal drag. */
+    fun drawerProgress(open: Boolean, translationPx: Float, widthPx: Float): Float {
+        if (widthPx <= 0f) return if (open) 1f else 0f
+        val base = if (open) 1f else 0f
+        return (base + translationPx / widthPx).coerceIn(0f, 1f)
+    }
+
+    /** Fling follows velocity; otherwise snap at the midpoint. */
+    fun drawerShouldOpen(progress: Float, velocityPxPerSec: Float): Boolean {
+        if (kotlin.math.abs(velocityPxPerSec) >= drawerSettleVelocity) return velocityPxPerSec > 0f
+        return progress >= 0.5f
+    }
+
     /**
      * Composer input max lines derived from the keyboard-adjusted available
      * height (40% of it), clamped to 2..6.

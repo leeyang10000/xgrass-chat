@@ -102,6 +102,21 @@ enum UiMetrics {
         open ? max(0, drawerWidth) : 0
     }
 
+    static let drawerSettleVelocity: CGFloat = 700
+
+    /// Interactive drawer progress 0...1 from a horizontal drag.
+    static func drawerProgress(open: Bool, translation: CGFloat, width: CGFloat) -> CGFloat {
+        guard width > 0 else { return open ? 1 : 0 }
+        let base: CGFloat = open ? 1 : 0
+        return min(1, max(0, base + translation / width))
+    }
+
+    /// Fling follows velocity; otherwise snap at the midpoint.
+    static func drawerShouldOpen(progress: CGFloat, velocity: CGFloat) -> Bool {
+        if abs(velocity) >= drawerSettleVelocity { return velocity > 0 }
+        return progress >= 0.5
+    }
+
     /// Chat chrome padding is independent of the drawer so the timeline does not reflow.
     static func drawerChatTopPadding(safeTop: CGFloat) -> CGFloat {
         max(0, safeTop)

@@ -1079,4 +1079,19 @@ final class TaskMentionsTests: XCTestCase {
             "已完成 12s"
         )
     }
+
+    func testDrawerProgressFollowsTheFingerFromEitherRestState() {
+        XCTAssertEqual(UiMetrics.drawerProgress(open: false, translation: 140, width: 280), 0.5, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.drawerProgress(open: true, translation: -140, width: 280), 0.5, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.drawerProgress(open: false, translation: -40, width: 280), 0, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.drawerProgress(open: true, translation: 40, width: 280), 1, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.drawerProgress(open: false, translation: 10, width: 0), 0, accuracy: 0.001)
+    }
+
+    func testDrawerShouldOpenUsesVelocityThenMidpoint() {
+        XCTAssertTrue(UiMetrics.drawerShouldOpen(progress: 0.2, velocity: 800))
+        XCTAssertFalse(UiMetrics.drawerShouldOpen(progress: 0.8, velocity: -800))
+        XCTAssertTrue(UiMetrics.drawerShouldOpen(progress: 0.6, velocity: 0))
+        XCTAssertFalse(UiMetrics.drawerShouldOpen(progress: 0.4, velocity: 0))
+    }
 }

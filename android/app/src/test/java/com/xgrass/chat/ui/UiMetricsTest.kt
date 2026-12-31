@@ -57,6 +57,23 @@ class UiMetricsTest {
     }
 
     @Test
+    fun drawerProgressFollowsTheFingerFromEitherRestState() {
+        assertEquals(0.5f, UiMetrics.drawerProgress(false, 140f, 280f), 0.001f)
+        assertEquals(0.5f, UiMetrics.drawerProgress(true, -140f, 280f), 0.001f)
+        assertEquals(0f, UiMetrics.drawerProgress(false, -40f, 280f), 0.001f)
+        assertEquals(1f, UiMetrics.drawerProgress(true, 40f, 280f), 0.001f)
+        assertEquals(0f, UiMetrics.drawerProgress(false, 10f, 0f), 0.001f)
+    }
+
+    @Test
+    fun drawerShouldOpenUsesVelocityThenMidpoint() {
+        assertTrue(UiMetrics.drawerShouldOpen(0.2f, 800f))
+        assertFalse(UiMetrics.drawerShouldOpen(0.8f, -800f))
+        assertTrue(UiMetrics.drawerShouldOpen(0.6f, 0f))
+        assertFalse(UiMetrics.drawerShouldOpen(0.4f, 0f))
+    }
+
+    @Test
     fun timelineSpacingClassificationMatchesPlan() {
         assertEquals(32f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.User))
         assertEquals(32f, timelineGapBefore(TimelineRowKind.TurnActions, TimelineRowKind.User))
