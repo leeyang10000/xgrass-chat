@@ -1,7 +1,7 @@
 {
   "id": "tasks",
   "name": "Tasks",
-  "version": "0.5.8",
+  "version": "0.6.1",
   "description": "Built-in read-only Tasks: an attention-first inbox with smart groups (needs you, running, retry/interrupted, failed, done today), a time-sectioned task stream, a task inspector, filter chips and a command palette (Ctrl/Cmd+K). List, board and a local mind map centred on the selected task share the same filters. Workers can only ask the host to focus a task.",
   "i18n": {
     "zh": {
@@ -24,8 +24,8 @@
   "mcp": [
     {
       "name": "tasks",
-      "command": "host",
-      "args": []
+      "service": "mcp",
+      "path": "/mcp"
     }
   ],
   "skills": [
@@ -36,5 +36,25 @@
     "windows",
     "macos",
     "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "ui.show",
+    "ui.focus",
+    "tasks.snapshot",
+    "tasks.events"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
   ]
 }

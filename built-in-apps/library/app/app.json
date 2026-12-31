@@ -1,7 +1,7 @@
 {
   "id": "library",
   "name": "Library",
-  "version": "0.5.9",
+  "version": "0.6.2",
   "description": "Built-in Library: a read-only delivered-file gallery for the current workspace. Type facets, grid or compact table grouped by day, infinite scroll, Quick Look (Space), an inspector with source task and same-path delivery timeline, and a command palette (Ctrl/Cmd+K).",
   "i18n": {
     "zh": {
@@ -24,8 +24,8 @@
   "mcp": [
     {
       "name": "library",
-      "command": "host",
-      "args": []
+      "service": "mcp",
+      "path": "/mcp"
     }
   ],
   "skills": [
@@ -36,5 +36,23 @@
     "windows",
     "macos",
     "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "ui.focus",
+    "artifacts.handle"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
   ]
 }

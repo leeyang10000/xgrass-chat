@@ -1,0 +1,28 @@
+{
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Echo text and report the shared service call counter.",
+      "inputSchema": {
+        "type": "object",
+        "properties": { "text": { "type": "string" } },
+        "required": ["text"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": { "name": "echo", "arguments": { "text": "hi" } }
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "result": {
+      "content": [{ "type": "text", "text": "echo:hi:1" }],
+      "isError": false
+    }
+  }
+}

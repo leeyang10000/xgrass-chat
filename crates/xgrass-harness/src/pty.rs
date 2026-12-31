@@ -311,6 +311,11 @@ impl PtySession {
         &self.cwd
     }
 
+    /// Unix millis when the session was created.
+    pub fn created_at(&self) -> i64 {
+        self.created_at
+    }
+
     /// Backend type (`shell`).
     pub fn kind(&self) -> &str {
         &self.kind

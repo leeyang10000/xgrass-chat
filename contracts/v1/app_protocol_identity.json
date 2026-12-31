@@ -1,0 +1,28 @@
+{
+  "protocolVersion": 1,
+  "identity": {
+    "app": {
+      "key": "dev:7:protocol_fixture",
+      "id": "protocol_fixture",
+      "name": "Protocol Fixture",
+      "channel": "dev",
+      "taskId": 7
+    },
+    "generation": 1,
+    "protocolVersion": 1,
+    "capabilities": [
+      "identity.read",
+      "settings.read",
+      "messages.deliver",
+      "events.poll",
+      "events.ack"
+    ],
+    "services": [{ "id": "main", "runtime": "node" }]
+  },
+  "request": {
+    "capability": "identity.read",
+    "method": "GET",
+    "query": [],
+    "body": null
+  }
+}

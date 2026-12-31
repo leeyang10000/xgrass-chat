@@ -1,7 +1,7 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.6.7",
+  "version": "0.6.9",
   "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP, with a co-driving shell: tabs grouped by owner, one omnibox, a Connection popover for route and quality, and a driver bar to take or return control of an Agent tab. User tabs are private; Agent tabs are visible and shared with their task.",
   "i18n": {
     "zh": {
@@ -24,8 +24,8 @@
   "mcp": [
     {
       "name": "browser",
-      "command": "host",
-      "args": []
+      "service": "mcp",
+      "path": "/mcp"
     }
   ],
   "skills": [
@@ -36,5 +36,23 @@
     "windows",
     "macos",
     "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "browser.tabs",
+    "ui.focus"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
   ]
 }

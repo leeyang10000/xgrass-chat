@@ -1697,3 +1697,337 @@ async fn builtin_schedule_seeds_autostarts_protects_tokens_and_rejects_forged_id
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(forged_root);
 }
+
+#[tokio::test]
+async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
+    if !node_available() {
+        eprintln!("skipping protocol fixture test: node is not available");
+        return;
+    }
+    let root = temp_root("protocol");
+    let manager = std::sync::Arc::new(manager_for(&root));
+    let gateway = manager.start_gateway().await.unwrap();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/protocol-app");
+    manager
+        .install(&source, AppChannel::Dev, Some(TaskContext::new(7)))
+        .await
+        .unwrap();
+    let key = AppKey::dev(7, "protocol_fixture");
+    manager.start(&key).await.unwrap();
+    let port1 = manager.service_port(&key, "main").expect("allocated port");
+    assert_ne!(port1, 0);
+    let generation1 = manager.run_generation(&key).expect("generation");
+
+    let http = reqwest::Client::new();
+    let gateway_base = format!("http://127.0.0.1:{gateway}");
+
+    // Static UI stays on the gateway and the service is reachable same-origin.
+    let health_response = http
+        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/health"))
+        .send()
+        .await
+        .unwrap();
+    let health_status = health_response.status();
+    let health_text = health_response.text().await.unwrap();
+    assert_eq!(health_status, reqwest::StatusCode::OK, "{health_text}");
+    let health: Value = serde_json::from_str(&health_text).unwrap();
+    assert_eq!(health["ok"], true, "{health_text}");
+    assert_eq!(health["port"], json!(port1), "{health_text}");
+    let ui = http
+        .get(format!("{gateway_base}/apps/dev/7/protocol_fixture/ui"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui.status(), reqwest::StatusCode::OK);
+
+    // The declared MCP path is never exposed through the UI service proxy.
+    for blocked in [
+        format!("{gateway_base}/service/dev/7/protocol_fixture/main/mcp"),
+        format!("{gateway_base}/apps/dev/7/protocol_fixture/service/mcp"),
+    ] {
+        let response = http.get(&blocked).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{blocked}");
+    }
+
+    // Running app capabilities carry an HTTP MCP endpoint and task-bound token.
+    let caps = manager.worker_capabilities(7);
+    let fixture = caps
+        .iter()
+        .find(|cap| cap.key == key)
+        .expect("app capability");
+    let mcp = fixture
+        .mcp
+        .iter()
+        .find(|server| server.name == "fixture")
+        .expect("http mcp capability");
+    let http_mcp = mcp.http.as_ref().expect("http mcp metadata");
+    assert_eq!(http_mcp.service, "main");
+    assert_eq!(http_mcp.path, "/mcp");
+    assert!(http_mcp.url.starts_with(&format!("{gateway_base}/internal/mcp/v1/dev/7/protocol_fixture/")));
+    let token = http_mcp.token.clone();
+    let mcp_url = http_mcp.url.clone();
+    assert!(!format!("{mcp:?}").contains(&token));
+
+    async fn rpc(url: &str, token: Option<&str>, body: Value) -> reqwest::Response {
+        let client = reqwest::Client::new();
+        let mut request = client
+            .post(url)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .json(&body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap()
+    }
+
+    let init = rpc(
+        &mcp_url,
+        Some(&token),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(init.status(), reqwest::StatusCode::OK);
+    let init: Value = init.json().await.unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "fixture");
+
+    let listed: Value = rpc(
+        &mcp_url,
+        Some(&token),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["echo", "count"]);
+
+    // Tool execution shares the single service process state.
+    let echoed: Value = rpc(
+        &mcp_url,
+        Some(&token),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "echo", "arguments": { "text": "hi" } }
+        }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(echoed["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("echo:hi:1"));
+    let state: Value = http
+        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["calls"], 1);
+    assert_eq!(state["port"], json!(port1));
+
+    // Missing and forged tokens are rejected.
+    let missing = rpc(
+        &mcp_url,
+        None,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let forged = rpc(
+        &mcp_url,
+        Some("xgm_forged"),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(forged.status(), reqwest::StatusCode::UNAUTHORIZED);
+    // A token for a different server is rejected.
+    let other = http
+        .post(format!(
+            "{gateway_base}/internal/mcp/v1/dev/7/protocol_fixture/other"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Host API: declared capability works through the service token; an
+    // undeclared capability is rejected. The identity reports the generation.
+    let probe: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=identity.read"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["upstreamStatus"], 200, "{probe}");
+    assert_eq!(probe["body"]["app"]["id"], "protocol_fixture");
+    assert_eq!(probe["body"]["generation"], json!(generation1));
+    let denied: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=not.declared"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(denied["upstreamStatus"], 401, "{denied}");
+    let no_token = http
+        .get(format!("{gateway_base}/internal/host-api/v1/identity.read"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // messages.deliver goes through the inbox; the request body is validated.
+    let delivered: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=messages.deliver&method=POST&text=hello"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(delivered["upstreamStatus"], 200, "{delivered}");
+    assert_eq!(delivered["body"]["text"], "hello");
+    assert_eq!(manager.drain_inbox().len(), 1);
+
+    // Durable host outbox: events enqueued while running (or stopped) are
+    // delivered after the cursor and acknowledged idempotently.
+    let seq = manager
+        .enqueue_host_event(&key, "archive.requested", json!({ "doc": "a" }))
+        .unwrap();
+    assert!(seq >= 1);
+    let polled: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=events.poll&after=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(polled["upstreamStatus"], 200, "{polled}");
+    let events = polled["body"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["seq"], json!(seq));
+    assert_eq!(events[0]["type"], "archive.requested");
+    let acked: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=events.ack&method=POST&cursor={seq}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acked["upstreamStatus"], 200, "{acked}");
+    assert_eq!(acked["body"]["cursor"], json!(seq));
+    // Second ack is idempotent and poll no longer returns acknowledged rows.
+    let polled_again: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=events.poll&after=0"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        polled_again["body"]["events"].as_array().unwrap().len(),
+        0
+    );
+
+    // Stop revokes MCP tokens, the gateway generation and service credential.
+    manager.stop(&key).await.unwrap();
+    let after_stop = rpc(
+        &mcp_url,
+        Some(&token),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(after_stop.status(), reqwest::StatusCode::CONFLICT);
+    let stopped_probe: Value = http
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/host-probe?cap=identity.read"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped_probe["error"]["code"], "app_stopped",
+        "{stopped_probe}"
+    );
+
+    // Restart allocates a fresh port and generation; the old token stays dead.
+    manager.start(&key).await.unwrap();
+    let port2 = manager.service_port(&key, "main").expect("restarted port");
+    let generation2 = manager.run_generation(&key).expect("restarted generation");
+    assert_ne!(port1, port2);
+    assert!(generation2 > generation1);
+    let stale = rpc(
+        &mcp_url,
+        Some(&token),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(stale.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let caps2 = manager.worker_capabilities(7);
+    let mcp2 = caps2
+        .iter()
+        .find(|cap| cap.key == key)
+        .unwrap()
+        .mcp
+        .iter()
+        .find(|server| server.name == "fixture")
+        .unwrap();
+    let http_mcp2 = mcp2.http.as_ref().unwrap();
+    let listed2: Value = rpc(
+        &http_mcp2.url,
+        Some(&http_mcp2.token),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(listed2["result"]["tools"].as_array().unwrap().len(), 2);
+    let state2: Value = http
+        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state2["calls"], 0, "restart is a fresh process");
+
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(root);
+}

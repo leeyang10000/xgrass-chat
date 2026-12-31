@@ -105,6 +105,19 @@ impl AccessKind {
             Self::Schedule => "x-schedule-access",
         }
     }
+
+    /// Access token kind for an app id that follows the `{id}/{id}/…`
+    /// convention. Unknown ids have no fragment token.
+    pub fn from_app_id(id: &str) -> Option<Self> {
+        match id.trim() {
+            "browser" => Some(Self::Browser),
+            "library" => Some(Self::Library),
+            "tasks" => Some(Self::Tasks),
+            "knowledge" => Some(Self::Knowledge),
+            "schedule" => Some(Self::Schedule),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +187,31 @@ pub trait AppScheduleHost: Send + Sync {
 }
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One versioned outbound Host API request made by an app service. The
+/// gateway has already authenticated the service token, verified that the app
+/// is running in its current generation and that the manifest declared the
+/// capability. Implementations must still validate body shape and authorize
+/// the specific action.
+#[derive(Debug, Clone)]
+pub struct HostApiRequest {
+    /// Declared capability name, for example `tasks.snapshot` or `browser.tabs`.
+    pub capability: String,
+    pub method: String,
+    pub query: Vec<(String, String)>,
+    pub body: Value,
+}
+
+/// Generic Host API dispatcher attached by core. `xgrass-app` handles the
+/// protocol built-ins (`identity.read`, `settings.read`, `messages.deliver`)
+/// itself and forwards every other declared capability here.
+pub trait AppHostApi: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: HostApiRequest,
+    ) -> HostFuture<'a, Result<Value, AppError>>;
+}
 
 /// Tasks host bridge. The built-in Tasks app is a read-only projection of the
 /// chat core's task tables and child-session checklists; it can never mutate

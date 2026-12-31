@@ -200,6 +200,39 @@ impl InstalledApp {
         );
         env
     }
+
+    /// Extra environment for one service process: allocated loopback port,
+    /// service identity and the versioned Host API base URL.
+    pub(crate) fn process_env_for_service(
+        &self,
+        gateway_port: Option<u16>,
+        service_id: &str,
+        port: u16,
+    ) -> BTreeMap<String, String> {
+        let mut env = self.process_env(gateway_port);
+        env.insert("XGRASS_SERVICE_ID".into(), service_id.to_string());
+        env.insert("XGRASS_SERVICE_PORT".into(), port.to_string());
+        env.insert("PORT".into(), port.to_string());
+        let normalized: String = service_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        env.insert(format!("XGRASS_APP_SERVICE_{normalized}_PORT"), port.to_string());
+        env.insert(
+            "XGRASS_HOST_API_URL".into(),
+            format!(
+                "http://127.0.0.1:{}/internal/host-api/v1",
+                gateway_port.unwrap_or(0)
+            ),
+        );
+        env
+    }
 }
 
 /// Shared state between the manager and the gateway handlers.
@@ -210,6 +243,7 @@ pub(crate) struct ManagerInner {
     pub running: Mutex<HashMap<AppKey, RunningApp>>,
     pub errors: Mutex<HashMap<AppKey, String>>,
     pub inbox: Arc<AppInbox>,
+    pub outbox: Arc<crate::outbox::AppOutbox>,
     pub events: broadcast::Sender<AppEvent>,
     /// Per-app start/stop mutexes. The map lock is only held to get/create
     /// an entry; different apps start and stop concurrently.
@@ -252,6 +286,8 @@ pub(crate) struct ManagerInner {
     pub tasks_host: RwLock<Option<Arc<dyn crate::host::AppTasksHost>>>,
     /// Narrow Schedule bridge attached by core.
     pub schedule_host: RwLock<Option<Arc<dyn crate::host::AppScheduleHost>>>,
+    /// Generic versioned Host API dispatcher attached by core.
+    pub host_api: RwLock<Option<Arc<dyn crate::host::AppHostApi>>>,
     /// Latest host UI focus intent per running app run generation.
     pub focus: Mutex<HashMap<AppKey, FocusIntent>>,
     /// Wake channel for focus long-poll waiters.
@@ -263,6 +299,125 @@ pub(crate) struct ManagerInner {
     /// host capabilities at runtime, in addition to the release `.builtin`
     /// marker and manifest declaration checks.
     pub trusted_builtin_ids: std::collections::BTreeSet<String>,
+    /// Monotonic per-app run generation. Every successful start allocates a
+    /// fresh generation used to bind short-lived MCP/Host API authorizations.
+    pub run_generation: AtomicU64,
+    pub service_generations: Mutex<HashMap<AppKey, u64>>,
+    /// Issued HTTP MCP bearer tokens keyed by token string. Revoked on any
+    /// stop/restart/uninstall/shutdown of the owning app.
+    pub mcp_tokens: Mutex<HashMap<String, McpTokenBinding>>,
+}
+
+/// Authorization binding for one short-lived HTTP MCP bearer token.
+#[derive(Debug, Clone)]
+pub struct McpTokenBinding {
+    pub key: AppKey,
+    pub server: String,
+    pub task_id: i64,
+    pub generation: u64,
+}
+
+impl ManagerInner {
+    pub(crate) fn current_generation(&self, key: &AppKey) -> Option<u64> {
+        if !self.running.lock().expect("running lock").contains_key(key) {
+            return None;
+        }
+        self.service_generations
+            .lock()
+            .expect("generation lock")
+            .get(key)
+            .copied()
+    }
+
+    pub(crate) fn next_generation(&self) -> u64 {
+        self.run_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    pub(crate) fn revoke_mcp_tokens(&self, key: &AppKey) {
+        let mut tokens = self.mcp_tokens.lock().expect("mcp tokens lock");
+        tokens.retain(|_, binding| &binding.key != key);
+    }
+
+    pub(crate) fn issue_mcp_token(
+        &self,
+        key: &AppKey,
+        server: &str,
+        task_id: i64,
+        generation: u64,
+    ) -> String {
+        let token = format!("xgm_{}", uuid::Uuid::new_v4().simple());
+        let mut tokens = self.mcp_tokens.lock().expect("mcp tokens lock");
+        // Bound per app: drop stale tokens from older generations and cap
+        // accumulation from repeated worker turns.
+        tokens.retain(|_, binding| {
+            !(&binding.key == key
+                && (binding.generation != generation || binding.server == server && binding.task_id == task_id))
+        });
+        let app_count = tokens.values().filter(|binding| &binding.key == key).count();
+        if app_count >= 128 {
+            let oldest = tokens
+                .iter()
+                .find(|(_, binding)| &binding.key == key)
+                .map(|(token, _)| token.clone());
+            if let Some(oldest) = oldest {
+                tokens.remove(&oldest);
+            }
+        }
+        tokens.insert(
+            token.clone(),
+            McpTokenBinding {
+                key: key.clone(),
+                server: server.to_string(),
+                task_id,
+                generation,
+            },
+        );
+        token
+    }
+
+    pub(crate) fn resolve_mcp_token(
+        &self,
+        token: &str,
+        key: &AppKey,
+        server: &str,
+        task_id: Option<i64>,
+    ) -> Result<McpTokenBinding, AppError> {
+        let binding = self
+            .mcp_tokens
+            .lock()
+            .expect("mcp tokens lock")
+            .get(token)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::new(codes::UNAUTHORIZED, "invalid or expired MCP bearer token")
+            })?;
+        if &binding.key != key || binding.server != server {
+            return Err(AppError::new(
+                codes::UNAUTHORIZED,
+                "MCP bearer token is not valid for this app/server",
+            ));
+        }
+        if let Some(task_id) = task_id {
+            if binding.task_id != task_id {
+                return Err(AppError::new(
+                    codes::UNAUTHORIZED,
+                    "MCP bearer token is not valid for this task",
+                ));
+            }
+        }
+        let generation = self.current_generation(key).ok_or_else(|| {
+            AppError::new(codes::APP_STOPPED, format!("app {key} is not running"))
+        })?;
+        if binding.generation != generation {
+            return Err(AppError::new(
+                codes::UNAUTHORIZED,
+                "MCP bearer token belongs to an older app run generation",
+            ));
+        }
+        Ok(binding)
+    }
 }
 
 /// Cached static UI file body plus validators for 304 responses.
@@ -370,6 +525,7 @@ impl AppManager {
             .map(discover_trusted_builtin_ids)
             .unwrap_or_default();
         let inbox = AppInbox::open(release_root.join(".inbox.db"))?;
+        let outbox = crate::outbox::AppOutbox::open(release_root.join(".outbox.db"))?;
         let (events, _) = broadcast::channel(256);
         let (host_settings_tx, _) = broadcast::channel(64);
         let (focus_tx, _) = broadcast::channel(64);
@@ -381,6 +537,7 @@ impl AppManager {
             running: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
             inbox: Arc::new(inbox),
+            outbox: Arc::new(outbox),
             events,
             lifecycle_locks: Mutex::new(HashMap::new()),
             ui_files: Mutex::new(HashMap::new()),
@@ -401,16 +558,25 @@ impl AppManager {
             knowledge_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
             schedule_host: RwLock::new(None),
+            host_api: RwLock::new(None),
             focus: Mutex::new(HashMap::new()),
             focus_tx,
             host_access_tx,
             trusted_builtin_ids,
+            run_generation: AtomicU64::new(0),
+            service_generations: Mutex::new(HashMap::new()),
+            mcp_tokens: Mutex::new(HashMap::new()),
         });
         scan_into(&inner)?;
         Ok(Self {
             inner,
             gateway: Mutex::new(None),
         })
+    }
+
+    /// Attach the generic Host API dispatcher used by app services.
+    pub fn attach_host_api(&self, host: Arc<dyn crate::host::AppHostApi>) {
+        *self.inner.host_api.write().expect("host api lock") = Some(host);
     }
 
     /// Attach the host PTY bridge used by the gateway WebSocket and app stop
@@ -822,22 +988,29 @@ impl AppManager {
     /// worker-browser setting (a manually disabled browser is never secretly
     /// restarted by tools).
     pub async fn autostart_builtins(&self, start_browser: bool) -> Vec<(String, String)> {
-        let mut steps: Vec<&str> = vec!["terminal", "library", "tasks", "knowledge", "schedule"];
-        if start_browser {
-            steps.push("browser");
-        }
+        let installed: Vec<Arc<InstalledApp>> = self
+            .inner
+            .apps
+            .read()
+            .expect("apps lock")
+            .values()
+            .cloned()
+            .collect();
         let mut keys = Vec::new();
-        for id in steps {
-            let key = AppKey::release(id);
-            let installed = self
-                .inner
-                .apps
-                .read()
-                .expect("apps lock")
-                .get(&key)
-                .cloned();
-            let Some(app) = installed else { continue };
-            if !app.builtin || !app.manifest.host.any() {
+        for app in installed {
+            if app.channel != AppChannel::Release {
+                continue;
+            }
+            if !app.manifest.autostart && !app.manifest.host.any() {
+                continue;
+            }
+            let wants_browser = app.manifest.host.browser
+                || app
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "browser.tabs");
+            if wants_browser && !start_browser {
                 continue;
             }
             if self
@@ -845,11 +1018,11 @@ impl AppManager {
                 .running
                 .lock()
                 .expect("running lock")
-                .contains_key(&key)
+                .contains_key(&app.key)
             {
                 continue;
             }
-            keys.push(key);
+            keys.push(app.key.clone());
         }
         let inner = self.inner.clone();
         let results = futures_util::future::join_all(keys.into_iter().map(|key| {
@@ -944,7 +1117,6 @@ impl AppManager {
             .cloned()
             .collect();
         let apps = self.inner.apps.read().expect("apps lock");
-        let gateway_port = self.gateway_port();
         let mut out = Vec::new();
         let mut keys = running_keys;
         keys.sort();
@@ -971,28 +1143,7 @@ impl AppManager {
                     }
                 }
             }
-            let env = app.process_env(gateway_port);
-            let mcp = app
-                .manifest
-                .mcp
-                .iter()
-                .map(|server| {
-                    let mut server_env = env.clone();
-                    for (name, value) in &server.env {
-                        server_env.insert(name.clone(), value.clone());
-                    }
-                    AppMcpCapability {
-                        name: server.name.clone(),
-                        command: server.command.clone(),
-                        args: server.args.clone(),
-                        env: server_env,
-                        cwd: app.app_dir.clone(),
-                        host_kind: (server.command.trim() == "host")
-                            .then(|| crate::host::HostKind::from_mcp_name(&server.name))
-                            .flatten(),
-                    }
-                })
-                .collect();
+            let mcp = self.command_mcp_capabilities(app, task_id);
             out.push(AppCapabilities {
                 key: key.clone(),
                 app_id: app.manifest.id.clone(),
@@ -1001,6 +1152,85 @@ impl AppManager {
                 task_id: app.task_id,
                 skills,
                 mcp,
+            });
+        }
+        out
+    }
+
+    /// Build the MCP capability snapshot for one running app and task. HTTP
+    /// MCP entries receive a fresh short-lived bearer token bound to the app's
+    /// current run generation and task.
+    fn command_mcp_capabilities(
+        &self,
+        app: &InstalledApp,
+        task_id: i64,
+    ) -> Vec<AppMcpCapability> {
+        let gateway_port = self.gateway_port();
+        let env = app.process_env(gateway_port);
+        let generation = self.inner.current_generation(&app.key);
+        let mut out = Vec::new();
+        for server in &app.manifest.mcp {
+            if server.is_http_mcp() {
+                let (Some(service_id), Some(path), Some(generation)) =
+                    (&server.service, &server.path, generation)
+                else {
+                    continue;
+                };
+                let port = self
+                    .inner
+                    .running
+                    .lock()
+                    .expect("running lock")
+                    .get(&app.key)
+                    .and_then(|running| running.service_ports.get(service_id).copied());
+                let Some(_port) = port else {
+                    continue;
+                };
+                let token = self
+                    .inner
+                    .issue_mcp_token(&app.key, &server.name, task_id, generation);
+                let base = format!(
+                    "http://127.0.0.1:{}/internal/mcp/v1",
+                    gateway_port.unwrap_or(0)
+                );
+                let url = match &app.key {
+                    AppKey::Release { id } => format!("{base}/release/{id}/{}", server.name),
+                    AppKey::Dev { task_id, id } => {
+                        format!("{base}/dev/{task_id}/{id}/{}", server.name)
+                    }
+                };
+                out.push(AppMcpCapability {
+                    name: server.name.clone(),
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: app.app_dir.clone(),
+                    host_kind: None,
+                    http: Some(crate::types::AppHttpMcpCapability {
+                        service: service_id.clone(),
+                        path: path.clone(),
+                        url,
+                        token,
+                    }),
+                    aliases: server.aliases.clone(),
+                });
+                continue;
+            }
+            let mut server_env = env.clone();
+            for (name, value) in &server.env {
+                server_env.insert(name.clone(), value.clone());
+            }
+            out.push(AppMcpCapability {
+                name: server.name.clone(),
+                command: server.command.clone(),
+                args: server.args.clone(),
+                env: server_env,
+                cwd: app.app_dir.clone(),
+                host_kind: (server.command.trim() == "host")
+                    .then(|| crate::host::HostKind::from_mcp_name(&server.name))
+                    .flatten(),
+                http: None,
+                aliases: server.aliases.clone(),
             });
         }
         out
@@ -1040,7 +1270,6 @@ impl AppManager {
                     .cloned()
                     .collect();
                 let apps = self.inner.apps.read().expect("apps lock");
-                let gateway_port = self.gateway_port();
                 for key in running_keys {
                     if seen.contains(&key) {
                         continue;
@@ -1057,26 +1286,7 @@ impl AppManager {
                             skills.push(skill);
                         }
                     }
-                    let env = app.process_env(gateway_port);
-                    let mcp = app
-                        .manifest
-                        .mcp
-                        .iter()
-                        .map(|server| {
-                            let mut server_env = env.clone();
-                            server_env.extend(server.env.clone());
-                            AppMcpCapability {
-                                name: server.name.clone(),
-                                command: server.command.clone(),
-                                args: server.args.clone(),
-                                env: server_env,
-                                cwd: app.app_dir.clone(),
-                                host_kind: (server.command.trim() == "host")
-                                    .then(|| crate::host::HostKind::from_mcp_name(&server.name))
-                                    .flatten(),
-                            }
-                        })
-                        .collect();
+                    let mcp = self.command_mcp_capabilities(app, 0);
                     all.push(AppCapabilities {
                         key: key.clone(),
                         app_id: app.manifest.id.clone(),
@@ -1091,6 +1301,20 @@ impl AppManager {
                 all
             }
         }
+    }
+
+    /// Queue one durable host event for an app (for example a compaction
+    /// archive request). Events survive app stops and are delivered in order
+    /// after the app acknowledges its cursor.
+    pub fn enqueue_host_event(
+        &self,
+        key: &AppKey,
+        event_type: &str,
+        payload: Value,
+    ) -> Result<u64, AppError> {
+        self.inner
+            .outbox
+            .enqueue(&key.as_string(), event_type, payload)
     }
 
     /// Queue one app message through the same validation path as the gateway.
@@ -1360,6 +1584,27 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
         .wrapping_add(1)
         .max(1);
     let mut access = inner.host_access.lock().expect("host access lock");
+    let mut kinds = Vec::new();
+    if app.manifest.host.browser {
+        kinds.push(crate::host::AccessKind::Browser);
+    }
+    if app.manifest.host.library {
+        kinds.push(crate::host::AccessKind::Library);
+    }
+    if app.manifest.host.tasks {
+        kinds.push(crate::host::AccessKind::Tasks);
+    }
+    if app.manifest.host.knowledge {
+        kinds.push(crate::host::AccessKind::Knowledge);
+    }
+    if app.manifest.host.schedule {
+        kinds.push(crate::host::AccessKind::Schedule);
+    }
+    if let Some(kind) = crate::host::AccessKind::from_app_id(&app.manifest.id) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
     for kind in [
         crate::host::AccessKind::Browser,
         crate::host::AccessKind::Library,
@@ -1367,23 +1612,16 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
         crate::host::AccessKind::Knowledge,
         crate::host::AccessKind::Schedule,
     ] {
-        let declared = match kind {
-            crate::host::AccessKind::Browser => app.manifest.host.browser,
-            crate::host::AccessKind::Library => app.manifest.host.library,
-            crate::host::AccessKind::Tasks => app.manifest.host.tasks,
-            crate::host::AccessKind::Knowledge => app.manifest.host.knowledge,
-            crate::host::AccessKind::Schedule => app.manifest.host.schedule,
-        };
         access.remove(&(key.clone(), kind));
-        if declared {
-            access.insert(
-                (key.clone(), kind),
-                HostAccessEntry {
-                    run,
-                    token: format!("xga_{}", uuid::Uuid::new_v4().simple()),
-                },
-            );
-        }
+    }
+    for kind in kinds {
+        access.insert(
+            (key.clone(), kind),
+            HostAccessEntry {
+                run,
+                token: format!("xga_{}", uuid::Uuid::new_v4().simple()),
+            },
+        );
     }
     let _ = inner.host_access_tx.send(key.clone());
 }

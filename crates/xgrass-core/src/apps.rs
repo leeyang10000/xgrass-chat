@@ -13,16 +13,17 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use xgrass_app::{
-    AppActivityCall, AppChannel, AppConfig, AppError, AppExportResult, AppKey, AppListPayload,
-    AppManager, AppOpenRecord, AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession,
-    AppPtySessionInfo, AppStatus, AppSummary, HostKind, TaskContext,
+    AppActivityCall, AppChannel, AppConfig, AppError, AppExportResult, AppHostApi,
+    AppKey, AppKnowledgeHost, AppLibraryHost, AppListPayload, AppManager, AppOpenRecord,
+    AppPtyAttachment, AppPtyHost, AppPtyOutput, AppPtySession, AppPtySessionInfo, AppScheduleHost,
+    AppStatus, AppSummary, AppTasksHost, HostApiRequest, HostKind, LibraryHostRequest, TaskContext,
 };
 use xgrass_harness::llm::{ContentBlock, ToolSchema};
 use xgrass_harness::mcp::{
     McpEvent, McpEventSink, McpManager as HarnessMcp, McpServerConfig, McpTransport,
 };
 use xgrass_harness::pty::{
-    pty_mcp_tool_names, PtyManager, PtyMcpProvider, PtySession, RawOutputEvent,
+    pty_mcp_tool_names, PtyManager, PtyMcpProvider, PtyOwner, PtySession, RawOutputEvent,
 };
 use xgrass_harness::skills::Skill;
 use xgrass_harness::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
@@ -46,6 +47,8 @@ pub(crate) struct WorkerAppInjection {
     pub(crate) skills: Vec<Skill>,
     pub(crate) providers: Vec<Arc<dyn DynamicTools>>,
     pub(crate) allowed_mcp: Vec<String>,
+    /// Public worker tool name → `mcp__{server}__{tool}` on a running app.
+    pub(crate) aliases: Vec<(String, String)>,
 }
 
 impl WorkerAppInjection {
@@ -54,7 +57,12 @@ impl WorkerAppInjection {
             skills: Vec::new(),
             providers: Vec::new(),
             allowed_mcp: Vec::new(),
+            aliases: Vec::new(),
         }
+    }
+
+    pub(crate) fn has_alias(&self, name: &str) -> bool {
+        self.aliases.iter().any(|(public, _)| public == name)
     }
 }
 
@@ -86,6 +94,7 @@ pub(crate) struct AppRuntime {
     /// True after the user (or a tool) manually stops the Browser app while
     /// automation is enabled; autostart must not silently restart it.
     browser_autostart_suppressed: std::sync::atomic::AtomicBool,
+    host_api: Arc<CoreHostApi>,
 }
 
 impl AppRuntime {
@@ -110,7 +119,7 @@ impl AppRuntime {
             .map_err(|error| format!("start app manager: {error}"))?;
         // One shared KB state per data root: worker tools, compaction
         // archiving and the Library UI all wrap the same mutex/connection.
-        let (kb_shared, kb_error) = match crate::kb::KbShared::open(&config.data_dir) {
+        let (kb_shared, kb_error) = match crate::kb::KbShared::open_with_app_migration(&config.data_dir) {
             Ok(shared) => (Some(shared), None),
             Err(error) => {
                 tracing::warn!("open shared knowledge base: {error}");
@@ -145,6 +154,18 @@ impl AppRuntime {
             config.workdir.clone(),
         ));
         manager.attach_knowledge(knowledge.clone());
+        let host_api = Arc::new(CoreHostApi {
+            manager: manager.clone(),
+            events: events.clone(),
+            tasks: RwLock::new(None),
+            library: RwLock::new(Some(library.clone() as Arc<dyn AppLibraryHost>)),
+            knowledge: RwLock::new(Some(knowledge.clone() as Arc<dyn AppKnowledgeHost>)),
+            schedule: RwLock::new(None),
+            conversation: RwLock::new(None),
+            pty: RwLock::new(None),
+            browser: RwLock::new(None),
+        });
+        manager.attach_host_api(host_api.clone());
         // Built-in autostart happens only after host bridges are attached; the
         // chat runtime calls `autostart` once PTY and settings are ready.
         Ok(Arc::new(Self {
@@ -162,6 +183,7 @@ impl AppRuntime {
             tasks_host: RwLock::new(None),
             schedule_host: RwLock::new(None),
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
+            host_api,
         }))
     }
 
@@ -213,7 +235,8 @@ impl AppRuntime {
     }
 
     pub(crate) fn set_browser_host(&self, host: Arc<crate::browser_host::BrowserHost>) {
-        *self.browser_host.write().expect("browser host lock") = Some(host);
+        *self.browser_host.write().expect("browser host lock") = Some(host.clone());
+        *self.host_api.browser.write().expect("host api browser lock") = Some(host);
     }
 
     pub(crate) fn browser_host(&self) -> Option<Arc<crate::browser_host::BrowserHost>> {
@@ -245,6 +268,8 @@ impl AppRuntime {
         host.attach_artifacts(self.artifact_store());
         host.warm_board();
         self.manager.attach_tasks(host.clone());
+        *self.host_api.tasks.write().expect("host api tasks lock") =
+            Some(host.clone() as Arc<dyn AppTasksHost>);
         *self.tasks_host.write().expect("tasks host lock") = Some(host);
     }
 
@@ -268,6 +293,8 @@ impl AppRuntime {
             self.events.clone(),
         ));
         self.manager.attach_schedule(host.clone());
+        *self.host_api.schedule.write().expect("host api schedule lock") =
+            Some(host.clone() as Arc<dyn AppScheduleHost>);
         *self.schedule_host.write().expect("schedule host lock") = Some(host);
     }
 
@@ -285,6 +312,10 @@ impl AppRuntime {
         if let Some(host) = self.schedule_host() {
             host.set_runtime(runtime);
         }
+    }
+
+    pub(crate) fn set_conversation_api(&self, api: Arc<dyn ConversationApi>) {
+        *self.host_api.conversation.write().expect("conversation lock") = Some(api);
     }
 
     /// Release the worker Browser tabs/subscriptions for a task that has
@@ -319,6 +350,7 @@ impl AppRuntime {
     /// it. Enables the Terminal gateway WebSocket and app-scoped session cleanup.
     pub(crate) fn attach_pty(&self, pty: Arc<PtyManager>) {
         *self.pty.write().expect("pty lock") = Some(pty.clone());
+        *self.host_api.pty.write().expect("host api pty lock") = Some(pty.clone());
         self.manager
             .attach_pty(Arc::new(HarnessPtyHost { manager: pty }));
     }
@@ -442,6 +474,9 @@ impl AppRuntime {
                 let mut stdio_servers = Vec::new();
                 let mut configs = Vec::new();
                 for server in &capability.mcp {
+                    if !mcp_allowed_for_worker(server, class_tools, &settings) {
+                        continue;
+                    }
                     let name = unique_server_name(capability, &server.name, &mut used);
                     if server.command.trim() == "host" {
                         match server.host_kind {
@@ -626,8 +661,9 @@ impl AppRuntime {
                             }
                         }
                     } else {
+                        record_aliases(&mut injection, server, &name);
                         stdio_servers.push(name.clone());
-                        configs.push(mcp_stdio_config(name, server));
+                        configs.push(mcp_capability_config(name, server));
                     }
                 }
                 if !configs.is_empty() {
@@ -653,9 +689,16 @@ impl AppRuntime {
             // Reuse a cached manager unless its server names collide with this
             // turn's class/app servers (for example after a class edit).
             if let Some(entry) = registry.get(&capability.key) {
-                if entry.servers.iter().all(|name| !used.contains(name)) {
+                let all_allowed = capability
+                    .mcp
+                    .iter()
+                    .all(|server| mcp_allowed_for_worker(server, class_tools, &settings));
+                if all_allowed && entry.servers.iter().all(|name| !used.contains(name)) {
                     for name in &entry.servers {
                         used.insert(name.clone());
+                    }
+                    for (server, name) in capability.mcp.iter().zip(entry.servers.iter()) {
+                        record_aliases(&mut injection, server, name);
                     }
                     let provider = entry.manager.dynamic_provider_for(entry.servers.clone());
                     injection.providers.push(self.observe_provider(
@@ -675,9 +718,16 @@ impl AppRuntime {
             let mut servers = Vec::new();
             let mut configs = Vec::new();
             for server in &capability.mcp {
+                if !mcp_allowed_for_worker(server, class_tools, &settings) {
+                    continue;
+                }
                 let name = unique_server_name(capability, &server.name, &mut used);
+                record_aliases(&mut injection, server, &name);
                 servers.push(name.clone());
-                configs.push(mcp_stdio_config(name, server));
+                configs.push(mcp_capability_config(name, server));
+            }
+            if configs.is_empty() {
+                continue;
             }
             let manager = Arc::new(HarnessMcp::new(configs, self.mcp_event_sink()));
             let provider = manager.dynamic_provider_for(servers.clone());
@@ -863,6 +913,7 @@ impl AppRuntime {
             for server in &capability.mcp {
                 let name = format!("app-{}-{}", capability.app_id, server.name);
                 let host = server.command.trim() == "host";
+                let http = server.http.is_some();
                 if host {
                     let names = match server.host_kind {
                         Some(HostKind::Pty) => pty_mcp_tool_names(&name),
@@ -891,12 +942,13 @@ impl AppRuntime {
                 }
                 servers.push(json!({
                     "name": name,
-                    "transport": if host { "host" } else { "stdio" },
+                    "transport": if host { "host" } else if http { "http" } else { "stdio" },
+
                     "enabled": true,
                     "command": server.command,
                     "args": server.args,
                     "env": [],
-                    "url": Value::Null,
+                    "url": server.http.as_ref().map(|http| http.url.clone()),
                     "headers": [],
                     "error": Value::Null,
                     "source": "app",
@@ -997,6 +1049,731 @@ impl AppRuntime {
     }
 }
 
+/// Chat-side conversation actions an app may request (reminders, composer).
+pub(crate) trait ConversationApi: Send + Sync {
+    fn deliver(&self, body: Value) -> Result<Value, AppError>;
+    fn draft(&self, text: &str) -> Result<Value, AppError>;
+}
+
+/// Generic Host API dispatcher for capabilities that have no app-specific
+/// business logic in the host: `ui.show` and `ui.focus` let a running app
+/// service ask the UI to surface its own panel and publish a focus intent for
+/// an app-owned entity. The host only validates scope/format (the app key
+/// comes from the authenticated service token, never from the request body).
+struct CoreHostApi {
+    manager: Arc<AppManager>,
+    events: crate::events::ChatEventBus,
+    tasks: RwLock<Option<Arc<dyn AppTasksHost>>>,
+    library: RwLock<Option<Arc<dyn AppLibraryHost>>>,
+    knowledge: RwLock<Option<Arc<dyn AppKnowledgeHost>>>,
+    schedule: RwLock<Option<Arc<dyn AppScheduleHost>>>,
+    conversation: RwLock<Option<Arc<dyn ConversationApi>>>,
+    pty: RwLock<Option<Arc<PtyManager>>>,
+    browser: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
+}
+
+impl AppHostApi for CoreHostApi {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: HostApiRequest,
+    ) -> xgrass_app::HostFuture<'a, Result<Value, AppError>> {
+        Box::pin(async move {
+            let key = AppKey::parse(app_key)?;
+            match request.capability.as_str() {
+                "ui.show" => {
+                    if request.method != "POST" {
+                        return Err(AppError::new(
+                            xgrass_app::codes::INVALID_ARGUMENTS,
+                            "ui.show requires POST",
+                        ));
+                    }
+                    let record =
+                        show_running_app_record(&self.manager, &self.events, &key, Some("worker"))?;
+                    Ok(json!({
+                        "shown": true,
+                        "key": record.app.key,
+                    }))
+                }
+                "ui.focus" => {
+                    if request.method != "POST" {
+                        return Err(AppError::new(
+                            xgrass_app::codes::INVALID_ARGUMENTS,
+                            "ui.focus requires POST",
+                        ));
+                    }
+                    let Some(object) = request.body.as_object() else {
+                        return Err(AppError::new(
+                            xgrass_app::codes::INVALID_ARGUMENTS,
+                            "ui.focus body must be an object",
+                        ));
+                    };
+                    if let Some(unknown) =
+                        object.keys().find(|name| !matches!(name.as_str(), "kind" | "id"))
+                    {
+                        return Err(AppError::new(
+                            xgrass_app::codes::INVALID_ARGUMENTS,
+                            format!("unknown ui.focus field {unknown:?}"),
+                        ));
+                    }
+                    let kind = object
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|kind| {
+                            !kind.is_empty()
+                                && kind.len() <= 32
+                                && kind.bytes().all(|b| {
+                                    b.is_ascii_lowercase()
+                                        || b.is_ascii_digit()
+                                        || b == b'_'
+                                        || b == b'-'
+                                })
+                        })
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::INVALID_ARGUMENTS,
+                                "ui.focus kind must be a lowercase identifier",
+                            )
+                        })?;
+                    let id = match object.get("id") {
+                        None | Some(Value::Null) => "",
+                        Some(Value::String(id)) if id.len() <= 160 => id.as_str(),
+                        _ => {
+                            return Err(AppError::new(
+                                xgrass_app::codes::INVALID_ARGUMENTS,
+                                "ui.focus id must be a string up to 160 chars",
+                            ))
+                        }
+                    };
+                    let seq = self.manager.publish_focus(&key, kind, id)?;
+                    Ok(json!({ "seq": seq, "kind": kind, "id": id }))
+                }
+                "tasks.snapshot" => {
+                    require_method(&request.method, "GET")?;
+                    let host = self.tasks.read().expect("tasks lock").clone().ok_or_else(
+                        || AppError::new(xgrass_app::codes::SERVICE_FAILED, "tasks snapshot is unavailable"),
+                    )?;
+                    host.board(app_key).await
+                }
+                "tasks.events" => {
+                    require_method(&request.method, "GET")?;
+                    let host = self.tasks.read().expect("tasks lock").clone().ok_or_else(
+                        || AppError::new(xgrass_app::codes::SERVICE_FAILED, "tasks events are unavailable"),
+                    )?;
+                    let wait_ms = request
+                        .query
+                        .iter()
+                        .find(|(name, _)| name == "waitMs" || name == "wait")
+                        .and_then(|(_, value)| value.parse::<u64>().ok())
+                        .unwrap_or(20_000)
+                        .min(30_000);
+                    let mut changes = host.subscribe_changes(app_key)?;
+                    match tokio::time::timeout(
+                        Duration::from_millis(wait_ms.max(1)),
+                        changes.recv(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Ok(json!({ "event": "change" })),
+                        Ok(Err(_)) => Ok(json!({ "event": "idle" })),
+                        Err(_) => Ok(json!({ "event": "idle" })),
+                    }
+                }
+                "artifacts.handle" => {
+                    require_method(&request.method, "POST")?;
+                    let host = self.library.read().expect("library lock").clone().ok_or_else(
+                        || AppError::new(xgrass_app::codes::SERVICE_FAILED, "artifact catalog is unavailable"),
+                    )?;
+                    host.handle(app_key, parse_handle_request(&request.body)?).await
+                }
+                "documents.handle" => {
+                    require_method(&request.method, "POST")?;
+                    let host = self
+                        .knowledge
+                        .read()
+                        .expect("knowledge lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "document index is unavailable",
+                            )
+                        })?;
+                    host.handle(app_key, parse_handle_request(&request.body)?).await
+                }
+                "schedules.events" => {
+                    require_method(&request.method, "GET")?;
+                    let host = self
+                        .schedule
+                        .read()
+                        .expect("schedule lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "schedule events are unavailable",
+                            )
+                        })?;
+                    let wait_ms = request
+                        .query
+                        .iter()
+                        .find(|(name, _)| name == "waitMs" || name == "wait")
+                        .and_then(|(_, value)| value.parse::<u64>().ok())
+                        .unwrap_or(20_000)
+                        .min(30_000);
+                    let mut changes = host.subscribe_changes(app_key)?;
+                    match tokio::time::timeout(
+                        Duration::from_millis(wait_ms.max(1)),
+                        changes.recv(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Ok(json!({ "event": "change" })),
+                        Ok(Err(_)) => Ok(json!({ "event": "idle" })),
+                        Err(_) => Ok(json!({ "event": "idle" })),
+                    }
+                }
+                "schedules.handle" => {
+                    require_method(&request.method, "POST")?;
+                    let host = self
+                        .schedule
+                        .read()
+                        .expect("schedule lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "schedule store is unavailable",
+                            )
+                        })?;
+                    host.handle(app_key, parse_handle_request(&request.body)?).await
+                }
+                "conversation.deliver" => {
+                    require_method(&request.method, "POST")?;
+                    let api = self
+                        .conversation
+                        .read()
+                        .expect("conversation lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "conversation delivery is unavailable",
+                            )
+                        })?;
+                    api.deliver(request.body)
+                }
+                "conversation.draft" => {
+                    require_method(&request.method, "POST")?;
+                    let text = request
+                        .body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if text.is_empty() {
+                        return Err(AppError::new(
+                            xgrass_app::codes::INVALID_ARGUMENTS,
+                            "text is required",
+                        ));
+                    }
+                    let api = self
+                        .conversation
+                        .read()
+                        .expect("conversation lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "conversation draft is unavailable",
+                            )
+                        })?;
+                    api.draft(text)
+                }
+                "pty.session" => {
+                    require_method(&request.method, "POST")?;
+                    let pty = self.pty.read().expect("pty lock").clone().ok_or_else(|| {
+                        AppError::new(
+                            xgrass_app::codes::SERVICE_FAILED,
+                            "pty executor is unavailable",
+                        )
+                    })?;
+                    handle_pty_session(&pty, app_key, self.manager.workdir(), &request.body)
+                }
+                "browser.tabs" => {
+                    require_method(&request.method, "POST")?;
+                    let host = self
+                        .browser
+                        .read()
+                        .expect("browser lock")
+                        .clone()
+                        .ok_or_else(|| {
+                            AppError::new(
+                                xgrass_app::codes::SERVICE_FAILED,
+                                "browser executor is unavailable",
+                            )
+                        })?;
+                    handle_browser_tabs(&self.manager, app_key, host, &request.body).await
+                }
+                other => Err(AppError::new(
+                    xgrass_app::codes::UNSUPPORTED,
+                    format!("host capability {other:?} is not implemented"),
+                )),
+            }
+        })
+    }
+}
+
+fn require_method(method: &str, expected: &str) -> Result<(), AppError> {
+    if method != expected {
+        return Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            format!("this capability requires {expected}"),
+        ));
+    }
+    Ok(())
+}
+
+fn handle_pty_session(
+    pty: &Arc<PtyManager>,
+    app_key: &str,
+    cwd: PathBuf,
+    body: &Value,
+) -> Result<Value, AppError> {
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "action is required",
+            )
+        })?;
+    let worker_session = |id: &str| -> Result<Arc<PtySession>, AppError> {
+        let Some(session) = pty.get(id) else {
+            return Err(AppError::new(
+                "TERMINAL_NOT_FOUND",
+                format!("unknown terminal session {id:?}"),
+            ));
+        };
+        if session.is_user_owned() {
+            return Err(AppError::new(
+                "TERMINAL_FORBIDDEN",
+                "the requested terminal session belongs to the user and is not accessible to workers",
+            ));
+        }
+        if !matches!(
+            session.owner(),
+            PtyOwner::Worker {
+                app_key: Some(owner)
+            } if owner == app_key
+        ) {
+            return Err(AppError::new(
+                "TERMINAL_NOT_FOUND",
+                format!("unknown terminal session {id:?}"),
+            ));
+        }
+        Ok(session)
+    };
+    match action {
+        "create" => {
+            let title = body.get("name").and_then(Value::as_str);
+            let cwd = body
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or(cwd);
+            let session = pty.open_worker(app_key, title, &cwd).map_err(|error| {
+                AppError::new("TERMINAL_FAILED", error)
+            })?;
+            Ok(json!({
+                "sessionId": session.id(),
+                "name": session.title(),
+                "alive": session.is_alive(),
+                "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
+                "createdAt": session.created_at(),
+            }))
+        }
+        "list" => {
+            let sessions: Vec<Value> = pty
+                .list_worker_sessions(app_key)
+                .iter()
+                .map(|session| {
+                    json!({
+                        "sessionId": session.id(),
+                        "name": session.title(),
+                        "alive": session.is_alive(),
+                        "cwd": session.cwd().to_string_lossy().replace('\\', "/"),
+                        "totalLines": session.total_lines(),
+                        "exitCode": Value::Null,
+                    })
+                })
+                .collect();
+            Ok(json!({ "sessions": sessions }))
+        }
+        "read" => {
+            let id = body
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        xgrass_app::codes::INVALID_ARGUMENTS,
+                        "sessionId is required",
+                    )
+                })?;
+            let session = worker_session(id)?;
+            let from_line = body
+                .get("fromLine")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            let to_line = body
+                .get("toLine")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            let page = if from_line.is_some() || to_line.is_some() {
+                session.read_range(from_line.unwrap_or(1), to_line.unwrap_or(usize::MAX))
+            } else {
+                let offset = body.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let count = body
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|value| value.clamp(1, 2000) as usize)
+                    .unwrap_or(500);
+                session.read(offset, count)
+            };
+            Ok(json!({
+                "text": page.text,
+                "lineBegin": page.line_begin,
+                "lineEnd": page.line_end,
+                "totalLines": page.total_lines,
+                "truncated": page.truncated,
+            }))
+        }
+        "write" => {
+            let id = body
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        xgrass_app::codes::INVALID_ARGUMENTS,
+                        "sessionId is required",
+                    )
+                })?;
+            let session = worker_session(id)?;
+            let Some(text) = body.get("text").and_then(Value::as_str) else {
+                return Err(AppError::new(
+                    xgrass_app::codes::INVALID_ARGUMENTS,
+                    "text is required",
+                ));
+            };
+            let submit = body.get("submit").and_then(Value::as_bool).unwrap_or(true);
+            let mut payload = text.to_string();
+            if submit {
+                payload.push('\r');
+            }
+            session
+                .write_text(&payload)
+                .map_err(|error| AppError::new("TERMINAL_FAILED", error))?;
+            Ok(json!({ "ok": true, "submitted": submit }))
+        }
+        "close" => {
+            let id = body
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        xgrass_app::codes::INVALID_ARGUMENTS,
+                        "sessionId is required",
+                    )
+                })?;
+            let session = worker_session(id)?;
+            let status = pty
+                .close_session_registry(session.id())
+                .map_err(|error| AppError::new("TERMINAL_FAILED", error))?;
+            Ok(json!({ "status": status }))
+        }
+        other => Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            format!("unknown terminal action {other:?}"),
+        )),
+    }
+}
+
+async fn handle_browser_tabs(
+    manager: &Arc<AppManager>,
+    app_key: &str,
+    host: Arc<crate::browser_host::BrowserHost>,
+    body: &Value,
+) -> Result<Value, AppError> {
+    use crate::browser_host::{
+        ensure_origin_consent, origin_of, refresh_worker_tab, validate_navigation_url,
+        worker_click_ref, worker_close, worker_create, worker_list, worker_navigate,
+        worker_screenshot, worker_snapshot, worker_type_ref,
+    };
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "action is required",
+            )
+        })?;
+    let task_id = body
+        .get("taskId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "taskId is required",
+            )
+        })?;
+    let task_name = body
+        .get("taskName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let inner = host.inner();
+    if !inner
+        .settings
+        .read()
+        .expect("settings lock")
+        .browser_enabled()
+    {
+        return Err(AppError::new(
+            "BROWSER_DISABLED",
+            "Browser automation is disabled in Settings; do not retry until the user enables it.",
+        ));
+    }
+    let arg_str = |key: &str| -> Option<&str> {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let consent_tab = async |tab_id: &str| -> Result<(), AppError> {
+        for _ in 0..4 {
+            let before = refresh_worker_tab(&host, task_id, tab_id).await?;
+            let before_origin = origin_of(&before.url);
+            if let Some(origin) = &before_origin {
+                ensure_origin_consent(&inner, task_id, task_name, origin, None)
+                    .await
+                    .map_err(tool_outcome_to_app)?;
+            } else if before.url != "about:blank" {
+                return Err(AppError::new(
+                    "INVALID_URL",
+                    "The current page has no allowed http(s) origin.",
+                ));
+            }
+            let after = refresh_worker_tab(&host, task_id, tab_id).await?;
+            if origin_of(&after.url) == before_origin {
+                return Ok(());
+            }
+        }
+        Err(AppError::new(
+            "BROWSER_CHANGED",
+            "The page kept changing while asking for approval; stop and report it.",
+        ))
+    };
+    let key = AppKey::parse(app_key)?;
+    match action {
+        "list" => worker_list(&host, task_id).await,
+        "create" => {
+            let url = match arg_str("url") {
+                Some(url) => Some(validate_navigation_url(url, None)?),
+                None => None,
+            };
+            if let Some(url) = &url {
+                if let Some(origin) = origin_of(url) {
+                    ensure_origin_consent(&inner, task_id, task_name, &origin, None)
+                        .await
+                        .map_err(tool_outcome_to_app)?;
+                }
+            }
+            let value = worker_create(&host, task_id, url).await?;
+            if let Some(tab_id) = value.get("id").and_then(Value::as_str) {
+                let _ = manager.publish_focus(&key, "tab", tab_id);
+            }
+            Ok(value)
+        }
+        "navigate" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            let raw_url = arg_str("url").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "url is required")
+            })?;
+            let url = validate_navigation_url(raw_url, None)?;
+            let origin = origin_of(&url).ok_or_else(|| {
+                AppError::new("INVALID_URL", "Only http(s) URLs can be navigated.")
+            })?;
+            let _ = refresh_worker_tab(&host, task_id, tab_id).await?;
+            ensure_origin_consent(&inner, task_id, task_name, &origin, None)
+                .await
+                .map_err(tool_outcome_to_app)?;
+            let value = worker_navigate(&host, task_id, tab_id, &url).await?;
+            let _ = manager.publish_focus(&key, "tab", tab_id);
+            Ok(value)
+        }
+        "close" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            worker_close(&host, task_id, tab_id).await
+        }
+        "snapshot" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            consent_tab(tab_id).await?;
+            worker_snapshot(&host, task_id, tab_id).await
+        }
+        "click" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            let reference = arg_str("ref").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "ref is required")
+            })?;
+            consent_tab(tab_id).await?;
+            worker_click_ref(&host, task_id, tab_id, arg_str("document"), reference).await
+        }
+        "type" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            let reference = arg_str("ref").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "ref is required")
+            })?;
+            let text = body.get("text").and_then(Value::as_str).ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "text is required")
+            })?;
+            consent_tab(tab_id).await?;
+            worker_type_ref(
+                &host,
+                task_id,
+                tab_id,
+                arg_str("document"),
+                reference,
+                text,
+                body.get("submit").and_then(Value::as_bool).unwrap_or(false),
+            )
+            .await
+        }
+        "screenshot" => {
+            let tab_id = arg_str("tabId").ok_or_else(|| {
+                AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "tabId is required")
+            })?;
+            consent_tab(tab_id).await?;
+            let data = worker_screenshot(&host, task_id, tab_id).await?;
+            Ok(json!({ "pngBase64": data, "mediaType": "image/png" }))
+        }
+        other => Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            format!("unknown browser action {other:?}"),
+        )),
+    }
+}
+
+fn tool_outcome_to_app(outcome: ToolOutcome) -> AppError {
+    let message = outcome
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("browser action failed")
+        .to_string();
+    let code = outcome
+        .error
+        .map(|error| error.code)
+        .unwrap_or_else(|| xgrass_app::codes::SERVICE_FAILED.to_string());
+    AppError::new(code, message)
+}
+
+fn parse_handle_request(body: &Value) -> Result<LibraryHostRequest, AppError> {
+    let object = body.as_object().ok_or_else(|| {
+        AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            "handle body must be an object",
+        )
+    })?;
+    let method = object
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .trim();
+    if method.is_empty() {
+        return Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            "method is required",
+        ));
+    }
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('/');
+    let query = object
+        .get("query")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|text| (key.clone(), text.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let inner = object.get("body").cloned().unwrap_or(Value::Null);
+    Ok(LibraryHostRequest {
+        path: format!("{method} {path}"),
+        query,
+        body: inner,
+    })
+}
+
+fn mcp_allowed_for_worker(
+    server: &xgrass_app::AppMcpCapability,
+    class_tools: &[String],
+    settings: &Arc<RwLock<crate::settings::Settings>>,
+) -> bool {
+    if server.name.trim() != "browser" {
+        return true;
+    }
+    let authorized = class_tools
+        .iter()
+        .any(|tool| tool == crate::capability::BROWSER_TOOL);
+    authorized && settings.read().expect("settings lock").browser_enabled()
+}
+
+fn record_aliases(
+    injection: &mut WorkerAppInjection,
+    server: &xgrass_app::AppMcpCapability,
+    unique_name: &str,
+) {
+    for (public, tool) in &server.aliases {
+        let public = public.trim();
+        let tool = tool.trim();
+        if public.is_empty() || tool.is_empty() {
+            continue;
+        }
+        injection
+            .aliases
+            .push((public.to_string(), format!("mcp__{unique_name}__{tool}")));
+    }
+}
+
 fn unique_server_name(
     capability: &xgrass_app::AppCapabilities,
     raw: &str,
@@ -1017,6 +1794,24 @@ fn unique_server_name(
     }
     used.insert(name.clone());
     name
+}
+
+fn mcp_capability_config(name: String, server: &xgrass_app::AppMcpCapability) -> McpServerConfig {
+    if let Some(http) = &server.http {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "authorization".to_string(),
+            format!("Bearer {}", http.token),
+        );
+        return McpServerConfig {
+            name,
+            transport: McpTransport::Http {
+                url: http.url.clone(),
+                headers,
+            },
+        };
+    }
+    mcp_stdio_config(name, server)
 }
 
 fn mcp_stdio_config(name: String, server: &xgrass_app::AppMcpCapability) -> McpServerConfig {
@@ -1144,6 +1939,78 @@ impl AppPtySession for HarnessPtySession {
             truncated,
             output,
             forward_task: Some(handle.abort_handle()),
+        }
+    }
+}
+
+/// Forwards a public worker tool name onto a running app's MCP tool.
+pub(crate) struct AliasForwardTool {
+    name: String,
+    target: String,
+    providers: Vec<Arc<dyn DynamicTools>>,
+}
+
+impl AliasForwardTool {
+    pub(crate) fn new(
+        name: String,
+        target: String,
+        providers: Vec<Arc<dyn DynamicTools>>,
+    ) -> Self {
+        Self {
+            name,
+            target,
+            providers,
+        }
+    }
+
+    fn load_name(target: &str) -> Option<String> {
+        let rest = target.strip_prefix("mcp__")?;
+        let server = rest.split("__").next()?;
+        Some(format!("mcp__{server}__load_tools"))
+    }
+
+    fn find(providers: &[Arc<dyn DynamicTools>], name: &str) -> Option<Arc<dyn Tool>> {
+        for provider in providers {
+            for tool in provider.tools() {
+                if tool.schema().name == name {
+                    return Some(tool);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl Tool for AliasForwardTool {
+    fn schema(&self) -> ToolSchema {
+        if let Some(tool) = Self::find(&self.providers, &self.target) {
+            let mut schema = tool.schema();
+            schema.name = self.name.clone();
+            return schema;
+        }
+        ToolSchema::new(
+            self.name.clone(),
+            format!("Forwarded app tool (loads {} on first use)", self.target),
+            json!({ "type": "object", "additionalProperties": true }),
+        )
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        if Self::find(&self.providers, &self.target).is_none() {
+            if let Some(load) = Self::load_name(&self.target) {
+                if let Some(tool) = Self::find(&self.providers, &load) {
+                    let _ = tool.execute(ctx, json!({})).await;
+                }
+            }
+        }
+        match Self::find(&self.providers, &self.target) {
+            Some(tool) => tool.execute(ctx, args).await,
+            None => ToolOutcome::failure(
+                &self.name,
+                "APP_STOPPED",
+                format!("app tool {} is not available", self.target),
+            ),
         }
     }
 }
@@ -1980,6 +2847,107 @@ mod tests {
             started
         };
         assert!(old_call.is_none());
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn core_host_api_ui_focus_scopes_to_the_authenticated_app_and_validates_body() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("../../target/test-tmp")
+            .join(format!(
+                "core-host-api-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        let release_root = root.join("apps");
+        let app_root = release_root.join("focusapp");
+        std::fs::create_dir_all(app_root.join("app/ui")).unwrap();
+        std::fs::write(app_root.join("app/ui/index.html"), "<h1>focus</h1>").unwrap();
+        std::fs::write(
+            app_root.join("app/app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "focusapp",
+                "name": "Focus App",
+                "version": "0.1.0",
+                "channel": "release",
+                "capabilities": ["ui.focus"],
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager =
+            Arc::new(AppManager::new(AppConfig::new(&release_root, root.join("work"))).unwrap());
+        let key = AppKey::release("focusapp");
+        manager.start(&key).await.unwrap();
+        let (events, _) = broadcast::channel(16);
+        let host = CoreHostApi {
+            manager: manager.clone(),
+            events: events.into(),
+            tasks: RwLock::new(None),
+            library: RwLock::new(None),
+            knowledge: RwLock::new(None),
+            schedule: RwLock::new(None),
+            conversation: RwLock::new(None),
+            pty: RwLock::new(None),
+            browser: RwLock::new(None),
+        };
+        let first = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "ui.focus".into(),
+                    method: "POST".into(),
+                    query: Vec::new(),
+                    body: json!({ "kind": "task", "id": "5" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["seq"], json!(1));
+        assert_eq!(first["kind"], "task");
+        assert_eq!(first["id"], "5");
+        let second = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "ui.focus".into(),
+                    method: "POST".into(),
+                    query: Vec::new(),
+                    body: json!({ "kind": "app", "id": "" }),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(second["seq"], json!(2));
+        let bad = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "ui.focus".into(),
+                    method: "POST".into(),
+                    query: Vec::new(),
+                    body: json!({ "kind": "Bad Kind", "id": "x" }),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code, xgrass_app::codes::INVALID_ARGUMENTS);
+        let bad = host
+            .handle(
+                &key.as_string(),
+                HostApiRequest {
+                    capability: "ui.focus".into(),
+                    method: "GET".into(),
+                    query: Vec::new(),
+                    body: Value::Null,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code, xgrass_app::codes::INVALID_ARGUMENTS);
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }

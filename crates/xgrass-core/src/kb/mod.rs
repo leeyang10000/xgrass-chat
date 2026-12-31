@@ -217,10 +217,97 @@ pub struct KbShared {
     lexicon: Arc<Lexicon>,
 }
 
+/// Copy a legacy `$XGRASS_HOME/kb` tree into the Knowledge app data directory.
+/// Idempotent: a `.migrated` marker skips work; existing destination data is
+/// never overwritten. Failures leave the source tree untouched.
+pub fn migrate_legacy_kb_dir(src: &Path, dest: &Path) -> Result<(), KbError> {
+    let marker = dest.join(".migrated");
+    if marker.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dest.join("docs")).map_err(|error| {
+        KbError::new(
+            "KB_INIT_FAILED",
+            format!("cannot create {}: {error}", dest.display()),
+        )
+    })?;
+    if src.exists() && src != dest && !dest.join("manifest.json").exists() {
+        copy_kb_tree(src, dest)?;
+    }
+    std::fs::write(&marker, b"1").map_err(|error| {
+        KbError::new(
+            "KB_INIT_FAILED",
+            format!("cannot write {}: {error}", marker.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn copy_kb_tree(src: &Path, dest: &Path) -> Result<(), KbError> {
+    let entries = std::fs::read_dir(src).map_err(|error| {
+        KbError::new(
+            "KB_INIT_FAILED",
+            format!("cannot read {}: {error}", src.display()),
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            KbError::new(
+                "KB_INIT_FAILED",
+                format!("cannot read {}: {error}", src.display()),
+            )
+        })?;
+        let name = entry.file_name();
+        if name == ".migrated" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(&name);
+        let file_type = entry.file_type().map_err(|error| {
+            KbError::new(
+                "KB_INIT_FAILED",
+                format!("cannot stat {}: {error}", from.display()),
+            )
+        })?;
+        if file_type.is_dir() {
+            std::fs::create_dir_all(&to).map_err(|error| {
+                KbError::new(
+                    "KB_INIT_FAILED",
+                    format!("cannot create {}: {error}", to.display()),
+                )
+            })?;
+            copy_kb_tree(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|error| {
+                KbError::new(
+                    "KB_INIT_FAILED",
+                    format!("cannot copy {} -> {}: {error}", from.display(), to.display()),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 impl KbShared {
     /// Open (or initialize) the library under `data_dir/kb`.
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, KbError> {
-        let root = data_dir.join("kb");
+        Self::open_root(&data_dir.join("kb"))
+    }
+
+    /// Open the Knowledge app-owned tree, copying `$XGRASS_HOME/kb` once.
+    pub fn open_with_app_migration(data_dir: &Path) -> Result<Arc<Self>, KbError> {
+        let dest = data_dir
+            .join("apps")
+            .join("knowledge")
+            .join("data")
+            .join("kb");
+        migrate_legacy_kb_dir(&data_dir.join("kb"), &dest)?;
+        Self::open_root(&dest)
+    }
+
+    fn open_root(root: &Path) -> Result<Arc<Self>, KbError> {
+        let root = root.to_path_buf();
         std::fs::create_dir_all(root.join("docs")).map_err(|error| {
             KbError::new(
                 "KB_INIT_FAILED",
@@ -4659,6 +4746,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(late.code, "NOT_FOUND");
         assert!(kb.document_by_id(&id).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migrate_legacy_kb_dir_copies_once_and_never_overwrites() {
+        let root = temp_dir();
+        let src = root.join("kb");
+        let dest = root.join("apps/knowledge/data/kb");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::write(src.join("manifest.json"), "{\"documents\":[]}").unwrap();
+        crate::kb::migrate_legacy_kb_dir(&src, &dest).unwrap();
+        assert!(dest.join(".migrated").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("manifest.json")).unwrap(),
+            "{\"documents\":[]}"
+        );
+        std::fs::write(src.join("manifest.json"), "{\"documents\":[1]}").unwrap();
+        crate::kb::migrate_legacy_kb_dir(&src, &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("manifest.json")).unwrap(),
+            "{\"documents\":[]}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

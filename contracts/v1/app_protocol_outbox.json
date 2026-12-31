@@ -1,0 +1,14 @@
+{
+  "events": [
+    {
+      "seq": 1,
+      "type": "archive.requested",
+      "payload": { "doc": "a" },
+      "createdAt": 1798704000000
+    }
+  ],
+  "cursor": 1,
+  "acked": 0,
+  "ackRequest": { "cursor": 1 },
+  "ackResult": { "cursor": 1 }
+}

@@ -196,10 +196,11 @@ impl KnowledgeHost {
                 run_blocking(move || kb.search(body).map_err(kb_to_app)).await
             }
             ("POST", ["documents", "from-artifact"]) => self.import_artifact(request.body).await,
+            ("POST", ["documents", "index"]) => self.index_workspace_file(request.body).await,
             ("GET", ["documents", id]) => {
                 let kb = self.kb()?;
                 let id = id.to_string();
-                run_blocking(move || kb.document_by_id(&id).map_err(kb_to_app)).await
+                run_blocking(move || document_detail(&kb, &id)).await
             }
             ("PATCH", ["documents", id]) => {
                 let kb = self.kb()?;
@@ -250,19 +251,42 @@ impl KnowledgeHost {
                 let kb = self.kb()?;
                 let id = id.to_string();
                 let part = parse_u64(query("part"), 1)?;
-                run_blocking(move || kb.document_structure_by_id(&id, part).map_err(kb_to_app))
-                    .await
+                run_blocking(move || {
+                    let key = resolve_document_id(&kb, &id)?;
+                    kb.document_structure_by_id(&key, part).map_err(kb_to_app)
+                })
+                .await
             }
             ("GET", ["documents", id, "pages"]) => {
                 let kb = self.kb()?;
                 let id = id.to_string();
                 let pages = query("pages").unwrap_or("1").to_string();
-                run_blocking(move || kb.page_content_by_id(&id, &pages).map_err(kb_to_app)).await
+                run_blocking(move || {
+                    let key = resolve_document_id(&kb, &id)?;
+                    kb.page_content_by_id(&key, &pages).map_err(kb_to_app)
+                })
+                .await
             }
             ("DELETE", ["documents", id]) => {
                 let kb = self.kb()?;
                 let id = id.to_string();
-                run_blocking(move || kb.delete_document_by_id(&id).map_err(kb_to_app)).await
+                let collection = query("collectionId")
+                    .or_else(|| query("collection_id"))
+                    .map(str::to_string);
+                run_blocking(move || {
+                    if let Ok(name) = kb.get_document(&id) {
+                        let names = vec![name
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id.as_str())
+                            .to_string()];
+                        return kb
+                            .remove_documents_in(&names, collection.as_deref())
+                            .map_err(kb_to_app);
+                    }
+                    kb.delete_document_by_id(&id).map_err(kb_to_app)
+                })
+                .await
             }
             // ---------------------------------------------------------- uploads
             ("POST", ["uploads"]) => {
@@ -515,6 +539,94 @@ impl KnowledgeHost {
             let _ = root;
         }
         result
+    }
+
+    async fn index_workspace_file(&self, body: Value) -> Result<Value, AppError> {
+        let kb = self.kb()?;
+        let workdir = self.workdir();
+        let object = body.as_object().ok_or_else(|| {
+            AppError::new(xgrass_app::codes::VALIDATION, "body must be an object")
+        })?;
+        let relative = object
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| AppError::new(xgrass_app::codes::VALIDATION, "path is required"))?;
+        let absolute = resolve_workspace_path(&workdir, relative)?;
+        let requested_name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let collection_id = object
+            .get("collectionId")
+            .or_else(|| object.get("collection_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let metadata = object.get("metadata").cloned().unwrap_or_else(|| json!({}));
+        kb_index_file(
+            kb,
+            IndexFileRequest {
+                absolute_path: absolute,
+                requested_name,
+                metadata,
+                cancel: None,
+                existing_id: None,
+                source_path: Some(relative.replace('\\', "/")),
+                collection_id,
+                managed_path: None,
+                source_artifact_id: None,
+            },
+        )
+        .await
+    }
+}
+
+fn resolve_workspace_path(workdir: &Path, relative: &str) -> Result<PathBuf, AppError> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() || relative.contains('\0') {
+        return Err(AppError::new(
+            xgrass_app::codes::PATH_ESCAPE,
+            "path must be a workspace-relative file",
+        ));
+    }
+    let joined = workdir.join(candidate);
+    let work = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
+    let absolute = joined.canonicalize().map_err(|error| {
+        AppError::new(
+            xgrass_app::codes::NOT_FOUND,
+            format!("cannot read {relative}: {error}"),
+        )
+    })?;
+    if !absolute.starts_with(&work) {
+        return Err(AppError::new(
+            xgrass_app::codes::PATH_ESCAPE,
+            "path must stay inside the workspace",
+        ));
+    }
+    Ok(absolute)
+}
+
+fn resolve_document_id(kb: &KbService, key: &str) -> Result<String, AppError> {
+    if kb.document_by_id(key).is_ok() {
+        return Ok(key.to_string());
+    }
+    let document = kb.get_document(key).map_err(kb_to_app)?;
+    document
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| AppError::new(xgrass_app::codes::NOT_FOUND, "document not found"))
+}
+
+fn document_detail(kb: &KbService, key: &str) -> Result<Value, AppError> {
+    match kb.document_by_id(key) {
+        Ok(value) => Ok(value),
+        Err(_) => kb.get_document(key).map_err(kb_to_app),
     }
 }
 

@@ -1,7 +1,7 @@
 {
   "id": "schedule",
   "name": "Schedules",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "description": "Built-in reminder manager: search and filter automations, edit RRULE timing, pause, run now, and inspect delivery records.",
   "i18n": {
     "zh": {
@@ -14,10 +14,55 @@
   "logo": "assets/logo.png",
   "category": "system",
   "multiInstance": false,
-  "ui": { "type": "static", "entry": "ui/index.html" },
-  "host": { "schedule": true },
-  "mcp": [{ "name": "schedule", "command": "host", "args": [] }],
-  "skills": ["skills/schedule/SKILL.md"],
+  "ui": {
+    "type": "static",
+    "entry": "ui/index.html"
+  },
+  "host": {
+    "schedule": true
+  },
+  "mcp": [
+    {
+      "name": "schedule",
+      "service": "mcp",
+      "path": "/mcp",
+      "aliases": {
+        "schedule_create": "create",
+        "schedule_list": "list",
+        "schedule_view": "view",
+        "schedule_edit": "edit"
+      }
+    }
+  ],
+  "skills": [
+    "skills/schedule/SKILL.md"
+  ],
   "xgrassChatVersionRequirement": ">=0.1.0",
-  "platforms": ["windows", "macos", "linux"]
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "ui.show",
+    "ui.focus",
+    "schedules.handle",
+    "schedules.events",
+    "conversation.deliver",
+    "conversation.draft"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
+  ]
 }

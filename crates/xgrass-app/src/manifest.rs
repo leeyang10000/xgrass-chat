@@ -115,6 +115,14 @@ pub struct WaitForSpec {
     pub timeout_ms: u64,
 }
 
+/// Highest app protocol version understood by this host. Manifests that omit
+/// `protocolVersion` are treated as version 1 (the original protocol).
+pub const SUPPORTED_PROTOCOL_VERSION: u32 = 1;
+
+fn default_protocol_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceSpec {
@@ -125,6 +133,9 @@ pub struct ServiceSpec {
     pub script: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Fixed port for legacy manifests. When omitted the runtime allocates a
+    /// fresh loopback port for every run generation and exposes it to the
+    /// process through `XGRASS_SERVICE_PORT` / `PORT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,15 +148,37 @@ pub struct ServiceSpec {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpSpec {
     pub name: String,
+    /// stdio command. Empty for co-process HTTP MCP servers that are served by
+    /// a declared app service (`service` + `path`).
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Whether the app runtime owns this stdio server. Version 1 only supports
+    /// HTTP MCP: id of the declared service that hosts the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// HTTP MCP: absolute path on the service (for example `/mcp`). Never
+    /// exposed through the UI `/service` proxy or the relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Whether the app runtime owns this server. Version 1 only supports
     /// runtime-managed servers, so `false` is rejected explicitly.
     #[serde(default = "default_true")]
     pub managed: bool,
+    /// Public worker tool names mapped onto this server's MCP tools. Keys are
+    /// the unprefixed names workers already know (`browse_documents`); values
+    /// are the MCP tool names on this server (`browse_documents` or `focus`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
+}
+
+impl McpSpec {
+    /// True when this manifest entry declares an in-service HTTP MCP endpoint.
+    pub fn is_http_mcp(&self) -> bool {
+        self.service.is_some() || self.path.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +243,11 @@ pub struct AppI18nText {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppManifest {
     pub id: String,
+    /// Version of the app/host protocol this package speaks. Defaults to 1
+    /// for packages created before the field existed. Unknown required
+    /// versions are rejected at parse/validate time.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     pub name: String,
     pub version: String,
     #[serde(default)]
@@ -237,6 +275,17 @@ pub struct AppManifest {
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
     pub host: HostSpec,
+    /// When true the catalog starts this installed app with the other
+    /// autostarted packages after host bridges are attached. Ordinary apps
+    /// default to false. A manually stopped app is never restarted by chat,
+    /// settings rebuilds or outbox events.
+    #[serde(default)]
+    pub autostart: bool,
+    /// Versioned outbound Host API capabilities this app requests (for example
+    /// `messages.deliver`, `events.poll`, `identity.read`). Grants are still
+    /// authorized at runtime per subject/task/settings policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     #[serde(default)]
     pub mcp: Vec<McpSpec>,
     #[serde(default)]
@@ -325,6 +374,16 @@ pub fn read_manifest_file(
 /// filesystem containment is verified by catalog/package/runtime.
 pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<(), AppError> {
     validate_id(&manifest.id)?;
+    if manifest.protocol_version == 0 || manifest.protocol_version > SUPPORTED_PROTOCOL_VERSION {
+        return Err(AppError::new(
+            codes::UNSUPPORTED,
+            format!(
+                "app {} requires protocolVersion {}, but this host supports up to {}",
+                manifest.id, manifest.protocol_version, SUPPORTED_PROTOCOL_VERSION
+            ),
+        ));
+    }
+    validate_capabilities(&manifest.capabilities)?;
     if manifest.name.trim().is_empty() {
         return Err(AppError::invalid_manifest(
             "manifest name must not be empty",
@@ -446,12 +505,8 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
                     service.id
                 )));
             }
-            if service.port.is_none() {
-                return Err(AppError::invalid_manifest(format!(
-                    "service {:?} needs a port for waitFor",
-                    service.id
-                )));
-            }
+            // A service without a fixed port receives a runtime-allocated
+            // loopback port; waitFor probes that allocated port.
             if wait.kind == WaitForKind::Http {
                 if let Some(path) = wait.path.as_deref() {
                     if !path.starts_with('/') {
@@ -492,15 +547,54 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
                 server.name
             )));
         }
-        if server.command.trim().is_empty() {
+        if !server.managed {
             return Err(AppError::invalid_manifest(format!(
-                "mcp server {:?} is missing command",
+                "mcp server {:?} sets managed=false; only runtime-managed MCP servers are supported",
                 server.name
             )));
         }
-        if !server.managed {
+        for (public, tool) in &server.aliases {
+            if public.trim().is_empty() || tool.trim().is_empty() {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} has an empty alias mapping",
+                    server.name
+                )));
+            }
+            if public.len() > 64 || tool.len() > 64 {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} alias names must be at most 64 characters",
+                    server.name
+                )));
+            }
+        }
+        if server.is_http_mcp() {
+            let (Some(service_id), Some(path)) = (&server.service, &server.path) else {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} must declare both service and path for HTTP MCP",
+                    server.name
+                )));
+            };
+            if !service_ids.contains(service_id) {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} references unknown service {service_id:?}",
+                    server.name
+                )));
+            }
+            if !server.command.trim().is_empty()
+                || !server.args.is_empty()
+                || !server.env.is_empty()
+            {
+                return Err(AppError::invalid_manifest(format!(
+                    "mcp server {:?} is HTTP MCP (service/path) and must not declare command, args or env",
+                    server.name
+                )));
+            }
+            validate_mcp_http_path(server, path)?;
+            continue;
+        }
+        if server.command.trim().is_empty() {
             return Err(AppError::invalid_manifest(format!(
-                "mcp server {:?} sets managed=false; only runtime-managed stdio MCP servers are supported",
+                "mcp server {:?} is missing command (or declare service + path for HTTP MCP)",
                 server.name
             )));
         }
@@ -629,6 +723,79 @@ fn validate_service_id(id: &str) -> Result<(), AppError> {
         return Err(AppError::invalid_manifest(format!(
             "invalid service id {id:?}: use letters, digits, '_' or '-'"
         )));
+    }
+    Ok(())
+}
+
+fn validate_capabilities(capabilities: &[String]) -> Result<(), AppError> {
+    let mut seen = BTreeSet::new();
+    for capability in capabilities {
+        let trimmed = capability.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed == capability
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+            && trimmed.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+        if !valid {
+            return Err(AppError::invalid_manifest(format!(
+                "invalid host capability {capability:?}: use lowercase letters, digits, '.', '_' or '-'"
+            )));
+        }
+        if !seen.insert(trimmed) {
+            return Err(AppError::invalid_manifest(format!(
+                "duplicate host capability {capability:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the path of an in-service HTTP MCP endpoint. It must stay an
+/// explicit single absolute path owned by the app; paths that overlap the
+/// public UI service proxy or host namespaces are rejected.
+fn validate_mcp_http_path(server: &McpSpec, path: &str) -> Result<(), AppError> {
+    let invalid = |reason: &str| {
+        AppError::invalid_manifest(format!(
+            "mcp server {:?} path {path:?} {reason}",
+            server.name
+        ))
+    };
+    if !path.starts_with('/') {
+        return Err(invalid("must start with '/'"));
+    }
+    if path.len() > 128 {
+        return Err(invalid("must be at most 128 bytes"));
+    }
+    if path.contains("://")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+        || path.contains('%')
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid("must be a plain absolute path without query/fragment/escapes"));
+    }
+    if path == "/" || path.ends_with('/') {
+        return Err(invalid("must name a concrete endpoint path"));
+    }
+    let segments: Vec<&str> = path[1..].split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Err(invalid("contains an invalid path segment"));
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("/service")
+        || lower.starts_with("/apps")
+        || lower.starts_with("/api")
+        || lower.starts_with("/internal")
+    {
+        return Err(invalid(
+            "uses a reserved host prefix; choose an app-private path such as /mcp",
+        ));
     }
     Ok(())
 }
@@ -1438,6 +1605,50 @@ mod tests {
         value["logo"] = json!("assets/logo.png");
         let parsed = parse_manifest_str(&value.to_string(), Some(AppChannel::Dev)).unwrap();
         assert_eq!(parsed.manifest.icon.as_deref(), Some("👋"));
+    }
+
+    #[test]
+    fn protocol_version_dynamic_ports_and_http_mcp_validation() {
+        let parsed = parse_manifest_str(&base().to_string(), Some(AppChannel::Dev)).unwrap();
+        assert_eq!(parsed.manifest.protocol_version, 1);
+        let mut future = base();
+        future["protocolVersion"] = json!(2);
+        let error = parse_manifest_str(&future.to_string(), None).unwrap_err();
+        assert_eq!(error.code, codes::UNSUPPORTED);
+
+        // Services without a fixed port may use waitFor and HTTP MCP.
+        let mut value = base();
+        value["protocolVersion"] = json!(1);
+        value["capabilities"] = json!(["identity.read", "events.poll"]);
+        value["services"] = json!([{
+            "id": "main",
+            "runtime": "node",
+            "script": "server.js",
+            "waitFor": { "type": "http", "path": "/health", "timeoutMs": 5000 }
+        }]);
+        value["mcp"] = json!([{ "name": "tools", "service": "main", "path": "/mcp" }]);
+        let parsed = parse_manifest_str(&value.to_string(), None).unwrap();
+        assert_eq!(parsed.manifest.mcp[0].service.as_deref(), Some("main"));
+        assert!(parsed.manifest.mcp[0].is_http_mcp());
+
+        // Both service and path are required, and command/args/env conflict.
+        let mut bad = value.clone();
+        bad["mcp"] = json!([{ "name": "tools", "service": "main" }]);
+        assert!(parse_manifest_str(&bad.to_string(), None).is_err());
+        let mut bad = value.clone();
+        bad["mcp"] = json!([{ "name": "tools", "service": "main", "path": "/mcp", "command": "node" }]);
+        assert!(parse_manifest_str(&bad.to_string(), None).is_err());
+        let mut bad = value.clone();
+        bad["mcp"] = json!([{ "name": "tools", "service": "missing", "path": "/mcp" }]);
+        assert!(parse_manifest_str(&bad.to_string(), None).is_err());
+        for path in ["mcp", "/mcp?x=1", "/../mcp", "/service/x", "/apps/x", "/internal/x"] {
+            let mut bad = value.clone();
+            bad["mcp"] = json!([{ "name": "tools", "service": "main", "path": path }]);
+            assert!(parse_manifest_str(&bad.to_string(), None).is_err(), "{path}");
+        }
+        let mut bad = value.clone();
+        bad["capabilities"] = json!(["Bad Cap"]);
+        assert!(parse_manifest_str(&bad.to_string(), None).is_err());
     }
 
     #[test]

@@ -1,0 +1,17 @@
+{
+  "envelope": {
+    "error": {
+      "code": "unauthorized",
+      "message": "invalid or expired MCP bearer token"
+    }
+  },
+  "codes": [
+    { "code": "unsupported", "status": 400 },
+    { "code": "invalid_manifest", "status": 400 },
+    { "code": "unauthorized", "status": 401 },
+    { "code": "not_found", "status": 404 },
+    { "code": "app_stopped", "status": 409 },
+    { "code": "service_failed", "status": 500 },
+    { "code": "payload_too_large", "status": 413 }
+  ]
+}

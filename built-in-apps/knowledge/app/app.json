@@ -1,7 +1,7 @@
 {
   "id": "knowledge",
   "name": "Knowledge",
-  "version": "0.4.6",
+  "version": "0.4.9",
   "description": "Built-in personal knowledge base workbench: a collection tree, a document list with bulk actions, a page reader with highlighted search hits, global search, drag-and-drop uploads and import from task deliverables.",
   "i18n": {
     "zh": {
@@ -24,8 +24,19 @@
   "mcp": [
     {
       "name": "knowledge",
-      "command": "host",
-      "args": []
+      "service": "mcp",
+      "path": "/mcp",
+      "aliases": {
+        "browse_documents": "browse_documents",
+        "search_documents": "search_documents",
+        "get_metadata_schema": "get_metadata_schema",
+        "set_metadata_schema": "set_metadata_schema",
+        "get_document": "get_document",
+        "get_document_structure": "get_document_structure",
+        "get_page_content": "get_page_content",
+        "index_document": "index_document",
+        "remove_document": "remove_document"
+      }
     }
   ],
   "skills": [
@@ -36,5 +47,23 @@
     "windows",
     "macos",
     "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "ui.focus",
+    "documents.handle"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "id": "terminal",
   "name": "Terminal",
-  "version": "0.6.8",
+  "version": "0.6.10",
   "description": "Built-in terminal with a session sidebar: My terminals are private, Agent sessions are shared with workers, and a worker activity timeline records their create/write/read/close operations. Workers use the app-terminal-pty MCP tools for their own sessions.",
   "i18n": {
     "zh": {
@@ -24,8 +24,8 @@
   "mcp": [
     {
       "name": "pty",
-      "command": "host",
-      "args": []
+      "service": "mcp",
+      "path": "/mcp"
     }
   ],
   "skills": [
@@ -36,5 +36,22 @@
     "windows",
     "macos",
     "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "pty.session"
+  ],
+  "services": [
+    {
+      "id": "mcp",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
   ]
 }

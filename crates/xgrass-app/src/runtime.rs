@@ -38,6 +38,10 @@ pub(crate) struct ServiceProcess {
 
 pub(crate) struct RunningApp {
     pub processes: Vec<ServiceProcess>,
+    /// Resolved loopback port for every service in this run generation.
+    pub service_ports: BTreeMap<String, u16>,
+    /// Run generation these processes and credentials belong to.
+    pub generation: u64,
 }
 
 impl std::fmt::Debug for RunningApp {
@@ -51,6 +55,8 @@ impl std::fmt::Debug for RunningApp {
                     .map(|process| process.id.as_str())
                     .collect::<Vec<_>>(),
             )
+            .field("ports", &self.service_ports)
+            .field("generation", &self.generation)
             .finish()
     }
 }
@@ -67,6 +73,23 @@ impl AppManager {
     pub async fn stop(&self, key: &AppKey) -> Result<AppSummary, AppError> {
         let _guard = crate::catalog::lock_app_lifecycle(&self.inner, key).await;
         stop_locked(&self.inner, key).await
+    }
+}
+
+impl AppManager {
+    /// Run generation currently active for one app, if it is running.
+    pub fn run_generation(&self, key: &AppKey) -> Option<u64> {
+        self.inner.current_generation(key)
+    }
+
+    /// Resolved loopback port for one service of a running app.
+    pub fn service_port(&self, key: &AppKey, service_id: &str) -> Option<u16> {
+        self.inner
+            .running
+            .lock()
+            .expect("running lock")
+            .get(key)
+            .and_then(|running| running.service_ports.get(service_id).copied())
     }
 }
 
@@ -102,18 +125,39 @@ pub(crate) async fn start_locked(
             "app manager is shutting down",
         ));
     }
+    // A new run always starts with a fresh generation and no old grants.
+    inner.revoke_mcp_tokens(key);
+    inner
+        .service_generations
+        .lock()
+        .expect("generation lock")
+        .remove(key);
     // Clear a previous failure while this attempt is in flight.
     inner.errors.lock().expect("errors lock").remove(key);
-    if let Err(error) = start_inner(inner, &app).await {
-        let message = error.message.clone();
-        inner
-            .errors
-            .lock()
-            .expect("errors lock")
-            .insert(key.clone(), message);
-        emit_state(inner, &app, AppStatus::Error, Some(error.message.clone()));
-        return Err(error);
-    }
+    let generation = inner.next_generation();
+    let running = match start_inner(inner, &app, generation).await {
+        Ok(running) => running,
+        Err(error) => {
+            let message = error.message.clone();
+            inner
+                .errors
+                .lock()
+                .expect("errors lock")
+                .insert(key.clone(), message);
+            emit_state(inner, &app, AppStatus::Error, Some(error.message.clone()));
+            return Err(error);
+        }
+    };
+    inner
+        .service_generations
+        .lock()
+        .expect("generation lock")
+        .insert(key.clone(), generation);
+    inner
+        .running
+        .lock()
+        .expect("running lock")
+        .insert(key.clone(), running);
     inner.errors.lock().expect("errors lock").remove(key);
     crate::activity::begin_run(inner, key);
     crate::catalog::issue_pty_access(inner, key);
@@ -216,7 +260,11 @@ fn ensure_trusted_host_app(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Res
     Ok(())
 }
 
-async fn start_inner(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<(), AppError> {
+async fn start_inner(
+    inner: &Arc<ManagerInner>,
+    app: &InstalledApp,
+    generation: u64,
+) -> Result<RunningApp, AppError> {
     // Data directory must stay inside the app root and not be a symlink escape.
     ensure_data_dir(app)?;
     let gateway_port = *inner.gateway_port.read().expect("gateway port lock");
@@ -240,6 +288,8 @@ async fn start_inner(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<()
     let order = manifest::service_order(&app.manifest.services)?;
     let mut running = RunningApp {
         processes: Vec::new(),
+        service_ports: BTreeMap::new(),
+        generation,
     };
     for index in order {
         let service = &app.manifest.services[index];
@@ -248,12 +298,7 @@ async fn start_inner(inner: &Arc<ManagerInner>, app: &InstalledApp) -> Result<()
             return Err(error);
         }
     }
-    inner
-        .running
-        .lock()
-        .expect("running lock")
-        .insert(app.key.clone(), running);
-    Ok(())
+    Ok(running)
 }
 
 fn ensure_data_dir(app: &InstalledApp) -> Result<(), AppError> {
@@ -329,6 +374,26 @@ fn check_port_available(port: u16, service_id: &str) -> Result<(), AppError> {
     }
 }
 
+fn allocate_loopback_port(service_id: &str) -> Result<u16, AppError> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
+        AppError::new(
+            codes::PORT_CONFLICT,
+            format!("service {service_id:?} cannot allocate a loopback port: {error}"),
+        )
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| {
+            AppError::new(
+                codes::PORT_CONFLICT,
+                format!("service {service_id:?} loopback address: {error}"),
+            )
+        })?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
 async fn spawn_and_wait(
     inner: &Arc<ManagerInner>,
     app: &InstalledApp,
@@ -336,12 +401,17 @@ async fn spawn_and_wait(
     gateway_port: Option<u16>,
     running: &mut RunningApp,
 ) -> Result<(), AppError> {
-    let process = spawn_service(inner, app, service, gateway_port)?;
+    let port = match service.port {
+        Some(port) => port,
+        None => allocate_loopback_port(&service.id)?,
+    };
+    let process = spawn_service(inner, app, service, port, gateway_port)?;
     let log_path = process.log_path.clone();
     running.processes.push(process);
+    running.service_ports.insert(service.id.clone(), port);
     let wait = service.wait_for.clone();
     if let Some(wait) = wait {
-        wait_ready(app, service, &wait, &log_path, running).await?;
+        wait_ready(app, service, port, &wait, &log_path, running).await?;
     }
     Ok(())
 }
@@ -349,18 +419,13 @@ async fn spawn_and_wait(
 async fn wait_ready(
     app: &InstalledApp,
     service: &ServiceSpec,
+    port: u16,
     wait: &WaitForSpec,
     log_path: &Path,
     running: &mut RunningApp,
 ) -> Result<(), AppError> {
     let Some(process) = running.processes.last_mut() else {
         return Ok(());
-    };
-    let Some(port) = service.port else {
-        return Err(AppError::new(
-            codes::SERVICE_FAILED,
-            format!("service {:?} declares waitFor without a port", service.id),
-        ));
     };
     let deadline = Instant::now() + Duration::from_millis(wait.timeout_ms);
     loop {
@@ -450,6 +515,7 @@ fn spawn_service(
     inner: &Arc<ManagerInner>,
     app: &InstalledApp,
     service: &ServiceSpec,
+    port: u16,
     gateway_port: Option<u16>,
 ) -> Result<ServiceProcess, AppError> {
     let log_path = app
@@ -457,7 +523,7 @@ fn spawn_service(
         .join("logs")
         .join(format!("{}.log", service.id));
     let (candidates, args) = service_command(inner, app, service)?;
-    let env = app.process_env(gateway_port);
+    let env = app.process_env_for_service(gateway_port, &service.id, port);
     let mut last_error = None;
     for program in candidates {
         match spawn_wrapped(&program, &args, app, &env, &log_path) {
@@ -642,6 +708,12 @@ pub(crate) async fn stop_locked(
         apps.get(key).cloned()
     };
     let running = inner.running.lock().expect("running lock").remove(key);
+    inner.revoke_mcp_tokens(key);
+    inner
+        .service_generations
+        .lock()
+        .expect("generation lock")
+        .remove(key);
     if let Some(mut running) = running {
         while let Some(mut process) = running.processes.pop() {
             kill_process(&mut process).await;
@@ -678,6 +750,12 @@ pub(crate) async fn stop_all_locked(inner: &Arc<ManagerInner>) {
         let mut running = inner.running.lock().expect("running lock");
         running.drain().collect()
     };
+    inner.mcp_tokens.lock().expect("mcp tokens lock").clear();
+    inner
+        .service_generations
+        .lock()
+        .expect("generation lock")
+        .clear();
     let pty_host = inner.pty.read().expect("pty host lock").clone();
     let browser_host = inner
         .browser_host

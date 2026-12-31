@@ -454,13 +454,6 @@ fn is_controlled_app_write(method: &str, path: &str) -> bool {
     if rest == id || rest.starts_with(&format!("{id}/")) {
         return true;
     }
-    // Built-in gateway routes that sit outside the capability tree.
-    if rest == "library" || rest.starts_with("library/") {
-        return true;
-    }
-    if rest == "knowledge" || rest.starts_with("knowledge/") {
-        return true;
-    }
     let segments: Vec<&str> = rest.split('/').collect();
     match segments.as_slice() {
         ["browser", "tabs", tab] if !tab.is_empty() => method == "DELETE",

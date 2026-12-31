@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Protocol Fixture</title>
+  </head>
+  <body>
+    <h1>Protocol Fixture</h1>
+    <p id="status">Loading…</p>
+    <script>
+      fetch('/state')
+        .then((response) => response.json())
+        .then((state) => {
+          document.getElementById('status').textContent = `port ${state.port}, calls ${state.calls}`;
+        })
+        .catch((error) => {
+          document.getElementById('status').textContent = String(error);
+        });
+    </script>
+  </body>
+</html>

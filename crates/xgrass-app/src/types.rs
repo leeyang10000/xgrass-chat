@@ -310,9 +310,34 @@ pub struct AppOpenRecord {
     pub url: String,
 }
 
+/// Co-process HTTP MCP endpoint capability. The endpoint lives inside the
+/// app's own service process and is only reachable through the gateway's
+/// authenticated internal MCP bridge; `url` points at that bridge.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AppHttpMcpCapability {
+    pub service: String,
+    pub path: String,
+    /// Gateway internal MCP bridge URL (short-lived task/run bound token is
+    /// passed as the Authorization bearer header).
+    pub url: String,
+    /// Per-capability bearer token. Never serialized into UI events or logs.
+    pub token: String,
+}
+
+impl fmt::Debug for AppHttpMcpCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppHttpMcpCapability")
+            .field("service", &self.service)
+            .field("path", &self.path)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// A running app's manifest-declared MCP server, ready for core to translate
-/// into a harness stdio MCP config. `env` contains per-app tokens and must
-/// never be serialized into UI events or logs.
+/// into a harness MCP config. `env` contains per-app tokens and must never be
+/// serialized into UI events or logs.
 #[derive(Clone)]
 pub struct AppMcpCapability {
     pub name: String,
@@ -323,6 +348,11 @@ pub struct AppMcpCapability {
     /// Set only for `command: "host"` servers whose manifest declared and
     /// validated the corresponding host capability.
     pub host_kind: Option<crate::host::HostKind>,
+    /// Set for in-service Streamable HTTP MCP endpoints. When present the
+    /// server is not spawned as a stdio child process.
+    pub http: Option<AppHttpMcpCapability>,
+    /// Public worker tool name → MCP tool name on this server.
+    pub aliases: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for AppMcpCapability {
@@ -334,6 +364,8 @@ impl fmt::Debug for AppMcpCapability {
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("cwd", &self.cwd)
             .field("host_kind", &self.host_kind)
+            .field("http", &self.http)
+            .field("aliases", &self.aliases)
             .finish()
     }
 }

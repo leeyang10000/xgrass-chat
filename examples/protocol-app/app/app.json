@@ -1,0 +1,21 @@
+{
+  "id": "protocol_fixture",
+  "protocolVersion": 1,
+  "name": "Protocol Fixture",
+  "version": "0.1.0",
+  "description": "Reference app for the versioned app protocol: one co-process service, static UI, in-service HTTP MCP and Host API capabilities.",
+  "channel": "dev",
+  "ui": { "type": "static", "entry": "ui/index.html" },
+  "capabilities": ["identity.read", "settings.read", "messages.deliver", "events.poll", "events.ack"],
+  "services": [
+    {
+      "id": "main",
+      "runtime": "node",
+      "script": "server.js",
+      "waitFor": { "type": "http", "path": "/health", "timeoutMs": 8000 }
+    }
+  ],
+  "mcp": [
+    { "name": "fixture", "service": "main", "path": "/mcp" }
+  ]
+}

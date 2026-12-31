@@ -60,7 +60,7 @@ use crate::agent_class::{
     ClassPatch, ClassRecord, ClassSkill, ClassStore, SubAgentRecord, TaskFilter, TaskRecord,
     TASK_LIST_PAGE,
 };
-use crate::apps::{AppRuntime, WorkerAppInjection};
+use crate::apps::{AliasForwardTool, AppRuntime, WorkerAppInjection};
 use crate::config::Config;
 use crate::db::Db;
 use crate::events::{ChatEvent, ChatEventBus, QuestionAnswer, QuestionSpec};
@@ -817,6 +817,10 @@ impl ChatService {
             .inner
             .apps
             .set_schedule_runtime(Arc::new(service.clone()));
+        service
+            .inner
+            .apps
+            .set_conversation_api(Arc::new(service.clone()));
         service
             .inner
             .cua
@@ -2234,6 +2238,7 @@ impl ChatService {
                 skills: app_skills,
                 providers: Vec::new(),
                 allowed_mcp: Vec::new(),
+                aliases: Vec::new(),
             };
             let builtin = crate::skills::load_builtin();
             let builtin_names: HashSet<String> = builtin
@@ -4071,17 +4076,9 @@ impl ChatService {
     }
 
     fn start_scheduler(&self) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tick.tick().await;
-                let now = Utc::now();
-                for record in service.inner.schedules.due_before(now) {
-                    let _ = service.fire_schedule(&record, now, "scheduled");
-                }
-            }
-        });
+        // Reminder timing is owned by the Schedules app service. The host
+        // only delivers when that app calls `conversation.deliver`.
+        let _ = self;
     }
 
     /// Mark one occurrence fired and deliver the reminder payload into the
@@ -4132,6 +4129,84 @@ impl ChatService {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+impl crate::apps::ConversationApi for ChatService {
+    fn deliver(&self, body: Value) -> Result<Value, xgrass_app::AppError> {
+        let object = body.as_object().ok_or_else(|| {
+            xgrass_app::AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "conversation.deliver body must be an object",
+            )
+        })?;
+        let title = object
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let prompt = object
+            .get("prompt")
+            .or_else(|| object.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() && prompt.is_empty() {
+            return Err(xgrass_app::AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "title or prompt is required",
+            ));
+        }
+        let schedule_id = object
+            .get("scheduleId")
+            .or_else(|| object.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let occurrence_at = object
+            .get("occurrenceAt")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| Utc::now().timestamp_millis());
+        let source = object
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("scheduled");
+        if !schedule_id.is_empty() {
+            if let Some(record) = self
+                .inner
+                .schedules
+                .list()
+                .into_iter()
+                .find(|record| record.id == schedule_id)
+            {
+                self.fire_schedule(
+                    &record,
+                    DateTime::from_timestamp_millis(occurrence_at).unwrap_or_else(Utc::now),
+                    source,
+                )
+                .map_err(|error| {
+                    xgrass_app::AppError::new(xgrass_app::codes::SERVICE_FAILED, error)
+                })?;
+                return Ok(json!({ "delivered": true, "scheduleId": schedule_id }));
+            }
+        }
+        let heading = if title.is_empty() { "Reminder" } else { title };
+        let text = format!(
+            "[SCHEDULE REMINDER]\n<schedule-reminder>\n<title>{}</title>\n<schedule-id>{}</schedule-id>\n<occurrence-at>{}</occurrence-at>\n{}\n</schedule-reminder>",
+            heading,
+            schedule_id,
+            occurrence_at,
+            prompt
+        );
+        ChatService::deliver(self, xgrass_harness::llm::Message::user(text), SendMode::NextTurn)
+            .map_err(|error| xgrass_app::AppError::new(xgrass_app::codes::SERVICE_FAILED, error))?;
+        Ok(json!({ "delivered": true, "scheduleId": schedule_id }))
+    }
+
+    fn draft(&self, text: &str) -> Result<Value, xgrass_app::AppError> {
+        crate::schedule_host::ScheduleRuntime::ask_lead(self, text)
+            .map_err(|error| xgrass_app::AppError::new(xgrass_app::codes::SERVICE_FAILED, error))?;
+        Ok(json!({ "drafted": true }))
     }
 }
 
@@ -4773,14 +4848,22 @@ pub(crate) fn assemble_worker_pipeline(
     });
     pipeline.register(Arc::new(SkillTool::new(skills)));
     pipeline.register(Arc::new(AskUserQuestionTool::new(asker)));
-    let schedule_backend: Arc<dyn ScheduleBackend> = Arc::new(UiScheduleBackend {
-        schedules: env.schedules.clone(),
-        events: env.events.clone(),
+    let skip_schedule = app_injection.is_some_and(|injection| {
+        injection.has_alias("schedule_create")
+            || injection.has_alias("schedule_list")
+            || injection.has_alias("schedule_view")
+            || injection.has_alias("schedule_edit")
     });
-    pipeline.register(Arc::new(ScheduleCreateTool::new(schedule_backend.clone())));
-    pipeline.register(Arc::new(ScheduleListTool::new(schedule_backend.clone())));
-    pipeline.register(Arc::new(ScheduleViewTool::new(schedule_backend.clone())));
-    pipeline.register(Arc::new(ScheduleEditTool::new(schedule_backend)));
+    if !skip_schedule {
+        let schedule_backend: Arc<dyn ScheduleBackend> = Arc::new(UiScheduleBackend {
+            schedules: env.schedules.clone(),
+            events: env.events.clone(),
+        });
+        pipeline.register(Arc::new(ScheduleCreateTool::new(schedule_backend.clone())));
+        pipeline.register(Arc::new(ScheduleListTool::new(schedule_backend.clone())));
+        pipeline.register(Arc::new(ScheduleViewTool::new(schedule_backend.clone())));
+        pipeline.register(Arc::new(ScheduleEditTool::new(schedule_backend)));
+    }
     pipeline.register(Arc::new(MemoryTool::new(Arc::new(env.memories.clone()))));
     // One catalogue per turn: web and knowledge-base tools share numbering,
     // and it exists even when web search is off.
@@ -4792,28 +4875,33 @@ pub(crate) fn assemble_worker_pipeline(
         pipeline.register(Arc::new(WebFetchTool::new(web)));
     }
     pipeline.register(Arc::new(TodoWriteTool::new(env.todos.clone())));
-    match env.apps.kb_shared() {
-        Some(shared) => {
-            let kb = crate::kb::KbService::from_shared(
-                shared,
-                crate::kb::KbConfig {
-                    data_dir: env.config.data_dir.clone(),
-                    runtime: env.runtime.clone(),
-                    llm: env.llm.clone(),
-                    route: env.route.clone(),
-                    profile: env.profile.clone(),
-                    extractor: Arc::new(crate::kb::PythonExtractor),
-                    citations,
-                },
-            );
-            xgrass_harness::tools::kb::register_kb_tools(&mut pipeline, Arc::new(kb));
+    let skip_kb = app_injection.is_some_and(|injection| injection.has_alias("browse_documents"));
+    if skip_kb {
+        // Knowledge tools come from the running app's MCP aliases.
+    } else {
+        match env.apps.kb_shared() {
+            Some(shared) => {
+                let kb = crate::kb::KbService::from_shared(
+                    shared,
+                    crate::kb::KbConfig {
+                        data_dir: env.config.data_dir.clone(),
+                        runtime: env.runtime.clone(),
+                        llm: env.llm.clone(),
+                        route: env.route.clone(),
+                        profile: env.profile.clone(),
+                        extractor: Arc::new(crate::kb::PythonExtractor),
+                        citations,
+                    },
+                );
+                xgrass_harness::tools::kb::register_kb_tools(&mut pipeline, Arc::new(kb));
+            }
+            None => warn!(
+                "knowledge base unavailable: {}",
+                env.apps
+                    .kb_error()
+                    .unwrap_or("shared knowledge base is not initialized")
+            ),
         }
-        None => warn!(
-            "knowledge base unavailable: {}",
-            env.apps
-                .kb_error()
-                .unwrap_or("shared knowledge base is not initialized")
-        ),
     }
     pipeline.register(Arc::new(ExitPlanModeTool::new(
         plan,
@@ -4857,6 +4945,13 @@ pub(crate) fn assemble_worker_pipeline(
             pipeline.add_dynamic(provider.clone());
         }
         allowed_mcp.extend(injection.allowed_mcp.iter().cloned());
+        for (public, target) in &injection.aliases {
+            pipeline.register(Arc::new(AliasForwardTool::new(
+                public.clone(),
+                target.clone(),
+                injection.providers.clone(),
+            )));
+        }
     }
     pipeline.add_gate(Arc::new(McpServerAllowlistGate::new(allowed_mcp)));
     register_terminal_tools(&mut pipeline, env.pty.clone(), Some(jobs));

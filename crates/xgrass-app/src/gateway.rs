@@ -149,24 +149,12 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/release/{id}/browser/tabs/{tab_id}",
             delete(browser_tab_delete_release),
         )
+        // App-owned UI APIs: `/apps/release/{id}/{id}/…` is proxied to the
+        // app's default service. Native executors (pty/browser) stay above.
+        .route("/apps/release/{id}/{cap}", any(cap_proxy_release_root))
         .route(
-            "/apps/release/{id}/library/{*path}",
-            any(library_host_release),
-        )
-        .route(
-            "/apps/release/{id}/knowledge/{*path}",
-            any(knowledge_host_release),
-        )
-        .route("/apps/release/{id}/tasks/board", get(tasks_board_release))
-        .route("/apps/release/{id}/tasks/events", get(tasks_events_release))
-        .route("/apps/release/{id}/schedule", any(schedule_host_release_root))
-        .route(
-            "/apps/release/{id}/schedule/events",
-            get(schedule_events_release),
-        )
-        .route(
-            "/apps/release/{id}/schedule/{*path}",
-            any(schedule_host_release),
+            "/apps/release/{id}/{cap}/{*path}",
+            any(cap_proxy_release_path),
         )
         .route("/apps/dev/{task_id}/{id}/ui", get(ui_dev_root))
         .route("/apps/dev/{task_id}/{id}/ui/", get(ui_dev_root))
@@ -212,6 +200,34 @@ fn gateway_router(state: GatewayState) -> Router {
             "/apps/dev/{task_id}/{id}/service/{*path}",
             any(service_dev_path),
         )
+        // Generic service proxy used by new apps: the UI always accesses its
+        // own service same-origin from the gateway. Declared MCP paths are
+        // blocked inside the proxy.
+        .route("/service/{id}/{service_id}", any(top_service_release_root))
+        .route(
+            "/service/{id}/{service_id}/{*path}",
+            any(top_service_release_path),
+        )
+        .route(
+            "/service/dev/{task_id}/{id}/{service_id}",
+            any(top_service_dev_root),
+        )
+        .route(
+            "/service/dev/{task_id}/{id}/{service_id}/{*path}",
+            any(top_service_dev_path),
+        )
+        // Authenticated internal HTTP MCP bridge (worker only; never reached
+        // through /service or the app UI/relay).
+        .route(
+            "/internal/mcp/v1/release/{id}/{server}",
+            any(internal_mcp_release),
+        )
+        .route(
+            "/internal/mcp/v1/dev/{task_id}/{id}/{server}",
+            any(internal_mcp_dev),
+        )
+        // Versioned outbound Host API for app services (service token auth).
+        .route("/internal/host-api/v1/{capability}", any(host_api_route))
         .fallback(not_found)
         .with_state(state)
 }
@@ -2559,6 +2575,7 @@ async fn knowledge_host_release(
     }
 }
 
+#[allow(dead_code)]
 async fn schedule_host_release_root(
     State(state): State<GatewayState>,
     Path(id): Path<String>,
@@ -2570,6 +2587,7 @@ async fn schedule_host_release_root(
     schedule_host_dispatch(state, id, String::new(), method, query, headers, body).await
 }
 
+#[allow(dead_code)]
 async fn schedule_host_release(
     State(state): State<GatewayState>,
     Path((id, path)): Path<(String, String)>,
@@ -3348,6 +3366,71 @@ fn rewrite_service_location(
     Ok(value.to_string())
 }
 
+fn resolve_service_target_by_id(
+    inner: &Arc<ManagerInner>,
+    key: &AppKey,
+    service_id: &str,
+) -> Result<ServiceTarget, Response> {
+    let app = app_for_route(inner, key, true).map_err(error_response)?;
+    let Some(service) = app
+        .manifest
+        .services
+        .iter()
+        .find(|service| service.id == service_id)
+    else {
+        return Err(service_failure(
+            StatusCode::NOT_FOUND,
+            codes::NOT_FOUND,
+            format!("service {service_id:?} is not declared by app {key}"),
+        ));
+    };
+    let mut running = inner.running.lock().expect("running lock");
+    let Some(entry) = running.get_mut(key) else {
+        return Err(service_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("app {key} is not running"),
+        ));
+    };
+    let Some(port) = entry.service_ports.get(&service.id).copied() else {
+        return Err(service_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("service {:?} is not running for app {key}", service.id),
+        ));
+    };
+    let Some(process) = entry.processes.iter_mut().find(|process| process.id == service.id) else {
+        return Err(service_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            format!("service {:?} is not running for app {key}", service.id),
+        ));
+    };
+    match process.child.try_wait() {
+        Ok(Some(status)) => {
+            return Err(service_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                format!("service {:?} exited with {status}", service.id),
+            ));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(service_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                format!("service {:?} status is unavailable: {error}", service.id),
+            ));
+        }
+    }
+    Ok(ServiceTarget {
+        port,
+        base_path: String::new(),
+        base_query: None,
+        base_origin: format!("http://127.0.0.1:{port}"),
+    })
+}
+
 async fn service_proxy_request(
     state: GatewayState,
     key: Result<AppKey, AppError>,
@@ -3362,11 +3445,218 @@ async fn service_proxy_request(
         Ok(target) => target,
         Err(response) => return response,
     };
+    let public_base = service_public_base(&key);
+    service_proxy_resolved(state, key, target, public_base, requested, request).await
+}
+
+const RESERVED_APP_CAPS: &[&str] = &[
+    "ui", "host", "pty", "messages", "focus", "service", "browser",
+];
+
+fn default_service_id(app: &InstalledApp) -> Option<String> {
+    app.manifest.services.first().map(|service| service.id.clone())
+}
+
+async fn cap_proxy_release_root(
+    State(state): State<GatewayState>,
+    Path((id, cap)): Path<(String, String)>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    cap_proxy_release(state, id, cap, String::new(), headers, request).await
+}
+
+async fn cap_proxy_release_path(
+    State(state): State<GatewayState>,
+    Path((id, cap, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    cap_proxy_release(state, id, cap, path, headers, request).await
+}
+
+async fn cap_proxy_release(
+    state: GatewayState,
+    id: String,
+    cap: String,
+    path: String,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    if RESERVED_APP_CAPS.contains(&cap.as_str()) {
+        return host_error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("no app route for {cap}"),
+        ));
+    }
+    if cap != id {
+        return host_error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("app {id} does not expose capability {cap}"),
+        ));
+    }
+    let key = match key_for("release", None, &id) {
+        Ok(key) => key,
+        Err(error) => return host_error_response(error),
+    };
+    let app = match crate::catalog::app_for_running_key(&state.inner, &Ok(key.clone())) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    let kind = crate::host::AccessKind::from_app_id(&id).or_else(|| {
+        if app.manifest.host.tasks {
+            Some(crate::host::AccessKind::Tasks)
+        } else if app.manifest.host.library {
+            Some(crate::host::AccessKind::Library)
+        } else if app.manifest.host.knowledge {
+            Some(crate::host::AccessKind::Knowledge)
+        } else if app.manifest.host.schedule {
+            Some(crate::host::AccessKind::Schedule)
+        } else if app.manifest.host.browser {
+            Some(crate::host::AccessKind::Browser)
+        } else {
+            None
+        }
+    });
+    if let Some(kind) = kind {
+        if let Err(error) = require_host_access(&state.inner, &app.key, kind, &headers) {
+            return host_error_response(error);
+        }
+    }
+    if let Some(service_id) = default_service_id(&app) {
+        if resolve_service_target_by_id(&state.inner, &key, &service_id).is_ok() {
+            return service_by_id_proxy(state, Ok(key), service_id, path, request).await;
+        }
+    }
+    fallback_legacy_host_cap(state, &app, id, path, headers, request).await
+}
+
+/// Tests and unmigrated fixtures still attach in-process host bridges without
+/// a Node service. Running protocol apps always take the service proxy above.
+async fn fallback_legacy_host_cap(
+    state: GatewayState,
+    app: &InstalledApp,
+    id: String,
+    path: String,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let method = request.method().clone();
+    let query: std::collections::HashMap<String, String> = request
+        .uri()
+        .query()
+        .map(|raw| {
+            url::form_urlencoded::parse(raw.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = request.into_body();
+    if app.manifest.host.library {
+        return library_host_release(
+            State(state),
+            Path((id, path)),
+            method,
+            Query(query),
+            headers,
+            body,
+        )
+        .await;
+    }
+    if app.manifest.host.knowledge {
+        return knowledge_host_release(
+            State(state),
+            Path((id, path)),
+            method,
+            Query(query),
+            headers,
+            body,
+        )
+        .await;
+    }
+    if app.manifest.host.tasks {
+        return match path.as_str() {
+            "board" | "" => tasks_board_release(State(state), Path(id), headers).await,
+            "events" => tasks_events_release(State(state), Path(id), headers).await,
+            _ => host_error_response(AppError::new(
+                codes::NOT_FOUND,
+                format!("no app route for tasks/{path}"),
+            )),
+        };
+    }
+    if app.manifest.host.schedule {
+        return if path == "events" {
+            schedule_events_release(State(state), Path(id), headers).await
+        } else {
+            schedule_host_dispatch(state, id, path, method, query, headers, body).await
+        };
+    }
+    host_error_response(AppError::new(
+        codes::NOT_FOUND,
+        format!("app {id} has no service to proxy"),
+    ))
+}
+
+async fn service_by_id_proxy(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    service_id: String,
+    requested: String,
+    request: Request,
+) -> Response {
+    let key = match key {
+        Ok(key) => key,
+        Err(error) => return error_response(error),
+    };
+    let target = match resolve_service_target_by_id(&state.inner, &key, &service_id) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let public_base = match &key {
+        AppKey::Release { id } => format!("/service/{id}/{service_id}"),
+        AppKey::Dev { task_id, id } => format!("/service/dev/{task_id}/{id}/{service_id}"),
+    };
+    service_proxy_resolved(state, key, target, public_base, requested, request).await
+}
+
+/// True when `requested` (without leading slash) is the declared internal MCP
+/// endpoint of this app or below it. Such paths are never served by the UI
+/// service proxy.
+fn is_declared_mcp_path(app: &InstalledApp, requested: &str) -> bool {
+    let requested = requested.trim_start_matches('/');
+    for server in &app.manifest.mcp {
+        let Some(path) = server.path.as_deref() else {
+            continue;
+        };
+        let path = path.trim_start_matches('/');
+        if requested == path || requested.starts_with(&format!("{path}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn service_proxy_resolved(
+    state: GatewayState,
+    key: AppKey,
+    target: ServiceTarget,
+    public_base: String,
+    requested: String,
+    request: Request,
+) -> Response {
     let requested = match validate_service_request_path(&requested) {
         Ok(path) => path,
         Err(response) => return response,
     };
-    let public_base = service_public_base(&key);
+    if let Ok(app) = app_for_route(&state.inner, &key, true) {
+        if is_declared_mcp_path(&app, &requested) {
+            return service_failure(
+                StatusCode::NOT_FOUND,
+                codes::NOT_FOUND,
+                "internal app endpoint is not exposed through the UI service proxy",
+            );
+        }
+    }
     if is_websocket_upgrade(request.headers()) {
         let (mut parts, _body) = request.into_parts();
         let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -3473,6 +3763,524 @@ async fn service_proxy_request(
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     response
+}
+
+async fn top_service_release_root(
+    State(state): State<GatewayState>,
+    Path((id, service_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    service_by_id_proxy(
+        state,
+        key_for("release", None, &id),
+        service_id,
+        String::new(),
+        request,
+    )
+    .await
+}
+
+async fn top_service_release_path(
+    State(state): State<GatewayState>,
+    Path((id, service_id, path)): Path<(String, String, String)>,
+    request: Request,
+) -> Response {
+    service_by_id_proxy(
+        state,
+        key_for("release", None, &id),
+        service_id,
+        path,
+        request,
+    )
+    .await
+}
+
+async fn top_service_dev_root(
+    State(state): State<GatewayState>,
+    Path((task_id, id, service_id)): Path<(String, String, String)>,
+    request: Request,
+) -> Response {
+    service_by_id_proxy(
+        state,
+        dev_key(&task_id, &id),
+        service_id,
+        String::new(),
+        request,
+    )
+    .await
+}
+
+async fn top_service_dev_path(
+    State(state): State<GatewayState>,
+    Path((task_id, id, service_id, path)): Path<(String, String, String, String)>,
+    request: Request,
+) -> Response {
+    service_by_id_proxy(
+        state,
+        dev_key(&task_id, &id),
+        service_id,
+        path,
+        request,
+    )
+    .await
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    raw.strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+async fn internal_mcp_release(
+    State(state): State<GatewayState>,
+    Path((id, server)): Path<(String, String)>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    internal_mcp_proxy(state, key_for("release", None, &id), server, headers, request).await
+}
+
+async fn internal_mcp_dev(
+    State(state): State<GatewayState>,
+    Path((task_id, id, server)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    internal_mcp_proxy(state, dev_key(&task_id, &id), server, headers, request).await
+}
+
+async fn internal_mcp_proxy(
+    state: GatewayState,
+    key: Result<AppKey, AppError>,
+    server_name: String,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let key = match key {
+        Ok(key) => key,
+        Err(error) => return host_error_response(error),
+    };
+    let app = match app_for_route(&state.inner, &key, true) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    let Some(server) = app.manifest.mcp.iter().find(|server| {
+        server.name == server_name && server.is_http_mcp()
+    }) else {
+        return host_error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("HTTP MCP server {server_name:?} is not declared by app {key}"),
+        ));
+    };
+    let Some(token) = bearer_token(&headers) else {
+        return host_error_response(AppError::new(
+            codes::UNAUTHORIZED,
+            "missing MCP bearer token",
+        ));
+    };
+    let binding = match state
+        .inner
+        .resolve_mcp_token(&token, &key, &server_name, None)
+    {
+        Ok(binding) => binding,
+        Err(error) => return host_error_response(error),
+    };
+    let Some(service_id) = server.service.as_deref() else {
+        return host_error_response(AppError::new(
+            codes::INVALID_MANIFEST,
+            "HTTP MCP server is missing service",
+        ));
+    };
+    let Some(path) = server.path.as_deref() else {
+        return host_error_response(AppError::new(
+            codes::INVALID_MANIFEST,
+            "HTTP MCP server is missing path",
+        ));
+    };
+    let port = {
+        let mut running = state.inner.running.lock().expect("running lock");
+        let Some(entry) = running.get_mut(&key) else {
+            return host_error_response(AppError::new(
+                codes::APP_STOPPED,
+                format!("app {key} is not running"),
+            ));
+        };
+        let Some(process) = entry.processes.iter_mut().find(|process| process.id == service_id) else {
+            return host_error_response(AppError::new(
+                codes::SERVICE_FAILED,
+                format!("service {service_id:?} is not running for app {key}"),
+            ));
+        };
+        if let Ok(Some(status)) = process.child.try_wait() {
+            return host_error_response(AppError::new(
+                codes::SERVICE_FAILED,
+                format!("service {service_id:?} exited with {status}"),
+            ));
+        }
+        match entry.service_ports.get(service_id).copied() {
+            Some(port) => port,
+            None => {
+                return host_error_response(AppError::new(
+                    codes::SERVICE_FAILED,
+                    format!("service {service_id:?} has no allocated port"),
+                ))
+            }
+        }
+    };
+    let client = match service_http_client() {
+        Ok(client) => client,
+        Err(error) => {
+            return host_error_response(AppError::new(
+                codes::GATEWAY,
+                format!("internal MCP client failed: {error}"),
+            ))
+        }
+    };
+    let mut upstream_url = format!("http://127.0.0.1:{port}{path}");
+    if let Some(query) = request.uri().query().filter(|q| !q.is_empty()) {
+        upstream_url.push('?');
+        upstream_url.push_str(query);
+    }
+    let method = request.method().clone();
+    let mut upstream_headers = reqwest::header::HeaderMap::new();
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower)
+            || matches!(
+                lower.as_str(),
+                "host"
+                    | "cookie"
+                    | "content-length"
+                    | "authorization"
+                    | "x-xgrass-app-proxy"
+                    | "accept-encoding"
+            )
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            upstream_headers.append(name, value);
+        }
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
+        upstream_headers.insert(reqwest::header::HOST, value);
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&binding.task_id.to_string()) {
+        upstream_headers.insert(
+            reqwest::header::HeaderName::from_static("x-xgrass-task-id"),
+            value,
+        );
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&binding.generation.to_string()) {
+        upstream_headers.insert(
+            reqwest::header::HeaderName::from_static("x-xgrass-generation"),
+            value,
+        );
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(&binding.server) {
+        upstream_headers.insert(
+            reqwest::header::HeaderName::from_static("x-xgrass-mcp-server"),
+            value,
+        );
+    }
+    let mut builder = client
+        .request(method.clone(), &upstream_url)
+        .headers(upstream_headers);
+    if method != Method::GET && method != Method::HEAD {
+        let body_stream = request
+            .into_body()
+            .into_data_stream()
+            .map(|item| item.map_err(std::io::Error::other));
+        builder = builder.body(reqwest::Body::wrap_stream(body_stream));
+    }
+    let upstream = match builder.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return host_error_response(AppError::new(
+                codes::SERVICE_FAILED,
+                format!("app MCP endpoint is unreachable: {error}"),
+            ))
+        }
+    };
+    let status = upstream.status();
+    let mut out_headers = HeaderMap::new();
+    for (name, value) in upstream.headers().iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || lower == "content-length" || lower == "location" {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            out_headers.append(header_name, header_value);
+        }
+    }
+    let stream = upstream
+        .bytes_stream()
+        .map(|item| item.map_err(std::io::Error::other));
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    *response.headers_mut() = out_headers;
+    response
+}
+
+const MAX_HOST_API_BODY: usize = 2 * 1024 * 1024;
+
+async fn host_api_route(
+    State(state): State<GatewayState>,
+    Path(capability): Path<String>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let app = {
+        let Some(token) = bearer_token(&headers) else {
+            return error_response(AppError::new(
+                codes::UNAUTHORIZED,
+                "missing app service bearer token",
+            ));
+        };
+        let apps = state.inner.apps.read().expect("apps lock");
+        let Some(app) = apps
+            .values()
+            .find(|app| app.tokens.service == token)
+            .cloned()
+        else {
+            return error_response(AppError::new(
+                codes::UNAUTHORIZED,
+                "invalid app service bearer token",
+            ));
+        };
+        app
+    };
+    if state.inner.current_generation(&app.key).is_none() {
+        return error_response(AppError::new(
+            codes::APP_STOPPED,
+            format!("app {} is not running", app.key),
+        ));
+    }
+    if !app
+        .manifest
+        .capabilities
+        .iter()
+        .any(|declared| declared == &capability)
+    {
+        return error_response(AppError::new(
+            codes::UNAUTHORIZED,
+            format!("app {} did not declare host capability {capability:?}", app.key),
+        ));
+    }
+    let method = request.method().clone();
+    let query: Vec<(String, String)> = request
+        .uri()
+        .query()
+        .map(|raw| {
+            url::form_urlencoded::parse(raw.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let body_bytes = match axum::body::to_bytes(request.into_body(), MAX_HOST_API_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(AppError::new(
+                codes::PAYLOAD_TOO_LARGE,
+                "host API request body is too large",
+            ))
+        }
+    };
+    let body: Value = if body_bytes.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                return error_response(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "host API body must be valid JSON",
+                ))
+            }
+        }
+    };
+    let result = match capability.as_str() {
+        "identity.read" => {
+            if method != Method::GET {
+                Err(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "identity.read requires GET",
+                ))
+            } else {
+                let generation = state.inner.current_generation(&app.key).unwrap_or(0);
+                Ok(json!({
+                    "app": {
+                        "key": app.key.as_string(),
+                        "id": app.manifest.id,
+                        "name": app.manifest.name,
+                        "channel": app.channel,
+                        "taskId": app.task_id,
+                    },
+                    "generation": generation,
+                    "protocolVersion": app.manifest.protocol_version,
+                    "capabilities": app.manifest.capabilities,
+                    "services": app.manifest.services.iter().map(|service| json!({
+                        "id": service.id,
+                        "runtime": service.runtime.as_str(),
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+        }
+        "settings.read" => {
+            if method != Method::GET {
+                Err(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "settings.read requires GET",
+                ))
+            } else {
+                let settings = state
+                    .inner
+                    .host_settings
+                    .read()
+                    .expect("host settings lock")
+                    .clone();
+                match settings {
+                    Some(settings) => Ok(serde_json::to_value(settings).unwrap_or(Value::Null)),
+                    None => Err(AppError::new(
+                        codes::NOT_FOUND,
+                        "host settings snapshot is not available",
+                    )),
+                }
+            }
+        }
+        "events.poll" => {
+            if method != Method::GET {
+                Err(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "events.poll requires GET",
+                ))
+            } else {
+                let after = query
+                    .iter()
+                    .find(|(name, _)| name == "after")
+                    .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit = query
+                    .iter()
+                    .find(|(name, _)| name == "limit")
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(64);
+                state.inner.outbox.poll(&app.key.as_string(), after, limit)
+            }
+        }
+        "events.ack" => {
+            if method != Method::POST {
+                Err(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "events.ack requires POST",
+                ))
+            } else {
+                match body.get("cursor").and_then(Value::as_u64) {
+                    Some(cursor) => state
+                        .inner
+                        .outbox
+                        .ack(&app.key.as_string(), cursor)
+                        .map(|acked| json!({ "cursor": acked })),
+                    None => Err(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        "events.ack requires a numeric cursor",
+                    )),
+                }
+            }
+        }
+        "messages.deliver" => {
+            if method != Method::POST {
+                Err(AppError::new(
+                    codes::INVALID_ARGUMENTS,
+                    "messages.deliver requires POST",
+                ))
+            } else {
+                match serde_json::from_value::<AppMessageInput>(body.clone()) {
+                    Ok(input) => crate::catalog::submit_message_inner(
+                        &state.inner,
+                        &app.key,
+                        input,
+                    )
+                    .and_then(|record| {
+                        serde_json::to_value(record).map_err(|error| {
+                            AppError::new(codes::IO, format!("serialize message: {error}"))
+                        })
+                    }),
+                    Err(error) => Err(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        format!("invalid message payload: {error}"),
+                    )),
+                }
+            }
+        }
+        _ => {
+            let dispatcher = state.inner.host_api.read().expect("host api lock").clone();
+            match dispatcher {
+                Some(dispatcher) => {
+                    let request = crate::host::HostApiRequest {
+                        capability: capability.clone(),
+                        method: method.to_string(),
+                        query,
+                        body,
+                    };
+                    let timeout_secs = if matches!(
+                        capability.as_str(),
+                        "browser.tabs" | "pty.session" | "documents.handle"
+                    ) {
+                        130
+                    } else {
+                        10
+                    };
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(timeout_secs),
+                        dispatcher.handle(&app.key.as_string(), request),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(AppError::new(
+                            codes::UNSUPPORTED,
+                            format!("host capability {capability:?} timed out"),
+                        )),
+                    }
+                }
+                None => Err(AppError::new(
+                    codes::UNSUPPORTED,
+                    format!("host capability {capability:?} is not available on this host"),
+                )),
+            }
+        }
+    };
+    // The app may have been stopped while the request was in flight.
+    if state.inner.current_generation(&app.key).is_none() {
+        return error_response(AppError::new(
+            codes::APP_STOPPED,
+            format!("app {} is not running", app.key),
+        ));
+    }
+    match result {
+        Ok(value) => {
+            let mut response = (StatusCode::OK, Json(value)).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => error_response(error),
+    }
 }
 
 async fn service_release_root(
@@ -6550,7 +7358,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert_ne!(token, other_token);
-        let other_board = format!("{base}/othertasks/tasks/board");
+        let other_board = format!("{base}/othertasks/othertasks/board");
         let response = http
             .get(&other_board)
             .header("x-tasks-access", &token)
