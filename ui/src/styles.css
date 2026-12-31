@@ -11292,6 +11292,21 @@ html.tauri .chat-overlay-footer::before {
   height: min(100%, 64px);
 }
 
+/* Desktop overlays sit on the scrollport; the transcript must reserve the
+   composer so the last turn is not parked behind the input. Mobile chrome
+   already occupies flex space, so it keeps the shorter padding. */
+html.tauri .chat-viewport > :is(.transcript, .task-preview-body) {
+  scroll-padding-block: var(--top-inset) var(--bottom-inset);
+}
+
+html.tauri .chat-viewport > .transcript {
+  padding-bottom: calc(var(--bottom-inset) + 16px);
+}
+
+html.tauri .chat-viewport > .task-preview-body {
+  padding-block: calc(var(--top-inset) + 14px) calc(var(--bottom-inset) + 8px);
+}
+
 .chat-overlay-header :is(button, [title]),
 .chat-overlay-footer :is(.composer, .queue-panel, .task-preview-note),
 .chat-overlay-footer .composer-dock button {
