@@ -78,8 +78,19 @@ enum UiMetrics {
     static let composerShadowAlphaLight: CGFloat = 0.08
     static let composerShadowAlphaDark: CGFloat = 0.22
     static let composerPadBottom: CGFloat = 8
+    /// `color-mix(composer-bg 72%, transparent)` on the Tauri overlay composer.
     static let composerFillOpacity: CGFloat = 0.72
     static let footerVeilOpacity: CGFloat = 0.48
+    /// `--chat-canvas-mix` / `--chat-composer-mix`.
+    static let chatCanvasMixLight: CGFloat = 0
+    static let chatCanvasMixDark: CGFloat = 0.05
+    static let composerMixLight: CGFloat = 0
+    static let composerMixDark: CGFloat = 0.08
+    /// `color-mix(green 32%, composer-border)` while the field is focused.
+    static let composerFocusGreenMix: CGFloat = 0.32
+    static let composerFocusRingAlpha: CGFloat = 0.14
+    static let composerFocusGlowAlpha: CGFloat = 0.18
+    static let composerFocusGlowRadius: CGFloat = 10
 
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
@@ -87,6 +98,14 @@ enum UiMetrics {
 
     static func composerBorderAlpha(dark: Bool) -> CGFloat {
         dark ? 0.15 : 0.14
+    }
+
+    static func chatCanvasMix(dark: Bool) -> CGFloat {
+        dark ? chatCanvasMixDark : chatCanvasMixLight
+    }
+
+    static func composerMix(dark: Bool) -> CGFloat {
+        dark ? composerMixDark : composerMixLight
     }
     static let settingsInset: CGFloat = 16
     static let settingsGroupGap: CGFloat = 24
@@ -446,6 +465,88 @@ struct ChatSafeArea {
             heightGap: max(0, (window?.bounds.height ?? geo.size.height) - geo.size.height)
         )
     }
+}
+
+/// Backdrop blur without the system material tint, matching CSS `backdrop-filter: blur(6px)`.
+private struct ComposerBackdrop: UIViewRepresentable {
+    var dark: Bool
+
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: blur)
+        view.backgroundColor = .clear
+        view.clipsToBounds = true
+        return view
+    }
+
+    func updateUIView(_ view: UIVisualEffectView, context: Context) {
+        view.effect = blur
+        Self.stripTint(view)
+        DispatchQueue.main.async { Self.stripTint(view) }
+    }
+
+    private var blur: UIBlurEffect {
+        UIBlurEffect(style: dark ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
+    }
+
+    static func stripTint(_ view: UIVisualEffectView) {
+        for sub in view.subviews {
+            sub.backgroundColor = .clear
+            sub.layer.backgroundColor = UIColor.clear.cgColor
+            for child in sub.subviews {
+                child.backgroundColor = .clear
+                child.layer.backgroundColor = UIColor.clear.cgColor
+            }
+        }
+    }
+}
+
+/// Tauri overlay composer: blur + 72% `--composer-bg` + 1px text-mix border.
+struct ComposerGlassBackground: View {
+    let radius: CGFloat
+    let focused: Bool
+    var reduceMotion: Bool = false
+    @Environment(\.xColors) private var c
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let border = focused ? c.composerFocusBorder : c.composerBorder
+        ZStack {
+            ComposerBackdrop(dark: c.dark)
+            shape.fill(c.composerBg.opacity(UiMetrics.composerFillOpacity))
+        }
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(border, lineWidth: 1) }
+        .shadow(
+            color: Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
+            radius: 1.5,
+            y: 1
+        )
+        .shadow(
+            color: (focused && !reduceMotion) ? c.green.opacity(UiMetrics.composerFocusGlowAlpha) : .clear,
+            radius: focused ? UiMetrics.composerFocusGlowRadius : 0
+        )
+        .overlay {
+            if focused && !reduceMotion {
+                shape.stroke(c.green.opacity(UiMetrics.composerFocusRingAlpha), lineWidth: 2)
+            }
+        }
+    }
+}
+
+extension View {
+    /// iOS 26+ uses system Liquid Glass; earlier versions keep a CSS-like fallback.
+    @ViewBuilder
+    func composerGlass(radius: CGFloat, focused: Bool, reduceMotion: Bool) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(
+                reduceMotion ? .regular : .regular.interactive(),
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
+        } else {
+            self.background { ComposerGlassBackground(radius: radius, focused: focused, reduceMotion: reduceMotion) }
+        }
+    }
+
 }
 
 struct ChatOverlayVeil: View {

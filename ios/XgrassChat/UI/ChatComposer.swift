@@ -255,7 +255,6 @@ struct ChatComposerView: View {
 
     private var composerCard: some View {
         let radius = compactLine ? UiMetrics.composerRadius : UiMetrics.composerMultilineRadius
-        let glow = fieldFocused && !reduceMotion
         return VStack(spacing: 0) {
             draftAttachmentRow
             HStack(alignment: compactLine ? .center : .bottom, spacing: 4) {
@@ -269,22 +268,7 @@ struct ChatComposerView: View {
             }
         }
         .padding(6)
-        .background {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(c.bg.opacity(UiMetrics.composerFillOpacity))
-                }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .stroke(glow ? c.green.opacity(0.45) : c.text.opacity(UiMetrics.composerBorderAlpha(dark: c.dark)), lineWidth: 1))
-        .shadow(
-            color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
-            radius: glow ? 8 : UiMetrics.composerShadow,
-            y: glow ? 0 : 1
-        )
+        .composerGlass(radius: radius, focused: fieldFocused, reduceMotion: reduceMotion)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: fieldFocused)
         .padding(.horizontal, UiMetrics.composerInset)
     }
@@ -711,7 +695,7 @@ struct ChatComposerView: View {
             .foregroundStyle(icon)
             .frame(width: UiMetrics.composerActionSize, height: UiMetrics.composerActionSize)
             .background(fill, in: Circle())
-            .frame(width: UiMetrics.touchTarget, height: UiMetrics.composerFieldMinHeight)
+            .frame(width: UiMetrics.touchTarget, height: UiMetrics.touchTarget)
             .contentShape(Rectangle())
             .accessibilityLabel(accessibility)
     }
@@ -731,7 +715,26 @@ struct ChatComposerView: View {
             fileError = locale == "en" ? "Camera is not available" : "当前设备没有可用相机"
             return
         }
-        showCamera = true
+        // Wait for the + menu to dismiss before requesting camera / presenting,
+        // matching openPhotoPicker. Presenting immediately crashes on iOS 26.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            let granted: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                granted = true
+            case .notDetermined:
+                granted = await AVCaptureDevice.requestAccess(for: .video)
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            default:
+                granted = false
+            }
+            guard granted else {
+                fileError = locale == "en" ? "Camera permission is required to take a photo" : "未授予相机权限，无法拍照"
+                return
+            }
+            showCamera = true
+        }
     }
 
     private func addCapturedImage(_ image: UIImage) {

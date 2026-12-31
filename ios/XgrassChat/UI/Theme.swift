@@ -23,6 +23,9 @@ struct XColors {
     let red: Color
     let codeBg: Color
     let overlay: Color
+    let chatCanvas: Color
+    let composerBg: Color
+    let composerFocusBorder: Color
     let dark: Bool
     let brand: Color
 
@@ -38,6 +41,10 @@ struct XColors {
     /// Doubao-like user bubble: saturated blue with white text in both themes.
     var userBubble: Color { XTheme.color("#1368EF") }
     var userBubbleForeground: Color { .white }
+    /// 1px `--composer-border`.
+    var composerBorder: Color {
+        text.opacity(UiMetrics.composerBorderAlpha(dark: dark))
+    }
 }
 
 struct PaletteTokens {
@@ -186,14 +193,22 @@ enum XTheme {
 
     static func colors(dark: Bool, palette: PaletteId) -> XColors {
         let t = tokens(dark: dark, palette: palette)
+        let bg = uiColor(t.bg)
+        let text = uiColor(t.text)
+        let canvas = bg.mixed(with: text, amount: UiMetrics.chatCanvasMix(dark: dark))
+        let composer = canvas.mixed(with: text, amount: UiMetrics.composerMix(dark: dark))
+        let composerBorder = text.withAlphaComponent(UiMetrics.composerBorderAlpha(dark: dark))
+        let focusBorder = uiColor(t.green).mixed(with: composerBorder, amount: 1 - UiMetrics.composerFocusGreenMix)
         return XColors(bg: color(t.bg), bgSoft: color(t.bgSoft), surface: color(t.surface),
                        surfaceStrong: color(t.surfaceStrong), text: color(t.text), secondary: color(t.secondary),
                        tertiary: color(t.tertiary), caption: color(t.caption), border: color(t.border),
                        borderStrong: color(t.borderStrong), hover: color(t.hover), bubble: color(t.bubble),
                        blue: color(t.blue), blueStrong: color(t.blueStrong), blueSoft: color(t.blueSoft),
                        blueBorder: color(t.blueBorder), green: color(t.green), amber: color(t.amber),
-                       red: color(t.red), codeBg: color(t.codeBg), overlay: color(t.overlay), dark: dark,
-                       brand: color("#07C160"))
+                       red: color(t.red), codeBg: color(t.codeBg), overlay: color(t.overlay),
+                       chatCanvas: Color(uiColor: canvas), composerBg: Color(uiColor: composer),
+                       composerFocusBorder: Color(uiColor: focusBorder),
+                       dark: dark, brand: color("#07C160"))
     }
 }
 
@@ -343,5 +358,20 @@ struct ConnectionPanelHost<Content: View>: View {
             .fill(c.surface)
             .overlay(shape.stroke(c.borderStrong, lineWidth: 1))
             .shadow(color: Color.black.opacity(c.dark ? 0 : 0.04), radius: 2, y: 1)
+    }
+}
+
+extension UIColor {
+    /// sRGB mix matching CSS `color-mix(in srgb, other amount, self)`.
+    func mixed(with other: UIColor, amount: CGFloat) -> UIColor {
+        let t = min(1, max(0, amount))
+        var r1: CGFloat = 0, g1: CGFloat = 0, b1: CGFloat = 0, a1: CGFloat = 0
+        var r2: CGFloat = 0, g2: CGFloat = 0, b2: CGFloat = 0, a2: CGFloat = 0
+        getRed(&r1, green: &g1, blue: &b1, alpha: &a1)
+        other.getRed(&r2, green: &g2, blue: &b2, alpha: &a2)
+        return UIColor(red: r1 + (r2 - r1) * t,
+                       green: g1 + (g2 - g1) * t,
+                       blue: b1 + (b2 - b1) * t,
+                       alpha: a1 + (a2 - a1) * t)
     }
 }

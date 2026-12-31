@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import XgrassChat
 
 final class ChatDomainTests: XCTestCase {
@@ -723,6 +724,15 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(UiMetrics.footerVeilOpacity, 0.48, accuracy: 0.001)
         XCTAssertEqual(UiMetrics.composerBorderAlpha(dark: false), 0.14, accuracy: 0.001)
         XCTAssertEqual(UiMetrics.composerBorderAlpha(dark: true), 0.15, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.chatCanvasMix(dark: false), 0, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.chatCanvasMix(dark: true), 0.05, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.composerMix(dark: false), 0, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.composerMix(dark: true), 0.08, accuracy: 0.001)
+        XCTAssertEqual(UiMetrics.composerFocusGreenMix, 0.32, accuracy: 0.001)
+        var r: CGFloat = 0, a: CGFloat = 0
+        UIColor.white.mixed(with: UIColor.black, amount: 0.25).getRed(&r, green: nil, blue: nil, alpha: &a)
+        XCTAssertEqual(r, 0.75, accuracy: 0.001)
+        XCTAssertEqual(a, 1, accuracy: 0.001)
         XCTAssertEqual(UiMetrics.veilOpacity, 0.90, accuracy: 0.001)
         XCTAssertEqual(UiMetrics.headerVeilStop, 0.78, accuracy: 0.001)
         XCTAssertEqual(UiMetrics.headerVeilPad, 16)

@@ -98,30 +98,30 @@ struct ChatScreen: View {
                     }
             }
             .overlay(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    Color.clear.frame(height: UiMetrics.headerVeilPad)
-                    if let notice = chat.state.notice {
-                        HStack(spacing: 8) {
-                            Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
-                            Spacer()
-                            Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
-                                .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(c.bgSoft.opacity(0.92)).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 6)
-                    }
-                    promptOrComposer
-                }
-                .padding(.bottom, bottomInset)
-                .frame(maxWidth: .infinity)
-                .background {
+                ZStack(alignment: .bottom) {
                     ChatOverlayVeil(edge: .bottom)
-                }
-                .background {
-                    GeometryReader { geo in
-                        Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                    VStack(spacing: 0) {
+                        Color.clear.frame(height: UiMetrics.headerVeilPad)
+                        if let notice = chat.state.notice {
+                            HStack(spacing: 8) {
+                                Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
+                                Spacer()
+                                Button { chat.setNotice(nil) } label: { Image(systemName: "xmark").font(.system(size: 11)).foregroundStyle(c.tertiary) }
+                                    .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(c.bgSoft.opacity(0.92)).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 6)
+                        }
+                        promptOrComposer
+                    }
+                    .padding(.bottom, bottomInset)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                        }
                     }
                 }
             }

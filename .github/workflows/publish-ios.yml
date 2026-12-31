@@ -122,12 +122,15 @@ jobs:
           assert info['XgrassServerURL'] == 'https://chat-server.example.com'
           assert '_xgrass-harness._tcp' in info['NSBonjourServices']
           assert info['NSLocalNetworkUsageDescription'].strip()
+          assert info['NSCameraUsageDescription'].strip()
           assert info['NSMicrophoneUsageDescription'].strip()
           assert info['NSSpeechRecognitionUsageDescription'].strip()
           assert info['ITSAppUsesNonExemptEncryption'] is False
           assert 'remote-notification' in info['UIBackgroundModes']
           debug_info = plistlib.loads(pathlib.Path('ios/Config/Info-Debug.plist').read_bytes())
           assert 'NSAppTransportSecurity' in debug_info, 'Debug loopback exception expected only in Debug plist'
+          assert debug_info['NSCameraUsageDescription'].strip()
+          assert debug_info['NSMicrophoneUsageDescription'].strip()
           ents = plistlib.loads(pathlib.Path('ios/Config/XgrassChat.entitlements').read_bytes())
           assert ents.get('aps-environment') == 'production', 'Release entitlements must use aps-environment=production'
           privacy = plistlib.loads(pathlib.Path('ios/XgrassChat/Resources/PrivacyInfo.xcprivacy').read_bytes())

@@ -121,55 +121,57 @@ struct TaskDetailScreen: View {
                         }
                 }
                 .overlay(alignment: .bottom) {
-                    VStack(spacing: 0) {
-                        Color.clear.frame(height: UiMetrics.headerVeilPad)
-                        if let notice = chatUi.notice {
-                            Text(notice)
-                                .font(.system(size: 12 * scale))
-                                .foregroundStyle(c.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(c.bgSoft.opacity(0.92))
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 6)
-                        }
-                        if !chatUi.awaitingSessionData {
-                            if let question = chatUi.questions.first {
-                                QuestionPromptView(
-                                    question: question,
-                                    onSubmit: { answers in chat.answerQuestion(requestId: question.requestId, answers: answers) },
-                                    onCancel: { chat.cancelQuestion(requestId: question.requestId) }
-                                )
-                            } else {
-                                ChatComposerView(
-                                    chat: chat,
-                                    appearance: appearance,
-                                    onPreviewAttachment: { _ in },
-                                    enableSkills: true,
-                                    skills: payload?.skills ?? [],
-                                    hostedState: chatUi,
-                                    onHostedDraft: { controller.updateDraft($0) },
-                                    onHostedSend: { controller.sendDraft(); return true },
-                                    onHostedCompact: { controller.compactTask() },
-                                    onHostedSetMode: { active in
-                                        if active != state.planModeActive { controller.togglePlanMode() }
-                                    },
-                                    onHostedAbort: { controller.interruptSubAgent() },
-                                    onHostedSkill: { skill in
-                                        controller.updateDraft("/\(skill.name)")
-                                        controller.sendDraft()
-                                    }
-                                )
+                    ZStack(alignment: .bottom) {
+                        ChatOverlayVeil(edge: .bottom)
+                        VStack(spacing: 0) {
+                            Color.clear.frame(height: UiMetrics.headerVeilPad)
+                            if let notice = chatUi.notice {
+                                Text(notice)
+                                    .font(.system(size: 12 * scale))
+                                    .foregroundStyle(c.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 14).padding(.vertical, 8)
+                                    .background(c.bgSoft.opacity(0.92))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, 6)
+                            }
+                            if !chatUi.awaitingSessionData {
+                                if let question = chatUi.questions.first {
+                                    QuestionPromptView(
+                                        question: question,
+                                        onSubmit: { answers in chat.answerQuestion(requestId: question.requestId, answers: answers) },
+                                        onCancel: { chat.cancelQuestion(requestId: question.requestId) }
+                                    )
+                                } else {
+                                    ChatComposerView(
+                                        chat: chat,
+                                        appearance: appearance,
+                                        onPreviewAttachment: { _ in },
+                                        enableSkills: true,
+                                        skills: payload?.skills ?? [],
+                                        hostedState: chatUi,
+                                        onHostedDraft: { controller.updateDraft($0) },
+                                        onHostedSend: { controller.sendDraft(); return true },
+                                        onHostedCompact: { controller.compactTask() },
+                                        onHostedSetMode: { active in
+                                            if active != state.planModeActive { controller.togglePlanMode() }
+                                        },
+                                        onHostedAbort: { controller.interruptSubAgent() },
+                                        onHostedSkill: { skill in
+                                            controller.updateDraft("/\(skill.name)")
+                                            controller.sendDraft()
+                                        }
+                                    )
+                                }
                             }
                         }
-                    }
-                    .padding(.bottom, safeArea.bottom)
-                    .frame(maxWidth: .infinity)
-                    .background { ChatOverlayVeil(edge: .bottom) }
-                    .background {
-                        GeometryReader { geo in
-                            Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                        .padding(.bottom, safeArea.bottom)
+                        .frame(maxWidth: .infinity)
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
+                            }
                         }
                     }
                 }
