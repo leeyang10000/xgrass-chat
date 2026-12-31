@@ -66,7 +66,7 @@ private final class TimelineScroller {
 private final class TimelineCoordinator: NSObject, ObservableObject {
     @Published private(set) var following = true
     @Published private(set) var inPrefetchZone = false
-    @Published private(set) var lastTurnOffscreen = false
+    @Published private(set) var farFromBottom = false
 
     let scroller = TimelineScroller()
     var alignmentHandler: ((TimelineAlignmentRequest, Bool) -> Void)?
@@ -203,32 +203,15 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
         let scrollTop = max(0, scroll.contentOffset.y)
         let zone = needsOlderHistoryBuffer(contentMinY: -scrollTop, viewportHeight: viewport)
         if zone != inPrefetchZone { inPrefetchZone = zone }
-        let offscreen = computeLastTurnOffscreen(scroll)
-        if offscreen != lastTurnOffscreen { lastTurnOffscreen = offscreen }
+        let far = ChatFollowPolicy.shouldShowBack(distance: currentDistance(), viewportHeight: viewport)
+        if far != farFromBottom { farFromBottom = far }
     }
 
-    private func computeLastTurnOffscreen(_ scroll: UIScrollView) -> Bool {
-        let viewport = scroll.bounds.height
-        guard viewport > 1 else { return false }
-        guard let startId = lastTurnStartId,
-              let startView = rowViews[startId]?.view,
-              startView.window != nil else {
-            return TurnActions.lastTurnOffscreen(viewportHeight: viewport, bounds: TurnActions.LastTurnBounds())
-        }
-        let viewportTop = scroll.bounds.minY
-        let startFrame = startView.convert(startView.bounds, to: scroll)
-        let minY = startFrame.minY - viewportTop
-        let maxY: CGFloat
-        if let endId = lastEntryId, let endView = rowViews[endId]?.view, endView.window != nil {
-            let endFrame = endView.convert(endView.bounds, to: scroll)
-            maxY = endFrame.maxY - viewportTop
-        } else {
-            maxY = max(minY + 1, viewport)
-        }
-        return TurnActions.lastTurnOffscreen(
-            viewportHeight: viewport,
-            bounds: TurnActions.LastTurnBounds(minY: minY, maxY: maxY, present: true)
-        )
+    private var overlays = EdgeInsets()
+
+    func updateOverlays(_ insets: EdgeInsets) {
+        overlays = insets
+        scheduleRefresh()
     }
 
     // MARK: Scroll observation
@@ -470,8 +453,8 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
 
     private func captureVisibleAnchor() {
         guard let scroll = scroller.scrollView else { return }
-        let viewportTop = scroll.bounds.minY
-        let viewportBottom = scroll.bounds.maxY
+        let viewportTop = scroll.bounds.minY + overlays.top
+        let viewportBottom = scroll.bounds.maxY - overlays.bottom
         var rows: [TimelineAnchorPolicy.RowFrame] = []
         rows.reserveCapacity(rowViews.count)
         for (id, box) in rowViews {
@@ -540,7 +523,7 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
             return
         }
         let frame = view.convert(view.bounds, to: scroll)
-        let currentOffset = frame.minY - scroll.bounds.minY
+        let currentOffset = frame.minY - scroll.bounds.minY - overlays.top
         if let delta = TimelineAnchorPolicy.correctionDelta(currentOffset: currentOffset,
                                                             desiredOffset: pending.anchor.offset) {
             scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x,
@@ -774,6 +757,9 @@ struct ChatTimelineView: View {
                     .onChange(of: outer.size.height) { _, _ in
                         coordinator.requestAutoFollow()
                     }
+                    .onChange(of: EdgeInsets(top: topReserve, leading: 0, bottom: bottomReserve, trailing: 0), initial: true) { _, insets in
+                        coordinator.updateOverlays(insets)
+                    }
                     .onAppear {
                         configureOnAppear(reader: reader, snapshot: snapshot)
                     }
@@ -836,8 +822,7 @@ struct ChatTimelineView: View {
 
     private func timelineStack(snapshot: TimelineSnapshot, outer: GeometryProxy,
                               reader: ScrollViewProxy) -> some View {
-        let reserve = UiMetrics.transcriptReserve(overlayHeight: bottomReserve)
-        let jumpLift = UiMetrics.jumpToBottomLift(overlayHeight: bottomReserve)
+        let reserve = bottomReserve + UiMetrics.transcriptBottomGap
         return ZStack(alignment: .bottom) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -864,7 +849,7 @@ struct ChatTimelineView: View {
                     }
                     Color.clear.frame(height: 1).id(bottomId)
                 }
-                .padding(.top, max(8, topReserve))
+                .padding(.top, topReserve + UiMetrics.transcriptTopGap)
                 .padding(.bottom, reserve)
                 .contentShape(Rectangle())
                 .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
@@ -872,29 +857,28 @@ struct ChatTimelineView: View {
             }
             .coordinateSpace(name: "timeline")
             .scrollDismissesKeyboard(.never)
-            HStack(spacing: 10) {
-                Spacer(minLength: 0)
-                if !coordinator.following && coordinator.lastTurnOffscreen && !state.entries.isEmpty {
+            Group {
+                if !coordinator.following && coordinator.farFromBottom && !state.entries.isEmpty {
                     Button {
                         coordinator.requestExplicitBackToBottom()
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(c.text)
+                            .foregroundStyle(c.secondary)
                             .frame(width: 44, height: 44)
-                            .background(.ultraThinMaterial)
-                            .background(c.surface.opacity(0.72))
+                            .background(c.surfaceStrong)
                             .clipShape(Circle())
-                            .overlay(Circle().stroke(c.borderStrong, lineWidth: 0.5))
-                            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
+                            .overlay(Circle().stroke(c.border, lineWidth: 0.5))
+                            .shadow(color: .black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)), radius: UiMetrics.composerShadow, y: 1)
                     }
                     .buttonStyle(.plain)
                     .contentShape(Circle())
                     .accessibilityLabel("回到底部")
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.trailing, UiMetrics.readingGutter)
-            .padding(.bottom, jumpLift)
+            .padding(.bottom, reserve)
             .zIndex(20)
         }
         .frame(width: outer.size.width, height: outer.size.height)
@@ -1037,7 +1021,7 @@ struct ChatTimelineView: View {
         }
         .padding(.top, gap)
         .padding(.horizontal, UiMetrics.readingGutter)
-        .frame(maxWidth: min(UiMetrics.readingMaxWidth, max(0, width - 0)), alignment: .center)
+        .frame(maxWidth: UiMetrics.columnMaxWidth, alignment: .center)
         .frame(maxWidth: .infinity)
     }
 
@@ -1053,7 +1037,7 @@ struct ChatTimelineView: View {
     }
 
     private func userRow(_ user: UserEntry, width: CGFloat) -> some View {
-        let column = min(width, UiMetrics.readingMaxWidth) - UiMetrics.readingGutter * 2
+        let column = UiMetrics.readingContentWidth(viewportWidth: width)
         let maxBubble = min(525, max(96, column * UiMetrics.userBubbleMaxFraction))
         return HStack {
             Spacer(minLength: 24)
@@ -1066,13 +1050,13 @@ struct ChatTimelineView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         if user.plan {
                             Label("计划模式", systemImage: "list.bullet.clipboard")
-                                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.blue)
+                                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.userBubbleForeground)
                         }
                         Text(user.text)
                             .font(.system(size: UiMetrics.chatTextSize * scale, weight: .regular))
                             .tracking(0)
                             .lineSpacing(UiMetrics.chatLineSpacing(for: UiMetrics.chatTextSize * scale))
-                            .foregroundStyle(c.text)
+                            .foregroundStyle(c.userBubbleForeground)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .contextMenu {
@@ -1083,7 +1067,7 @@ struct ChatTimelineView: View {
                             }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(c.bubble)
+                    .background(c.userBubble)
                     .clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
                     .frame(maxWidth: maxBubble, alignment: .trailing)
                 }

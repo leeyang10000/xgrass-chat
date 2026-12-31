@@ -35,6 +35,9 @@ struct XColors {
     var primaryForeground: Color { dark ? XTheme.color("#171717") : XTheme.color("#FAFAFA") }
     var onDanger: Color { dark ? XTheme.color("#450A0A") : .white }
     var ring: Color { dark ? XTheme.color("#737373") : XTheme.color("#A1A1A1") }
+    /// Doubao-like user bubble: saturated blue with white text in both themes.
+    var userBubble: Color { XTheme.color("#1368EF") }
+    var userBubbleForeground: Color { .white }
 }
 
 struct PaletteTokens {

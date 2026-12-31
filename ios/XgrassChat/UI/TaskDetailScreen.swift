@@ -71,6 +71,21 @@ struct TaskDetailScreen: View {
                 XButton(text: en ? "Back" : "返回", kind: .secondary, action: onBack)
                 Spacer()
             } else {
+                taskTimeline
+            }
+        }
+        .background(c.bg.ignoresSafeArea())
+        .onAppear { controller.start() }
+        .onDisappear { controller.close() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { controller.calibrate() }
+        }
+    }
+
+    private var taskTimeline: some View {
+        GeometryReader { geo in
+            let safeArea = ChatSafeArea(geo)
+            Group {
                 ChatTimelineView(
                     state: chatUi,
                     codeCollapsed: settings.codeBlockCollapsed,
@@ -89,17 +104,16 @@ struct TaskDetailScreen: View {
                     loadKbPage: { docId, pageNo in
                         try await controller.loadKbPage(docId: docId, pageNo: pageNo)
                     },
-                    topReserve: UiMetrics.transcriptReserve(overlayHeight: headerOverlayHeight),
-                    bottomReserve: UiMetrics.transcriptReserve(overlayHeight: composerOverlayHeight)
+                    topReserve: headerOverlayHeight,
+                    bottomReserve: composerOverlayHeight
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }
-                .ignoresSafeArea(edges: [.top, .bottom])
                 .overlay(alignment: .top) {
                     screenHeader
-                        .safeAreaPadding(.top)
+                        .padding(.top, safeArea.insets.top)
                         .frame(maxWidth: .infinity)
-                        .background { ChatHeaderVeil().ignoresSafeArea(edges: .top) }
+                        .background { ChatOverlayVeil(edge: .top) }
                         .background {
                             GeometryReader { geo in
                                 Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
@@ -108,6 +122,7 @@ struct TaskDetailScreen: View {
                 }
                 .overlay(alignment: .bottom) {
                     VStack(spacing: 0) {
+                        Color.clear.frame(height: UiMetrics.headerVeilPad)
                         if let notice = chatUi.notice {
                             Text(notice)
                                 .font(.system(size: 12 * scale))
@@ -149,32 +164,19 @@ struct TaskDetailScreen: View {
                             }
                         }
                     }
+                    .padding(.bottom, safeArea.bottom)
                     .frame(maxWidth: .infinity)
-                    .safeAreaPadding(.bottom)
-                    .background {
-                        LinearGradient(
-                            colors: [c.bg.opacity(0), c.bg.opacity(0.1), c.surface.opacity(UiMetrics.composerDockOpacity)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .ignoresSafeArea(edges: .bottom)
-                        .allowsHitTesting(false)
-                    }
+                    .background { ChatOverlayVeil(edge: .bottom) }
                     .background {
                         GeometryReader { geo in
                             Color.clear.preference(key: ComposerOverlayHeightKey.self, value: geo.size.height)
                         }
                     }
                 }
-                .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
-                .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
             }
+            .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
+            .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
         }
-        .background(c.bg.ignoresSafeArea())
-        .onAppear { controller.start() }
-        .onDisappear { controller.close() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { controller.calibrate() }
-        }
+        .ignoresSafeArea(.container, edges: .vertical)
     }
 }

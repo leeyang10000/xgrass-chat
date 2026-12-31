@@ -44,12 +44,11 @@ class UiMetricsTest {
     }
 
     @Test
-    fun readingColumnIsCappedAt720AndKeeps16Gutter() {
-        assertEquals(288f, UiMetrics.readingContentWidth(320f))
-        assertEquals(328f, UiMetrics.readingContentWidth(360f))
-        assertEquals(688f, UiMetrics.readingContentWidth(720f))
-        assertEquals(720f, UiMetrics.readingContentWidth(800f))
-        assertEquals(720f, UiMetrics.readingContentWidth(1200f))
+    fun readingColumnMatchesComposerOnPhonesAndTablets() {
+        assertEquals(292f, UiMetrics.readingContentWidth(320f))
+        assertEquals(347f, UiMetrics.readingContentWidth(375f))
+        assertEquals(772f, UiMetrics.readingContentWidth(800f))
+        assertEquals(780f, UiMetrics.readingContentWidth(1200f))
         assertEquals(0f, UiMetrics.readingContentWidth(0f))
     }
 
@@ -162,17 +161,17 @@ class UiMetricsTest {
         assertFalse(state.following)
         assertTrue(state.userDragging)
         // Even at bottom, the active gesture keeps follow off until it settles.
-        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = false, drawerActive = false)
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, farFromBottom = false, drawerActive = false)
         assertFalse(state.following)
         // Release with fling still in progress must not resume follow or align.
         state = ChatFollowPolicy.onDragEnded(state, scrollInProgress = true)
         assertTrue(state.userFlinging)
         assertFalse(ChatFollowPolicy.canAutoAlign(state, generationMatches = true, drawerActive = false))
-        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = true, drawerActive = false)
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, farFromBottom = true, drawerActive = false)
         assertFalse(state.following)
         // Fling ends at the bottom: viewport recovers follow on idle.
         state = ChatFollowPolicy.onScrollIdle(state)
-        state = ChatFollowPolicy.onViewport(state, atBottom = true, lastTurnHidden = true, drawerActive = false)
+        state = ChatFollowPolicy.onViewport(state, atBottom = true, farFromBottom = true, drawerActive = false)
         assertTrue(state.following)
         assertFalse(state.showBackToBottom)
         // Drawer active blocks auto alignment even when following.
@@ -187,6 +186,24 @@ class UiMetricsTest {
         assertFalse(explicit.showBackToBottom)
         assertTrue(ChatFollowPolicy.canAutoAlign(explicit, generationMatches = true, drawerActive = false))
         assertFalse(ChatFollowPolicy.canAutoAlign(explicit.copy(following = false), generationMatches = true, drawerActive = false))
+        assertEquals(0.5f, ChatFollowPolicy.showBackViewportFraction)
+        assertFalse(ChatFollowPolicy.shouldShowBack(200f, 600f))
+        assertTrue(ChatFollowPolicy.shouldShowBack(300f, 600f))
+        assertFalse(ChatFollowPolicy.shouldShowBack(300f, 0f))
+        val away = ChatFollowPolicy.onViewport(
+            ChatFollowState(following = false),
+            atBottom = false,
+            farFromBottom = true,
+            drawerActive = false,
+        )
+        assertTrue(away.showBackToBottom)
+        val near = ChatFollowPolicy.onViewport(
+            ChatFollowState(following = false),
+            atBottom = false,
+            farFromBottom = false,
+            drawerActive = false,
+        )
+        assertFalse(near.showBackToBottom)
     }
 
     @Test
@@ -221,7 +238,7 @@ class UiMetricsTest {
         assertEquals(12f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.AssistantCard))
         assertEquals(12f, timelineGapBefore(TimelineRowKind.AssistantBody, TimelineRowKind.TaskOrReport))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.TaskOrReport, TimelineRowKind.TaskOrReport))
-        assertEquals(8f, timelineGapBefore(null, TimelineRowKind.User))
+        assertEquals(0f, timelineGapBefore(null, TimelineRowKind.User))
         assertEquals(8f, timelineGapBefore(TimelineRowKind.HistoryEdge, TimelineRowKind.User))
     }
 
@@ -247,24 +264,27 @@ class UiMetricsTest {
         assertEquals(14f, UiRadius.xl.value)
         assertEquals(12f, UiRadius.group.value)
         assertEquals(12f, UiRadius.bubble.value)
-        assertEquals(16f, UiRadius.composer.value)
+        assertEquals(UiMetrics.composerRadius, UiRadius.composer.value)
     }
 
     @Test
     fun composerRadiiAndSharedDimensionsAreFrozen() {
-        assertEquals(16f, UiMetrics.composerRadius)
-        assertEquals(16f, UiMetrics.composerMultilineRadius)
-        assertEquals(0.72f, UiMetrics.composerFillOpacity)
-        assertEquals(0.28f, UiMetrics.composerDockOpacity)
-        assertEquals(120f, UiMetrics.transcriptReserve(120f), 0.001f)
-        assertEquals(16f, UiMetrics.transcriptReserve(0f), 0.001f)
-        assertEquals(116f, UiMetrics.jumpToBottomLift(120f), 0.001f)
-        assertEquals(696f, UiMetrics.composerMaxWidth)
+        assertEquals(12f, UiMetrics.composerRadius)
+        assertEquals(12f, UiMetrics.composerMultilineRadius)
+        assertEquals(0.95f, UiMetrics.composerFillOpacity)
+        assertEquals(0.90f, UiMetrics.veilOpacity)
+        assertEquals(0.78f, UiMetrics.headerVeilStop)
+        assertEquals(16f, UiMetrics.headerVeilPad)
+        assertEquals(72f, UiMetrics.headerHeight)
+        assertEquals(80f, UiMetrics.footerVeilHeight)
+        assertEquals(18f, UiMetrics.transcriptTopGap)
+        assertEquals(16f, UiMetrics.transcriptBottomGap)
+        assertEquals(UiMetrics.readingMaxWidth, UiMetrics.composerMaxWidth - 2 * UiMetrics.composerInset)
         assertEquals(48f, UiMetrics.composerInputMinHeight)
         assertEquals(34f, UiMetrics.composerKey)
-        assertEquals(720f, UiMetrics.readingMaxWidth)
+        assertEquals(780f, UiMetrics.readingMaxWidth)
         assertEquals(0.70f, UiMetrics.userBubbleMaxFraction)
-        assertEquals(12f, UiMetrics.userBubbleRadius)
+        assertEquals(8f, UiMetrics.userBubbleRadius)
         assertEquals(24f, UiMetrics.processLead)
         assertEquals(8f, UiMetrics.processGap)
         assertEquals(32f, UiMetrics.processIndent)

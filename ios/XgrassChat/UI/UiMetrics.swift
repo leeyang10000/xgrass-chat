@@ -28,35 +28,39 @@ enum UiRadius {
     static let group: CGFloat = 12
     /// User bubbles and approval cards (12).
     static let bubble: CGFloat = 12
-    /// Composer card (16).
-    static let composer: CGFloat = 16
+    static let composer = UiMetrics.composerRadius
 }
 
 enum UiMetrics {
-    static let headerHeight: CGFloat = 56
+    static let headerHeight: CGFloat = 72
     static let touchTarget: CGFloat = 44
     static let touchHeight: CGFloat = 48
-    static let readingMaxWidth: CGFloat = 720
-    static let readingGutter: CGFloat = 16
-    /// Bottom inset so the last transcript row sits above the composer fade.
-    static let transcriptBottomFade: CGFloat = 16
+    static let readingMaxWidth: CGFloat = 780
+    static let readingGutter: CGFloat = 14
+    static let columnMaxWidth = readingMaxWidth + 2 * readingGutter
+    static let transcriptTopGap: CGFloat = 18
+    static let transcriptBottomGap: CGFloat = 16
+    static let veilOpacity = 0.90
+    static let headerVeilStop: CGFloat = 0.78
+    static let headerVeilPad: CGFloat = 16
+    static let footerVeilHeight: CGFloat = 80
     static let drawerWidth: CGFloat = 320
     static let drawerMinResidual: CGFloat = 56
     /// Chat stays full size while the drawer is open; only translation + radius.
     static let drawerCardScale: CGFloat = 1
     static let drawerCardRadius: CGFloat = 16
     static let userBubbleMaxFraction: CGFloat = 0.70
-    static let userBubbleRadius: CGFloat = 12
+    static let userBubbleRadius: CGFloat = 8
     static let userImageThumb: CGFloat = 132
     static let composerImageThumb: CGFloat = 64
     static let processLead: CGFloat = 24
     static let processGap: CGFloat = 8
     static let processIndent: CGFloat = 32
     static let processMinHeight: CGFloat = 32
-    static let composerMaxWidth: CGFloat = 696
-    static let composerInset: CGFloat = readingGutter
-    static let composerRadius: CGFloat = 16
-    static let composerMultilineRadius: CGFloat = 16
+    static let composerMaxWidth = columnMaxWidth
+    static let composerInset = readingGutter
+    static let composerRadius: CGFloat = 12
+    static let composerMultilineRadius = composerRadius
     static let composerActionSize: CGFloat = 34
     static let composerFieldMinHeight: CGFloat = 48
     static let composerVerticalInset: CGFloat = 12
@@ -70,25 +74,11 @@ enum UiMetrics {
     }
     static let composerMaxLinesMin = 2
     static let composerMaxLinesMax = 6
-    /// Doubao-like floating pill: large soft halo, not a tight drop.
-    static let composerShadow: CGFloat = 22
-    static let composerShadowY: CGFloat = 6
-    static let composerShadowAlphaLight: CGFloat = 0.22
-    static let composerShadowAlphaDark: CGFloat = 0.42
-    static let composerPadTop: CGFloat = 12
-    static let composerPadBottom: CGFloat = 20
-    /// Surface mix over ultra-thin material so messages remain visible under the pill.
-    static let composerFillOpacity: CGFloat = 0.55
-    /// Soft veil from the composer into the home-indicator area.
-    static let composerDockOpacity: CGFloat = 0.28
-
-    static func transcriptReserve(overlayHeight: CGFloat) -> CGFloat {
-        max(transcriptBottomFade, overlayHeight)
-    }
-
-    static func jumpToBottomLift(overlayHeight: CGFloat) -> CGFloat {
-        max(transcriptBottomFade, overlayHeight - composerPadTop + 8)
-    }
+    static let composerShadow: CGFloat = 3
+    static let composerShadowAlphaLight: CGFloat = 0.08
+    static let composerShadowAlphaDark: CGFloat = 0.22
+    static let composerPadBottom: CGFloat = 8
+    static let composerFillOpacity: CGFloat = 0.95
 
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
@@ -432,30 +422,48 @@ enum HeaderOverlayHeightKey: PreferenceKey {
     }
 }
 
-/// Frosted strip for the floating chat header so transcript rows show through.
-struct ChatHeaderVeil: View {
+@MainActor
+struct ChatSafeArea {
+    let insets: EdgeInsets
+    let bottom: CGFloat
+
+    init(_ geo: GeometryProxy) {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+        let safe = window?.safeAreaInsets ?? .zero
+        let reported = geo.safeAreaInsets
+        insets = EdgeInsets(top: max(reported.top, safe.top), leading: max(reported.leading, safe.left),
+                            bottom: max(reported.bottom, safe.bottom), trailing: max(reported.trailing, safe.right))
+        bottom = UiMetrics.drawerChatBottomPadding(
+            safeBottom: safe.bottom,
+            heightGap: max(0, (window?.bounds.height ?? geo.size.height) - geo.size.height)
+        )
+    }
+}
+
+struct ChatOverlayVeil: View {
+    let edge: VerticalEdge
     @Environment(\.xColors) private var c
+
     var body: some View {
-        Rectangle()
+        let footer = edge == .bottom
+        return Rectangle()
             .fill(.ultraThinMaterial)
-            .overlay {
-                LinearGradient(
-                    colors: [
-                        c.surface.opacity(UiMetrics.composerFillOpacity),
-                        c.surface.opacity(UiMetrics.composerDockOpacity),
-                        c.bg.opacity(0),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
+            .overlay(c.bg.opacity(footer ? UiMetrics.composerFillOpacity : UiMetrics.veilOpacity))
             .mask {
                 LinearGradient(
-                    colors: [.black, .black, .black.opacity(0.4), .clear],
-                    startPoint: .top,
-                    endPoint: .bottom
+                    stops: [
+                        .init(color: .black, location: UiMetrics.headerVeilStop),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: footer ? .bottom : .top,
+                    endPoint: footer ? .top : .bottom
                 )
             }
+            .frame(maxHeight: footer ? UiMetrics.footerVeilHeight : .infinity)
+            .frame(maxHeight: .infinity, alignment: .bottom)
             .allowsHitTesting(false)
     }
 }
@@ -704,7 +712,8 @@ func timelineBottomOffset(contentHeight: CGFloat, boundsHeight: CGFloat, topInse
 }
 
 func timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind) -> CGFloat {
-    guard let previous, previous != .historyEdge else { return 8 }
+    guard let previous else { return 0 }
+    if previous == .historyEdge { return 8 }
     switch current {
     case .historyEdge: return 8
     case .turnActions: return 4

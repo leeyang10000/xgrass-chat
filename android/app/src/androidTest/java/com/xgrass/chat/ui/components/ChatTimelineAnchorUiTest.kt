@@ -1,11 +1,17 @@
 package com.xgrass.chat.ui.components
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.xgrass.chat.data.AppearanceState
 import com.xgrass.chat.domain.ChatEntry
@@ -26,6 +32,52 @@ class ChatTimelineAnchorUiTest {
 
     private fun rows(range: IntRange) = range.map { index ->
         UserEntry(id = "u-$index", text = "message $index", timestamp = index.toLong())
+    }
+
+    @Test
+    fun rowsScrollBehindBothBarsAndFollowTheGrowingComposer() {
+        val entries = rows(1..40)
+        val dock = mutableStateOf(72.dp)
+        val follow = mutableStateOf(false)
+        lateinit var list: LazyListState
+        compose.setContent {
+            XgrassTheme(AppearanceState(locale = "en")) {
+                val state = rememberLazyListState()
+                list = state
+                if (follow.value) rememberChatFollowController(state, entries, generation = 1L)
+                ChatViewport(Modifier.fillMaxWidth().height(400.dp), hasMessages = true) {
+                    ChatTimeline(
+                        entries = entries, todos = emptyList(), listState = state,
+                        onOpenTask = {}, onOpenPreview = {}, topReserve = 56.dp, bottomReserve = dock.value,
+                    )
+                    Box(Modifier.fillMaxWidth().height(56.dp).chatSurface(ChatSurface.Header))
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(dock.value).chatSurface(ChatSurface.Footer))
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(60.dp).chatSurface(ChatSurface.Composer))
+                }
+            }
+        }
+        compose.runOnIdle {
+            assertEquals(with(compose.density) { 74.dp.roundToPx() }, list.layoutInfo.beforeContentPadding)
+            assertEquals(0, list.layoutInfo.visibleItemsInfo.first().offset)
+            list.requestScrollToItem(15)
+        }
+        compose.runOnIdle {
+            val layout = list.layoutInfo
+            assertTrue(layout.visibleItemsInfo.first().offset < -with(compose.density) { 18.dp.roundToPx() })
+            val last = layout.visibleItemsInfo.last()
+            assertTrue(last.offset + last.size > layout.viewportEndOffset - with(compose.density) { dock.value.roundToPx() })
+            follow.value = true
+        }
+        for (height in listOf(72.dp, 140.dp)) {
+            compose.runOnIdle { dock.value = height }
+            val expected = with(compose.density) { (height + 16.dp).roundToPx() }
+            compose.waitUntil(timeoutMillis = 5000) {
+                val layout = list.layoutInfo
+                val last = layout.visibleItemsInfo.lastOrNull()
+                last != null && last.index == entries.lastIndex && layout.afterContentPadding == expected &&
+                    abs(layout.viewportEndOffset - last.offset - last.size - expected) <= 1
+            }
+        }
     }
 
     @Test

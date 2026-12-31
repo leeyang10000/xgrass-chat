@@ -25,15 +25,12 @@ struct ChatScreen: View {
 
     var body: some View {
         GeometryReader { geo in
-            let windowInsets = windowSafeAreaInsets()
-            let insets = resolvedInsets(geo.safeAreaInsets, window: windowInsets)
+            let safeArea = ChatSafeArea(geo)
+            let insets = safeArea.insets
             let size = geo.size
             let drawerW = UiMetrics.drawerWidth(windowWidth: size.width, leftInset: insets.leading)
             let topInset = UiMetrics.drawerChatTopPadding(safeTop: insets.top)
-            let bottomInset = UiMetrics.drawerChatBottomPadding(
-                safeBottom: windowInsets.bottom,
-                heightGap: max(0, windowBounds().height - size.height)
-            )
+            let bottomInset = safeArea.bottom
             DrawerStage(
                 open: $drawerOpen,
                 generation: session.generation,
@@ -70,31 +67,6 @@ struct ChatScreen: View {
         .background(c.bg.ignoresSafeArea(.container))
     }
 
-    private func resolvedInsets(_ reported: EdgeInsets, window: EdgeInsets) -> EdgeInsets {
-        EdgeInsets(
-            top: max(reported.top, window.top),
-            leading: max(reported.leading, window.leading),
-            bottom: max(reported.bottom, window.bottom),
-            trailing: max(reported.trailing, window.trailing)
-        )
-    }
-
-    private func keyWindow() -> UIWindow? {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow)
-    }
-
-    private func windowSafeAreaInsets() -> EdgeInsets {
-        let inset = keyWindow()?.safeAreaInsets ?? .zero
-        return EdgeInsets(top: inset.top, leading: inset.left, bottom: inset.bottom, trailing: inset.right)
-    }
-
-    private func windowBounds() -> CGSize {
-        keyWindow()?.bounds.size ?? .zero
-    }
-
     private func chatColumn(topInset: CGFloat, bottomInset: CGFloat, leadingInset: CGFloat, trailingInset: CGFloat) -> some View {
         ChatTimelineView(state: chat.state, codeCollapsed: settings.codeBlockCollapsed,
                          streamStatus: chat.state.streamStatus,
@@ -108,8 +80,8 @@ struct ChatScreen: View {
                          loadKbPage: { docId, pageNo in
                              try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
                          },
-                         topReserve: UiMetrics.transcriptReserve(overlayHeight: headerOverlayHeight),
-                         bottomReserve: UiMetrics.transcriptReserve(overlayHeight: composerOverlayHeight))
+                         topReserve: headerOverlayHeight,
+                         bottomReserve: composerOverlayHeight)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transaction { $0.animation = nil }
             .overlay(alignment: .top) {
@@ -118,7 +90,7 @@ struct ChatScreen: View {
                     .id(session.generation)
                     .padding(.top, topInset)
                     .frame(maxWidth: .infinity)
-                    .background { ChatHeaderVeil().ignoresSafeArea(edges: .top) }
+                    .background { ChatOverlayVeil(edge: .top) }
                     .background {
                         GeometryReader { geo in
                             Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
@@ -127,6 +99,7 @@ struct ChatScreen: View {
             }
             .overlay(alignment: .bottom) {
                 VStack(spacing: 0) {
+                    Color.clear.frame(height: UiMetrics.headerVeilPad)
                     if let notice = chat.state.notice {
                         HStack(spacing: 8) {
                             Text(notice).font(.system(size: 12 * scale)).foregroundStyle(c.secondary)
@@ -144,13 +117,7 @@ struct ChatScreen: View {
                 .padding(.bottom, bottomInset)
                 .frame(maxWidth: .infinity)
                 .background {
-                    LinearGradient(
-                        colors: [c.bg.opacity(0), c.bg.opacity(0.1), c.surface.opacity(UiMetrics.composerDockOpacity)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .ignoresSafeArea(edges: .bottom)
-                    .allowsHitTesting(false)
+                    ChatOverlayVeil(edge: .bottom)
                 }
                 .background {
                     GeometryReader { geo in
@@ -484,8 +451,10 @@ private struct ChatHeader: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, UiSpace.lg)
-        .padding(.vertical, UiSpace.xs)
+        .padding(.top, UiSpace.md)
+        .padding(.bottom, UiSpace.md)
         .frame(minHeight: UiMetrics.headerHeight)
+        .padding(.bottom, UiMetrics.headerVeilPad)
     }
 
     private func contextUsage(_ percent: Int) -> some View {

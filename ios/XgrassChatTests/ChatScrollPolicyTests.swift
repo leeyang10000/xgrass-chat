@@ -282,6 +282,13 @@ final class ChatFollowPolicyTests: XCTestCase {
         XCTAssertTrue(policy.following)
         XCTAssertNotNil(policy.request(.autoFollow, generation: 1, scrollViewScrolling: false))
     }
+
+    func testJumpControlAppearsAfterHalfAViewportOfSlack() {
+        XCTAssertEqual(ChatFollowPolicy.showBackViewportFraction, 0.5, accuracy: 0.001)
+        XCTAssertFalse(ChatFollowPolicy.shouldShowBack(distance: 200, viewportHeight: 600))
+        XCTAssertTrue(ChatFollowPolicy.shouldShowBack(distance: 300, viewportHeight: 600))
+        XCTAssertFalse(ChatFollowPolicy.shouldShowBack(distance: 300, viewportHeight: 0))
+    }
 }
 
 final class OlderPaginationGuardTests: XCTestCase {

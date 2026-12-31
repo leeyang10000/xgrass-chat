@@ -573,9 +573,9 @@ struct AppearanceSettingsPage: View {
                         Spacer()
                         Text("示例消息随设置实时预览")
                             .font(.system(size: CGFloat(appearance.state.chatFontSize)))
-                            .foregroundStyle(c.text)
+                            .foregroundStyle(c.userBubbleForeground)
                             .padding(.horizontal, 15).padding(.vertical, 11)
-                            .background(c.bubble).clipShape(RoundedRectangle(cornerRadius: UiRadius.bubble))
+                            .background(c.userBubble).clipShape(RoundedRectangle(cornerRadius: UiMetrics.userBubbleRadius, style: .continuous))
                     }
                     Text("Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。")
                         .font(.system(size: CGFloat(appearance.state.chatFontSize)))

@@ -184,8 +184,8 @@ fun ChatComposer(
 
     Column(
         Modifier.widthIn(max = UiMetrics.composerMaxWidth.dp).fillMaxWidth()
-            .padding(horizontal = UiMetrics.readingGutter.dp)
-            .padding(top = UiMetrics.composerPadTop.dp, bottom = UiMetrics.composerPadBottom.dp),
+            .padding(horizontal = UiMetrics.composerInset.dp)
+            .padding(bottom = UiMetrics.composerPadBottom.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (chat.queued.isNotEmpty()) {
@@ -345,20 +345,14 @@ fun ChatComposer(
         Column(
             Modifier.fillMaxWidth()
                 .shadow(
-                    if (glow) 6.dp else 10.dp,
-                    panelShape,
-                    clip = false,
-                    ambientColor = shadowTint.copy(alpha = shadowAlpha * 0.55f),
-                    spotColor = shadowTint.copy(alpha = shadowAlpha * 0.45f),
-                )
-                .shadow(
-                    if (glow) 12.dp else UiMetrics.composerShadow.dp,
+                    if (glow) 8.dp else UiMetrics.composerShadow.dp,
                     panelShape,
                     clip = false,
                     ambientColor = shadowTint.copy(alpha = shadowAlpha),
                     spotColor = shadowTint.copy(alpha = shadowAlpha * 0.85f),
                 )
-                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), panelShape)
+                .clip(panelShape)
+                .chatSurface(ChatSurface.Composer)
                 .border(
                     1.dp,
                     if (inputFocused) c.green.copy(alpha = 0.45f) else c.borderStrong,

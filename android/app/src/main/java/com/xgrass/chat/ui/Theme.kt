@@ -133,6 +133,9 @@ data class XColors(
     val primaryForeground: Color get() = if (dark) Color(0xFF171717) else Color(0xFFFAFAFA)
     val onDanger: Color get() = if (dark) Color(0xFF450A0A) else Color.White
     val ring: Color get() = if (dark) Color(0xFF737373) else Color(0xFFA1A1A1)
+    /** Doubao-like user bubble: saturated blue with white text in both themes. */
+    val userBubble: Color get() = Color(0xFF1368EF)
+    val userBubbleForeground: Color get() = Color.White
 }
 
 /** Testable token row matching one resolved CSS cascade combination. */

@@ -8,6 +8,7 @@ import {
   maxScrollTop,
   shouldPreventEdgeWheel,
   shouldShowBack,
+  SHOW_BACK_VIEWPORT_FRACTION,
 } from "./useFollowScroll.ts";
 
 test("distanceFromBottom is the slack under the fold", () => {
@@ -21,26 +22,31 @@ test("distanceFromBottom is the slack under the fold", () => {
   );
 });
 
-test("back control needs both overflow and the last round off-screen", () => {
+test("back control needs overflow and about half a viewport of slack", () => {
+  assert.equal(SHOW_BACK_VIEWPORT_FRACTION, 0.5);
   assert.equal(
     hasScrollbar({ scrollHeight: 600, clientHeight: 600 }),
     false,
   );
   assert.equal(
-    shouldShowBack({ scrollHeight: 600, scrollTop: 0, clientHeight: 600 }, false),
+    shouldShowBack({ scrollHeight: 600, scrollTop: 0, clientHeight: 600 }),
     false,
   );
   assert.equal(
-    shouldShowBack({ scrollHeight: 2000, scrollTop: 1400, clientHeight: 600 }, false),
+    shouldShowBack({ scrollHeight: 2000, scrollTop: 1400, clientHeight: 600 }),
     false,
   );
   assert.equal(
-    shouldShowBack({ scrollHeight: 2000, scrollTop: 200, clientHeight: 600 }, true),
+    shouldShowBack({ scrollHeight: 2000, scrollTop: 200, clientHeight: 600 }),
     true,
   );
   assert.equal(
-    shouldShowBack({ scrollHeight: 2000, scrollTop: 1200, clientHeight: 600 }, false),
+    shouldShowBack({ scrollHeight: 2000, scrollTop: 1200, clientHeight: 600 }),
     false,
+  );
+  assert.equal(
+    shouldShowBack({ scrollHeight: 2000, scrollTop: 1099, clientHeight: 600 }),
+    true,
   );
 });
 
@@ -51,7 +57,7 @@ test("landing on the latest row keeps follow even after a restore jump", () => {
     previousTop: 400,
     distance: FOLLOW_BOTTOM_PX,
     overflow: true,
-    lastTurnHidden: false,
+    viewportHeight: 600,
   });
   assert.deepEqual(atBottom, { following: true, showBack: false });
 });
@@ -61,22 +67,22 @@ test("scrolling up away from the latest row unfollows when content overflows", (
     following: true,
     scrollTop: 200,
     previousTop: 1400,
-    distance: 200,
+    distance: 400,
     overflow: true,
-    lastTurnHidden: true,
+    viewportHeight: 600,
   });
   assert.equal(up.following, false);
   assert.equal(up.showBack, true);
 });
 
-test("scrolling up inside a tall last round does not show the back control", () => {
+test("scrolling up less than half a viewport does not show the back control", () => {
   const up = applyUserScroll({
     following: true,
     scrollTop: 1200,
     previousTop: 1400,
     distance: 200,
     overflow: true,
-    lastTurnHidden: false,
+    viewportHeight: 600,
   });
   assert.equal(up.following, false);
   assert.equal(up.showBack, false);
@@ -89,7 +95,7 @@ test("scrolling up with no scrollbar never shows the back control", () => {
     previousTop: 2,
     distance: 8,
     overflow: false,
-    lastTurnHidden: true,
+    viewportHeight: 600,
   });
   assert.equal(up.showBack, false);
 });
@@ -129,7 +135,7 @@ test("content growth while following does not look like a user scroll-up", () =>
     previousTop: 1400,
     distance: 80,
     overflow: true,
-    lastTurnHidden: false,
+    viewportHeight: 600,
   });
   assert.deepEqual(grew, { following: true, showBack: false });
 });

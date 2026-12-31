@@ -128,23 +128,26 @@ fun ChatTimeline(
     onQuote: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
-    topReserve: Dp = UiSpace.md,
-    bottomReserve: Dp = UiMetrics.transcriptBottomFade.dp,
+    topReserve: Dp = 0.dp,
+    bottomReserve: Dp = 0.dp,
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
     val lastUserIndex = remember(entries) { lastUserEntryIndex(entries) }
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = maxOf(UiSpace.md, topReserve), bottom = bottomReserve),
+        modifier = Modifier.fillMaxSize().transcriptSource(),
+        contentPadding = PaddingValues(
+            top = topReserve + UiMetrics.transcriptTopGap.dp,
+            bottom = bottomReserve + UiMetrics.transcriptBottomGap.dp,
+        ),
     ) {
         itemsIndexed(entries, key = { _, entry -> entry.id }, contentType = { _, entry -> rowKind(entry) }) { index, entry ->
             val previous = entries.getOrNull(index - 1)?.let(::rowKind)
             val gap = timelineGapBefore(previous, rowKind(entry)).dp
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                 Box(
-                    Modifier.widthIn(max = UiMetrics.readingMaxWidth.dp).fillMaxWidth()
+                    Modifier.widthIn(max = UiMetrics.columnMaxWidth.dp).fillMaxWidth()
                         .padding(top = gap).padding(horizontal = UiMetrics.readingGutter.dp),
                 ) {
                     when (entry) {
@@ -197,19 +200,19 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
                 val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
                 var menu by remember { mutableStateOf(false) }
                 Column(
-                    Modifier.background(c.bubble, shape)
+                    Modifier.background(c.userBubble, shape)
                         .combinedClickable(onClick = {}, onLongClick = { menu = true })
                         .padding(horizontal = UiMetrics.userBubblePaddingH.dp, vertical = UiMetrics.userBubblePaddingV.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (entry.plan) {
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.Assignment, null, tint = c.blue, modifier = Modifier.size(12.dp))
-                            Text(if (LocalAppLocale.current == "en") "Plan mode" else "计划模式", color = c.blue,
+                            Icon(Icons.Outlined.Assignment, null, tint = c.userBubbleForeground, modifier = Modifier.size(12.dp))
+                            Text(if (LocalAppLocale.current == "en") "Plan mode" else "计划模式", color = c.userBubbleForeground,
                                 style = XType.base(10f * scale, 1.35f, FontWeight.SemiBold))
                         }
                     }
-                    SelectionContainer { Text(entry.text, color = c.text, style = XType.chatBody(scale)) }
+                    SelectionContainer { Text(entry.text, color = c.userBubbleForeground, style = XType.chatBody(scale)) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
                             text = { Text(if (LocalAppLocale.current == "en") "Quote" else "引用") },

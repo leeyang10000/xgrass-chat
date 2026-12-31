@@ -520,8 +520,8 @@ private fun AppearancePage(container: AppContainer, onBack: () -> Unit) {
             SettingsGroup {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("预览", color = c.tertiary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                    Text("示例消息随设置实时预览", style = XType.chatBody(appearance.chatFontSize / UiMetrics.chatTextSize), color = c.text,
-                        modifier = Modifier.align(Alignment.End).background(c.bubble, RoundedCornerShape(UiRadius.bubble)).padding(horizontal = 16.dp, vertical = 9.dp))
+                    Text("示例消息随设置实时预览", style = XType.chatBody(appearance.chatFontSize / UiMetrics.chatTextSize), color = c.userBubbleForeground,
+                        modifier = Modifier.align(Alignment.End).background(c.userBubble, RoundedCornerShape(UiMetrics.userBubbleRadius.dp)).padding(horizontal = 16.dp, vertical = 9.dp))
                     Text(
                         "Xgrass 节点回复使用正文样式，支持 Markdown 流式输出。",
                         style = XType.chatBody(appearance.chatFontSize / UiMetrics.chatTextSize),

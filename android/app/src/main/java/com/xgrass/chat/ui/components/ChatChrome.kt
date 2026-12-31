@@ -130,16 +130,6 @@ fun StatusDot(tone: StatusTone, size: Int = 6) {
     Box(Modifier.size(size.dp).background(color, CircleShape))
 }
 
-fun chatHeaderVeilBrush(surface: Color, bg: Color): Brush =
-    Brush.verticalGradient(
-        listOf(
-            surface.copy(alpha = UiMetrics.composerFillOpacity),
-            surface.copy(alpha = UiMetrics.composerDockOpacity),
-            bg.copy(alpha = 0.06f),
-            Color.Transparent,
-        ),
-    )
-
 @Composable
 fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit) {
     val c = LocalXColors.current
@@ -158,7 +148,7 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
     var showUsage by rememberSaveable(session?.generation) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().statusBarsPadding()) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = UiMetrics.headerHeight.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+            Modifier.fillMaxWidth().heightIn(min = UiMetrics.headerHeight.dp).padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -201,6 +191,7 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
                 }
             }
         }
+        Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
     }
     if (showUsage && stats.hasData) UsageSheet(stats.metrics, stats) { showUsage = false }
 }

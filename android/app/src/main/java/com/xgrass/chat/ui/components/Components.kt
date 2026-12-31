@@ -66,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -173,12 +174,14 @@ internal fun rememberMarkwon(): MarkdownRenderer {
     val expansionState = remember(defaultCollapsed) { MarkdownPreviewState(defaultCollapsed) }
     val version = remember(expansionState) { androidx.compose.runtime.mutableIntStateOf(0) }
     val styleKey = listOf(
-        colors.dark, colors.blue, colors.text, colors.codeBg, colors.border, colors.borderStrong,
+        colors.dark, colors.blue, colors.blueSoft, colors.text, colors.secondary, colors.surface,
+        colors.codeBg, colors.border, colors.borderStrong,
         colors.tertiary, colors.surfaceStrong, colors.bgSoft, defaultCollapsed,
     ).joinToString("|")
     return remember(
         nodeManager, openPreview, defaultCollapsed, context, expansionState,
-        colors.dark, colors.blue, colors.text, colors.codeBg, colors.border, colors.borderStrong,
+        colors.dark, colors.blue, colors.blueSoft, colors.text, colors.secondary, colors.surface,
+        colors.codeBg, colors.border, colors.borderStrong,
         colors.tertiary, colors.surfaceStrong, colors.bgSoft,
     ) {
         val builder = Markwon.builder(context)
@@ -248,7 +251,7 @@ internal fun rememberMarkwon(): MarkdownRenderer {
                 backgroundColor = colors.blueSoft.toArgb(),
                 onOpenTask = { id -> openTaskRef.get().invoke(id) },
                 citationTextColor = colors.secondary.toArgb(),
-                citationBackgroundColor = colors.bgSoft.toArgb(),
+                citationBackgroundColor = lerp(colors.surface, colors.text, 0.16f).toArgb(),
                 onOpenCitation = { number -> openCitationRef.get()?.invoke(number) },
             ),
         )

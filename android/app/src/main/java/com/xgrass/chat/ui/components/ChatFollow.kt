@@ -19,7 +19,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.domain.AssistantEntry
 import com.xgrass.chat.domain.ChatEntry
-import com.xgrass.chat.domain.lastTurnStartIndex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.conflate
@@ -39,6 +38,13 @@ data class ChatFollowState(
 }
 
 object ChatFollowPolicy {
+    const val showBackViewportFraction = 0.5f
+
+    fun shouldShowBack(distancePx: Float, viewportHeightPx: Float): Boolean {
+        if (viewportHeightPx <= 1f) return false
+        return distancePx >= viewportHeightPx * showBackViewportFraction
+    }
+
     fun onDragStarted(state: ChatFollowState): ChatFollowState = state.copy(
         following = false,
         showBackToBottom = false,
@@ -57,16 +63,16 @@ object ChatFollowPolicy {
     fun onViewport(
         state: ChatFollowState,
         atBottom: Boolean,
-        lastTurnHidden: Boolean,
+        farFromBottom: Boolean,
         drawerActive: Boolean,
     ): ChatFollowState {
         if (drawerActive) return state
         if (state.userActive) {
-            return state.copy(showBackToBottom = !state.following && lastTurnHidden)
+            return state.copy(showBackToBottom = !state.following && farFromBottom)
         }
         return when {
             atBottom -> state.copy(following = true, showBackToBottom = false)
-            !state.following -> state.copy(showBackToBottom = lastTurnHidden)
+            !state.following -> state.copy(showBackToBottom = farFromBottom)
             else -> state
         }
     }
@@ -173,7 +179,7 @@ class ChatFollowController internal constructor(
     private var jumpJob: Job? = null
     private var reconcileJob: Job? = null
     private var lastAtBottom = true
-    private var lastTurnHidden = false
+    private var farFromBottom = false
 
     internal fun onDragStarted() {
         jumpJob?.cancel()
@@ -210,14 +216,14 @@ class ChatFollowController internal constructor(
         }
     }
 
-    internal fun onViewport(atBottom: Boolean, lastTurnHidden: Boolean) {
+    internal fun onViewport(atBottom: Boolean, farFromBottom: Boolean) {
         lastAtBottom = atBottom
-        this.lastTurnHidden = lastTurnHidden
-        state = ChatFollowPolicy.onViewport(state, atBottom, lastTurnHidden, drawerActiveProvider())
+        this.farFromBottom = farFromBottom
+        state = ChatFollowPolicy.onViewport(state, atBottom, farFromBottom, drawerActiveProvider())
     }
 
     private fun reconcileViewport() {
-        state = ChatFollowPolicy.onViewport(state, lastAtBottom, lastTurnHidden, drawerActiveProvider())
+        state = ChatFollowPolicy.onViewport(state, lastAtBottom, farFromBottom, drawerActiveProvider())
     }
 
     /** Explicit user request: cancels inertia, restores follow and aligns once. */
@@ -259,36 +265,30 @@ fun rememberChatFollowController(
             generationMatches = { generationState.value == generation },
         )
     }
-    val turnStart = remember(entries, generation) { lastTurnStartIndex(entries) }
-    val turnStartState = rememberUpdatedState(turnStart)
     val density = LocalDensity.current
     val thresholdPx = with(density) { 80.dp.toPx() }
 
-    // Viewport observation emits compact booleans (near bottom / last round off-screen),
+    // Viewport observation emits compact booleans (near bottom / half a viewport away),
     // never continuous distances, and ignores drawer motion or the user's own gesture.
     LaunchedEffect(controller, listState, generation, thresholdPx) {
         snapshotFlow {
             val info = listState.layoutInfo
             val lastIndex = info.totalItemsCount - 1
             val last = info.visibleItemsInfo.lastOrNull()
-            val atBottom = if (lastIndex < 0) {
-                true
+            val viewportHeight = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+            val distance = if (lastIndex < 0) {
+                0
+            } else if (last == null || last.index != lastIndex) {
+                Int.MAX_VALUE
             } else {
-                val distance = if (last == null || last.index != lastIndex) Int.MAX_VALUE else {
-                    (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset)
-                        .coerceAtLeast(0)
-                }
-                distance.toFloat() <= thresholdPx
+                (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset)
+                    .coerceAtLeast(0)
             }
-            val turn = turnStartState.value
-            val hidden = lastIndex >= 0 && info.visibleItemsInfo.none { item ->
-                item.index in turn..lastIndex &&
-                    item.offset < info.viewportEndOffset &&
-                    item.offset + item.size > info.viewportStartOffset
-            }
-            atBottom to hidden
-        }.distinctUntilChanged().collect { (atBottom, hidden) ->
-            controller.onViewport(atBottom, hidden)
+            val atBottom = lastIndex < 0 || distance.toFloat() <= thresholdPx
+            val farFromBottom = ChatFollowPolicy.shouldShowBack(distance.toFloat(), viewportHeight.toFloat())
+            atBottom to farFromBottom
+        }.distinctUntilChanged().collect { (atBottom, farFromBottom) ->
+            controller.onViewport(atBottom, farFromBottom)
         }
     }
 
@@ -324,6 +324,7 @@ fun rememberChatFollowController(
                 tail = chatTailVersion(entriesState.value),
                 lastVisibleIndex = lastVisible?.index,
                 lastVisibleBottom = lastVisible?.let { it.offset + it.size },
+                readableEnd = layout.viewportEndOffset - layout.afterContentPadding,
                 totalItems = layout.totalItemsCount,
                 following = state.following,
                 userActive = state.userActive,
@@ -350,6 +351,7 @@ private data class ChatFollowTrigger(
     val tail: ChatTailVersion,
     val lastVisibleIndex: Int?,
     val lastVisibleBottom: Int?,
+    val readableEnd: Int,
     val totalItems: Int,
     val following: Boolean,
     val userActive: Boolean,

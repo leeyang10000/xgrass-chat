@@ -20,11 +20,11 @@
   height: 1.6em;
   margin: 0;
   padding: 0 0.32em;
-  border: 0;
+  border: 0.5px solid var(--border);
   border-radius: 4px;
-  background: color-mix(in srgb, var(--text) 7%, var(--surface));
+  background: color-mix(in srgb, var(--text) 16%, var(--surface));
   color: var(--secondary);
-  font: 500 0.78em/1 var(--sans);
+  font: 600 0.78em/1 var(--sans);
   font-variant-numeric: tabular-nums;
   vertical-align: baseline;
   white-space: nowrap;
@@ -38,7 +38,7 @@
 
 .badge:hover,
 .badge[data-active] {
-  background: color-mix(in srgb, var(--text) 13%, var(--surface));
+  background: color-mix(in srgb, var(--text) 22%, var(--surface));
   color: var(--text);
 }
 
@@ -152,10 +152,10 @@
   margin-top: 1px;
   padding: 0 4px;
   border-radius: 5px;
-  background: color-mix(in srgb, var(--text) 7%, var(--surface));
+  background: color-mix(in srgb, var(--text) 16%, var(--surface));
   color: var(--secondary);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 

@@ -98,6 +98,8 @@
   --chat-diff-added: color-mix(in srgb, var(--green) 70%, var(--text));
   --chat-diff-removed: color-mix(in srgb, var(--red) 70%, var(--text));
   --chat-unread: color-mix(in srgb, var(--blue) 70%, var(--text));
+  --user-bubble: #1368ef;
+  --user-bubble-fg: #ffffff;
 }
 
 html.dark {
@@ -2479,7 +2481,7 @@ html.dialog-open .topbar {
   max-width: 100%;
   padding: var(--bubble-padding);
   border: 1px solid var(--bubble-border);
-  border-radius: 12px;
+  border-radius: 8px;
   background: var(--bubble);
   color: var(--chat-foreground-strong);
   font-family: var(--chat-sans);
@@ -8567,7 +8569,7 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   height: 34px;
   border-radius: 50%;
   border: 0.5px solid var(--border);
-  background: var(--surface);
+  background: var(--surface-strong);
   color: var(--secondary);
   /* Menu shadow is a 24–32px plate; it reads as a square behind a 34px circle. */
   box-shadow: var(--composer-shadow);
@@ -8939,9 +8941,27 @@ button.attachment-preview-pdf-outline-item:focus-visible {
     --composer-wrap-pad-right: 14px;
     padding-bottom: calc(8px + env(safe-area-inset-bottom));
   }
+  .back-bottom {
+    justify-content: flex-end;
+    padding-right: 14px;
+    padding-left: 14px;
+  }
   .composer-stacked {
     border-radius: 12px;
     padding: 6px;
+  }
+  .user-bubble {
+    background: var(--user-bubble);
+    border-color: transparent;
+    border-radius: 8px;
+    color: var(--user-bubble-fg);
+  }
+  .user-bubble .quote-preview {
+    color: color-mix(in srgb, var(--user-bubble-fg) 82%, transparent);
+  }
+  .user-bubble ::selection {
+    background: color-mix(in srgb, var(--user-bubble-fg) 28%, transparent);
+    color: var(--user-bubble-fg);
   }
   .workdir-chip {
     max-width: 40vw;
@@ -10871,7 +10891,7 @@ html.tauri .attachment-preview-card[data-kind="video"] {
 }
 
 .main-agent-card {
-  --agent-gray: color-mix(in srgb, var(--primary) 5%, var(--primary-foreground));
+  --agent-bg: var(--surface);
   container-type: inline-size;
   flex: none;
   display: flex;
@@ -10881,46 +10901,33 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   min-height: var(--agent-card-height);
   margin: var(--agent-card-gap) 10px 0;
   padding: 9px;
-  border: 1px solid var(--primary);
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  background: var(--agent-gray) padding-box;
+  background: var(--agent-bg) padding-box;
   color: var(--text);
   cursor: pointer;
   text-align: left;
 }
 
-html.dark .main-agent-card {
-  --agent-gray: color-mix(in srgb, var(--primary-foreground) 35%, var(--bg));
-  --agent-highlight: var(--ring);
-  border-color: var(--dialog-mask);
-}
-
-html.dark .main-agent-card[data-selected] {
-  --agent-gray: color-mix(in srgb, var(--primary-foreground) 80%, var(--bg));
-}
-
 @media (prefers-reduced-motion: no-preference) {
   .main-agent-card {
-    transition: background-color 150ms ease, box-shadow 150ms ease;
+    transition: background-color 150ms ease, border-color 150ms ease;
   }
 }
 
 .main-agent-card[data-selected] {
-  --agent-gray: color-mix(in srgb, var(--primary) 15%, var(--primary-foreground));
-  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  --agent-bg: var(--blue-soft);
+  border-color: var(--blue-border);
 }
 
-.main-agent-card:hover {
-  background-color: color-mix(in srgb, var(--agent-highlight, var(--primary)) 4%, var(--agent-gray));
+@media (hover: hover) {
+  .main-agent-card:hover {
+    background-color: color-mix(in srgb, var(--blue) 4%, var(--agent-bg));
+  }
 }
 
 .main-agent-card:active {
-  background-color: color-mix(in srgb, var(--agent-highlight, var(--primary)) 8%, var(--agent-gray));
-}
-
-.main-agent-card:focus-visible {
-  outline: 1px solid var(--ring);
-  box-shadow: var(--focus-ring);
+  background-color: color-mix(in srgb, var(--blue) 8%, var(--agent-bg));
 }
 
 .main-agent-mark {
@@ -10953,7 +10960,7 @@ html.dark .main-agent-card[data-selected] {
   gap: 5px;
   padding: 3px 8px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  background: var(--surface-strong);
   color: color-mix(in srgb, var(--secondary) 75%, var(--text));
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -10961,9 +10968,14 @@ html.dark .main-agent-card[data-selected] {
   white-space: nowrap;
 }
 
+.main-agent-card[data-selected] .main-agent-summary:not([data-running]) {
+  background: var(--surface);
+  color: var(--blue-strong);
+}
+
 .main-agent-summary[data-running] {
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--blue-strong);
+  color: var(--on-accent);
 }
 
 .main-agent-number {
@@ -11092,9 +11104,15 @@ html.dark .main-agent-card[data-selected] {
 }
 
 .task-sidebar-item[data-selected] {
-  background: color-mix(in srgb, var(--text) var(--selected-mix), var(--surface));
+  background: var(--blue-soft);
   color: var(--text);
-  box-shadow: inset 0 0 0 0.5px var(--border);
+  box-shadow: inset 0 0 0 1px var(--blue-border);
+}
+
+.main-agent-card:focus-visible,
+.task-sidebar-item:focus-visible {
+  outline: 1px solid var(--blue-strong);
+  box-shadow: var(--focus-ring);
 }
 
 .task-sidebar-copy {
@@ -11107,7 +11125,7 @@ html.dark .main-agent-card[data-selected] {
 
 .task-sidebar-meta {
   overflow: hidden;
-  color: var(--caption);
+  color: var(--secondary);
   font-size: 11px;
   line-height: 1.35;
   text-overflow: ellipsis;
@@ -11234,25 +11252,30 @@ html.dark .main-agent-card[data-selected] {
   background: transparent;
 }
 
+.chat-overlay-footer {
+  padding-top: 16px;
+}
+
 .chat-overlay-header::before,
 .chat-overlay-footer::before {
   content: "";
   position: absolute;
   inset: 0;
   z-index: -1;
-  background: color-mix(in srgb, var(--chat-canvas) 48%, transparent);
+  background: color-mix(in srgb, var(--chat-canvas) 90%, transparent);
   backdrop-filter: blur(10px);
-  mask-image: linear-gradient(to bottom, var(--text) 45%, transparent);
+  mask-image: linear-gradient(to bottom, var(--text) 78%, transparent);
 }
 
 .chat-overlay-footer::before {
   top: auto;
-  height: min(100%, 64px);
-  mask-image: linear-gradient(to top, var(--text) 32px, transparent);
+  height: min(100%, 80px);
+  background: color-mix(in srgb, var(--chat-canvas) 95%, transparent);
+  mask-image: linear-gradient(to top, var(--text) 78%, transparent);
 }
 
 .chat-overlay-footer .composer:not([data-dragging]) {
-  background: color-mix(in srgb, var(--composer-bg) 72%, transparent);
+  background: color-mix(in srgb, var(--composer-bg) 95%, transparent);
   backdrop-filter: blur(6px);
 }
 
@@ -11268,8 +11291,8 @@ html.dark .main-agent-card[data-selected] {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 40px;
-  padding: 4px 10px 4px 20px;
+  min-height: 64px;
+  padding: 10px 10px 24px 20px;
 }
 
 @media (width > 820px) {

@@ -10,9 +10,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,8 +48,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -61,7 +66,9 @@ import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.UiMetrics
-import com.xgrass.chat.ui.components.chatHeaderVeilBrush
+import com.xgrass.chat.ui.components.ChatSurface
+import com.xgrass.chat.ui.components.ChatViewport
+import com.xgrass.chat.ui.components.chatSurface
 import com.xgrass.chat.ui.UiRadius
 import com.xgrass.chat.ui.XButton
 import com.xgrass.chat.ui.XType
@@ -120,7 +127,11 @@ fun TaskDetailScreen(
     val payload = state.payload
     val status = state.status.ifBlank { payload?.status.orEmpty() }
     var headerOverlayHeightPx by remember { mutableStateOf(0) }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding()) {
+    Column(
+        Modifier.fillMaxSize().background(c.bg)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .imePadding(),
+    ) {
         if (payload == null) {
             TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
             DividerLine()
@@ -140,7 +151,7 @@ fun TaskDetailScreen(
             }
             return@Column
         }
-        Box(Modifier.fillMaxSize()) {
+        ChatViewport(Modifier.fillMaxSize(), state.entries.isNotEmpty()) {
             CompositionLocalProvider(LocalChatCodeBlockState provides codeState, LocalOpenPreview provides onOpenPreview) {
                 TaskChatPane(
                     state = state,
@@ -158,7 +169,7 @@ fun TaskDetailScreen(
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .onSizeChanged { headerOverlayHeightPx = it.height }
-                    .background(chatHeaderVeilBrush(c.surface, c.bg)),
+                    .chatSurface(ChatSurface.Header),
             ) {
                 TaskDetailHeader(taskId = taskId, en = en, status = status, subAgentId = state.subAgentId, onBack = onBack, onInterrupt = controller::interruptSubAgent)
             }
@@ -198,11 +209,8 @@ private fun TaskChatPane(
 
     var composerOverlayHeightPx by remember { mutableStateOf(0) }
     val density = LocalDensity.current
-    val overlayDp = with(density) { composerOverlayHeightPx.toDp() }
+    val reserve = with(density) { composerOverlayHeightPx.toDp() }
     val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
-    val reserve = UiMetrics.transcriptReserve(overlayDp.value).dp
-    val topReserve = UiMetrics.transcriptReserve(headerOverlayDp.value).dp
-    val jumpLift = UiMetrics.jumpToBottomLift(overlayDp.value).dp
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
@@ -219,7 +227,7 @@ private fun TaskChatPane(
                         onQuote = { },
                         onRevealProcess = { controller.revealProcess(it) },
                         onOpenCitation = onOpenCitation,
-                        topReserve = topReserve,
+                        topReserve = headerOverlayDp,
                         bottomReserve = reserve,
                     )
                     if (follow.showBackToBottom) {
@@ -228,13 +236,13 @@ private fun TaskChatPane(
                                 .align(Alignment.BottomEnd)
                                 .padding(
                                     end = UiMetrics.readingGutter.dp,
-                                    bottom = jumpLift,
+                                    bottom = reserve + UiMetrics.transcriptBottomGap.dp,
                                 )
                                 .zIndex(1f)
                                 .size(44.dp)
                                 .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), CircleShape)
-                                .border(UiRadius.hairline, c.borderStrong, CircleShape)
+                                .background(c.surfaceStrong, CircleShape)
+                                .border(UiRadius.hairline, c.border, CircleShape)
                                 .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -271,19 +279,12 @@ private fun TaskChatPane(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .onSizeChanged { composerOverlayHeightPx = it.height }
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                c.bg.copy(alpha = 0.1f),
-                                c.surface.copy(alpha = UiMetrics.composerDockOpacity),
-                            ),
-                        ),
-                    )
+                    .chatSurface(ChatSurface.Footer)
                     .navigationBarsPadding(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                chat.notice?.let { message ->
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
+                    chat.notice?.let { message ->
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
                             .background(c.bgSoft.copy(alpha = 0.92f), RoundedCornerShape(UiRadius.sm))

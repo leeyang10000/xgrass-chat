@@ -62,8 +62,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -90,7 +88,9 @@ import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
 import com.xgrass.chat.ui.components.ChatTopBar
-import com.xgrass.chat.ui.components.chatHeaderVeilBrush
+import com.xgrass.chat.ui.components.ChatSurface
+import com.xgrass.chat.ui.components.ChatViewport
+import com.xgrass.chat.ui.components.chatSurface
 import com.xgrass.chat.ui.components.EmptyChatState
 import com.xgrass.chat.ui.components.LoadingChatState
 import com.xgrass.chat.ui.components.ErrorBanner
@@ -306,13 +306,9 @@ fun ChatScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .imePadding(),
         ) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                val density = LocalDensity.current
-                val overlayDp = with(density) { composerOverlayHeightPx.toDp() }
+            ChatViewport(Modifier.weight(1f).fillMaxWidth(), chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
+                val reserve = with(density) { composerOverlayHeightPx.toDp() }
                 val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
-                val reserve = UiMetrics.transcriptReserve(overlayDp.value).dp
-                val topReserve = UiMetrics.transcriptReserve(headerOverlayDp.value).dp
-                val jumpLift = UiMetrics.jumpToBottomLift(overlayDp.value).dp
                 val historyError = chat.historyError
                 if (chat.awaitingSessionData) {
                     LoadingChatState()
@@ -329,7 +325,7 @@ fun ChatScreen(
                             onOpenApp = { key -> container.appsController.openApp(key) },
                             onQuote = { container.chatController.addQuote(it) },
                             onOpenCitation = { citationSheet = it },
-                            topReserve = topReserve,
+                            topReserve = headerOverlayDp,
                             bottomReserve = reserve,
                         )
                     }
@@ -339,13 +335,13 @@ fun ChatScreen(
                                 .align(Alignment.BottomEnd)
                                 .padding(
                                     end = UiMetrics.readingGutter.dp,
-                                    bottom = jumpLift,
+                                    bottom = reserve + UiMetrics.transcriptBottomGap.dp,
                                 )
                                 .zIndex(1f)
                                 .size(44.dp)
                                 .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surface.copy(alpha = UiMetrics.composerFillOpacity), CircleShape)
-                                .border(UiRadius.hairline, c.borderStrong, CircleShape)
+                                .background(c.surfaceStrong, CircleShape)
+                                .border(UiRadius.hairline, c.border, CircleShape)
                                 .clickable { follow.requestBackToBottom() },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -386,18 +382,11 @@ fun ChatScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .onSizeChanged { composerOverlayHeightPx = it.height }
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color.Transparent,
-                                    c.bg.copy(alpha = 0.1f),
-                                    c.surface.copy(alpha = UiMetrics.composerDockOpacity),
-                                ),
-                            ),
-                        )
+                        .chatSurface(ChatSurface.Footer)
                         .navigationBarsPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
+                    Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
                     chat.notice?.let { message ->
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
@@ -483,7 +472,7 @@ fun ChatScreen(
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .onSizeChanged { headerOverlayHeightPx = it.height }
-                        .background(chatHeaderVeilBrush(c.surface, c.bg)),
+                        .chatSurface(ChatSurface.Header),
                 ) {
                     ChatTopBar(session, chat, onOpenDrawer)
                 }

@@ -21,6 +21,12 @@ struct TimelineAlignmentRequest: Equatable {
 struct ChatFollowPolicy: Equatable {
     static let nearBottomThreshold: CGFloat = 80
     static let atBottomThreshold: CGFloat = 8
+    static let showBackViewportFraction: CGFloat = 0.5
+
+    static func shouldShowBack(distance: CGFloat, viewportHeight: CGFloat) -> Bool {
+        guard viewportHeight > 1 else { return false }
+        return distance >= viewportHeight * showBackViewportFraction
+    }
 
     private(set) var following: Bool
     private(set) var userScrolling = false

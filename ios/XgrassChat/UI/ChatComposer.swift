@@ -199,7 +199,6 @@ struct ChatComposerView: View {
             composerCard
         }
         .frame(maxWidth: UiMetrics.composerMaxWidth)
-        .padding(.top, UiMetrics.composerPadTop)
         .padding(.bottom, UiMetrics.composerPadBottom)
         .task(id: mentionRange?.query) {
             guard let range = mentionRange else {
@@ -275,21 +274,16 @@ struct ChatComposerView: View {
                 .fill(.ultraThinMaterial)
                 .overlay {
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .fill(c.surface.opacity(UiMetrics.composerFillOpacity))
+                        .fill(c.bg.opacity(UiMetrics.composerFillOpacity))
                 }
         }
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
             .stroke(glow ? c.green.opacity(0.45) : c.borderStrong, lineWidth: 1))
         .shadow(
-            color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark) * 0.55),
-            radius: glow ? 6 : 10,
-            y: glow ? 0 : 2
-        )
-        .shadow(
-            color: glow ? c.green.opacity(0.28) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
-            radius: glow ? 12 : UiMetrics.composerShadow,
-            y: glow ? 0 : UiMetrics.composerShadowY
+            color: glow ? c.green.opacity(0.22) : Color.black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
+            radius: glow ? 8 : UiMetrics.composerShadow,
+            y: glow ? 0 : 1
         )
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: fieldFocused)
         .padding(.horizontal, UiMetrics.composerInset)

@@ -37,8 +37,7 @@ object UiSpace {
     val cardPadding: Dp = 14.dp
     val cardPaddingWide: Dp = 16.dp
 
-    /** Maximum reading column width in dp (720). */
-    const val readingWidth: Float = 720f
+    const val readingWidth: Float = UiMetrics.readingMaxWidth
 }
 
 object UiRadius {
@@ -63,8 +62,7 @@ object UiRadius {
     /** User bubbles and approval cards (12). */
     val bubble: Dp = 12.dp
 
-    /** Composer card (16). */
-    val composer: Dp = 16.dp
+    val composer: Dp = UiMetrics.composerRadius.dp
 
     val pill: Dp = 999.dp
 
@@ -74,7 +72,7 @@ object UiRadius {
 
 object UiMetrics {
     /** Chat header bar under the status bar. */
-    const val headerHeight: Float = 56f
+    const val headerHeight: Float = 72f
     const val headerKey: Float = 44f
     const val headerKeyVisual: Float = 44f
     const val headerIcon: Float = 22f
@@ -86,11 +84,15 @@ object UiMetrics {
     const val drawerCardRadius: Float = 16f
 
     /** Chat timeline. */
-    const val readingMaxWidth: Float = 720f
-    const val readingGutter: Float = 16f
-    const val readingVerticalPadding: Float = 8f
-    /** Bottom inset so the last transcript row sits above the composer fade. */
-    const val transcriptBottomFade: Float = 16f
+    const val readingMaxWidth: Float = 780f
+    const val readingGutter: Float = 14f
+    const val columnMaxWidth: Float = readingMaxWidth + 2 * readingGutter
+    const val transcriptTopGap: Float = 18f
+    const val transcriptBottomGap: Float = 16f
+    const val veilOpacity: Float = 0.90f
+    const val headerVeilStop: Float = 0.78f
+    const val headerVeilPad: Float = 16f
+    const val footerVeilHeight: Float = 80f
     const val userBubbleMaxFraction: Float = 0.70f
     const val processLead: Float = 24f
     const val processGap: Float = 8f
@@ -103,10 +105,10 @@ object UiMetrics {
     const val footnoteMinHeight: Float = 36f
 
     /** Composer. */
-    const val composerMaxWidth: Float = 696f
+    const val composerMaxWidth: Float = columnMaxWidth
     const val composerInset: Float = readingGutter
-    const val composerRadius: Float = 16f
-    const val composerMultilineRadius: Float = 16f
+    const val composerRadius: Float = 12f
+    const val composerMultilineRadius: Float = composerRadius
     const val composerInnerPadding: Float = 6f
     const val composerLeadingInset: Float = 6f
     const val composerNoLeadingInset: Float = 18f
@@ -120,22 +122,11 @@ object UiMetrics {
     const val composerMaxLinesMax: Int = 6
     const val composerMaxHeightFraction: Float = 0.4f
     const val composerAttachmentMaxWidth: Float = 220f
-    /** Doubao-like floating pill: large soft halo, not a tight Material blob. */
-    const val composerShadow: Float = 22f
-    const val composerShadowY: Float = 6f
-    const val composerShadowAlphaLight: Float = 0.22f
-    const val composerShadowAlphaDark: Float = 0.42f
-    const val composerPadTop: Float = 12f
-    const val composerPadBottom: Float = 20f
-    /** Surface alpha over the floating composer so transcript rows show through. */
-    const val composerFillOpacity: Float = 0.72f
-    const val composerDockOpacity: Float = 0.28f
-
-    fun transcriptReserve(overlayHeightDp: Float): Float =
-        maxOf(transcriptBottomFade, overlayHeightDp)
-
-    fun jumpToBottomLift(overlayHeightDp: Float): Float =
-        maxOf(transcriptBottomFade, overlayHeightDp - composerPadTop + 8f)
+    const val composerShadow: Float = 3f
+    const val composerShadowAlphaLight: Float = 0.08f
+    const val composerShadowAlphaDark: Float = 0.22f
+    const val composerPadBottom: Float = 8f
+    const val composerFillOpacity: Float = 0.95f
 
     fun composerShadowAlpha(dark: Boolean): Float =
         if (dark) composerShadowAlphaDark else composerShadowAlphaLight
@@ -206,7 +197,7 @@ object UiMetrics {
 
     const val userBubblePaddingH: Float = 12f
     const val userBubblePaddingV: Float = 8f
-    const val userBubbleRadius: Float = 12f
+    const val userBubbleRadius: Float = 8f
     const val userBubbleAttachmentGap: Float = 8f
 }
 
@@ -362,7 +353,8 @@ enum class TimelineRowKind { HistoryEdge, User, AssistantBody, AssistantProcess,
  * after body/card; first row / history edge 8.
  */
 fun timelineGapBefore(previous: TimelineRowKind?, current: TimelineRowKind): Float {
-    if (previous == null || previous == TimelineRowKind.HistoryEdge) return 8f
+    if (previous == null) return 0f
+    if (previous == TimelineRowKind.HistoryEdge) return 8f
     return when (current) {
         TimelineRowKind.HistoryEdge -> 8f
         TimelineRowKind.TurnActions -> 4f

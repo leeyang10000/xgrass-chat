@@ -361,9 +361,9 @@ struct ChatMarkdownView: View {
         let badgeSize = citationBadgeSize ?? max(10, size * 0.78)
         for run in styled.runs {
             if run.link?.scheme == "xgrass-cite" {
-                styled[run.range].font = .system(size: badgeSize, weight: .medium)
+                styled[run.range].font = .system(size: badgeSize, weight: .semibold)
                 styled[run.range].foregroundColor = c.secondary
-                styled[run.range].backgroundColor = c.bgSoft
+                styled[run.range].backgroundColor = mix(c.surface, c.text, 0.16)
                 styled[run.range].underlineStyle = nil
                 continue
             }
@@ -682,4 +682,19 @@ struct CodeBlockView: View {
     // Caption buttons use a blend so code-block chrome stays in the palette
     // family without inventing a new color token.
     private var captionColor: Color { c.secondary }
+}
+
+private func mix(_ a: Color, _ b: Color, _ t: CGFloat) -> Color {
+    let from = UIColor(a)
+    let to = UIColor(b)
+    var fr = CGFloat(0), fg = CGFloat(0), fb = CGFloat(0), fa = CGFloat(0)
+    var tr = CGFloat(0), tg = CGFloat(0), tb = CGFloat(0), ta = CGFloat(0)
+    from.getRed(&fr, green: &fg, blue: &fb, alpha: &fa)
+    to.getRed(&tr, green: &tg, blue: &tb, alpha: &ta)
+    return Color(
+        red: fr + (tr - fr) * t,
+        green: fg + (tg - fg) * t,
+        blue: fb + (tb - fb) * t,
+        opacity: fa + (ta - fa) * t
+    )
 }

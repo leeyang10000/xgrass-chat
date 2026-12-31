@@ -7,10 +7,12 @@ import {
   type RefObject,
 } from "react";
 import { isTauri } from "../desktopBridge.ts";
-import { lastRoundOffscreen } from "./transcriptRounds.ts";
 
 /** Stick when the latest row is within this many pixels of the fold. */
 export const FOLLOW_BOTTOM_PX = 4;
+
+/** Show jump-to-bottom once slack is at least this fraction of the viewport. */
+export const SHOW_BACK_VIEWPORT_FRACTION = 0.5;
 
 export function distanceFromBottom(node: {
   scrollHeight: number;
@@ -83,16 +85,17 @@ export function hasScrollbar(node: {
   return node.scrollHeight - node.clientHeight > FOLLOW_BOTTOM_PX;
 }
 
-/** Jump control: overflow plus the last conversation round fully off-screen. */
-export function shouldShowBack(
-  node: {
-    scrollHeight: number;
-    scrollTop: number;
-    clientHeight: number;
-  },
-  lastTurnHidden = distanceFromBottom(node) > FOLLOW_BOTTOM_PX,
-): boolean {
-  return hasScrollbar(node) && lastTurnHidden;
+/** Jump control: overflow plus at least half a viewport above the latest row. */
+export function shouldShowBack(node: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}): boolean {
+  return (
+    hasScrollbar(node) &&
+    node.clientHeight > 0 &&
+    distanceFromBottom(node) >= node.clientHeight * SHOW_BACK_VIEWPORT_FRACTION
+  );
 }
 
 /**
@@ -105,9 +108,12 @@ export function applyUserScroll(input: {
   previousTop: number;
   distance: number;
   overflow: boolean;
-  lastTurnHidden: boolean;
+  viewportHeight: number;
 }): { following: boolean; showBack: boolean } {
-  const showBack = input.overflow && input.lastTurnHidden;
+  const showBack =
+    input.overflow &&
+    input.viewportHeight > 0 &&
+    input.distance >= input.viewportHeight * SHOW_BACK_VIEWPORT_FRACTION;
   if (input.distance <= FOLLOW_BOTTOM_PX) {
     return { following: true, showBack: false };
   }
@@ -123,7 +129,7 @@ export function applyUserScroll(input: {
 /**
  * Stick the transcript to the latest row until the user scrolls up. Content
  * growth never steals the viewport; a floating back-to-bottom control appears
- * once the last conversation round is fully off-screen.
+ * once slack is about half a viewport above the latest row.
  */
 export function useFollowScroll(
   scrollRef: RefObject<HTMLElement | null>,
@@ -215,16 +221,10 @@ export function useFollowScroll(
     });
   }, [scrollTo]);
 
-  // The scroller can extend behind floating controls beyond the readable viewport.
-  const lastTurnHidden = useCallback(
-    (node: HTMLElement) => lastRoundOffscreen(viewportRef?.current ?? node),
-    [viewportRef],
-  );
-
   const syncBack = useCallback(() => {
     const node = scrollRef.current;
-    setShowBack(node ? shouldShowBack(node, lastTurnHidden(node)) : false);
-  }, [lastTurnHidden, scrollRef]);
+    setShowBack(node ? shouldShowBack(node) : false);
+  }, [scrollRef]);
 
   const handleScroll = useCallback((): "pin" | "user" => {
     const node = scrollRef.current;
@@ -240,13 +240,13 @@ export function useFollowScroll(
       previousTop: lastScrollTopRef.current,
       distance: distanceFromBottom(node),
       overflow: hasScrollbar(node),
-      lastTurnHidden: lastTurnHidden(node),
+      viewportHeight: node.clientHeight,
     });
     lastScrollTopRef.current = node.scrollTop;
     followRef.current = next.following;
     setShowBack(next.showBack);
     return "user";
-  }, [lastTurnHidden, scrollRef, syncBack]);
+  }, [scrollRef]);
 
   const pinFollow = useCallback(() => {
     followRef.current = true;
