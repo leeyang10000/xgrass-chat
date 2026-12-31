@@ -5,6 +5,7 @@ import {
   useState,
   type RefObject,
 } from "react";
+import { isTauri } from "../desktopBridge.ts";
 import { lastRoundOffscreen } from "./transcriptRounds.ts";
 
 /** Stick when the latest row is within this many pixels of the fold. */
@@ -184,7 +185,7 @@ export function useFollowScroll(
 
   const backToBottom = useCallback(() => {
     pinFollow();
-    scrollTo(undefined, true);
+    scrollTo(undefined, !isTauri);
   }, [pinFollow, scrollTo]);
 
   const releaseFollow = useCallback(() => {
