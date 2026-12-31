@@ -39,12 +39,6 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.outlined.Fullscreen
-import androidx.compose.material.icons.outlined.FullscreenExit
-import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
@@ -86,7 +80,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -124,14 +117,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.ui.PlayerView
 import com.caverock.androidsvg.SVG
 import com.google.gson.JsonObject
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -267,8 +252,9 @@ fun PreviewScreen(
         }
         return
     }
+    val mediaKind = prepared?.kind == "audio" || prepared?.kind == "video"
     Column(Modifier.fillMaxSize().background(c.bg)) {
-        if (!videoFullscreen) header()
+        if (!videoFullscreen && !mediaKind) header()
         Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
             when {
                 loading -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -293,7 +279,12 @@ fun PreviewScreen(
                     val item = prepared!!
                     Box(Modifier.fillMaxSize()) {
                         when (item.kind) {
-                            "audio", "video" -> MediaPreview(container, request, item, videoFullscreen) { videoFullscreen = it }
+                            "audio", "video" -> MediaPreview(
+                                container, request, item, videoFullscreen,
+                                setFullscreen = { videoFullscreen = it },
+                                onBack = onBack,
+                                onShare = { sharePrepared() },
+                            )
                             "pdf" -> PdfPreview(prepared = item)
                             "docx", "xlsx", "pptx" -> OfficePreview(prepared = item)
                             "text" -> TextPreview(item, showSource)
@@ -494,237 +485,6 @@ private fun decodeImage(context: Context, prepared: PreparedPreview): DecodedIma
     return DecodedImage.Static(oriented)
 }
 
-// ------------------------------------------------------------------- media
-
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-@Composable
-private fun MediaPreview(
-    container: AppContainer,
-    request: PreviewRequest,
-    prepared: PreparedPreview,
-    fullscreen: Boolean,
-    setFullscreen: (Boolean) -> Unit,
-) {
-    val c = LocalXColors.current
-    val context = LocalContext.current
-    val isVideo = prepared.kind == "video"
-    val stream = remember(prepared) { container.previewRepository.mediaStream(request.source) }
-    var errorText by remember(prepared) { mutableStateOf<String?>(null) }
-    var position by remember(prepared) { mutableStateOf(0L) }
-    var duration by remember(prepared) { mutableStateOf(0L) }
-    var playing by remember(prepared) { mutableStateOf(false) }
-    var ended by remember(prepared) { mutableStateOf(false) }
-    var buffering by remember(prepared) { mutableStateOf(true) }
-    val en = LocalAppLocale.current == "en"
-
-    if (stream == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            ErrorBanner("无法获取媒体地址或节点连接已断开")
-        }
-        return
-    }
-
-    val player = remember(prepared) {
-        ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_OFF
-        }
-    }
-    DisposableEffect(player) {
-        onDispose { runCatching { player.release() } }
-    }
-    LaunchedEffect(player, stream) {
-        runCatching {
-            val isHls = (isVideo || prepared.kind == "audio") && request.source is PreviewSource.NodeFile
-            val itemBuilder = MediaItem.Builder().setUri(stream.url)
-            if (isHls) {
-                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            } else if (stream.mime.isNotBlank()) {
-                itemBuilder.setMimeType(stream.mime)
-            }
-            val mediaSource = if (isHls) {
-                HlsMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
-            } else {
-                ProgressiveMediaSource.Factory(stream.dataSourceFactory).createMediaSource(itemBuilder.build())
-            }
-            player.setMediaSource(mediaSource)
-            player.prepare()
-            player.playWhenReady = false
-        }.onFailure { errorText = it.message ?: "无法准备播放器" }
-    }
-    DisposableEffect(player) {
-        val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                errorText = describePlaybackError(error)
-            }
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) ended = true
-                buffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) {
-                    errorText = null
-                    buffering = false
-                    duration = player.duration.coerceAtLeast(0)
-                }
-            }
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                playing = isPlaying
-            }
-        }
-        player.addListener(listener)
-        onDispose { player.removeListener(listener) }
-    }
-    LaunchedEffect(player) {
-        while (isActive) {
-            position = player.currentPosition.coerceAtLeast(0)
-            val d = player.duration
-            if (d > 0) duration = d
-            delay(250)
-        }
-    }
-
-    val videoView: @Composable (Modifier) -> Unit = { modifier ->
-        AndroidView(
-            modifier = modifier,
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    setShutterBackgroundColor(AndroidColor.BLACK)
-                    setBackgroundColor(AndroidColor.BLACK)
-                    this.player = player
-                }
-            },
-            update = { it.player = player },
-        )
-    }
-    val controls: @Composable () -> Unit = {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(formatTime(position), color = c.muted, fontSize = 11.sp, modifier = Modifier.width(44.dp))
-                Slider(
-                    value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
-                    onValueChange = { value ->
-                        player.seekTo(value.toLong())
-                        position = value.toLong()
-                        ended = false
-                    },
-                    valueRange = 0f..max(1L, duration).toFloat(),
-                    enabled = duration > 0,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(formatTime(duration), color = c.muted, fontSize = 11.sp, modifier = Modifier.width(44.dp), textAlign = TextAlign.End)
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = {
-                        if (ended) {
-                            player.seekTo(0); ended = false
-                        }
-                        if (player.isPlaying) player.pause() else player.play()
-                    },
-                    modifier = Modifier.size(44.dp),
-                ) {
-                    val playingLabel = if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放")
-                    Icon(
-                        imageVector = if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
-                        contentDescription = playingLabel,
-                        tint = c.text,
-                    )
-                }
-                if (isVideo) {
-                    Spacer(Modifier.width(8.dp))
-                    val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-                    IconButton(onClick = { setFullscreen(!fullscreen) }, modifier = Modifier.size(44.dp)) {
-                        Icon(
-                            imageVector = if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                            contentDescription = label,
-                            tint = c.text,
-                        )
-                    }
-                }
-            }
-            if (errorText != null) {
-                Spacer(Modifier.height(6.dp))
-                ErrorBanner(errorText)
-            }
-        }
-    }
-
-    val stage: @Composable () -> Unit = {
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
-            if (isVideo) {
-                videoView(Modifier.fillMaxSize())
-            } else {
-                Column(
-                    Modifier.align(Alignment.Center).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Icon(Icons.Outlined.MusicNote, null, tint = Color.White, modifier = Modifier.size(44.dp))
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        prepared.displayName,
-                        color = Color.White,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
-                    if (request.source is PreviewSource.NodeFile) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            if (en) "HLS preview — the full file is not downloaded." else "HLS 分片预览，不会下载完整文件",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-            if (buffering && errorText == null) {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center).size(28.dp),
-                    color = Color.White,
-                    strokeWidth = 2.dp,
-                )
-            }
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .background(c.surface.copy(alpha = 0.94f)),
-            ) {
-                controls()
-            }
-            if (fullscreen && isVideo) {
-                IconButton(
-                    onClick = { setFullscreen(false) },
-                    modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(12.dp)
-                        .background(c.surface, RoundedCornerShape(24.dp)),
-                ) { Icon(Icons.Outlined.Close, if (en) "Exit full screen" else "退出全屏", tint = c.text) }
-            }
-        }
-    }
-    stage()
-}
-
-private fun describePlaybackError(error: PlaybackException): String {
-    val name = error.errorCodeName
-    return when {
-        error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ->
-            "设备不支持该音视频编码（$name），请使用系统兼容的编码。"
-        error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-            "节点返回 HTTP 错误，无法读取媒体流（$name）。"
-        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-            "无法连接节点读取媒体流（$name）。"
-        else -> "播放失败：${error.message ?: name}"
-    }
-}
-
-private fun formatTime(ms: Long): String {
-    val total = (ms / 1000).coerceAtLeast(0)
-    val m = total / 60
-    val s = total % 60
-    return "%02d:%02d".format(m, s)
-}
 
 // --------------------------------------------------------------------- PDF
 

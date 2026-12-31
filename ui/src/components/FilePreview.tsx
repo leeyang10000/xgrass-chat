@@ -34,6 +34,7 @@ import { transport } from "../transport";
 import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
+import { AudioPlayer } from "./AudioPlayer";
 import { MediaPlayer } from "./MediaPlayer";
 import { ArchivePreview } from "./preview/ArchivePreview";
 import { DocxPreview } from "./preview/DocxPreview";
@@ -483,11 +484,46 @@ export function FilePreview({
       return <TextPreview name={name} bytes={bytes} viewMode={viewMode} />;
     }
     if (kind === "audio" || kind === "video") {
-      if (usesHls && path) {
-        return <MediaPlayer kind={kind} path={path} name={name} />;
+      const openLabel = transport.capabilities().openExternalUrl
+        ? t("attachment.openExternal")
+        : t("attachment.openTab");
+      const onOpen =
+        path || file || content !== undefined
+          ? () => {
+              void transport
+                .openInNewTab({ path, file, text: content, name, mime })
+                .catch((openError: unknown) => {
+                  const blocked =
+                    openError instanceof HarnessError && openError.code === "popup_blocked";
+                  toast.error(
+                    blocked
+                      ? t("attachment.popupBlocked")
+                      : openError instanceof Error
+                        ? openError.message
+                        : t("attachment.unreadable"),
+                  );
+                });
+            }
+          : undefined;
+      const playerProps = {
+        name,
+        onClose: requestClose,
+        onOpen,
+        onCopy: path ? onCopy : undefined,
+        copied,
+        openLabel,
+      };
+      if (kind === "audio") {
+        if (usesHls && path) return <AudioPlayer path={path} {...playerProps} />;
+        return media.src ? (
+          <AudioPlayer src={media.src} onSrcError={media.onError} {...playerProps} />
+        ) : (
+          <div className="attachment-preview-note">{t("attachment.noSource")}</div>
+        );
       }
+      if (usesHls && path) return <MediaPlayer path={path} {...playerProps} />;
       return media.src ? (
-        <MediaPlayer kind={kind} src={media.src} name={name} onSrcError={media.onError} />
+        <MediaPlayer src={media.src} onSrcError={media.onError} {...playerProps} />
       ) : (
         <div className="attachment-preview-note">{t("attachment.noSource")}</div>
       );
@@ -540,7 +576,11 @@ export function FilePreview({
         aria-modal="true"
         aria-label={name}
       >
-        <header className="attachment-preview-head" ref={headRef}>
+        <header
+          className="attachment-preview-head"
+          ref={headRef}
+          hidden={kind === "audio" || kind === "video"}
+        >
           <span className="attachment-preview-title" title={name}>
             {name}
           </span>

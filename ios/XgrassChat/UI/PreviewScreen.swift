@@ -19,11 +19,17 @@ struct PreviewScreen: View {
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
+    private var isMedia: Bool {
+        prepared?.kind == "audio" || prepared?.kind == "video"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            XScreenHeader(title: source.displayName, subtitle: subtitle,
-                          onBack: onBack,
-                          trailing: AnyView(trailingActions))
+            if !isMedia {
+                XScreenHeader(title: source.displayName, subtitle: subtitle,
+                              onBack: onBack,
+                              trailing: AnyView(trailingActions))
+            }
             Group {
                 if loading {
                     LoadingPane(text: "正在准备预览…")
@@ -73,7 +79,13 @@ struct PreviewScreen: View {
         case "image":
             imageContent(prepared)
         case "audio", "video":
-            MediaPlayerView(info: media, fallbackKind: prepared.kind, name: prepared.displayName)
+            MediaPlayerView(
+                info: media,
+                fallbackKind: prepared.kind,
+                name: prepared.displayName,
+                shareURL: prepared.fileURL,
+                onBack: onBack
+            )
         case "pdf":
             if let url = prepared.fileURL { PDFPreviewView(url: url) } else { unsupported(prepared) }
         case "text":
@@ -424,6 +436,8 @@ struct MediaPlayerView: View {
     let info: MediaStreamInfo?
     let fallbackKind: String
     var name: String = ""
+    var shareURL: URL? = nil
+    var onBack: () -> Void = {}
     @State private var player: AVPlayer? = nil
     @State private var playing = false
     @State private var ended = false
@@ -431,84 +445,305 @@ struct MediaPlayerView: View {
     @State private var current: Double = 0
     @State private var duration: Double = 0
     @State private var scrubbing = false
+    @State private var showControls = true
+    @State private var locked = false
+    @State private var fullscreen = false
+    @State private var speed: Float = 1
+    @State private var hud: String? = nil
+    @State private var savedBrightness: CGFloat?
     @State private var timeObserver: Any? = nil
     @State private var endObserver: NSObjectProtocol? = nil
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
 
     private var isAudio: Bool { fallbackKind == "audio" }
+    private var en: Bool { locale == "en" }
+    private let rates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
 
     var body: some View {
-        VStack(spacing: 0) {
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
             ZStack {
-                if let player, !isAudio {
-                    PlayerLayerView(player: player)
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: isAudio ? "music.note" : "film")
-                            .font(.system(size: 34, weight: .medium))
-                            .foregroundStyle(c.tertiary)
-                        if !name.isEmpty {
-                            Text(name).font(.system(size: 14 * scale, weight: .semibold))
-                                .foregroundStyle(c.text).lineLimit(2).multilineTextAlignment(.center)
-                        }
-                        if player == nil {
-                            Text("无法建立受控媒体流").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
-                        } else {
-                            Text("HLS 分片预览，不会下载完整文件")
-                                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
-                        }
+                c.bg
+                Group {
+                    if let player, !isAudio {
+                        PlayerLayerView(player: player)
+                    } else {
+                        audioStage
                     }
-                    .padding(24)
                 }
+                .contentShape(Rectangle())
+                .gesture(videoGestures(size: geo.size))
                 if player != nil && !ready {
                     ProgressView()
                 }
+                if let hud {
+                    Text(hud)
+                        .font(.system(size: 14 * scale, weight: .semibold))
+                        .foregroundStyle(c.text)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                if chromeVisible {
+                    chrome(landscape: landscape)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(c.bg)
-            if player != nil {
-                controls
-            }
+            .statusBarHidden(fullscreen && !isAudio)
+            .persistentSystemOverlays(fullscreen && !isAudio ? .hidden : .automatic)
+            .ignoresSafeArea(edges: fullscreen && !isAudio ? .all : [])
         }
         .onAppear { setup() }
         .onDisappear { teardown() }
+        .onChange(of: fullscreen) { _, on in
+            applyInterfaceOrientation(landscape: on && !isAudio)
+        }
+        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)") {
+            guard showControls, playing, !isAudio, !locked else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if playing && !locked { showControls = false }
+        }
+        .task(id: hud ?? "") {
+            guard let hud, hud != "2.0x" else { return }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self.hud = nil
+        }
     }
 
-    private var controls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Text(formatClock(current)).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).frame(width: 44, alignment: .leading)
+    private var chromeVisible: Bool {
+        isAudio || showControls || !playing || locked
+    }
+
+    private var audioStage: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 28, style: .continuous).fill(c.blueSoft)
+                Image(systemName: "music.note")
+                    .font(.system(size: 64, weight: .medium))
+                    .foregroundStyle(c.blue)
+            }
+            .frame(width: 220, height: 220)
+            if !name.isEmpty {
+                Text(name).font(.system(size: 16 * scale, weight: .semibold))
+                    .foregroundStyle(c.text).lineLimit(2).multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+            if player == nil {
+                Text("无法建立受控媒体流").font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chrome(landscape: Bool) -> some View {
+        ZStack {
+            VStack(spacing: 0) {
+                if !locked {
+                    HStack(spacing: 4) {
+                        XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回", action: onBack)
+                        Text(name).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        if let shareURL {
+                            ShareLink(item: shareURL) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(c.text)
+                                    .frame(width: 44, height: 44)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                    .background(
+                        LinearGradient(colors: [c.bg.opacity(0.72), c.bg.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    )
+                }
+                Spacer(minLength: 0)
+                if !isAudio && !locked && !playing {
+                    Button(action: togglePlay) {
+                        Image(systemName: ended ? "arrow.counterclockwise" : "play.fill")
+                            .font(.system(size: 28, weight: .semibold))
+                            .foregroundStyle(c.text)
+                            .frame(width: 64, height: 64)
+                            .background(c.surface.opacity(0.82), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(ended ? (en ? "Replay" : "重播") : (en ? "Play" : "播放"))
+                }
+                Spacer(minLength: 0)
+                bottomBar()
+            }
+            if !isAudio && (landscape || fullscreen) {
+                HStack {
+                    Spacer()
+                    XIconButton(
+                        systemName: locked ? "lock.fill" : "lock.open",
+                        label: locked ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定")
+                    ) {
+                        locked.toggle()
+                        showControls = true
+                    }
+                }
+                .padding(.trailing, 12)
+            }
+        }
+        .allowsHitTesting(true)
+    }
+
+    @ViewBuilder
+    private func bottomBar() -> some View {
+        VStack(spacing: 6) {
+            if isAudio {
                 Slider(
                     value: Binding(get: { current }, set: { current = $0 }),
                     in: 0...max(duration, 0.001),
-                    onEditingChanged: { editing in
-                        scrubbing = editing
-                        if !editing {
-                            player?.seek(to: CMTime(seconds: current, preferredTimescale: 600))
-                            ended = false
+                    onEditingChanged: seekEnded
+                )
+                .tint(c.blue)
+                .disabled(duration <= 0)
+                HStack {
+                    Text(formatClock(current)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
+                    Spacer()
+                    Text(formatClock(duration)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
+                }
+            } else {
+                Text("\(formatClock(current)) / \(formatClock(duration))")
+                    .font(.system(size: 12 * scale, design: .monospaced))
+                    .foregroundStyle(c.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Slider(
+                    value: Binding(get: { current }, set: { current = $0 }),
+                    in: 0...max(duration, 0.001),
+                    onEditingChanged: seekEnded
+                )
+                .tint(c.blue)
+                .disabled(duration <= 0)
+            }
+            if !locked {
+                HStack(spacing: 8) {
+                    if isAudio {
+                        skipButton(-15, "gobackward.15", en ? "Skip back 15 seconds" : "快退 15 秒")
+                    }
+                    XIconButton(
+                        systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"),
+                        label: playing ? (en ? "Pause" : "暂停") : (ended ? (en ? "Replay" : "重播") : (en ? "Play" : "播放")),
+                        action: togglePlay
+                    )
+                    if isAudio {
+                        skipButton(15, "goforward.15", en ? "Skip forward 15 seconds" : "快进 15 秒")
+                    }
+                    Menu {
+                        ForEach(rates, id: \.self) { rate in
+                            Button(rate == 1 ? (en ? "Normal" : "正常") : String(format: "%gx", rate)) {
+                                applySpeed(rate)
+                            }
+                        }
+                    } label: {
+                        Text(speed == 1 ? (en ? "Speed" : "倍速") : String(format: "%gx", speed))
+                            .font(.system(size: 13 * scale, weight: .semibold))
+                            .foregroundStyle(c.blue)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    if !isAudio {
+                        XIconButton(
+                            systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                            label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏")
+                        ) {
+                            fullscreen.toggle()
                         }
                     }
-                )
-                .disabled(duration <= 0)
-                Text(formatClock(duration)).font(.system(size: 11 * scale, design: .monospaced)).foregroundStyle(c.tertiary).frame(width: 44, alignment: .trailing)
-            }
-            HStack(spacing: 12) {
-                XIconButton(systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"),
-                            label: playing ? "暂停" : (ended ? "重播" : "播放")) {
-                    guard let player else { return }
-                    if ended {
-                        player.seek(to: .zero)
-                        ended = false
-                    }
-                    if playing { player.pause() } else { player.play() }
-                    playing = player.rate > 0
+                    Spacer(minLength: 0)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(c.surface)
+        .padding(.bottom, 12)
+        .background(
+            LinearGradient(colors: [c.bg.opacity(0), c.bg.opacity(0.82)], startPoint: .top, endPoint: .bottom)
+        )
+    }
+
+    private func skipButton(_ seconds: Double, _ icon: String, _ label: String) -> some View {
+        XIconButton(systemName: icon, label: label) { seek(by: seconds) }
+    }
+
+    private func videoGestures(size: CGSize) -> some Gesture {
+        let tap = TapGesture().onEnded {
+            if isAudio || locked { return }
+            showControls.toggle()
+        }
+        let doubleTap = SpatialTapGesture(count: 2).onEnded { event in
+            if isAudio || locked { return }
+            seek(by: event.location.x < size.width / 2 ? -10 : 10)
+            hud = event.location.x < size.width / 2 ? "-10s" : "+10s"
+        }
+        let drag = DragGesture(minimumDistance: 16).onChanged { value in
+            if isAudio || locked { return }
+            if value.startLocation.x < 24 { return }
+            let dy = value.translation.height
+            let dx = value.translation.width
+            guard abs(dy) > abs(dx) else { return }
+            let frac = (-dy / max(size.height, 1)).clamped(lo: -1, hi: 1)
+            if value.startLocation.x < size.width * 0.42 {
+                if savedBrightness == nil { savedBrightness = UIScreen.main.brightness }
+                let next = (UIScreen.main.brightness + frac).clamped(lo: 0.05, hi: 1)
+                UIScreen.main.brightness = next
+                hud = en ? "Brightness \(Int(next * 100))%" : "亮度 \(Int(next * 100))%"
+            } else if value.startLocation.x > size.width * 0.58 {
+                let next = (CGFloat(player?.volume ?? 1) + frac).clamped(lo: 0, hi: 1)
+                player?.volume = Float(next)
+                hud = en ? "Volume \(Int(next * 100))%" : "音量 \(Int(next * 100))%"
+            }
+        }
+        let pressHold = LongPressGesture(minimumDuration: 0.45)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                guard !isAudio, !locked else { return }
+                if case .second(true, _) = value, player?.rate != 2 {
+                    player?.rate = 2
+                    hud = "2.0x"
+                }
+            }
+            .onEnded { _ in
+                guard !isAudio, !locked else { return }
+                player?.rate = speed
+                if playing { player?.play(); player?.rate = speed }
+                if hud == "2.0x" { hud = nil }
+            }
+        return doubleTap.exclusively(before: tap).simultaneously(with: drag).simultaneously(with: pressHold)
+    }
+
+    private func togglePlay() {
+        guard let player else { return }
+        if ended {
+            player.seek(to: .zero)
+            ended = false
+        }
+        if playing { player.pause() } else { player.play(); player.rate = speed }
+        playing = player.rate > 0
+        showControls = true
+    }
+
+    private func seek(by seconds: Double) {
+        let next = max(0, min(duration, current + seconds))
+        player?.seek(to: CMTime(seconds: next, preferredTimescale: 600))
+        current = next
+        ended = false
+    }
+
+    private func seekEnded(_ editing: Bool) {
+        scrubbing = editing
+        if !editing {
+            player?.seek(to: CMTime(seconds: current, preferredTimescale: 600))
+            ended = false
+        }
+    }
+
+    private func applySpeed(_ rate: Float) {
+        speed = rate
+        if playing { player?.rate = rate }
+        hud = rate == 1 ? (en ? "Normal" : "正常") : String(format: "%gx", rate)
     }
 
     private func setup() {
@@ -560,14 +795,26 @@ struct MediaPlayerView: View {
         endObserver = nil
         playing = false
         ready = false
+        applyInterfaceOrientation(landscape: false)
+        if let savedBrightness {
+            UIScreen.main.brightness = savedBrightness
+        }
+    }
+
+    private func applyInterfaceOrientation(landscape: Bool) {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 
     private func formatClock(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
         let total = Int(seconds)
-        let m = total / 60
+        let h = total / 3600
+        let m = (total % 3600) / 60
         let s = total % 60
-        return String(format: "%d:%02d", m, s)
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%02d:%02d", m, s)
     }
 }
 
@@ -702,4 +949,12 @@ struct PptxPreviewView: View {
             }.padding(16)
         }
     }
+}
+
+private extension CGFloat {
+    func clamped(lo: CGFloat, hi: CGFloat) -> CGFloat { min(hi, max(lo, self)) }
+}
+
+private extension Double {
+    func clamped(lo: Double, hi: Double) -> Double { min(hi, max(lo, self)) }
 }
