@@ -579,6 +579,24 @@ impl AppManager {
         *self.inner.host_api.write().expect("host api lock") = Some(host);
     }
 
+    /// True only for a trusted bundled built-in release app seeded by this
+    /// host. Generic host capabilities that mutate host-visible state (such as
+    /// `approval.request`) are restricted to these apps.
+    pub fn is_trusted_builtin_release(&self, key: &AppKey) -> bool {
+        if key.channel() != AppChannel::Release || key.task_id().is_some() {
+            return false;
+        }
+        let apps = self.inner.apps.read().expect("apps lock");
+        let Some(app) = apps.get(key) else {
+            return false;
+        };
+        app.builtin
+            && app.channel == AppChannel::Release
+            && app.task_id.is_none()
+            && self.inner.trusted_builtin_ids.contains(&app.manifest.id)
+            && crate::catalog::builtin_marker_valid(&app.root_dir, &app.manifest.id)
+    }
+
     /// Attach the host PTY bridge used by the gateway WebSocket and app stop
     /// cleanup. Called by core once the harness runtime exists.
     pub fn attach_pty(&self, host: Arc<dyn crate::pty::AppPtyHost>) {

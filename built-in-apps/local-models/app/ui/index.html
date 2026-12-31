@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Local Models</title>
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="theme.js"></script>
+    <script src="lib.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div id="app" class="lm-shell">
+      <div class="lm-layout">
+        <aside class="lm-sidebar" id="sidebar" aria-label="Local Models navigation">
+          <div class="lm-brand">
+            <span class="lm-brand-mark" data-icon="models" aria-hidden="true"></span>
+            <span id="brand-name" class="lm-brand-name"></span>
+          </div>
+          <nav class="lm-nav" id="nav" aria-label="Views">
+            <button type="button" class="lm-nav-btn" data-nav="models" aria-current="page">
+              <span data-icon="grid" aria-hidden="true"></span><span data-i18n="nav.models"></span>
+            </button>
+            <button type="button" class="lm-nav-btn" data-nav="runtimes">
+              <span data-icon="cpu" aria-hidden="true"></span><span data-i18n="nav.runtimes"></span>
+            </button>
+            <button type="button" class="lm-nav-btn" data-nav="instances">
+              <span data-icon="server" aria-hidden="true"></span><span data-i18n="nav.instances"></span>
+            </button>
+            <button type="button" class="lm-nav-btn" data-nav="downloads">
+              <span data-icon="download" aria-hidden="true"></span><span data-i18n="nav.downloads"></span>
+            </button>
+          </nav>
+          <section class="lm-running" id="running-panel" aria-labelledby="running-toggle">
+            <button type="button" class="lm-running-toggle" id="running-toggle" aria-expanded="false" aria-controls="running-list">
+              <span class="lm-running-title"><span data-i18n="running.title"></span></span>
+              <span class="lm-running-count" id="running-count">0</span>
+              <span class="lm-chevron" data-icon="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="lm-running-list" id="running-list" role="list"></div>
+            <p class="lm-running-empty" id="running-empty" data-i18n="running.empty"></p>
+          </section>
+        </aside>
+
+        <main class="lm-main" id="main">
+          <header class="lm-toolbar" id="toolbar">
+            <section class="lm-toolbar-group lm-models-tools" data-toolbar="models">
+              <h1 id="view-title" class="lm-title" tabindex="-1"></h1>
+              <div class="lm-search">
+                <span class="lm-search-icon" data-icon="search" aria-hidden="true"></span>
+                <input id="search" type="search" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+                <button type="button" id="search-clear" class="lm-icon-btn lm-search-clear" hidden aria-label="">
+                  <span data-icon="close" aria-hidden="true"></span>
+                </button>
+              </div>
+              <div class="lm-filter-wrap">
+                <button type="button" id="filter-btn" class="lm-btn lm-filter-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="filter-pop">
+                  <span data-icon="filter" aria-hidden="true"></span>
+                  <span data-i18n="filter.button"></span>
+                  <span class="lm-filter-dot" id="filter-dot" hidden aria-hidden="true"></span>
+                </button>
+                <div id="filter-pop" class="lm-popover" role="dialog" aria-labelledby="filter-pop-title" hidden>
+                  <div class="lm-popover-head">
+                    <strong id="filter-pop-title" data-i18n="filter.title"></strong>
+                    <button type="button" class="lm-icon-btn" id="filter-close" aria-label="">
+                      <span data-icon="close" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                  <fieldset class="lm-fieldset">
+                    <legend data-i18n="filter.engine"></legend>
+                    <label class="lm-check"><input type="radio" name="filter-engine" value="all" /><span data-i18n="filter.all"></span></label>
+                    <label class="lm-check"><input type="radio" name="filter-engine" value="llama.cpp" /><span>llama.cpp</span></label>
+                    <label class="lm-check"><input type="radio" name="filter-engine" value="audio.cpp" /><span>audio.cpp</span></label>
+                    <label class="lm-check"><input type="radio" name="filter-engine" value="stable-diffusion.cpp" /><span>stable-diffusion.cpp</span></label>
+                  </fieldset>
+                  <fieldset class="lm-fieldset">
+                    <legend data-i18n="filter.source"></legend>
+                    <label class="lm-check"><input type="radio" name="filter-source" value="all" /><span data-i18n="filter.all"></span></label>
+                    <label class="lm-check"><input type="radio" name="filter-source" value="huggingface" /><span>Hugging Face</span></label>
+                    <label class="lm-check"><input type="radio" name="filter-source" value="modelscope" /><span>ModelScope</span></label>
+                  </fieldset>
+                  <fieldset class="lm-fieldset">
+                    <legend data-i18n="filter.sort"></legend>
+                    <div class="lm-sort-group" role="group" aria-label="">
+                      <button type="button" class="lm-sort-btn" data-sort="default"><span data-i18n="filter.sortDefault"></span></button>
+                      <button type="button" class="lm-sort-btn" data-sort="name"><span data-i18n="filter.sortName"></span><span class="lm-sort-dir" aria-hidden="true"></span></button>
+                      <button type="button" class="lm-sort-btn" data-sort="size"><span data-i18n="filter.sortSize"></span><span class="lm-sort-dir" aria-hidden="true"></span></button>
+                    </div>
+                  </fieldset>
+                  <div class="lm-popover-foot">
+                    <button type="button" class="lm-btn" id="filter-reset" data-i18n="filter.reset"></button>
+                  </div>
+                </div>
+              </div>
+              <button type="button" id="download-model-btn" class="lm-btn lm-btn-primary lm-top-primary">
+                <span data-icon="plus" aria-hidden="true"></span><span data-i18n="action.downloadModel"></span>
+              </button>
+            </section>
+            <section class="lm-toolbar-group" data-toolbar="runtimes" hidden>
+              <h1 class="lm-title" data-i18n="nav.runtimes"></h1>
+              <button type="button" class="lm-btn lm-btn-primary lm-top-primary" id="runtime-install-open">
+                <span data-icon="plus" aria-hidden="true"></span><span data-i18n="runtimes.install"></span>
+              </button>
+            </section>
+            <section class="lm-toolbar-group" data-toolbar="instances" hidden>
+              <h1 class="lm-title" data-i18n="nav.instances"></h1>
+            </section>
+            <section class="lm-toolbar-group" data-toolbar="downloads" hidden>
+              <h1 class="lm-title" data-i18n="nav.downloads"></h1>
+            </section>
+          </header>
+
+          <div class="lm-content" id="content" tabindex="-1">
+            <section id="models-view" class="lm-view" aria-labelledby="view-title">
+              <div class="lm-models-nav" id="models-nav"></div>
+              <div id="banner" class="lm-banner" role="status" hidden></div>
+              <div id="models-grid" class="lm-grid" role="list"></div>
+              <div id="models-empty" class="lm-empty" hidden></div>
+            </section>
+            <section id="runtimes-view" class="lm-view" aria-label="Runtimes" hidden></section>
+            <section id="instances-view" class="lm-view" aria-label="Services" hidden></section>
+            <section id="downloads-view" class="lm-view" aria-label="Downloads" hidden></section>
+          </div>
+
+          <footer class="lm-statusbar">
+            <span id="conn-status" class="lm-conn" role="status"></span>
+            <span id="summary-counts" class="lm-summary"></span>
+            <span id="last-updated" class="lm-updated"></span>
+          </footer>
+        </main>
+      </div>
+
+      <dialog id="dialog" class="lm-dialog" aria-labelledby="dialog-title"></dialog>
+      <div id="toast" class="lm-toast" role="status" aria-live="polite" hidden></div>
+      <div id="live" class="lm-sr" aria-live="polite" aria-atomic="true"></div>
+    </div>
+  </body>
+</html>

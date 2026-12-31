@@ -96,6 +96,39 @@ Other declared capabilities are forwarded to the generic `AppHostApi` trait
 attached by core (for example app-specific snapshots/native executors). The
 host never provides an arbitrary URL/file-path proxy.
 
+### Generic approval capability (`approval.request`)
+
+Declared as `approval.request` and implemented by core's generic `AppHostApi`
+dispatcher (not a model-specific host route). It is available only to trusted
+bundled built-in release apps; ordinary release, dev and third-party apps are
+rejected even when they declare the capability.
+
+- `POST /internal/host-api/v1/approval.request` with the app service bearer
+  token. The gateway binds the request to the run generation it started in and
+  rejects with `app_stopped` if the app stopped, restarted or changed
+  generation before the response is returned.
+- Body (unknown fields rejected): `requestId` (1-128 identifier chars),
+  `generation` (must equal the current run generation), `action` (lowercase
+  identifier), `summary` (plain text <= 512 chars), `details` (optional plain
+  text <= 4096 chars) and `operationDigest` (32-128 hex chars). Callers cannot
+  supply identity, callbacks, commands, HTML or custom buttons: the host
+  attributes the card to the authenticated app key and its real display name.
+- The host shows the existing chat approval card (`rememberable: false`, one
+  shot) and waits up to 120 s on the app side; the gateway allows 130 s for
+  this capability only. Result:
+  `{requestId, generation, operationDigest, decision: "allow"|"deny", app:{key,id,name}}`.
+  Timeout/stop/cancellation return stable errors (`APPROVAL_TIMEOUT`,
+  `app_stopped`, `APPROVAL_DENIED`) and never replay a write.
+- Duplicate in-flight or completed requests with the same `requestId` and
+  identical content share the original outcome without opening a second card;
+  the same id with different content returns `conflict`. New popups are rate
+  limited per app (20 per minute). Stopping, cancellation or a dropped HTTP
+  request cleans both the approval registry and the live chat card; a late
+  decision from an old generation is ignored.
+- Apps are expected to preflight an immutable plan, bind it to
+  `operationDigest`, and revalidate occupancy/ownership after approval before
+  performing the write. MCP and UI writes share the same approval flow.
+
 ### Durable event outbox
 
 The host stores events per app key in `release_root/.outbox.db` (SQLite).
@@ -152,6 +185,7 @@ browser/library access token never authorizes another app.
   | `pty.session` | POST `{action,...}` | typed PTY commands |
   | `browser.tabs` | POST `{action,...}` | typed CDP commands |
   | `ui.show` / `ui.focus` | POST | existing panel/focus intents |
+  | `approval.request` | POST | generic chat approval card for trusted built-in release apps (130s gateway timeout) |
 
 - `mcp[].aliases` maps public worker tool names onto in-service MCP tools
   (`{"browse_documents":"browse_documents"}`). The host registers the public

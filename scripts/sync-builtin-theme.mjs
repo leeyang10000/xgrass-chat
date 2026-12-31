@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Keep the host font assets and knowledge's shared UI files byte-identical:
-//   Geist font and OFL    -> all six apps
-//   theme.css, theme.js   -> library, tasks, browser, terminal, schedule
+//   Geist font and OFL    -> all built-in apps (including local-models)
+//   theme.css, theme.js   -> library, tasks, browser, terminal, schedule, local-models
 //   hoststate.js          -> library, browser, terminal (the apps that keep
 //                            persistent preferences on the host; tasks,
 //                            knowledge and schedule do not need it)
@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const uiDir = (id) => join(root, "built-in-apps", id, "app", "ui");
-const copies = ["library", "tasks", "browser", "terminal", "schedule"];
+const copies = ["library", "tasks", "browser", "terminal", "schedule", "local-models"];
 const plan = [
   // App frames have their own font sets and can run on a different origin.
   {

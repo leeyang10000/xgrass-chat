@@ -4063,12 +4063,12 @@ async fn host_api_route(
         };
         app
     };
-    if state.inner.current_generation(&app.key).is_none() {
+    let Some(generation_before) = state.inner.current_generation(&app.key) else {
         return error_response(AppError::new(
             codes::APP_STOPPED,
             format!("app {} is not running", app.key),
         ));
-    }
+    };
     if !app
         .manifest
         .capabilities
@@ -4238,7 +4238,7 @@ async fn host_api_route(
                     };
                     let timeout_secs = if matches!(
                         capability.as_str(),
-                        "browser.tabs" | "pty.session" | "documents.handle"
+                        "browser.tabs" | "pty.session" | "documents.handle" | "approval.request"
                     ) {
                         130
                     } else {
@@ -4264,11 +4264,12 @@ async fn host_api_route(
             }
         }
     };
-    // The app may have been stopped while the request was in flight.
-    if state.inner.current_generation(&app.key).is_none() {
+    // The app may have been stopped or restarted while the request was in
+    // flight. A Host API call is bound to the run generation it started in.
+    if state.inner.current_generation(&app.key) != Some(generation_before) {
         return error_response(AppError::new(
             codes::APP_STOPPED,
-            format!("app {} is not running", app.key),
+            format!("app {} is no longer running in generation {generation_before}", app.key),
         ));
     }
     match result {

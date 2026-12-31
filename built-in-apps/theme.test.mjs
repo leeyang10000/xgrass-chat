@@ -8,7 +8,7 @@ import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
-const APPS = ["knowledge", "library", "tasks", "browser", "terminal", "schedule"];
+const APPS = ["knowledge", "library", "tasks", "browser", "terminal", "schedule", "local-models"];
 const ui = (id, file) => join(here, id, "app", "ui", file);
 const read = (id, file) => readFileSync(ui(id, file), "utf8");
 const Theme = require(ui("knowledge", "theme.js"));

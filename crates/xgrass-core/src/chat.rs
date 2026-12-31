@@ -744,6 +744,7 @@ impl ChatService {
             events.clone(),
         ));
         let apps = AppRuntime::new(&config, events.clone()).await?;
+        apps.set_approval_registry(approvals.clone());
         apps.set_browser_host(browser.clone());
         apps.manager.attach_browser(browser.clone());
         let runtime = build_runtime(

@@ -242,17 +242,24 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $python) { throw 'python 3.12 is required on the release runner for the Local Models service' }
+          & $python.Source --version
+          if ($LASTEXITCODE -ne 0) { throw 'python --version failed' }
           $line = (rustc -vV | Select-String '^host: ').ToString()
           $triple = $line.Substring(6).Trim()
           if (-not $triple) { throw 'missing host triple' }
           $stage = Join-Path $env:RUNNER_TEMP "harness-pack-$triple"
           Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path (Join-Path $stage 'licenses\synonyms') | Out-Null
+          $localModels = Join-Path $stage 'resources\built-in-apps\local-models\app'
+          New-Item -ItemType Directory -Force -Path $localModels | Out-Null
           Copy-Item target/release/xgrass-harness.exe $stage
           Copy-Item THIRD_PARTY_NOTICES.md $stage
           Copy-Item crates/xgrass-core/assets/synonyms/licenses/* (Join-Path $stage 'licenses\synonyms')
+          Copy-Item -Recurse -Force 'built-in-apps\local-models\app\*' $localModels
           $archive = "xgrass-harness-$triple.zip"
-          Compress-Archive -Path @((Join-Path $stage 'xgrass-harness.exe'), (Join-Path $stage 'THIRD_PARTY_NOTICES.md'), (Join-Path $stage 'licenses')) -DestinationPath $archive -Force
+          Compress-Archive -Path @((Join-Path $stage 'xgrass-harness.exe'), (Join-Path $stage 'THIRD_PARTY_NOTICES.md'), (Join-Path $stage 'licenses'), (Join-Path $stage 'resources')) -DestinationPath $archive -Force
           $verify = Join-Path $env:RUNNER_TEMP "harness-verify-$triple"
           Remove-Item -Recurse -Force $verify -ErrorAction SilentlyContinue
           Expand-Archive -Path $archive -DestinationPath $verify -Force
@@ -260,6 +267,12 @@ jobs:
           if (-not (Test-Path (Join-Path $verify 'THIRD_PARTY_NOTICES.md'))) { throw 'missing notices in archive' }
           if (-not (Test-Path (Join-Path $verify 'licenses\synonyms\OpenHowNet-MIT.txt'))) { throw 'missing HowNet license in archive' }
           if (-not (Test-Path (Join-Path $verify 'licenses\synonyms\WordNet-3.0-LICENSE.txt'))) { throw 'missing WordNet license in archive' }
+          $bundledApp = Join-Path $verify 'resources\built-in-apps\local-models\app'
+          foreach ($required in @('app.json', 'service\server.py', 'ui\index.html', 'ui\app.js', 'ui\theme.js', 'skills\local-models\SKILL.md')) {
+            if (-not (Test-Path (Join-Path $bundledApp $required))) { throw "missing bundled Local Models file: $required" }
+          }
+          if (Test-Path (Join-Path $bundledApp 'data')) { throw 'archive must not contain app runtime data' }
+          if (Get-ChildItem -Recurse $verify -Directory | Where-Object { $_.Name -eq '__pycache__' }) { throw 'archive must not contain Python bytecode caches' }
           if (Get-ChildItem -Recurse $verify -File | Where-Object { $_.Name -like '*.zst' -or $_.Name -eq 'hownet.txt' -or $_.Name -eq 'data.noun' }) { throw 'archive must not contain dictionary source files' }
           $emptyHome = Join-Path $verify 'empty-home'
           Push-Location $verify

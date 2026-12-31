@@ -164,6 +164,8 @@ impl AppRuntime {
             conversation: RwLock::new(None),
             pty: RwLock::new(None),
             browser: RwLock::new(None),
+            approvals: RwLock::new(None),
+            approval_broker: Arc::new(AppApprovalBroker::default()),
         });
         manager.attach_host_api(host_api.clone());
         // Built-in autostart happens only after host bridges are attached; the
@@ -185,6 +187,12 @@ impl AppRuntime {
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
             host_api,
         }))
+    }
+
+    /// Attach the chat approval registry used by the generic
+    /// `approval.request` Host API capability.
+    pub(crate) fn set_approval_registry(&self, approvals: crate::chat::ApprovalRegistry) {
+        *self.host_api.approvals.write().expect("approvals lock") = Some(approvals);
     }
 
     pub(crate) fn kb_shared(&self) -> Option<Arc<crate::kb::KbShared>> {
@@ -1070,6 +1078,544 @@ struct CoreHostApi {
     conversation: RwLock<Option<Arc<dyn ConversationApi>>>,
     pty: RwLock<Option<Arc<PtyManager>>>,
     browser: RwLock<Option<Arc<crate::browser_host::BrowserHost>>>,
+    approvals: RwLock<Option<crate::chat::ApprovalRegistry>>,
+    approval_broker: Arc<AppApprovalBroker>,
+}
+
+/// Result of one `approval.request` Host API call, shared with duplicate
+/// in-flight requests carrying the same id and content.
+#[derive(Debug, Clone)]
+struct ApprovalOutcome {
+    /// `allow` or `deny`; errors are carried separately.
+    decision: String,
+    error: Option<(String, String)>,
+}
+
+struct PendingApproval {
+    fingerprint: String,
+    generation: u64,
+    operation_digest: String,
+    receiver: tokio::sync::watch::Receiver<Option<ApprovalOutcome>>,
+}
+
+/// Dedupe / rate-limit state for generic `approval.request`. The broker is
+/// scoped to one `CoreHostApi` (one harness process), never persisted.
+#[derive(Default)]
+struct AppApprovalBroker {
+    pending: Mutex<HashMap<(String, String), PendingApproval>>,
+    completed: Mutex<HashMap<(String, String), (String, ApprovalOutcome)>>,
+    rates: Mutex<HashMap<String, Vec<std::time::Instant>>>,
+}
+
+const APP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+const APP_APPROVAL_RATE_LIMIT: usize = 20;
+const APP_APPROVAL_WINDOW: Duration = Duration::from_secs(60);
+const APP_APPROVAL_MAX_SUMMARY: usize = 512;
+const APP_APPROVAL_MAX_DETAILS: usize = 4096;
+
+/// Cancellation-safe cleanup for one pending chat approval card. Dropping the
+/// future (client disconnect, app stop, host shutdown) removes the registry
+/// entry, dismisses the live card and wakes duplicate waiters.
+struct ApprovalCleanupGuard {
+    registry: crate::chat::ApprovalRegistry,
+    events: crate::events::ChatEventBus,
+    chat_request_id: String,
+    sender: tokio::sync::watch::Sender<Option<ApprovalOutcome>>,
+    broker: Arc<AppApprovalBroker>,
+    broker_key: (String, String),
+    fingerprint: String,
+}
+
+impl Drop for ApprovalCleanupGuard {
+    fn drop(&mut self) {
+        if self.sender.borrow().is_some() {
+            return;
+        }
+        self.registry
+            .lock()
+            .expect("approvals lock")
+            .remove(&self.chat_request_id);
+        self.events.remove_approval(&self.chat_request_id);
+        let _ = self.events.send(crate::events::ChatEvent::ApprovalDismiss {
+            request_id: self.chat_request_id.clone(),
+        });
+        let outcome = ApprovalOutcome {
+            decision: "deny".into(),
+            error: Some((
+                "APPROVAL_DENIED".into(),
+                "approval request was cancelled".into(),
+            )),
+        };
+        let _ = self.sender.send(Some(outcome));
+        if let Ok(mut pending) = self.broker.pending.lock() {
+            if pending
+                .get(&self.broker_key)
+                .is_some_and(|entry| entry.fingerprint == self.fingerprint)
+            {
+                pending.remove(&self.broker_key);
+            }
+        }
+    }
+}
+
+struct ParsedApprovalRequest {
+    request_id: String,
+    generation: u64,
+    action: String,
+    summary: String,
+    details: String,
+    operation_digest: String,
+}
+
+fn is_approval_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':')
+}
+
+fn parse_approval_request(body: &Value) -> Result<ParsedApprovalRequest, AppError> {
+    let Some(object) = body.as_object() else {
+        return Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            "approval.request body must be an object",
+        ));
+    };
+    if let Some(unknown) = object.keys().find(|name| {
+        !matches!(
+            name.as_str(),
+            "requestId" | "generation" | "action" | "summary" | "details" | "operationDigest"
+        )
+    }) {
+        return Err(AppError::new(
+            xgrass_app::codes::INVALID_ARGUMENTS,
+            format!("unknown approval.request field {unknown:?}"),
+        ));
+    }
+    let request_id = object
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.bytes().all(is_approval_token_char)
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "requestId must be 1-128 identifier characters",
+            )
+        })?
+        .to_string();
+    let generation = object
+        .get("generation")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "generation must be a positive integer",
+            )
+        })?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 64
+                && value.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                })
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "action must be a lowercase identifier up to 64 chars",
+            )
+        })?
+        .to_string();
+    let summary = object
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.chars().count() <= APP_APPROVAL_MAX_SUMMARY
+                && !value.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "summary must be non-empty plain text up to 512 chars",
+            )
+        })?
+        .to_string();
+    let details = match object.get("details") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => {
+            if value.chars().count() > APP_APPROVAL_MAX_DETAILS
+                || value
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+            {
+                return Err(AppError::new(
+                    xgrass_app::codes::INVALID_ARGUMENTS,
+                    "details must be plain text up to 4096 chars",
+                ));
+            }
+            value.clone()
+        }
+        Some(_) => {
+            return Err(AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "details must be a string",
+            ))
+        }
+    };
+    let operation_digest = object
+        .get("operationDigest")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            (32..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "operationDigest must be a 32-128 char hex digest",
+            )
+        })?
+        .to_string();
+    Ok(ParsedApprovalRequest {
+        request_id,
+        generation,
+        action,
+        summary,
+        details,
+        operation_digest,
+    })
+}
+
+impl CoreHostApi {
+    async fn handle_approval_request(
+        &self,
+        key: &AppKey,
+        body: &Value,
+    ) -> Result<Value, AppError> {
+        if !self.manager.is_trusted_builtin_release(key) {
+            return Err(AppError::new(
+                xgrass_app::codes::UNAUTHORIZED,
+                "approval.request is only available to trusted built-in release apps",
+            ));
+        }
+        let Some(parsed) = body.as_object().map(|_| parse_approval_request(body)) else {
+            return Err(AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "approval.request body must be an object",
+            ));
+        };
+        let parsed = parsed?;
+        let current_generation = self.manager.run_generation(key).ok_or_else(|| {
+            AppError::new(
+                xgrass_app::codes::APP_STOPPED,
+                "app is not running",
+            )
+        })?;
+        if parsed.generation != current_generation {
+            return Err(AppError::new(
+                xgrass_app::codes::INVALID_ARGUMENTS,
+                "approval.request generation does not match the running generation",
+            ));
+        }
+        let approvals = self
+            .approvals
+            .read()
+            .expect("approvals lock")
+            .clone()
+            .ok_or_else(|| {
+                AppError::new(
+                    xgrass_app::codes::SERVICE_FAILED,
+                    "approval channel is not available",
+                )
+            })?;
+        let summary = self.manager.get(key)?;
+        let app_key = key.as_string();
+        let broker_key = (app_key.clone(), parsed.request_id.clone());
+        let fingerprint = format!(
+            "{}\n{}\n{}\n{}\n{}",
+            parsed.generation,
+            parsed.action,
+            parsed.summary,
+            parsed.details,
+            parsed.operation_digest
+        );
+
+        // Duplicate while pending: share the same outcome without a second
+        // chat card. Different content under the same id is rejected.
+        let shared_receiver = {
+            let pending = self.approval_broker.pending.lock().expect("approval lock");
+            if let Some(existing) = pending.get(&broker_key) {
+                if existing.fingerprint != fingerprint
+                    || existing.generation != current_generation
+                    || existing.operation_digest != parsed.operation_digest
+                {
+                    return Err(AppError::new(
+                        xgrass_app::codes::CONFLICT,
+                        "requestId already used with different approval content",
+                    ));
+                }
+                Some(existing.receiver.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(mut receiver) = shared_receiver {
+            let outcome = wait_shared_approval(&mut receiver).await?;
+            return outcome_to_result(
+                &parsed.request_id,
+                parsed.generation,
+                &parsed.operation_digest,
+                &app_key,
+                &summary,
+                &outcome,
+            );
+        }
+        {
+            let completed = self
+                .approval_broker
+                .completed
+                .lock()
+                .expect("approval lock");
+            if let Some((existing_fingerprint, outcome)) = completed.get(&broker_key) {
+                if existing_fingerprint != &fingerprint {
+                    return Err(AppError::new(
+                        xgrass_app::codes::CONFLICT,
+                        "requestId already used with different approval content",
+                    ));
+                }
+                return outcome_to_result(
+                    &parsed.request_id,
+                    parsed.generation,
+                    &parsed.operation_digest,
+                    &app_key,
+                    &summary,
+                    outcome,
+                );
+            }
+        }
+        // Rate limit new popups per app within a sliding window.
+        {
+            let mut rates = self.approval_broker.rates.lock().expect("approval rate lock");
+            let now = std::time::Instant::now();
+            let entries = rates.entry(app_key.clone()).or_default();
+            entries.retain(|at| now.duration_since(*at) < APP_APPROVAL_WINDOW);
+            if entries.len() >= APP_APPROVAL_RATE_LIMIT {
+                return Err(AppError::new(
+                    xgrass_app::codes::RATE_LIMITED,
+                    "too many approval requests; try again later",
+                ));
+            }
+            entries.push(now);
+        }
+
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        self.approval_broker
+            .pending
+            .lock()
+            .expect("approval lock")
+            .insert(
+                broker_key.clone(),
+                PendingApproval {
+                    fingerprint: fingerprint.clone(),
+                    generation: parsed.generation,
+                    operation_digest: parsed.operation_digest.clone(),
+                    receiver,
+                },
+            );
+        let chat_request_id = format!("app:{}:{}", app_key, parsed.request_id);
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        approvals
+            .lock()
+            .expect("approvals lock")
+            .insert(chat_request_id.clone(), decision_tx);
+        let justification = if parsed.details.is_empty() {
+            parsed.summary.clone()
+        } else {
+            format!("{}\n\n{}", parsed.summary, parsed.details)
+        };
+        let _ = self.events.send(crate::events::ChatEvent::ApprovalAsk {
+            request_id: chat_request_id.clone(),
+            tool_name: format!("{} - {}", summary.name, parsed.action),
+            permissions: parsed.action.clone(),
+            justification,
+            command: None,
+            rememberable: false,
+        });
+        let guard = ApprovalCleanupGuard {
+            registry: approvals.clone(),
+            events: self.events.clone(),
+            chat_request_id: chat_request_id.clone(),
+            sender: sender.clone(),
+            broker: self.approval_broker.clone(),
+            broker_key: broker_key.clone(),
+            fingerprint: fingerprint.clone(),
+        };
+        let outcome = {
+            let mut decision_rx = decision_rx;
+            let deadline = tokio::time::Instant::now() + APP_APPROVAL_TIMEOUT;
+            let mut ticker = tokio::time::interval(Duration::from_millis(200));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    decision = &mut decision_rx => {
+                        match decision {
+                            Ok(decision) => {
+                                let allowed = decision.allowed();
+                                let still_same = self.manager.run_generation(key)
+                                    == Some(parsed.generation);
+                                break if still_same {
+                                    ApprovalOutcome {
+                                        decision: if allowed { "allow".into() } else { "deny".into() },
+                                        error: None,
+                                    }
+                                } else {
+                                    ApprovalOutcome {
+                                        decision: "deny".into(),
+                                        error: Some((
+                                            xgrass_app::codes::APP_STOPPED.into(),
+                                            "app generation changed while awaiting approval".into(),
+                                        )),
+                                    }
+                                };
+                            }
+                            Err(_) => {
+                                break ApprovalOutcome {
+                                    decision: "deny".into(),
+                                    error: Some((
+                                        "APPROVAL_DENIED".into(),
+                                        "approval request was cancelled".into(),
+                                    )),
+                                };
+                            }
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if self.manager.run_generation(key) != Some(parsed.generation) {
+                            break ApprovalOutcome {
+                                decision: "deny".into(),
+                                error: Some((
+                                    xgrass_app::codes::APP_STOPPED.into(),
+                                    "app stopped while awaiting approval".into(),
+                                )),
+                            };
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        break ApprovalOutcome {
+                            decision: "deny".into(),
+                            error: Some((
+                                "APPROVAL_TIMEOUT".into(),
+                                "approval request timed out".into(),
+                            )),
+                        };
+                    }
+                }
+            }
+        };
+        // Normal completion: remove the registry entry (if still present),
+        // dismiss the card, publish the outcome and clear pending state.
+        approvals
+            .lock()
+            .expect("approvals lock")
+            .remove(&chat_request_id);
+        self.events.remove_approval(&chat_request_id);
+        let _ = self
+            .events
+            .send(crate::events::ChatEvent::ApprovalDismiss {
+                request_id: chat_request_id.clone(),
+            });
+        let _ = sender.send(Some(outcome.clone()));
+        {
+            let mut pending = self.approval_broker.pending.lock().expect("approval lock");
+            if pending
+                .get(&broker_key)
+                .is_some_and(|entry| entry.fingerprint == fingerprint)
+            {
+                pending.remove(&broker_key);
+            }
+        }
+        {
+            let mut completed = self
+                .approval_broker
+                .completed
+                .lock()
+                .expect("approval lock");
+            if completed.len() >= 512 {
+                completed.clear();
+            }
+            completed.insert(broker_key, (fingerprint, outcome.clone()));
+        }
+        // The guard now only sees an already-removed entry; disarm it by
+        // dropping after clearing state (Drop is idempotent).
+        drop(guard);
+        outcome_to_result(
+            &parsed.request_id,
+            parsed.generation,
+            &parsed.operation_digest,
+            &app_key,
+            &summary,
+            &outcome,
+        )
+    }
+}
+
+fn outcome_to_result(
+    request_id: &str,
+    generation: u64,
+    operation_digest: &str,
+    app_key: &str,
+    summary: &AppSummary,
+    outcome: &ApprovalOutcome,
+) -> Result<Value, AppError> {
+    if let Some((code, message)) = &outcome.error {
+        return Err(AppError::new(code.clone(), message.clone()));
+    }
+    Ok(json!({
+        "requestId": request_id,
+        "generation": generation,
+        "operationDigest": operation_digest,
+        "decision": outcome.decision,
+        "app": { "key": app_key, "id": summary.id, "name": summary.name },
+    }))
+}
+
+async fn wait_shared_approval(
+    receiver: &mut tokio::sync::watch::Receiver<Option<ApprovalOutcome>>,
+) -> Result<ApprovalOutcome, AppError> {
+    let wait = async {
+        loop {
+            if let Some(outcome) = receiver.borrow().clone() {
+                return outcome;
+            }
+            if receiver.changed().await.is_err() {
+                return ApprovalOutcome {
+                    decision: "deny".into(),
+                    error: Some((
+                        "APPROVAL_DENIED".into(),
+                        "approval request was cancelled".into(),
+                    )),
+                };
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(125), wait).await {
+        Ok(outcome) => {
+            if let Some((code, message)) = &outcome.error {
+                return Err(AppError::new(code.clone(), message.clone()));
+            }
+            Ok(outcome)
+        }
+        Err(_) => Err(AppError::new(
+            "APPROVAL_TIMEOUT",
+            "approval request timed out",
+        )),
+    }
 }
 
 impl AppHostApi for CoreHostApi {
@@ -1081,6 +1627,10 @@ impl AppHostApi for CoreHostApi {
         Box::pin(async move {
             let key = AppKey::parse(app_key)?;
             match request.capability.as_str() {
+                "approval.request" => {
+                    require_method(&request.method, "POST")?;
+                    self.handle_approval_request(&key, &request.body).await
+                }
                 "ui.show" => {
                     if request.method != "POST" {
                         return Err(AppError::new(
@@ -2893,6 +3443,8 @@ mod tests {
             conversation: RwLock::new(None),
             pty: RwLock::new(None),
             browser: RwLock::new(None),
+            approvals: RwLock::new(None),
+            approval_broker: Arc::new(AppApprovalBroker::default()),
         };
         let first = host
             .handle(
@@ -2948,6 +3500,308 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(bad.code, xgrass_app::codes::INVALID_ARGUMENTS);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn app_approval_request_is_generic_deduped_and_generation_bound() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("../../target/test-tmp")
+            .join(format!(
+                "app-approval-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        let builtin_root = root.join("bundled");
+        let app_dir = builtin_root.join("myapp").join("app");
+        std::fs::create_dir_all(app_dir.join("ui")).unwrap();
+        std::fs::write(app_dir.join("ui/index.html"), "<h1>app</h1>").unwrap();
+        std::fs::write(
+            app_dir.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "myapp",
+                "name": "My App",
+                "version": "0.1.0",
+                "channel": "release",
+                "capabilities": ["approval.request"],
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let release_root = root.join("apps");
+        let manager = Arc::new(
+            AppManager::new(
+                AppConfig::new(&release_root, root.join("work")).with_builtin_apps(&builtin_root),
+            )
+            .unwrap(),
+        );
+        let key = AppKey::release("myapp");
+        manager.start(&key).await.unwrap();
+        // An ordinary (not bundled/builtin) release app in the same root.
+        let forged = release_root.join("forged").join("app");
+        std::fs::create_dir_all(forged.join("ui")).unwrap();
+        std::fs::write(forged.join("ui/index.html"), "<h1>forged</h1>").unwrap();
+        std::fs::write(
+            forged.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "forged",
+                "name": "Forged",
+                "version": "0.1.0",
+                "channel": "release",
+                "capabilities": ["approval.request"],
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manager.rescan().unwrap();
+        let forged_key = AppKey::release("forged");
+        manager.start(&forged_key).await.unwrap();
+
+        let (events, mut event_rx) = crate::events::ChatEventBus::channel(64);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = Arc::new(CoreHostApi {
+            manager: manager.clone(),
+            events: events.clone(),
+            tasks: RwLock::new(None),
+            library: RwLock::new(None),
+            knowledge: RwLock::new(None),
+            schedule: RwLock::new(None),
+            conversation: RwLock::new(None),
+            pty: RwLock::new(None),
+            browser: RwLock::new(None),
+            approvals: RwLock::new(Some(approvals.clone())),
+            approval_broker: Arc::new(AppApprovalBroker::default()),
+        });
+        let generation = manager.run_generation(&key).unwrap();
+        let body = json!({
+            "requestId": "req-1",
+            "generation": generation,
+            "action": "model_download",
+            "summary": "Download a model",
+            "details": "repo: org/model",
+            "operationDigest": "a".repeat(64),
+        });
+        let call = |key: String, body: Value| {
+            let host = host.clone();
+            async move {
+                host.handle(
+                    &key,
+                    HostApiRequest {
+                        capability: "approval.request".into(),
+                        method: "POST".into(),
+                        query: Vec::new(),
+                        body,
+                    },
+                )
+                .await
+            }
+        };
+        // Ordinary app is rejected even though it declared the capability.
+        let denied = call(forged_key.as_string(), body.clone()).await.unwrap_err();
+        assert_eq!(denied.code, xgrass_app::codes::UNAUTHORIZED);
+        // Wrong generation and unknown fields are rejected before any card.
+        let mut bad = body.clone();
+        bad["generation"] = json!(generation + 99);
+        assert_eq!(
+            call(key.as_string(), bad).await.unwrap_err().code,
+            xgrass_app::codes::INVALID_ARGUMENTS
+        );
+        let mut bad = body.clone();
+        bad["extra"] = json!(true);
+        assert_eq!(
+            call(key.as_string(), bad).await.unwrap_err().code,
+            xgrass_app::codes::INVALID_ARGUMENTS
+        );
+
+        // First request opens one rememberable:false card.
+        let first = tokio::spawn(call(key.as_string(), body.clone()));
+        let chat_request_id = format!("app:{}:req-1", key.as_string());
+        let saw_ask = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match event_rx.recv().await {
+                    Ok(ChatEvent::ApprovalAsk {
+                        request_id,
+                        rememberable,
+                        ..
+                    }) => {
+                        assert!(!rememberable);
+                        assert_eq!(request_id, chat_request_id);
+                        return true;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_ask);
+        // Duplicate content shares the same pending card.
+        let duplicate = tokio::spawn(call(key.as_string(), body.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Different content under the same id is rejected.
+        let mut different = body.clone();
+        different["summary"] = json!("Something else");
+        let conflict = call(key.as_string(), different).await.unwrap_err();
+        assert_eq!(conflict.code, xgrass_app::codes::CONFLICT);
+        // Only one ask was emitted: duplicate content never opened a second.
+        assert_eq!(events.snapshot().approvals.len(), 1);
+        let tx = approvals
+            .lock()
+            .unwrap()
+            .remove(&chat_request_id)
+            .expect("pending approval sender");
+        tx.send(crate::chat::ApprovalDecision::Allow).unwrap();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first["decision"], "allow");
+        assert_eq!(first["requestId"], "req-1");
+        assert_eq!(first["generation"], json!(generation));
+        assert_eq!(first["app"]["id"], "myapp");
+        let duplicate = duplicate.await.unwrap().unwrap();
+        assert_eq!(duplicate["decision"], "allow");
+        assert!(events.snapshot().approvals.is_empty());
+
+        // Completed idempotent duplicate returns the same outcome without a
+        // new card; changed content is still rejected.
+        let again = call(key.as_string(), body.clone()).await.unwrap();
+        assert_eq!(again["decision"], "allow");
+        assert!(events.snapshot().approvals.is_empty());
+        let mut changed = body.clone();
+        changed["action"] = json!("runtime_delete");
+        assert_eq!(
+            call(key.as_string(), changed).await.unwrap_err().code,
+            xgrass_app::codes::CONFLICT
+        );
+
+        // Stop while pending cancels and cleans the card and registry.
+        let mut cancel_body = body.clone();
+        cancel_body["requestId"] = json!("req-stop");
+        let pending = tokio::spawn(call(key.as_string(), cancel_body));
+        let mut saw_stop_ask = false;
+        while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_secs(2), event_rx.recv()).await {
+            if let ChatEvent::ApprovalAsk { request_id, .. } = event {
+                if request_id.ends_with("req-stop") {
+                    saw_stop_ask = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_stop_ask);
+        manager.stop(&key).await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(cancelled.code, xgrass_app::codes::APP_STOPPED);
+        assert!(events.snapshot().approvals.is_empty());
+        assert!(approvals.lock().unwrap().is_empty());
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn app_approval_cancelled_future_cleans_registry_and_pending_map() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("../../target/test-tmp")
+            .join(format!(
+                "app-approval-cancel-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+        let builtin_root = root.join("bundled");
+        let app_dir = builtin_root.join("myapp").join("app");
+        std::fs::create_dir_all(app_dir.join("ui")).unwrap();
+        std::fs::write(app_dir.join("ui/index.html"), "<h1>app</h1>").unwrap();
+        std::fs::write(
+            app_dir.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "myapp",
+                "name": "My App",
+                "version": "0.1.0",
+                "channel": "release",
+                "capabilities": ["approval.request"],
+                "ui": { "type": "static", "entry": "ui/index.html" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let manager = Arc::new(
+            AppManager::new(
+                AppConfig::new(root.join("apps"), root.join("work"))
+                    .with_builtin_apps(&builtin_root),
+            )
+            .unwrap(),
+        );
+        let key = AppKey::release("myapp");
+        manager.start(&key).await.unwrap();
+        let (events, _rx) = crate::events::ChatEventBus::channel(16);
+        let approvals: crate::chat::ApprovalRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let host = Arc::new(CoreHostApi {
+            manager: manager.clone(),
+            events: events.clone(),
+            tasks: RwLock::new(None),
+            library: RwLock::new(None),
+            knowledge: RwLock::new(None),
+            schedule: RwLock::new(None),
+            conversation: RwLock::new(None),
+            pty: RwLock::new(None),
+            browser: RwLock::new(None),
+            approvals: RwLock::new(Some(approvals.clone())),
+            approval_broker: Arc::new(AppApprovalBroker::default()),
+        });
+        let generation = manager.run_generation(&key).unwrap();
+        let request = move |request_id: &str| HostApiRequest {
+            capability: "approval.request".into(),
+            method: "POST".into(),
+            query: Vec::new(),
+            body: json!({
+                "requestId": request_id,
+                "generation": generation,
+                "action": "engine_start",
+                "summary": "Start engine",
+                "details": "",
+                "operationDigest": "b".repeat(64),
+            }),
+        };
+        let host_task = {
+            let host = host.clone();
+            let key = key.as_string();
+            tokio::spawn(async move { host.handle(&key, request("cancel-1")).await })
+        };
+        for _ in 0..100 {
+            if !approvals.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(approvals.lock().unwrap().len(), 1);
+        host_task.abort();
+        let _ = host_task.await;
+        assert!(approvals.lock().unwrap().is_empty(), "registry cleaned on abort");
+        assert!(events.snapshot().approvals.is_empty(), "card dismissed on abort");
+        // A retry with the same id opens a fresh card rather than reusing the
+        // cancelled pending entry.
+        let retry = {
+            let host = host.clone();
+            let key = key.as_string();
+            tokio::spawn(async move { host.handle(&key, request("cancel-1")).await })
+        };
+        for _ in 0..100 {
+            if !approvals.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(approvals.lock().unwrap().len(), 1);
+        retry.abort();
+        let _ = retry.await;
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(root);
     }
