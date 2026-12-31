@@ -933,6 +933,68 @@ async fn attachment_hls_rejects_non_media_and_unknown_files() {
     running.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachment_cues_lists_sidecar_and_rejects_invalid_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_cues_token_0123456789abcdef0123456789ab";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    let uploads = home.join("work").join(".xgrass-chat").join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let song = uploads.join("song.mp3");
+    std::fs::write(&song, b"not-a-real-mp3").unwrap();
+    std::fs::write(uploads.join("song.lrc"), "[00:01.00]hello\n").unwrap();
+    std::fs::write(uploads.join("song.txt"), "ignore").unwrap();
+
+    let response = http
+        .get(format!("{base}/api/attachment/cues"))
+        .bearer_auth(&ready.token)
+        .query(&[("path", song.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = json_body(response).await;
+    let ids: Vec<&str> = body["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"sidecar:lrc"));
+    assert!(!ids.iter().any(|id| id.contains("txt")));
+
+    let response = http
+        .get(format!("{base}/api/attachment/cues/file"))
+        .bearer_auth(&ready.token)
+        .query(&[
+            ("path", song.to_string_lossy().as_ref()),
+            ("id", "sidecar:lrc"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap().trim(), "[00:01.00]hello");
+
+    let response = http
+        .get(format!("{base}/api/attachment/cues/file"))
+        .bearer_auth(&ready.token)
+        .query(&[
+            ("path", song.to_string_lossy().as_ref()),
+            ("id", "sidecar:vtt/../../secret"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+
+    running.stop().await;
+}
+
 fn write_test_tls(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     let cert_path = dir.join("lan-cert.pem");
     let key_path = dir.join("lan-key.pem");

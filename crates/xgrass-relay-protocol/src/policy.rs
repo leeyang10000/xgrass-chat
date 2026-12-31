@@ -232,6 +232,8 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/attachment/archive"
         | "/api/attachment/hls"
         | "/api/attachment/hls/seg"
+        | "/api/attachment/cues"
+        | "/api/attachment/cues/file"
         | "/api/meta"
         | "/api/schedules"
         | "/api/apps"
@@ -611,6 +613,15 @@ mod tests {
             "/api/attachment/hls/seg?path=%2Ftmp%2Fclip.mp4&name=seg_00000.ts"
         ));
         assert!(!is_allowed_api_request("POST", "/api/attachment/hls"));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/attachment/cues?path=%2Ftmp%2Fclip.mp4"
+        ));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/attachment/cues/file?path=%2Ftmp%2Fclip.mp4&id=sidecar%3Alrc"
+        ));
+        assert!(!is_allowed_api_request("POST", "/api/attachment/cues"));
         for name in [
             "file.jpg",
             "file.png",

@@ -388,6 +388,7 @@ export function FilePreview({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (document.fullscreenElement) return;
+        if (overlayRef.current?.classList.contains("is-player-fullscreen")) return;
         event.stopPropagation();
         requestClose();
       }

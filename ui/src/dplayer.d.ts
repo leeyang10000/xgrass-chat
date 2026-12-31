@@ -6,6 +6,13 @@ declare module "dplayer" {
     customType?: Record<string, (video: HTMLVideoElement, player: DPlayer) => void>;
   }
 
+  export interface DPlayerFullScreen {
+    request: (type?: string) => void;
+    cancel: (type?: string) => void;
+    toggle: (type?: string) => void;
+    isFullScreen: (type?: string) => boolean;
+  }
+
   export interface DPlayerOptions {
     container: HTMLElement;
     autoplay?: boolean;
@@ -31,5 +38,8 @@ declare module "dplayer" {
     notice(text: string, time?: number, opacity?: number): void;
     destroy(): void;
     video: HTMLVideoElement;
+    container: HTMLElement;
+    fullScreen: DPlayerFullScreen;
+    toggle(): void;
   }
 }

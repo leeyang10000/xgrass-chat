@@ -215,7 +215,7 @@ fn cache_key(source: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn ffmpeg_binary(data_dir: &Path) -> PathBuf {
+pub(crate) fn ffmpeg_binary(data_dir: &Path) -> PathBuf {
     let name = if cfg!(windows) {
         "ffmpeg.exe"
     } else {

@@ -1,17 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
-import { Check, Copy, ExternalLink, Music, Pause, Play, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Music, Pause, Play, Volume2, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
 import {
   formatMediaClock,
   formatPlaybackRate,
   PLAYBACK_RATES,
 } from "../lib/mediaClock";
+import { lyricsWindow } from "../lib/mediaCues";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
+import { useMediaCues } from "../lib/useMediaCues";
+import { CueTrackMenu } from "./CueTrackMenu";
 
 /**
- * Compact zymPlayer-style card over the same authenticated HLS (or blob)
- * pipeline as video. Not DPlayer: audio must not expose fullscreen / PiP.
+ * Now-playing card over the same authenticated HLS (or blob) pipeline as
+ * video. Not DPlayer: audio must not expose fullscreen / PiP.
  */
 export function AudioPlayer({
   name,
@@ -36,7 +39,7 @@ export function AudioPlayer({
 }) {
   const { t } = useLocale();
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -44,6 +47,9 @@ export function AudioPlayer({
   const [rate, setRate] = useState(1);
   const [error, setError] = useState(false);
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [cueOpen, setCueOpen] = useState(false);
+  const cues = useMediaCues(path);
+  const lyrics = lyricsWindow(cues.cues, current);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -95,17 +101,26 @@ export function AudioPlayer({
   }, [rate]);
 
   useEffect(() => {
-    if (!speedOpen) return;
-    const close = () => setSpeedOpen(false);
+    if (!speedOpen && !cueOpen) return;
+    const close = () => {
+      setSpeedOpen(false);
+      setCueOpen(false);
+    };
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
-  }, [speedOpen]);
+  }, [speedOpen, cueOpen]);
 
   const togglePlay = () => {
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) void audio.play();
     else audio.pause();
+  };
+
+  const seekTo = (next: number) => {
+    const audio = audioRef.current;
+    if (audio) audio.currentTime = next;
+    setCurrent(next);
   };
 
   const onTime = () => {
@@ -130,63 +145,86 @@ export function AudioPlayer({
           onSrcError?.();
         }}
       />
+      <div className="audio-player-top">
+        <div className="audio-player-actions">
+          {onOpen ? (
+            <button
+              type="button"
+              className="audio-player-icon"
+              aria-label={openLabel ?? t("attachment.openTab")}
+              onClick={onOpen}
+            >
+              <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          ) : null}
+          {onCopy ? (
+            <button
+              type="button"
+              className="audio-player-icon"
+              aria-label={copied ? t("common.copied") : t("plan.copyPath")}
+              onClick={onCopy}
+            >
+              {copied ? (
+                <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+              ) : (
+                <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+              )}
+            </button>
+          ) : null}
+          {onClose ? (
+            <button
+              type="button"
+              className="audio-player-icon"
+              aria-label={t("attachment.closePreview")}
+              onClick={onClose}
+            >
+              <X size={15} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      </div>
       <div className="audio-player-chrome">
         <div className="audio-player-stage">
           <button
             type="button"
             className="audio-player-cover"
-            aria-label={t("player.expandCover")}
+            aria-label={expanded ? t("player.collapseCover") : t("player.expandCover")}
             aria-pressed={expanded}
             onClick={() => setExpanded((open) => !open)}
           >
             <Music size={expanded ? 64 : 28} strokeWidth={1.5} aria-hidden="true" />
           </button>
-          <div className="audio-player-head">
+          <div className="audio-player-copy">
             <span className="audio-player-title" title={name}>
               {name}
             </span>
-            <div className="audio-player-actions">
-              {onOpen ? (
-                <button
-                  type="button"
-                  className="audio-player-icon"
-                  aria-label={openLabel ?? t("attachment.openTab")}
-                  onClick={onOpen}
-                >
-                  <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-                </button>
-              ) : null}
-              {onCopy ? (
-                <button
-                  type="button"
-                  className="audio-player-icon"
-                  aria-label={copied ? t("common.copied") : t("plan.copyPath")}
-                  onClick={onCopy}
-                >
-                  {copied ? (
-                    <Check size={14} strokeWidth={1.9} aria-hidden="true" />
-                  ) : (
-                    <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
-                  )}
-                </button>
-              ) : null}
-              {onClose ? (
-                <button
-                  type="button"
-                  className="audio-player-icon"
-                  aria-label={t("attachment.closePreview")}
-                  onClick={onClose}
-                >
-                  <X size={15} strokeWidth={1.9} aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
-            {path ? (
-              <p className="audio-player-meta">{t("attachment.hlsStreaming")}</p>
+            {!expanded && lyrics.current ? (
+              <p className="audio-player-lyric-inline">{lyrics.current}</p>
             ) : null}
             {error ? <p className="audio-player-error">{t("attachment.hlsFailed")}</p> : null}
           </div>
         </div>
+        {expanded && cues.cues.length > 0 ? (
+          <div className="audio-player-lyrics" aria-live="polite">
+            <div
+              className="audio-player-lyrics-inner"
+              style={{
+                ["--lyric-index" as string]: String(Math.max(lyrics.index, 0)),
+              }}
+            >
+              {cues.cues.map((cue, index) => (
+                <button
+                  key={`${cue.start}-${index}`}
+                  type="button"
+                  className={`audio-player-lyric${index === lyrics.index ? " is-current" : ""}`}
+                  onClick={() => seekTo(cue.start)}
+                >
+                  {cue.text}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <div className="audio-player-dock">
           <input
             type="range"
@@ -197,14 +235,26 @@ export function AudioPlayer({
             value={Math.min(current, duration || 0)}
             disabled={duration <= 0}
             aria-label={t("player.seek")}
-            onChange={(event) => {
-              const next = Number(event.currentTarget.value);
-              const audio = audioRef.current;
-              if (audio) audio.currentTime = next;
-              setCurrent(next);
-            }}
+            onChange={(event) => seekTo(Number(event.currentTarget.value))}
           />
+          <div className="audio-player-times">
+            <span>{formatMediaClock(current)}</span>
+            <span>{formatMediaClock(duration)}</span>
+          </div>
           <div className="audio-player-row">
+            <div className="audio-player-side">
+              <Volume2 size={14} strokeWidth={1.8} aria-hidden="true" />
+              <input
+                type="range"
+                className="audio-player-volume"
+                min={0}
+                max={1}
+                step={0.01}
+                value={volume}
+                aria-label={t("player.volume")}
+                onChange={(event) => setVolume(Number(event.currentTarget.value))}
+              />
+            </div>
             <button
               type="button"
               className="audio-player-play"
@@ -217,52 +267,58 @@ export function AudioPlayer({
                 <Play size={16} fill="currentColor" aria-hidden="true" />
               )}
             </button>
-            <span className="audio-player-clock">
-              {formatMediaClock(current)} / {formatMediaClock(duration)}
-            </span>
-            <input
-              type="range"
-              className="audio-player-volume"
-              min={0}
-              max={1}
-              step={0.01}
-              value={volume}
-              aria-label={t("player.volume")}
-              onChange={(event) => setVolume(Number(event.currentTarget.value))}
-            />
-            <div
-              className="audio-player-speed"
-              onPointerDown={(event) => event.stopPropagation()}
-            >
-              <button
-                type="button"
-                className="audio-player-speed-btn"
-                aria-label={t("player.speed")}
-                aria-expanded={speedOpen}
-                aria-haspopup="listbox"
-                onClick={() => setSpeedOpen((open) => !open)}
+            <div className="audio-player-side audio-player-side-end">
+              <div
+                className="audio-player-speed"
+                onPointerDown={(event) => event.stopPropagation()}
               >
-                {formatPlaybackRate(rate)}
-              </button>
-              {speedOpen ? (
-                <ul className="audio-player-speed-menu" role="listbox">
-                  {PLAYBACK_RATES.map((item) => (
-                    <li key={item}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={item === rate}
-                        onClick={() => {
-                          setRate(item);
-                          setSpeedOpen(false);
-                        }}
-                      >
-                        {formatPlaybackRate(item)}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
+                <button
+                  type="button"
+                  className="audio-player-speed-btn"
+                  aria-label={t("player.speed")}
+                  aria-expanded={speedOpen}
+                  aria-haspopup="listbox"
+                  onClick={() => {
+                    setCueOpen(false);
+                    setSpeedOpen((open) => !open);
+                  }}
+                >
+                  {formatPlaybackRate(rate)}
+                </button>
+                {speedOpen ? (
+                  <ul className="audio-player-speed-menu" role="listbox">
+                    {PLAYBACK_RATES.map((item) => (
+                      <li key={item}>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={item === rate}
+                          onClick={() => {
+                            setRate(item);
+                            setSpeedOpen(false);
+                          }}
+                        >
+                          {formatPlaybackRate(item)}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+              <CueTrackMenu
+                kind="lyrics"
+                tracks={cues.tracks}
+                trackId={cues.trackId}
+                open={cueOpen}
+                onToggle={() => {
+                  setSpeedOpen(false);
+                  setCueOpen((open) => !open);
+                }}
+                onSelect={(id) => {
+                  cues.setTrackId(id);
+                  setCueOpen(false);
+                }}
+              />
             </div>
           </div>
         </div>

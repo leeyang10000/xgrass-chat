@@ -1,9 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import DPlayer from "dplayer";
 import Hls from "hls.js";
 import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
+import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
+import { lyricsWindow } from "../lib/mediaCues";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
+import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscreen";
+import { createPlayerClickGate, type PlayerClickGate } from "../lib/playerClick";
+import { useMediaCues } from "../lib/useMediaCues";
+import { CueTrackMenu } from "./CueTrackMenu";
 
 /**
  * DPlayer chrome: video on top, full-width progress + controls docked
@@ -32,12 +39,28 @@ export function MediaPlayer({
   openLabel?: string;
 }) {
   const { t, locale } = useLocale();
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<DPlayer | null>(null);
+  const gateRef = useRef<PlayerClickGate | null>(null);
+  const fullscreenRef = useRef<OwnedFullscreen | null>(null);
   const [paused, setPaused] = useState(true);
+  const [nativeFs, setNativeFs] = useState(false);
+  const [current, setCurrent] = useState(0);
+  const [cueOpen, setCueOpen] = useState(false);
+  const cues = useMediaCues(path);
+  const caption = lyricsWindow(cues.cues, current).current;
+
+  useEffect(() => {
+    if (!cueOpen) return;
+    const close = () => setCueOpen(false);
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [cueOpen]);
 
   useEffect(() => {
     const host = hostRef.current;
+    const root = rootRef.current;
     if (!host) return;
     const url = path ? nodeHlsPlaylist(path) : src;
     if (!url) return;
@@ -89,22 +112,134 @@ export function MediaPlayer({
     setPaused(true);
     const onPlay = () => setPaused(false);
     const onPause = () => setPaused(true);
+    const onTime = () => setCurrent(player.video.currentTime);
     player.on("play", onPlay);
     player.on("pause", onPause);
+    player.video.addEventListener("timeupdate", onTime);
     player.on("error", () => {
       if (src) onSrcError?.();
       else player.notice(t("attachment.hlsFailed"), 4000, 0.9);
     });
 
+    const overlay = root?.closest(".attachment-preview-overlay");
+    const applyFsClass = (on: boolean) => {
+      setNativeFs(on);
+      root?.classList.toggle("is-native-fullscreen", on);
+      overlay?.classList.toggle("is-player-fullscreen", on);
+    };
+
+    const fullscreen = isTauri
+      ? createOwnedFullscreen({
+          enabled: true,
+          windowApi: getCurrentWindow(),
+          onChange: applyFsClass,
+        })
+      : null;
+    fullscreenRef.current = fullscreen;
+
+    const gate = isTauri
+      ? createPlayerClickGate({
+          onClick: () => {
+            if (player.video.paused) void player.video.play();
+            else player.video.pause();
+          },
+          onDblClick: () => {
+            void fullscreen?.toggle();
+          },
+        })
+      : null;
+    gateRef.current = gate;
+
+    const wrap = host.querySelector(".dplayer-video-wrap");
+    const onWrapClick = (event: Event) => {
+      if (!gate) return;
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      gate.handleClick(event instanceof MouseEvent ? event.detail : 1);
+    };
+    const onWrapDblClick = (event: Event) => {
+      if (!gate) return;
+      event.stopImmediatePropagation();
+      event.preventDefault();
+      gate.handleDblClick();
+    };
+    if (gate && wrap) {
+      wrap.addEventListener("click", onWrapClick, true);
+      wrap.addEventListener("dblclick", onWrapDblClick, true);
+    }
+
+    if (isTauri && player.fullScreen && fullscreen) {
+      player.fullScreen.request = () => {
+        void fullscreen.enter();
+      };
+      player.fullScreen.cancel = () => {
+        void fullscreen.exit();
+      };
+      player.fullScreen.toggle = () => {
+        void fullscreen.toggle();
+      };
+      player.fullScreen.isFullScreen = () => fullscreen.isActive();
+    }
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !fullscreen?.isActive()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void fullscreen.exit();
+    };
+    window.addEventListener("keydown", onKey, true);
+
+    let stopResize: (() => void) | undefined;
+    if (isTauri && fullscreen) {
+      void getCurrentWindow()
+        .onResized(() => {
+          void fullscreen.syncFromWindow();
+        })
+        .then((unlisten) => {
+          stopResize = unlisten;
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      wrap?.removeEventListener("click", onWrapClick, true);
+      wrap?.removeEventListener("dblclick", onWrapDblClick, true);
+      window.removeEventListener("keydown", onKey, true);
+      stopResize?.();
+      player.video.removeEventListener("timeupdate", onTime);
+      gate?.dispose();
+      void fullscreen?.dispose();
+      applyFsClass(false);
+      gateRef.current = null;
+      fullscreenRef.current = null;
       playerRef.current = null;
       player.destroy();
       host.replaceChildren();
     };
   }, [locale, onSrcError, path, src, t]);
 
+  const onBezelClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const gate = gateRef.current;
+    if (gate) {
+      event.preventDefault();
+      gate.handleClick(event.detail);
+      return;
+    }
+    void playerRef.current?.video.play();
+  };
+
+  const onBezelDblClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!gateRef.current) return;
+    event.preventDefault();
+    gateRef.current.handleDblClick();
+  };
+
   return (
-    <div className="media-player" data-kind="video">
+    <div
+      ref={rootRef}
+      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}`}
+      data-kind="video"
+    >
       <div className="media-player-top">
         <span className="media-player-title" title={name}>
           {name}
@@ -152,13 +287,30 @@ export function MediaPlayer({
           type="button"
           className="media-player-bezel"
           aria-label={t("player.play")}
-          onClick={() => {
-            void playerRef.current?.video.play();
-          }}
+          onClick={onBezelClick}
+          onDoubleClick={onBezelDblClick}
         >
           <Play size={28} fill="currentColor" aria-hidden="true" />
         </button>
       ) : null}
+      {caption ? (
+        <div className="media-player-captions" aria-live="polite">
+          {caption}
+        </div>
+      ) : null}
+      <div className="media-player-cue-dock">
+        <CueTrackMenu
+          kind="captions"
+          tracks={cues.tracks}
+          trackId={cues.trackId}
+          open={cueOpen}
+          onToggle={() => setCueOpen((open) => !open)}
+          onSelect={(id) => {
+            cues.setTrackId(id);
+            setCueOpen(false);
+          }}
+        />
+      </div>
       <div ref={hostRef} className="media-player-host" />
     </div>
   );

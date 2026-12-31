@@ -43,6 +43,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "attachment.hlsStreaming"), "HLS 分片预览，不会下载完整文件");
   assert.equal(translate("zh", "player.speed"), "倍速");
   assert.equal(translate("en", "player.expandCover"), "Enlarge cover");
+  assert.equal(translate("zh", "player.collapseCover"), "收起封面");
+  assert.equal(translate("zh", "player.lyrics"), "歌词");
+  assert.equal(translate("en", "player.captions"), "Captions");
   assert.equal(translate("en", "composer.dropNeedsPath", { name: "a.mp4" }), "a.mp4 needs a local file path. Drag the file in from disk.");
   assert.equal(translate("zh", "attachment.popupBlocked"), "浏览器拦截了新标签页，请允许弹出窗口后重试");
   assert.equal(translate("en", "agent.skillImportSubmit"), "Import");

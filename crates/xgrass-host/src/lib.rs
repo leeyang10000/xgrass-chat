@@ -5,6 +5,7 @@
 pub mod apps_proxy;
 pub mod auth;
 pub mod discovery;
+pub mod cues;
 pub mod hls;
 pub mod keys;
 pub mod lan;
