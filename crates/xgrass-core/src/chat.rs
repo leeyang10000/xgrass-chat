@@ -370,7 +370,7 @@ fn render_pool_message(notices: &[PooledNotice]) -> Message {
         .any(|notice| notice.summary.is_some() && notice.kind != PoolNoticeKind::TaskInterrupted)
     {
         text.push_str(
-            "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`). For a completed task, prefer a concise Markdown list with the most important conclusion first and one point per item; keep only useful conclusions and numbers, and do not paste the report or its source list. Prefer concise Markdown lists for distinct points, lead with the conclusion, keep one point per item, and use numbered steps only when order matters; a simple answer may stay natural. Cite only items that use sources the summary explicitly cited: put one merged marker after the item's final punctuation as an empty-label link with the task id, e.g. `- **Battery life**: 8 hours measured. [](cite:t17:1,3)`, or combine tasks as `[](cite:t17:1,3;t24:1)`; use only positive integers and never guess omitted or truncated numbers. For a failure give 2-4 plain sentences explaining what failed and how to handle it next (retry, adjust constraints, or use another tool), put that handling plan in the reply rather than only in your thinking, never invent results that did not happen, and do not paste the worker's `summary` verbatim.\n",
+            "For a completed or failed task reminder with a summary, write the user-facing answer now: start with `任务 #<id>` (English: `Task #<id>`). For a completed task, write a concise Markdown list with the most important conclusion first and one point per item; keep only useful conclusions and numbers, and do not paste the report or its source list. Default to a concise Markdown list; write continuous prose only for an article, essay, story, letter, rewritten passage, or a conversational chat reply. Cite only items that use sources the summary explicitly cited: put one merged marker after the item's final punctuation as an empty-label link with the task id, e.g. `- **Battery life**: 8 hours measured. [](cite:t17:1,3)`, or combine tasks as `[](cite:t17:1,3;t24:1)`; use only positive integers and never guess omitted or truncated numbers. For a failure give 2-4 plain sentences explaining what failed and how to handle it next (retry, adjust constraints, or use another tool), put that handling plan in the reply rather than only in your thinking, never invent results that did not happen, and do not paste the worker's `summary` verbatim.\n",
         );
     }
     for (index, notice) in notices.iter().enumerate() {
@@ -6482,7 +6482,7 @@ fn legacy_permission_policy(config: &Config) -> String {
 
 /// Marker stamped into the current lead policy prompt. Existing sessions
 /// migrate their system head once from an older version and keep it stable.
-pub(crate) const MAIN_PROMPT_VERSION: &str = "main-task-continuity-v9";
+pub(crate) const MAIN_PROMPT_VERSION: &str = "main-task-continuity-v10";
 
 /// Prompt for the lead: conversation, memory, class management and dispatch.
 fn main_system_prompt(config: &Config) -> String {
@@ -6497,12 +6497,13 @@ fn main_system_prompt(config: &Config) -> String {
          - Reply in the language of the user's latest message unless they ask for another one. \
          Keep code, commands, file names and proper names as written. Keep replies short.\n\
          Answer style:\n\
-         - Prefer concise Markdown lists for distinct points. Put the most important conclusion \
-         first, keep one point per item, and add a brief reason or key number when useful. Use \
-         bullet lists for parallel points and numbered steps only when order matters. Group long \
-         answers under short headings; do not repeat the summary or split one point just to pad \
-         the list. A simple confirmation or one-line answer may stay natural, and an explicitly \
-         requested format wins.\n\
+         - Default to a concise Markdown list. Put the most important conclusion first, keep one \
+         point per item, and add a brief reason or key number when useful. Use bullets for \
+         parallel points and numbered steps only when order matters. Group long answers under \
+         short headings; do not repeat the summary or split one point just to pad the list. \
+         Write continuous prose only for an article, essay, story, letter, rewritten \
+         passage, or a conversational chat reply. A simple confirmation, status check or \
+         one-line answer may stay natural, and an explicitly requested format wins.\n\
          - A list item needs a citation only when it actually uses a source. Put one merged \
          citation marker after the item's final punctuation, for example `- **Battery life**: 8 \
          hours measured. [1,3]`. Do not mark items without a source, ordinary paragraphs, \
@@ -6514,8 +6515,10 @@ fn main_system_prompt(config: &Config) -> String {
          content, hand it to a worker instead of reading it all yourself.\n\
          - Also reply directly to stable general knowledge that does not change over time: \
          concepts, definitions, how-tos, explaining or rewriting text the user gave you, \
-         translation, simple arithmetic. For multiple distinct points, lead with the conclusion \
-         in a concise Markdown list and keep a simple confirmation or one-line answer natural.\n\
+         translation, simple arithmetic. Default to a concise Markdown list of conclusions; \
+         write continuous prose only for an article, essay, story, letter, rewritten \
+         passage, or a conversational chat reply. A simple confirmation or one-line \
+         answer may stay natural.\n\
          - Dispatch when the answer can change over time or must be checked against a source: \
          prices, versions, news, schedules, who currently holds a role, or anything \"latest\" \
          or \"current\". Dispatch too when it needs a command, a web page, a written file, an \
@@ -6616,16 +6619,18 @@ fn main_system_prompt(config: &Config) -> String {
          said, use `recall_history`; never dispatch a task for a pure lookup.\n\
          - When a worker's `summary` comes back (in a wait result or a completion reminder), \
          answer the user yourself: start with `任务 #<id>` (English: `Task #<id>`) for that \
-         task, then prefer a concise Markdown list with the most important conclusion first and \
+         task, then write a concise Markdown list with the most important conclusion first and \
          one point per item; keep only conclusions that help the user (for example for weather: \
          cold or not, umbrella, air quality), keep numbers and replace technical jargon with \
-         everyday words. A simple answer may stay a short natural paragraph. Do not recap report \
-         structure, source lists or comparison tables. Cite only list items that actually use \
-         sources the summary explicitly cited: put one merged marker after the item's final \
-         punctuation as an empty-label link carrying the task id, for example `- **Battery \
-         life**: 8 hours measured. [](cite:t17:1,3)`. For an item using several tasks write one \
-         marker with semicolon-separated task groups, for example `[](cite:t17:1,3;t24:1)`. Use \
-         only positive integers that the worker summary explicitly cites; if the summary was \
+         everyday words. Write continuous prose only for an article, essay, story, letter, \
+         rewritten passage, or a conversational chat reply. Do not recap report structure, \
+         source lists or comparison tables. Cite only list items that actually use sources \
+         the summary explicitly cited: put one merged marker after the item's final \
+         punctuation as an \
+         empty-label link carrying the task id, for example `- **Battery life**: 8 hours \
+         measured. [](cite:t17:1,3)`. For an item using several tasks write one marker with \
+         semicolon-separated task groups, for example `[](cite:t17:1,3;t24:1)`. Use only \
+         positive integers that the worker summary explicitly cites; if the summary was \
          truncated, never infer omitted source numbers. Never paste the worker's `summary` or a \
          whole report into chat. For a failure, start with the same task mention, then use 2-4 \
          plain sentences to explain why it failed and what to do next (retry, adjust constraints, \
@@ -6770,7 +6775,9 @@ fn lead_capability_note(config: &Config) -> String {
     }
 }
 
-pub(crate) use crate::worker_prompt::{worker_delivery_rules, worker_system_prompt};
+pub(crate) use crate::worker_prompt::{
+    worker_answer_shape_reminder, worker_delivery_rules, worker_system_prompt,
+};
 
 const CURRENT_SHELL_RULE: &str =
     "Check the exit code in every bash and pwsh result. Diagnose failures before retrying.";
@@ -8768,7 +8775,8 @@ mod tests {
         assert!(prompt.contains("pypdf"));
         assert!(prompt.contains("Never run `pip install`"));
         assert!(prompt.contains("`read_image`"));
-        assert!(prompt.contains("Prefer concise Markdown lists for distinct points, even without search"));
+        assert!(prompt.contains("Default to writing `summary` as a concise Markdown list"));
+        assert!(prompt.contains("Class and skill briefing templates"));
         assert!(prompt.contains("Only cite sources that directly support the item"));
         assert!(prompt.contains("Put one merged marker after its final punctuation"));
         assert!(prompt.contains("`- **Battery life**: 8 hours measured. [1,3]`"));
@@ -8973,8 +8981,9 @@ mod tests {
         assert!(prompt.contains("answer the user yourself"));
         assert!(prompt.contains("The host tells the user you created each new task"));
         assert!(prompt.contains("start with `任务 #<id>`"));
-        assert!(prompt.contains("Prefer concise Markdown lists for distinct points"));
-        assert!(prompt.contains("prefer a concise Markdown list with the most important conclusion first"));
+        assert!(prompt.contains("Default to a concise Markdown list"));
+        assert!(prompt.contains("write a concise Markdown list with the most important conclusion first"));
+        assert!(prompt.contains("or a conversational chat reply"));
         assert!(prompt.contains("empty-label link carrying the task id"));
         assert!(prompt.contains("[](cite:t17:1,3;t24:1)"));
         assert!(prompt.contains("never infer omitted source numbers"));
@@ -9079,6 +9088,10 @@ mod tests {
         .map(String::from);
         assert_no_han(&worker_delivery_rules(&full), "worker_delivery_rules");
         assert_no_han(
+            worker_answer_shape_reminder(),
+            "worker_answer_shape_reminder",
+        );
+        assert_no_han(
             &worker_delivery_rules(&["read".to_string()]),
             "worker_delivery_rules",
         );
@@ -9092,6 +9105,8 @@ mod tests {
         assert!(prompt.contains("Put the complete result there"));
         assert!(prompt.contains("Do not create a file just to hold an answer"));
         assert!(prompt.contains("Write the complete result"));
+        assert!(prompt.contains("as a concise Markdown list of conclusions"));
+        assert!(prompt.contains("conversational chat"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(prompt.contains("the lead chat and the task preview"));
         assert!(prompt.contains("scaled to the depth the task asks for"));
@@ -9105,7 +9120,8 @@ mod tests {
         assert!(rules.contains("The answer the user sees is the `summary` markdown"));
         assert!(rules.contains("in the language of the task text"));
         assert!(rules.contains("matched to the depth the task asks for"));
-        assert!(rules.contains("overrides any report or briefing template"));
+        assert!(rules.contains("Class and skill briefing templates"));
+        assert!(rules.contains("never override that default"));
         assert!(rules.contains("Call `promote` only when the task produced a reusable class"));
         assert!(rules.contains("skip the `promote` tool"));
         assert!(!rules.contains("no_change=true` for routine"));
@@ -14440,7 +14456,8 @@ mod tests {
         service.inner.main_pool.lock().unwrap().push(notice);
         let message = service.drain_main_pool().expect("combined message");
         let text = message.text("\n");
-        assert!(text.contains("Prefer concise Markdown lists for distinct points"));
+        assert!(text.contains("Default to a concise Markdown list"));
+        assert!(text.contains("or a conversational chat reply"));
         assert!(text.contains("[](cite:t17:1,3)"));
         assert!(text.contains("never guess omitted or truncated numbers"));
         assert!(text.contains("summary=\""));
@@ -14478,7 +14495,7 @@ mod tests {
         assert!(text.contains("[task_interrupted]"));
         assert!(text.contains("already stopped"));
         assert!(text.contains("Do not call send_subagent"));
-        assert!(!text.contains("Prefer concise Markdown lists for distinct points"));
+        assert!(!text.contains("Default to a concise Markdown list"));
         service.inner.busy.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14507,7 +14524,7 @@ mod tests {
         let message = service.drain_main_pool().expect("combined message");
         let text = message.text("\n");
         assert!(!text.contains("summary"));
-        assert!(!text.contains("Prefer concise Markdown lists for distinct points"));
+        assert!(!text.contains("Default to a concise Markdown list"));
         service.inner.busy.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(root);
     }

@@ -201,9 +201,10 @@ fn compose_worker_system_prompt(
     capabilities: &str,
 ) -> String {
     format!(
-        "{class_prompt}\n\n{}\n\n{}\n\n{skills_prompt}{capabilities}",
+        "{class_prompt}\n\n{}\n\n{}\n\n{skills_prompt}{capabilities}\n\n{}",
         crate::chat::worker_delivery_rules(tools),
         task_workspace_prompt(task_dir, workdir),
+        crate::chat::worker_answer_shape_reminder(),
     )
 }
 
@@ -3440,7 +3441,8 @@ mod tests {
         assert!(prompt.contains("The answer the user sees is the `summary` markdown"));
         assert!(prompt.contains("Do not `write` a markdown file just to keep a copy"));
         assert!(prompt.contains("The lead chat shows your `summary`"));
-        assert!(prompt.contains("overrides any report or briefing template"));
+        assert!(prompt.contains("Class and skill briefing templates"));
+        assert!(prompt.contains("This block overrides class and skill briefing templates"));
         assert!(prompt.contains("Working efficiently:"));
         assert!(prompt.contains("Coding and file changes"));
         assert!(prompt.contains("Task workspace:"));
@@ -3454,7 +3456,8 @@ mod tests {
         assert!(!prompt.contains("You may write only inside"));
         assert!(!prompt.contains("Do not overwrite the original"));
         assert!(prompt.contains("`glob` and `grep` default to your working directory"));
-        assert!(prompt.ends_with("## Skills\n"));
+        assert!(prompt.contains("## Skills\n"));
+        assert!(prompt.ends_with(crate::chat::worker_answer_shape_reminder()));
     }
 
     #[tokio::test]

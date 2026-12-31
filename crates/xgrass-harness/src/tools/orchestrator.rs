@@ -209,7 +209,7 @@ impl Tool for AgentClassTool {
                     "id": { "type": "number", "description": "Class id for get, update and delete." },
                     "name": { "type": "string", "description": "Class name; required for create." },
                     "description": { "type": "string", "description": "Short human description." },
-                    "system_prompt": { "type": "string", "description": "Full worker system prompt for new tasks. Keep reusable classes depth-neutral so each task controls answer length; do not hardcode multi-section report or briefing templates unless the class is dedicated to explicit reports." },
+                    "system_prompt": { "type": "string", "description": "Full worker system prompt for new tasks. Keep reusable classes depth-neutral so each task controls answer length; never hardcode multi-section report, field-table or briefing templates — delivery rules already set the default list shape." },
                     "mcp": { "type": "array", "items": { "type": "string" }, "description": "MCP server names this class may use." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "Static tool allowlist registered for the worker. summary, promote and ask_user_question are always available." },
                     "skills": {
@@ -483,7 +483,7 @@ impl Tool for DispatchTaskTool {
         });
         let task = json!({
             "type": "string",
-            "description": "This worker's goal, unseen context, constraints and observable success criteria. When revising a completed task, pass its id in related_task_ids and give only the delta; do not retype the whole old report. Include exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions or extra reports."
+            "description": "This worker's goal, unseen context, constraints and observable success criteria. When revising a completed task, pass its id in related_task_ids and give only the delta; do not retype the whole old report. Include exact paths (attachments and presented / summary.files paths to reuse). Keep quick checks narrow; identify risks and required verification for consequential work. Cover the request once across tasks; keep coupled changes and integration checks together. No step-by-step instructions, briefing tables or extra reports unless the user asked for that layout."
         });
         let title = json!({
             "type": "string",
@@ -1101,10 +1101,13 @@ mod tests {
             .parameters
             .to_string();
         assert!(agent_class.contains("depth-neutral"));
+        assert!(agent_class.contains("never hardcode multi-section report"));
+        assert!(!agent_class.contains("unless the class is dedicated"));
 
         let dispatch = DispatchTaskTool::new(Arc::new(StubBackend::default())).schema();
         let dispatch_args = dispatch.parameters.to_string();
         assert!(dispatch_args.contains("Keep quick checks narrow"));
+        assert!(dispatch_args.contains("briefing tables"));
         assert!(dispatch_args.contains("risks and required verification"));
         assert!(!dispatch_args.contains("2-4 sentence"));
         assert!(dispatch_args.contains("task_id"));
