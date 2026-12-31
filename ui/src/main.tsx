@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { applyChatFontSize, detectChatFontSize } from "./lib/chatFont";
+import { wheelCanScrollFrom } from "./lib/useFollowScroll";
 import { LocaleProvider } from "./lib/locale";
 import { ThemeProvider } from "./lib/theme";
 import { ToastHost } from "./lib/toast";
@@ -16,6 +17,24 @@ applyChatFontSize(detectChatFontSize());
 // Only the desktop shell mirrors the native window radius; the web build must
 // keep its square viewport.
 if (transport.isTauri) document.documentElement.classList.add("tauri");
+
+// WKWebView rubber-bands the whole page when a nested scroller is already at
+// its edge. CSS overscroll-behavior is ignored here, so leftover wheel deltas
+// have to be cancelled or the transparent under-page flashes through.
+if (transport.isTauri) {
+  document.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.ctrlKey || event.defaultPrevented) return;
+      if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+      if (wheelCanScrollFrom(event.target, document.documentElement, event.deltaY)) {
+        return;
+      }
+      event.preventDefault();
+    },
+    { passive: false },
+  );
+}
 
 // Packaged Tauri releases never expose the WebView default right-click menu
 // (Reload / Inspect). Keep it in `tauri dev` and the web build for debugging.

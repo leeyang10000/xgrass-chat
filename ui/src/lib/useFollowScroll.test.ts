@@ -5,6 +5,8 @@ import {
   distanceFromBottom,
   FOLLOW_BOTTOM_PX,
   hasScrollbar,
+  maxScrollTop,
+  shouldPreventEdgeWheel,
   shouldShowBack,
 } from "./useFollowScroll.ts";
 
@@ -90,6 +92,34 @@ test("scrolling up with no scrollbar never shows the back control", () => {
     lastTurnHidden: true,
   });
   assert.equal(up.showBack, false);
+});
+
+test("maxScrollTop is the clamped bottom, not scrollHeight", () => {
+  assert.equal(maxScrollTop({ scrollHeight: 2000, clientHeight: 600 }), 1400);
+  assert.equal(maxScrollTop({ scrollHeight: 400, clientHeight: 600 }), 0);
+});
+
+test("further wheel at the bottom is leftover overscroll", () => {
+  const atBottom = {
+    scrollHeight: 2000,
+    scrollTop: 1400,
+    clientHeight: 600,
+  };
+  assert.equal(shouldPreventEdgeWheel(atBottom, 40), true);
+  assert.equal(shouldPreventEdgeWheel(atBottom, -40), false);
+});
+
+test("further wheel at the top is leftover overscroll", () => {
+  const atTop = { scrollHeight: 2000, scrollTop: 0, clientHeight: 600 };
+  assert.equal(shouldPreventEdgeWheel(atTop, -40), true);
+  assert.equal(shouldPreventEdgeWheel(atTop, 40), false);
+});
+
+test("a short transcript cannot consume any vertical wheel", () => {
+  const short = { scrollHeight: 400, scrollTop: 0, clientHeight: 600 };
+  assert.equal(shouldPreventEdgeWheel(short, 40), true);
+  assert.equal(shouldPreventEdgeWheel(short, -40), true);
+  assert.equal(shouldPreventEdgeWheel(short, 0), false);
 });
 
 test("content growth while following does not look like a user scroll-up", () => {

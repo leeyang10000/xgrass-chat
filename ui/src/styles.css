@@ -452,6 +452,7 @@ html.tauri body,
 html.tauri #root,
 html.tauri .app {
   overflow: hidden;
+  overscroll-behavior: none;
 }
 
 /* ---------------------------------------------------------------- top bar */
@@ -2334,9 +2335,9 @@ html.dialog-open .topbar {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  overflow-x: clip;
+  overflow-x: hidden;
   overflow-anchor: none;
-  overscroll-behavior-y: none;
+  overscroll-behavior: none;
   scrollbar-gutter: stable both-edges;
   /* Top padding lives on `.column` so a sticky code-block banner can pin at
      `top: 0` flush under the topbar. Padding on this scroller would inset
@@ -3974,7 +3975,7 @@ button.action-time:hover {
   padding: 14px 20px 8px;
   overflow-y: auto;
   overflow-anchor: none;
-  overscroll-behavior: contain;
+  overscroll-behavior: none;
 }
 
 .task-preview-chat:has(.turn-rail) .task-preview-body,

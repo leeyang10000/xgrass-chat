@@ -19,6 +19,61 @@ export function distanceFromBottom(node: {
   return node.scrollHeight - node.scrollTop - node.clientHeight;
 }
 
+/** Largest `scrollTop` the browser will keep without elastic overscroll. */
+export function maxScrollTop(node: {
+  scrollHeight: number;
+  clientHeight: number;
+}): number {
+  return Math.max(0, node.scrollHeight - node.clientHeight);
+}
+
+/**
+ * True when this wheel delta cannot move `node` because it is already at that
+ * edge (or does not overflow). Used to stop WKWebView rubber-banding the page.
+ */
+export function shouldPreventEdgeWheel(
+  node: {
+    scrollHeight: number;
+    scrollTop: number;
+    clientHeight: number;
+  },
+  deltaY: number,
+): boolean {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return false;
+  if (!hasScrollbar(node)) return true;
+  if (deltaY > 0) return distanceFromBottom(node) <= FOLLOW_BOTTOM_PX;
+  return node.scrollTop <= FOLLOW_BOTTOM_PX;
+}
+
+function isVerticalScroller(el: HTMLElement): boolean {
+  const overflowY = window.getComputedStyle(el).overflowY;
+  if (overflowY !== "auto" && overflowY !== "scroll" && overflowY !== "overlay") {
+    return false;
+  }
+  return el.scrollHeight - el.clientHeight > 1;
+}
+
+/** True when some scroller between `start` and `root` can still move this way. */
+export function wheelCanScrollFrom(
+  start: EventTarget | null,
+  root: HTMLElement,
+  deltaY: number,
+): boolean {
+  let el: Element | null = start instanceof Element ? start : null;
+  while (el) {
+    if (
+      el instanceof HTMLElement &&
+      isVerticalScroller(el) &&
+      !shouldPreventEdgeWheel(el, deltaY)
+    ) {
+      return true;
+    }
+    if (el === root) break;
+    el = el.parentElement;
+  }
+  return false;
+}
+
 /** True when the scroller actually overflows (a scrollbar can appear). */
 export function hasScrollbar(node: {
   scrollHeight: number;
@@ -99,10 +154,16 @@ export function useFollowScroll(
     (top?: number, smooth = false) => {
       const node = scrollRef.current;
       if (!node) return;
-      const dest = top ?? node.scrollHeight;
+      const dest = top ?? maxScrollTop(node);
       const reduceMotion =
         typeof window !== "undefined" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      // Writing an out-of-range or identical scrollTop on WKWebView rubber-bands
+      // one frame, which looks like a page flash when already at the bottom.
+      if (!smooth && Math.abs(node.scrollTop - dest) <= FOLLOW_BOTTOM_PX) {
+        lastScrollTopRef.current = node.scrollTop;
+        return;
+      }
       armPin();
       if (smooth && !reduceMotion) {
         node.scrollTo({ top: dest, behavior: "smooth" });
@@ -192,6 +253,23 @@ export function useFollowScroll(
     followRef.current = false;
     syncBack();
   }, [syncBack]);
+
+  useEffect(() => {
+    const onWheel = (event: WheelEvent) => {
+      const scroll = scrollRef.current;
+      if (!scroll) return;
+      if (event.ctrlKey || event.defaultPrevented) return;
+      if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+      const target = event.target;
+      if (target instanceof Node && !scroll.contains(target) && target !== scroll) {
+        return;
+      }
+      if (wheelCanScrollFrom(target, scroll, event.deltaY)) return;
+      event.preventDefault();
+    };
+    document.addEventListener("wheel", onWheel, { passive: false });
+    return () => document.removeEventListener("wheel", onWheel);
+  }, [scrollRef]);
 
   useEffect(() => {
     const scroll = scrollRef.current;
