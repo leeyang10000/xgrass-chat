@@ -362,6 +362,30 @@ final class CitationTests: XCTestCase {
         XCTAssertEqual(scope.web.count, 1)
     }
 
+    func testAdjacentCitationBadgesGetInnerPaddingAndGap() throws {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        let parsed = try AttributedString(
+            markdown: "保暖。[1](xgrass-cite:1) [3](xgrass-cite:3)",
+            options: options
+        )
+        let laidOut = layoutCitationBadges(parsed)
+        let visible = String(laidOut.characters)
+        XCTAssertEqual(CitationBadgeLayout.paddedLabel("1"), "\(CitationBadgeLayout.pad)1\(CitationBadgeLayout.pad)")
+        XCTAssertTrue(visible.contains("\(CitationBadgeLayout.pad)1\(CitationBadgeLayout.pad)"))
+        XCTAssertTrue(visible.contains("\(CitationBadgeLayout.pad)3\(CitationBadgeLayout.pad)"))
+        XCTAssertFalse(visible.contains("13"), "adjacent 1 and 3 must not concatenate")
+        XCTAssertTrue(
+            visible.contains("1\(CitationBadgeLayout.pad)\(CitationBadgeLayout.gap)\(CitationBadgeLayout.pad)3"),
+            "badges need a gap so they stay distinct chips"
+        )
+        let citeRuns = laidOut.runs.filter { $0.link?.scheme == "xgrass-cite" }
+        XCTAssertEqual(citeRuns.count, 2)
+        XCTAssertEqual(citeRuns.map { String(laidOut[$0.range].characters) }, [
+            CitationBadgeLayout.paddedLabel("1"),
+            CitationBadgeLayout.paddedLabel("3"),
+        ])
+    }
+
     func testSnippetRangeFindsApproximateExcerptIgnoringEllipsis() {
         let page = "Intro paragraph.\nThe exact answer appears here in the middle.\nOutro."
         let range = snippetNSRange(page, "…exact   answer appears…")

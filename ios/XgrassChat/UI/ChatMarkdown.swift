@@ -355,7 +355,7 @@ struct ChatMarkdownView: View {
     }
 
     private func styleInlineMarkdown(_ text: AttributedString, baseSize: CGFloat? = nil, citationBadgeSize: CGFloat? = nil) -> AttributedString {
-        var styled = text
+        var styled = layoutCitationBadges(text)
         let codeSize = (compact ? 12 : 13) * scale
         let size = baseSize ?? bodySize
         let badgeSize = citationBadgeSize ?? max(10, size * 0.78)
@@ -364,6 +364,7 @@ struct ChatMarkdownView: View {
                 styled[run.range].font = .system(size: badgeSize, weight: .medium)
                 styled[run.range].foregroundColor = c.secondary
                 styled[run.range].backgroundColor = c.bgSoft
+                styled[run.range].underlineStyle = nil
                 continue
             }
             guard run.inlinePresentationIntent?.contains(.code) == true else { continue }

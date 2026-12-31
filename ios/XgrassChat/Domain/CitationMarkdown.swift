@@ -452,3 +452,48 @@ func stripCitationsForCopy(_ text: String) -> String {
 func visibleCitationNumbers(_ text: String, scope: CitationAnswerScope) -> [Int] {
     projectCitationMarkdown(text, scope: scope).visibleNumbers
 }
+
+/// Inner padding and gap so adjacent badges ("1" "3") cannot be read as "13".
+/// Matches desktop `.badge` coarse-pointer padding (`0.45em`) and `gap: 4px`.
+enum CitationBadgeLayout {
+    static let pad = "\u{2002}"
+    static let gap = "\u{2002}"
+
+    static func paddedLabel(_ raw: String) -> String {
+        let number = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if number.isEmpty { return raw }
+        return "\(pad)\(number)\(pad)"
+    }
+
+    static func isInterBadgeGap(_ raw: String) -> Bool {
+        raw == " " || raw == "\u{00A0}" || raw == pad || raw == gap
+    }
+}
+
+func layoutCitationBadges(_ text: AttributedString) -> AttributedString {
+    var output = AttributedString()
+    let runs = Array(text.runs)
+    var previousCite = false
+    for (index, run) in runs.enumerated() {
+        let isCite = run.link?.scheme == "xgrass-cite"
+        if isCite {
+            if previousCite {
+                output += AttributedString(CitationBadgeLayout.gap)
+            }
+            let raw = String(text[run.range].characters)
+            var badge = AttributedString(CitationBadgeLayout.paddedLabel(raw))
+            badge.link = run.link
+            output += badge
+            previousCite = true
+            continue
+        }
+        let raw = String(text[run.range].characters)
+        if previousCite && CitationBadgeLayout.isInterBadgeGap(raw) {
+            let nextCite = index + 1 < runs.count && runs[index + 1].link?.scheme == "xgrass-cite"
+            if nextCite { continue }
+        }
+        previousCite = false
+        output += AttributedString(text[run.range])
+    }
+    return output
+}
