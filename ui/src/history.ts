@@ -576,6 +576,59 @@ export function normalizePreviewTurn(data: unknown, seq: number): ProcessTurnPay
   };
 }
 
+function processSteps(blocks: readonly TurnBlock[]): Step[] {
+  return blocks.flatMap((block) => (block.kind === "process" ? block.steps : []));
+}
+
+/** Overlay live tool state onto historical steps and append in-flight extras. */
+function mergeLiveProcessSteps(historical: Step[], live: Step[]): Step[] {
+  const liveTools = new Map<string, Step>();
+  for (const step of live) {
+    if (step.kind === "tool") liveTools.set(step.id, step);
+  }
+  const historicalToolIds = new Set<string>();
+  const merged: Step[] = [];
+  for (const step of historical) {
+    if (step.kind === "tool") {
+      historicalToolIds.add(step.id);
+      merged.push(liveTools.get(step.id) ?? step);
+    } else {
+      merged.push(step);
+    }
+  }
+  for (const step of live) {
+    if (step.kind === "tool" && !historicalToolIds.has(step.id)) {
+      merged.push(step);
+    } else if (step.kind === "thinking" && step.running) {
+      merged.push(step);
+    }
+  }
+  return merged;
+}
+
+/**
+ * A live overlay keeps every inner round in one process group so reopening a
+ * running task still shows earlier commands under 正在思考, matching a card
+ * that was never closed. Settled rows keep one group per seq.
+ */
+function liveProcessBlocks(
+  historical: ProcessBlock[],
+  existing: readonly TurnBlock[],
+): ProcessBlock[] {
+  const liveSteps = processSteps(existing);
+  const historicalSteps = historical.flatMap((block) => block.steps);
+  const steps = mergeLiveProcessSteps(historicalSteps, liveSteps);
+  if (steps.length === 0) return [];
+  const current = [...existing].reverse().find((block) => block.kind === "process");
+  return [
+    {
+      kind: "process",
+      id: current && current.kind === "process" ? current.id : (historical[0]?.id ?? "live-process"),
+      steps,
+    },
+  ];
+}
+
 /** Fill one overlay row's process groups from `view=turn` payloads. */
 export function applyProcessTurns(
   entry: AssistantEntry,
@@ -606,9 +659,15 @@ export function applyProcessTurns(
       `turn-${turn.seq}-`,
     ),
   );
-  const processBlocks = filled.flatMap((part) =>
+  const historicalProcess = filled.flatMap((part) =>
     part.blocks.filter((block): block is ProcessBlock => block.kind === "process"),
   );
+  const live = entry.live && !entry.finalized;
+  const processBlocks = live
+    ? liveProcessBlocks(historicalProcess, entry.blocks)
+    : historicalProcess.length > 0
+      ? historicalProcess
+      : entry.blocks.filter((block): block is ProcessBlock => block.kind === "process");
   const blocks: TurnBlock[] = [];
   const count = Math.max(processBlocks.length, textBlocks.length);
   for (let index = 0; index < count; index += 1) {

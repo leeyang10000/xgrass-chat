@@ -434,6 +434,11 @@ class TaskDetailController(
                     reload(silent = true)
                 }
             }
+            for (entry in state.entries) {
+                if (entry is AssistantEntry && entry.live && entry.processPending) {
+                    revealProcess(entry)
+                }
+            }
         } catch (e: HarnessError) {
             metaJob?.cancel()
             kotlin.coroutines.coroutineContext.ensureActive()

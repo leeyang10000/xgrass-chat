@@ -1362,7 +1362,7 @@ export interface AssistantEntry {
   processCounts?: ProcessCountBuckets;
   /** Tool bodies for these seqs have not been fetched yet. */
   processPending?: boolean;
-  /** Child-session seqs that fill this row when the process header expands. */
+  /** Child-session seqs that fill this row when process bodies load. */
   processSeqs?: number[];
 }
 

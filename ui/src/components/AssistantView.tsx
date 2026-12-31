@@ -332,20 +332,24 @@ export const AssistantView = memo(function AssistantView({
   }, [latest, live, policy.foldCompletedTurns, policy.collapseTiming]);
 
   const processSeqKey = (entry.processSeqs ?? []).join(",");
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
   useEffect(() => {
-    if (!processOpen || !onRevealProcess || !entry.processPending) {
+    // Live overlays keep the fold closed so 正在思考 stays the head, but
+    // historical process rows still have to load or a reopen wipes them.
+    if (!onRevealProcess || !entry.processPending || (!processOpen && !live)) {
       setProcessLoading(false);
       return;
     }
     let cancelled = false;
     setProcessLoading(true);
-    void onRevealProcess(entry).finally(() => {
+    void onRevealProcess(entryRef.current).finally(() => {
       if (!cancelled) setProcessLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [processOpen, entry, entry.processPending, processSeqKey, onRevealProcess]);
+  }, [processOpen, live, entry.processPending, processSeqKey, onRevealProcess]);
 
   const renderProcess = (block: ProcessBlock, index: number) => {
     const current = live && index === lastProcessIndex;

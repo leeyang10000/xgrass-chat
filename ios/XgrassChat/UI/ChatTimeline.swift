@@ -932,7 +932,8 @@ struct AssistantRow: View {
             }
         }
         .onAppear {
-            if processExpanded, assistant.processPending, !assistant.processSeqs.isEmpty {
+            if assistant.processPending, !assistant.processSeqs.isEmpty,
+               processExpanded || assistant.live {
                 onRevealProcess?()
             }
         }

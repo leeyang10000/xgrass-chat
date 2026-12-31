@@ -349,6 +349,9 @@ final class TaskDetailController: ObservableObject {
             if !payload.summaryCitations.isEmpty { state.summaryCitations = payload.summaryCitations }
             state.live = ["running", "waiting_user", "retrying"].contains(payload.status)
             loadingInitial = false
+            for case let .assistant(assistant) in entries where assistant.live && assistant.processPending {
+                revealProcess(assistant)
+            }
             let pending = buffered
             buffered.removeAll()
             for event in pending { applyLive(event) }

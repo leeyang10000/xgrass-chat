@@ -192,8 +192,8 @@ internal fun ChatProcess(
     val en = locale == "en"
     val policy = LocalPresentationPolicy.current
     val pending = entry.processSeqs.isNotEmpty() && onRevealProcess != null
-    LaunchedEffect(entry.id, expanded, pending) {
-        if (expanded && pending) onRevealProcess?.invoke()
+    LaunchedEffect(entry.id, expanded, pending, entry.live) {
+        if (pending && (expanded || entry.live)) onRevealProcess?.invoke()
     }
     val counts = processCounts(entry, en)
     val statusColor = when {

@@ -302,6 +302,112 @@ test("outline process buckets keep counts until tools load", () => {
   assert.equal(steps.steps[1].content, "SECRET OUTPUT");
 });
 
+test("a live overlay keeps historical process rows when later tools stream in", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "",
+        process: { commands: 1, thoughts: 1, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  const live: typeof entry = {
+    ...entry,
+    live: true,
+    finalized: false,
+    blocks: [
+      {
+        kind: "process",
+        id: "live-process",
+        steps: [
+          {
+            kind: "tool",
+            id: "t2",
+            name: "web_fetch",
+            args: { url: "https://example/later" },
+            content: "",
+            isError: false,
+            running: true,
+            details: null,
+          },
+        ],
+      },
+    ],
+  };
+  const filled = applyProcessTurns(live, [
+    {
+      seq: 2,
+      thinking: "plan",
+      tools: [{ id: "t1", name: "web_fetch", args: { url: "https://example/first" }, content: "ok" }],
+    },
+  ]);
+  assert.equal(filled.processPending, false);
+  const process = filled.blocks.find((block) => block.kind === "process");
+  assert.ok(process && process.kind === "process");
+  assert.equal(process.steps[0]?.kind, "thinking");
+  assert.equal(process.steps[1]?.kind, "tool");
+  assert.equal(process.steps[2]?.kind, "tool");
+  if (process.steps[1]?.kind !== "tool" || process.steps[2]?.kind !== "tool") return;
+  assert.equal(process.steps[1].id, "t1");
+  assert.equal(process.steps[2].id, "t2");
+  assert.equal(process.steps[2].running, true);
+});
+
+test("a live overlay keeps running tool state when the same call is reloaded", () => {
+  const { entries } = historyToEntries(
+    payload([
+      assistant({
+        seq: 2,
+        text: "",
+        process: { commands: 1, pending: true },
+      }),
+    ]),
+  );
+  const entry = entries[0];
+  assert.equal(entry.kind, "assistant");
+  if (entry.kind !== "assistant") return;
+  const live: typeof entry = {
+    ...entry,
+    live: true,
+    finalized: false,
+    blocks: [
+      {
+        kind: "process",
+        id: "live-process",
+        steps: [
+          {
+            kind: "tool",
+            id: "t1",
+            name: "web_fetch",
+            args: { url: "https://example/first" },
+            content: "",
+            isError: false,
+            running: true,
+            details: null,
+          },
+        ],
+      },
+    ],
+  };
+  const filled = applyProcessTurns(live, [
+    {
+      seq: 2,
+      thinking: "",
+      tools: [{ id: "t1", name: "web_fetch", args: { url: "https://example/first" }, content: "" }],
+    },
+  ]);
+  const process = filled.blocks.find((block) => block.kind === "process");
+  assert.ok(process && process.kind === "process");
+  assert.equal(process.steps[0]?.kind, "tool");
+  if (process.steps[0]?.kind !== "tool") return;
+  assert.equal(process.steps[0].running, true);
+  assert.equal(process.steps.length, 1);
+});
+
 test("an empty turn reload still clears the pending process row", () => {
   const { entries } = historyToEntries(
     payload([

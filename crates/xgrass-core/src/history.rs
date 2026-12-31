@@ -617,7 +617,8 @@ pub fn ensure_stats_context_window(stats: &mut Value, window: Option<u64>) {
 
 /// Child-session overlay outline: last [`HISTORY_PAGE`] rounds plus the newest
 /// worker summary. Assistant rows keep final replies and process-count buckets,
-/// not tool bodies. The overlay paints this first, then loads one process row.
+/// not tool bodies. The overlay paints this first, then loads process rows
+/// (including while the task is still running).
 pub fn build_task_preview(events: &[xgrass_harness::session::SessionEvent]) -> (Value, Value) {
     let page = latest_page(events);
     let messages = json!(transcript_outline(events, &page.surface));

@@ -1001,6 +1001,14 @@ export function TaskPreview({
   );
 
   useEffect(() => {
+    for (const entry of entries) {
+      if (entry.kind === "assistant" && entry.live && entry.processPending) {
+        void revealProcess(entry);
+      }
+    }
+  }, [entries, revealProcess]);
+
+  useEffect(() => {
     if (!live && !running) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
