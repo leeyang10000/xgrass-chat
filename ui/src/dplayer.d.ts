@@ -24,6 +24,7 @@ declare module "dplayer" {
     preload?: "none" | "metadata" | "auto";
     volume?: number;
     mutex?: boolean;
+    playbackSpeed?: number[];
     video: DPlayerVideo;
     contextmenu?: Array<{
       text: string;

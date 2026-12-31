@@ -5,6 +5,7 @@ import Hls from "hls.js";
 import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
 import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
+import { PLAYBACK_RATES } from "../lib/mediaClock";
 import { lyricsWindow } from "../lib/mediaCues";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
 import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscreen";
@@ -13,9 +14,9 @@ import { useMediaCues } from "../lib/useMediaCues";
 import { CueTrackMenu } from "./CueTrackMenu";
 
 /**
- * DPlayer chrome: video on top, full-width progress + controls docked
- * below. `<video src>` cannot send the node Bearer, so hls.js uses
- * `NodeHlsLoader`.
+ * DPlayer chrome overlays the picture: progress sits above the control
+ * row and auto-hides. `<video src>` cannot send the node Bearer, so
+ * hls.js uses `NodeHlsLoader`.
  */
 export function MediaPlayer({
   name,
@@ -74,6 +75,7 @@ export function MediaPlayer({
       hotkey: true,
       preload: "metadata",
       mutex: true,
+      playbackSpeed: [...PLAYBACK_RATES],
       lang: locale === "en" ? "en" : "zh-cn",
       theme,
       video: path
@@ -120,6 +122,34 @@ export function MediaPlayer({
       if (src) onSrcError?.();
       else player.notice(t("attachment.hlsFailed"), 4000, 0.9);
     });
+
+    const settingBox = host.querySelector(".dplayer-setting-box");
+    const speedPanel = host.querySelector(".dplayer-setting-speed-panel");
+    const speedLabel = host.querySelector(".dplayer-setting-speed .dplayer-label");
+    if (speedLabel) speedLabel.textContent = t("player.speed");
+    const onSpeedBack = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      settingBox?.classList.remove("dplayer-setting-box-speed", "dplayer-setting-box-narrow");
+    };
+    let speedBack: HTMLButtonElement | null = null;
+    if (speedPanel) {
+      speedBack = document.createElement("button");
+      speedBack.type = "button";
+      speedBack.className = "dplayer-setting-speed-back";
+      speedBack.setAttribute("aria-label", t("common.back"));
+      speedBack.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>${t("common.back")}</span>`;
+      speedBack.addEventListener("click", onSpeedBack);
+      speedPanel.prepend(speedBack);
+    }
+    const syncSpeed = () => {
+      const rate = player.video.playbackRate;
+      host.querySelectorAll(".dplayer-setting-speed-item").forEach((item) => {
+        item.classList.toggle("is-current", Number(item.getAttribute("data-speed")) === rate);
+      });
+    };
+    player.video.addEventListener("ratechange", syncSpeed);
+    syncSpeed();
 
     const overlay = root?.closest(".attachment-preview-overlay");
     const applyFsClass = (on: boolean) => {
@@ -207,6 +237,8 @@ export function MediaPlayer({
       window.removeEventListener("keydown", onKey, true);
       stopResize?.();
       player.video.removeEventListener("timeupdate", onTime);
+      player.video.removeEventListener("ratechange", syncSpeed);
+      speedBack?.removeEventListener("click", onSpeedBack);
       gate?.dispose();
       void fullscreen?.dispose();
       applyFsClass(false);

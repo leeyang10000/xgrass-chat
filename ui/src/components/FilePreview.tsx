@@ -566,7 +566,9 @@ export function FilePreview({
       ref={overlayRef}
       className="attachment-preview-overlay"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) requestClose();
+        if (event.target !== event.currentTarget) return;
+        if (kind === "audio" || kind === "video") return;
+        requestClose();
       }}
     >
       <div
