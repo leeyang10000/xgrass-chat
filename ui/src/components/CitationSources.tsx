@@ -10,11 +10,11 @@ import {
   type ReactNode,
 } from "react";
 import { FileText, Globe, X } from "lucide-react";
-import type { CitationAnswerScope } from "../citations";
+import { citationIconStack, type CitationAnswerScope } from "../citations";
 import { useLocale } from "../lib/locale";
 import { useDialogChrome, useEscapeLayer } from "../lib/useDialogChrome";
 import type { Citation } from "../types";
-import { CitationCard } from "./CitationChip";
+import { CitationCard, CitationSourceIcon } from "./CitationChip";
 import { KbPageModal } from "./KbPageModal";
 import css from "./CitationSources.module.css";
 
@@ -140,7 +140,7 @@ export function CitationSources({
     if (list.length === 0) return null;
     const isActive =
       panel.active?.answerId === answerId && panel.active.type === type;
-    const icons = list.slice(0, 2);
+    const icons = citationIconStack(list);
     const label =
       type === "web"
         ? t("citation.webCount", { count: list.length })
@@ -166,13 +166,13 @@ export function CitationSources({
         }}
       >
         <span className={css.entryIcons} aria-hidden="true">
-          {icons.map((citation) => (
-            <span key={`${citation.kind}-${citation.index}`} className={css.entryIcon}>
-              {type === "web" ? (
-                <Globe size={10} strokeWidth={1.8} />
-              ) : (
-                <FileText size={10} strokeWidth={1.8} />
-              )}
+          {icons.map((citation, index) => (
+            <span
+              key={`${citation.kind}-${citation.index}`}
+              className={css.entryIcon}
+              style={{ zIndex: index + 1 }}
+            >
+              <CitationSourceIcon citation={citation} size={12} />
             </span>
           ))}
         </span>

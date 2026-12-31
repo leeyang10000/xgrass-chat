@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAnswerCitations,
+  citationFaviconSrcs,
   citationHost,
+  citationIconStack,
   citationIndices,
   citationLabel,
   citationNumberIndices,
@@ -278,6 +280,37 @@ test("groupCitationsByHost merges one host and counts other sites", () => {
     [[1, 2], [3]],
   );
   assert.equal(groups.length - 1, 1);
+});
+
+test("citationIconStack keeps four unique hosts in first-seen order", () => {
+  const entries = [
+    citation(1, "https://api.open-meteo.com/v1", "api.open-meteo.com"),
+    citation(2, "https://air-quality-api.open-meteo.com/v1", "air-quality-api.open-meteo.com"),
+    citation(3, "https://www.weather.com.cn/weather1d", "weather.com.cn"),
+    citation(4, "https://www.nmc.cn/", "nmc.cn"),
+    citation(5, "https://www.weather.com.cn/weather7d", "weather.com.cn"),
+    citation(6, "https://api.open-meteo.com/v1/forecast", "api.open-meteo.com"),
+  ];
+  assert.deepEqual(
+    citationIconStack(entries).map((entry) => entry.index),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    citationIconStack(entries, 2).map((entry) => entry.index),
+    [1, 2],
+  );
+});
+
+test("citationFaviconSrcs prefers the page origin then public resolvers", () => {
+  const srcs = citationFaviconSrcs(
+    citation(1, "https://www.weather.com.cn/weather1d", "www.weather.com.cn"),
+  );
+  assert.equal(srcs[0], "https://www.weather.com.cn/favicon.ico");
+  assert.ok(srcs.includes("https://weather.com.cn/favicon.ico"));
+  assert.ok(
+    srcs.includes("https://www.google.com/s2/favicons?sz=64&domain=weather.com.cn"),
+  );
+  assert.deepEqual(citationFaviconSrcs({ index: 2, kind: "kb", filename: "doc.pdf" }), []);
 });
 
 test("splitCitationText turns bare [n] marks into chips", () => {

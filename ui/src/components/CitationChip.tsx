@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BookOpen,
@@ -9,6 +9,7 @@ import {
   MoreVertical,
 } from "lucide-react";
 import {
+  citationFaviconSrcs,
   citationHost,
   citationLabel,
   citationTitle,
@@ -84,11 +85,48 @@ function anchorInViewport(anchor: HTMLElement) {
   );
 }
 
-function SourceIcon({ citation, size = 13 }: { citation: Citation; size?: number }) {
+/** Site favicon for web sources; document glyph for knowledge-base pages. */
+export function CitationSourceIcon({
+  citation,
+  size = 13,
+}: {
+  citation: Citation;
+  size?: number;
+}) {
+  const sources = useMemo(
+    () =>
+      citationFaviconSrcs({
+        index: citation.index,
+        kind: citation.kind,
+        url: citation.url,
+        host: citation.host,
+      }),
+    [citation.index, citation.kind, citation.url, citation.host],
+  );
+  const [sourceIndex, setSourceIndex] = useState(0);
+  useEffect(() => {
+    setSourceIndex(0);
+  }, [sources]);
   if (citation.kind === "kb") {
     return <FileText size={size} strokeWidth={1.75} aria-hidden="true" />;
   }
-  return <Globe size={size} strokeWidth={1.75} aria-hidden="true" />;
+  const src = sources[sourceIndex];
+  if (!src) {
+    return <Globe size={size} strokeWidth={1.75} aria-hidden="true" />;
+  }
+  return (
+    <img
+      src={src}
+      alt=""
+      width={size}
+      height={size}
+      decoding="async"
+      loading="lazy"
+      draggable={false}
+      referrerPolicy="no-referrer"
+      onError={() => setSourceIndex((index) => index + 1)}
+    />
+  );
 }
 
 /** One source card used by the badge preview and the full results panel. */
@@ -183,7 +221,7 @@ export function CitationCard({
         <span className={css.cardContent}>
           <span className={css.cardHeader}>
             <span className={css.cardIcon} aria-hidden="true">
-              <SourceIcon citation={citation} />
+              <CitationSourceIcon citation={citation} />
             </span>
             {siteLabel ? <span className={css.cardSite}>{siteLabel}</span> : null}
             {!isKb && published ? (

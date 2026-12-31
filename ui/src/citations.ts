@@ -480,6 +480,58 @@ export function citationLabel(citation: Citation): string {
   return siteName || citationHost(citation);
 }
 
+function originFromCitation(citation: Citation): string {
+  const url = (citation.url || "").trim();
+  if (!url) return "";
+  try {
+    const absolute = isUrlLike(url) ? url : `https://${url}`;
+    const parsed = new URL(absolute);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Favicon URLs for a web source, site origin first then public resolvers.
+ * Empty for knowledge-base pages; the chip falls back to a document icon.
+ */
+export function citationFaviconSrcs(citation: Citation): string[] {
+  if (citation.kind === "kb") return [];
+  const srcs: string[] = [];
+  const seen = new Set<string>();
+  const push = (src: string) => {
+    if (!src || seen.has(src)) return;
+    seen.add(src);
+    srcs.push(src);
+  };
+  const origin = originFromCitation(citation);
+  if (origin) push(`${origin}/favicon.ico`);
+  const host = citationHost(citation);
+  if (host) {
+    push(`https://${host}/favicon.ico`);
+    push(
+      `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(host)}`,
+    );
+    push(`https://icons.duckduckgo.com/ip3/${encodeURIComponent(host)}.ico`);
+  }
+  return srcs;
+}
+
+/** Distinct site/KB marks on the source-entry chip; four is the visual cap. */
+export const CITATION_ICON_STACK = 4;
+
+export function citationIconStack(
+  citations: readonly Citation[],
+  limit = CITATION_ICON_STACK,
+): Citation[] {
+  if (limit <= 0) return [];
+  return groupCitationsByHost(citations)
+    .slice(0, limit)
+    .map((group) => group[0]);
+}
+
 /** Group sources so one chip stands for each site or KB document. */
 export function groupCitationsByHost(citations: readonly Citation[]): Citation[][] {
   const groups: Citation[][] = [];
