@@ -32,6 +32,8 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 aes-gcm.workspace = true
+aes = "0.8"
+sevenz-rust2 = { version = "0.19", default-features = false, features = ["util"] }
 rand.workspace = true
 fs4.workspace = true
 mdns-sd.workspace = true

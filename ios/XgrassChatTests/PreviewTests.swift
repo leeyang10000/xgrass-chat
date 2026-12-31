@@ -21,6 +21,7 @@ final class PreviewTests: XCTestCase {
         XCTAssertEqual(PreviewKindClassifier.fencePreviewName("svg"), "preview.svg")
         XCTAssertEqual(PreviewKindClassifier.fencePreviewName("weird-lang"), "preview.txt")
         XCTAssertEqual(AppConfig.maxDocumentBytes, 64 * 1024 * 1024)
+        XCTAssertEqual(AppConfig.maxCueBytes, 16 * 1024 * 1024)
         XCTAssertEqual(PreviewRepository.maxTextChars, 40_000)
         XCTAssertEqual(OfficeParsers.maxXlsxRows, 200)
         XCTAssertEqual(OfficeParsers.maxXlsxCols, 80)

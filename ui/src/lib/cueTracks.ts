@@ -7,6 +7,11 @@ import {
   type CueTrackList,
   type MediaCue,
 } from "./mediaCues";
+import {
+  parseDanmakuSearch,
+  validDanmakuTarget,
+  type DanmakuSearchResponse,
+} from "./danmakuBox";
 import { parseDanmakuSource, type DanmakuItem } from "./mediaDanmaku";
 
 export async function loadCueTracks(path: string): Promise<CueTrack[]> {
@@ -40,4 +45,36 @@ export async function loadParsedCues(path: string, id: string): Promise<MediaCue
 export async function loadParsedDanmaku(path: string, id: string): Promise<DanmakuItem[]> {
   const source = await loadCueFile(path, id);
   return parseDanmakuSource(source, id);
+}
+
+export async function searchDanmaku(
+  path: string,
+  q?: string,
+  signal?: AbortSignal,
+): Promise<DanmakuSearchResponse> {
+  const query = q?.trim() ? `&q=${encodeURIComponent(q.trim())}` : "";
+  const data = await requestJson<unknown>(
+    `/api/attachment/danmaku/search?path=${encodeAttachmentQuery(path)}${query}`,
+    { signal },
+  );
+  return parseDanmakuSearch(data);
+}
+
+export async function syncDanmaku(
+  path: string,
+  repo: string,
+  file: string,
+): Promise<CueTrack> {
+  if (!validDanmakuTarget(repo, file)) {
+    throw new Error("invalid_danmaku_target");
+  }
+  const data = await requestJson<{ track?: CueTrack }>(`/api/attachment/danmaku/sync`, {
+    method: "POST",
+    body: { path, repo, file },
+  });
+  const track = data.track;
+  if (!track || typeof track.id !== "string" || !track.id) {
+    throw new Error("danmaku_write");
+  }
+  return track;
 }

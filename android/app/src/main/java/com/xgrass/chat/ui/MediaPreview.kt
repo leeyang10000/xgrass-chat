@@ -929,13 +929,15 @@ private fun VideoDock(
         ) {
             SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (hasDanmaku) {
-                    TextButton(onClick = { onDanmaku(!danmakuOn) }, modifier = Modifier.height(48.dp)) {
-                        Text(
-                            if (en) "Danmaku" else "弹幕",
-                            color = if (danmakuOn) c.blue else c.text,
-                        )
-                    }
+                TextButton(
+                    onClick = { onDanmaku(!danmakuOn) },
+                    enabled = hasDanmaku,
+                    modifier = Modifier.height(48.dp),
+                ) {
+                    Text(
+                        if (en) "Danmaku" else "弹幕",
+                        color = if (hasDanmaku && danmakuOn) c.blue else c.text.copy(alpha = if (hasDanmaku) 1f else 0.45f),
+                    )
                 }
                 CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
                 val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")

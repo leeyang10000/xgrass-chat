@@ -470,15 +470,15 @@ struct MediaPlayerView: View {
                 HStack {
                     speedMenu
                     Spacer(minLength: 0)
-                    if !danmakuTracks.isEmpty {
-                        Button(en ? "Danmaku" : "弹幕") {
-                            danmakuOn.toggle()
-                        }
-                        .font(.system(size: 13 * scale, weight: .semibold))
-                        .foregroundStyle(danmakuOn ? c.blue : Color.white)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel(en ? "Danmaku" : "弹幕")
+                    Button(en ? "Danmaku" : "弹幕") {
+                        guard !danmakuTracks.isEmpty else { return }
+                        danmakuOn.toggle()
                     }
+                    .font(.system(size: 13 * scale, weight: .semibold))
+                    .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(danmakuTracks.isEmpty)
+                    .accessibilityLabel(en ? "Danmaku" : "弹幕")
                     cueMenu(lyrics: false)
                     XIconButton(
                         systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",

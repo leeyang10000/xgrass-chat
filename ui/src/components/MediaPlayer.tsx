@@ -13,6 +13,8 @@ import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscr
 import { createPlayerClickGate, type PlayerClickGate } from "../lib/playerClick";
 import { useMediaCues } from "../lib/useMediaCues";
 import { CueTrackMenu } from "./CueTrackMenu";
+import { DanmakuSearchPanel } from "./DanmakuSearchPanel";
+import { useDanmakuBox } from "../lib/useDanmakuBox";
 
 /**
  * DPlayer chrome overlays the picture: progress sits above the control
@@ -51,6 +53,8 @@ export function MediaPlayer({
   const [current, setCurrent] = useState(0);
   const [cueOpen, setCueOpen] = useState(false);
   const cues = useMediaCues(path);
+  const hasSidecar = cues.danmakuTracks.length > 0;
+  const danmakuBox = useDanmakuBox(path, cues.tracksReady, hasSidecar, cues.reload);
   const caption = lyricsWindow(cues.cues, current).current;
 
   useEffect(() => {
@@ -270,7 +274,7 @@ export function MediaPlayer({
   return (
     <div
       ref={rootRef}
-      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}`}
+      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${danmakuBox.open ? " is-danmaku-search" : ""}`}
       data-kind="video"
     >
       <div className="media-player-top">
@@ -337,15 +341,41 @@ export function MediaPlayer({
         paused={paused}
         enabled={cues.danmakuOn}
       />
+      {danmakuBox.open ? (
+        <DanmakuSearchPanel
+          query={danmakuBox.query}
+          onQuery={danmakuBox.setQuery}
+          results={danmakuBox.results}
+          suggestedId={danmakuBox.suggestedId}
+          status={danmakuBox.status}
+          syncingId={danmakuBox.syncingId}
+          onSelect={danmakuBox.pick}
+          onClose={danmakuBox.close}
+        />
+      ) : null}
       <div className="media-player-cue-dock">
         <button
           type="button"
           className="player-cue-btn"
-          aria-pressed={cues.danmakuOn}
-          aria-label={t("player.danmaku")}
-          title={cues.danmakuTracks.length > 0 ? t("player.danmaku") : t("player.danmakuMissing")}
-          disabled={cues.danmakuTracks.length === 0}
-          onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
+          aria-pressed={hasSidecar ? cues.danmakuOn : danmakuBox.open}
+          aria-expanded={!path || hasSidecar ? undefined : danmakuBox.open}
+          aria-label={hasSidecar ? t("player.danmaku") : t("player.danmakuSearch")}
+          title={
+            hasSidecar
+              ? t("player.danmaku")
+              : path
+                ? danmakuBox.status === "searching"
+                  ? t("player.danmakuSearching")
+                  : danmakuBox.status === "syncing"
+                    ? t("player.danmakuSyncing")
+                    : t("player.danmakuSearch")
+                : t("player.danmakuMissing")
+          }
+          disabled={!path && !hasSidecar}
+          onClick={() => {
+            if (hasSidecar) cues.setDanmakuOn(!cues.danmakuOn);
+            else danmakuBox.toggle();
+          }}
         >
           {t("player.danmaku")}
         </button>

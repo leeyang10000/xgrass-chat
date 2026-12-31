@@ -143,6 +143,8 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/attachment/cues", get(attachment_cues))
         .route("/api/attachment/cues/file", get(attachment_cue_file))
+        .route("/api/attachment/danmaku/search", get(attachment_danmaku_search))
+        .route("/api/attachment/danmaku/sync", post(attachment_danmaku_sync))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         // Remote settings: Web/Android/iOS switch models through this tunnel.
@@ -465,6 +467,8 @@ fn api_routes() -> Router<HostState> {
         .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/attachment/cues", get(attachment_cues))
         .route("/api/attachment/cues/file", get(attachment_cue_file))
+        .route("/api/attachment/danmaku/search", get(attachment_danmaku_search))
+        .route("/api/attachment/danmaku/sync", post(attachment_danmaku_sync))
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -1664,6 +1668,12 @@ struct CueFileQuery {
     id: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DanmakuSearchQuery {
+    path: Option<String>,
+    q: Option<String>,
+}
+
 async fn attachment(
     State(state): State<HostState>,
     Query(query): Query<AttachmentQuery>,
@@ -2058,6 +2068,79 @@ async fn attachment_cue_file(
             response
         }
         Err(error) => cue_error_response(error),
+    }
+}
+
+fn danmaku_error_response(error: crate::danmaku_box::DanmakuBoxError) -> Response {
+    json_error(
+        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::BAD_REQUEST),
+        error.code(),
+        error.message(),
+    )
+}
+
+fn attachment_is_video(path: &std::path::Path) -> bool {
+    attachment_mime(path).is_some_and(|mime| mime.starts_with("video/"))
+}
+
+fn danmaku_query_from_path(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(crate::danmaku_box::query_from_filename)
+        .unwrap_or_default()
+}
+
+async fn attachment_danmaku_search(
+    State(state): State<HostState>,
+    Query(query): Query<DanmakuSearchQuery>,
+) -> Response {
+    let mut q = query.q.unwrap_or_default();
+    if let Some(raw) = query.path.as_deref() {
+        let Ok(path) = state.service.attachment_path(raw) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "attachment not found" })),
+            )
+                .into_response();
+        };
+        if !attachment_is_video(&path) {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media",
+                "danmaku search is only available for video attachments",
+            );
+        }
+        if q.trim().is_empty() {
+            q = danmaku_query_from_path(&path);
+        }
+    }
+    match crate::danmaku_box::search(&q).await {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => danmaku_error_response(error),
+    }
+}
+
+async fn attachment_danmaku_sync(
+    State(state): State<HostState>,
+    Json(body): Json<crate::danmaku_box::DanmakuSyncRequest>,
+) -> Response {
+    let Ok(path) = state.service.attachment_path(&body.path) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "attachment not found" })),
+        )
+            .into_response();
+    };
+    if !attachment_is_video(&path) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media",
+            "danmaku sync is only available for video attachments",
+        );
+    }
+    match crate::danmaku_box::sync_sidecar(&path, &body.repo, &body.file).await {
+        Ok(track) => Json(json!({ "track": track })).into_response(),
+        Err(error) => danmaku_error_response(error),
     }
 }
 

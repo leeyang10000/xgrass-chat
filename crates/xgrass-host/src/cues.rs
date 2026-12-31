@@ -14,6 +14,19 @@ use tokio::time::timeout;
 use crate::hls;
 
 const MAX_CUE_BYTES: u64 = 1024 * 1024;
+const MAX_DANMAKU_BYTES: u64 = 16 * 1024 * 1024;
+
+fn sidecar_max_bytes(path: &Path) -> u64 {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("xml") | Some("json") => MAX_DANMAKU_BYTES,
+        _ => MAX_CUE_BYTES,
+    }
+}
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -331,7 +344,7 @@ fn read_sidecar_file(path: &Path) -> Result<String, CueError> {
     if !meta.is_file() {
         return Err(CueError::NotFound);
     }
-    if meta.len() > MAX_CUE_BYTES {
+    if meta.len() > sidecar_max_bytes(path) {
         return Err(CueError::TooLarge);
     }
     let mut file = std::fs::File::open(path).map_err(|_| CueError::NotFound)?;

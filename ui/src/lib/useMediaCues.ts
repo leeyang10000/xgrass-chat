@@ -16,6 +16,8 @@ import type { DanmakuItem } from "./mediaDanmaku";
 
 export function useMediaCues(path: string | undefined): {
   tracks: CueTrack[];
+  tracksReady: boolean;
+  reload: () => void;
   trackId: string | "off";
   setTrackId: (id: string | "off") => void;
   cues: MediaCue[];
@@ -25,6 +27,8 @@ export function useMediaCues(path: string | undefined): {
   danmakuItems: DanmakuItem[];
 } {
   const [allTracks, setAllTracks] = useState<CueTrack[]>([]);
+  const [tracksReady, setTracksReady] = useState(false);
+  const [reloadToken, setReloadToken] = useState(0);
   const [trackId, setTrackId] = useState<string | "off">("off");
   const [cues, setCues] = useState<MediaCue[]>([]);
   const [danmakuId, setDanmakuId] = useState<string | "off">("off");
@@ -35,6 +39,7 @@ export function useMediaCues(path: string | undefined): {
   useEffect(() => {
     if (!path) {
       setAllTracks([]);
+      setTracksReady(false);
       setTrackId("off");
       setCues([]);
       setDanmakuId("off");
@@ -48,6 +53,7 @@ export function useMediaCues(path: string | undefined): {
         setAllTracks(list);
         setTrackId(initialCueTrackId(list));
         setDanmakuId(initialDanmakuTrackId(list));
+        setTracksReady(true);
       })
       .catch(() => {
         if (cancelled) return;
@@ -56,11 +62,12 @@ export function useMediaCues(path: string | undefined): {
         setCues([]);
         setDanmakuId("off");
         setDanmakuItems([]);
+        setTracksReady(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [path]);
+  }, [path, reloadToken]);
 
   useEffect(() => {
     if (!path || trackId === "off") {
@@ -100,6 +107,8 @@ export function useMediaCues(path: string | undefined): {
 
   return {
     tracks: captions,
+    tracksReady,
+    reload: () => setReloadToken((token) => token + 1),
     trackId,
     setTrackId,
     cues,

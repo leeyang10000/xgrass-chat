@@ -782,7 +782,7 @@ class HarnessApi(
 
     companion object {
         const val MAX_DOCUMENT_BYTES = 64L * 1024 * 1024
-        const val MAX_CUE_BYTES = 1024L * 1024
+        const val MAX_CUE_BYTES = 16L * 1024 * 1024
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         fun normalizeOrigin(raw: String, allowLoopbackHttp: Boolean = false): HttpUrl {

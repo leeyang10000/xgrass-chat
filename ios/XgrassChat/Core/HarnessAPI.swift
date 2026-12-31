@@ -354,7 +354,7 @@ final class HarnessAPI: @unchecked Sendable {
         guard (200..<300).contains(response.status) else {
             throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
         }
-        if response.body.count > 1024 * 1024 {
+        if response.body.count > AppConfig.maxCueBytes {
             throw XgrassError.node("字幕文件过大", code: "too_large", phase: .attachment)
         }
         return text

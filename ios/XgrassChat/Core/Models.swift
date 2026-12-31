@@ -713,6 +713,7 @@ enum AppConfig {
         #endif
     }
     static let maxDocumentBytes = 64 * 1024 * 1024
+    static let maxCueBytes = 16 * 1024 * 1024
     static let maxAttachmentBytes = 20 * 1024 * 1024
     static let maxTextChars = 40_000
     static let maxArchiveEntries = 2_000

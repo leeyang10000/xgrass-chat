@@ -47,6 +47,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "player.lyrics"), "歌词");
   assert.equal(translate("en", "player.captions"), "Captions");
   assert.equal(translate("zh", "player.danmaku"), "弹幕");
+  assert.equal(translate("en", "player.danmakuSearch"), "Search danmaku");
+  assert.equal(translate("zh", "player.danmakuSearchHint"), "按片名模糊搜索");
   assert.equal(translate("en", "composer.dropNeedsPath", { name: "a.mp4" }), "a.mp4 needs a local file path. Drag the file in from disk.");
   assert.equal(translate("zh", "attachment.popupBlocked"), "浏览器拦截了新标签页，请允许弹出窗口后重试");
   assert.equal(translate("en", "agent.skillImportSubmit"), "Import");

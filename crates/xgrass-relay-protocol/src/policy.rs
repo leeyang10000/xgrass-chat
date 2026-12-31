@@ -223,7 +223,8 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/apps/install-zip"
         | "/api/apps/export-zip"
         | "/api/apps/uninstall"
-        | "/api/keys" => Some(POST),
+        | "/api/keys"
+        | "/api/attachment/danmaku/sync" => Some(POST),
         "/api/workspace-entries"
         | "/api/history"
         | "/api/tasks"
@@ -234,6 +235,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/attachment/hls/seg"
         | "/api/attachment/cues"
         | "/api/attachment/cues/file"
+        | "/api/attachment/danmaku/search"
         | "/api/meta"
         | "/api/schedules"
         | "/api/apps"
@@ -622,6 +624,13 @@ mod tests {
             "/api/attachment/cues/file?path=%2Ftmp%2Fclip.mp4&id=sidecar%3Alrc"
         ));
         assert!(!is_allowed_api_request("POST", "/api/attachment/cues"));
+        assert!(is_allowed_api_request(
+            "GET",
+            "/api/attachment/danmaku/search?path=%2Ftmp%2Fclip.mp4&q=%E5%B7%A8%E4%BA%BA"
+        ));
+        assert!(!is_allowed_api_request("POST", "/api/attachment/danmaku/search"));
+        assert!(is_allowed_api_request("POST", "/api/attachment/danmaku/sync"));
+        assert!(!is_allowed_api_request("GET", "/api/attachment/danmaku/sync"));
         for name in [
             "file.jpg",
             "file.png",
