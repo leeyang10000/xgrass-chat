@@ -96,8 +96,9 @@ data class LanBinding(
     val effectiveCertHost: String
         get() = certHost?.takeIf { it.isNotBlank() } ?: host
 
+    /** Automatic reuse is allowed until 401 sets [needsReentry]. Empty token means remembered open LAN. */
     val isUsableCredential: Boolean
-        get() = !token.isNullOrBlank() && !needsReentry
+        get() = !needsReentry
 
     fun primaryRoute(): NodeRoute {
         val primary = NodeRoute(scheme.ifBlank { "https" }, host, port)

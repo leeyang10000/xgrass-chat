@@ -1118,18 +1118,11 @@ private fun OtherConnectionsScreen(
             scheme = view.scheme, skipIdentityCheck = view.skipIdentityCheck,
         )
         when {
-            binding?.needsReentry == true -> {
-                lanDialog = LanDialogState(
-                    target = target.copy(isChange = false),
-                    remember = true,
-                    hint = "API Key 需要重新输入；已保留设备与路由",
-                    error = "API Key 需要重新输入",
-                )
-            }
-            binding == null || binding.token.isNullOrBlank() -> {
+            binding == null || binding.token.isNullOrBlank() || binding.needsReentry -> {
                 actionError = null
+                val openTarget = target.copy(isChange = false)
                 scope.launch {
-                    val outcome = container.connections.connectLanWithKey(target, "", true)
+                    val outcome = container.connections.connectLanWithKey(openTarget, "", true)
                     when (outcome) {
                         is ConnectOutcome.Success -> {
                             actionNotice = outcome.notice
@@ -1137,7 +1130,7 @@ private fun OtherConnectionsScreen(
                         }
                         is ConnectOutcome.NeedKey -> {
                             lanDialog = LanDialogState(
-                                target = target,
+                                target = openTarget,
                                 remember = true,
                                 hint = outcome.message,
                                 error = outcome.message,
@@ -1146,7 +1139,7 @@ private fun OtherConnectionsScreen(
                         is ConnectOutcome.Error -> {
                             actionError = outcome.message
                             if (outcome.certificatePem != null) {
-                                certTrust = CertTrustState(view.origin, outcome.certificatePem, target = target)
+                                certTrust = CertTrustState(view.origin, outcome.certificatePem, target = openTarget)
                             }
                         }
                         ConnectOutcome.Cancelled -> actionError = null
@@ -1911,7 +1904,7 @@ private fun LanKeyDialog(
             XButton(
                 text = if (dialog.busy) "验证中…" else "连接",
                 onClick = onSubmit,
-                enabled = !dialog.busy && available && dialog.apiKey.isNotBlank(),
+                enabled = !dialog.busy && available,
             )
         }
     }

@@ -277,6 +277,47 @@ class ConnectionControllerTest {
     }
 
     @Test
+    fun emptyLanKeyAfterDeletedNodeKeysClearsStaleBinding() {
+        val store = MemorySecureStore()
+        val binding = LanBinding(
+            "h_1", "4060ti", "127.0.0.1", server.port,
+            certPem = "PEM-A", token = "xg_stale", scheme = "http",
+            needsReentry = true, credentialVersion = 2,
+        )
+        store.saveLanBinding(binding)
+        useDispatcher { req ->
+            when (req.path) {
+                "/api/meta" -> {
+                    if (req.getHeader("Authorization") == null) json(resourceMeta("h_1"))
+                    else json("""{"code":"unauthorized","message":"missing or invalid node API key"}""", 401)
+                }
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val controller = controllerWithStore(store)
+        try {
+            val outcome = runBlocking {
+                controller.connectLanWithKey(
+                    LanConnectTarget("h_1", "4060ti", "127.0.0.1", server.port, scheme = "http"),
+                    "",
+                    remember = true,
+                )
+            }
+            assertTrue("outcome=$outcome", outcome is ConnectOutcome.Success)
+            val req = server.takeRequest()
+            assertEquals("/api/meta", req.path)
+            assertNull(req.getHeader("Authorization"))
+            val saved = store.lanBinding("h_1")!!
+            assertNull(saved.token)
+            assertFalse(saved.needsReentry)
+            assertTrue(saved.isUsableCredential)
+            assertNotNull(controller.nodeManager.current())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
     fun hostOrTrustChangeNeverSendsKeyAndLeavesBindingUntouched() {
         val store = MemorySecureStore()
         val binding = LanBinding(

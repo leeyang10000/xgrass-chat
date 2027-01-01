@@ -43,6 +43,7 @@ class ConnectionPolicyTest {
             NodeRoute("https", "node.local", 8889, manual = true),
         ))
         assertEquals(listOf(443, 8443), LocalRestoreTarget(binding, false).routes().map { it.port })
+        assertEquals(listOf(443, 8443), LocalRestoreTarget(binding.copy(token = null), false).routes().map { it.port })
         assertTrue(LocalRestoreTarget(binding.copy(needsReentry = true), false).routes().isEmpty())
         assertTrue(LocalRestoreTarget(binding.copy(certHost = "elsewhere"), false).routes().isEmpty())
         assertTrue(LocalRestoreTarget(binding.copy(certPem = null), false).routes().isEmpty())

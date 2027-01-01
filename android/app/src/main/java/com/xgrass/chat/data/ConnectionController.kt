@@ -495,7 +495,7 @@ class ConnectionController(
                 fail("同一节点 ID 出现在不同主机，已停止自动连接")
                 return true
             }
-            val token = binding.token ?: return true
+            val token = binding.token.orEmpty()
             val outcome = if (target.manual) {
                 connectManualInternal(binding.name, route.manualOrigin, token, route.key(), true, attempt, epoch,
                     expectedBinding = binding, saved = true)
@@ -1865,7 +1865,7 @@ class ConnectionController(
                 if (row.conflict) "节点身份异常" else null,
             )
         }
-        if (binding.needsReentry || binding.token.isNullOrBlank()) {
+        if (!binding.isUsableCredential) {
             return@withContext ConnectOutcome.NeedKey("API Key 需要重新输入")
         }
         if (!binding.hasTrustedIdentityFor(row.host)) {
@@ -2000,15 +2000,13 @@ class ConnectionController(
             } catch (e: HarnessError) {
                 if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
                 if (e.isNodeAuthRejected) {
-                    if (key.isEmpty()) {
-                        return ConnectOutcome.NeedKey("该节点已启用密钥，请输入 API Key")
-                    }
-                    if (autoReuseSavedKey && bindingAtStart != null && bindingAtStart.token == key) {
+                    val savedToken = bindingAtStart?.token.orEmpty()
+                    if (autoReuseSavedKey && bindingAtStart != null && savedToken == key) {
                         // Saved credential explicitly rejected: stop auto-retries via
                         // needsReentry while keeping encrypted record, device and routes.
                         val marked = store.markLanBindingInvalid(
                             bindingAtStart.harnessId,
-                            expectedToken = key,
+                            expectedToken = bindingAtStart.token,
                             expectedVersion = bindingAtStart.credentialVersion,
                         )
                         refreshBindings()
@@ -2017,14 +2015,24 @@ class ConnectionController(
                                 harnessId = bindingAtStart.harnessId,
                                 name = bindingAtStart.name.ifBlank { target.name },
                                 host = host, port = port,
-                                message = "节点拒绝了当前 API Key（401），请重新输入；已保留设备与路由",
+                                message = if (key.isEmpty()) {
+                                    "该节点已启用密钥，请输入 API Key"
+                                } else {
+                                    "节点拒绝了当前 API Key（401），请重新输入；已保留设备与路由"
+                                },
                                 isChange = false,
                                 hasSavedBinding = store.lanBinding(bindingAtStart.harnessId) != null,
                                 certificatePem = certToPin,
                                 scheme = scheme,
                             )
                         }
-                        return ConnectOutcome.NeedKey("节点拒绝了当前 API Key（401），请重新输入")
+                        return ConnectOutcome.NeedKey(
+                            if (key.isEmpty()) "该节点已启用密钥，请输入 API Key"
+                            else "节点拒绝了当前 API Key（401），请重新输入",
+                        )
+                    }
+                    if (key.isEmpty()) {
+                        return ConnectOutcome.NeedKey("该节点已启用密钥，请输入 API Key")
                     }
                     // First input, temporary connection or key change: reject only this
                     // input; the saved binding stays untouched.

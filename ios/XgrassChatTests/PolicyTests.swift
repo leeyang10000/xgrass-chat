@@ -63,10 +63,16 @@ final class PolicyTests: XCTestCase {
         XCTAssertFalse(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-B", trustedThisSession: false))
         XCTAssertTrue(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-B", trustedThisSession: true))
         binding.needsReentry = true
+        XCTAssertFalse(binding.isUsableCredential)
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))
         XCTAssertFalse(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-A", trustedThisSession: true))
         binding.needsReentry = false
         binding.token = nil
+        XCTAssertTrue(binding.isUsableCredential)
+        XCTAssertTrue(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))
+        XCTAssertTrue(binding.shouldReuseKey(on: "192.168.1.20", certPEM: "PEM-A", trustedThisSession: false))
+        binding.needsReentry = true
+        XCTAssertFalse(binding.isUsableCredential)
         XCTAssertFalse(binding.canReuseKeyOn(host: "192.168.1.20", certPEM: "PEM-A"))
     }
 

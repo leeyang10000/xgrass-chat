@@ -32,7 +32,8 @@ struct LanBinding: Codable, Equatable {
 
     var origin: String { "\(scheme)://\(host):\(port)" }
     var effectiveCertHost: String { (certHost?.isEmpty == false ? certHost : host) ?? host }
-    var isUsableCredential: Bool { !(token ?? "").isEmpty && !needsReentry }
+    /// Automatic reuse is allowed until 401 sets `needsReentry`. Empty token means remembered open LAN.
+    var isUsableCredential: Bool { !needsReentry }
 
     /// Saved origin first, then extra routes (LAN port changes on harness restart).
     var reconnectOrigins: [String] {

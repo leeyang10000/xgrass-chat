@@ -439,7 +439,8 @@ final class ConnectionController: ObservableObject {
     /// Prefer the saved LAN origin (and extra routes) so reconnect does not wait on Bonjour.
     private func reconnectLanBinding(_ binding: LanBinding, generation: UInt64) async -> Bool {
         guard generation == restoreGeneration else { return false }
-        guard binding.isUsableCredential, let token = binding.token else { return false }
+        guard binding.isUsableCredential else { return false }
+        let token = binding.token ?? ""
         let label = binding.name.isEmpty ? "局域网节点" : binding.name
         connectingText = "正在连接 \(label)"
         for origin in binding.reconnectOrigins {
@@ -496,6 +497,13 @@ final class ConnectionController: ObservableObject {
             rememberLastDevice(meta.harnessId, source: "lan")
             lastError = nil
             return true
+        } catch let error as XgrassError where error.status == 401 {
+            if var current = store.lanBinding(binding.harnessId), current.token == token || (token.isEmpty && (current.token ?? "").isEmpty) {
+                current.needsReentry = true
+                current.credentialVersion += 1
+                store.saveLanBinding(current)
+            }
+            return false
         } catch {
             return false
         }
@@ -913,12 +921,9 @@ final class ConnectionController: ObservableObject {
                 } catch let error as XgrassError where error.status == 401 {
                     var invalid = binding
                     invalid.needsReentry = true
-                    invalid.token = nil
                     invalid.credentialVersion += 1
                     store.saveLanBinding(invalid)
-                    lanPrompt = LanKeyPrompt(candidate: candidate, certPEM: info.pem, systemTrusted: info.systemTrusted, existing: true,
-                                             error: "节点拒绝已保存的 Key（401），请重新输入")
-                    return
+                    // Stale saved key: still probe 免密 in case the node no longer requires one.
                 }
             }
             connectingText = "正在连接局域网节点…"
@@ -934,6 +939,10 @@ final class ConnectionController: ObservableObject {
                 openBinding.scheme = "https"
                 openBinding.certPEM = info.pem
                 openBinding.certHost = candidate.host
+                if openBinding.token != nil || openBinding.needsReentry {
+                    openBinding.credentialVersion += 1
+                }
+                openBinding.token = nil
                 openBinding.needsReentry = false
                 store.saveLanBinding(openBinding)
                 nodeManager.switchTo(harnessId: meta.harnessId, label: openBinding.name, origin: candidate.origin,
@@ -942,9 +951,11 @@ final class ConnectionController: ObservableObject {
                 rememberLastDevice(meta.harnessId, source: "lan")
                 return
             } catch let error as XgrassError where error.status == 401 {
+                let existing = store.lanBinding(candidate.harnessId)?.needsReentry == true
+                    || !(binding?.token ?? "").isEmpty
                 lanPrompt = LanKeyPrompt(candidate: candidate, certPEM: info.pem, systemTrusted: info.systemTrusted,
-                                         existing: binding?.needsReentry == true,
-                                         error: binding?.needsReentry == true ? "需要重新输入 API Key" : nil)
+                                         existing: existing,
+                                         error: existing ? "该节点已启用密钥，请输入 API Key" : nil)
             }
         } catch let error as XgrassError {
             if error.code == "certificate_cancelled" { return }
@@ -984,7 +995,7 @@ final class ConnectionController: ObservableObject {
             binding.scheme = "https"
             binding.certPEM = certPEM
             binding.certHost = candidate.host
-            binding.token = key
+            binding.token = key.isEmpty ? nil : key
             binding.needsReentry = false
             binding.credentialVersion += 1
             if !binding.routes.contains(where: { $0.host == candidate.host && $0.port == candidate.port }) {
@@ -1001,12 +1012,13 @@ final class ConnectionController: ObservableObject {
             if error.status == 401 {
                 if var binding = store.lanBinding(candidate.harnessId) {
                     binding.needsReentry = true
-                    binding.token = nil
                     store.saveLanBinding(binding)
                 }
                 if var prompt = lanPrompt {
                     prompt.busy = false
-                    prompt.error = "节点拒绝该 API Key（401）"
+                    prompt.error = key.isEmpty
+                        ? "该节点已启用密钥，请输入 API Key"
+                        : "节点拒绝该 API Key（401）"
                     lanPrompt = prompt
                 }
             } else {
@@ -1080,16 +1092,13 @@ final class ConnectionController: ObservableObject {
         if status != 401 { return }
         if session.source == "lan", var binding = store.lanBinding(session.harnessId) {
             binding.needsReentry = true
-            binding.token = nil
             binding.credentialVersion += 1
             store.saveLanBinding(binding)
             nodeManager.disconnect()
             if let candidate = lanCandidates.first(where: { $0.harnessId == binding.harnessId && $0.host == binding.host && $0.port == binding.port }) {
-                lanPrompt = LanKeyPrompt(candidate: candidate, certPEM: binding.certPEM ?? "", existing: true,
-                                         error: "节点拒绝已保存的 Key（401），请重新输入")
+                Task { await selectLanCandidate(candidate) }
             } else {
                 notice = "节点拒绝已保存的 API Key（401），请重新选择设备并输入 Key"
-                nodeManager.disconnect()
             }
             return
         }

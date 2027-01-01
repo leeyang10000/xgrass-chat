@@ -281,6 +281,29 @@ class ConnectionStoreTest {
     }
 
     @Test
+    fun emptyKeyAfterReentryClearsStaleTokenAndOpenLanIsUsable() {
+        val after401 = LanBinding(
+            "h_1", "书房电脑", "192.168.1.8", 3443,
+            certPem = "PEM", token = "xg_stale", needsReentry = true, credentialVersion = 2,
+        )
+        assertFalse(after401.isUsableCredential)
+        val open = after401.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3443,
+            verifiedCertPem = "PEM", displayName = "书房电脑", newToken = "",
+        )
+        assertNull(open.token)
+        assertFalse(open.needsReentry)
+        assertTrue(open.isUsableCredential)
+        assertEquals(3L, open.credentialVersion)
+        val kept = after401.withVerifiedRoute(
+            scheme = "https", host = "192.168.1.8", port = 3444,
+            verifiedCertPem = "PEM", displayName = "书房电脑",
+        )
+        assertEquals("xg_stale", kept.token)
+        assertEquals(3444, kept.port)
+    }
+
+    @Test
     fun sameHostAndSameCertReusesSavedKeyAcrossPortChange() {
         val binding = LanBinding(
             "h_1", "书房电脑", "192.168.1.8", 3443,

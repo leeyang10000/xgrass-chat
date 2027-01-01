@@ -775,7 +775,7 @@ private struct OtherConnectionsView: View {
             if current { return ("已连接", c.green) }
             if conflict { return ("身份冲突（同一软件号出现在其他主机）", c.danger) }
             if binding?.needsReentry == true { return ("需重新输入 API Key", c.amber) }
-            if binding?.token != nil { return ("已记住 · 可连接", c.muted) }
+            if binding != nil { return ("已记住 · 可连接", c.muted) }
             return ("连接", c.blue)
         }()
         return HStack {
