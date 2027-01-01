@@ -1,7 +1,7 @@
 {
   "id": "share",
   "name": "Share",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Node-local shared notepad and file drop. Every client connected to this node sees the same pad and files.",
   "i18n": {
     "zh": {
