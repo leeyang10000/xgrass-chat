@@ -58,6 +58,11 @@ test("packaging config and build scripts contain no FRP download/distribution ch
   assert.ok(!/frpc|frps|fetch-frp/i.test(prepare), "prepare-sidecar must not fetch/package legacy FRP");
   const dockerfile = read("deploy/docker/Dockerfile.harness");
   assert.ok(!/frpc|frps|fetch-frp/i.test(dockerfile), "harness image must not download/copy FRP");
+  assert.match(
+    dockerfile,
+    /libatomic1/,
+    "harness image must ship libatomic for the managed nodejs.org binary",
+  );
   const sidecar = read("src-tauri/src/sidecar.rs");
   assert.ok(!/resolve_frpc_binary|XGRASS_FRPC_PATH/.test(sidecar), "desktop must not inject legacy FRP path");
   assert.equal(existsSync(join(root, "scripts/fetch-frp.mjs")), false);

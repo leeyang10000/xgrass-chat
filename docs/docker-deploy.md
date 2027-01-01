@@ -96,7 +96,7 @@ PowerShell：`.\scripts\docker-build.ps1 server web admin`。可选 `XGRASS_WSL_
 - 公网 Server 的 512 MB 内存与 3 Mbps 总出口、跨 NAT 直连成功率、以及 30 分钟并发聊天资源验收尚未在本工作区实测（当前实现机无 Docker daemon）。上线前应在目标节点用 `XGRASS_BROWSER_STATS=1` 记录匿名汇总（帧数、字节、ACK/超时、RTC offer/presented，不含画面、输入、SDP、IP 或凭证），并对比 JPEG 基线。未完成真实跨网测试时不要宣称公网直连已可用。回滚：先把 `XGRASS_BROWSER_WEBRTC` 设为 `off` 重建 Harness，保留 `/data`；旧镜像不宣告 `webrtc-v1` 时新 UI 仍走 JPEG。
 - Browser `0.2.2` 节点验收（本改动不自动部署）：升级 Harness 后核对 `/data/apps/browser/app/app.json` 的 `version` 为 `0.2.2`，且同目录 `data/` 未被替换。随后分别用 JPEG（`XGRASS_BROWSER_WEBRTC=off`）和 WebRTC（`auto` 且 `auth_ok` 含 `webrtc-v1`）验证：同页链接刷新画面且订阅序号不变；`target=_blank` / `rel=noopener` / `window.open` 只登记一次子页、父页 URL 不变、关闭子页回到来源；正常缩放、切画质、切页、输入中文不反复弹出 `STALE_SUBSCRIPTION` 红条。未完成项单列，不得宣称已上线。
 - 应用清单 `ui.type=url` 的服务型界面可声明 `services[].port` 与 `ui.entry` 的 `http://127.0.0.1:<port>` 对应端口；经 Harness 应用代理访问时会跳到受控的 `/apps/.../service/...` 子树，未声明端口、服务退出或缺少解释器会返回具体原因。远程桌面右侧面板由原生桌面代理为每个实例建立独立的 `127.0.0.1` 临时端口与不可猜测会话路径，保存会话 Cookie，并转发 HTTP/SSE/WebSocket；静态应用继续使用现有 `/apps/.../ui/...`，服务型应用的根路径请求只映射到该实例授权的服务子树，不会落到 Harness 管理 API。
-- 应用服务只使用镜像自带的标准 Node/Python 运行时，不会自动安装第三方项目依赖或执行未声明命令。自定义应用需声明 Linux 平台支持及运行依赖。
+- 应用服务只使用镜像自带的标准 Node/Python 运行时，不会自动安装第三方项目依赖或执行未声明命令。自定义应用需声明 Linux 平台支持及运行依赖。运行层包含 `libatomic1`，因为数据卷里从 nodejs.org 安装的托管 Node LTS 依赖 `libatomic.so.1`，Debian slim 默认不带。
 - 单实例关闭协议新增可选的非凭证 `session_id`：新节点在 `/apps/__launch/exchange` 返回它，`POST /api/apps/close` 接受 `{key, session_id}` 只撤销对应会话及其流；旧客户端只传 `{key}` 仍保留原有整应用撤销语义。桌面端在旧节点不返回 ID 时先释放本地代理实例，并只在同应用最后一个实例关闭且无待开请求时发送旧式关闭。
 
 ## 7. 排查
