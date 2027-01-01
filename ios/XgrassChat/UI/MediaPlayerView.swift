@@ -46,6 +46,7 @@ struct MediaPlayerView: View {
     @State private var scrubbing = false
     @State private var showControls = true
     @State private var locked = false
+    @State private var showUnlock = false
     @State private var fullscreen = false
     @State private var restoreLandscape = false
     @State private var speed: Float = 1
@@ -87,7 +88,6 @@ struct MediaPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let landscape = geo.size.width > geo.size.height
             ZStack {
                 c.bg
                 if let player, !isAudio {
@@ -141,9 +141,10 @@ struct MediaPlayerView: View {
                         .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 if chromeVisible {
-                    chrome(landscape: landscape, safeBottom: geo.safeAreaInsets.bottom)
-                } else if !isAudio {
-                    revealChip
+                    chrome(safeBottom: geo.safeAreaInsets.bottom)
+                }
+                if !isAudio {
+                    lockChip(safeTrailing: geo.safeAreaInsets.trailing)
                 }
             }
             .statusBarHidden(fullscreen && !isAudio)
@@ -159,6 +160,11 @@ struct MediaPlayerView: View {
             guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             if playing && !locked && !danmakuSearchOpen { showControls = false }
+        }
+        .task(id: "\(showUnlock)-\(locked)") {
+            guard locked, showUnlock else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if locked { showUnlock = false }
         }
         .task(id: hud ?? "") {
             guard let hud, hud != "2.0x" else { return }
@@ -225,27 +231,34 @@ struct MediaPlayerView: View {
     }
 
     private var chromeVisible: Bool {
-        isAudio || showControls || !playing || locked
+        isAudio || (!locked && (showControls || !playing))
     }
 
-    private var revealChip: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                Button {
-                    if locked { locked = false } else { showControls = true }
-                } label: {
-                    Image(systemName: locked ? "lock.fill" : "slider.horizontal.3")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(c.text)
-                        .frame(width: 44, height: 44)
-                        .background(c.surface.opacity(0.72), in: Circle())
+    @ViewBuilder
+    private func lockChip(safeTrailing: CGFloat) -> some View {
+        let unlocking = locked
+        if (locked && showUnlock) || (!locked && chromeVisible) {
+            Button {
+                if unlocking {
+                    locked = false
+                    showUnlock = false
+                    showControls = true
+                } else {
+                    locked = true
+                    showUnlock = false
+                    showControls = false
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(locked ? (en ? "Unlock" : "解锁") : (en ? "Show controls" : "显示控件"))
-                .padding(12)
+            } label: {
+                Image(systemName: unlocking ? "lock.open.fill" : "lock.fill")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.black.opacity(0.45), in: Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(unlocking ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定"))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            .padding(.trailing, max(12, safeTrailing))
         }
     }
 
@@ -412,10 +425,10 @@ struct MediaPlayerView: View {
     }
 
     @ViewBuilder
-    private func chrome(landscape: Bool, safeBottom: CGFloat) -> some View {
+    private func chrome(safeBottom: CGFloat) -> some View {
         VStack(spacing: 0) {
             if !locked {
-                topBar(showTitle: !isAudio, showLock: !isAudio && (landscape || fullscreen))
+                topBar(showTitle: !isAudio)
             }
             Spacer(minLength: 0)
             if !isAudio { videoDock(safeBottom: safeBottom) }
@@ -423,7 +436,7 @@ struct MediaPlayerView: View {
         .allowsHitTesting(true)
     }
 
-    private func topBar(showTitle: Bool, showLock: Bool = false) -> some View {
+    private func topBar(showTitle: Bool) -> some View {
         HStack(spacing: 4) {
             XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回") {
                 if fullscreen {
@@ -437,15 +450,6 @@ struct MediaPlayerView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if showLock {
-                XIconButton(
-                    systemName: locked ? "lock.fill" : "lock.open",
-                    label: locked ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定")
-                ) {
-                    locked.toggle()
-                    showControls = true
-                }
-            }
             if let shareURL {
                 ShareLink(item: shareURL) {
                     Image(systemName: "square.and.arrow.up")
@@ -516,14 +520,6 @@ struct MediaPlayerView: View {
                         .foregroundStyle(Color.white)
                     Spacer(minLength: 8)
                     speedMenu(light: true)
-                    XIconButton(
-                        systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏"),
-                        size: 40,
-                        tint: .white
-                    ) {
-                        toggleFullscreen()
-                    }
                     if sourcePath != nil || !captionTracks.isEmpty || !danmakuTracks.isEmpty {
                         Button {
                             guard !danmakuTracks.isEmpty else { return }
@@ -553,6 +549,14 @@ struct MediaPlayerView: View {
                             .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
                         }
                         cueMenu(lyrics: false, light: true)
+                    }
+                    XIconButton(
+                        systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏"),
+                        size: 40,
+                        tint: .white
+                    ) {
+                        toggleFullscreen()
                     }
                 }
             }
@@ -617,7 +621,10 @@ struct MediaPlayerView: View {
 
     private func videoGestures(size: CGSize) -> some Gesture {
         let tap = TapGesture().onEnded {
-            if locked { return }
+            if locked {
+                showUnlock.toggle()
+                return
+            }
             togglePlay()
         }
         let doubleTap = TapGesture(count: 2).onEnded {

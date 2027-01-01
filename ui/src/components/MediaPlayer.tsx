@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import DPlayer from "dplayer";
 import Hls from "hls.js";
-import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Lock, LockOpen, Play, X } from "lucide-react";
 import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
 import { formatMediaClock, PLAYBACK_RATES } from "../lib/mediaClock";
@@ -57,9 +57,13 @@ export function MediaPlayer({
   const gateRef = useRef<PlayerClickGate | null>(null);
   const fullscreenRef = useRef<OwnedFullscreen | null>(null);
   const [paused, setPaused] = useState(true);
+  const [locked, setLocked] = useState(false);
+  const [showUnlock, setShowUnlock] = useState(false);
   const [nativeFs, setNativeFs] = useState(false);
   const [current, setCurrent] = useState(0);
   const playlistDurationRef = useRef(0);
+  const lockedRef = useRef(false);
+  lockedRef.current = locked;
   const [cueOpen, setCueOpen] = useState(false);
   const [cueDock, setCueDock] = useState<HTMLElement | null>(null);
   const cues = useMediaCues(path);
@@ -145,10 +149,12 @@ export function MediaPlayer({
     speedText.className = "media-player-speed-label";
     speedBtn.append(speedText);
     const volume = host.querySelector(".dplayer-volume");
+    const full = host.querySelector(".dplayer-full");
     if (iconsRight) {
       iconsRight.insertBefore(speedBtn, iconsRight.firstChild);
       if (volume) iconsRight.insertBefore(volume, speedBtn.nextSibling);
       iconsRight.append(dock);
+      if (full) iconsRight.append(full);
       setCueDock(dock);
     }
     playlistDurationRef.current = 0;
@@ -269,12 +275,23 @@ export function MediaPlayer({
 
     const wrap = host.querySelector(".dplayer-video-wrap");
     const onWrapClick = (event: Event) => {
+      if (lockedRef.current) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        setShowUnlock(true);
+        return;
+      }
       if (!gate) return;
       event.stopImmediatePropagation();
       event.preventDefault();
       gate.handleClick(event instanceof MouseEvent ? event.detail : 1);
     };
     const onWrapDblClick = (event: Event) => {
+      if (lockedRef.current) {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        return;
+      }
       if (!gate) return;
       event.stopImmediatePropagation();
       event.preventDefault();
@@ -342,6 +359,17 @@ export function MediaPlayer({
     };
   }, [locale, onSrcError, path, src, t]);
 
+  useEffect(() => {
+    if (!locked || !showUnlock) return;
+    const timer = window.setTimeout(() => setShowUnlock(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [locked, showUnlock]);
+
+  useEffect(() => {
+    setLocked(false);
+    setShowUnlock(false);
+  }, [path, src]);
+
   const onBezelClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const gate = gateRef.current;
     if (gate) {
@@ -361,7 +389,7 @@ export function MediaPlayer({
   return (
     <div
       ref={rootRef}
-      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${cueOpen ? " is-cue-menu-open" : ""}`}
+      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${cueOpen ? " is-cue-menu-open" : ""}${locked ? " is-locked" : ""}`}
       data-kind="video"
     >
       <div className="media-player-top">
@@ -406,7 +434,7 @@ export function MediaPlayer({
           </button>
         ) : null}
       </div>
-      {paused ? (
+      {paused && !locked ? (
         <button
           type="button"
           className="media-player-bezel"
@@ -415,6 +443,29 @@ export function MediaPlayer({
           onDoubleClick={onBezelDblClick}
         >
           <Play size={22} fill="currentColor" aria-hidden="true" />
+        </button>
+      ) : null}
+      {!locked || showUnlock ? (
+        <button
+          type="button"
+          className={`media-player-lock${locked ? " is-unlock" : ""}`}
+          aria-label={locked ? t("player.unlock") : t("player.lock")}
+          title={locked ? t("player.unlock") : t("player.lock")}
+          onClick={() => {
+            if (locked) {
+              setLocked(false);
+              setShowUnlock(false);
+              return;
+            }
+            setLocked(true);
+            setShowUnlock(false);
+          }}
+        >
+          {locked ? (
+            <LockOpen size={16} strokeWidth={1.9} aria-hidden="true" />
+          ) : (
+            <Lock size={16} strokeWidth={1.9} aria-hidden="true" />
+          )}
         </button>
       ) : null}
       {caption ? (

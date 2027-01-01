@@ -2,7 +2,6 @@ package com.xgrass.chat.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.provider.Settings
 import androidx.compose.foundation.background
@@ -38,7 +37,6 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -65,7 +63,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -130,6 +127,7 @@ internal fun MediaPreview(
     var buffering by remember(prepared) { mutableStateOf(true) }
     var showControls by remember(prepared) { mutableStateOf(true) }
     var locked by remember(prepared) { mutableStateOf(false) }
+    var showUnlock by remember(prepared) { mutableStateOf(false) }
     var speed by remember(prepared) { mutableFloatStateOf(1f) }
     var volume by remember(prepared) { mutableFloatStateOf(1f) }
     var speedMenu by remember { mutableStateOf(false) }
@@ -147,7 +145,6 @@ internal fun MediaPreview(
     val danmakuTracks = remember(tracks) { MediaCues.danmakuTracks(tracks) }
     val scope = rememberCoroutineScope()
     val en = LocalAppLocale.current == "en"
-    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val reduceMotion = remember(context) {
         Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
     }
@@ -337,7 +334,7 @@ internal fun MediaPreview(
         activeTrackColor = c.blue,
         inactiveTrackColor = c.text.copy(alpha = 0.28f),
     )
-    val chromeVisible = !isVideo || showControls || !playing || locked
+    val chromeVisible = !isVideo || (!locked && (showControls || !playing))
 
     Box(Modifier.fillMaxSize().background(c.bg)) {
         if (isVideo) {
@@ -381,11 +378,13 @@ internal fun MediaPreview(
             Box(
                 Modifier.fillMaxSize()
                     .pointerInput(locked, speed, fullscreen) {
-                        if (locked) return@pointerInput
                         detectTapGestures(
-                            onTap = { togglePlay() },
-                            onDoubleTap = { toggleFullscreen() },
+                            onTap = {
+                                if (locked) showUnlock = !showUnlock else togglePlay()
+                            },
+                            onDoubleTap = { if (!locked) toggleFullscreen() },
                             onPress = {
+                                if (locked) return@detectTapGestures
                                 var boosted = false
                                 coroutineScope {
                                     val booster = launch {
@@ -553,23 +552,14 @@ internal fun MediaPreview(
         }
 
         if (isVideo && chromeVisible) {
-            if (!locked) {
-                MediaTopBar(
-                    title = prepared.displayName,
-                    en = en,
-                    onBack = { if (fullscreen) setFullscreen(false) else onBack() },
-                    onShare = onShare,
-                    showLock = landscape || fullscreen,
-                    locked = locked,
-                    onLock = {
-                        locked = !locked
-                        showControls = true
-                    },
-                    modifier = Modifier.align(Alignment.TopStart),
-                )
-            }
-            if (!locked) {
-                VideoDock(
+            MediaTopBar(
+                title = prepared.displayName,
+                en = en,
+                onBack = { if (fullscreen) setFullscreen(false) else onBack() },
+                onShare = onShare,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
+            VideoDock(
                     position = position,
                     duration = duration,
                     playing = playing,
@@ -608,26 +598,42 @@ internal fun MediaPreview(
                     errorText = errorText,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
-            }
         }
 
-        if (isVideo && !chromeVisible) {
+        if (isVideo && (chromeVisible || (locked && showUnlock))) {
             IconButton(
-                onClick = { if (locked) locked = false else showControls = true },
+                onClick = {
+                    if (locked) {
+                        locked = false
+                        showUnlock = false
+                        showControls = true
+                    } else {
+                        locked = true
+                        showUnlock = false
+                        showControls = false
+                    }
+                },
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
+                    .align(Alignment.CenterEnd)
                     .safeDrawingPadding()
-                    .padding(12.dp)
-                    .background(c.surface.copy(alpha = 0.72f), CircleShape),
+                    .padding(end = 12.dp)
+                    .size(44.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
             ) {
                 Icon(
-                    if (locked) Icons.Outlined.Lock else Icons.Outlined.Tune,
-                    if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Show controls" else "显示控件"),
-                    tint = c.text,
+                    if (locked) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+                    if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
+                    tint = Color.White,
                 )
             }
         }
         DanmakuSearchDialog(state = danmakuSearch, en = en)
+    }
+
+    LaunchedEffect(locked, showUnlock) {
+        if (!locked || !showUnlock) return@LaunchedEffect
+        delay(3000)
+        if (locked) showUnlock = false
     }
 
     LaunchedEffect(hud) {
@@ -644,9 +650,6 @@ private fun MediaTopBar(
     onBack: () -> Unit,
     onShare: () -> Unit,
     modifier: Modifier = Modifier,
-    showLock: Boolean = false,
-    locked: Boolean = false,
-    onLock: (() -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     Row(
@@ -673,15 +676,6 @@ private fun MediaTopBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (showLock && onLock != null) {
-            IconButton(onClick = onLock, modifier = Modifier.size(48.dp)) {
-                Icon(
-                    if (locked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                    if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
-                    tint = c.text,
-                )
-            }
-        }
         IconButton(onClick = onShare, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = c.text)
         }
@@ -917,14 +911,6 @@ private fun VideoDock(
             )
             Spacer(Modifier.weight(1f))
             SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed, overlay = true)
-            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-            IconButton(onClick = onFullscreen, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                    label,
-                    tint = onVideo,
-                )
-            }
             if (canSearch || tracks.isNotEmpty() || hasDanmaku) {
                 IconButton(
                     onClick = { onDanmaku(!danmakuOn) },
@@ -958,6 +944,14 @@ private fun VideoDock(
                     }
                 }
                 CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en, overlay = true)
+            }
+            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                    label,
+                    tint = onVideo,
+                )
             }
         }
         if (errorText != null) {

@@ -5888,6 +5888,54 @@ button.action-time:hover {
   display: inline-flex;
 }
 
+.media-player-lock {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.45);
+  color: rgb(255 255 255);
+  cursor: pointer;
+  transform: translateY(-50%);
+  transition: opacity 150ms ease;
+}
+
+.media-player-lock:hover {
+  background: rgb(0 0 0 / 0.6);
+}
+
+.media-player-lock:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.media-player:has(.dplayer-hide-controller) .media-player-lock:not(.is-unlock) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.media-player.is-locked .media-player-top,
+.media-player.is-locked .dplayer-controller,
+.media-player.is-locked .dplayer-controller-mask {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .media-player-lock {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 .media-player-bezel svg {
   flex: none;
   box-sizing: content-box;
