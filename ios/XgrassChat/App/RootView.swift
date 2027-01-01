@@ -62,6 +62,7 @@ struct RootView: View {
             }
             overlays
         }
+        .background(WindowKeyboardDismissTap())
         .environment(\.xColors, colors)
         .environment(\.xFontScale, fontScale)
         .environment(\.xChatFontScale, CGFloat(appearance.state.chatFontSize) / UiMetrics.chatTextSize)

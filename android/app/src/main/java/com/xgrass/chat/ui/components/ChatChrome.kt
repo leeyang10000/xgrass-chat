@@ -87,6 +87,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -249,6 +250,7 @@ fun ChatDrawer(
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val taskScope = rememberCoroutineScope()
     var progress by remember { mutableFloatStateOf(if (open) 1f else 0f) }
     val drawerSpring = spring<Float>(dampingRatio = 0.9f, stiffness = 340f)
@@ -366,6 +368,9 @@ fun ChatDrawer(
             if (open && !draggingDrawer) {
                 focusManager.clearFocus(force = true)
                 focus.requestFocus()
+            } else if (!open) {
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
             }
         }
         Box(
@@ -396,6 +401,18 @@ fun ChatDrawer(
         Column(
                 Modifier.width(width).fillMaxHeight().graphicsLayer { translationX = (progress - 1f) * size.width }
                     .padding(start = left).statusBarsPadding().navigationBarsPadding()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Final)
+                                val released = event.changes.firstOrNull { it.changedToUpIgnoreConsumed() } ?: continue
+                                if (!released.isConsumed) {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                }
+                            }
+                        }
+                    }
                     .focusRequester(focus).focusable().semantics { paneTitle = if (en) "Navigation drawer" else "导航抽屉" },
             ) {
                 val scale = LocalXFontScale.current

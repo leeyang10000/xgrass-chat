@@ -844,6 +844,7 @@ final class KeyboardDismissInstaller: UIView, UIGestureRecognizerDelegate {
         var view: UIView? = touch.view
         while let current = view {
             if current is UITextField || current is UITextView { return false }
+            if current.isFirstResponder { return false }
             view = current.superview
         }
         return true

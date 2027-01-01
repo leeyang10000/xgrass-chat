@@ -3044,6 +3044,7 @@ export default function App() {
 
   const previewTabsOpen =
     transport.isTauri && previewMode === "tab" && previewPane.tabs.length > 0;
+  const hasPaneTabs = appPlatform.open.length > 0 || previewTabsOpen;
   const chromeActions = (
     <>
       <button
@@ -3075,27 +3076,6 @@ export default function App() {
           <LayoutGrid size={15} strokeWidth={1.5} aria-hidden="true" />
         </button>
       ) : null}
-      {capabilities.apps && capabilities.remoteApps !== false ? (
-        <button
-          type="button"
-          className="settings-trigger"
-          aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
-          title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
-          aria-pressed={
-            appPlatform.open.length > 0 || previewTabsOpen
-              ? appPaneVisible
-              : undefined
-          }
-          disabled={appPlatform.open.length === 0 && !previewTabsOpen}
-          onClick={() => setAppPaneVisible((value) => !value)}
-        >
-          {appPaneVisible ? (
-            <PanelRightClose size={15} strokeWidth={1.5} aria-hidden="true" />
-          ) : (
-            <PanelRight size={15} strokeWidth={1.5} aria-hidden="true" />
-          )}
-        </button>
-      ) : null}
       <button
         type="button"
         className="settings-trigger"
@@ -3109,6 +3089,22 @@ export default function App() {
       </button>
     </>
   );
+  const paneToggle = hasPaneTabs ? (
+    <button
+      type="button"
+      className="settings-trigger"
+      aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+      title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
+      aria-pressed={appPaneVisible}
+      onClick={() => setAppPaneVisible((value) => !value)}
+    >
+      {appPaneVisible ? (
+        <PanelRightClose size={15} strokeWidth={1.5} aria-hidden="true" />
+      ) : (
+        <PanelRight size={15} strokeWidth={1.5} aria-hidden="true" />
+      )}
+    </button>
+  ) : null;
 
   return (
     <TranscriptPreferencesProvider
@@ -3147,6 +3143,7 @@ export default function App() {
         <div className="topbar-drag" {...dragRegion} />
         <div className="topbar-actions">
           {taskSidebarOpen ? null : chromeActions}
+          {paneToggle}
           {transport.isTauri ? <WindowControls /> : null}
         </div>
       </header>
