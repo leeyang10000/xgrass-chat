@@ -29,7 +29,7 @@
    reachable. Compact Markdown code banners stay in flow below this header. */
 .root[data-open] [data-disclosure-header] {
   position: sticky;
-  top: var(--chat-header-height, 0px);
+  top: calc(var(--chat-header-height, 0px) + var(--turn-process-sticky-offset, 0px));
   z-index: 1;
   background: var(--dsw-alias-bg-base);
 }

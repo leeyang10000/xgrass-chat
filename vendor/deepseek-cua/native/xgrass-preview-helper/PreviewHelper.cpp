@@ -35,6 +35,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <io.h>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -154,6 +156,18 @@ static void read_commands() {
     g_running = false;
 }
 
+static HWND resolve_hwnd(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return nullptr;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    return root && IsWindow(root) ? root : hwnd;
+}
+
+static SizeInt32 clamp_size(SizeInt32 size) {
+    size.Width = std::max(1, std::min(size.Width, 8192));
+    size.Height = std::max(1, std::min(size.Height, 8192));
+    return size;
+}
+
 static capture::GraphicsCaptureItem create_item(HWND hwnd) {
     auto factory = winrt::get_activation_factory<capture::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     capture::GraphicsCaptureItem item{nullptr};
@@ -220,11 +234,12 @@ static ComPtr<ID3DBlob> compile_shader(const char* source, const char* entry, co
 
 int main(int argc, char** argv) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    _setmode(_fileno(stdout), _O_BINARY);
     if (argc < 2) {
         send_json("{\"event\":\"error\",\"message\":\"missing window handle\"}");
         return 2;
     }
-    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::strtoull(argv[1], nullptr, 10)));
+    HWND hwnd = resolve_hwnd(reinterpret_cast<HWND>(static_cast<uintptr_t>(std::strtoull(argv[1], nullptr, 10))));
     int fps = argc >= 3 ? std::max(1, std::min(15, std::atoi(argv[2]))) : 15;
     if (argc >= 4) {
         int edge = std::atoi(argv[3]);
@@ -273,30 +288,62 @@ int main(int argc, char** argv) {
     }
 
     capture::GraphicsCaptureItem item{nullptr};
-    try {
-        item = create_item(hwnd);
-    } catch (const winrt::hresult_error& error) {
-        std::string message = error.code() == E_ACCESSDENIED ? "permission-denied" : "native-error";
-        send_json(std::string("{\"event\":\"error\",\"code\":\"") + message + "\",\"message\":\"Windows Graphics Capture refused the window.\"}");
-        return 8;
-    }
-    auto closed = std::make_shared<std::atomic<bool>>(false);
-    auto revoked = item.Closed(winrt::auto_revoke, [closed](auto&&, auto&&) { *closed = true; });
-    SizeInt32 source = item.Size();
-    if (source.Width <= 0 || source.Height <= 0) {
-        send_json("{\"event\":\"error\",\"code\":\"window-not-found\",\"message\":\"The window has no capture area.\"}");
-        return 9;
-    }
     capture::Direct3D11CaptureFramePool pool(nullptr);
     capture::GraphicsCaptureSession session(nullptr);
-    try {
-        pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            winrt_device, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, source);
-        session = pool.CreateCaptureSession(item);
-        if (auto s2 = session.try_as<capture::IGraphicsCaptureSession2>()) s2.IsCursorCaptureEnabled(false);
-        if (auto s6 = session.try_as<capture::IGraphicsCaptureSession6>()) s6.IncludeSecondaryWindows(true);
-        session.StartCapture();
-    } catch (const winrt::hresult_error&) {
+    capture::GraphicsCaptureItem::Closed_revoker revoked;
+    auto live_epoch = std::make_shared<std::atomic<uint64_t>>(0);
+    auto closed_epoch = std::make_shared<std::atomic<uint64_t>>(0);
+    SizeInt32 source{1, 1};
+
+    auto close_capture = [&]() {
+        live_epoch->fetch_add(1, std::memory_order_acq_rel);
+        revoked = {};
+        try { if (session) session.Close(); } catch (...) {}
+        try { if (pool) pool.Close(); } catch (...) {}
+        session = nullptr;
+        pool = nullptr;
+        item = nullptr;
+    };
+
+    auto capture_closed = [&]() {
+        if (!session || !pool) return true;
+        uint64_t live = live_epoch->load(std::memory_order_acquire);
+        return closed_epoch->load(std::memory_order_acquire) == live;
+    };
+
+    auto open_capture = [&]() -> bool {
+        close_capture();
+        HWND live = resolve_hwnd(hwnd);
+        if (!live || !IsWindow(live) || IsIconic(live)) return false;
+        hwnd = live;
+        GetWindowThreadProcessId(hwnd, &owner_pid);
+        try {
+            item = create_item(hwnd);
+        } catch (const winrt::hresult_error&) {
+            return false;
+        }
+        auto raw = item.Size();
+        if (raw.Width <= 0 || raw.Height <= 0) return false;
+        source = clamp_size(raw);
+        const uint64_t my = live_epoch->load(std::memory_order_acquire);
+        try {
+            pool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrt_device, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, source);
+            session = pool.CreateCaptureSession(item);
+            if (auto s2 = session.try_as<capture::IGraphicsCaptureSession2>()) s2.IsCursorCaptureEnabled(false);
+            if (auto s6 = session.try_as<capture::IGraphicsCaptureSession6>()) s6.IncludeSecondaryWindows(true);
+            revoked = item.Closed(winrt::auto_revoke, [closed_epoch, my](auto&&, auto&&) {
+                closed_epoch->store(my, std::memory_order_release);
+            });
+            session.StartCapture();
+        } catch (const winrt::hresult_error&) {
+            close_capture();
+            return false;
+        }
+        return true;
+    };
+
+    if (!open_capture()) {
         send_json("{\"event\":\"error\",\"code\":\"capture-failed\",\"message\":\"Could not start window capture.\"}");
         return 10;
     }
@@ -364,42 +411,105 @@ int main(int argc, char** argv) {
     UINT64 last_identity = 0;
     DWORD last_pid = owner_pid;
     bool advised = false;
+    int reopen_failures = 0;
+    int jpeg_count = 0;
+    int no_frame_rounds = 0;
+    auto session_started = Clock::now();
 
-    while (g_running && !closed->load()) {
+    auto announce_ready = [&]() {
+        title = window_title(hwnd);
+        send_json("{\"event\":\"ready\",\"title\":\"" + json_escape(title) + "\",\"width\":" +
+            std::to_string(source.Width) + ",\"height\":" + std::to_string(source.Height) + "}");
+    };
+
+    auto mark_session_closed = [&]() {
+        closed_epoch->store(live_epoch->load(std::memory_order_acquire), std::memory_order_release);
+    };
+
+    while (g_running) {
         auto now = Clock::now();
         if (now >= next_check) {
+            HWND live = resolve_hwnd(hwnd);
             DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (!IsWindow(hwnd) || pid != owner_pid) {
-                closed->store(true);
+            if (live) GetWindowThreadProcessId(live, &pid);
+            if (!live || !IsWindow(live) || (pid != 0 && owner_pid != 0 && pid != owner_pid)) {
                 break;
             }
+            hwnd = live;
             next_check = now + std::chrono::milliseconds(250);
         }
+        if (IsIconic(hwnd)) {
+            session_started = now;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            continue;
+        }
+        if (capture_closed()) {
+            fallback_source.Reset();
+            fallback_view.Reset();
+            scaled_width = scaled_height = 0;
+            if (!open_capture()) {
+                if (++reopen_failures >= 8) {
+                    send_json("{\"event\":\"error\",\"code\":\"capture-failed\",\"message\":\"Could not start window capture.\"}");
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+            reopen_failures = 0;
+            session_started = Clock::now();
+            announce_ready();
+        }
         if (!g_visible.load()) {
+            session_started = now;
             std::this_thread::sleep_for(std::chrono::milliseconds(30));
             continue;
         }
-        capture::Direct3D11CaptureFrame frame = pool.TryGetNextFrame();
+        if (jpeg_count == 0 && now - session_started > std::chrono::seconds(4)) {
+            if (++no_frame_rounds >= 2) {
+                send_json("{\"event\":\"error\",\"code\":\"capture-failed\",\"message\":\"Window capture produced no frames.\"}");
+                break;
+            }
+            mark_session_closed();
+            session_started = now;
+            continue;
+        }
+        capture::Direct3D11CaptureFrame frame{nullptr};
+        try {
+            frame = pool.TryGetNextFrame();
+        } catch (const winrt::hresult_error&) {
+            mark_session_closed();
+            continue;
+        }
         if (!frame) {
             std::this_thread::sleep_for(std::chrono::milliseconds(6));
             continue;
         }
-        auto frame_size = frame.ContentSize();
-        if (frame_size.Width < 1 || frame_size.Height < 1) continue;
+        auto frame_size = clamp_size(frame.ContentSize());
+        if (frame.ContentSize().Width < 1 || frame.ContentSize().Height < 1) continue;
         if (frame_size.Width != source.Width || frame_size.Height != source.Height) {
             source = frame_size;
-            try { pool.Recreate(winrt_device, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, source); }
-            catch (const winrt::hresult_error&) { break; }
+            try {
+                pool.Recreate(winrt_device, dx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, source);
+            } catch (const winrt::hresult_error&) {
+                mark_session_closed();
+                continue;
+            }
+            fallback_source.Reset();
+            fallback_view.Reset();
         }
         auto now2 = Clock::now();
         if (now2 < next_frame) continue;
         next_frame = std::chrono::time_point_cast<Clock::duration>(
             Clock::time_point(interval * (now2.time_since_epoch() / interval + 1)));
 
-        auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         ComPtr<ID3D11Texture2D> input;
-        if (FAILED(access->GetInterface(IID_PPV_ARGS(&input)))) continue;
+        try {
+            auto access = frame.Surface().as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            if (FAILED(access->GetInterface(IID_PPV_ARGS(&input)))) continue;
+        } catch (const winrt::hresult_error&) {
+            mark_session_closed();
+            continue;
+        }
         ComPtr<ID3D11ShaderResourceView> frame_view;
         ID3D11ShaderResourceView* resource = nullptr;
         if (SUCCEEDED(device->CreateShaderResourceView(input.Get(), nullptr, &frame_view))) {
@@ -457,14 +567,16 @@ int main(int argc, char** argv) {
         message[7] = static_cast<uint8_t>((out_h >> 24) & 0xFF);
         std::memcpy(message.data() + 8, jpeg.data(), jpeg.size());
         write_message(2, message.data(), static_cast<uint32_t>(message.size()));
+        jpeg_count += 1;
+        reopen_failures = 0;
+        no_frame_rounds = 0;
         (void)last_identity;
         (void)last_pid;
         (void)advised;
     }
 
     g_running = false;
-    try { session.Close(); } catch (...) {}
-    try { pool.Close(); } catch (...) {}
+    close_capture();
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }

@@ -10,6 +10,7 @@ import {
   applyContextUsage,
   applyDoneUsage,
   applyLiveSnapshot,
+  applyTaskPreviewMessage,
   applyTaskReportEvent,
   applySubagent,
   applyTodo,
@@ -979,6 +980,66 @@ test("user event fills the optimistic attachment path from the server", () => {
   if (row.kind !== "user") return;
   assert.equal(row.attachments?.[0].path, "C:\\uploads\\a.mp4");
   assert.equal(row.attachments?.[0].size, 9);
+});
+
+test("task preview message keeps the optimistic user row and ignores a repeat", () => {
+  const now = 1_700_000_000_000;
+  const local: Entry = {
+    kind: "user",
+    id: "local-task",
+    text: "要求使用cua",
+    timestamp: now,
+  };
+  const painted: Entry[] = [local, newAssistant()];
+  const once = applyTaskPreviewMessage(painted, { text: "要求使用cua", now });
+  assert.equal(once, painted);
+  assert.equal(once.length, 2);
+  assert.equal(assistantAt(once, 1).live, true);
+  assert.equal(assistantAt(once, 1).stopReason, undefined);
+
+  const repeat = applyTaskPreviewMessage(once, { text: "要求使用cua", now: now + 50 });
+  assert.equal(repeat, once);
+  assert.equal(repeat.filter((entry) => entry.kind === "user").length, 1);
+
+  const aborted = applyTaskPreviewMessage(
+    [local, settleAssistant(newAssistant(), "aborted")],
+    { text: "要求使用cua", now: now + 80 },
+  );
+  assert.equal(aborted.filter((entry) => entry.kind === "user").length, 1);
+});
+
+test("task preview message appends when the last user text is different", () => {
+  const previous: Entry = {
+    kind: "user",
+    id: "history-user",
+    text: "搜一下",
+    timestamp: 1,
+  };
+  const live = appendText(newAssistant(), "bilibili results");
+  const entries: Entry[] = [previous, live];
+  const next = applyTaskPreviewMessage(entries, { text: "要求使用cua" });
+  assert.equal(next.length, 3);
+  const users = next.filter((entry) => entry.kind === "user");
+  assert.equal(users.length, 2);
+  assert.equal(users[1]?.kind, "user");
+  if (users[1]?.kind === "user") assert.equal(users[1].text, "要求使用cua");
+  assert.equal(assistantAt(next, 1).live, false);
+  assert.equal(assistantAt(next, 1).stopReason, "aborted");
+});
+
+test("task preview message still appends a later follow-up that repeats history text", () => {
+  const previous: Entry = {
+    kind: "user",
+    id: "history-user",
+    text: "要求使用cua",
+    timestamp: 1,
+  };
+  const live = appendText(newAssistant(), "already replied");
+  const next = applyTaskPreviewMessage([previous, live], {
+    text: "要求使用cua",
+    now: 60_000,
+  });
+  assert.equal(next.filter((entry) => entry.kind === "user").length, 2);
 });
 
 test("live-snapshot hydrates the live assistant and ignores idle snapshots", () => {

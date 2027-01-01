@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
+#[cfg(windows)]
+use tauri::Manager;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
@@ -22,6 +24,7 @@ use tokio::sync::Mutex;
 pub const PROTOCOL: &str = "cua-preview";
 const UPDATED_EVENT: &str = "cua-preview-updated";
 const MAX_PREVIEWS: usize = 3;
+const MAX_HELPER_RESTARTS: u32 = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_EDGE: u32 = 360;
 
@@ -126,6 +129,7 @@ struct Entry {
     helper_token: String,
     helper: Option<HelperHandle>,
     pointer: Option<PreviewPointer>,
+    restarts: u32,
 }
 
 impl Entry {
@@ -148,6 +152,7 @@ impl Entry {
 struct Inner {
     entries: HashMap<String, Entry>,
     dismissed: HashSet<String>,
+    pending_restarts: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -163,6 +168,7 @@ impl CuaPreviewManager {
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
                 dismissed: HashSet::new(),
+                pending_restarts: Vec::new(),
             })),
         }
     }
@@ -279,6 +285,7 @@ impl CuaPreviewManager {
                             helper_token: String::new(),
                             helper: None,
                             pointer: None,
+                            restarts: 0,
                         },
                     );
                     id
@@ -392,6 +399,13 @@ impl CuaPreviewManager {
             }
         };
         let token = uuid::Uuid::new_v4().simple().to_string();
+        {
+            let mut inner = self.inner.lock().await;
+            let Some(entry) = inner.entries.get_mut(id) else {
+                return;
+            };
+            entry.helper_token = token.clone();
+        }
         let mut command = Command::new(&helper_path);
         command
             .arg(&window_id)
@@ -471,6 +485,19 @@ impl CuaPreviewManager {
                                         .or_else(|| value.get("message").and_then(Value::as_str))
                                         .unwrap_or("capture_failed")
                                         .to_string();
+                                    let had_frames = {
+                                        let inner = manager.inner.lock().await;
+                                        inner
+                                            .entries
+                                            .get(&id_owned)
+                                            .is_some_and(|entry| {
+                                                entry.helper_token == token_owned
+                                                    && entry.revision > 0
+                                            })
+                                    };
+                                    if had_frames {
+                                        break;
+                                    }
                                     manager.mark_error(&id_owned, &reason).await;
                                     return;
                                 }
@@ -492,6 +519,7 @@ impl CuaPreviewManager {
                                     entry.revision = entry.revision.wrapping_add(1);
                                     entry.state = "live".into();
                                     entry.reason = None;
+                                    entry.restarts = 0;
                                 }
                             }
                             drop(inner);
@@ -501,41 +529,85 @@ impl CuaPreviewManager {
                     _ => {}
                 }
             }
-            // Helper exited: a clean exit means the target window closed or
-            // capture was released, so remove the preview. An error exit keeps
-            // the entry in error state so the holder can retry.
-            let mut removed = false;
-            let mut failed = false;
+            // Helper stdout closed. Chrome (and other GPU apps) often tear
+            // down the capture item on navigate/resize; restart while the
+            // preview is still held instead of treating that as a hard fail.
+            let mut child = None;
             {
                 let mut inner = manager.inner.lock().await;
                 if let Some(entry) = inner.entries.get_mut(&id_owned) {
                     if entry.helper_token == token_owned {
-                        let clean = entry
-                            .helper
-                            .as_mut()
-                            .and_then(|helper| helper.child.try_wait().ok().flatten())
-                            .is_some_and(|status| status.success());
-                        if clean || entry.state == "starting" {
-                            removed = true;
-                        } else {
-                            failed = true;
+                        if let Some(helper) = entry.helper.take() {
+                            child = Some(helper.child);
                         }
                     }
                 }
-                if removed {
-                    inner.entries.remove(&id_owned);
-                } else if failed {
-                    if let Some(entry) = inner.entries.get_mut(&id_owned) {
-                        entry.state = "error".into();
-                        entry.reason = Some("capture_failed".into());
-                        entry.frame = None;
+            }
+            let status = if let Some(mut child) = child {
+                match tokio::time::timeout(Duration::from_millis(1500), child.wait()).await {
+                    Ok(Ok(status)) => Some(status),
+                    _ => {
+                        let _ = child.start_kill();
+                        child.wait().await.ok()
                     }
+                }
+            } else {
+                None
+            };
+            let mut restart = false;
+            {
+                let mut inner = manager.inner.lock().await;
+                let snapshot = inner.entries.get(&id_owned).map(|entry| {
+                    (
+                        entry.helper_token == token_owned,
+                        entry.revision,
+                        entry.restarts,
+                    )
+                });
+                match snapshot {
+                    None => {}
+                    Some((false, _, _)) => return,
+                    Some((true, revision, restarts)) => {
+                        let clean = status.is_some_and(|code| code.success());
+                        if revision == 0 {
+                            if clean {
+                                inner.entries.remove(&id_owned);
+                            } else if let Some(entry) = inner.entries.get_mut(&id_owned) {
+                                entry.state = "error".into();
+                                entry.reason = Some("capture_failed".into());
+                                entry.frame = None;
+                            }
+                        } else if clean {
+                            inner.entries.remove(&id_owned);
+                        } else if restarts < MAX_HELPER_RESTARTS {
+                            if let Some(entry) = inner.entries.get_mut(&id_owned) {
+                                entry.restarts = restarts.saturating_add(1);
+                            }
+                            restart = true;
+                        } else if let Some(entry) = inner.entries.get_mut(&id_owned) {
+                            entry.state = "error".into();
+                            entry.reason = Some("capture_failed".into());
+                        }
+                    }
+                }
+            }
+            if restart {
+                let mut inner = manager.inner.lock().await;
+                if inner.entries.contains_key(&id_owned)
+                    && !inner.pending_restarts.iter().any(|pending| pending == &id_owned)
+                {
+                    inner.pending_restarts.push(id_owned.clone());
                 }
             }
             let _ = manager.app.emit(UPDATED_EVENT, &manager.views().await);
         });
         let mut inner = self.inner.lock().await;
         if let Some(entry) = inner.entries.get_mut(id) {
+            if entry.helper_token != token {
+                reader.abort();
+                drop(child);
+                return;
+            }
             if let Some(previous) = entry.helper.replace(HelperHandle {
                 child,
                 stdin,
@@ -544,7 +616,6 @@ impl CuaPreviewManager {
                 previous.reader.abort();
                 drop(previous.child);
             }
-            entry.helper_token = token;
         } else {
             // Preview was dismissed/cleared while the helper was spawning.
             reader.abort();
@@ -559,6 +630,8 @@ impl CuaPreviewManager {
             entry.reason = Some(reason.to_string());
             entry.frame = None;
         }
+        drop(inner);
+        let _ = self.app.emit(UPDATED_EVENT, &self.views().await);
     }
 
     async fn close(&self, id: &str) -> bool {
@@ -599,6 +672,7 @@ impl CuaPreviewManager {
                     entry.state = "starting".into();
                     entry.reason = None;
                     entry.frame = None;
+                    entry.restarts = 0;
                     entry.last_activity = Instant::now();
                     true
                 }
@@ -664,6 +738,42 @@ impl CuaPreviewManager {
         inner.entries.get(id).and_then(|entry| entry.frame.clone())
     }
 
+    async fn reclaim_host_foreground(&self) {
+        #[cfg(windows)]
+        {
+            let targets = {
+                let inner = self.inner.lock().await;
+                inner
+                    .entries
+                    .values()
+                    .filter_map(|entry| entry.window_id.parse::<isize>().ok())
+                    .collect::<Vec<_>>()
+            };
+            if targets.is_empty() {
+                return;
+            }
+            keep_host_above_targets(&self.app, &targets);
+        }
+    }
+
+    async fn drain_restarts(&self) {
+        let ids = {
+            let mut inner = self.inner.lock().await;
+            std::mem::take(&mut inner.pending_restarts)
+                .into_iter()
+                .filter(|id| {
+                    inner
+                        .entries
+                        .get(id)
+                        .is_some_and(|entry| entry.helper.is_none())
+                })
+                .collect::<Vec<_>>()
+        };
+        for id in ids {
+            self.start_helper(&id).await;
+        }
+    }
+
     async fn gc(&self) {
         let removed: Vec<Entry> = {
             let mut inner = self.inner.lock().await;
@@ -721,6 +831,14 @@ pub fn init(app: AppHandle) -> PreviewInit {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             gc_manager.gc().await;
+        }
+    });
+    let restart_manager = manager.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            restart_manager.drain_restarts().await;
+            restart_manager.reclaim_host_foreground().await;
         }
     });
     PreviewInit {
@@ -786,6 +904,119 @@ async fn serve_pipe(manager: CuaPreviewManager, path: String) {
 
 #[cfg(not(any(windows, unix)))]
 async fn serve_pipe(_manager: CuaPreviewManager, _path: String) {}
+
+/// Keep xgrass above CUA targets. `ShowWindow(SW_SHOWNOACTIVATE)` and
+/// `AttachThreadInput` raise z-order without changing GetForegroundWindow,
+/// so a focus-only reclaim never sees the jump.
+#[cfg(windows)]
+fn keep_host_above_targets(app: &AppHandle, targets: &[isize]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        SetWindowPos, GA_ROOT, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+    }
+
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(host_raw) = window.hwnd() else {
+        return;
+    };
+    let host_hwnd = HWND(host_raw.0);
+    let host = unsafe { GetAncestor(host_hwnd, GA_ROOT) };
+    let host = if host.0.is_null() { host_hwnd } else { host };
+    let host_id = host.0 as isize;
+
+    let target_roots: HashSet<isize> = targets
+        .iter()
+        .copied()
+        .map(|id| {
+            let hwnd = HWND(id as *mut _);
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+            if root.0.is_null() {
+                id
+            } else {
+                root.0 as isize
+            }
+        })
+        .filter(|id| *id != 0 && *id != host_id)
+        .collect();
+    if target_roots.is_empty() {
+        return;
+    }
+
+    let covers = unsafe {
+        let mut current = host;
+        let mut found = false;
+        loop {
+            let hwnd = match GetWindow(current, GW_HWNDPREV) {
+                Ok(next) if !next.0.is_null() => next,
+                _ => break,
+            };
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let id = if root.0.is_null() {
+                hwnd.0 as isize
+            } else {
+                root.0 as isize
+            };
+            if target_roots.contains(&id) {
+                found = true;
+                break;
+            }
+            current = hwnd;
+        }
+        found
+    };
+
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_root = if fg.0.is_null() {
+        HWND(std::ptr::null_mut())
+    } else {
+        unsafe { GetAncestor(fg, GA_ROOT) }
+    };
+    let fg_id = fg_root.0 as isize;
+    let stole_focus = !fg_root.0.is_null() && target_roots.contains(&fg_id);
+
+    if !covers && !stole_focus {
+        return;
+    }
+
+    let _ = unsafe {
+        SetWindowPos(
+            host,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+
+    if stole_focus {
+        unsafe {
+            let mut host_pid = 0u32;
+            let mut fg_pid = 0u32;
+            let host_tid = GetWindowThreadProcessId(host, Some(&mut host_pid));
+            let fg_tid = GetWindowThreadProcessId(fg_root, Some(&mut fg_pid));
+            let this_tid = GetCurrentThreadId();
+            let _ = AttachThreadInput(this_tid, fg_tid, 1);
+            let _ = AttachThreadInput(this_tid, host_tid, 1);
+            let _ = SetForegroundWindow(host);
+            let _ = AttachThreadInput(this_tid, fg_tid, 0);
+            let _ = AttachThreadInput(this_tid, host_tid, 0);
+        }
+        let _ = app
+            .get_webview_window("main")
+            .and_then(|window| window.set_focus().ok());
+    }
+}
 
 pub fn protocol_response(
     manager: &CuaPreviewManager,

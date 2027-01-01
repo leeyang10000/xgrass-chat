@@ -216,11 +216,12 @@ internal static class Input
         try
         {
             if (savedRecipient != 0) return action(targetThread, savedRecipient);
-            // SetFocus will fail for minimized window. Send to top level window anyway.
-            Win32.SetFocus(window.Handle);
+            // Do not SetFocus: attaching the input queue is enough to post to the
+            // target's focused child, and SetFocus steals the user's foreground.
             var info = new Win32.GuiThreadInfo { Size = (uint)Marshal.SizeOf<Win32.GuiThreadInfo>() };
-            var recipient = Win32.GetGUIThreadInfo(targetThread, ref info) && info.Focus != 0
-                ? info.Focus : window.Handle;
+            var focused = Win32.GetGUIThreadInfo(targetThread, ref info) ? info.Focus : 0;
+            var recipient = focused != 0 && (focused == window.Handle || Win32.IsChild(window.Handle, focused))
+                ? focused : window.Handle;
             return action(targetThread, recipient);
         }
         finally

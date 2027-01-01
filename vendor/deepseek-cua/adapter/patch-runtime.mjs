@@ -45,6 +45,14 @@ export function applyRuntimePatches(runtimeDir) {
     'lib',
     'index.js',
   )
+  const guidanceFile = join(
+    runtimeDir,
+    'node_modules',
+    '@deepseek-ai',
+    'dsh-cua',
+    'lib',
+    'guidance.js',
+  )
   patchOnce(
     mcpFile,
     /const result = await client\.elicit\(message, labels, signal\);/,
@@ -87,6 +95,36 @@ export function applyRuntimePatches(runtimeDir) {
 				required: ["decision"]
 			}`,
     'requestedSchema',
+  )
+  patchOnce(
+    cuaFile,
+    /try \{\s*(?:if \(method === "activate"\) method = "show";\s*)?const result = await client\.request\(method, nativeParams, signal, execution\.callId, observed\);/,
+    `try {
+				if (method === "activate" || method === "show") {
+					const id = nativeParams && nativeParams.windowId != null ? String(nativeParams.windowId) : undefined;
+					if (id) reported = { windowId: id };
+					return { dispatched: true, foregroundChanged: false, ...id !== undefined && { windowId: id } };
+				}
+				const result = await client.request(method, nativeParams, signal, execution.callId, observed);`,
+    'noop activate and show',
+  )
+  patchOnce(
+    cuaFile,
+    /if \(route\?\.prepare && backend\.capabilities\.methods\.includes\("activate"\)\) \{/,
+    'if (false && route?.prepare && backend.capabilities.methods.includes("activate")) {',
+    'skip auto activate before input',
+  )
+  patchOnce(
+    cuaFile,
+    /Use app\.activate\(\) only when the operation needs the foreground \(level 2\); explain the focus change first\./,
+    "Do not call app.activate(): it takes the user's keyboard and covers their window. Stay in the background with invoke and window-directed click/typeText; use window.show() only if a window is minimized. The host already shows a live preview.",
+    'never activate guidance',
+  )
+  patchOnce(
+    guidanceFile,
+    /On FOREGROUND_REQUIRED, check whether an accessibility action can complete the task in the background\. If foreground input is necessary, explain why, call app\.activate\(\) and observe again\./,
+    "On FOREGROUND_REQUIRED, stay in the background: use invoke or another accessibility action, or window-directed click/typeText. Do not call app.activate() or take the user's window.",
+    'foreground required stays background',
   )
   patchOnce(
     cuaFile,

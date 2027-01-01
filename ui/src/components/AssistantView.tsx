@@ -415,28 +415,35 @@ export const AssistantView = memo(function AssistantView({
   );
 
   const processBar = showProcessBar ? (
-    policy.foldCompletedTurns ? (
-      <button
-        type="button"
-        className="turn-process"
-        data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
-        data-open={processOpen || undefined}
-        aria-expanded={processOpen}
-        onClick={() => setProcessOpen((value) => !value)}
-      >
-        {settledBar}
-        <Chevron className="turn-process-chevron" />
-      </button>
-    ) : (
-      // Verbose keeps the completed bar expanded and non-collapsible.
-      <div
-        className="turn-process is-static"
-        data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
-        data-open
-      >
-        {settledBar}
-      </div>
-    )
+    <div
+      className="turn-process-sticky"
+      data-open={
+        policy.foldCompletedTurns ? processOpen || undefined : true
+      }
+    >
+      {policy.foldCompletedTurns ? (
+        <button
+          type="button"
+          className="turn-process"
+          data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
+          data-open={processOpen || undefined}
+          aria-expanded={processOpen}
+          onClick={() => setProcessOpen((value) => !value)}
+        >
+          {settledBar}
+          <Chevron className="turn-process-chevron" />
+        </button>
+      ) : (
+        // Verbose keeps the completed bar expanded and non-collapsible.
+        <div
+          className="turn-process is-static"
+          data-state={aborted ? "aborted" : interrupted ? "paused" : failed ? "error" : "done"}
+          data-open
+        >
+          {settledBar}
+        </div>
+      )}
+    </div>
   ) : null;
 
   // When a live turn has earlier process groups and no reply between them,

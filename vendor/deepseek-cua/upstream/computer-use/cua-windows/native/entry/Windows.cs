@@ -245,7 +245,7 @@ internal static class Windows
         var before = Win32.GetForegroundWindow();
         RequireControllable(app, target, context);
         context.Check();
-        if (!Win32.ShowWindowAsync(target.Handle, 4)) throw new NativeFailure("UNSUPPORTED", "Windows refused background restoration; explicitly activate the application if needed");
+        // Do not call ShowWindow: SW_SHOWNOACTIVATE still raises z-order over the user.
         var after = Win32.GetForegroundWindow();
         return new { dispatched = true, windowId = target.Id.ToString(CultureInfo.InvariantCulture),
             foregroundChanged = before == 0 || after == 0 ? (bool?)null : before != after };
@@ -262,27 +262,10 @@ internal static class Windows
         RequireActivationTarget(app, target, context);
         if (InFront()) return (false, true);
 
-        var minimized = Win32.IsIconic(handle);
-        if (minimized || !Win32.IsWindowVisible(handle))
-        {
-            var command = minimized ? Win32.SW_RESTORE : Win32.SW_SHOWNA;
-            if (!Win32.ShowWindowAsync(handle, command)) throw ForegroundDenied();
-            RequireActivationTarget(app, target, context);
-        }
-
-        // A pending restore can still activate the window even if Windows refuses this request.
-        if (Win32.GetForegroundWindow() != handle) Win32.SetForegroundWindow(handle);
-
-        var deadline = context.Elapsed.TotalMilliseconds + 100;
-        while (true)
-        {
-            RequireActivationTarget(app, target, context);
-            if (InFront()) return (true, true);
-            var remaining = deadline - context.Elapsed.TotalMilliseconds;
-            if (remaining <= 0) return (true, false);
-            var delay = Math.Min(remaining, context.Config.PollIntervalMs);
-            await Task.Delay((int)Math.Ceiling(delay), context.Cancellation);
-        }
+        // Never restore, raise, or SetForegroundWindow. Background window
+        // messages and the host live preview do not need the target in front.
+        await Task.Yield();
+        return (false, false);
     }
 
     private static void RequireActivationTarget(AppState app, WindowState target, RequestContext context)

@@ -10,6 +10,9 @@
 /src-tauri/binaries
 /cua-runtime
 /cua-runtime.staging-*
+# Accidental MSVC leftovers from local CUA helper builds
+*.obj
+/PreviewHelper.exe
 /src-tauri/icons/android
 /src-tauri/icons/ios
 /.xgrass-chat

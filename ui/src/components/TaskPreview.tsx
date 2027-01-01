@@ -85,6 +85,7 @@ import {
   appendText,
   appendThinking,
   applyContextUsage,
+  applyTaskPreviewMessage,
   bindQuestionAsk,
   continueLatestAssistant,
   finishThinking,
@@ -119,8 +120,6 @@ import { CompactRow, UserRow } from "./UserRow";
 const loadTaskPreview = createPreviewLoader((taskId, view) =>
   transport.taskPreview(taskId, { view }),
 );
-
-const OPTIMISTIC_MATCH_MS = 15_000;
 
 function summaryFiles(value: unknown, taskId?: number): PresentedFile[] {
   const files = presentedFilesFrom(value);
@@ -340,7 +339,6 @@ export function TaskPreview({
   }, []);
   const modeRequestRef = useRef<Promise<void> | null>(null);
   const answeredQuestionRef = useRef<string | null>(null);
-  const optimisticSendsRef = useRef<Array<{ text: string; at: number }>>([]);
   const sessionIdRef = useRef<string | null>(null);
   const subAgentIdRef = useRef(0);
   const statusRef = useRef("");
@@ -448,7 +446,6 @@ export function TaskPreview({
     setPlanMode({ active: false, pending: false });
     setSkills([]);
     answeredQuestionRef.current = null;
-    optimisticSendsRef.current = [];
     sessionIdRef.current = hintRef.current?.sessionId ?? null;
 
     const rememberCatalog = (incoming: Citation[]) => {
@@ -739,33 +736,10 @@ export function TaskPreview({
           case "message": {
             const text = typeof agent.text === "string" ? agent.text : "";
             const attachments = normalizeAttachments(agent.attachments);
-            if (!text && !attachments) return previous;
-            const since = Date.now();
-            const pending = optimisticSendsRef.current;
-            const index = pending.findIndex(
-              (item) =>
-                item.text === text && since - item.at < OPTIMISTIC_MATCH_MS,
-            );
-            if (index !== -1) {
-              pending.splice(index, 1);
-              return previous;
-            }
-            // A message interrupts the live step: settle the round that was cut
-            // off, then show the message as its own user turn so the next turn
-            // opens a fresh reply below it.
-            const settled = withLatestAssistant(previous, (assistant) =>
-              assistant.live ? settleAssistant(assistant, "aborted") : assistant,
-            );
-            return [
-              ...settled,
-              {
-                kind: "user",
-                id: uid("user"),
-                text,
-                timestamp: Date.now(),
-                attachments,
-              },
-            ];
+            return applyTaskPreviewMessage(previous, {
+              text,
+              attachments,
+            });
           }
           case "turn-start":
             // Match the lead transcript: only split after a text reply.
@@ -1150,20 +1124,32 @@ export function TaskPreview({
             : assistant,
         );
       }
-      return [...base, entry, newAssistant()];
+      const folded = applyTaskPreviewMessage(base, {
+        text,
+        attachments: entry.attachments,
+      });
+      const addedUser =
+        folded.filter((item) => item.kind === "user").length >
+        base.filter((item) => item.kind === "user").length;
+      if (!addedUser) {
+        const last = folded[folded.length - 1];
+        if (last?.kind === "assistant" && last.live && !last.finalized) {
+          return folded;
+        }
+        return [...folded, newAssistant()];
+      }
+      const next = [...folded];
+      next[next.length - 1] = entry;
+      return [...next, newAssistant()];
     });
     pinFollow();
     scheduleFollow();
-    optimisticSendsRef.current.push({ text, at: Date.now() });
     setPayload((current) =>
       current ? { ...current, task: { ...current.task, status: "running" } } : current,
     );
     transport
       .sendTaskMessage(taskId, text, picked, refs, options.now ?? false, plan)
       .catch((reason) => {
-        const pending = optimisticSendsRef.current;
-        const index = pending.findIndex((item) => item.text === text);
-        if (index !== -1) pending.splice(index, 1);
         const raw = (reason as Error)?.message || String(reason);
         const message = raw
           ? tRef.current("task.sendFailed", { message: raw })
@@ -1206,9 +1192,6 @@ export function TaskPreview({
     });
     pinFollow();
     scheduleFollow();
-    for (const message of pending) {
-      optimisticSendsRef.current.push({ text: message.text, at: Date.now() });
-    }
     answeredQuestionRef.current = question?.requestId ?? answeredQuestionRef.current;
     setQuestion(null);
     setPayload((current) =>
@@ -1226,12 +1209,6 @@ export function TaskPreview({
         true,
       )
       .catch(() => {
-        for (const message of pending) {
-          const index = optimisticSendsRef.current.findIndex(
-            (item) => item.text === message.text,
-          );
-          if (index !== -1) optimisticSendsRef.current.splice(index, 1);
-        }
         const failedIds = new Set(pending.map((message) => message.id));
         setEntries((previous) =>
           previous.filter((entry) => !failedIds.has(entry.id)),

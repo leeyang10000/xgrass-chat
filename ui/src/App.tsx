@@ -3097,20 +3097,16 @@ export default function App() {
         aria-expanded={connectionsOpen}
         onClick={() => setConnectionsOpen(true)}
       >
-        <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
         <span className="connection-trigger-copy">
-          <span className="connection-trigger-label">{triggerIdentity.primary}</span>
           {triggerIdentity.secondary ? (
             <span
-              className={
-                triggerIdentity.secondaryIsStatus
-                  ? "connection-trigger-status"
-                  : "connection-trigger-device"
-              }
+              className="connection-trigger-status"
+              data-status={sseStatus}
             >
               {triggerIdentity.secondary}
             </span>
           ) : null}
+          <span className="connection-trigger-label">{triggerIdentity.primary}</span>
         </span>
       </button>
       {capabilities.apps && capabilities.remoteApps !== false ? (

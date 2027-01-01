@@ -1005,6 +1005,65 @@ export function applyUserEvent(
   return [...settleLiveAssistants(entries, "interrupted"), entry];
 }
 
+const TASK_PREVIEW_MESSAGE_MATCH_MS = 15_000;
+
+/**
+ * Fold a worker `message` event into the task overlay. The sender already
+ * painted the optimistic row (plus an empty live assistant); a matching last
+ * user bubble is kept, including a repeated delivery of the same text. A
+ * message that is not on screen yet aborts the live round and appends a row.
+ */
+export function applyTaskPreviewMessage(
+  entries: Entry[],
+  event: { text: string; attachments?: AttachmentRef[]; now?: number },
+): Entry[] {
+  const text = event.text ?? "";
+  const attachments =
+    event.attachments && event.attachments.length > 0
+      ? event.attachments
+      : undefined;
+  if (!text && !attachments) return entries;
+  const now = event.now ?? Date.now();
+  let index = entries.length - 1;
+  while (index >= 0) {
+    const candidate = entries[index];
+    // Skip the empty live (or just-aborted) assistant that send paints after
+    // the optimistic user row so a repeat event does not add a second bubble.
+    if (candidate.kind === "assistant" && isEmptyAssistant(candidate)) {
+      index -= 1;
+      continue;
+    }
+    break;
+  }
+  const candidate = index >= 0 ? entries[index] : undefined;
+  if (
+    candidate?.kind === "user" &&
+    candidate.text === text &&
+    now - candidate.timestamp < TASK_PREVIEW_MESSAGE_MATCH_MS
+  ) {
+    if (!attachments) return entries;
+    const next = [...entries];
+    next[index] = {
+      ...candidate,
+      attachments: mergeUserAttachments(candidate.attachments, attachments),
+    };
+    return next;
+  }
+  const settled = withLatestAssistant(entries, (assistant) =>
+    assistant.live ? settleAssistant(assistant, "aborted") : assistant,
+  );
+  return [
+    ...settled,
+    {
+      kind: "user",
+      id: uid("user"),
+      text,
+      timestamp: now,
+      attachments,
+    },
+  ];
+}
+
 /**
  * Hydrate the live turn from the first SSE `live-snapshot` frame. A busy
  * snapshot replaces (or opens) the live assistant and fills thinking, running

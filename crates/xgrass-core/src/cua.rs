@@ -430,7 +430,12 @@ impl CuaShared {
 
     /// Take the desktop for one task. Waiting is bounded; the caller gets a
     /// clear "who holds it" error instead of hanging.
-    async fn acquire_lease(&self, task_id: i64, task_name: &str) -> Result<(), String> {
+    async fn acquire_lease(
+        &self,
+        task_id: i64,
+        task_name: &str,
+        allow_system_input: bool,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + LEASE_WAIT;
         loop {
             {
@@ -438,7 +443,11 @@ impl CuaShared {
                 match lease.as_ref() {
                     Some(current) if current.task_id != task_id => {}
                     Some(_) => {
-                        allow_driver_foreground();
+                        if allow_system_input {
+                            // System-input handover is allowed to take the
+                            // desktop. Background window messages must not.
+                            allow_driver_foreground();
+                        }
                         return Ok(());
                     }
                     None => {
@@ -446,11 +455,12 @@ impl CuaShared {
                             task_id,
                             task_name: task_name.to_string(),
                         });
-                        // DSH restores with ShowWindowAsync + SetForegroundWindow
-                        // from its helper. Windows only lets the current
-                        // foreground process hand that right to another PID;
-                        // grant it while Xgrass is in front.
-                        allow_driver_foreground();
+                        if allow_system_input {
+                            // DSH restores with ShowWindowAsync + SetForegroundWindow
+                            // from its helper. Windows only lets the current
+                            // foreground process hand that right to another PID.
+                            allow_driver_foreground();
+                        }
                         return Ok(());
                     }
                 }
@@ -982,7 +992,7 @@ impl ToolGate for CuaConsentGate {
             return Ok(());
         }
         self.shared
-            .acquire_lease(self.task_id, &self.task_name)
+            .acquire_lease(self.task_id, &self.task_name, self.allow_system_input)
             .await
             .map_err(|error| {
                 let (code, message) = error
@@ -1815,7 +1825,11 @@ impl CuaRuntime {
                 "Desktop control was not prepared for this task.",
             );
         };
-        if let Err(error) = self.shared.acquire_lease(task_id, &meta.task_name).await {
+        if let Err(error) = self
+            .shared
+            .acquire_lease(task_id, &meta.task_name, meta.allow_system_input)
+            .await
+        {
             let (code, message) = error
                 .split_once(':')
                 .map(|(code, rest)| (code.trim(), rest.trim()))
@@ -2558,11 +2572,13 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             crate::events::ChatEventBus::channel(1).0,
         );
-        shared.acquire_lease(1, "first").await.unwrap();
+        shared.acquire_lease(1, "first", false).await.unwrap();
         assert_eq!(shared.lease_holder().unwrap().0, 1);
-        let blocked =
-            tokio::time::timeout(Duration::from_millis(50), shared.acquire_lease(2, "second"))
-                .await;
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(50),
+            shared.acquire_lease(2, "second", false),
+        )
+        .await;
         assert!(blocked.is_err());
         shared.release_lease(2);
         assert_eq!(shared.lease_holder().unwrap().0, 1);

@@ -15,6 +15,7 @@ import {
   prepareCuaRuntime,
   readLockPackages,
   reusableRuntime,
+  refreshableRuntime,
   validateVendorInputs,
 } from "./prepare-cua.mjs";
 import { runSmoke } from "./cua-runtime-smoke.mjs";
@@ -157,6 +158,19 @@ test("manifest reuse rejects stale lock or adapter digests", async (t) => {
   assert.ok(reusableRuntime(dir, expected));
   assert.equal(reusableRuntime(dir, { ...expected, lockDigest: "c".repeat(64) }), false);
   assert.equal(reusableRuntime(dir, { ...expected, platform: "darwin" }), false);
+  assert.equal(
+    refreshableRuntime(dir, expected),
+    false,
+    "an exact digest match is reuse, not a patch refresh",
+  );
+  assert.ok(
+    refreshableRuntime(dir, { ...expected, vendorTreeDigest: "c".repeat(64) }),
+    "adapter/JS digest changes should refresh patches without rebuilding natives",
+  );
+  assert.equal(
+    refreshableRuntime(dir, { ...expected, lockDigest: "c".repeat(64), vendorTreeDigest: "c".repeat(64) }),
+    false,
+  );
 });
 
 test("desktop packaging carries the CUA runtime resource and sidecar env", () => {
@@ -197,6 +211,17 @@ test(
     assert.ok(patchedMcp.includes("xgrass-consent-metadata-v1"));
     assert.ok(patchedMcp.includes("question?.intent?.subject?.id"));
     assert.ok(patchedCua.includes("id: identity.id"));
+    assert.ok(patchedCua.includes('if (method === "activate" || method === "show")'));
+    assert.ok(
+      patchedCua.includes(
+        'false && route?.prepare && backend.capabilities.methods.includes("activate")',
+      ),
+    );
+    assert.ok(patchedCua.includes("Do not call app.activate()"));
+    const patchedGuidance = read(
+      "cua-runtime/node_modules/@deepseek-ai/dsh-cua/lib/guidance.js",
+    );
+    assert.ok(patchedGuidance.includes("Do not call app.activate() or take the user's window"));
     assert.ok(patchedAnimations.includes("XGRASS_CUA_BLOCK_ANIMATIONS"));
     assert.ok(patchedAnimations.includes("XGRASS_CUA_LOCALE"));
     assert.ok(patchedAnimations.includes("XGRASS_CUA_PREFS_FILE"));

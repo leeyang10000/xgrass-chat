@@ -345,6 +345,90 @@ export function reusableRuntime(outDir, expected) {
   }
 }
 
+function nativeRuntimePaths(platform, arch) {
+  const paths = [];
+  const animator = animatorRuntimePath(platform, arch);
+  if (animator) paths.push(animator);
+  const preview = previewHelperRuntimePath(platform, arch);
+  if (preview) paths.push(preview);
+  return paths;
+}
+
+/**
+ * An existing runtime can be patched in place when npm lock and native
+ * helpers still match. Adapter/JS digest changes must not force a .NET/Swift
+ * rebuild of helpers that are already on disk.
+ */
+export function refreshableRuntime(outDir, expected) {
+  const manifest = reusableRuntime(outDir, {
+    ...expected,
+    vendorTreeDigest: expected.vendorTreeDigest,
+  });
+  if (manifest) return false;
+  const manifestPath = join(outDir, "manifest.json");
+  if (!existsSync(manifestPath)) return false;
+  try {
+    const stored = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (stored.schemaVersion !== expected.schemaVersion) return false;
+    if (stored.platform !== expected.platform || stored.arch !== expected.arch) return false;
+    if (stored.upstream?.commit !== UPSTREAM.commit || stored.upstream?.version !== UPSTREAM.version) {
+      return false;
+    }
+    if (stored.lockDigest !== expected.lockDigest) return false;
+    for (const component of runtimeComponents(expected.platform, expected.arch)) {
+      if (!existsSync(join(outDir, component.runtimePath))) return false;
+    }
+    for (const license of licenseEntries()) {
+      if (!existsSync(join(outDir, license.runtimePath))) return false;
+    }
+    return stored;
+  } catch {
+    return false;
+  }
+}
+
+function copyNativeHelpers(fromDir, toDir, platform, arch) {
+  if (!fromDir || fromDir === toDir || !existsSync(fromDir)) return 0;
+  let copied = 0;
+  for (const rel of nativeRuntimePaths(platform, arch)) {
+    const src = join(fromDir, rel);
+    const dest = join(toDir, rel);
+    if (!existsSync(src) || existsSync(dest)) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+    copied += 1;
+    const srcDir = dirname(src);
+    const destDir = dirname(dest);
+    for (const name of readdirSync(srcDir)) {
+      const from = join(srcDir, name);
+      const to = join(destDir, name);
+      if (statSync(from).isFile() && !existsSync(to)) copyFileSync(from, to);
+    }
+  }
+  return copied;
+}
+
+function refreshExistingRuntime(outDir, { platform, arch, lockDigest, vendorTreeDigest }) {
+  copyFileSync(join(VENDOR_DIR, "adapter", "launch.mjs"), join(outDir, "launch.mjs"));
+  copyFileSync(join(VENDOR_DIR, "package.json"), join(outDir, "package.json"));
+  for (const license of licenseEntries()) {
+    copyFileSync(
+      join(VENDOR_DIR, license.sourcePath.replace(/^vendor\/deepseek-cua\//, "")),
+      join(outDir, license.runtimePath),
+    );
+  }
+  applyRuntimePatches(outDir);
+  const manifest = buildManifest({
+    platform,
+    arch,
+    outDir,
+    lockDigest,
+    vendorTreeDigest,
+  });
+  writeFileSync(join(outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  return manifest;
+}
+
 function vendorDigest() {
   const files = [
     "package.json",
@@ -565,17 +649,29 @@ export async function prepareCuaRuntime(options = {}) {
   }
   const lockDigest = sha256File(join(VENDOR_DIR, "package-lock.json"));
   const vDigest = vendorDigest();
+  const expected = {
+    schemaVersion: 1,
+    platform,
+    arch,
+    lockDigest,
+    vendorTreeDigest: vDigest,
+  };
   if (options.reuseExisting || !options.force) {
-    const existing = reusableRuntime(outDir, {
-      schemaVersion: 1,
-      platform,
-      arch,
-      lockDigest,
-      vendorTreeDigest: vDigest,
-    });
+    const existing = reusableRuntime(outDir, expected);
     if (existing) {
       if (options.verify) smokeTest(outDir);
       return { skipped: false, reused: true, outDir, manifest: existing };
+    }
+    const refreshable = refreshableRuntime(outDir, expected);
+    if (refreshable) {
+      const manifest = refreshExistingRuntime(outDir, {
+        platform,
+        arch,
+        lockDigest,
+        vendorTreeDigest: vDigest,
+      });
+      if (options.verify) smokeTest(outDir);
+      return { skipped: false, reused: true, refreshed: true, outDir, manifest };
     }
   }
 
@@ -594,8 +690,15 @@ export async function prepareCuaRuntime(options = {}) {
       runNpmCi(staging, options.offline);
     }
     applyRuntimePatches(staging);
-    buildAnimator(staging, platform, arch);
-    buildPreviewHelper(staging, platform, arch);
+    copyNativeHelpers(outDir, staging, platform, arch);
+    const animatorRel = animatorRuntimePath(platform, arch);
+    if (animatorRel && !existsSync(join(staging, animatorRel))) {
+      buildAnimator(staging, platform, arch);
+    }
+    const previewRel = previewHelperRuntimePath(platform, arch);
+    if (previewRel && !existsSync(join(staging, previewRel))) {
+      buildPreviewHelper(staging, platform, arch);
+    }
     const manifest = buildManifest({
       platform,
       arch,
@@ -621,9 +724,9 @@ async function main() {
     console.log(`[prepare-cua] skipped: ${result.reason}`);
     return;
   }
-  const { manifest, outDir, reused } = result;
+  const { manifest, outDir, reused, refreshed } = result;
   console.log(
-    `[prepare-cua] ${reused ? "reused" : "prepared"} ${relative(ROOT, outDir) || outDir} ` +
+    `[prepare-cua] ${refreshed ? "refreshed" : reused ? "reused" : "prepared"} ${relative(ROOT, outDir) || outDir} ` +
       `(${manifest.platform}-${manifest.arch}, ${manifest.dependencyCount} packages, upstream ${manifest.upstream.commit})`,
   );
   if (args.verify) console.log("[prepare-cua] three-tool smoke test passed");
