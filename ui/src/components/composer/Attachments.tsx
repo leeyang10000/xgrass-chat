@@ -3,8 +3,8 @@ import { FileCode2, FileImage, FileText, X } from "lucide-react";
 import { localFileMeta, localFileSize } from "../../lib/localAttachment";
 import { useLocale } from "../../lib/locale";
 import { extensionOf, isImageFile } from "../../preview";
+import { useOpenPreview } from "../../lib/previewPaneContext";
 import { FilePreview } from "../FilePreview";
-import { ImageLightbox } from "../ImageLightbox";
 
 /** The code extensions that earn a code glyph instead of a generic file one. */
 const CODE_EXTENSIONS = new Set([
@@ -105,6 +105,7 @@ export function Attachments({
   onRemove: (file: File) => void;
 }) {
   const { t } = useLocale();
+  const openPane = useOpenPreview();
   const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
   // A removed file must not leave a broken preview behind.
   const active = preview && files.includes(preview.file) ? preview : null;
@@ -119,7 +120,20 @@ export function Attachments({
             <ImageAttachment
               key={`${file.name}-${file.size}-${file.lastModified}-${index}`}
               file={file}
-              onPreview={(target, url) => setPreview({ file: target, url })}
+              onPreview={(target, url) => {
+                if (openPane) {
+                  openPane({
+                    name: target.name,
+                    file: localFileMeta(target) ? undefined : target,
+                    path: localFileMeta(target)?.path,
+                    size: localFileSize(target),
+                    mime: target.type,
+                    src: url,
+                  });
+                  return;
+                }
+                setPreview({ file: target, url });
+              }}
               onRemove={onRemove}
             />
           ))}
@@ -154,29 +168,34 @@ export function Attachments({
             className="composer-chip-open"
             title={t("attachment.previewName", { name: file.name })}
             aria-label={t("attachment.previewName", { name: file.name })}
-            onClick={() => setPreview({ file, url: "" })}
+            onClick={() => {
+              if (openPane) {
+                openPane({
+                  name: file.name,
+                  file: localFileMeta(file) ? undefined : file,
+                  path: localFileMeta(file)?.path,
+                  size: localFileSize(file),
+                  mime: file.type,
+                });
+                return;
+              }
+              setPreview({ file, url: "" });
+            }}
           >
             <span className="composer-chip-name">{file.name}</span>
           </button>
         </span>
       ))}
       {active ? (
-        active.url ? (
-          <ImageLightbox
-            src={active.url}
-            alt={active.file.name}
-            onClose={() => setPreview(null)}
-          />
-        ) : (
-          <FilePreview
-            name={active.file.name}
-            size={localFileSize(active.file)}
-            file={localFileMeta(active.file) ? undefined : active.file}
-            path={localFileMeta(active.file)?.path}
-            mime={active.file.type}
-            onClose={() => setPreview(null)}
-          />
-        )
+        <FilePreview
+          name={active.file.name}
+          size={localFileSize(active.file)}
+          src={active.url || undefined}
+          file={localFileMeta(active.file) ? undefined : active.file}
+          path={localFileMeta(active.file)?.path}
+          mime={active.file.type}
+          onClose={() => setPreview(null)}
+        />
       ) : null}
     </>
   );

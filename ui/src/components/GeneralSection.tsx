@@ -21,6 +21,11 @@ import type {
   FoldedReplies,
   TranscriptViewMode,
 } from "../lib/presentation";
+import {
+  DEFAULT_PREVIEW_MODE,
+  normalizePreviewMode,
+  type PreviewMode,
+} from "../lib/previewPane";
 import { transport } from "../transport";
 import type { AppearanceInput, Permission, SettingsView } from "../types";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -90,6 +95,9 @@ export function GeneralSection({
   const [codeBlockCollapsed, setCodeBlockCollapsed] = useState(
     normalizeCodeBlockCollapsed(settings.codeBlockCollapsed),
   );
+  const [previewMode, setPreviewMode] = useState<PreviewMode>(
+    normalizePreviewMode(settings.previewMode),
+  );
   const [allowUnlimitedThinking, setAllowUnlimitedThinking] = useState(
     settings.allowUnlimitedThinking !== false,
   );
@@ -104,6 +112,7 @@ export function GeneralSection({
   const [imageReadSaving, setImageReadSaving] = useState(false);
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [codeBlockCollapsedSaving, setCodeBlockCollapsedSaving] = useState(false);
+  const [previewModeSaving, setPreviewModeSaving] = useState(false);
   const [allowUnlimitedThinkingSaving, setAllowUnlimitedThinkingSaving] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
@@ -155,6 +164,10 @@ export function GeneralSection({
   useEffect(() => {
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
   }, [settings.codeBlockCollapsed]);
+
+  useEffect(() => {
+    setPreviewMode(normalizePreviewMode(settings.previewMode));
+  }, [settings.previewMode]);
 
   useEffect(() => {
     setAllowUnlimitedThinking(settings.allowUnlimitedThinking !== false);
@@ -389,6 +402,24 @@ export function GeneralSection({
       toast.error(errorText(saveError));
     } finally {
       setTranscriptSaving(false);
+    }
+  };
+
+  const savePreviewMode = async (next: PreviewMode) => {
+    if (previewModeSaving || next === previewMode) return;
+    const previous = previewMode;
+    setPreviewMode(next);
+    setPreviewModeSaving(true);
+    try {
+      const saved = await transport.saveAppearance({ previewMode: next });
+      const value = normalizePreviewMode(saved.previewMode);
+      setPreviewMode(value);
+      onSaved({ ...settings, previewMode: value });
+    } catch (saveError) {
+      setPreviewMode(previous);
+      toast.error(errorText(saveError));
+    } finally {
+      setPreviewModeSaving(false);
     }
   };
 
@@ -714,6 +745,31 @@ export function GeneralSection({
           </select>
         </div>
       </section>
+
+      {transport.isTauri ? (
+        <section className="settings-section">
+          <div className="settings-row">
+            <div className="settings-row-text">
+              <h3 className="settings-row-title">{t("settings.previewMode.title")}</h3>
+              <p className="settings-hint">{t("settings.previewMode.description")}</p>
+            </div>
+            <select
+              className="settings-select"
+              aria-label={t("settings.previewMode.title")}
+              value={previewMode}
+              disabled={previewModeSaving}
+              onChange={(event) =>
+                void savePreviewMode(
+                  event.target.value === "dialog" ? "dialog" : DEFAULT_PREVIEW_MODE,
+                )
+              }
+            >
+              <option value="tab">{t("settings.previewMode.tab")}</option>
+              <option value="dialog">{t("settings.previewMode.dialog")}</option>
+            </select>
+          </div>
+        </section>
+      ) : null}
 
       {transport.capabilities().autostart ||
       transport.capabilities().screenshotHotkey ? (

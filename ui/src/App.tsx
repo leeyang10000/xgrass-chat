@@ -73,6 +73,18 @@ import { formatBodyWithQuotes } from "./quotes";
 import { parseCompactCommand, parseModeCommand } from "./skills";
 import { AssistantView } from "./components/AssistantView";
 import { AppPane } from "./components/AppPane";
+import { FilePreview } from "./components/FilePreview";
+import { PreviewPaneProvider } from "./lib/previewPaneContext";
+import {
+  DEFAULT_PREVIEW_MODE,
+  EMPTY_PREVIEW_PANE,
+  adjacentPaneTabId,
+  isPreviewTabId,
+  normalizePreviewMode,
+  previewPaneReducer,
+  type PreviewMode,
+  type PreviewSource,
+} from "./lib/previewPane";
 import { AppsLaunchpad } from "./components/AppsLaunchpad";
 import { Composer } from "./components/Composer";
 import { QuoteSelection } from "./components/QuoteSelection";
@@ -440,6 +452,12 @@ export default function App() {
     appPlatformReducer,
     EMPTY_APP_PLATFORM_STATE,
   );
+  const [previewPane, dispatchPreview] = useReducer(
+    previewPaneReducer,
+    EMPTY_PREVIEW_PANE,
+  );
+  const previewPaneRef = useRef(previewPane);
+  previewPaneRef.current = previewPane;
   // Pending user open/refresh RPCs. RPC completion and the matching SSE event
   // are tracked independently so either order reuses the same preallocated
   // instanceId; cancelled tombstones swallow late responses after a tab close
@@ -512,6 +530,8 @@ export default function App() {
   const [codeBlockCollapsed, setCodeBlockCollapsed] = useState(
     normalizeCodeBlockCollapsed(undefined),
   );
+  const [previewMode, setPreviewMode] = useState<PreviewMode>(DEFAULT_PREVIEW_MODE);
+  const [dialogPreview, setDialogPreview] = useState<PreviewSource | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalAsk[]>([]);
   const approval = approvalQueue[0] ?? null;
@@ -594,6 +614,7 @@ export default function App() {
     setCollapseTiming(normalizeCollapseTiming(settings.collapseTiming));
     setFoldedReplies(normalizeFoldedReplies(settings.foldedReplies));
     setCodeBlockCollapsed(normalizeCodeBlockCollapsed(settings.codeBlockCollapsed));
+    setPreviewMode(normalizePreviewMode(settings.previewMode));
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:
@@ -1088,6 +1109,7 @@ export default function App() {
       setLaunchpadOpen(false);
       setAppsActionError(null);
       setAppPaneVisible(true);
+      dispatchPreview({ type: "select", id: null });
       const current = appPlatformRef.current;
       const target = planAppOpen({
         key,
@@ -1180,6 +1202,18 @@ export default function App() {
       );
       releaseAppProxy(record?.proxy, instanceId);
       dispatchApps({ type: "closed", key: instanceId });
+      const remainingApps = appPlatformRef.current.open.filter(
+        (entry) => entry.instanceId !== instanceId,
+      );
+      if (
+        remainingApps.length === 0 &&
+        previewPaneRef.current.selectedId === null &&
+        previewPaneRef.current.tabs.length > 0
+      ) {
+        const lastPreview =
+          previewPaneRef.current.tabs[previewPaneRef.current.tabs.length - 1];
+        if (lastPreview) dispatchPreview({ type: "select", id: lastPreview.id });
+      }
       if (!record) return;
       const key = record.app.key;
       const sessionId = record.proxy?.sessionId?.trim();
@@ -1206,6 +1240,48 @@ export default function App() {
     },
     [releaseAppProxy],
   );
+
+  const openPreview = useCallback((source: PreviewSource) => {
+    if (transport.isTauri && previewMode === "tab") {
+      dispatchPreview({ type: "open", source });
+      setAppPaneVisible(true);
+      setDialogPreview(null);
+      return;
+    }
+    setDialogPreview(source);
+  }, [previewMode]);
+
+  useEffect(() => {
+    if (transport.isTauri && previewMode === "tab") {
+      setDialogPreview(null);
+      return;
+    }
+    dispatchPreview({ type: "clear" });
+  }, [previewMode]);
+
+  const closePreviewTab = useCallback((id: string) => {
+    const appIds = appPlatformRef.current.open.map((entry) => entry.instanceId);
+    const previewIds = previewPaneRef.current.tabs.map((tab) => tab.id);
+    const fallback = adjacentPaneTabId(appIds, previewIds, id);
+    dispatchPreview({
+      type: "close",
+      id,
+      fallbackPreviewId:
+        fallback && isPreviewTabId(fallback) ? fallback : null,
+    });
+    if (fallback && !isPreviewTabId(fallback)) {
+      dispatchApps({ type: "select", key: fallback });
+    }
+  }, []);
+
+  const selectPaneTab = useCallback((key: string) => {
+    if (isPreviewTabId(key)) {
+      dispatchPreview({ type: "select", id: key });
+      return;
+    }
+    dispatchPreview({ type: "select", id: null });
+    dispatchApps({ type: "select", key });
+  }, []);
 
   const refreshApp = useCallback(
     async (instanceId: string) => {
@@ -2167,6 +2243,7 @@ export default function App() {
           setLaunchpadOpen(false);
           setAppsActionError(null);
           setAppPaneVisible(true);
+          dispatchPreview({ type: "select", id: null });
           break;
         }
 
@@ -2257,6 +2334,8 @@ export default function App() {
     setTaskView(null);
     setAppActivity({});
     dispatchApps({ type: "reset" });
+    dispatchPreview({ type: "clear" });
+    setDialogPreview(null);
     pendingAppOpensRef.current = [];
     closedAppTabsRef.current.clear();
     if (transport.isTauri) {
@@ -2963,6 +3042,8 @@ export default function App() {
     ? [connection.label, sourceText, connection.origin].filter(Boolean).join(" · ")
     : disconnectedLabel;
 
+  const previewTabsOpen =
+    transport.isTauri && previewMode === "tab" && previewPane.tabs.length > 0;
   const chromeActions = (
     <>
       <button
@@ -3000,8 +3081,12 @@ export default function App() {
           className="settings-trigger"
           aria-label={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
           title={appPaneVisible ? t("apps.hidePane") : t("apps.showPane")}
-          aria-pressed={appPlatform.open.length > 0 ? appPaneVisible : undefined}
-          disabled={appPlatform.open.length === 0}
+          aria-pressed={
+            appPlatform.open.length > 0 || previewTabsOpen
+              ? appPaneVisible
+              : undefined
+          }
+          disabled={appPlatform.open.length === 0 && !previewTabsOpen}
           onClick={() => setAppPaneVisible((value) => !value)}
         >
           {appPaneVisible ? (
@@ -3031,6 +3116,7 @@ export default function App() {
     >
       <CitationSourcesProvider sessionKey={connection?.id ?? "disconnected"}>
       <TaskViewProvider active={taskView} onOpen={openTask} onClose={closeTask}>
+      <PreviewPaneProvider openPreview={openPreview}>
       <div className="app">
       <header className="topbar">
         <button
@@ -3066,7 +3152,7 @@ export default function App() {
       </header>
 
       <div
-        className={`app-body${taskSidebarOpen ? " has-task-sidebar" : ""}${appPlatform.open.length > 0 && appPaneVisible ? " has-app-pane" : ""}`}
+        className={`app-body${taskSidebarOpen ? " has-task-sidebar" : ""}${(appPlatform.open.length > 0 || previewTabsOpen) && appPaneVisible ? " has-app-pane" : ""}`}
       >
         <TaskSidebarHost
           open={taskSidebarOpen}
@@ -3272,23 +3358,42 @@ export default function App() {
         </>
       )}
         </div>
-        {appPlatform.open.length > 0 ? (
+        {appPlatform.open.length > 0 || previewTabsOpen ? (
           <AppPane
             records={appPlatform.open}
-            selectedKey={appPlatform.selectedKey}
+            previewTabs={previewTabsOpen ? previewPane.tabs : []}
+            selectedKey={
+              previewTabsOpen
+                ? (previewPane.selectedId ?? appPlatform.selectedKey)
+                : appPlatform.selectedKey
+            }
             visible={appPaneVisible}
             activity={appActivity}
             ratio={appPlatform.splitRatio}
             onRatioChange={changeAppSplitRatio}
             onRatioCommit={commitAppSplitRatio}
-            onSelect={(key) => dispatchApps({ type: "select", key })}
+            onSelect={selectPaneTab}
             onCloseTab={closeAppTab}
+            onClosePreview={closePreviewTab}
             onRefresh={refreshApp}
             onOpenTaskPreview={handleOpenTaskPreview}
             onOpenKnowledgeImport={handleOpenKnowledgeImport}
             onOpenLibraryTask={handleOpenLibraryTask}
             pendingKnowledgeImport={knowledgeImportRequest}
             pendingLibraryTask={libraryTaskRequest}
+          />
+        ) : null}
+        {dialogPreview ? (
+          <FilePreview
+            layout="dialog"
+            name={dialogPreview.name}
+            size={dialogPreview.size}
+            src={dialogPreview.src}
+            file={dialogPreview.file}
+            path={dialogPreview.path}
+            mime={dialogPreview.mime}
+            content={dialogPreview.content}
+            onClose={() => setDialogPreview(null)}
           />
         ) : null}
       </div>
@@ -3337,6 +3442,7 @@ export default function App() {
         }}
       />
       </div>
+      </PreviewPaneProvider>
       </TaskViewProvider>
       </CitationSourcesProvider>
     </TranscriptPreferencesProvider>

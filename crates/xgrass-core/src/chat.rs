@@ -1067,6 +1067,7 @@ impl ChatService {
             "foldedReplies": stored.folded_replies_name(),
             "codeBlockCollapsed": stored.code_block_collapsed(),
             "allowUnlimitedThinking": stored.allow_unlimited_thinking(),
+            "previewMode": stored.preview_mode_name(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1132,6 +1133,7 @@ impl ChatService {
         app_split_ratio: Option<f64>,
         code_block_collapsed: Option<bool>,
         allow_unlimited_thinking: Option<bool>,
+        preview_mode: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -1152,6 +1154,7 @@ impl ChatService {
             app_split_ratio,
             code_block_collapsed,
             allow_unlimited_thinking,
+            preview_mode,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -9325,7 +9328,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -9393,7 +9396,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -12281,7 +12284,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
 
@@ -12304,7 +12307,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["afterDispatch"], "wait");
         assert!(service.inner.after_dispatch_wait.load(Ordering::SeqCst));
@@ -12328,7 +12331,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
@@ -12353,7 +12356,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["onInterrupt"], "message");
         assert!(!service.inner.interrupt_stop.load(Ordering::SeqCst));
@@ -12384,7 +12387,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
 
@@ -12407,7 +12410,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["imageRead"], "tool");
         let _ = std::fs::remove_dir_all(root);
@@ -12437,7 +12440,7 @@ mod tests {
                 None,
                 Some(false),
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
@@ -12447,7 +12450,7 @@ mod tests {
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
@@ -12470,7 +12473,7 @@ mod tests {
                 None,
                 Some(true),
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], true);
         let _ = std::fs::remove_dir_all(root);
@@ -12500,7 +12503,7 @@ mod tests {
                 None,
                 None,
                 Some(false),
-            )
+                None)
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
@@ -12508,7 +12511,7 @@ mod tests {
             .save_appearance(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None, None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
@@ -12531,9 +12534,72 @@ mod tests {
                 None,
                 None,
                 Some(true),
-            )
+                None)
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], true);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_preview_mode_defaults_tab_and_keeps_none_patch() {
+        let (service, root) = test_service("preview-mode").await;
+        assert_eq!(service.settings()["previewMode"], "tab");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("dialog".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["previewMode"], "dialog");
+
+        let saved = service
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None,
+            )
+            .unwrap();
+        assert_eq!(saved["previewMode"], "dialog");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("tab".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["previewMode"], "tab");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12561,7 +12627,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
 
@@ -12585,7 +12651,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
         let _ = std::fs::remove_dir_all(root);
@@ -12774,7 +12840,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
         let (external, cancel, _steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
@@ -14085,7 +14151,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         let class = service
             .inner
@@ -14224,7 +14290,7 @@ mod tests {
                 None,
                 None,
                 None,
-            )
+                None)
             .unwrap();
         let class = service
             .inner

@@ -97,6 +97,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.codeBlockCollapsed.title"), "代码块默认折叠");
   assert.equal(translate("zh", "settings.codeBlockCollapsed.collapsed"), "默认折叠");
   assert.equal(translate("en", "settings.codeBlockCollapsed.expanded"), "Expanded");
+  assert.equal(translate("zh", "settings.previewMode.title"), "预览方式");
+  assert.equal(translate("en", "settings.previewMode.dialog"), "Dialog");
+  assert.equal(translate("zh", "settings.previewMode.tab"), "标签页");
   assert.equal(translate("zh", "settings.allowUnlimitedThinking.title"), "允许无限思考");
   assert.equal(translate("zh", "settings.allowUnlimitedThinking.on"), "允许");
   assert.equal(translate("en", "settings.allowUnlimitedThinking.off"), "Not allowed");

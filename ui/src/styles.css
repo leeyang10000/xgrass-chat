@@ -11807,6 +11807,83 @@ html.tauri .chat-viewport > .task-preview-body {
   min-height: 0;
 }
 
+.app-pane-panel > .attachment-preview-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.attachment-preview-pane {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.attachment-preview-pane .attachment-preview-card {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  align-self: stretch;
+  justify-self: stretch;
+  border: 0;
+  border-radius: 0;
+  background: var(--bg);
+  box-shadow: none;
+}
+
+.attachment-preview-pane .attachment-preview-card[data-kind="video"],
+.attachment-preview-pane .attachment-preview-card[data-kind="audio"] {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+  align-self: stretch;
+}
+
+.attachment-preview-pane .attachment-preview-card[data-kind="video"] {
+  background: rgb(0 0 0);
+}
+
+html.tauri .attachment-preview-pane .attachment-preview-card[data-kind="video"] {
+  border-radius: 0;
+  corner-shape: unset;
+}
+
+.attachment-preview-pane .attachment-preview-head {
+  padding: 7px 10px 6px 12px;
+  background: color-mix(in srgb, var(--bg-soft) 45%, transparent);
+}
+
+.attachment-preview-pane.is-player-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  width: 100%;
+  height: 100%;
+}
+
+html.tauri .attachment-preview-pane.is-player-fullscreen {
+  top: -1px;
+  overflow: hidden;
+  border-radius: var(--window-radius);
+  corner-shape: squircle;
+}
+
+.attachment-preview-pane.is-player-fullscreen .attachment-preview-card[data-kind="video"] {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .app-pane-icon {
   flex: none;
   display: grid;

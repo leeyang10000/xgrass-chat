@@ -2,11 +2,12 @@ import { useState } from "react";
 import { FileText } from "lucide-react";
 import type { PlanCard } from "../types";
 import { useLocale } from "../lib/locale";
+import { useOpenPreview } from "../lib/previewPaneContext";
 import { FilePreview } from "./FilePreview";
 
 /**
  * One persisted `exit_plan_mode` markdown file in the transcript. The card
- * stays a compact file row; the full plan opens in the shared preview overlay.
+ * stays a compact file row; the full plan opens as a right-pane preview tab.
  */
 export function PlanFileCard({
   card,
@@ -17,6 +18,7 @@ export function PlanFileCard({
   actionLabel?: string;
 }) {
   const { t } = useLocale();
+  const openPane = useOpenPreview();
   const [open, setOpen] = useState(false);
   const title = card.title.trim() || t("plan.titleFallback");
   return (
@@ -25,7 +27,17 @@ export function PlanFileCard({
         type="button"
         className="plan-file-card"
         title={card.path || title}
-        onClick={() => setOpen(true)}
+        onClick={() => {
+          if (openPane) {
+            openPane({
+              name: `${title}.md`,
+              path: card.path,
+              content: card.plan,
+            });
+            return;
+          }
+          setOpen(true);
+        }}
       >
         <span className="plan-file-icon" aria-hidden="true">
           <FileText size={20} strokeWidth={1.7} />

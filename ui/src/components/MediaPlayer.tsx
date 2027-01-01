@@ -244,7 +244,9 @@ export function MediaPlayer({
     player.video.addEventListener("ratechange", syncSpeed);
     syncSpeed();
 
-    const overlay = root?.closest(".attachment-preview-overlay");
+    const overlay = root?.closest(
+      ".attachment-preview-overlay, .attachment-preview-pane",
+    );
     const applyFsClass = (on: boolean) => {
       setNativeFs(on);
       root?.classList.toggle("is-native-fullscreen", on);

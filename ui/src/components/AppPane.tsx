@@ -1,6 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
-import { Puzzle, RefreshCw, X } from "lucide-react";
+import {
+  FileCode2,
+  FileImage,
+  FileText,
+  Music,
+  Puzzle,
+  RefreshCw,
+  Video,
+  X,
+} from "lucide-react";
 import {
   BROWSER_APP_KEY,
   KNOWLEDGE_APP_KEY,
@@ -35,12 +44,17 @@ import type { AppActivityEvent } from "../types";
 import { detectChatFontSize } from "../lib/chatFont";
 import { useLocale } from "../lib/locale";
 import { useTheme } from "../lib/theme";
+import { previewKind } from "../preview";
+import { isPreviewTabId, type PreviewTab } from "../lib/previewPane";
 import { transport } from "../transport";
 import { BuiltInAppIcon } from "./BuiltInAppIcon";
+import { FilePreview } from "./FilePreview";
 
 export interface AppPaneProps {
   records: AppTabRecord[];
-  /** Selected instanceId (not app.key): every instance keeps its own tab. */
+  /** File/image previews sharing this pane's tab strip. */
+  previewTabs?: PreviewTab[];
+  /** Selected instanceId or `preview:` id; every instance keeps its own tab. */
   selectedKey: string | null;
   /** Hidden keeps the aside and all iframes mounted for instant re-show. */
   visible?: boolean;
@@ -52,6 +66,7 @@ export interface AppPaneProps {
   onRatioCommit: (ratio: number) => void;
   onSelect: (instanceId: string) => void;
   onCloseTab: (instanceId: string) => void;
+  onClosePreview?: (id: string) => void;
   onRefresh?: (instanceId: string) => Promise<void> | void;
   /** Validated Tasks iframe request; `recordUrl` is only kept in memory. */
   onOpenTaskPreview?: (
@@ -98,6 +113,15 @@ function ticketTargetOrigin(
  * state. Iframe src is only ever the backend-returned gateway URL; closing a
  * tab hides its pane without stopping the app runtime.
  */
+function PreviewTabIcon({ tab }: { tab: PreviewTab }) {
+  const kind = previewKind(tab.name, tab.mime ?? tab.file?.type ?? "");
+  if (kind === "image") return <FileImage size={13} strokeWidth={1.75} />;
+  if (kind === "video") return <Video size={13} strokeWidth={1.75} />;
+  if (kind === "audio") return <Music size={13} strokeWidth={1.75} />;
+  if (kind === "text") return <FileCode2 size={13} strokeWidth={1.75} />;
+  return <FileText size={13} strokeWidth={1.75} />;
+}
+
 function activityEvent(
   cache: AppActivityCache | undefined,
 ): AppActivityEvent | null {
@@ -146,6 +170,7 @@ function activityDetailText(
 
 export function AppPane({
   records,
+  previewTabs = [],
   selectedKey,
   visible = true,
   activity,
@@ -154,6 +179,7 @@ export function AppPane({
   onRatioCommit,
   onSelect,
   onCloseTab,
+  onClosePreview,
   onRefresh,
   onOpenTaskPreview,
   onOpenKnowledgeImport,
@@ -479,6 +505,7 @@ export function AppPane({
   const autoRefreshAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!visible || refreshingKey !== null || !onRefresh) return;
+    if (selectedKey !== null && isPreviewTabId(selectedKey)) return;
     const selected =
       records.find((record) => record.instanceId === selectedKey) ?? records[0];
     if (!selected) return;
@@ -501,6 +528,7 @@ export function AppPane({
   const autoRecoverAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!visible || refreshingKey !== null || !onRefresh) return;
+    if (selectedKey !== null && isPreviewTabId(selectedKey)) return;
     const selected =
       records.find((record) => record.instanceId === selectedKey) ?? records[0];
     if (!selected) return;
@@ -518,15 +546,20 @@ export function AppPane({
     void refresh(selected.instanceId);
   }, [records, selectedKey, visible, refreshingKey, onRefresh]);
 
-  const current =
-    records.find((record) => record.instanceId === selectedKey) ?? records[0];
-  if (!current) return null;
-  const currentKey = current.instanceId;
+  const previewSelected =
+    selectedKey !== null && previewTabs.some((tab) => tab.id === selectedKey);
+  const current = previewSelected
+    ? undefined
+    : records.find((record) => record.instanceId === selectedKey) ?? records[0];
+  if (!current && previewTabs.length === 0) return null;
+  const currentKey = current?.instanceId ?? "";
   const requireProxy = shouldUseDesktopAppProxy(
     transport.isTauri,
     transport.getConnection(),
   );
-  const currentEvent = activityEvent(activity?.[current.app.key]);
+  const currentEvent = current
+    ? activityEvent(activity?.[current.app.key])
+    : null;
   const currentDetail = currentEvent
     ? activityDetailText(currentEvent, (key, params) => t(key, params))
     : "";
@@ -678,6 +711,46 @@ export function AppPane({
                 </div>
               );
             })}
+            {previewTabs.map((tab) => {
+              const selected = tab.id === selectedKey;
+              return (
+                <div
+                  key={tab.id}
+                  className="app-pane-tab"
+                  data-selected={selected || undefined}
+                  data-kind="preview"
+                  role="presentation"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className="app-pane-tab-main"
+                    title={t("apps.switchTo", { name: tab.name })}
+                    onClick={() => onSelect(tab.id)}
+                  >
+                    <span className="app-pane-tab-icon" aria-hidden="true">
+                      <PreviewTabIcon tab={tab} />
+                    </span>
+                    <span className="app-pane-tab-name" title={tab.name}>
+                      {tab.name}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="app-pane-tab-close"
+                    aria-label={t("apps.closeTab", { name: tab.name })}
+                    title={t("apps.closeTab", { name: tab.name })}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onClosePreview?.(tab.id);
+                    }}
+                  >
+                    <X size={13} strokeWidth={1.9} aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
           {currentEvent ? (
             <div
@@ -699,23 +772,25 @@ export function AppPane({
               ) : null}
             </div>
           ) : null}
-          <span className="app-pane-actions">
-            <button
-              type="button"
-              className="app-pane-btn"
-              aria-label={t("apps.refreshFrame")}
-              title={t("apps.refreshFrame")}
-              onClick={() => void refresh(currentKey)}
-              disabled={refreshingKey !== null}
-            >
-              <RefreshCw
-                size={15}
-                strokeWidth={1.75}
-                aria-hidden="true"
-                className={refreshingKey === currentKey ? "spin" : undefined}
-              />
-            </button>
-          </span>
+          {current ? (
+            <span className="app-pane-actions">
+              <button
+                type="button"
+                className="app-pane-btn"
+                aria-label={t("apps.refreshFrame")}
+                title={t("apps.refreshFrame")}
+                onClick={() => void refresh(currentKey)}
+                disabled={refreshingKey !== null}
+              >
+                <RefreshCw
+                  size={15}
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                  className={refreshingKey === currentKey ? "spin" : undefined}
+                />
+              </button>
+            </span>
+          ) : null}
         </header>
         {records.map((record) => {
           const instanceId = record.instanceId;
@@ -804,6 +879,30 @@ export function AppPane({
                   }}
                 />
               ) : null}
+            </div>
+          );
+        })}
+        {previewTabs.map((tab) => {
+          const selected = tab.id === selectedKey;
+          return (
+            <div
+              key={tab.id}
+              className="app-pane-panel"
+              role="tabpanel"
+              aria-hidden={!selected}
+              style={{ display: selected ? "flex" : "none" }}
+            >
+              <FilePreview
+                layout="pane"
+                name={tab.name}
+                size={tab.size}
+                src={tab.src}
+                file={tab.file}
+                path={tab.path}
+                mime={tab.mime}
+                content={tab.content}
+                onClose={() => onClosePreview?.(tab.id)}
+              />
             </div>
           );
         })}

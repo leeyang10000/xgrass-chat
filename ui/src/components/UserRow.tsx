@@ -8,8 +8,8 @@ import { useLocale } from "../lib/locale";
 import { transport } from "../transport";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { extensionOf, hasImageExtension, isStreamMediaName } from "../preview";
+import { useOpenPreview } from "../lib/previewPaneContext";
 import { FilePreview, formatBytes } from "./FilePreview";
-import { ImageLightbox } from "./ImageLightbox";
 import { Markdown } from "./Markdown";
 import { QuotePreview } from "./QuotePreview";
 import { ScheduleCard } from "./ScheduleCard";
@@ -93,7 +93,7 @@ export function UserRow({
 }) {
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(entry.text);
-  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
+  const openPane = useOpenPreview();
   const [filePreview, setFilePreview] = useState<{
     attachment: AttachmentRef;
     src: string;
@@ -114,8 +114,30 @@ export function UserRow({
               <AttachmentTile
                 key={`${attachment.name}-${index}`}
                 attachment={attachment}
-                onPreview={(src, alt) => setLightbox({ src, alt })}
-                onPreviewFile={(src) => setFilePreview({ attachment, src })}
+                onPreview={(src, alt) => {
+                  if (openPane) {
+                    openPane({
+                      name: alt || attachment.name,
+                      src: isStreamMediaName(attachment.name) ? undefined : src,
+                      path: attachment.path,
+                      size: attachment.size,
+                    });
+                    return;
+                  }
+                  setFilePreview({ attachment, src });
+                }}
+                onPreviewFile={(src) => {
+                  if (openPane) {
+                    openPane({
+                      name: attachment.name,
+                      src: isStreamMediaName(attachment.name) ? undefined : src,
+                      path: attachment.path,
+                      size: attachment.size,
+                    });
+                    return;
+                  }
+                  setFilePreview({ attachment, src });
+                }}
               />
             ))}
           </div>
@@ -158,13 +180,6 @@ export function UserRow({
         </div>
       </div>
     </div>
-    {lightbox ? (
-      <ImageLightbox
-        src={lightbox.src}
-        alt={lightbox.alt}
-        onClose={() => setLightbox(null)}
-      />
-    ) : null}
     {filePreview ? (
       <FilePreview
         name={filePreview.attachment.name}

@@ -994,6 +994,7 @@ struct AppearanceRequest {
     app_split_ratio: Option<f64>,
     code_block_collapsed: Option<bool>,
     allow_unlimited_thinking: Option<bool>,
+    preview_mode: Option<String>,
 }
 
 async fn apply_appearance(
@@ -1018,6 +1019,7 @@ async fn apply_appearance(
         request.app_split_ratio,
         request.code_block_collapsed,
         request.allow_unlimited_thinking,
+        request.preview_mode,
     ) {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),

@@ -11,6 +11,7 @@ import {
   presentedTypeLabel,
 } from "../present";
 import { transport } from "../transport";
+import { useOpenPreview } from "../lib/previewPaneContext";
 import { FilePreview } from "./FilePreview";
 import { TaskMention } from "./TaskMention";
 
@@ -27,7 +28,7 @@ function cardDescription(description: string | undefined, fallback: string): str
 
 /**
  * The turn-tail file cards for `present`. Each file is its own row in the
- * reply column. Clicking the card opens the existing preview overlay; the
+ * reply column. Clicking the card opens a right-pane preview tab; the
  * folder control reveals the file in the OS file manager.
  */
 function mentionForFile(
@@ -54,6 +55,7 @@ export function PresentedFiles({
   tasks?: readonly TaskMentionRef[];
 }) {
   const { t } = useLocale();
+  const openPane = useOpenPreview();
   const [openPath, setOpenPath] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const files = mergePresentedFiles(rawFiles, []);
@@ -73,7 +75,13 @@ export function PresentedFiles({
               presentedTypeLabel(name, t("common.file")),
             );
             const task = mentionForFile(file, tasks);
-            const openPreview = () => setOpenPath(file.path);
+            const openPreview = () => {
+              if (openPane) {
+                openPane({ name, path: file.path });
+                return;
+              }
+              setOpenPath(file.path);
+            };
             const openTab = () => {
               void transport.openInNewTab({ path: file.path, name }).catch((error: unknown) => {
                 const blocked =

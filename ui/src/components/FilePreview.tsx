@@ -291,9 +291,8 @@ function useMediaSource({
 }
 
 /**
- * Overlay for an attachment or presented file. A pending composer `File`
- * (bytes and object URLs live in this process) and a transcript chip opened
- * from history (`path` served by the shell) share the same viewers.
+ * Attachment / presented-file viewer. Desktop can open it as a right-pane tab
+ * (`layout="pane"`) or as an overlay dialog, following General settings.
  */
 export function FilePreview({
   name,
@@ -303,6 +302,7 @@ export function FilePreview({
   path,
   mime,
   content,
+  layout = "dialog",
   onClose,
 }: {
   name: string;
@@ -313,10 +313,12 @@ export function FilePreview({
   mime?: string;
   /** Embedded text for a card whose file is no longer on disk. */
   content?: string;
+  layout?: "dialog" | "pane";
   onClose: () => void;
 }) {
   const { t } = useLocale();
-  useDialogChrome(true);
+  const isPane = layout === "pane";
+  useDialogChrome(!isPane);
   const { copied, onCopy } = useClipboardCopy(path ?? "");
   const extension = extensionOf(name);
   const embedded =
@@ -360,6 +362,10 @@ export function FilePreview({
   const requestClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
+    if (isPane) {
+      onCloseRef.current();
+      return;
+    }
     const overlay = overlayRef.current;
     if (overlay) {
       overlay.style.opacity = "0";
@@ -378,9 +384,10 @@ export function FilePreview({
         onCloseRef.current();
       });
     });
-  }, []);
+  }, [isPane]);
 
   useEffect(() => {
+    if (isPane) return;
     restoreRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (kind !== "audio" && kind !== "video") {
@@ -431,15 +438,16 @@ export function FilePreview({
         node.focus({ preventScroll: true });
       }, 0);
     };
-  }, [kind, requestClose]);
+  }, [isPane, kind, requestClose]);
 
   useEffect(() => {
+    if (isPane) return;
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previous;
     };
-  }, []);
+  }, [isPane]);
 
   useEffect(() => {
     if (!needsBytes(kind)) return;
@@ -566,110 +574,103 @@ export function FilePreview({
     viewMode === "preview" &&
     (HTML_PREVIEW_EXTENSIONS.has(extension) || SVG_PREVIEW_EXTENSIONS.has(extension));
 
-  return createPortal(
+  const card = (
     <div
-      ref={overlayRef}
-      className="attachment-preview-overlay"
-      onMouseDown={(event) => {
-        if (event.target !== event.currentTarget) return;
-        requestClose();
-      }}
+      ref={cardRef}
+      className="attachment-preview-card"
+      data-kind={kind}
+      role={isPane ? undefined : "dialog"}
+      aria-modal={isPane ? undefined : "true"}
+      aria-label={name}
     >
-      <div
-        ref={cardRef}
-        className="attachment-preview-card"
-        data-kind={kind}
-        role="dialog"
-        aria-modal="true"
-        aria-label={name}
+      <header
+        className="attachment-preview-head"
+        ref={headRef}
+        hidden={kind === "audio" || kind === "video"}
       >
-        <header
-          className="attachment-preview-head"
-          ref={headRef}
-          hidden={kind === "audio" || kind === "video"}
-        >
-          <span className="attachment-preview-title" title={name}>
-            {name}
-          </span>
-          {size ? <span className="attachment-preview-size">{formatBytes(size)}</span> : null}
-          {canSwitchView ? (
-            <div
-              className="attachment-preview-modes"
-              role="group"
-              aria-label={`${t("common.preview")} / ${t("common.code")}`}
-            >
-              <button
-                type="button"
-                className="attachment-preview-mode"
-                aria-pressed={viewMode === "preview"}
-                onClick={() => setViewMode("preview")}
-              >
-                {t("common.preview")}
-              </button>
-              <button
-                type="button"
-                className="attachment-preview-mode"
-                aria-pressed={viewMode === "code"}
-                onClick={() => setViewMode("code")}
-              >
-                {t("common.code")}
-              </button>
-            </div>
-          ) : null}
-          {path || file || content !== undefined ? (
+        <span className="attachment-preview-title" title={name}>
+          {name}
+        </span>
+        {size ? <span className="attachment-preview-size">{formatBytes(size)}</span> : null}
+        {canSwitchView ? (
+          <div
+            className="attachment-preview-modes"
+            role="group"
+            aria-label={`${t("common.preview")} / ${t("common.code")}`}
+          >
             <button
               type="button"
-              className="attachment-preview-action"
-              aria-label={
-                transport.capabilities().openExternalUrl
-                  ? t("attachment.openExternal")
-                  : t("attachment.openTab")
-              }
-              title={
-                transport.capabilities().openExternalUrl
-                  ? t("attachment.openExternal")
-                  : t("attachment.openTab")
-              }
-              onClick={() => {
-                void transport
-                  .openInNewTab({ path, file, text: content, name, mime })
-                  .catch((error: unknown) => {
-                    const blocked =
-                      error instanceof HarnessError && error.code === "popup_blocked";
-                    toast.error(
-                      blocked
-                        ? t("attachment.popupBlocked")
-                        : error instanceof Error
-                          ? error.message
-                          : t("attachment.unreadable"),
-                    );
-                  });
-              }}
+              className="attachment-preview-mode"
+              aria-pressed={viewMode === "preview"}
+              onClick={() => setViewMode("preview")}
             >
-              <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
-              <span>
-                {transport.capabilities().openExternalUrl
-                  ? t("attachment.openExternal")
-                  : t("attachment.openTab")}
-              </span>
+              {t("common.preview")}
             </button>
-          ) : null}
-          {path ? (
             <button
               type="button"
-              className="attachment-preview-action"
-              aria-label={copied ? t("common.copied") : t("plan.copyPath")}
-              title={copied ? t("common.copied") : t("plan.copyPath")}
-              onClick={onCopy}
+              className="attachment-preview-mode"
+              aria-pressed={viewMode === "code"}
+              onClick={() => setViewMode("code")}
             >
-              {copied ? (
-                <Check size={14} strokeWidth={1.9} aria-hidden="true" />
-              ) : (
-                <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
-              )}
-              <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
+              {t("common.code")}
             </button>
-          ) : null}
+          </div>
+        ) : null}
+        {path || file || content !== undefined ? (
+          <button
+            type="button"
+            className="attachment-preview-action"
+            aria-label={
+              transport.capabilities().openExternalUrl
+                ? t("attachment.openExternal")
+                : t("attachment.openTab")
+            }
+            title={
+              transport.capabilities().openExternalUrl
+                ? t("attachment.openExternal")
+                : t("attachment.openTab")
+            }
+            onClick={() => {
+              void transport
+                .openInNewTab({ path, file, text: content, name, mime })
+                .catch((error: unknown) => {
+                  const blocked =
+                    error instanceof HarnessError && error.code === "popup_blocked";
+                  toast.error(
+                    blocked
+                      ? t("attachment.popupBlocked")
+                      : error instanceof Error
+                        ? error.message
+                        : t("attachment.unreadable"),
+                  );
+                });
+            }}
+          >
+            <ExternalLink size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>
+              {transport.capabilities().openExternalUrl
+                ? t("attachment.openExternal")
+                : t("attachment.openTab")}
+            </span>
+          </button>
+        ) : null}
+        {path ? (
+          <button
+            type="button"
+            className="attachment-preview-action"
+            aria-label={copied ? t("common.copied") : t("plan.copyPath")}
+            title={copied ? t("common.copied") : t("plan.copyPath")}
+            onClick={onCopy}
+          >
+            {copied ? (
+              <Check size={14} strokeWidth={1.9} aria-hidden="true" />
+            ) : (
+              <Copy size={14} strokeWidth={1.8} aria-hidden="true" />
+            )}
+            <span>{copied ? t("common.copied") : t("plan.copyPath")}</span>
+          </button>
+        ) : null}
+        {isPane ? null : (
           <button
             ref={closeRef}
             type="button"
@@ -680,15 +681,36 @@ export function FilePreview({
           >
             <X size={15} strokeWidth={1.9} aria-hidden="true" />
           </button>
-        </header>
-        <div
-          className="attachment-preview-body"
-          data-kind={kind}
-          data-view={htmlView ? "html" : undefined}
-        >
-          {body}
-        </div>
+        )}
+      </header>
+      <div
+        className="attachment-preview-body"
+        data-kind={kind}
+        data-view={htmlView ? "html" : undefined}
+      >
+        {body}
       </div>
+    </div>
+  );
+
+  if (isPane) {
+    return (
+      <div ref={overlayRef} className="attachment-preview-pane">
+        {card}
+      </div>
+    );
+  }
+
+  return createPortal(
+    <div
+      ref={overlayRef}
+      className="attachment-preview-overlay"
+      onMouseDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        requestClose();
+      }}
+    >
+      {card}
     </div>,
     dialogPortalTarget(),
   );

@@ -300,6 +300,9 @@ pub struct Settings {
     /// run a long chain of thought. Absent means true. Obvious repetition
     /// loops are still interrupted.
     pub allow_unlimited_thinking: Option<bool>,
+    /// Desktop file preview: `tab` (right-pane tab, default) or `dialog`.
+    /// Mobile clients ignore this field.
+    pub preview_mode: Option<String>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
 }
@@ -401,6 +404,11 @@ impl Settings {
         }
         if let Some(v) = patch.allow_unlimited_thinking {
             self.allow_unlimited_thinking = Some(v);
+        }
+        if let Some(value) = nonempty(&patch.preview_mode) {
+            if matches!(value.as_str(), "tab" | "dialog") {
+                self.preview_mode = Some(value);
+            }
         }
         if let Some(ratio) = patch.app_split_ratio {
             if ratio.is_finite() {
@@ -678,6 +686,14 @@ impl Settings {
     /// Whether code blocks start collapsed, defaulting to true.
     pub fn code_block_collapsed(&self) -> bool {
         self.code_block_collapsed.unwrap_or(true)
+    }
+
+    /// Desktop file preview layout: `tab` (default) or `dialog`. Mobile ignores this.
+    pub fn preview_mode_name(&self) -> &'static str {
+        match self.preview_mode.as_deref() {
+            Some("dialog") => "dialog",
+            _ => "tab",
+        }
     }
 
     /// Whether local thinking length/time caps are lifted, defaulting to true.
@@ -1820,6 +1836,42 @@ mod tests {
         });
         assert_eq!(loaded.code_block_collapsed, Some(true));
         assert!(loaded.code_block_collapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_mode_round_trips_and_defaults_to_tab() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.preview_mode_name(), "tab");
+        Settings::save(&db, &settings).unwrap();
+        assert_eq!(Settings::load(&db).unwrap().preview_mode_name(), "tab");
+
+        settings.merge(Settings {
+            preview_mode: Some("dialog".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.preview_mode_name(), "dialog");
+        Settings::save(&db, &settings).unwrap();
+        let mut loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.preview_mode.as_deref(), Some("dialog"));
+        assert_eq!(loaded.preview_mode_name(), "dialog");
+
+        loaded.merge(Settings::default());
+        assert_eq!(loaded.preview_mode_name(), "dialog");
+        loaded.merge(Settings {
+            preview_mode: Some("tab".into()),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.preview_mode_name(), "tab");
+        loaded.merge(Settings {
+            preview_mode: Some("modal".into()),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.preview_mode_name(), "tab");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
