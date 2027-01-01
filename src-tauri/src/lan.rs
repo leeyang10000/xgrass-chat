@@ -573,9 +573,23 @@ fn pinned_ca_for(app: &tauri::AppHandle, origin: &str) -> Option<String> {
 }
 
 fn relay_error(status: u16, message: &str) -> axum::response::Response {
-    let mut response = axum::response::Response::new(axum::body::Body::from(message.to_string()));
+    let code = if status == 403 {
+        if message.contains("not pinned") {
+            "lan_unpinned"
+        } else {
+            "forbidden"
+        }
+    } else {
+        "lan_proxy_error"
+    };
+    let body = serde_json::json!({ "code": code, "message": message }).to_string();
+    let mut response = axum::response::Response::new(axum::body::Body::from(body));
     *response.status_mut() =
         axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_REQUEST);
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
     response
 }
 
@@ -640,6 +654,8 @@ async fn relay_handler(
                 | "proxy-connection"
                 | "te"
                 | "trailer"
+                | "origin"
+                | "referer"
         ) {
             continue;
         }

@@ -1354,7 +1354,7 @@ fn relay_access_error(err: crate::relay::access::AccessError) -> Response {
     response
 }
 
-fn require_interactive_session(user: &AuthUser) -> Result<String, Response> {
+fn require_interactive_session(user: &AuthUser) -> Result<(), Response> {
     if !user.is_web_session() {
         return Err(error_response(
             StatusCode::FORBIDDEN,
@@ -1362,14 +1362,72 @@ fn require_interactive_session(user: &AuthUser) -> Result<String, Response> {
             "interactive login session required; PATs, device credentials and node keys cannot issue relay access",
         ));
     }
-    let Some(client_id) = user.session.client_id.clone() else {
-        return Err(error_response(
+    Ok(())
+}
+
+async fn interactive_client_id(
+    state: &ServerState,
+    user: &AuthUser,
+    headers: &axum::http::HeaderMap,
+) -> Result<String, Response> {
+    require_interactive_session(user)?;
+    if let Some(client_id) = user
+        .session
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(client_id.to_string());
+    }
+    let kind = if user.via_cookie {
+        "web"
+    } else {
+        client_kind_of(true, headers, None)
+    };
+    let label = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(120).collect::<String>());
+    match state
+        .store
+        .ensure_session_client(
+            &user.session.session_id,
+            &user.session.user_id,
+            kind,
+            label.as_deref(),
+        )
+        .await
+    {
+        Ok(client_id) => Ok(client_id),
+        Err(LoginSessionError::Unauthorized) => Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "login session is no longer valid",
+        )),
+        Err(LoginSessionError::Quota { code, used, limit }) => Err(json_no_store_status(
+            StatusCode::CONFLICT,
+            crate::policy::quota_error_json(
+                if code == "login_client_limit" {
+                    crate::policy::LimitKind::LoginClients
+                } else {
+                    crate::policy::LimitKind::LoginClients
+                },
+                used,
+                limit,
+            ),
+        )),
+        Err(LoginSessionError::Store(error)) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            &error,
+        )),
+        Err(_) => Err(error_response(
             StatusCode::FORBIDDEN,
             "remote_denied",
-            "sign in again to register a trusted client installation before remote access",
-        ));
-    };
-    Ok(client_id)
+            "could not register a trusted client installation for this login session",
+        )),
+    }
 }
 
 fn relay_request_origin(
@@ -1400,7 +1458,7 @@ async fn create_relay_session(
     user: AuthUser,
     Json(request): Json<CreateRelaySessionRequest>,
 ) -> Response {
-    let client_id = match require_interactive_session(&user) {
+    let client_id = match interactive_client_id(&state, &user, &headers).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -1463,7 +1521,7 @@ async fn renew_relay_session(
     headers: axum::http::HeaderMap,
     user: AuthUser,
 ) -> Response {
-    let client_id = match require_interactive_session(&user) {
+    let client_id = match interactive_client_id(&state, &user, &headers).await {
         Ok(value) => value,
         Err(response) => return response,
     };

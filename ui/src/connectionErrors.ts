@@ -11,6 +11,7 @@ export function errText(error: unknown): string {
 /** True for the loopback LAN relay's 403 when the origin has no pinned cert. */
 export function isLanProxyPinMiss(error: HarnessError): boolean {
   if (error.status !== 403) return false;
+  if (error.code === "lan_unpinned") return true;
   const message = error.message || "";
   return (
     /LAN origin is not pinned/i.test(message) ||
@@ -20,9 +21,12 @@ export function isLanProxyPinMiss(error: HarnessError): boolean {
 }
 
 function needsClientInstallation(error: HarnessError): boolean {
-  if (error.code === "remote_denied") return true;
   const message = error.message || "";
-  return /client_id/i.test(message) || /trusted client installation/i.test(message);
+  return (
+    /client_id/i.test(message) ||
+    /trusted client installation/i.test(message) ||
+    /sign in again to register/i.test(message)
+  );
 }
 
 /** Human-readable reason for a 403, keeping distinct node/relay failure codes. */
@@ -35,6 +39,31 @@ export function describeForbiddenError(error: HarnessError): string {
   }
   if (needsClientInstallation(error)) {
     return "请重新登录以登记客户端安装（403）";
+  }
+  if (error.code === "remote_denied") {
+    const message = error.message || "";
+    if (/not allowed for this account|remote access is not allowed/i.test(message)) {
+      return "当前账号未被允许远程访问（403）";
+    }
+    if (/disabled on the harness/i.test(message)) {
+      return "该设备未开启远程访问（403）";
+    }
+    if (/no bound owner/i.test(message)) {
+      return "该设备尚未绑定账号（403）";
+    }
+    if (/no relay allocation|not in the relay pilot/i.test(message)) {
+      return "该设备尚未分配中继（403）";
+    }
+    if (/not allowed for the harness owner/i.test(message)) {
+      return "设备所有者未被允许开启中继（403）";
+    }
+    if (/shared access is not allowed/i.test(message)) {
+      return "跨账号共享访问未被允许（403）";
+    }
+    if (/not available to this account|not claimed by this account/i.test(message)) {
+      return "当前账号没有这台设备的授权密钥（403）";
+    }
+    return "远程访问被拒绝（403）";
   }
   return "该凭据权限不足（403），没有访问此接口的权限";
 }

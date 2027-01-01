@@ -479,6 +479,43 @@ test("register sends the required invite_code field", async () => {
   }
 });
 
+test("login sends a stored client_install credential for desktop", async () => {
+  const original = globalThis.fetch;
+  let seenBody: unknown = null;
+  globalThis.fetch = function fetch(_input: RequestInfo | URL, init?: RequestInit) {
+    seenBody = init?.body ? JSON.parse(String(init.body)) : null;
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          user: { id: "u1", email: "a@b.c", created_at: "2026-01-01T00:00:00Z" },
+          token: "xs_desktop",
+          token_kind: "session",
+          client_id: "cli_1",
+          client_credential: "xgc_new",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+  } as typeof fetch;
+  try {
+    const client = new ServerClient({
+      baseUrl: RELEASE_SERVER_URL,
+      useCookies: false,
+    });
+    const result = await client.login("a@b.c", "password12", "desktop", "xgc_stored");
+    assert.deepEqual(seenBody, {
+      email: "a@b.c",
+      password: "password12",
+      client: "desktop",
+      client_install: "xgc_stored",
+    });
+    assert.equal(result.client_id, "cli_1");
+    assert.equal(result.client_credential, "xgc_new");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test("server URL policy keeps dev/release/web origins consistent", () => {
   assert.equal(normalizeServerUrl(" http://127.0.0.1:3100/ "), "http://127.0.0.1:3100");
   assert.equal(normalizeServerUrl("https://chat.example.com/"), "https://chat.example.com");

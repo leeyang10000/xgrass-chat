@@ -322,3 +322,41 @@ test("node credential-type 403 on /api/meta stays terminal and does not try rela
   assert.equal(configureCalls[0].token, "xg_claimed_server");
   assert.equal(configureCalls.some((call) => call.source === "relay"), false);
 });
+
+test("skipLan connects the same account key through the relay only", async () => {
+  const configureCalls: ConfigureNodeInput[] = [];
+  const result = await connectAccountDevice({
+    key: debianKey(),
+    isTauri: true,
+    serverUrl: SERVER_URL,
+    sidecar: null,
+    skipLan: true,
+    lanWaitMs: 10,
+    deps: {
+      loadLanNodes: async () => [
+        {
+          harnessId: "h_debian",
+          name: "debian",
+          origin: SAVED_LAN_ORIGIN,
+          token: "xg_stale_local_key",
+        },
+      ],
+      loadLanTrusted: async () => ({ [SAVED_LAN_ORIGIN]: "PEM-DEBIAN" }),
+      discoverLan: async () => {
+        throw new Error("LAN discovery should not run when skipLan is set");
+      },
+      verifyLan: async () => {
+        throw new Error("LAN verify should not run when skipLan is set");
+      },
+      configureNode: async (input) => {
+        configureCalls.push(input);
+        return connectionFor(input);
+      },
+    },
+  });
+  assert.equal(configureCalls.length, 1);
+  assert.equal(configureCalls[0].source, "relay");
+  assert.equal(configureCalls[0].origin, RELAY_ORIGIN);
+  assert.equal(configureCalls[0].token, "xg_claimed_server");
+  assert.equal(result.source, "relay");
+});

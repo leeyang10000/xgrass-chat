@@ -852,6 +852,78 @@ impl ServerStore {
         })
     }
 
+    /// Bind a client installation onto an interactive login session that was
+    /// issued before installations existed. Does not increase login-client
+    /// quota: the live session already counted as a legacy client.
+    pub async fn ensure_session_client(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        client_kind: &str,
+        label: Option<&str>,
+    ) -> Result<String, LoginSessionError> {
+        let now = now_utc();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| LoginSessionError::Store("begin session client bind failed".into()))?;
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT CONVERT(client_id USING utf8mb4) FROM sessions WHERE id = ? AND user_id = ? AND kind = 'session' AND revoked_at IS NULL AND expires_at > ? FOR UPDATE",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .bind(&now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| LoginSessionError::Store("lock login session failed".into()))?;
+        let Some((existing,)) = row else {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Unauthorized);
+        };
+        if let Some(client_id) = existing
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            tx.commit()
+                .await
+                .map_err(|_| LoginSessionError::Store("commit session client bind failed".into()))?;
+            return Ok(client_id);
+        }
+        let id = random_id("cli_");
+        let credential = random_token("xgc_");
+        sqlx::query(
+            "INSERT INTO client_installations (id, user_id, credential_digest, client_kind, label, created_at, last_seen_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(token_digest(&credential))
+        .bind(client_kind)
+        .bind(label)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| LoginSessionError::Store("create client installation failed".into()))?;
+        let updated = sqlx::query(
+            "UPDATE sessions SET client_id = ? WHERE id = ? AND user_id = ? AND kind = 'session' AND client_id IS NULL AND revoked_at IS NULL",
+        )
+        .bind(&id)
+        .bind(session_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| LoginSessionError::Store("bind client installation failed".into()))?;
+        if updated.rows_affected() == 0 {
+            let _ = tx.rollback().await;
+            return Err(LoginSessionError::Unauthorized);
+        }
+        tx.commit()
+            .await
+            .map_err(|_| LoginSessionError::Store("commit session client bind failed".into()))?;
+        Ok(id)
+    }
+
     pub async fn find_session(&self, token: &str) -> Result<Option<AuthSession>, String> {
         let digest = token_digest(token);
         let now = now_utc();

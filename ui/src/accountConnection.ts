@@ -23,6 +23,7 @@ import {
   loadLanTrusted,
   forgetStoredLanNode,
   rememberLanNode,
+  rememberLanTrusted,
 } from "./lanNodes.ts";
 import { isLanRelayFallbackError } from "./connectionErrors.ts";
 
@@ -48,6 +49,8 @@ export interface ConnectAccountDeviceOptions {
   isCurrent?: () => boolean;
   /** Maximum LAN discovery wait for remote targets. */
   lanWaitMs?: number;
+  /** Skip LAN candidates and go straight to the trusted relay. */
+  skipLan?: boolean;
   /** Test/embedding seam; production uses the Tauri bridge and transport. */
   deps?: AccountConnectionDeps;
 }
@@ -205,7 +208,7 @@ export async function connectAccountDevice(
   const lanCandidates: ConnectionCandidate[] = [];
   let lanVerificationError: unknown = null;
   let trusted: Record<string, string> = {};
-  if (isTauri) {
+  if (isTauri && !options.skipLan) {
     const [loadedTrusted, savedNodes, discovered] = await Promise.all([
       deps.loadLanTrusted().catch((): Record<string, string> => ({})),
       deps.loadLanNodes().catch((): SavedLanNode[] => []),
@@ -310,6 +313,9 @@ export async function connectAccountDevice(
         accountBound: true,
       });
       check();
+      if (candidate.kind === "lan" && connection.trustedCa) {
+        void rememberLanTrusted(connection.origin, connection.trustedCa).catch(() => {});
+      }
       return connection;
     } catch (error) {
       if (error instanceof HarnessError && error.code === "stale_connection") throw error;

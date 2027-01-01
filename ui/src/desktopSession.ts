@@ -18,12 +18,15 @@ import {
 import {
   SERVER_URL_PREF_KEY,
   clearBoundServerSession,
+  clearClientInstall,
   loadBoundServerSession,
+  loadClientInstall,
   loadLastDevice,
   noteSessionReadRetry,
   rememberLastDevice,
   resolveDesktopServerUrl,
   saveBoundServerSession,
+  saveClientInstall,
   type BoundSessionLoadResult,
   type StoreErrorKind,
 } from "./serverSession.ts";
@@ -335,6 +338,7 @@ export class DesktopSessionController {
   private healthInFlight = false;
   private healthAttempt = 0;
   private keysAttempt = 0;
+  private lanRelayFallbackInFlight = false;
   private visibilityHandler: (() => void) | null = null;
 
   constructor() {
@@ -1330,6 +1334,7 @@ export class DesktopSessionController {
     key: ClaimedKey,
     keys: ClaimedKey[],
     sidecar: SidecarInfo | null,
+    options: { skipLan?: boolean } = {},
   ): Promise<{ ok: boolean; error?: string }> {
     const label = this.keyLabel(key, keys);
     const target: SessionTarget = { harnessId: key.harness_id, label };
@@ -1349,11 +1354,13 @@ export class DesktopSessionController {
         isTauri: desktop.isTauri,
         serverUrl: this.state.serverUrl,
         sidecar,
+        skipLan: options.skipLan,
         isCurrent: () => epoch === this.epoch,
       });
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
       await rememberLastDevice(this.state.serverUrl, user.id, key.harness_id).catch(() => {});
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
+      this.lanRelayFallbackInFlight = false;
       this.setState({
         status: "ready",
         user,
@@ -1369,6 +1376,7 @@ export class DesktopSessionController {
       diagEvent(this.diagOp, "final", { page: "ready" });
       return { ok: true };
     } catch (error) {
+      this.lanRelayFallbackInFlight = false;
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
       if (error instanceof HarnessError && error.code === "stale_connection") {
         return { ok: false, error: "连接选择已变更" };
@@ -1418,19 +1426,33 @@ export class DesktopSessionController {
     try {
       const client = this.serverClient(null);
       if (mode === "register") client.setBearer(null);
-      const result =
+      const clientName = desktop.isTauri ? "desktop" : "web";
+      const storedInstall = desktop.isTauri
+        ? await loadClientInstall(this.state.serverUrl)
+        : null;
+      const authenticateOnce = (install: string | null) =>
         mode === "register"
-          ? await client.register(
+          ? client.register(
               email.trim(),
               password,
               inviteCode.trim(),
-              desktop.isTauri ? "desktop" : "web",
+              clientName,
+              install,
             )
-          : await client.login(
-              email.trim(),
-              password,
-              desktop.isTauri ? "desktop" : "web",
-            );
+          : client.login(email.trim(), password, clientName, install);
+      let result;
+      try {
+        result = await authenticateOnce(storedInstall);
+      } catch (error) {
+        const invalidInstall =
+          storedInstall &&
+          error instanceof ServerClientError &&
+          error.status === 403 &&
+          /installation credential is not valid/i.test(error.message);
+        if (!invalidInstall) throw error;
+        await clearClientInstall();
+        result = await authenticateOnce(null);
+      }
       if (startEpoch !== this.epoch) {
         // Logout, a newer restore or Server switch won while login was in
         // flight. Never let the late success overwrite that newer outcome.
@@ -1461,6 +1483,9 @@ export class DesktopSessionController {
         if (!result.token) throw new ServerClientError("登录响应缺少会话凭据", { status: 500 });
         try {
           await saveBoundServerSession(this.state.serverUrl, result.token, result.user.id);
+          if (result.client_credential) {
+            await saveClientInstall(this.state.serverUrl, result.client_credential);
+          }
           // Keep the resolved Server origin preference aligned with the bound
           // session so a restart never falls back to the dev default 3100
           // while the stored session lives on another origin.
@@ -1584,6 +1609,21 @@ export class DesktopSessionController {
   handleAccountNodeAuthFailure(status = 401): boolean {
     const current = getConnection();
     if (!current?.accountBound || !this.state.user) return false;
+    if (
+      status === 403 &&
+      current.source === "lan" &&
+      !this.lanRelayFallbackInFlight
+    ) {
+      const key = this.state.keys.find(
+        (item) => item.harness_id === (current.harnessId ?? current.id),
+      );
+      if (key) {
+        this.lanRelayFallbackInFlight = true;
+        void this.connectKey(key, current.label, { skipLan: true });
+        return true;
+      }
+    }
+    this.lanRelayFallbackInFlight = false;
     this.epoch += 1;
     transport.disconnectNode(status === 403 ? "account_forbidden" : "account_key_rejected");
     this.setError(
@@ -1831,10 +1871,16 @@ export class DesktopSessionController {
   }
 
   /** Explicit account-device switch (also used after restore errors). */
-  async connectKey(key: ClaimedKey, displayName?: string): Promise<{ ok: boolean; error?: string }> {
+  async connectKey(
+    key: ClaimedKey,
+    displayName?: string,
+    options: { skipLan?: boolean } = {},
+  ): Promise<{ ok: boolean; error?: string }> {
     const user = this.state.user;
     if (!user) return { ok: false, error: "请先登录账号" };
-    if (this.state.connectingHarnessId) return { ok: false, error: "正在连接，请稍候" };
+    if (this.state.connectingHarnessId && !options.skipLan) {
+      return { ok: false, error: "正在连接，请稍候" };
+    }
     if (!desktop.isTauri && !claimedKeyIsRelayReady(key)) {
       return { ok: false, error: "暂无可用地址" };
     }
@@ -1852,6 +1898,7 @@ export class DesktopSessionController {
       { ...key },
       keys,
       getSidecarConnectionState().info,
+      { skipLan: options.skipLan },
     );
     if (!result.ok && hadConnection && epoch === this.epoch) {
       // Switching failed: keep the old verified chat available.

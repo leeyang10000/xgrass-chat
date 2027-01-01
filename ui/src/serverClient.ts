@@ -130,6 +130,8 @@ export interface ServerAuthResponse {
   csrf_token?: string;
   token?: string;
   token_kind?: string;
+  client_id?: string;
+  client_credential?: string;
 }
 
 export type RelayStatus =
@@ -296,7 +298,15 @@ function validateServerUser(raw: unknown): ServerUser {
 function validateAuthResponse(raw: unknown): ServerAuthResponse {
   if (!isRecord(raw)) throw invalidServerResponse("Server 登录响应无效");
   validateServerUser(raw.user);
-  for (const field of ["session_id", "expires_at", "csrf_token", "token", "token_kind"]) {
+  for (const field of [
+    "session_id",
+    "expires_at",
+    "csrf_token",
+    "token",
+    "token_kind",
+    "client_id",
+    "client_credential",
+  ]) {
     const value = raw[field];
     if (value !== undefined && value !== null && typeof value !== "string") {
       throw invalidServerResponse(`Server 登录响应字段 ${field} 无效`);
@@ -550,9 +560,16 @@ export class ServerClient {
     password: string,
     inviteCode: string,
     client: "web" | "desktop" = "web",
+    clientInstall?: string | null,
   ): Promise<ServerAuthResponse> {
     const result = await this.request<ServerAuthResponse>("/v1/auth/register", {
-      body: { email, password, invite_code: inviteCode, client },
+      body: {
+        email,
+        password,
+        invite_code: inviteCode,
+        client,
+        ...(clientInstall?.trim() ? { client_install: clientInstall.trim() } : {}),
+      },
       token: null,
       validate: validateAuthResponse,
     });
@@ -564,9 +581,15 @@ export class ServerClient {
     email: string,
     password: string,
     client: "web" | "desktop" = "web",
+    clientInstall?: string | null,
   ): Promise<ServerAuthResponse> {
     const result = await this.request<ServerAuthResponse>("/v1/auth/login", {
-      body: { email, password, client },
+      body: {
+        email,
+        password,
+        client,
+        ...(clientInstall?.trim() ? { client_install: clientInstall.trim() } : {}),
+      },
       token: null,
       validate: validateAuthResponse,
     });

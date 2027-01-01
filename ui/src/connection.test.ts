@@ -971,6 +971,13 @@ test("403 copy distinguishes origin, LAN certificate pin, missing client install
   assert.match(describeConnectError(remoteDenied), /客户端安装/);
   assert.doesNotMatch(describeConnectError(remoteDenied), /权限不足/);
 
+  const policyDenied = new HarnessError("remote access is not allowed for this account", {
+    status: 403,
+    code: "remote_denied",
+  });
+  assert.match(describeConnectError(policyDenied), /未被允许远程访问/);
+  assert.doesNotMatch(describeConnectError(policyDenied), /重新登录/);
+
   const missingClientId = new HarnessError("session has no client_id", {
     status: 403,
     code: "forbidden",

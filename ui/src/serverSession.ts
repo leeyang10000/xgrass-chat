@@ -17,6 +17,7 @@ import {
 
 export const SERVER_SESSION_KEY = "server_session_v2";
 export const LEGACY_SERVER_SESSION_KEY = "server_session";
+export const CLIENT_INSTALL_KEY = "server_client_install_v1";
 export const SERVER_URL_PREF_KEY = "server_url";
 export const LAST_DEVICES_PREF_KEY = "server_last_devices";
 export const MANUAL_NODES_KEY = "xgrass.manual_nodes";
@@ -540,6 +541,71 @@ export async function saveBoundServerSession(
   await enqueueSessionMutation(async () => {
     await desktop.secureStoreSet(SERVER_SESSION_KEY, JSON.stringify(envelope));
   });
+}
+
+function parseClientInstallRecord(
+  raw: string | null | undefined,
+  expectedUrl: string,
+): string | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.serverUrl !== "string" || typeof record.credential !== "string") {
+    return null;
+  }
+  const credential = record.credential.trim();
+  if (!credential) return null;
+  try {
+    if (normalizeServerUrl(record.serverUrl) !== normalizeServerUrl(expectedUrl)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return credential;
+}
+
+/** Desktop-only install credential; survives logout so the next login reuses it. */
+export async function loadClientInstall(serverUrl: string): Promise<string | null> {
+  if (!desktop.isTauri) return null;
+  let expectedOrigin: string;
+  try {
+    expectedOrigin = normalizeServerUrl(serverUrl);
+  } catch {
+    return null;
+  }
+  try {
+    const raw = await desktop.secureStoreGet(CLIENT_INSTALL_KEY);
+    return parseClientInstallRecord(raw, expectedOrigin);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveClientInstall(serverUrl: string, credential: string): Promise<void> {
+  if (!desktop.isTauri) return;
+  const origin = normalizeServerUrl(serverUrl);
+  const trimmed = credential.trim();
+  if (!trimmed) return;
+  await desktop.secureStoreSet(
+    CLIENT_INSTALL_KEY,
+    JSON.stringify({ serverUrl: origin, credential: trimmed }),
+  );
+}
+
+export async function clearClientInstall(): Promise<void> {
+  if (!desktop.isTauri) return;
+  try {
+    await desktop.secureStoreDelete(CLIENT_INSTALL_KEY);
+  } catch {
+    // Best-effort; a stale credential is retried without it on the next login.
+  }
 }
 
 export async function clearBoundServerSession(): Promise<void> {
