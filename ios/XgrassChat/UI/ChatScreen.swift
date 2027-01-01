@@ -70,6 +70,7 @@ struct ChatScreen: View {
         }
         .onPreferenceChange(MessageSelectionActive.self) { selectingMessage = $0 }
         .ignoresSafeArea(.container)
+        .ignoresSafeArea(.keyboard, edges: drawerOpen ? .bottom : [])
         .background(c.bg.ignoresSafeArea(.container))
     }
 
@@ -149,6 +150,7 @@ struct ChatScreen: View {
     }
 
     private func setDrawer(_ open: Bool) {
+        if drawerOpen != open { dismissKeyboard() }
         drawerOpen = open
     }
 
@@ -352,6 +354,7 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     }
 
     private func setDrawer(_ open: Bool) {
+        if self.open != open { dismissKeyboard() }
         dragState.reset()
         self.open = open
         motion.animate(to: open ? 1 : 0, animated: !reduceMotion)
@@ -752,6 +755,7 @@ struct DrawerView: View {
                 .padding(.bottom, UiSpace.huge)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottom) {
                 LinearGradient(colors: [c.bg.opacity(0), c.bg], startPoint: .top, endPoint: .bottom)
                     .overlay(alignment: .bottom) {
@@ -790,6 +794,7 @@ struct DrawerView: View {
         .padding(.leading, safeInsets.leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(c.bg)
+        .ignoresSafeArea(.keyboard)
         .task(id: session.generation) {
             taskItems = []
             taskHasMore = false
