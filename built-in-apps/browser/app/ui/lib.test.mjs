@@ -1822,6 +1822,14 @@ test("shell markup and styles follow the redesign contract", () => {
   const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   assert.ok(html.includes('role="tablist"'), "tab strip is a tablist");
+  assert.ok(
+    html.indexOf('class="tab-cluster"') < html.indexOf('id="tab-list"') &&
+      html.indexOf('id="tab-list"') < html.indexOf('id="new-tab"') &&
+      html.indexOf('id="new-tab"') < html.indexOf('id="tab-select"'),
+    "new-tab sits with the tabs, before the overflow select",
+  );
+  assert.ok(css.includes(".tab-cluster") && css.includes("flex: 0 1 auto"), "plus stays beside the last tab");
+  assert.ok(app.includes("onAuxclick") && app.includes("button === 1"), "middle-click closes a tab");
   assert.ok(html.includes('role="radiogroup"'), "quality is a radio group");
   assert.ok(html.includes('id="connection-pop"') && html.includes('aria-haspopup="dialog"'), "connection popover");
   assert.ok(html.includes('id="control-shield"'), "input shield for Agent-held tabs");
@@ -1907,6 +1915,19 @@ test("tab strip groups visually, keeps the host DOM order, and uses a roving tab
   // End jumps to the last visual tab (the Agent group).
   harness.document.activeElement.dispatch("keydown", { key: "End" });
   assert.equal(harness.document.activeElement.getAttribute("data-tab-id"), "agent-1");
+});
+
+test("middle-click closes a tab without selecting it", async () => {
+  const harness = await bootShellHarness([SHELL_TABS[0], SHELL_TABS[2]]);
+  const { elements } = harness;
+  const first = elements["tab-list"].children[0];
+  assert.equal(first.getAttribute("data-tab-id"), "tab-a");
+  first.dispatch("mousedown", { button: 1 });
+  first.dispatch("auxclick", { button: 1 });
+  await flushAsync();
+  assert.equal(elements["tab-list"].children.length, 1);
+  assert.equal(elements["tab-list"].children[0].getAttribute("data-tab-id"), "tab-b");
+  assert.equal(elements["tab-list"].children[0].getAttribute("aria-selected"), "true");
 });
 
 test("Agent tabs get a driver bar with take/return control and a shield that blocks page input", async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { KeyboardEvent, PointerEvent } from "react";
+import type { KeyboardEvent, MouseEvent, PointerEvent } from "react";
 import {
   FileCode2,
   FileImage,
@@ -28,6 +28,7 @@ import {
   parseOpenLibraryTaskMessage,
   parseTasksPreviewMessage,
   freezeLaunchFrameSrc,
+  APP_PANE_FRAME_SANDBOX,
   resolveAppPaneLaunch,
   visibleAppProxyPhase,
   withLaunchAppearance,
@@ -79,6 +80,20 @@ export interface AppPaneProps {
   /** Pending cross-app navigation requests to deliver to an open iframe. */
   pendingKnowledgeImport?: { artifactId: string; nonce: number } | null;
   pendingLibraryTask?: { taskId: number; nonce: number } | null;
+}
+
+function isMiddleButton(event: { button: number }) {
+  return event.button === 1;
+}
+
+function closeTabOnMiddleClick(
+  event: MouseEvent<HTMLElement>,
+  close: () => void,
+) {
+  if (!isMiddleButton(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  close();
 }
 
 function frameOrigin(
@@ -651,6 +666,12 @@ export function AppPane({
                   className="app-pane-tab"
                   data-selected={selected || undefined}
                   role="presentation"
+                  onMouseDown={(event) => {
+                    if (isMiddleButton(event)) event.preventDefault();
+                  }}
+                  onAuxClick={(event) =>
+                    closeTabOnMiddleClick(event, () => onCloseTab(instanceId))
+                  }
                 >
                   <button
                     type="button"
@@ -720,6 +741,12 @@ export function AppPane({
                   data-selected={selected || undefined}
                   data-kind="preview"
                   role="presentation"
+                  onMouseDown={(event) => {
+                    if (isMiddleButton(event)) event.preventDefault();
+                  }}
+                  onAuxClick={(event) =>
+                    closeTabOnMiddleClick(event, () => onClosePreview?.(tab.id))
+                  }
                 >
                   <button
                     type="button"
@@ -863,7 +890,7 @@ export function AppPane({
                   title={t("apps.frameTitle", {
                     name: localizedAppText(record.app, locale).name,
                   })}
-                  sandbox="allow-scripts allow-same-origin allow-forms allow-downloads"
+                  sandbox={APP_PANE_FRAME_SANDBOX}
                   referrerPolicy="no-referrer"
                   onLoad={() => {
                     sendTasksActive(

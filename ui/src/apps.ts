@@ -98,6 +98,14 @@ export function isBuiltinSkill(skill: Pick<SkillInfo, "source">): boolean {
   return skill.source === "builtin";
 }
 
+/**
+ * Sandbox for the host AppPane iframe. Nested page frames inherit these flags.
+ * `allow-popups` lets `target=_blank` / `window.open` reach the desktop shell,
+ * which turns them into in-app Browser tabs instead of swallowing the click.
+ */
+export const APP_PANE_FRAME_SANDBOX =
+  "allow-scripts allow-same-origin allow-forms allow-downloads allow-popups";
+
 /** Valid opaque logo revision, or null when the host has no verified logo. */
 export function appLogoRev(
   app: { logo?: string | null } | null | undefined,

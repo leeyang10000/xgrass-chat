@@ -130,15 +130,23 @@ kbd {
   border-bottom: 0.5px solid var(--border);
   background: color-mix(in srgb, var(--bg-soft) 45%, transparent);
 }
+.tab-cluster {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
 .tab-list {
   display: flex;
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
 }
+.tabbar #new-tab { flex: none; }
 .tab-list::-webkit-scrollbar { display: none; }
 .tab {
   position: relative;
@@ -576,8 +584,10 @@ kbd {
 /* ------------------------------------------------------------ Responsive */
 @media (max-width: 719px) {
   .tab-list { display: none; }
-  .tab-select { display: block; }
-  .tab-close-current { display: inline-flex; }
+  .tab-select { display: block; flex: 1; order: 1; }
+  .tab-close-current { display: inline-flex; order: 2; }
+  .tab-cluster { flex: none; order: 3; }
+  .tabbar > .pop-anchor { order: 4; }
   .conn-text { display: none; }
   .conn-btn { padding: 0 8px; }
   #background-open-label { display: none; }

@@ -30,13 +30,15 @@
 
     <div class="shell">
       <header class="tabbar">
-        <div id="tab-list" class="tab-list" role="tablist" aria-orientation="horizontal"></div>
+        <div class="tab-cluster">
+          <div id="tab-list" class="tab-list" role="tablist" aria-orientation="horizontal"></div>
+          <button id="new-tab" class="icon-btn" type="button">
+            <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus" /></svg>
+          </button>
+        </div>
         <select id="tab-select" class="tab-select"></select>
         <button id="tab-close-current" class="icon-btn tab-close-current" type="button">
           <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-x" /></svg>
-        </button>
-        <button id="new-tab" class="icon-btn" type="button">
-          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-plus" /></svg>
         </button>
         <div class="pop-anchor">
           <button id="help-btn" class="icon-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="help-pop">

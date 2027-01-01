@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, State};
 #[cfg(windows)]
 use tauri::Manager;
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
@@ -29,12 +29,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_EDGE: u32 = 360;
 
 fn json_f64(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64).or_else(|| {
-        value
-            .get(key)
-            .and_then(Value::as_i64)
-            .map(|n| n as f64)
-    })
+    value
+        .get(key)
+        .and_then(Value::as_f64)
+        .or_else(|| value.get(key).and_then(Value::as_i64).map(|n| n as f64))
 }
 
 fn parse_preview_pointer(cursor: &Value, rect: &Value) -> Option<PreviewPointer> {
@@ -233,10 +231,8 @@ impl CuaPreviewManager {
                     if inner.dismissed.contains(&key) {
                         return;
                     }
-                    if let Some(existing) = inner
-                        .entries
-                        .values_mut()
-                        .find(|entry| entry.key == key)
+                    if let Some(existing) =
+                        inner.entries.values_mut().find(|entry| entry.key == key)
                     {
                         existing.last_activity = Instant::now();
                         if !app_name.is_empty() && existing.app_name != app_name {
@@ -353,10 +349,7 @@ impl CuaPreviewManager {
                 );
                 {
                     let mut inner = self.inner.lock().await;
-                    let Some(entry) = inner
-                        .entries
-                        .values_mut()
-                        .find(|entry| entry.key == key)
+                    let Some(entry) = inner.entries.values_mut().find(|entry| entry.key == key)
                     else {
                         return;
                     };
@@ -449,7 +442,8 @@ impl CuaPreviewManager {
                     break;
                 }
                 let kind = header[0];
-                let length = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                let length =
+                    u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
                 if length > 4 * 1024 * 1024 {
                     break;
                 }
@@ -467,8 +461,12 @@ impl CuaPreviewManager {
                                         .and_then(Value::as_str)
                                         .unwrap_or_default()
                                         .to_string();
-                                    let width = value.get("width").and_then(Value::as_u64).unwrap_or(16) as u32;
-                                    let height = value.get("height").and_then(Value::as_u64).unwrap_or(9) as u32;
+                                    let width =
+                                        value.get("width").and_then(Value::as_u64).unwrap_or(16)
+                                            as u32;
+                                    let height =
+                                        value.get("height").and_then(Value::as_u64).unwrap_or(9)
+                                            as u32;
                                     let mut inner = manager.inner.lock().await;
                                     if let Some(entry) = inner.entries.get_mut(&id_owned) {
                                         if entry.helper_token == token_owned {
@@ -487,13 +485,9 @@ impl CuaPreviewManager {
                                         .to_string();
                                     let had_frames = {
                                         let inner = manager.inner.lock().await;
-                                        inner
-                                            .entries
-                                            .get(&id_owned)
-                                            .is_some_and(|entry| {
-                                                entry.helper_token == token_owned
-                                                    && entry.revision > 0
-                                            })
+                                        inner.entries.get(&id_owned).is_some_and(|entry| {
+                                            entry.helper_token == token_owned && entry.revision > 0
+                                        })
                                     };
                                     if had_frames {
                                         break;
@@ -506,8 +500,10 @@ impl CuaPreviewManager {
                         }
                     }
                     2 if payload.len() > 8 => {
-                        let width = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                        let height = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                        let width =
+                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        let height =
+                            u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                         let jpeg = payload.split_off(8);
                         if jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 {
                             let mut inner = manager.inner.lock().await;
@@ -594,7 +590,10 @@ impl CuaPreviewManager {
             if restart {
                 let mut inner = manager.inner.lock().await;
                 if inner.entries.contains_key(&id_owned)
-                    && !inner.pending_restarts.iter().any(|pending| pending == &id_owned)
+                    && !inner
+                        .pending_restarts
+                        .iter()
+                        .any(|pending| pending == &id_owned)
                 {
                     inner.pending_restarts.push(id_owned.clone());
                 }
@@ -700,7 +699,9 @@ impl CuaPreviewManager {
             let mut guard = stdin.lock().await;
             if let Some(pipe) = guard.as_mut() {
                 let _ = pipe
-                    .write_all(format!("{{\"method\":\"visible\",\"visible\":{visible}}}\n").as_bytes())
+                    .write_all(
+                        format!("{{\"method\":\"visible\",\"visible\":{visible}}}\n").as_bytes(),
+                    )
                     .await;
                 let _ = pipe.flush().await;
             }
@@ -816,7 +817,11 @@ pub fn init(app: AppHandle) -> PreviewInit {
     );
     #[cfg(unix)]
     let pipe_path = std::env::temp_dir()
-        .join(format!("xgrass-cua-preview-{}-{}.sock", std::process::id(), &suffix[..12]))
+        .join(format!(
+            "xgrass-cua-preview-{}-{}.sock",
+            std::process::id(),
+            &suffix[..12]
+        ))
         .to_string_lossy()
         .to_string();
     #[cfg(not(any(windows, unix)))]
@@ -841,10 +846,7 @@ pub fn init(app: AppHandle) -> PreviewInit {
             restart_manager.reclaim_host_foreground().await;
         }
     });
-    PreviewInit {
-        manager,
-        pipe_path,
-    }
+    PreviewInit { manager, pipe_path }
 }
 
 #[cfg(windows)]
@@ -853,7 +855,10 @@ async fn serve_pipe(manager: CuaPreviewManager, path: String) {
     let mut first = true;
     loop {
         let server = loop {
-            match ServerOptions::new().first_pipe_instance(first).create(&path) {
+            match ServerOptions::new()
+                .first_pipe_instance(first)
+                .create(&path)
+            {
                 Ok(server) => break server,
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(200)).await;

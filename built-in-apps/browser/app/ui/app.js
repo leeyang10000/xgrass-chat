@@ -904,6 +904,16 @@
         "data-lead": position === 0 ? "true" : "false",
         "data-pending": entry.pending ? "true" : "false",
         onClick: function () { selectTab(id); },
+        onMousedown: function (event) {
+          // Middle-click autoscroll must not steal the close gesture.
+          if (event.button === 1) event.preventDefault();
+        },
+        onAuxclick: function (event) {
+          if (event.button !== 1) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void closeTab(id);
+        },
         onKeydown: function (event) { onTabKeydown(event, id); },
       }, [
         badge,

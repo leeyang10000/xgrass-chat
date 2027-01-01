@@ -13,7 +13,7 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 
 mod app_proxy;
@@ -125,6 +125,72 @@ fn chat_read_file(path: String) -> Result<Value, String> {
 fn is_http_url(value: &str) -> bool {
     (value.starts_with("http://") || value.starts_with("https://"))
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Nested page frames inherit the AppPane sandbox. This rewriter matches the
+/// engine-tab script: http(s) clicks become `window.open`, which the main
+/// window's `on_new_window` handler turns into an in-app Browser tab.
+/// Skip the host UI, skip `/apps/` chrome, and leave hash-only jumps alone.
+const WEBVIEW_LINK_NEW_TAB_SCRIPT: &str = r#"(function(){
+  try { if (window.top === window) return; } catch (error) { return; }
+  var loc = window.location;
+  if (loc.protocol !== 'http:' && loc.protocol !== 'https:') return;
+  if (loc.pathname.indexOf('/apps/') !== -1) return;
+  if (window.__xgrassLinkNewTab) return;
+  window.__xgrassLinkNewTab = true;
+  document.addEventListener('click', function(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var node = event.target;
+    var a = node && node.closest ? node.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#') return;
+    var url;
+    try { url = new URL(a.href, loc.href); } catch (error) { return; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+    if (url.origin === loc.origin && url.pathname === loc.pathname && url.search === loc.search) return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.open(url.href, '_blank', 'noopener');
+  }, true);
+})();"#;
+
+fn desktop_open_url_href(url: &url::Url) -> Option<&str> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return None;
+    }
+    let href = url.as_str();
+    is_http_url(href).then_some(href)
+}
+
+fn emit_desktop_open_url(app: &tauri::AppHandle, url: &url::Url) {
+    let Some(href) = desktop_open_url_href(url) else {
+        return;
+    };
+    let _ = app.emit("desktop-open-url", json!({ "url": href }));
+}
+
+fn create_main_window(
+    app: &tauri::App,
+) -> Result<tauri::WebviewWindow, Box<dyn std::error::Error>> {
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or_else(|| "main window config is missing".to_string())?;
+    let handle = app.handle().clone();
+    Ok(
+        WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+            .initialization_script_for_all_frames(WEBVIEW_LINK_NEW_TAB_SCRIPT)
+            .on_new_window(move |url, _features| {
+                emit_desktop_open_url(&handle, &url);
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .build()?,
+    )
 }
 
 /// Open an http(s) URL in the system browser. Local-only desktop IPC.
@@ -1654,9 +1720,8 @@ fn main() {
             screenshot::init(app.handle());
             #[cfg(windows)]
             protect_host_integrity(app.handle());
-            if let Some(window) = app.get_webview_window("main") {
-                style_window(&window);
-            }
+            let window = create_main_window(app)?;
+            style_window(&window);
             if let Err(error) = setup_tray(app.handle()) {
                 tray_log(
                     app.handle(),
@@ -1770,7 +1835,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_open_file_name;
+    use super::{desktop_open_url_href, safe_open_file_name, WEBVIEW_LINK_NEW_TAB_SCRIPT};
 
     #[test]
     fn open_names_keep_the_extension_and_drop_path_segments() {
@@ -1780,5 +1845,39 @@ mod tests {
         assert_eq!(safe_open_file_name("a:b?.svg"), "a_b_.svg");
         assert_eq!(safe_open_file_name("   "), "preview");
         assert_eq!(safe_open_file_name("."), "preview");
+    }
+
+    #[test]
+    fn desktop_open_url_only_accepts_http_s() {
+        assert_eq!(
+            desktop_open_url_href(
+                &url::Url::parse("https://search.bilibili.com/all?keyword=x").unwrap()
+            ),
+            Some("https://search.bilibili.com/all?keyword=x")
+        );
+        assert_eq!(
+            desktop_open_url_href(&url::Url::parse("http://127.0.0.1:3000/path").unwrap()),
+            Some("http://127.0.0.1:3000/path")
+        );
+        assert_eq!(
+            desktop_open_url_href(&url::Url::parse("javascript:alert(1)").unwrap()),
+            None
+        );
+        assert_eq!(
+            desktop_open_url_href(&url::Url::parse("about:blank").unwrap()),
+            None
+        );
+        assert_eq!(
+            desktop_open_url_href(&url::Url::parse("file:///tmp/x").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn webview_link_script_skips_host_ui_and_opens_http_links() {
+        assert!(WEBVIEW_LINK_NEW_TAB_SCRIPT.contains("window.top === window"));
+        assert!(WEBVIEW_LINK_NEW_TAB_SCRIPT.contains("/apps/"));
+        assert!(WEBVIEW_LINK_NEW_TAB_SCRIPT.contains("window.open(url.href, '_blank', 'noopener')"));
+        assert!(WEBVIEW_LINK_NEW_TAB_SCRIPT.contains("__xgrassLinkNewTab"));
     }
 }

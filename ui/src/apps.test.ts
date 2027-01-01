@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   DEFAULT_APP_SPLIT_RATIO,
   EMPTY_APP_PLATFORM_STATE,
@@ -68,6 +69,7 @@ import {
   validateTasksPreviewMessage,
   splitRatioFromPointer,
   upsertApps,
+  APP_PANE_FRAME_SANDBOX,
   type AppActivityCache,
   type AppTabRecord,
 } from "./apps.ts";
@@ -133,6 +135,21 @@ function message(id: string, overrides: Partial<AppMessageRecord> = {}): AppMess
     ...overrides,
   };
 }
+
+test("app pane iframe sandbox lets page window.open reach the host as a new tab", () => {
+  assert.match(APP_PANE_FRAME_SANDBOX, /\ballow-popups\b/);
+  assert.match(APP_PANE_FRAME_SANDBOX, /\ballow-scripts\b/);
+  assert.match(APP_PANE_FRAME_SANDBOX, /\ballow-same-origin\b/);
+  assert.match(APP_PANE_FRAME_SANDBOX, /\ballow-forms\b/);
+  assert.match(APP_PANE_FRAME_SANDBOX, /\ballow-downloads\b/);
+  assert.doesNotMatch(APP_PANE_FRAME_SANDBOX, /\ballow-popups-to-escape-sandbox\b/);
+  assert.doesNotMatch(APP_PANE_FRAME_SANDBOX, /\ballow-top-navigation\b/);
+  const pane = readFileSync(new URL("./components/AppPane.tsx", import.meta.url), "utf8");
+  assert.match(pane, /sandbox=\{APP_PANE_FRAME_SANDBOX\}/);
+  const host = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+  assert.match(host, /"desktop-open-url"/);
+  assert.match(host, /transport\.openUrl\(url\)/);
+});
 
 test("launchpad fixture lists release and dev apps with DEV badge, search and categories", () => {
   const release = summary("release:demo", {

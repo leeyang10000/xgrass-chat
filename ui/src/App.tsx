@@ -2483,6 +2483,32 @@ export default function App() {
     setEntries((previous) => dropEmptyLiveAssistants(previous));
   }, [running]);
 
+  // Page `window.open` / `target=_blank` inside the AppPane webview is denied
+  // as an OS window; the shell emits the URL so it becomes a Browser tab.
+  useEffect(() => {
+    if (!transport.isTauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ url?: string }>("desktop-open-url", (event) => {
+          if (disposed) return;
+          const url = event.payload?.url;
+          if (typeof url !== "string" || !url) return;
+          void transport.openUrl(url).catch(() => {});
+        }),
+      )
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // A confirmed desktop screenshot arrives as a name + id; Rust keeps the
   // encoded PNG until the main window collects it over binary IPC. Timestamped
   // names keep two captures distinct.
