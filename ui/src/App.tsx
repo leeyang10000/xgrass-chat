@@ -3099,16 +3099,12 @@ export default function App() {
     : null;
   const disconnectedLabel = locale === "en" ? "Disconnected" : "未连接";
   const unsignedLabel = locale === "en" ? "Not signed in" : "未登录";
-  const connected =
-    sseStatus === "open" ||
-    sseStatus === "connecting" ||
-    sseStatus === "reconnecting";
   const triggerIdentity = connectionChromeIdentity({
     email: sessionState.user?.email,
     sourceText,
     unsignedLabel,
     disconnectedLabel,
-    connected: Boolean(connection) && connected,
+    connected: Boolean(connection),
   });
   const triggerTitle = [
     triggerIdentity.primary,

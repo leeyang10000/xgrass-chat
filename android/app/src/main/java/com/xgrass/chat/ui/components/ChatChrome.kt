@@ -106,6 +106,7 @@ import com.xgrass.chat.domain.ChatState
 import com.xgrass.chat.ui.BrandMark
 import com.xgrass.chat.ui.LocalAppLocale
 import com.xgrass.chat.ui.LocalXColors
+import com.xgrass.chat.ui.XColors
 import com.xgrass.chat.ui.LocalXFontScale
 import com.xgrass.chat.ui.DrawerSwipePolicy
 import com.xgrass.chat.ui.UiMetrics
@@ -124,30 +125,36 @@ internal fun connectionChromeIdentity(
     email: String?,
     deviceLabel: String?,
     route: String,
-    connected: Boolean,
+    @Suppress("UNUSED_PARAMETER") connected: Boolean,
 ): ConnectionChromeIdentity {
     val mail = email?.trim()?.takeIf { it.isNotEmpty() }
     val device = deviceLabel?.trim()?.takeIf { it.isNotEmpty() }
-    if (mail != null) {
-        return if (device != null) {
-            ConnectionChromeIdentity(mail, if (connected) device else route, !connected)
-        } else {
-            ConnectionChromeIdentity(mail, route, true)
-        }
-    }
-    if (device != null) return ConnectionChromeIdentity(device, route, true)
-    return ConnectionChromeIdentity(route, "", true)
+    val method = route.trim().takeIf { it.isNotEmpty() }.orEmpty()
+    if (mail != null) return ConnectionChromeIdentity(mail, method, method.isNotEmpty())
+    if (device != null) return ConnectionChromeIdentity(device, method, method.isNotEmpty())
+    return ConnectionChromeIdentity(method, "", false)
 }
 
-internal fun connectionRouteLabel(streamStatus: String, source: String?, en: Boolean): String {
-    val connected = streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
-    if (!connected) return if (en) "Disconnected" else "已断开"
-    return when (source) {
-        "embedded" -> if (en) "Local" else "本机"
-        "relay", "claimed-relay" -> if (en) "Relay" else "中继"
-        "manual", "account-manual" -> if (en) "Direct" else "手填"
-        else -> if (en) "LAN" else "局域网"
-    }
+internal fun connectionRouteLabel(source: String?, en: Boolean): String = when (source) {
+    "embedded", "sidecar" -> if (en) "Local" else "本机"
+    "relay", "claimed-relay" -> if (en) "Relay" else "中继"
+    "manual", "account-manual" -> if (en) "Direct" else "手填"
+    else -> if (en) "LAN" else "局域网"
+}
+
+internal fun connectionStreamCopy(streamStatus: String, en: Boolean): String = when (streamStatus) {
+    "open" -> if (en) "Connected" else "已连接"
+    "connecting", "reconnecting" -> if (en) "Connecting" else "连接中"
+    else -> if (en) "Disconnected" else "已断开"
+}
+
+internal data class ConnectionChipColors(val background: Color, val content: Color, val border: Color)
+
+internal fun connectionChipColors(streamStatus: String, c: XColors): ConnectionChipColors = when (streamStatus) {
+    "open" -> ConnectionChipColors(c.green, c.primaryForeground, Color.Transparent)
+    "connecting" -> ConnectionChipColors(c.blue, c.primaryForeground, Color.Transparent)
+    "reconnecting", "unauthorized", "forbidden" -> ConnectionChipColors(c.red, c.onDanger, Color.Transparent)
+    else -> ConnectionChipColors(c.bgSoft, c.secondary, c.border)
 }
 
 @Composable
@@ -173,9 +180,11 @@ fun ChatTopBar(
     val c = LocalXColors.current
     val scale = LocalXFontScale.current
     val en = LocalAppLocale.current == "en"
-    val status = connectionRouteLabel(chat.streamStatus, session?.source, en)
-    val connected = chat.streamStatus in setOf("open", "connecting", "reconnecting")
-    val identity = connectionChromeIdentity(accountEmail, null, status, connected)
+    val route = connectionRouteLabel(session?.source, en)
+    val connected = session != null
+    val identity = connectionChromeIdentity(accountEmail, session?.label, route, connected)
+    val chip = connectionChipColors(chat.streamStatus, c)
+    val liveCopy = connectionStreamCopy(chat.streamStatus, en)
     val stats = chat.stats
     var showUsage by rememberSaveable(session?.generation) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().statusBarsPadding()) {
@@ -191,7 +200,8 @@ fun ChatTopBar(
             Column(
                 Modifier.weight(1f).clearAndSetSemantics {
                     heading()
-                    contentDescription = listOf(identity.primary, identity.secondary).filter { it.isNotEmpty() }.joinToString(", ")
+                    contentDescription = listOf(identity.primary, identity.secondary, liveCopy)
+                        .filter { it.isNotEmpty() }.joinToString(", ")
                 },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
@@ -206,15 +216,13 @@ fun ChatTopBar(
                 if (identity.secondary.isNotEmpty()) {
                     Text(
                         identity.secondary,
-                        color = if (identity.secondaryIsStatus) {
-                            if (connected) c.secondary else c.caption
-                        } else c.tertiary,
+                        color = if (identity.secondaryIsStatus) chip.content else c.tertiary,
                         style = XType.base(minOf(11 * scale, 16f), 1f, if (identity.secondaryIsStatus) FontWeight.Medium else FontWeight.Normal),
                         maxLines = 1,
                         modifier = if (identity.secondaryIsStatus) {
                             Modifier
-                                .background(c.bgSoft, RoundedCornerShape(UiRadius.pill))
-                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
+                                .background(chip.background, RoundedCornerShape(UiRadius.pill))
+                                .border(UiRadius.hairline, chip.border, RoundedCornerShape(UiRadius.pill))
                                 .padding(horizontal = 7.dp, vertical = 2.dp)
                         } else Modifier,
                     )

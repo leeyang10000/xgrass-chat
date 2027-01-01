@@ -93,10 +93,17 @@ class ChatController(
             publish(fresh)
         }
         val session = nodeManager.current()
-        if (session != null && session.generation == generation) synchronized(lock) {
-            if (generation != activeGeneration) return
-            publish(ChatReducer.applyMode(state, session.meta.raw))
-            startStream(session)
+        if (session != null && session.generation == generation) {
+            synchronized(lock) {
+                if (generation != activeGeneration) return
+                publish(ChatReducer.applyMode(state, session.meta.raw))
+                buffering = true
+                initialBuffer.clear()
+                startStream(session)
+            }
+            // History is HTTP and must not wait on SSE. LAN/self-signed streams
+            // can sit in idle/reconnect while /api/history would already succeed.
+            session.scope.launch { loadInitialHistory(session) }
         }
     }
 

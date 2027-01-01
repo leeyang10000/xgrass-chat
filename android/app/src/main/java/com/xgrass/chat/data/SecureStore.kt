@@ -153,9 +153,8 @@ data class LanBinding(
         val safeScheme = scheme.ifBlank { "https" }.lowercase()
         val oldPrimary = primaryRoute()
         val newRoute = NodeRoute(safeScheme, host, port, manual = asManualRoute, manualPath = manualPath)
-        val tokenValue = newToken?.trim()?.takeIf { it.isNotEmpty() }
-        val nextToken = tokenValue ?: token
-        val tokenChanged = tokenValue != null && tokenValue != token
+        val nextToken = if (newToken == null) token else newToken.trim().ifEmpty { null }
+        val tokenChanged = nextToken != token
         val nextVersion = when {
             tokenChanged || bumpCredentialVersion || needsReentry -> credentialVersion.coerceAtLeast(1) + 1
             else -> credentialVersion.coerceAtLeast(1)

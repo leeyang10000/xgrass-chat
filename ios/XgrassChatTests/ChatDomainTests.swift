@@ -466,32 +466,37 @@ final class ChatDomainTests: XCTestCase {
     }
 
     func testConnectionRouteLabelUsesLanRelayLocalOrDisconnected() {
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "lan", locale: "en"), "LAN")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "account-lan", locale: "zh"), "局域网")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "embedded", locale: "en"), "Local")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "sidecar", locale: "zh"), "本机")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "manual", locale: "en"), "Direct")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "reconnecting", source: "account-manual", locale: "zh"), "手填")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "reconnecting", source: "relay", locale: "en"), "Relay")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "claimed-relay", locale: "zh"), "中继")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "idle", source: "lan", locale: "en"), "Disconnected")
-        XCTAssertEqual(connectionRouteLabel(streamStatus: "forbidden", source: "relay", locale: "zh"), "已断开")
+        XCTAssertEqual(connectionRouteLabel(source: "lan", locale: "en"), "LAN")
+        XCTAssertEqual(connectionRouteLabel(source: "account-lan", locale: "zh"), "局域网")
+        XCTAssertEqual(connectionRouteLabel(source: "embedded", locale: "en"), "Local")
+        XCTAssertEqual(connectionRouteLabel(source: "sidecar", locale: "zh"), "本机")
+        XCTAssertEqual(connectionRouteLabel(source: "manual", locale: "en"), "Direct")
+        XCTAssertEqual(connectionRouteLabel(source: "account-manual", locale: "zh"), "手填")
+        XCTAssertEqual(connectionRouteLabel(source: "relay", locale: "en"), "Relay")
+        XCTAssertEqual(connectionRouteLabel(source: "claimed-relay", locale: "zh"), "中继")
+        XCTAssertEqual(connectionRouteLabel(source: "lan", locale: "zh"), "局域网")
+        XCTAssertEqual(connectionRouteLabel(source: "relay", locale: "zh"), "中继")
     }
 
     func testConnectionChromeShowsAccountThenHarnessDevice() {
         let signedIn = connectionChromeIdentity(
             email: "you@example.com", deviceLabel: "macos", route: "局域网", connected: true)
         XCTAssertEqual(signedIn.primary, "you@example.com")
-        XCTAssertEqual(signedIn.secondary, "macos")
-        XCTAssertFalse(signedIn.secondaryIsStatus)
+        XCTAssertEqual(signedIn.secondary, "局域网")
+        XCTAssertTrue(signedIn.secondaryIsStatus)
         let offline = connectionChromeIdentity(
-            email: "you@example.com", deviceLabel: "macos", route: "已断开", connected: false)
-        XCTAssertEqual(offline.secondary, "已断开")
+            email: "you@example.com", deviceLabel: "macos", route: "局域网", connected: false)
+        XCTAssertEqual(offline.secondary, "局域网")
         XCTAssertTrue(offline.secondaryIsStatus)
         let guest = connectionChromeIdentity(
             email: nil, deviceLabel: "macos", route: "本机", connected: true)
         XCTAssertEqual(guest.primary, "macos")
         XCTAssertEqual(guest.secondary, "本机")
+        let lanGuest = connectionChromeIdentity(
+            email: nil, deviceLabel: "4060ti", route: "局域网", connected: false)
+        XCTAssertEqual(lanGuest.primary, "4060ti")
+        XCTAssertEqual(lanGuest.secondary, "局域网")
+        XCTAssertTrue(lanGuest.secondaryIsStatus)
     }
 
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {

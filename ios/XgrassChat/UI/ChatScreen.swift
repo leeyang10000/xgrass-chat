@@ -94,6 +94,7 @@ struct ChatScreen: View {
             .transaction { $0.animation = nil }
             .overlay(alignment: .top) {
                 ChatHeader(accountEmail: connections.account?.user.email,
+                           deviceLabel: session.label,
                            source: session.source, streamStatus: chat.state.streamStatus,
                            stats: chat.state.stats, onOpenDrawer: { setDrawer(true) })
                     .id(session.generation)
@@ -412,39 +413,47 @@ struct ConnectionChromeIdentity: Equatable {
 func connectionChromeIdentity(email: String?, deviceLabel: String, route: String, connected: Bool) -> ConnectionChromeIdentity {
     let mail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let device = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let method = route.trimmingCharacters(in: .whitespacesAndNewlines)
     if !mail.isEmpty {
-        if !device.isEmpty {
-            return ConnectionChromeIdentity(
-                primary: mail,
-                secondary: connected ? device : route,
-                secondaryIsStatus: !connected
-            )
-        }
-        return ConnectionChromeIdentity(primary: mail, secondary: route, secondaryIsStatus: true)
+        return ConnectionChromeIdentity(primary: mail, secondary: method, secondaryIsStatus: !method.isEmpty)
     }
     if !device.isEmpty {
-        return ConnectionChromeIdentity(primary: device, secondary: route, secondaryIsStatus: true)
+        return ConnectionChromeIdentity(primary: device, secondary: method, secondaryIsStatus: !method.isEmpty)
     }
-    return ConnectionChromeIdentity(primary: route, secondary: "", secondaryIsStatus: true)
+    return ConnectionChromeIdentity(primary: method, secondary: "", secondaryIsStatus: false)
 }
 
-func connectionRouteLabel(streamStatus: String, source: String, locale: String) -> String {
+func connectionRouteLabel(source: String, locale: String) -> String {
+    let en = locale == "en"
+    switch source {
+    case "embedded", "sidecar": return en ? "Local" : "本机"
+    case "relay", "claimed-relay": return en ? "Relay" : "中继"
+    case "manual", "account-manual": return en ? "Direct" : "手填"
+    default: return en ? "LAN" : "局域网"
+    }
+}
+
+func connectionStreamCopy(streamStatus: String, locale: String) -> String {
     let en = locale == "en"
     switch streamStatus {
-    case "open", "connecting", "reconnecting":
-        switch source {
-        case "embedded", "sidecar": return en ? "Local" : "本机"
-        case "relay", "claimed-relay": return en ? "Relay" : "中继"
-        case "manual", "account-manual": return en ? "Direct" : "手填"
-        default: return en ? "LAN" : "局域网"
-        }
-    default:
-        return en ? "Disconnected" : "已断开"
+    case "open": return en ? "Connected" : "已连接"
+    case "connecting", "reconnecting": return en ? "Connecting" : "连接中"
+    default: return en ? "Disconnected" : "已断开"
+    }
+}
+
+func connectionChipColors(streamStatus: String, c: XColors) -> (background: Color, content: Color, border: Color) {
+    switch streamStatus {
+    case "open": return (c.green, c.primaryForeground, .clear)
+    case "connecting": return (c.blue, c.primaryForeground, .clear)
+    case "reconnecting", "unauthorized", "forbidden": return (c.red, c.onDanger, .clear)
+    default: return (c.bgSoft, c.secondary, c.border)
     }
 }
 
 private struct ChatHeader: View {
     var accountEmail: String? = nil
+    var deviceLabel: String = ""
     let source: String
     let streamStatus: String
     let stats: SessionStats
@@ -458,17 +467,18 @@ private struct ChatHeader: View {
     @ScaledMetric(relativeTo: .caption) private var detailSize: CGFloat = 12
 
     private var en: Bool { locale == "en" }
-    private var route: String { connectionRouteLabel(streamStatus: streamStatus, source: source, locale: locale) }
-    private var connected: Bool {
-        streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
-    }
+    private var route: String { connectionRouteLabel(source: source, locale: locale) }
+    private var connected: Bool { true }
     private var identity: ConnectionChromeIdentity {
         connectionChromeIdentity(
             email: accountEmail,
-            deviceLabel: "",
+            deviceLabel: deviceLabel,
             route: route,
             connected: connected
         )
+    }
+    private var chip: (background: Color, content: Color, border: Color) {
+        connectionChipColors(streamStatus: streamStatus, c: c)
     }
 
     var body: some View {
@@ -494,18 +504,18 @@ private struct ChatHeader: View {
                 if !identity.secondary.isEmpty {
                     Text(identity.secondary)
                         .font(.system(size: min(11 * scale, 16), weight: identity.secondaryIsStatus ? .medium : .regular))
-                        .foregroundStyle(identity.secondaryIsStatus ? (connected ? c.secondary : c.caption) : c.tertiary)
+                        .foregroundStyle(identity.secondaryIsStatus ? chip.content : c.tertiary)
                         .lineLimit(1)
                         .padding(.horizontal, identity.secondaryIsStatus ? 7 : 0)
                         .padding(.vertical, identity.secondaryIsStatus ? 2 : 0)
                         .background {
                             if identity.secondaryIsStatus {
-                                Capsule().fill(c.bgSoft)
+                                Capsule().fill(chip.background)
                             }
                         }
                         .overlay {
                             if identity.secondaryIsStatus {
-                                Capsule().stroke(c.border, lineWidth: 0.5)
+                                Capsule().stroke(chip.border, lineWidth: 0.5)
                             }
                         }
                         .fixedSize()
@@ -514,7 +524,8 @@ private struct ChatHeader: View {
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(identity.primary)
-            .accessibilityValue(identity.secondary)
+            .accessibilityValue([identity.secondary, connectionStreamCopy(streamStatus: streamStatus, locale: locale)]
+                .filter { !$0.isEmpty }.joined(separator: ", "))
             .accessibilityAddTraits(.isHeader)
 
             ZStack {

@@ -521,8 +521,35 @@ class ConnectionController(
             if (!target.manual) lanDiscovery?.start(owner)
             if (!binding.isUsableCredential) {
                 if (!target.manual && binding.hasTrustedIdentityFor(binding.host) && binding.scheme == "https" && current()) {
-                    _lanReauth.value = LanReauthRequest(id, label, binding.host, binding.port,
-                        "需要重新输入局域网 API Key", false, true, binding.certPem, binding.scheme)
+                    val open = performLanConnect(
+                        LanConnectTarget(id, label, binding.host, binding.port, scheme = binding.scheme),
+                        "", remember = true, saveBinding = true, existingBinding = binding,
+                        attempt = attempt, epoch = epoch, autoReuseSavedKey = false,
+                    )
+                    when (open) {
+                        is ConnectOutcome.Success -> {
+                            if (isAttemptCurrent(attempt, epoch)) _connection.value = ConnectionUiState()
+                            return
+                        }
+                        is ConnectOutcome.NeedKey -> {
+                            _lanReauth.value = LanReauthRequest(
+                                id, label, binding.host, binding.port,
+                                open.message ?: "需要重新输入局域网 API Key",
+                                false, true, binding.certPem, binding.scheme,
+                            )
+                            fail(open.message ?: "请重新输入「$label」的 API Key")
+                            return
+                        }
+                        is ConnectOutcome.Error -> {
+                            _lanReauth.value = LanReauthRequest(
+                                id, label, binding.host, binding.port,
+                                open.message, false, true, binding.certPem, binding.scheme,
+                            )
+                            fail(open.message)
+                            return
+                        }
+                        ConnectOutcome.Cancelled -> return
+                    }
                 }
                 fail("请重新输入「$label」的 API Key")
                 return
@@ -1878,7 +1905,7 @@ class ConnectionController(
             scheme = row.scheme, skipIdentityCheck = row.skipIdentityCheck,
         )
         performLanConnect(
-            target, binding.token, remember = true, saveBinding = true,
+            target, binding.token.orEmpty(), remember = true, saveBinding = true,
             existingBinding = binding, attempt = attempt, epoch = epoch, autoReuseSavedKey = true,
         )
     }

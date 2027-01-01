@@ -336,30 +336,34 @@ class UiMetricsTest {
 
     @Test
     fun connectionRouteLabelUsesLanRelayLocalOrDisconnected() {
-        assertEquals("LAN", connectionRouteLabel("open", "lan", true))
-        assertEquals("局域网", connectionRouteLabel("connecting", "account-lan", false))
-        assertEquals("Local", connectionRouteLabel("open", "embedded", true))
-        assertEquals("本机", connectionRouteLabel("connecting", "embedded", false))
-        assertEquals("Direct", connectionRouteLabel("open", "manual", true))
-        assertEquals("手填", connectionRouteLabel("reconnecting", "account-manual", false))
-        assertEquals("Relay", connectionRouteLabel("reconnecting", "relay", true))
-        assertEquals("中继", connectionRouteLabel("open", "claimed-relay", false))
-        assertEquals("Disconnected", connectionRouteLabel("idle", "lan", true))
-        assertEquals("已断开", connectionRouteLabel("forbidden", "relay", false))
+        assertEquals("LAN", connectionRouteLabel("lan", true))
+        assertEquals("局域网", connectionRouteLabel("account-lan", false))
+        assertEquals("Local", connectionRouteLabel("embedded", true))
+        assertEquals("本机", connectionRouteLabel("embedded", false))
+        assertEquals("Direct", connectionRouteLabel("manual", true))
+        assertEquals("手填", connectionRouteLabel("account-manual", false))
+        assertEquals("Relay", connectionRouteLabel("relay", true))
+        assertEquals("中继", connectionRouteLabel("claimed-relay", false))
+        assertEquals("局域网", connectionRouteLabel("lan", false))
+        assertEquals("中继", connectionRouteLabel("relay", false))
     }
 
     @Test
     fun connectionChromeShowsAccountThenHarnessDevice() {
         val signedIn = connectionChromeIdentity("you@example.com", "macos", "局域网", true)
         assertEquals("you@example.com", signedIn.primary)
-        assertEquals("macos", signedIn.secondary)
-        assertFalse(signedIn.secondaryIsStatus)
-        val offline = connectionChromeIdentity("you@example.com", "macos", "已断开", false)
-        assertEquals("已断开", offline.secondary)
+        assertEquals("局域网", signedIn.secondary)
+        assertTrue(signedIn.secondaryIsStatus)
+        val offline = connectionChromeIdentity("you@example.com", "macos", "局域网", false)
+        assertEquals("局域网", offline.secondary)
         assertTrue(offline.secondaryIsStatus)
         val guest = connectionChromeIdentity(null, "macos", "本机", true)
         assertEquals("macos", guest.primary)
         assertEquals("本机", guest.secondary)
+        val lanGuest = connectionChromeIdentity(null, "4060ti", "局域网", false)
+        assertEquals("4060ti", lanGuest.primary)
+        assertEquals("局域网", lanGuest.secondary)
+        assertTrue(lanGuest.secondaryIsStatus)
     }
 
     @Test

@@ -15212,6 +15212,16 @@ html.tauri .attachment-preview-pane.is-player-fullscreen {
   white-space: nowrap;
 }
 
+.connection-trigger-status[data-status="open"] {
+  background: var(--green);
+  color: var(--on-accent);
+}
+
+.connection-trigger-status[data-status="connecting"] {
+  background: var(--blue);
+  color: var(--on-accent);
+}
+
 .connection-trigger-status[data-status="idle"] {
   background: var(--bg-soft);
   color: var(--secondary);

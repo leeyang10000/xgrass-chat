@@ -494,31 +494,24 @@ export function connectionChromeIdentity(input: {
   const source = input.sourceText?.trim() || null;
   const unsigned = input.unsignedLabel?.trim() || null;
   if (email) {
-    if (device) {
-      return {
-        primary: email,
-        secondary: input.connected ? device : input.disconnectedLabel,
-        secondaryIsStatus: !input.connected,
-      };
-    }
     return {
       primary: email,
-      secondary: input.connected ? source : input.disconnectedLabel,
+      secondary: source || (input.connected ? device : input.disconnectedLabel),
       secondaryIsStatus: true,
     };
   }
   if (unsigned) {
     return {
       primary: unsigned,
-      secondary: input.connected ? source || device : input.disconnectedLabel,
+      secondary: source || (input.connected ? device : input.disconnectedLabel),
       secondaryIsStatus: true,
     };
   }
   if (device) {
     return {
       primary: device,
-      secondary: input.connected ? source : input.disconnectedLabel,
-      secondaryIsStatus: true,
+      secondary: source || (input.connected ? null : input.disconnectedLabel),
+      secondaryIsStatus: Boolean(source) || !input.connected,
     };
   }
   if (input.connected && source) {

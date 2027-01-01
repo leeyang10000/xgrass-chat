@@ -125,7 +125,11 @@ final class ChatController: ObservableObject {
         }
         publish(fresh)
         guard let session = nodeManager.current, session.generation == generation else { return }
+        buffering = true
         startStream(session)
+        // History is HTTP and must not wait on SSE. LAN streams can sit idle
+        // while /api/history would already succeed.
+        Task { await loadInitialHistory(session) }
     }
 
     private func startStream(_ session: NodeSession) {

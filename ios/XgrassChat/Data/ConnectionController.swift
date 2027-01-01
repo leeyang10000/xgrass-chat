@@ -372,10 +372,10 @@ final class ConnectionController: ObservableObject {
         }
         if last?.source == "claimed" { return false }
         if let binding = lastLanBindingToRestore() {
-            if binding.isUsableCredential {
-                return await reconnectLanBinding(binding, generation: generation)
+            if await reconnectLanBinding(binding, generation: generation) {
+                return true
             }
-            connectingText = "需要重新输入局域网 API Key"
+            connectingText = binding.needsReentry ? "需要重新输入局域网 API Key" : connectingText
             if let candidate = await waitForLanCandidate(harnessId: binding.harnessId, timeoutMs: 4000,
                                                          generation: generation) {
                 await selectLanCandidate(candidate, fromRestore: true)
@@ -425,7 +425,7 @@ final class ConnectionController: ObservableObject {
 
     /// Last harness may have been LAN / 手填 rather than a claimed key.
     private func reconnectRememberedHarness(_ harnessId: String, generation: UInt64) async -> Bool {
-        if let binding = store.lanBinding(harnessId), binding.isUsableCredential {
+        if let binding = store.lanBinding(harnessId) {
             return await reconnectLanBinding(binding, generation: generation)
         }
         if let node = store.manualNodes.first(where: { $0.harnessId == harnessId }) {
