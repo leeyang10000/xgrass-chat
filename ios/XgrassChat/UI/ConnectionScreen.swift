@@ -395,6 +395,34 @@ private struct LoginView: View {
 
 // MARK: - Account devices (aligned with Android AccountDevicesView)
 
+private struct AccountKeysRefreshButton: View {
+    let loading: Bool
+    let enabled: Bool
+    let action: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        XIconButton(
+            systemName: "arrow.clockwise",
+            label: "刷新账号设备",
+            size: 44,
+            tint: c.secondary,
+            action: action
+        )
+        .rotationEffect(.degrees(!reduceMotion && loading ? 360 : 0))
+        .animation(
+            !reduceMotion && loading
+                ? .linear(duration: 0.8).repeatForever(autoreverses: false)
+                : .default,
+            value: loading
+        )
+        .disabled(!enabled)
+        .opacity(enabled || loading ? 1 : 0.45)
+        .accessibilityHint("重新拉取账号下的设备列表")
+    }
+}
+
 private struct AccountDevicesView: View {
     @ObservedObject var connections: ConnectionController
     @ObservedObject var nodeManager: NodeSessionManager
@@ -408,7 +436,7 @@ private struct AccountDevicesView: View {
     @Environment(\.xFontScale) private var scale
 
     private var session: SessionInfo? { nodeManager.info }
-    private var keys: [ClaimedKey] { connections.claimedKeys }
+    private var keys: [ClaimedKey] { AccountDeviceSelector.dedupe(connections.claimedKeys) }
     private var checking: Bool {
         connections.restoring || connections.keysLoading && keys.isEmpty || connections.connectingKeyId != nil
     }
@@ -454,8 +482,20 @@ private struct AccountDevicesView: View {
                 }
 
                 Spacer().frame(height: 8)
-                Text("账号设备").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
-                Spacer().frame(height: 6)
+                HStack(alignment: .center, spacing: 8) {
+                    Text("账号设备")
+                        .font(.system(size: 16 * scale, weight: .semibold))
+                        .foregroundStyle(c.text)
+                    Spacer(minLength: 0)
+                    AccountKeysRefreshButton(
+                        loading: connections.keysLoading,
+                        enabled: connections.account != nil && !connections.keysLoading && !connections.restoring
+                    ) {
+                        Task { await connections.refreshKeys(userInitiated: true) }
+                    }
+                }
+                .frame(minHeight: 44)
+                Spacer().frame(height: 2)
 
                 if keys.isEmpty && (connections.keysLoading || checking) {
                     Text("正在加载账号设备…").font(.system(size: 12 * scale)).foregroundStyle(c.muted).padding(.vertical, 8)

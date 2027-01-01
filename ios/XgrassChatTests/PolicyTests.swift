@@ -190,6 +190,14 @@ final class PolicyTests: XCTestCase {
         disabled.relayStatus = "disabled"
         XCTAssertEqual(AccountDeviceSelector.statusLabel(disabled), "不在线")
         XCTAssertEqual(AccountDeviceSelector.statusLabel(one), "可连接")
+
+        let listed = AccountDeviceSelector.dedupe([
+            key("k2", "h_1", endpoint: nil),
+            key("k1", "h_1"),
+            key("k3", "h_2"),
+            key("k4", "h_1", endpoint: nil),
+        ])
+        XCTAssertEqual(listed.map(\.id), ["k1", "k3"])
     }
 
     func testNotificationPrefsWireShapeAndDefaults() throws {

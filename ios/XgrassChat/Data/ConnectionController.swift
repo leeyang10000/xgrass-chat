@@ -59,6 +59,10 @@ final class ConnectionController: ObservableObject {
     var onLogout: (() async -> Void)?
     private var restoreGeneration: UInt64 = 0
     private var connectionAttempt: UInt64 = 0
+    private var keysPollTask: Task<Void, Never>?
+    private var keysRefreshing = false
+    private var appInBackground = false
+    private let keysPollIntervalNs: UInt64 = 30_000_000_000
 
     init(store: SecureStore, nodeManager: NodeSessionManager, previewRepository: PreviewRepository) {
         self.store = store
@@ -67,6 +71,7 @@ final class ConnectionController: ObservableObject {
         self.debugServerOverride = AppConfig.isDebug ? (store.getPref("debug_server_override", default: "") ) : ""
         self.manualNodes = store.manualNodes
         loadAccount()
+        if account != nil { startKeysPoller() }
         bonjour.$candidates.sink { [weak self] list in
             Task { @MainActor in self?.lanCandidates = list }
         }.store(in: &cancellables)
@@ -198,12 +203,22 @@ final class ConnectionController: ObservableObject {
         }
         account = AccountState(user: auth.user, serverURL: serverURL)
         lastError = nil
+        startKeysPoller()
         Task { await restoreSession() }
+    }
+
+    func setAppActive(_ active: Bool) {
+        appInBackground = !active
+        if active, account != nil {
+            startKeysPoller()
+            Task { await refreshKeys() }
+        }
     }
 
     func logout() async {
         restoreGeneration += 1
         connectionAttempt += 1
+        stopKeysPoller()
         accountBusy = true
         defer { accountBusy = false }
         await onLogout?()
@@ -221,17 +236,24 @@ final class ConnectionController: ObservableObject {
         notice = "已退出 Server 账号；独立局域网与手填直连不受影响"
     }
 
-    func refreshKeys() async {
-        guard account != nil, !keysLoading, !restoring else { return }
-        if claimedKeys.isEmpty { keysLoading = true }
-        defer { keysLoading = false }
+    func refreshKeys(userInitiated: Bool = false) async {
+        guard account != nil, !keysRefreshing, !restoring else { return }
+        keysRefreshing = true
+        if userInitiated || claimedKeys.isEmpty { keysLoading = true }
+        defer {
+            keysRefreshing = false
+            keysLoading = false
+        }
         do {
             let api = try makeServerAPI()
-            claimedKeys = try await api.listKeys()
+            let keys = try await api.listKeys()
+            guard account != nil, !Task.isCancelled else { return }
+            claimedKeys = keys
             keysError = nil
         } catch let error as ServerError {
             keysError = error.message
             if error.status == 401 {
+                stopKeysPoller()
                 store.clearAccount()
                 account = nil
                 claimedKeys = []
@@ -239,6 +261,28 @@ final class ConnectionController: ObservableObject {
         } catch {
             keysError = error.localizedDescription
         }
+    }
+
+    private func startKeysPoller() {
+        guard account != nil, keysPollTask == nil else { return }
+        keysPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: self?.keysPollIntervalNs ?? 30_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                if self.appInBackground { continue }
+                guard self.account != nil else { return }
+                await self.refreshKeys()
+            }
+        }
+    }
+
+    private func stopKeysPoller() {
+        keysPollTask?.cancel()
+        keysPollTask = nil
     }
 
     /// Cold start / login: reconnect the last LAN or claimed harness.

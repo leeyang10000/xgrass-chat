@@ -7,6 +7,12 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
@@ -53,6 +59,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -76,6 +83,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -745,8 +753,36 @@ private fun AccountDevicesView(
             }
 
             Spacer(Modifier.height(8.dp))
-            Text("账号设备", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(6.dp))
+            val keysRefreshing = account.keysLoading
+            val refreshSpin = rememberInfiniteTransition(label = "account-keys-refresh")
+            val refreshAngle by refreshSpin.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 800, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "account-keys-refresh-angle",
+            )
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("账号设备", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.weight(1f))
+                XInlineIconButton(
+                    icon = Icons.Outlined.Refresh,
+                    contentDescription = "刷新账号设备",
+                    onClick = { container.connections.refreshKeys() },
+                    tint = c.secondary,
+                    iconSize = 18.dp,
+                    visualSize = 32.dp,
+                    touchSize = 44.dp,
+                    enabled = account.hasSession && !account.restoring && !keysRefreshing,
+                    modifier = Modifier.rotate(if (keysRefreshing) refreshAngle else 0f),
+                )
+            }
+            Spacer(Modifier.height(2.dp))
             when {
                 keys.isEmpty() && (account.keysLoading || checking) -> {
                     Text("正在加载账号设备…", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))

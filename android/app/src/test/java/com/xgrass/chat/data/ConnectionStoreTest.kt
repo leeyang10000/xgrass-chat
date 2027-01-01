@@ -187,6 +187,16 @@ class ConnectionStoreTest {
         assertEquals("不在线", AccountDeviceSelector.statusLabel(key("k1", "h_1", null).copy(relayStatus = "offline")))
         assertEquals("不在线", AccountDeviceSelector.statusLabel(key("k1", "h_1", null).copy(relayStatus = "disabled")))
         assertEquals("可连接", AccountDeviceSelector.statusLabel(one))
+
+        val listed = AccountDeviceSelector.dedupe(
+            listOf(
+                key("k2", "h_1", null),
+                key("k1", "h_1"),
+                key("k3", "h_2"),
+                key("k4", "h_1", null),
+            ),
+        )
+        assertEquals(listOf("k1", "k3"), listed.map { it.id })
     }
 
     @Test

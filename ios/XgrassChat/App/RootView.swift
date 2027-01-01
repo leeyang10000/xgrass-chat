@@ -74,12 +74,15 @@ struct RootView: View {
             switch phase {
             case .active:
                 push.setAppActive(true)
+                connections.setAppActive(true)
                 chat.onAppForeground()
                 if connections.account != nil { Task { await push.refreshRegistration() } }
             case .background:
                 push.setAppActive(false)
+                connections.setAppActive(false)
             default:
                 push.setAppActive(false)
+                connections.setAppActive(false)
             }
         }
         .onChange(of: nodeManager.info?.generation) { _, newValue in
@@ -118,6 +121,7 @@ struct RootView: View {
         .onChange(of: push.pendingTarget) { _, _ in routePendingNotification() }
         .onAppear {
             push.setAppActive(scenePhase == .active)
+            connections.setAppActive(scenePhase == .active)
             apps.setUiVisible(appsUiVisible)
             if !didInitialRoute {
                 didInitialRoute = true
