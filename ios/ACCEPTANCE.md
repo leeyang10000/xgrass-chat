@@ -14,7 +14,7 @@
 |---|---|
 | `xcodebuild -resolvePackageDependencies -project ios/XgrassChat.xcodeproj -scheme XgrassChat` | 解析 Firebase iOS SDK 13.3.0 及传递依赖；与入库 `Package.resolved` 对齐 |
 | `xcodebuild build ... -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO` | `** BUILD SUCCEEDED **`；Debug Server `http://127.0.0.1:3100`，含 `PrivacyInfo.xcprivacy` |
-| `xcodebuild build ... -configuration Release ... CODE_SIGNING_ALLOWED=NO` | `** BUILD SUCCEEDED **`；Release Server `https://chat-server.example.com`，无 ATS 例外 |
+| `xcodebuild build ... -configuration Release ... CODE_SIGNING_ALLOWED=NO` | `** BUILD SUCCEEDED **`；Release Server 源码占位 `https://chat-server.example.com`（发布由 `XGRASS_SERVER_URL` 注入），无 ATS 例外 |
 | `xcodebuild test ... -only-testing:XgrassChatTests`（iPhone 17 Pro 模拟器 iOS 26.5） | 35 tests / 0 failures |
 | `xcodebuild test ... -only-testing:XgrassChatUITests` | 1 test / 0 failures：冷启动连接页可见 |
 | `cargo test --locked -p xgrass-server --lib` | 66 passed / 0 failed / 7 ignored |

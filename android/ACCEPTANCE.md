@@ -32,7 +32,7 @@
 - `ServerApi.kt`：解析中继授权状态与地址，新增 `createRelaySession`/`renewRelaySession`/`endRelaySession`（仅交互登录 Bearer 会话，不落盘票据）。
 - `RelayAccess.kt`：短期票据内存单飞创建/续期/释放；401/403/409 清空后重建；`disconnect()` 尽力结束逻辑会话，不阻塞断开。
 - `HarnessApi.kt`：在保留节点 base 路径前缀（`/n/<label>`）的前提下对 `/n/<label>/api/*`（排除 `/api/node*`）与附件/SSE 请求附带 `X-Xgrass-Relay-Access`；不得发往非受信任 base 或附带在 LAN 连接。
-- `ConnectionController.kt`：账号节点仅接受严格 `https://chat-nodes.example.com/n/<label>` 路径式 base（精确共享主机、单标签路径、无 query/fragment/userinfo），LAN 优先、原生中继回退；切换/断开释放旧 `RelayAccess`。
+- `ConnectionController.kt`：账号节点仅接受严格 `https://<RELAY_NODE_HOST>/n/<label>` 路径式 base（精确共享主机、单标签路径、无 query/fragment/userinfo），LAN 优先、原生中继回退；切换/断开释放旧 `RelayAccess`。
 - `ConnectionScreen.kt`：界面文案/状态改为中继；本机/账号连接行为保留。
 
 ## 2026-12-21 Apps WebView 与内置应用移动适配

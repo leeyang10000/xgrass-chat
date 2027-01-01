@@ -1376,7 +1376,7 @@ class ConnectionController(
         private val RELAY_LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
         private val LOCAL_SESSION_SOURCES = setOf("lan", "manual", "account-lan", "account-manual")
 
-        /** Accept only `https://chat-nodes.example.com/n/<label>` on default 443. */
+        /** Accept only `https://<RELAY_NODE_HOST>/n/<label>` on default 443. */
         fun trustedRelayOrigin(raw: String): String? {
             val trimmed = raw.trim()
             val rawNoQuery = trimmed.substringBefore('?').substringBefore('#')

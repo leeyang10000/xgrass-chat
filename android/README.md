@@ -34,7 +34,7 @@ GitHub 手动发布：Actions → **Publish Android APK** → Run workflow。产
 
 ## Server 地址与模拟器
 
-- Release 固定 `https://chat-server.example.com`，Debug 默认 `http://127.0.0.1:3100`。
+- Release 由仓库变量 `XGRASS_SERVER_URL` 注入（源码占位 `https://chat-server.example.com`），Debug 默认 `http://127.0.0.1:3100`。
 - Debug 可在「登录 Server」页面显式覆盖 Server 地址；明文 HTTP 仅允许 Debug 回环（`127.0.0.1` / `localhost` / 模拟器宿主别名 `10.0.2.2`，见 `src/debug/res/xml/network_security_config.xml`）。
 - 模拟器连接本机 Server：`adb reverse tcp:3100 tcp:3100`，然后使用默认 Debug 地址；也可手填 `http://10.0.2.2:3100`。真实设备请用 HTTPS 或局域网证书受信任的节点。
 - 账号登录/注册以 `client: "android"` 和 `X-Xgrass-Client: android` 获取可撤销 Bearer session，不使用浏览器 Cookie；账号凭据永不发送到节点。
@@ -72,7 +72,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 ### 手填直连与 Server 已认领节点
 
 - 手填直连：名称、HTTPS 节点地址、Key；仅连接信任节点，成功后保存到加密存储，支持删除（不影响 LAN/Server）。
-- 账号认领：`GET /v1/keys`、`POST /v1/keys/claim`；点击已认领节点自动选址：先共享同一发现会话等待局域网候选并先用无凭据 TLS 校验，再发送账号节点 Key 校验 `/api/meta`；局域网不可达时回退到 `/v1/keys` 返回的 `relay_endpoint`（仅接受 `https://chat-nodes.example.com/n/<label>` 路径式 HTTPS base，Host 必须精确为 `chat-nodes.example.com`、默认 443、单标签路径且无 query/fragment/userinfo，无需手机运行任何隧道程序）。访问前通过 `POST /v1/relay/sessions` 获取短期内存票据并随节点请求附带 `X-Xgrass-Relay-Access`（单飞续期、仅发往已验证 base、不写日志/URL/持久化）；证书、身份、协议或鉴权失败立即停止，不会静默尝试其他来源。界面显示「扫描中」「正在通过中继连接」「重新连接中」「无可用地址」等原因。
+- 账号认领：`GET /v1/keys`、`POST /v1/keys/claim`；点击已认领节点自动选址：先共享同一发现会话等待局域网候选并先用无凭据 TLS 校验，再发送账号节点 Key 校验 `/api/meta`；局域网不可达时回退到 `/v1/keys` 返回的 `relay_endpoint`（仅接受 `https://<XGRASS_NODE_DOMAIN_SUFFIX>/n/<label>` 路径式 HTTPS base，Host 必须精确匹配构建常量 `RELAY_NODE_HOST`、默认 443、单标签路径且无 query/fragment/userinfo，无需手机运行任何隧道程序）。访问前通过 `POST /v1/relay/sessions` 获取短期内存票据并随节点请求附带 `X-Xgrass-Relay-Access`（单飞续期、仅发往已验证 base、不写日志/URL/持久化）；证书、身份、协议或鉴权失败立即停止，不会静默尝试其他来源。界面显示「扫描中」「正在通过中继连接」「重新连接中」「无可用地址」等原因。
 - 中继前提：Server 已为该节点发布有效 `relay_endpoint`（默认关闭，且需 Server 总开关/试点名单、节点本机或环境授权、所有者绑定、权限/配额与有效访问会话）；节点需开启 LAN + TLS 才会通过 mDNS 广播。
 - 退出账号：注销当前会话并尽力解绑本设备通知；正在使用的账号节点连接会断开，独立 LAN 与手填连接不受影响。Server 会话 401 同样清理账号状态。
 
@@ -119,7 +119,7 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 
 - 入口：聊天顶栏设置旁的网格按钮打开原生 Launchpad（搜索、分类、DEV/内置/运行状态、应用与全局诊断、刷新、重试、打开、启停；操作中防重复，停止当前应用先退出视图并说明会影响节点运行时）。手机只持有**一个**活动应用视图，不运行本地 Apps 运行时，不提供 ZIP 导入/导出/卸载与手机文件选择器。
 - 打开链路：`GET /api/apps` 读取摘要；`POST /api/apps/{start,stop,open,close}` 均发送 `{"key":"..."}`；`open` 返回应用入口 `url`、引导页 `launch_url`（原生**不加载**）、一次性 `launch_ticket` 与 `ticket_expires_at`。原生用专用无凭据 OkHttp 请求 `POST /apps/__launch/exchange`（JSON `{ticket,parent_origin}`，禁止 Bearer、中继访问头、CookieJar 回送、重定向/重试与请求体日志），读取 `redirect_url` 与全部原始 `Set-Cookie`，核对 `xg_app_*` 名称与当前应用路径后逐条调用 `CookieManager.setCookie`（节点应用 URL 去掉 query/fragment），全部成功才 `loadUrl`。Key、票据、Cookie 不进入页面 URL、JS、持久化状态、日志或错误提示；入口 fragment 能力值与既有 query 参数原样保留。
-- 连接与中继：已认领节点沿用 LAN 优先、原生中继回退；只有当前受信 `relay` 会话复用内存 `RelayAccess` 并在节点 `/api/` 请求附 `X-Xgrass-Relay-Access`（单飞续期；取票失败不静默降级为无票请求）。中继 `POST /api/apps/open` 显式发送与 Server/Host 的 `XGRASS_RELAY_WEB_ORIGIN` 一致的可信 Web Origin（默认 `https://chat.example.com`，构建常量 `RELAY_WEB_ORIGIN`，部署配置见 [`docs/deploy-relay.md`](../docs/deploy-relay.md)）；直连、手填与局域网连接不发送中继凭据或 HTTP Origin。交换请求仅中继发送该 HTTP Origin，直连 body 使用实际节点 origin。
+- 连接与中继：已认领节点沿用 LAN 优先、原生中继回退；只有当前受信 `relay` 会话复用内存 `RelayAccess` 并在节点 `/api/` 请求附 `X-Xgrass-Relay-Access`（单飞续期；取票失败不静默降级为无票请求）。中继 `POST /api/apps/open` 显式发送与 Server/Host 的 `XGRASS_RELAY_WEB_ORIGIN` 一致的可信 Web Origin（构建常量 `RELAY_WEB_ORIGIN`，发布时由仓库变量注入，部署配置见 [`docs/deploy-relay.md`](../docs/deploy-relay.md)）；直连、手填与局域网连接不发送中继凭据或 HTTP Origin。交换请求仅中继发送该 HTTP Origin，直连 body 使用实际节点 origin。
 - Worker 事件：应用级只订阅一次 `ChatController.events`，仅处理 `type=app-open && source=worker`；直连在票据有效时直接交换，缺票/过期最多补一次普通 `open`；中继只取合法 key 并调用一次 `POST /api/apps/open` 后再交换，不直接交换 SSE 内嵌票据，也不因 RPC 广播循环打开。后台或其他模态占用时只保留同 generation 最近一个待处理 key，回前台可见时再处理；用户关闭或切节点清空。
 - 生命周期与清理：每次打开以 `(generation, openId)` 隔离，切应用/刷新/关闭/切节点/鉴权丢失/加载失败都使旧回调失效；先停载销毁 WebView，再用原 session 限时 `apps_close`（不跨 session 借用新 Key），等待 `removeAllCookies`/站点数据/缓存清理完成再写新 Cookie。`apps_close` 只撤销应用会话，不停止节点应用；超时只报告本地已关闭、远端未确认且不排队补发。旋转/重建只保留应用 key 与返回目标，重新申请票据。WebView 禁用 file/content、mixed content、第三方 Cookie、下载、弹窗、文件选择、权限请求与调试日志；`window.confirm` 使用受控原生对话框（可取消）。AndroidX WebKit 不可用时 Tasks 仅提示并禁用原生详情入口。
 - 内置 Tasks 原生桥：仅 `builtin=true && key=release:tasks` 的独立视图在加载前用 `WebViewCompat.addWebMessageListener` 注册 `xgrassTasksNative`，允许规则只含当前规范化节点 origin；每条消息复核 `sourceOrigin`、主框架、当前 Tasks UI 文档路径、活动状态与 generation/openId。页面先安装 `onmessage` 再发 `{type:"xgrass.tasksReady"}`；原生回复 `{type:"xgrass.tasksActive",active}`；页面只发 `{type:"xgrass.openTaskPreview",taskId,focusSeq?}`（正整数、`taskId <= Int.MAX_VALUE`、`focusSeq` 为 JS 安全正整数）。原生任务详情覆盖在应用之上不销毁底层 Tasks；打开详情时 Tasks 置为非活动，返回后恢复活动、筛选与滚动。桌面/Web iframe 保留对象消息，握手后锁定非 opaque 精确父 origin，拒绝来源变化，禁用 `targetOrigin="*"`。
