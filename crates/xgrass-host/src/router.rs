@@ -600,6 +600,7 @@ fn create_key_response(state: &HostState, request: CreateKeyRequest) -> Response
     {
         Ok(created) => {
             state.apps.revoke_key(crate::state::OPEN_LAN_KEY_ID);
+            state.cancels.cancel_key(crate::state::OPEN_LAN_KEY_ID);
             state.notify_key_change();
             let mut response = (
                 StatusCode::OK,
@@ -1251,16 +1252,12 @@ async fn apps_open(
     uri: Uri,
     Json(request): Json<AppKeyRequest>,
 ) -> Response {
-    let key_id = match &credential {
-        Credential::Api { key_id } => key_id.clone(),
-        Credential::Open => crate::state::OPEN_LAN_KEY_ID.to_string(),
-        _ => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "app open requires a node API key",
-            );
-        }
+    let Some(key_id) = credential.stream_key_id().map(str::to_string) else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "app open requires a node API key",
+        );
     };
     let relay = relay_ctx.is_some();
     let (parent_origin, candidate_origin) = match ticket_origin_bindings(
@@ -1317,7 +1314,7 @@ async fn apps_close(
     }
     let revoked = match request.session_id.as_deref() {
         Some(session_id) => {
-            let Some(key_id) = credential.key_id() else {
+            let Some(key_id) = credential.stream_key_id() else {
                 return json_error(
                     StatusCode::FORBIDDEN,
                     "forbidden",
@@ -1333,7 +1330,7 @@ async fn apps_close(
             }
         }
         None => {
-            if let Some(key_id) = credential.key_id() {
+            if let Some(key_id) = credential.stream_key_id() {
                 state.apps.revoke_key_app(key_id, &request.key);
             }
             true
@@ -2665,7 +2662,7 @@ async fn events(
     State(state): State<HostState>,
     Extension(credential): Extension<Credential>,
 ) -> Response {
-    let Some(key_id) = credential.key_id().map(str::to_string) else {
+    let Some(key_id) = credential.stream_key_id().map(str::to_string) else {
         return json_error(
             StatusCode::FORBIDDEN,
             "forbidden",

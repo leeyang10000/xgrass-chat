@@ -28,8 +28,8 @@ pub enum Credential {
     /// Local launcher management token supplied through `XGRASS_MANAGE_TOKEN`.
     Manage,
     /// Direct (loopback / LAN) access while no user-created keys exist. The
-    /// protected relay default key does not lock this path. Chat and
-    /// `POST /api/keys` only; never node management.
+    /// protected relay default key does not lock this path. Chat, events, apps,
+    /// and `POST /api/keys` only; never node management.
     Open,
 }
 
@@ -45,6 +45,16 @@ impl Credential {
     pub fn key_id(&self) -> Option<&str> {
         match self {
             Self::Api { key_id } => Some(key_id),
+            _ => None,
+        }
+    }
+
+    /// Key id for SSE cancel registry and app tickets. Open LAN uses the
+    /// synthetic `open` id so events work until a user-created key exists.
+    pub fn stream_key_id(&self) -> Option<&str> {
+        match self {
+            Self::Api { key_id } => Some(key_id),
+            Self::Open => Some(OPEN_LAN_KEY_ID),
             _ => None,
         }
     }
@@ -297,7 +307,22 @@ pub fn node_capabilities(
 
 #[cfg(test)]
 mod tests {
-    use super::node_capabilities;
+    use super::{node_capabilities, Credential, OPEN_LAN_KEY_ID};
+
+    #[test]
+    fn stream_key_id_allows_open_lan_events() {
+        assert_eq!(Credential::Open.key_id(), None);
+        assert_eq!(Credential::Open.stream_key_id(), Some(OPEN_LAN_KEY_ID));
+        assert_eq!(
+            Credential::Api {
+                key_id: "k1".into()
+            }
+            .stream_key_id(),
+            Some("k1")
+        );
+        assert_eq!(Credential::Bootstrap.stream_key_id(), None);
+        assert_eq!(Credential::Manage.stream_key_id(), None);
+    }
 
     #[test]
     fn cua_capability_follows_platform() {

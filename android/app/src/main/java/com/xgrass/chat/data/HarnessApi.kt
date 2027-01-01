@@ -90,6 +90,10 @@ class HarnessApi(
 
     /** Read client (GET/SSE/streaming); safe to retry stale pooled connections. */
     val okHttpClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = true, withAuth = true) }
+    /** SSE has keep-alives, not a complete body; never apply the 45s read timeout. */
+    private val sseClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder().readTimeout(0, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build()
+    }
     /** Write client: never automatically retries writes after connection failures. */
     private val writeClient: OkHttpClient by lazy { buildClient(pinnedCertPem, retryConnection = false, withAuth = true) }
     /**
@@ -740,7 +744,7 @@ class HarnessApi(
                     .header(NodeDiag.REQUEST_ID_HEADER, NodeDiag.requestId())
                     .tag(RequestPhase::class.java, RequestPhase.SSE)
                 if (ticket != null) requestBuilder.header("X-Xgrass-Relay-Access", ticket)
-                val call = okHttpClient.newCall(requestBuilder.build())
+                val call = sseClient.newCall(requestBuilder.build())
                 val response = awaitCall(call)
                 response.use { resp ->
                     when {

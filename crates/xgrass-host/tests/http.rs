@@ -137,6 +137,14 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(json_body(response).await["harness_id"], ready.harness_id);
+    let response = http.get(format!("{base}/api/events")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream")));
+    drop(response);
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth("xg_wrong")
@@ -1448,6 +1456,40 @@ async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
         .await
         .unwrap();
     assert_eq!(response.status(), 403);
+
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_lan_events_work_until_an_ordinary_key_exists() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().to_path_buf();
+    let manage_token = "manage_open_events_0123456789abcdef0123456789";
+    let (running, ready) = spawn_harness(&home, manage_token).await;
+    let base = format!("http://127.0.0.1:{}", ready.port);
+    let http = client();
+
+    let response = http.get(format!("{base}/api/events")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream")));
+    drop(response);
+
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Lock"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let response = http.get(format!("{base}/api/events")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(json_body(response).await["code"], "unauthorized");
 
     running.stop().await;
 }

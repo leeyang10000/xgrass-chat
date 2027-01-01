@@ -78,6 +78,7 @@ class ChatController(
             olderCursorInFlight = null
             olderRequestToken += 1L
             refreshJob = null
+            streamJob?.cancel()
             streamJob = null
             var fresh = ChatState(streamGeneration = generation, loadingHistory = true, streamStatus = "connecting")
             val session = nodeManager.current()
