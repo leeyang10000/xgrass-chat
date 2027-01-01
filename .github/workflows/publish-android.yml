@@ -84,7 +84,19 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-37 build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-37 build-tools;36.0.0 ndk;28.2.13676358'
+
+      - name: Set up Rust for embedded Android node
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust
+        uses: swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        shell: bash
+        run: cargo install cargo-ndk --locked --version 3.5.4
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -152,6 +164,18 @@ jobs:
         shell: cmd
         run: gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --no-daemon --console=plain
 
+      - name: Verify release APK contains both embedded node ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -l "$apk" | grep -F "lib/$abi/libxgrass_android.so" >/dev/null || {
+              echo "::error::missing lib/$abi/libxgrass_android.so in $apk" >&2
+              exit 1
+            }
+          done
+
       - name: Stage APK and checksum
         id: artifact
         shell: bash
@@ -197,8 +221,8 @@ jobs:
           Xgrass Chat Android \`${VERSION_NAME}\` (${VERSION_CODE})
 
           - Source commit: \`${SOURCE_SHA}\`
-          - Application id: \`com.xgrass.chat\` (Kotlin + Jetpack Compose native client)
-          - minSdk 26 / targetSdk 35
+          - Application id: \`com.xgrass.chat\` (Kotlin + Jetpack Compose client with embedded Rust node for arm64-v8a / x86_64)
+          - minSdk 26 / targetSdk 35; embedded node libraries built with NDK 28.2.13676358 (16 KB page compatible)
           - Server: \`${XGRASS_SERVER_URL}\` (release build; no debug Server override)
           - ${signing_line}
           - APK: \`${APK_NAME}\` (${BYTES} bytes)

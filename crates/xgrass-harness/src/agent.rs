@@ -29,11 +29,11 @@ use crate::llm::{
     LlmError, LlmFailure, LlmRuntime, Message, ModelProfile, ProviderRoute, ReasoningRequestPolicy,
     StreamChunk, TokenUsage, ToolHistory, ToolHistoryUpdate, ToolSchema,
 };
+use crate::memory::MemorySnapshot;
 use crate::reasoning_guard::{
     self, empty_response_reminder, progress_reminder, GuardOverrides, GuardSettings, InterruptKind,
     ReasoningCalibrator, ReasoningSample, RequestStage, SampleClass,
 };
-use crate::memory::MemorySnapshot;
 use crate::session::SessionStoreConfig;
 use crate::session::{now_ms, AppendOptions, Session, SessionError, SurfaceOp};
 use crate::tool::{
@@ -290,7 +290,9 @@ enum StepResult {
     /// The model stopped with neither visible text nor a tool call.
     EmptyResponse,
     /// Local thinking-only fuse fired before any visible output.
-    ReasoningGuard { kind: InterruptKind },
+    ReasoningGuard {
+        kind: InterruptKind,
+    },
     Concluded,
 }
 
@@ -527,7 +529,10 @@ impl AgentLoop {
     }
 
     /// Attach the local thinking-budget calibrator.
-    pub fn set_reasoning_calibrator(&mut self, calibrator: std::sync::Arc<dyn ReasoningCalibrator>) {
+    pub fn set_reasoning_calibrator(
+        &mut self,
+        calibrator: std::sync::Arc<dyn ReasoningCalibrator>,
+    ) {
         self.reasoning_calibrator = Some(calibrator);
     }
 
@@ -568,9 +573,7 @@ impl AgentLoop {
             self.reasoning_effort = policy.wire.clone();
         }
         let (phase, reason) = match reminder {
-            ProgressReminder::EmptyMaxTokens { .. } => {
-                (StreamPhase::Reasoning, "empty-max-tokens")
-            }
+            ProgressReminder::EmptyMaxTokens { .. } => (StreamPhase::Reasoning, "empty-max-tokens"),
             ProgressReminder::EmptyResponse => (StreamPhase::Reasoning, "empty-response"),
             ProgressReminder::ReasoningBudget => (StreamPhase::Reasoning, "reasoning-budget"),
             ProgressReminder::ReasoningRepeat => (StreamPhase::Reasoning, "reasoning-repetition"),
@@ -1331,11 +1334,8 @@ impl AgentLoop {
         }
         let interrupted = matches!(reason, FinishReason::Aborted { .. });
         if let Some(kind) = guard_hit {
-            let message = Message::assistant(
-                content,
-                self.route.id.clone(),
-                self.profile.id.clone(),
-            );
+            let message =
+                Message::assistant(content, self.route.id.clone(), self.profile.id.clone());
             let mut data = json!({
                 "turn": turn,
                 "step": step,
@@ -3647,10 +3647,7 @@ mod tests {
         let adapter = Arc::new(RecordingAdapter::new(vec![
             reasoning_then_error("first thought", failure()),
             reasoning_then_error("second thought", failure()),
-            text_response("kept going")
-                .into_iter()
-                .map(Ok)
-                .collect(),
+            text_response("kept going").into_iter().map(Ok).collect(),
         ]));
         let (mut agent, events) = setup_adapter("unlimited-thinking-cut", adapter.clone());
         agent.set_allow_unlimited_thinking(true);
@@ -3825,8 +3822,7 @@ mod tests {
                 .map(Ok)
                 .collect(),
         ]));
-        let (mut agent, _events) =
-            setup_adapter("unlimited-empty-max-tokens", adapter.clone());
+        let (mut agent, _events) = setup_adapter("unlimited-empty-max-tokens", adapter.clone());
         agent.set_allow_unlimited_thinking(true);
         agent.transport_backoff = [Duration::ZERO; TRANSPORT_RETRIES];
         agent.followup(Message::user("hi"));
@@ -3834,9 +3830,9 @@ mod tests {
 
         let requests = adapter.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].iter().all(|message| {
-            message.source().kind != MAX_TOKENS_CONTINUATION_SOURCE
-        }));
+        assert!(requests[0]
+            .iter()
+            .all(|message| { message.source().kind != MAX_TOKENS_CONTINUATION_SOURCE }));
         let end = agent
             .session()
             .events()
@@ -4645,13 +4641,13 @@ mod tests {
         agent.followup(Message::user("hi"));
         agent.run().await.unwrap();
         assert_eq!(adapter.requests.lock().unwrap().len(), 2);
-        assert!(adapter.requests.lock().unwrap()[1]
-            .iter()
-            .any(|message| message.source().kind == crate::reasoning_guard::REASONING_GUARD_SOURCE));
-        assert_eq!(
-            adapter.efforts.lock().unwrap()[1].as_deref(),
-            Some("low")
+        assert!(
+            adapter.requests.lock().unwrap()[1]
+                .iter()
+                .any(|message| message.source().kind
+                    == crate::reasoning_guard::REASONING_GUARD_SOURCE)
         );
+        assert_eq!(adapter.efforts.lock().unwrap()[1].as_deref(), Some("low"));
         let end = agent
             .session()
             .events()
@@ -4699,10 +4695,7 @@ mod tests {
             .find(|event| event.kind == "turn/end")
             .unwrap();
         assert_eq!(end.data["reason"]["kind"], "error");
-        assert_eq!(
-            end.data["reason"]["error"]["code"],
-            codes::REASONING_BUDGET
-        );
+        assert_eq!(end.data["reason"]["error"]["code"], codes::REASONING_BUDGET);
         let attempts: Vec<_> = agent
             .session()
             .events()
@@ -4719,9 +4712,9 @@ mod tests {
         }
         let derived = agent.session().derive_messages();
         assert!(derived.iter().all(|message| match message {
-            Message::Assistant { content, .. } => !content.iter().any(
-                |block| matches!(block, ContentBlock::Reasoning { text } if text == &think)
-            ),
+            Message::Assistant { content, .. } => !content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Reasoning { text } if text == &think)),
             _ => true,
         }));
     }
@@ -4842,10 +4835,7 @@ mod tests {
             .find(|event| event.kind == "turn/end")
             .unwrap();
         assert_eq!(end.data["reason"]["kind"], "error");
-        assert_eq!(
-            end.data["reason"]["error"]["code"],
-            codes::REASONING_BUDGET
-        );
+        assert_eq!(end.data["reason"]["error"]["code"], codes::REASONING_BUDGET);
     }
 
     #[tokio::test]

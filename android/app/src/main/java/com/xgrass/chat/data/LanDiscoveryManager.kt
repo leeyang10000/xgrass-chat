@@ -84,6 +84,7 @@ class LanDiscoveryManager(
     @Volatile private var activeProbeCall: Call? = null
     @Volatile private var probeJobToken = 0L
     private var emulatorHostRow: LanRow? = null
+    @Volatile private var localHarnessId: String? = null
     private var retryAttempt = 0
     private var alreadyActiveRetries = 0
     private var startRecoveryAttempts = 0
@@ -1301,7 +1302,18 @@ class LanDiscoveryManager(
 
     // --------------------------------------------------------------- rows
 
-    private fun mergedRows(): List<LanRow> = mergeLanDiscoveryRows(registry.snapshot(), emulatorHostRow)
+    /** Hide this phone's own embedded node from its LAN discovery list. */
+    fun setLocalHarnessId(id: String?) = runOnMain {
+        if (localHarnessId == id) return@runOnMain
+        localHarnessId = id
+        if (_state.value.started) publishRows()
+    }
+
+    private fun mergedRows(): List<LanRow> {
+        val local = localHarnessId
+        return mergeLanDiscoveryRows(registry.snapshot(), emulatorHostRow)
+            .filter { local.isNullOrBlank() || it.harnessId != local }
+    }
 
     private fun publishRows() {
         _state.value = _state.value.copy(

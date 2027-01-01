@@ -885,9 +885,9 @@ impl ServerStore {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
         {
-            tx.commit()
-                .await
-                .map_err(|_| LoginSessionError::Store("commit session client bind failed".into()))?;
+            tx.commit().await.map_err(|_| {
+                LoginSessionError::Store("commit session client bind failed".into())
+            })?;
             return Ok(client_id);
         }
         let id = random_id("cli_");

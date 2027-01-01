@@ -69,7 +69,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        (application as XgrassApplication).container.notifications.setAppFocused(true)
+        val container = (application as XgrassApplication).container
+        container.notifications.setAppFocused(true)
+        container.refreshAccessibilityState()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as XgrassApplication).container.refreshAccessibilityState()
     }
 
     override fun onStop() {

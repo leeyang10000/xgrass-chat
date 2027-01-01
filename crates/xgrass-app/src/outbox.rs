@@ -58,13 +58,19 @@ impl AppOutbox {
         &self.path
     }
 
-    pub fn enqueue(&self, app_key: &str, event_type: &str, payload: Value) -> Result<u64, AppError> {
+    pub fn enqueue(
+        &self,
+        app_key: &str,
+        event_type: &str,
+        payload: Value,
+    ) -> Result<u64, AppError> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0);
-        let payload = serde_json::to_string(&payload)
-            .map_err(|error| AppError::new(codes::IO, format!("serialize outbox event: {error}")))?;
+        let payload = serde_json::to_string(&payload).map_err(|error| {
+            AppError::new(codes::IO, format!("serialize outbox event: {error}"))
+        })?;
         let conn = self.conn.lock().expect("outbox lock");
         conn.execute(
             "INSERT INTO app_outbox (app_key, event_type, payload, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -207,7 +213,13 @@ mod tests {
         assert_eq!(after["events"][0]["seq"], json!(seq2));
         // Idempotent/older ACK never moves the cursor backwards.
         assert_eq!(outbox.ack("release:demo", 1).unwrap(), seq1);
-        assert_eq!(outbox.poll("release:other", 0, 32).unwrap()["events"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            outbox.poll("release:other", 0, 32).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

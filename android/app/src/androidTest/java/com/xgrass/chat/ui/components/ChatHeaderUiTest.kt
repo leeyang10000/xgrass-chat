@@ -30,7 +30,7 @@ class ChatHeaderUiTest {
         val state = mutableStateOf(ChatState(streamStatus = "connecting"))
         var opened = 0
         compose.setContent {
-            XgrassTheme(AppearanceState(locale = "en")) { ChatTopBar(node, state.value) { opened++ } }
+            XgrassTheme(AppearanceState(locale = "en")) { ChatTopBar(node, state.value, onOpenDrawer = { opened++ }) }
         }
         compose.onNodeWithContentDescription("Desk, LAN").assertIsDisplayed()
         compose.onNodeWithContentDescription("Session usage", substring = true).assertDoesNotExist()
@@ -54,7 +54,7 @@ class ChatHeaderUiTest {
         val session = mutableStateOf(node)
         val state = ChatState(streamStatus = "forbidden", stats = SessionStats(metrics = AssistantMetrics(outputTokens = 12)))
         compose.setContent {
-            XgrassTheme(AppearanceState(locale = "zh", theme = "dark")) { ChatTopBar(session.value, state) {} }
+            XgrassTheme(AppearanceState(locale = "zh", theme = "dark")) { ChatTopBar(session.value, state, onOpenDrawer = {}) }
         }
         compose.onNodeWithContentDescription("Desk, 已断开").assertIsDisplayed()
         compose.onNodeWithContentDescription("会话用量").performClick()

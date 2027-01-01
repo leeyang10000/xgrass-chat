@@ -135,7 +135,7 @@
 - **终端**：个人私有会话与 Agent 共享会话，带活动时间线。
 - **定时任务**：RRULE 提醒与投递记录。
 - **文件预览**：Mac 与 iPhone 上的 PDF、Office、Markdown、SVG、音视频（见上图）。
-- **电脑操作**：桌面节点可选 CUA（Docker 镜像不含）。
+- **电脑操作**：桌面节点可选 CUA（Docker 镜像不含）；Android 手机启动内嵌本机节点后，可由手机持有人限时授权，通过系统无障碍服务操作选定应用。
 - **本地模型**：仅 Windows x64 CUDA 或 Vulkan。
 
 ## 支持的端
@@ -145,7 +145,7 @@
 | macOS / Windows / Linux 桌面 | 客户端 + 可作节点 | Tauri 2。Windows 需要 WebView2。不交叉编译。 |
 | 浏览器 Web | 客户端 | 连接已有节点。生产 SPA 为静态镜像。 |
 | iPhone（iOS 17+） | 客户端 | 原生 SwiftUI，`com.xgrass.chat.ios`。 |
-| Android 8.0+ | 客户端 | 原生 Kotlin，`com.xgrass.chat`。 |
+| Android 8.0+ | 客户端 + 可选手机节点 | 原生 Kotlin，`com.xgrass.chat`；内嵌真实 Rust 节点（`libxgrass_android.so`，arm64-v8a/x86_64）。支持本机回环、局域网 HTTPS 或 Server 中继；手机控制必须由手机持有人显式限时授权并开启无障碍。 |
 | `xgrass-harness` 节点 | 执行面 | 本机二进制或 Docker（`linux/amd64`）。持有 `ChatService`。 |
 | `xgrass-server` | 可选控制面 | 账号、设备、认领、中继。需要 MySQL 8.4。不执行聊天。 |
 | 管理后台 | 可选 | 邀请码、用户、设备、中继与配额。 |
@@ -189,10 +189,10 @@ docker compose --env-file .env.node -f compose.node.yaml ps
 
 ### 移动端 — iOS、Android
 
-连接已有节点。手机不执行工具。
+iOS 是远程客户端。Android 同时是远程客户端和可安装的独立节点：在连接面板启动「本机节点」即可在手机上配置模型、聊天、接收 SSE，无需电脑、Root、ADB 或 Server；其他客户端也可经本机、局域网 HTTPS 或现有 Server 中继连接同一手机节点。手机自动化只允许手机持有人按次限时选择应用开启，远程不能开启。启用步骤、隐私边界与未验证设备矩阵见 [android/README.md](../../android/README.md)。
 
 - **iOS：** [ios/README.md](../../ios/README.md)（iOS 17+）
-- **Android：** [android/README.md](../../android/README.md)（Android 8.0+）
+- **Android：** [android/README.md](../../android/README.md)（Android 8.0+；内置节点原生库 ABI 为 arm64-v8a/x86_64）
 
 ## 开发
 

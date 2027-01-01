@@ -8,6 +8,8 @@ import com.xgrass.chat.domain.isFallbackEligible
 import com.xgrass.chat.domain.isUnreachable
 import com.xgrass.chat.domain.selectLocalRestore
 import com.xgrass.chat.domain.withoutAssociation
+import com.xgrass.chat.node.NodeHostController
+import com.xgrass.chat.node.NodePhase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -103,6 +105,7 @@ class ConnectionController(
     private val previewRepository: PreviewRepository,
     private val lanDiscovery: LanDiscoveryManager? = null,
     private val notificationPermission: () -> Boolean = { false },
+    private val nodeHost: NodeHostController? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceNotifications = DeviceNotifications(store)
@@ -1403,6 +1406,80 @@ class ConnectionController(
     }
 
     private fun isLoopback(raw: String): Boolean = isLoopbackOrigin(raw)
+
+    /** Existing same-origin Server session token for explicit local node binding. */
+    suspend fun accountSessionForNodeBind(): Pair<String, String>? = withContext(Dispatchers.IO) {
+        if (!_account.value.hasSession) return@withContext null
+        val token = store.getAccountToken()?.takeIf { it.isNotBlank() } ?: return@withContext null
+        val url = _account.value.serverUrl.ifBlank { effectiveServerUrl() }
+        if (url.isBlank()) return@withContext null
+        url to token
+    }
+
+    // -------------------------------------------------------- embedded phone node
+
+    /**
+     * Connect to the embedded Rust node using only the trusted JNI Ready
+     * (origin + business token + pinned local TLS certificate). Does not touch
+     * LAN bindings, emulator probes, account restore or manual node records.
+     */
+    suspend fun connectEmbedded(): ConnectOutcome = withContext(Dispatchers.IO) {
+        val host = nodeHost ?: return@withContext ConnectOutcome.Error("本机节点不可用")
+        val ready = host.currentReady() ?: return@withContext ConnectOutcome.Error("本机节点尚未启动")
+        if (host.state.value.phase != NodePhase.RUNNING || host.currentHostEpoch() != ready.hostEpoch) {
+            return@withContext ConnectOutcome.Error("本机节点尚未运行完成")
+        }
+        val epoch = sessionEpoch.get()
+        selectionGeneration.incrementAndGet()
+        val attempt = beginConnectionAttempt()
+        updateConnection {
+            it.copy(connectingKey = "embedded:${ready.harnessId}", connectingLabel = "正在连接本机节点…", error = null, notice = null)
+        }
+        try {
+            val meta = try {
+                HarnessApi.probeNodeMeta(
+                    origin = ready.origin,
+                    token = ready.businessToken,
+                    expectedHarnessId = ready.harnessId,
+                    pinnedCertPem = ready.trustedCertPem,
+                    allowLoopbackHttp = false,
+                )
+            } catch (e: HarnessError) {
+                updateConnection { it.copy(error = e.message ?: "本机节点验证失败") }
+                return@withContext ConnectOutcome.Error(e.message ?: "本机节点验证失败", status = e.status)
+            }
+            if (meta.protocolVersion != 1 || meta.harnessId != ready.harnessId) {
+                updateConnection { it.copy(error = "本机节点身份或协议不匹配") }
+                return@withContext ConnectOutcome.Error("本机节点身份或协议不匹配")
+            }
+            if (!isAttemptCurrent(attempt, epoch) || host.currentHostEpoch() != ready.hostEpoch) {
+                updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
+                return@withContext ConnectOutcome.Cancelled
+            }
+            val session = nodeManager.switchToIfCurrent(
+                harnessId = ready.harnessId,
+                label = "本机节点",
+                origin = ready.origin,
+                token = ready.businessToken,
+                source = "embedded",
+                meta = meta,
+                trustedCertPem = ready.trustedCertPem,
+                guard = {
+                    isAttemptCurrent(attempt, epoch) && host.currentHostEpoch() == ready.hostEpoch
+                },
+            )
+            if (session == null) {
+                updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
+                return@withContext ConnectOutcome.Cancelled
+            }
+            updateConnection {
+                it.copy(connectingKey = null, connectingLabel = null, error = null, notice = "已连接本机节点")
+            }
+            ConnectOutcome.Success("已连接本机节点")
+        } finally {
+            updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
+        }
+    }
 
     // -------------------------------------------------------- manual direct
 

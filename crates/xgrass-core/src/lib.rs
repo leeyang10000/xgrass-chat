@@ -27,6 +27,8 @@ pub mod knowledge_host;
 pub mod library_host;
 pub mod mcp;
 pub mod memory;
+pub mod mobile_control;
+pub mod mobile_cua;
 pub mod provider_catalog;
 pub mod reasoning;
 pub mod reasoning_calibration;

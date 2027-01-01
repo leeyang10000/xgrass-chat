@@ -135,7 +135,7 @@ Charts and other files open the same way.
 - **Terminal**: private user sessions vs shared agent sessions, with an activity timeline.
 - **Schedules**: RRULE reminders and delivery records.
 - **Rich previews**: PDF, Office, Markdown, SVG, audio, and video on Mac and iPhone (see above).
-- **Computer Use**: optional CUA on desktop nodes (not in the Docker image).
+- **Computer Use**: optional CUA on desktop nodes (not in the Docker image); on Android phones, a timed phone-holder-granted accessibility session can control selected apps after the embedded node is started.
 - **Local models**: Windows x64 CUDA or Vulkan only.
 
 ## Surfaces
@@ -145,7 +145,7 @@ Charts and other files open the same way.
 | macOS / Windows / Linux desktop | Client, optional node | Tauri 2. Windows needs WebView2. No cross-compile. |
 | Browser Web | Client | Talks to an existing node. Production SPA is a static image. |
 | iPhone (iOS 17+) | Client | Native SwiftUI, `com.xgrass.chat.ios`. |
-| Android 8.0+ | Client | Native Kotlin, `com.xgrass.chat`. |
+| Android 8.0+ | Client and optional phone node | Native Kotlin, `com.xgrass.chat`, with embedded real Rust node (`libxgrass_android.so`, arm64-v8a/x86_64). Local loopback, LAN HTTPS, or Server relay; phone control requires explicit timed grant + accessibility. |
 | `xgrass-harness` node | Execution | Local binary or Docker (`linux/amd64`). Owns `ChatService`. |
 | `xgrass-server` | Optional control plane | Accounts, devices, claim, relay. MySQL 8.4. Does not run chat. |
 | Admin UI | Optional | Invites, users, devices, relay, quotas. |
@@ -189,10 +189,10 @@ Details: [Docker](docs/docker-deploy.md) · [relay](docs/deploy-relay.md)
 
 ### Mobile — iOS, Android
 
-Pair with a running node. The phone does not execute tools.
+iOS is a remote client. Android is both a remote client and an installable standalone node: start **本机节点** in the connection panel to configure a model, chat, and receive SSE on the phone without a PC, Root, ADB, or Server. Other clients can reach the same phone node locally, over LAN HTTPS, or through the existing Server relay. Phone automation is opt-in per timed session from the phone itself (selected apps only; no remote enable). See the architecture, privacy boundaries, and unverified device matrix in [android/README.md](android/README.md).
 
 - **iOS:** [ios/README.md](ios/README.md) (iOS 17+)
-- **Android:** [android/README.md](android/README.md) (Android 8.0+)
+- **Android:** [android/README.md](android/README.md) (Android 8.0+; bundled native node ABIs arm64-v8a/x86_64)
 
 ## Developing
 

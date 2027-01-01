@@ -270,6 +270,7 @@ struct WorkerPromptRebuild {
     allow_system_input: bool,
     skill_available: bool,
     supports_images: bool,
+    mobile: bool,
 }
 
 fn apply_computer_use_disclosure(agent: &mut AgentLoop, parts: &WorkerPromptRebuild) {
@@ -277,11 +278,12 @@ fn apply_computer_use_disclosure(agent: &mut AgentLoop, parts: &WorkerPromptRebu
         .skills
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let disclosure = crate::worker_prompt::computer_use_disclosure(
+    let disclosure = crate::worker_prompt::computer_use_disclosure_on(
         parts.skill_available,
         &catalog,
         parts.allow_system_input,
         parts.supports_images,
+        parts.mobile,
     );
     if let Some(skill) = disclosure.catalog_skill.clone() {
         if catalog.get(&skill.name).is_none() {
@@ -305,7 +307,9 @@ fn apply_computer_use_disclosure(agent: &mut AgentLoop, parts: &WorkerPromptRebu
     let logged = agent.logged_system_prompt();
     agent.set_system_prompt(prompt);
     if let Some(logged) = logged {
-        if let Some(delta) = crate::worker_prompt::cua_capability_delta(&logged, true) {
+        if let Some(delta) =
+            crate::worker_prompt::cua_capability_delta_on(&logged, true, parts.mobile)
+        {
             agent.enqueue(
                 Message::developer(vec![ContentBlock::text(delta)], "capability-delta"),
                 SendMode::NextTurn,
@@ -861,14 +865,17 @@ impl SubAgentRuntime {
         // The task directory is the default cwd for new files; reads and
         // writes reach the whole shared workdir (siblings, uploads).
         let task_dir = ensure_task_workspace(&workdir, task.id)?;
+        let mobile_node = self.env.config.is_mobile();
         let (wants_cua, cua_note, allow_system_input) = {
             let settings = self.settings.read().expect("settings lock");
             let allow_system_input = settings.cua_allow_system_input();
-            let requested = settings.cua_enabled()
-                && class
-                    .tools
-                    .iter()
-                    .any(|tool| tool == crate::capability::CUA_TOOL);
+            let class_allows = class
+                .tools
+                .iter()
+                .any(|tool| tool == crate::capability::CUA_TOOL);
+            // Android: the phone holder's live timed grant decides availability;
+            // the desktop remote toggle/always-allow list cannot grant control.
+            let requested = class_allows && (mobile_node || settings.cua_enabled());
             if !requested {
                 (false, None, allow_system_input)
             } else {
@@ -878,11 +885,13 @@ impl SubAgentRuntime {
                 } else {
                     (
                         false,
-                        Some(
-                            status
-                                .reason
-                                .unwrap_or_else(|| format!("desktop control is {}", status.state)),
-                        ),
+                        Some(status.reason.unwrap_or_else(|| {
+                            if mobile_node {
+                                "phone control is not granted".into()
+                            } else {
+                                format!("desktop control is {}", status.state)
+                            }
+                        })),
                         allow_system_input,
                     )
                 }
@@ -909,9 +918,7 @@ impl SubAgentRuntime {
             task_id: task.id,
             name: sub.name.clone(),
             session_id: session_id.clone(),
-            session_store: SessionStoreConfig::new(
-                self.env.config.data_dir.join("sessions"),
-            ),
+            session_store: SessionStoreConfig::new(self.env.config.data_dir.join("sessions")),
             cwd: self.cwd.clone(),
         });
         let asker: Arc<dyn xgrass_harness::tools::product::QuestionAsker> =
@@ -1013,6 +1020,7 @@ impl SubAgentRuntime {
                 allow_system_input,
                 skill_available,
                 supports_images: !cua_text_only,
+                mobile: mobile_node,
             }),
             plan,
         };
@@ -1084,18 +1092,19 @@ impl SubAgentRuntime {
         agent.set_compaction_archiver(Arc::new(KbCompactionArchiver::new(archiver_kb)));
         agent.set_external_inbox(external.clone());
         if let Some(reason) = cua_note {
-            external
-                .lock()
-                .expect("child external lock")
-                .push((
-                    Message::developer(
-                        vec![ContentBlock::text(format!(
-                            "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
-                        ))],
-                        "cua-capability",
-                    ),
-                    SendMode::NextTurn,
-                ));
+            let text = if mobile_node {
+                format!(
+                    "Phone control unavailable for this task: {reason}. Ask the phone holder to enable accessibility and start a timed control session in 手机控制, or report the blocked step. Do not pretend to click or type in another app."
+                )
+            } else {
+                format!(
+                    "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
+                )
+            };
+            external.lock().expect("child external lock").push((
+                Message::developer(vec![ContentBlock::text(text)], "cua-capability"),
+                SendMode::NextTurn,
+            ));
         }
         if let Some(text) = handoff {
             external.lock().expect("child external lock").push((
@@ -1141,13 +1150,17 @@ impl SubAgentRuntime {
                         "worker task {} cua preload: {reason}",
                         handle.task_id.load(Ordering::SeqCst)
                     );
+                    let text = if self.env.config.is_mobile() {
+                        format!(
+                            "Phone control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step and tell the user how to enable it in 手机控制."
+                        )
+                    } else {
+                        format!(
+                            "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
+                        )
+                    };
                     agent.enqueue(
-                        Message::developer(
-                            vec![ContentBlock::text(format!(
-                                "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
-                            ))],
-                            "cua-capability",
-                        ),
+                        Message::developer(vec![ContentBlock::text(text)], "cua-capability"),
                         SendMode::NextTurn,
                     );
                 }
@@ -1266,7 +1279,7 @@ impl SubAgentRuntime {
         // Desktop grants and the lease are task-scoped; drop them on every
         // outcome, including errors and interrupts.
         if handle.cua {
-            self.env.cua.end_task_session().await;
+            self.env.cua.end_task_session_for(Some(task_id)).await;
         }
         self.env.cua.shared.revoke_task(task_id);
         let task_status = match outcome {
@@ -2468,9 +2481,7 @@ impl SummaryBackend for WorkerTaskTools {
             Some(&self.cwd),
             &self.session_id,
         )
-        .map(|(_header, events)| {
-            crate::history::harvest_citations_since_last_summary(&events)
-        })
+        .map(|(_header, events)| crate::history::harvest_citations_since_last_summary(&events))
         .unwrap_or_default();
         *self.progress.report.lock().expect("worker report lock") = Some(WorkerReport {
             title: title.to_string(),
@@ -2971,9 +2982,7 @@ fn worker_thinking_explicit(
     };
     let provider = provider.trim();
     let model = model.trim();
-    if provider.is_empty()
-        || model.is_empty()
-        || settings.route_profile(provider, model).is_none()
+    if provider.is_empty() || model.is_empty() || settings.route_profile(provider, model).is_none()
     {
         return config.thinking_explicit;
     }
@@ -3517,7 +3526,9 @@ mod tests {
             .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
             .unwrap();
         let sub = classes.create_sub_agent(class.id, "agent-1").unwrap();
-        let task = classes.create_task(class.id, sub.id, "search again", None).unwrap();
+        let task = classes
+            .create_task(class.id, sub.id, "search again", None)
+            .unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         let store = SessionStoreConfig::new(dir.join("sessions"));
         let session_id = "session-live-citations";
@@ -3973,6 +3984,7 @@ mod tests {
             context_size_k: 0,
             http_proxy: None,
             retry_mode: None,
+            embedded_root: None,
         };
 
         // The worker's own stored level wins over the chat's explicit one.

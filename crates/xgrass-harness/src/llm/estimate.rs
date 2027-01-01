@@ -270,8 +270,8 @@ pub fn estimate_completion_usage(content: &[ContentBlock], reasoning_chars: usiz
             _ => {}
         }
     }
-    let reasoning = estimate_completion_tokens(&reasoning_text)
-        .max(estimate_chars(reasoning_chars));
+    let reasoning =
+        estimate_completion_tokens(&reasoning_text).max(estimate_chars(reasoning_chars));
     let visible = estimate_completion_tokens(&visible_text);
     TokenUsage {
         output_tokens: visible,

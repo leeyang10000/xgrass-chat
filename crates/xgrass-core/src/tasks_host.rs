@@ -194,7 +194,12 @@ impl TasksHost {
         if self.backfill_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let workdir = self.config.read().expect("tasks config lock").workdir.clone();
+        let workdir = self
+            .config
+            .read()
+            .expect("tasks config lock")
+            .workdir
+            .clone();
         let sender = self.invalidate_tx.clone();
         let started = std::thread::Builder::new()
             .name("tasks-artifact-backfill".into())
@@ -445,7 +450,14 @@ fn load_session_displays(
         let mut map = HashMap::with_capacity(1);
         map.insert(
             item.task_id,
-            load_session_display(store, cwd, cache, parse_count, &item.session_id, item.task_id),
+            load_session_display(
+                store,
+                cwd,
+                cache,
+                parse_count,
+                &item.session_id,
+                item.task_id,
+            ),
         );
         return map;
     }

@@ -58,7 +58,10 @@ impl HlsJob {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.state.lock().map(|s| s.phase == Phase::Done).unwrap_or(false)
+        self.state
+            .lock()
+            .map(|s| s.phase == Phase::Done)
+            .unwrap_or(false)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -218,7 +221,13 @@ fn cache_key(source: &Path) -> String {
             hasher.update(nanos.to_le_bytes());
         }
     } else {
-        hasher.update(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes());
+        hasher.update(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
     }
     format!("{:x}", hasher.finalize())
 }
@@ -245,10 +254,7 @@ fn spawn_packager(
 ) {
     tokio::spawn(async move {
         if let Err(error) = std::fs::create_dir_all(&job.dir) {
-            job.set_phase(
-                Phase::Failed,
-                Some(format!("create hls cache: {error}")),
-            );
+            job.set_phase(Phase::Failed, Some(format!("create hls cache: {error}")));
             return;
         }
         let ffmpeg = ffmpeg_binary(&data_dir);
@@ -298,7 +304,9 @@ fn spawn_packager(
         {
             Ok(true) => job.set_phase(Phase::Done, None),
             Ok(false) if job.playlist_has_segment() => job.set_phase(Phase::Done, None),
-            Ok(false) => job.set_phase(Phase::Failed, Some("transcode produced no segments".into())),
+            Ok(false) => {
+                job.set_phase(Phase::Failed, Some("transcode produced no segments".into()))
+            }
             Err(HlsError::FfmpegMissing) => {
                 job.set_phase(Phase::Failed, Some("ffmpeg missing".into()));
             }

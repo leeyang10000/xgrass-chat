@@ -223,7 +223,10 @@ impl InstalledApp {
                 }
             })
             .collect();
-        env.insert(format!("XGRASS_APP_SERVICE_{normalized}_PORT"), port.to_string());
+        env.insert(
+            format!("XGRASS_APP_SERVICE_{normalized}_PORT"),
+            port.to_string(),
+        );
         env.insert(
             "XGRASS_HOST_API_URL".into(),
             format!(
@@ -353,9 +356,13 @@ impl ManagerInner {
         // accumulation from repeated worker turns.
         tokens.retain(|_, binding| {
             !(&binding.key == key
-                && (binding.generation != generation || binding.server == server && binding.task_id == task_id))
+                && (binding.generation != generation
+                    || binding.server == server && binding.task_id == task_id))
         });
-        let app_count = tokens.values().filter(|binding| &binding.key == key).count();
+        let app_count = tokens
+            .values()
+            .filter(|binding| &binding.key == key)
+            .count();
         if app_count >= 128 {
             let oldest = tokens
                 .iter()
@@ -1178,11 +1185,7 @@ impl AppManager {
     /// Build the MCP capability snapshot for one running app and task. HTTP
     /// MCP entries receive a fresh short-lived bearer token bound to the app's
     /// current run generation and task.
-    fn command_mcp_capabilities(
-        &self,
-        app: &InstalledApp,
-        task_id: i64,
-    ) -> Vec<AppMcpCapability> {
+    fn command_mcp_capabilities(&self, app: &InstalledApp, task_id: i64) -> Vec<AppMcpCapability> {
         let gateway_port = self.gateway_port();
         let env = app.process_env(gateway_port);
         let generation = self.inner.current_generation(&app.key);

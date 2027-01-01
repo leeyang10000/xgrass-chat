@@ -1485,11 +1485,7 @@ mod tests {
         let short = store.create_key("Short", Some("Newline1")).unwrap();
         assert_eq!(short.token, "Newline1");
         assert_eq!(
-            store
-                .authenticate_api_token("Newline1")
-                .unwrap()
-                .unwrap()
-                .0,
+            store.authenticate_api_token("Newline1").unwrap().unwrap().0,
             short.meta.id
         );
     }
@@ -1507,10 +1503,7 @@ mod tests {
         for raw in invalid_tokens {
             let error = store.create_key("Bad", Some(&raw)).err().unwrap();
             assert!(error.starts_with("invalid_token: "), "{error}");
-            assert!(
-                error.contains("1–128 letters, digits, _ or -"),
-                "{error}"
-            );
+            assert!(error.contains("1–128 letters, digits, _ or -"), "{error}");
             assert!(!error.contains(&raw), "error echoed token: {error}");
         }
     }

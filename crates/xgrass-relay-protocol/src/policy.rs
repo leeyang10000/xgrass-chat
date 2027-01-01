@@ -621,9 +621,18 @@ mod tests {
             "GET",
             "/api/attachment/danmaku/search?path=%2Ftmp%2Fclip.mp4&q=%E5%B7%A8%E4%BA%BA"
         ));
-        assert!(!is_allowed_api_request("POST", "/api/attachment/danmaku/search"));
-        assert!(is_allowed_api_request("POST", "/api/attachment/danmaku/sync"));
-        assert!(!is_allowed_api_request("GET", "/api/attachment/danmaku/sync"));
+        assert!(!is_allowed_api_request(
+            "POST",
+            "/api/attachment/danmaku/search"
+        ));
+        assert!(is_allowed_api_request(
+            "POST",
+            "/api/attachment/danmaku/sync"
+        ));
+        assert!(!is_allowed_api_request(
+            "GET",
+            "/api/attachment/danmaku/sync"
+        ));
         for name in [
             "file.jpg",
             "file.png",

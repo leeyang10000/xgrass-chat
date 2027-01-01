@@ -1916,10 +1916,7 @@ mod tests {
             "https://127.0.0.1:18789",
         ] {
             let parsed = url::Url::parse(bad).unwrap();
-            assert!(
-                validate_loopback_http_base(&parsed).is_err(),
-                "{bad}"
-            );
+            assert!(validate_loopback_http_base(&parsed).is_err(), "{bad}");
         }
     }
 

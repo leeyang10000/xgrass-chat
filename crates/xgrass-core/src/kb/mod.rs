@@ -281,7 +281,11 @@ fn copy_kb_tree(src: &Path, dest: &Path) -> Result<(), KbError> {
             std::fs::copy(&from, &to).map_err(|error| {
                 KbError::new(
                     "KB_INIT_FAILED",
-                    format!("cannot copy {} -> {}: {error}", from.display(), to.display()),
+                    format!(
+                        "cannot copy {} -> {}: {error}",
+                        from.display(),
+                        to.display()
+                    ),
                 )
             })?;
         }

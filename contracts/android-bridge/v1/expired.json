@@ -1,0 +1,20 @@
+{
+  "request": {
+    "version": 1,
+    "hostEpoch": "host-1",
+    "grantEpoch": 7,
+    "taskId": 42,
+    "requestId": "req-expired-1",
+    "op": "click",
+    "args": { "element_token": "s1:1" },
+    "timeoutMs": 5000
+  },
+  "result": {
+    "version": 1,
+    "requestId": "req-expired-1",
+    "ok": false,
+    "code": "CONTROL_EXPIRED",
+    "message": "the timed control grant expired",
+    "data": null
+  }
+}

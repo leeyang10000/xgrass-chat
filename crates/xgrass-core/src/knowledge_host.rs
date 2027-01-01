@@ -595,7 +595,9 @@ fn resolve_workspace_path(workdir: &Path, relative: &str) -> Result<PathBuf, App
         ));
     }
     let joined = workdir.join(candidate);
-    let work = workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf());
+    let work = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
     let absolute = joined.canonicalize().map_err(|error| {
         AppError::new(
             xgrass_app::codes::NOT_FOUND,

@@ -734,10 +734,13 @@ fn validate_capabilities(capabilities: &[String]) -> Result<(), AppError> {
         let valid = !trimmed.is_empty()
             && trimmed.len() <= 64
             && trimmed == capability
+            && trimmed.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
             && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-            && trimmed.as_bytes().first().is_some_and(u8::is_ascii_lowercase);
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase);
         if !valid {
             return Err(AppError::invalid_manifest(format!(
                 "invalid host capability {capability:?}: use lowercase letters, digits, '.', '_' or '-'"
@@ -775,7 +778,9 @@ fn validate_mcp_http_path(server: &McpSpec, path: &str) -> Result<(), AppError> 
         || path.contains('%')
         || path.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(invalid("must be a plain absolute path without query/fragment/escapes"));
+        return Err(invalid(
+            "must be a plain absolute path without query/fragment/escapes",
+        ));
     }
     if path == "/" || path.ends_with('/') {
         return Err(invalid("must name a concrete endpoint path"));
@@ -1496,10 +1501,7 @@ mod tests {
         let parsed = parse_manifest_str(&schedule.to_string(), None).unwrap();
         assert!(parsed.manifest.host.schedule);
         assert!(parsed.manifest.host.any());
-        assert!(parsed
-            .manifest
-            .host
-            .allows(crate::host::HostKind::Schedule));
+        assert!(parsed.manifest.host.allows(crate::host::HostKind::Schedule));
         assert!(!parsed.manifest.host.allows(crate::host::HostKind::Tasks));
 
         // The host MCP server name must equal the capability kind.
@@ -1636,15 +1638,26 @@ mod tests {
         bad["mcp"] = json!([{ "name": "tools", "service": "main" }]);
         assert!(parse_manifest_str(&bad.to_string(), None).is_err());
         let mut bad = value.clone();
-        bad["mcp"] = json!([{ "name": "tools", "service": "main", "path": "/mcp", "command": "node" }]);
+        bad["mcp"] =
+            json!([{ "name": "tools", "service": "main", "path": "/mcp", "command": "node" }]);
         assert!(parse_manifest_str(&bad.to_string(), None).is_err());
         let mut bad = value.clone();
         bad["mcp"] = json!([{ "name": "tools", "service": "missing", "path": "/mcp" }]);
         assert!(parse_manifest_str(&bad.to_string(), None).is_err());
-        for path in ["mcp", "/mcp?x=1", "/../mcp", "/service/x", "/apps/x", "/internal/x"] {
+        for path in [
+            "mcp",
+            "/mcp?x=1",
+            "/../mcp",
+            "/service/x",
+            "/apps/x",
+            "/internal/x",
+        ] {
             let mut bad = value.clone();
             bad["mcp"] = json!([{ "name": "tools", "service": "main", "path": path }]);
-            assert!(parse_manifest_str(&bad.to_string(), None).is_err(), "{path}");
+            assert!(
+                parse_manifest_str(&bad.to_string(), None).is_err(),
+                "{path}"
+            );
         }
         let mut bad = value.clone();
         bad["capabilities"] = json!(["Bad Cap"]);

@@ -261,7 +261,8 @@ pub fn parse_skills_add(raw: &str) -> Result<SkillAddRequest, String> {
     if index < tokens.len() && tokens[index].eq_ignore_ascii_case("skills") {
         index += 1;
         if index < tokens.len()
-            && (tokens[index].eq_ignore_ascii_case("add") || tokens[index].eq_ignore_ascii_case("a"))
+            && (tokens[index].eq_ignore_ascii_case("add")
+                || tokens[index].eq_ignore_ascii_case("a"))
         {
             index += 1;
         }
@@ -270,8 +271,12 @@ pub fn parse_skills_add(raw: &str) -> Result<SkillAddRequest, String> {
     let mut skills = Vec::new();
     while index < tokens.len() {
         let token = &tokens[index];
-        if token == "-y" || token == "--yes" || token == "-g" || token == "--global"
-            || token == "--copy" || token == "--all"
+        if token == "-y"
+            || token == "--yes"
+            || token == "-g"
+            || token == "--global"
+            || token == "--copy"
+            || token == "--all"
         {
             index += 1;
             continue;
@@ -356,21 +361,19 @@ pub fn import_markdown(
     if trimmed.trim().is_empty() {
         return Err("Markdown 文件是空的".into());
     }
-    let (name, body) = match xgrass_harness::skills::parse_skill_source(
-        Path::new("SKILL.md"),
-        trimmed,
-    ) {
-        Ok(skill) => (skill.name, trimmed.to_string()),
-        Err(_) => {
-            let Some(name) = fallback_markdown_name(file_stem, trimmed) else {
-                return Err(
+    let (name, body) =
+        match xgrass_harness::skills::parse_skill_source(Path::new("SKILL.md"), trimmed) {
+            Ok(skill) => (skill.name, trimmed.to_string()),
+            Err(_) => {
+                let Some(name) = fallback_markdown_name(file_stem, trimmed) else {
+                    return Err(
                     "Markdown 缺少 name 与 description 的 frontmatter，且无法从文件名生成技能名"
                         .into(),
                 );
-            };
-            (name.clone(), wrap_plain_markdown(&name, trimmed))
-        }
-    };
+                };
+                (name.clone(), wrap_plain_markdown(&name, trimmed))
+            }
+        };
     let dest_dir = workspace_dir(config).join(&name);
     if dest_dir.exists() {
         return Err(format!("技能 {name} 已存在"));
@@ -431,9 +434,12 @@ fn slug_from_heading(title: &str) -> Option<String> {
 }
 
 fn wrap_plain_markdown(name: &str, body: &str) -> String {
-    let description = first_markdown_heading(body)
-        .unwrap_or_else(|| "Imported markdown skill.".to_string());
-    format!("---\nname: {name}\ndescription: {description}\n---\n\n{}\n", body.trim())
+    let description =
+        first_markdown_heading(body).unwrap_or_else(|| "Imported markdown skill.".to_string());
+    format!(
+        "---\nname: {name}\ndescription: {description}\n---\n\n{}\n",
+        body.trim()
+    )
 }
 
 fn first_markdown_heading(body: &str) -> Option<String> {
@@ -622,7 +628,9 @@ async fn download_github_zip(
         urls.push(format!(
             "https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{rev}"
         ));
-        urls.push(format!("https://codeload.github.com/{owner}/{repo}/zip/{rev}"));
+        urls.push(format!(
+            "https://codeload.github.com/{owner}/{repo}/zip/{rev}"
+        ));
     } else {
         urls.push(format!(
             "https://codeload.github.com/{owner}/{repo}/zip/refs/heads/main"
@@ -675,8 +683,8 @@ async fn download_bytes(url: &str, proxy: Option<&str>) -> Result<Vec<u8>, Strin
 }
 
 fn extract_skill_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("不是有效的 zip：{error}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("不是有效的 zip：{error}"))?;
     if archive.len() > MAX_SKILL_ZIP_ENTRIES {
         return Err(format!(
             "zip 条目过多（{} > {MAX_SKILL_ZIP_ENTRIES}）",
@@ -770,7 +778,9 @@ fn install_extracted_skills(
         if roots.iter().any(|kept| root.starts_with(kept)) {
             continue;
         }
-        if let Some(prefix) = path_prefix.map(normalize_zip_prefix).filter(|value| !value.is_empty())
+        if let Some(prefix) = path_prefix
+            .map(normalize_zip_prefix)
+            .filter(|value| !value.is_empty())
         {
             let relative = root
                 .strip_prefix(extracted)
@@ -821,10 +831,7 @@ fn install_extracted_skills(
     result.imported.sort();
     result.skipped.sort();
     if result.imported.is_empty() {
-        return Err(format!(
-            "技能已存在：{}",
-            result.skipped.join("、")
-        ));
+        return Err(format!("技能已存在：{}", result.skipped.join("、")));
     }
     Ok(result)
 }
@@ -892,10 +899,7 @@ fn frontmatter_name(text: &str) -> Option<String> {
 }
 
 fn normalize_zip_prefix(prefix: &str) -> String {
-    prefix
-        .trim()
-        .trim_matches('/')
-        .replace('\\', "/")
+    prefix.trim().trim_matches('/').replace('\\', "/")
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
@@ -920,9 +924,8 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
                     std::fs::create_dir_all(parent)
                         .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
                 }
-                std::fs::copy(&source, &dest).map_err(|error| {
-                    format!("复制 {} 失败：{error}", source.display())
-                })?;
+                std::fs::copy(&source, &dest)
+                    .map_err(|error| format!("复制 {} 失败：{error}", source.display()))?;
             }
         }
     }
@@ -967,6 +970,7 @@ mod tests {
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
+            embedded_root: None,
         }
     }
 
@@ -1211,10 +1215,9 @@ mod tests {
 
     #[test]
     fn parse_skills_add_accepts_npx_github_and_url() {
-        let parsed = parse_skills_add(
-            "npx skills add gamedev-skills/awesome-gamedev-agent-skills -y",
-        )
-        .unwrap();
+        let parsed =
+            parse_skills_add("npx skills add gamedev-skills/awesome-gamedev-agent-skills -y")
+                .unwrap();
         assert_eq!(
             parsed.source,
             SkillAddSource::GitHub {
@@ -1242,7 +1245,9 @@ mod tests {
         )
         .unwrap();
         match parsed.source {
-            SkillAddSource::GitHub { owner, path, rev, .. } => {
+            SkillAddSource::GitHub {
+                owner, path, rev, ..
+            } => {
                 assert_eq!(owner, "vercel-labs");
                 assert_eq!(rev.as_deref(), Some("main"));
                 assert_eq!(path.as_deref(), Some("skills/web-design-guidelines"));
@@ -1308,7 +1313,10 @@ mod tests {
     fn import_zip_rejects_path_escape() {
         let dir = temp_dir();
         let config = config_for(&dir);
-        let bytes = skill_zip(&[("../escape/SKILL.md", "---\nname: escape\ndescription: x\n---\n")]);
+        let bytes = skill_zip(&[(
+            "../escape/SKILL.md",
+            "---\nname: escape\ndescription: x\n---\n",
+        )]);
         assert!(import_zip(&config, &bytes, &[], None)
             .unwrap_err()
             .contains("不安全"));

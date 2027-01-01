@@ -1,0 +1,20 @@
+{
+  "request": {
+    "version": 1,
+    "hostEpoch": "host-1",
+    "grantEpoch": 8,
+    "taskId": 42,
+    "requestId": "req-window-1",
+    "op": "scroll",
+    "args": { "element_token": "s2:4", "direction": "down" },
+    "timeoutMs": 5000
+  },
+  "result": {
+    "version": 1,
+    "requestId": "req-window-1",
+    "ok": false,
+    "code": "WINDOW_CHANGED",
+    "message": "the target window changed; observe again",
+    "data": null
+  }
+}

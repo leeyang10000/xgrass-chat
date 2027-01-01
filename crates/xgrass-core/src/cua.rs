@@ -25,6 +25,10 @@ use xgrass_harness::tool::{ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
 use crate::chat::{ApprovalDecision, ApprovalRegistry};
 use crate::db::Db;
 use crate::events::ChatEvent;
+use crate::mobile_control::{
+    MobileActionRequest, MobileActionResponse, MobileControlBackend, MobileControlError,
+    MobileControlProjection,
+};
 use crate::settings::Settings;
 
 /// Pinned Cua Driver release.
@@ -41,7 +45,10 @@ pub const CUA_DRIVER_VERSION: &str = "0.73.7";
 
 const CUA_MARKER: &str = ".cua-driver-ready";
 const CUA_DIR: &str = "cua-driver";
+#[cfg(not(test))]
 const LEASE_WAIT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const LEASE_WAIT: Duration = Duration::from_millis(200);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Set when the Windows sidecar binary could not be stamped to the host
@@ -162,6 +169,9 @@ pub struct CuaRuntime {
     /// see tools after the async preload.
     cached: std::sync::RwLock<Option<(bool, Arc<McpManager>)>>,
     pub(crate) shared: Arc<CuaShared>,
+    /// Android accessibility backend injected by `xgrass-android`; when set
+    /// no desktop driver is installed or launched.
+    pub(crate) mobile: Option<Arc<dyn MobileControlBackend>>,
 }
 
 #[derive(Clone)]
@@ -188,6 +198,9 @@ pub struct CuaShared {
     store: Mutex<Option<CuaSettingsStore>>,
     lease: Mutex<Option<Lease>>,
     lease_notify: Notify,
+    /// Android: task_id -> first mobile grantEpoch observed by that task. A task
+    /// can never follow a later re-authorization.
+    mobile_task_epochs: Mutex<HashMap<i64, u64>>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +222,21 @@ impl CuaShared {
             store: Mutex::new(None),
             lease: Mutex::new(None),
             lease_notify: Notify::new(),
+            mobile_task_epochs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn bind_mobile_grant(&self, task_id: i64, grant_epoch: u64) -> bool {
+        let mut epochs = self
+            .mobile_task_epochs
+            .lock()
+            .expect("mobile grant epochs lock");
+        match epochs.get(&task_id) {
+            Some(bound) => *bound == grant_epoch,
+            None => {
+                epochs.insert(task_id, grant_epoch);
+                true
+            }
         }
     }
 
@@ -354,6 +382,10 @@ impl CuaShared {
             .lock()
             .expect("cua consent lock")
             .retain(|(id, _), _| *id != task_id);
+        self.mobile_task_epochs
+            .lock()
+            .expect("mobile grant epochs lock")
+            .remove(&task_id);
         self.release_lease(task_id);
     }
 
@@ -587,6 +619,7 @@ pub struct CuaConsentGate {
     task_id: i64,
     task_name: String,
     allow_system_input: bool,
+    mobile: Option<Arc<dyn MobileControlBackend>>,
 }
 
 impl CuaConsentGate {
@@ -601,7 +634,13 @@ impl CuaConsentGate {
             task_id,
             task_name,
             allow_system_input,
+            mobile: None,
         }
+    }
+
+    pub fn with_mobile(mut self, mobile: Option<Arc<dyn MobileControlBackend>>) -> Self {
+        self.mobile = mobile;
+        self
     }
 }
 
@@ -681,8 +720,64 @@ impl ToolGate for CuaConsentGate {
                     .split_once(':')
                     .map(|(code, rest)| (code.trim(), rest.trim()))
                     .unwrap_or(("DESKTOP_UNAVAILABLE", error.as_str()));
+                if code == "DESKTOP_BUSY" {
+                    return ToolOutcome::failure(&call.name, "CONTROL_BUSY", message);
+                }
                 ToolOutcome::failure(&call.name, code, message)
             })?;
+
+        // Android: the phone holder's timed grant is authoritative. This runs
+        // before desktop always-allow / auto-approve branches, which cannot
+        // create or widen phone authorization.
+        if let Some(mobile) = &self.mobile {
+            if tool == "load_tools" {
+                return Ok(());
+            }
+            if !crate::mobile_cua::MOBILE_TOOL_NAMES.contains(&call.name.as_str()) {
+                return Err(ToolOutcome::failure(
+                    &call.name,
+                    "CONTROL_NOT_GRANTED",
+                    "That control tool is not available on an Android phone node.",
+                ));
+            }
+            let projection = mobile.projection();
+            if let Some(code) = projection.unavailable_code() {
+                return Err(ToolOutcome::failure(
+                    &call.name,
+                    code,
+                    projection.unavailable_message(),
+                ));
+            }
+            if !self
+                .shared
+                .bind_mobile_grant(self.task_id, projection.grant_epoch)
+            {
+                return Err(ToolOutcome::failure(
+                    &call.name,
+                    "CONTROL_EXPIRED",
+                    "The control grant changed after this task started; a task cannot borrow a later phone authorization. Report the blocked step.",
+                ));
+            }
+            if tool == "launch_app" {
+                let package = arguments
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !projection.packages.iter().any(|item| item == package) {
+                    return Err(ToolOutcome::failure(
+                        &call.name,
+                        "APP_NOT_ALLOWED",
+                        "That app is not allowed by the phone holder's current control grant.",
+                    ));
+                }
+            }
+            tracing::info!(
+                task_id = self.task_id,
+                tool = %tool,
+                "cua android action"
+            );
+            return Ok(());
+        }
 
         // Keep reads lean by default: the driver already caps the window tree
         // (250 elements) and we skip screenshots unless the caller opts in.
@@ -796,6 +891,15 @@ impl CuaRuntime {
         approvals: ApprovalRegistry,
         events: impl Into<crate::events::ChatEventBus>,
     ) -> Self {
+        Self::new_with_mobile(data_dir, approvals, events, None)
+    }
+
+    pub fn new_with_mobile(
+        data_dir: &Path,
+        approvals: ApprovalRegistry,
+        events: impl Into<crate::events::ChatEventBus>,
+        mobile: Option<Arc<dyn MobileControlBackend>>,
+    ) -> Self {
         Self {
             layout: CuaLayout::for_data_dir(data_dir),
             state: Mutex::new(InstallState::Idle),
@@ -804,6 +908,50 @@ impl CuaRuntime {
             manager: tokio::sync::Mutex::new(None),
             cached: std::sync::RwLock::new(None),
             shared: Arc::new(CuaShared::new(approvals, events)),
+            mobile,
+        }
+    }
+
+    pub fn mobile_backend(&self) -> Option<Arc<dyn MobileControlBackend>> {
+        self.mobile.clone()
+    }
+
+    pub(crate) fn mobile_projection(&self) -> Option<MobileControlProjection> {
+        self.mobile.as_ref().map(|backend| backend.projection())
+    }
+
+    pub(crate) async fn mobile_request(
+        &self,
+        request: MobileActionRequest,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+        timeout_ms: u64,
+    ) -> Result<MobileActionResponse, MobileControlError> {
+        let Some(backend) = self.mobile.clone() else {
+            return Err(MobileControlError::new(
+                "CONTROL_NOT_GRANTED",
+                "Phone control backend is not attached.",
+            ));
+        };
+        let timeout = Duration::from_millis(timeout_ms.max(1));
+        let deadline = tokio::time::timeout(timeout, backend.request(request, cancel.clone()));
+        tokio::select! {
+            result = deadline => match result {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(MobileControlError::new(
+                    "ACTION_TIMEOUT",
+                    "The phone did not answer before the action timeout.",
+                )),
+            },
+            _ = async {
+                match &cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err(MobileControlError::new(
+                "CANCELLED",
+                "The task was cancelled while waiting for the phone.",
+            )),
         }
     }
 
@@ -884,6 +1032,29 @@ impl CuaRuntime {
     /// Cheap status: installed binary plus platform preconditions in the
     /// environment. Permission grants are reported as notes, not hard checks.
     pub fn status(&self) -> CuaStatus {
+        if let Some(mobile) = &self.mobile {
+            let projection = mobile.projection();
+            if projection.active() {
+                return CuaStatus {
+                    state: "ready",
+                    version: Some("android-accessibility".into()),
+                    platform: "android".into(),
+                    reason: None,
+                    notes: vec![
+                        "Phone control is active for the apps allowed by the phone holder; the grant expires automatically.".into(),
+                    ],
+                };
+            }
+            return CuaStatus {
+                state: "unavailable",
+                version: Some("android-accessibility".into()),
+                platform: "android".into(),
+                reason: Some(projection.unavailable_message()),
+                notes: vec![
+                    "Open the phone's 本机节点 → 手机控制 to enable accessibility and grant a timed control session.".into(),
+                ],
+            };
+        }
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         let state = self.state.lock().expect("cua state lock").clone();
         if let InstallState::Installing = state {
@@ -929,6 +1100,16 @@ impl CuaRuntime {
 
     pub fn spawn_install(self: &Arc<Self>, events: crate::events::ChatEventBus) {
         use std::sync::atomic::Ordering;
+        if self.mobile.is_some() {
+            if self
+                .mobile
+                .as_ref()
+                .is_some_and(|m| m.projection().active())
+            {
+                *self.state.lock().expect("cua state lock") = InstallState::Ready;
+            }
+            return;
+        }
         if self
             .installing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1080,6 +1261,16 @@ impl CuaRuntime {
     /// Preload the driver's tools for a task. Failure is reported to the task,
     /// not fatal.
     pub async fn preload(&self, text_only: bool) -> Result<Vec<String>, String> {
+        if let Some(mobile) = &self.mobile {
+            let projection = mobile.projection();
+            if let Some(code) = projection.unavailable_code() {
+                return Err(format!("{code}: {}", projection.unavailable_message()));
+            }
+            return Ok(crate::mobile_cua::MOBILE_TOOL_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect());
+        }
         let manager = self.manager(text_only).await?;
         tokio::time::timeout(
             PRELOAD_TIMEOUT,
@@ -1090,6 +1281,10 @@ impl CuaRuntime {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(mobile) = &self.mobile {
+            mobile.shutdown();
+            return;
+        }
         let manager = self.manager.lock().await.take();
         *self.cached.write().expect("cua cached lock") = None;
         if let Some((_, manager)) = manager {
@@ -1111,6 +1306,9 @@ impl CuaRuntime {
 
     pub fn revoke_all(&self) {
         self.shared.revoke_all();
+        if let Some(mobile) = &self.mobile {
+            mobile.revoke();
+        }
     }
 
     pub fn revoke_persistent(&self) {
@@ -1120,6 +1318,19 @@ impl CuaRuntime {
     /// Release any keys/buttons the driver still holds and run its lifecycle
     /// cleanup. Best-effort: the task is already settled.
     pub async fn end_task_session(&self) {
+        self.end_task_session_for(None).await;
+    }
+
+    /// Task-scoped release. On Android only that task's snapshots/lease are
+    /// dropped; the phone holder's timed grant stays active.
+    pub async fn end_task_session_for(&self, task_id: Option<i64>) {
+        if let Some(mobile) = &self.mobile {
+            if let Some(task_id) = task_id {
+                let projection = mobile.projection();
+                mobile.release_task(&projection.host_epoch, projection.grant_epoch, task_id);
+            }
+            return;
+        }
         let manager = self
             .cached
             .read()
@@ -1140,7 +1351,15 @@ impl CuaRuntime {
     pub fn dynamic_provider(
         self: &Arc<Self>,
         supports_images: bool,
+        task_id: i64,
     ) -> Arc<dyn xgrass_harness::tool::DynamicTools> {
+        if self.mobile.is_some() {
+            return Arc::new(crate::mobile_cua::MobileCuaDynamic {
+                runtime: self.clone(),
+                task_id,
+                supports_images,
+            });
+        }
         Arc::new(CuaDynamic {
             runtime: self.clone(),
             supports_images,
@@ -2033,5 +2252,260 @@ mod tests {
         assert!(!shared.is_always_allowed("C:\\Windows\\notepad.exe"));
         assert!(settings.read().unwrap().cua_always_allow_apps.is_empty());
         assert!(db.load_settings().unwrap().cua_always_allow_apps.is_empty());
+    }
+
+    struct FakeMobileBackend {
+        projection: Mutex<crate::mobile_control::MobileControlProjection>,
+        calls: Mutex<Vec<MobileActionRequest>>,
+        response: Mutex<Result<MobileActionResponse, MobileControlError>>,
+        delay_ms: Mutex<u64>,
+        shutdown: AtomicBool,
+        revoked: AtomicBool,
+    }
+
+    impl FakeMobileBackend {
+        fn new(state: &str, epoch: u64) -> Arc<Self> {
+            Arc::new(Self {
+                projection: Mutex::new(crate::mobile_control::MobileControlProjection {
+                    state: state.into(),
+                    grant_epoch: epoch,
+                    host_epoch: "host-1".into(),
+                    packages: vec!["com.example.notes".into()],
+                    allow_screenshot: true,
+                    accessibility_bound: state == "Active",
+                    remaining_ms: Some(600_000),
+                    reason: None,
+                }),
+                calls: Mutex::new(Vec::new()),
+                response: Mutex::new(Ok(MobileActionResponse {
+                    result: crate::mobile_control::MobileActionResult {
+                        version: 1,
+                        request_id: String::new(),
+                        ok: true,
+                        code: None,
+                        message: None,
+                        data: Some(json!({"package":"com.example.notes","elements":[]})),
+                    },
+                    image: Some(crate::mobile_control::MobileImage {
+                        media_type: "image/png".into(),
+                        bytes: vec![1, 2, 3],
+                        width: Some(10),
+                        height: Some(20),
+                    }),
+                })),
+                delay_ms: Mutex::new(0),
+                shutdown: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
+            })
+        }
+
+        fn set_state(&self, state: &str, epoch: u64) {
+            let mut p = self.projection.lock().unwrap();
+            p.state = state.into();
+            p.grant_epoch = epoch;
+            p.accessibility_bound = state == "Active";
+            if state == "Active" {
+                p.packages = vec!["com.example.notes".into()];
+                p.allow_screenshot = true;
+            }
+        }
+
+        fn set_error(&self, code: &str, message: &str) {
+            *self.response.lock().unwrap() = Err(MobileControlError::new(code, message));
+        }
+    }
+
+    #[async_trait]
+    impl MobileControlBackend for FakeMobileBackend {
+        fn projection(&self) -> crate::mobile_control::MobileControlProjection {
+            self.projection.lock().unwrap().clone()
+        }
+
+        async fn request(
+            &self,
+            request: MobileActionRequest,
+            _cancel: Option<tokio_util::sync::CancellationToken>,
+        ) -> Result<MobileActionResponse, MobileControlError> {
+            let delay = *self.delay_ms.lock().unwrap();
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.calls.lock().unwrap().push(request.clone());
+            let result = self.response.lock().unwrap().clone();
+            result.map(|mut response| {
+                if response.result.request_id.is_empty() {
+                    response.result.request_id = request.request_id;
+                }
+                response
+            })
+        }
+
+        fn release_task(&self, _host_epoch: &str, _grant_epoch: u64, _task_id: i64) {}
+        fn revoke(&self) {
+            self.revoked.store(true, Ordering::SeqCst);
+            let mut p = self.projection.lock().unwrap();
+            p.state = "Expired".into();
+        }
+        fn shutdown(&self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn mobile_runtime(backend: Arc<FakeMobileBackend>) -> Arc<CuaRuntime> {
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-mobile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Arc::new(CuaRuntime::new_with_mobile(
+            &dir,
+            Arc::new(Mutex::new(HashMap::new())),
+            crate::events::ChatEventBus::channel(1).0,
+            Some(backend),
+        ))
+    }
+
+    #[tokio::test]
+    async fn mobile_status_and_preload_follow_the_phone_grant() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        let status = runtime.status();
+        assert!(!status.ready());
+        assert_eq!(status.state, "unavailable");
+        assert!(runtime.preload(false).await.is_err());
+
+        backend.set_state("Active", 5);
+        let status = runtime.status();
+        assert!(status.ready());
+        assert_eq!(status.platform, "android");
+        let tools = runtime.preload(false).await.unwrap();
+        assert!(tools.contains(&"mcp__cua-driver__get_window_state".to_string()));
+        assert!(tools.contains(&"mcp__cua-driver__click".to_string()));
+
+        backend.set_state("Expired", 5);
+        assert!(!runtime.status().ready());
+        assert!(runtime.preload(false).await.is_err());
+
+        runtime.revoke_all();
+        assert!(backend.revoked.load(Ordering::SeqCst));
+        runtime.shutdown().await;
+        assert!(backend.shutdown.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn mobile_gate_requires_grant_and_rejects_old_task_after_new_grant() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        let gate = CuaConsentGate::new(runtime.shared.clone(), 1, "task".into(), false)
+            .with_mobile(runtime.mobile_backend());
+        let call = ToolCallRequest {
+            id: "c1".into(),
+            name: "mcp__cua-driver__click".into(),
+            arguments: "{}".into(),
+        };
+        let mut args = json!({"element_token": "s1:1"});
+        let denied = gate
+            .before(&test_ctx(), &call, &mut args)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.error.unwrap().code, "CONTROL_NOT_GRANTED");
+
+        backend.set_state("Active", 1);
+        assert!(gate.before(&test_ctx(), &call, &mut args).await.is_ok());
+        // Old task cannot borrow a later authorization.
+        backend.set_state("Active", 2);
+        let old = gate
+            .before(&test_ctx(), &call, &mut args)
+            .await
+            .unwrap_err();
+        assert_eq!(old.error.unwrap().code, "CONTROL_EXPIRED");
+        runtime.shared.revoke_task(1);
+
+        let task2 = CuaConsentGate::new(runtime.shared.clone(), 2, "task2".into(), false)
+            .with_mobile(runtime.mobile_backend());
+        assert!(task2.before(&test_ctx(), &call, &mut args).await.is_ok());
+        // Lease contention maps to CONTROL_BUSY.
+        let task3 = CuaConsentGate::new(runtime.shared.clone(), 3, "task3".into(), false)
+            .with_mobile(runtime.mobile_backend());
+        let busy = task3
+            .before(&test_ctx(), &call, &mut args)
+            .await
+            .unwrap_err();
+        assert_eq!(busy.error.unwrap().code, "CONTROL_BUSY");
+    }
+
+    #[tokio::test]
+    async fn mobile_tools_inject_trusted_identity_and_return_images() {
+        let backend = FakeMobileBackend::new("Active", 3);
+        let runtime = mobile_runtime(backend.clone());
+        let provider = runtime.dynamic_provider(true, 77);
+        let tools = provider.tools();
+        let state_tool = tools
+            .iter()
+            .find(|tool| tool.schema().name == "mcp__cua-driver__get_window_state")
+            .cloned()
+            .unwrap();
+        let ctx = test_ctx();
+        let outcome = state_tool
+            .execute(&ctx, json!({"include_screenshot": true}))
+            .await;
+        assert!(!outcome.is_error, "{:?}", outcome.error);
+        assert!(outcome
+            .content
+            .iter()
+            .any(|block| matches!(block, xgrass_harness::llm::ContentBlock::Image { .. })));
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let req = &calls[0];
+        assert_eq!(req.task_id, 77);
+        assert_eq!(req.host_epoch, "host-1");
+        assert_eq!(req.grant_epoch, 3);
+        assert_eq!(req.op, "get_window_state");
+        assert!(!req.request_id.is_empty());
+        drop(calls);
+
+        // Unknown unexpected args are rejected without calling the phone.
+        let bad = state_tool.execute(&ctx, json!({"taskId": 1})).await;
+        assert!(bad.is_error);
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mobile_tool_maps_phone_errors_and_write_timeout_is_unknown() {
+        let backend = FakeMobileBackend::new("Active", 3);
+        let runtime = mobile_runtime(backend.clone());
+        let provider = runtime.dynamic_provider(false, 5);
+        let click = provider
+            .tools()
+            .into_iter()
+            .find(|tool| tool.schema().name == "mcp__cua-driver__click")
+            .unwrap();
+        backend.set_error("ACTION_TIMEOUT", "timed out");
+        let outcome = click
+            .execute(&test_ctx(), json!({"element_token": "s1:1"}))
+            .await;
+        assert!(outcome.is_error);
+        assert_eq!(outcome.error.unwrap().code, "ACTION_TIMEOUT");
+
+        backend.set_error("CONTROL_EXPIRED", "expired");
+        let outcome = click
+            .execute(&test_ctx(), json!({"element_token": "s1:1"}))
+            .await;
+        let error = outcome.error.unwrap();
+        assert_eq!(error.code, "CONTROL_EXPIRED");
+        assert!(error.reason.unwrap().contains("expired"));
+
+        // Cancellation resolves the waiting tool instead of hanging.
+        backend.set_error("CANCELLED", "late");
+        *backend.delay_ms.lock().unwrap() = 5_000;
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut ctx = test_ctx();
+        ctx.cancel = Some(token.clone());
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let outcome = click.execute(&ctx, json!({"element_token": "s1:1"})).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(outcome.error.unwrap().code, "CANCELLED");
     }
 }

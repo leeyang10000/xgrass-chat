@@ -136,9 +136,7 @@ impl ScheduleHost {
     }
 
     fn emit_changed(&self, schedule: Value) {
-        let _ = self
-            .events
-            .send(ChatEvent::ScheduleChanged { schedule });
+        let _ = self.events.send(ChatEvent::ScheduleChanged { schedule });
     }
 
     fn emit_created(&self, record: &ScheduleRecord) {
@@ -266,14 +264,7 @@ impl ScheduleHost {
         let now = Utc::now();
         let mut record = if has_text_edit {
             self.schedules
-                .edit(
-                    id,
-                    title.as_deref(),
-                    prompt,
-                    rrule,
-                    None,
-                    now,
-                )
+                .edit(id, title.as_deref(), prompt, rrule, None, now)
                 .map_err(|error| schedule_store_error(error))?
         } else {
             current
@@ -282,7 +273,10 @@ impl ScheduleHost {
             if paused {
                 record = self.schedules.pause(id).map_err(schedule_store_error)?;
             } else {
-                record = self.schedules.resume(id, now).map_err(schedule_store_error)?;
+                record = self
+                    .schedules
+                    .resume(id, now)
+                    .map_err(schedule_store_error)?;
             }
         }
         self.emit_changed(serde_json::to_value(&record).unwrap_or(Value::Null));
@@ -656,7 +650,10 @@ mod tests {
         let tool = tools[0].clone();
         let schema = tool.schema();
         assert_eq!(schema.name, "mcp__app-schedule-schedule__focus");
-        assert_eq!(schema.parameters["properties"]["scheduleId"]["type"], "string");
+        assert_eq!(
+            schema.parameters["properties"]["scheduleId"]["type"],
+            "string"
+        );
         assert_eq!(schema.parameters["additionalProperties"], false);
         assert!(!schema.description.contains("write"));
         let ctx = ToolContext {
@@ -676,16 +673,24 @@ mod tests {
         ] {
             let outcome = tool.execute(&ctx, bad.clone()).await;
             assert!(outcome.is_error, "{bad}");
-            assert_eq!(outcome.error.expect("error").code, "INVALID_ARGUMENTS", "{bad}");
-            assert!(tokio::time::timeout(Duration::from_millis(30), chat_rx.recv())
-                .await
-                .is_err());
+            assert_eq!(
+                outcome.error.expect("error").code,
+                "INVALID_ARGUMENTS",
+                "{bad}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), chat_rx.recv())
+                    .await
+                    .is_err()
+            );
             assert!(manager
                 .wait_focus(&key, 0, Duration::from_millis(20))
                 .await
                 .is_none());
         }
-        let missing = tool.execute(&ctx, json!({ "scheduleId": "missing-id" })).await;
+        let missing = tool
+            .execute(&ctx, json!({ "scheduleId": "missing-id" }))
+            .await;
         assert!(missing.is_error);
         assert_eq!(missing.error.expect("error").code, "NOT_FOUND");
 

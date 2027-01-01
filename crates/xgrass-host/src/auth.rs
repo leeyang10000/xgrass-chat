@@ -194,7 +194,7 @@ pub async fn api_middleware(
 
     let credential = match matched {
         Some(credential) => credential,
-        None if lan_open && !is_management => Credential::Open,
+        None if lan_open && !is_management && !state.require_bearer => Credential::Open,
         None => {
             tracing::info!(
                 request_id = %request_id,

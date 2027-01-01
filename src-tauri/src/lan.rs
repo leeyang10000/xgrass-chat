@@ -891,8 +891,7 @@ pub async fn lan_probe(origin: String, token: String, ca_pem: Option<String>) ->
     if !token.is_empty() {
         request = request.bearer_auth(token);
     }
-    match request.send().await
-    {
+    match request.send().await {
         Ok(response) => {
             let status = response.status().as_u16();
             let ok = response.status().is_success();
@@ -986,7 +985,11 @@ mod tests {
 
     #[test]
     fn lan_proxy_error_includes_cors_for_webview_origin() {
-        let response = relay_error(403, "LAN origin is not pinned", Some("http://tauri.localhost"));
+        let response = relay_error(
+            403,
+            "LAN origin is not pinned",
+            Some("http://tauri.localhost"),
+        );
         assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
         assert_eq!(
             response

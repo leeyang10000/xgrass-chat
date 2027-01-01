@@ -232,7 +232,11 @@ fn apply_reasoning_fields(body: &mut Map<String, Value>, options: &GenerateOptio
             }
             return;
         }
-        if let Some(effort) = policy.wire.as_deref().or(options.reasoning_effort.as_deref()) {
+        if let Some(effort) = policy
+            .wire
+            .as_deref()
+            .or(options.reasoning_effort.as_deref())
+        {
             if !effort.is_empty() && effort != "off" {
                 body.insert("reasoning_effort".into(), json!(effort));
             }

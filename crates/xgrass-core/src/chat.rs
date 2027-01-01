@@ -672,15 +672,27 @@ enum PreviewTranscript {
 }
 
 impl ChatService {
-    pub async fn new(mut config: Config) -> Result<Self, String> {
+    pub async fn new(config: Config) -> Result<Self, String> {
+        Self::new_with_mobile(config, None).await
+    }
+
+    pub async fn new_with_mobile(
+        mut config: Config,
+        mobile_backend: Option<Arc<dyn crate::mobile_control::MobileControlBackend>>,
+    ) -> Result<Self, String> {
+        let mobile_node = config.is_mobile();
+        config.apply_mobile_policy();
         config.adopt_writable_data_dir()?;
         config
             .ensure_dirs()
             .map_err(|e| format!("create data dir: {e}"))?;
         // First launch installs uv, Python (with document libraries) and Node
         // under `data_dir/runtime`; later launches see the ready marker and
-        // skip. A failure is logged and does not block the app.
-        crate::runtime::spawn_ensure(config.data_dir.clone());
+        // skip. A failure is logged and does not block the app. Embedded
+        // Android nodes never download or spawn external runtimes.
+        if !mobile_node {
+            crate::runtime::spawn_ensure(config.data_dir.clone());
+        }
         let db = Db::open(&config.db_path()).map_err(|e| format!("open database: {e}"))?;
         let mut settings = match Settings::load(&db) {
             Ok(settings) => settings,
@@ -704,6 +716,7 @@ impl ChatService {
                 config = environment.clone();
             }
         }
+        config.apply_mobile_policy();
         // One client for every outbound request. A saved route that reqwest
         // cannot parse must not stop the app from starting.
         if let Err(error) = xgrass_harness::http::configure_proxy(config.http_proxy.as_deref()) {
@@ -738,10 +751,18 @@ impl ChatService {
             events.clone(),
             approvals.clone(),
         );
-        let cua = Arc::new(crate::cua::CuaRuntime::new(
+        let resolved_mobile_backend = mobile_backend.or_else(|| {
+            if mobile_node || config.is_mobile() {
+                crate::mobile_control::mobile_backend()
+            } else {
+                None
+            }
+        });
+        let cua = Arc::new(crate::cua::CuaRuntime::new_with_mobile(
             &config.data_dir,
             approvals.clone(),
             events.clone(),
+            resolved_mobile_backend,
         ));
         let apps = AppRuntime::new(&config, events.clone()).await?;
         apps.set_approval_registry(approvals.clone());
@@ -828,12 +849,13 @@ impl ChatService {
             .attach_settings(service.inner.settings.clone(), service.inner.db.clone());
         // Browser app autostart is handled by `build_runtime` after host
         // bridges attach; no engine download/install is ever spawned.
-        if service
-            .inner
-            .settings
-            .read()
-            .expect("settings lock")
-            .cua_enabled()
+        if !mobile_node
+            && service
+                .inner
+                .settings
+                .read()
+                .expect("settings lock")
+                .cua_enabled()
         {
             service
                 .inner
@@ -1183,6 +1205,19 @@ impl ChatService {
         let previous_persist_login = settings.browser_persist_login();
         let previous_chat_k = settings.context_size_k();
         settings.merge(patch);
+        if self.inner.environment.is_mobile() {
+            // An embedded Android phone node never gains desktop-only
+            // capabilities through remote settings or account sync.
+            settings.browser_enabled = Some(false);
+            settings.cua_enabled = Some(false);
+            settings.cua_allow_system_input = Some(false);
+            if settings.permission.as_deref().is_some_and(|value| {
+                xgrass_sandbox::SandboxMode::parse(value)
+                    == xgrass_sandbox::SandboxMode::DangerFullAccess
+            }) {
+                settings.permission = Some("workspace-write".into());
+            }
+        }
         if checking_thinking {
             validate_thinking(&settings)?;
         }
@@ -1202,7 +1237,7 @@ impl ChatService {
             // app; a manual stop previously suppressed that.
             self.inner.apps.reset_browser_autostart();
         }
-        if settings.cua_enabled() {
+        if settings.cua_enabled() && !self.inner.environment.is_mobile() {
             self.inner.cua.spawn_install(self.inner.events.clone());
         }
         // The context slider is deliberately a hot patch: rebuilding the
@@ -1270,6 +1305,7 @@ impl ChatService {
             .clone();
         let mut probe = self.inner.environment.clone();
         settings.apply_to(&mut probe)?;
+        probe.apply_mobile_policy();
         crate::chat::sync_workspace(&previous, &probe.workdir)?;
         self.rebuild_with(settings).await?;
         let stored = self.inner.settings.read().expect("settings lock").clone();
@@ -1278,6 +1314,9 @@ impl ChatService {
     }
 
     pub async fn save_mcp(&self, input: McpServerInput) -> Result<Value, String> {
+        if self.inner.environment.is_mobile() {
+            return Err("Android 本机节点不支持外部 MCP 服务".into());
+        }
         if self
             .inner
             .apps
@@ -1302,6 +1341,9 @@ impl ChatService {
     }
 
     pub async fn toggle_mcp(&self, name: &str, enabled: bool) -> Result<Value, String> {
+        if self.inner.environment.is_mobile() {
+            return Err("Android 本机节点不支持外部 MCP 服务".into());
+        }
         if self.inner.apps.app_mcp_server_names().contains(name.trim()) {
             return Err(format!(
                 "MCP 服务器 {} 由运行中的应用提供，只读且不能启停",
@@ -1321,6 +1363,9 @@ impl ChatService {
     }
 
     pub async fn delete_mcp(&self, name: &str) -> Result<Value, String> {
+        if self.inner.environment.is_mobile() {
+            return Err("Android 本机节点不支持外部 MCP 服务".into());
+        }
         if self.inner.apps.app_mcp_server_names().contains(name.trim()) {
             return Err(format!(
                 "MCP 服务器 {} 由运行中的应用提供，只读且不能删除",
@@ -1737,6 +1782,7 @@ impl ChatService {
         }
         let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
+        config.apply_mobile_policy();
         let reasoning = resolve_config_reasoning(&config);
         let route = route_for(&config)?;
         let profile = profile_for(&config, &reasoning);
@@ -1859,6 +1905,7 @@ impl ChatService {
     async fn rebuild_with(&self, settings: Settings) -> Result<(), String> {
         let mut config = self.inner.environment.clone();
         settings.apply_to(&mut config)?;
+        config.apply_mobile_policy();
         // Validate before stopping the running turn; install the rebuilt
         // client only after the new runtime exists.
         let http_proxy = config.http_proxy.clone();
@@ -2093,11 +2140,11 @@ impl ChatService {
                         .ok()
                         .and_then(|task| task.session_id)
                         .and_then(|session_id| {
-                            read_session_events(store, Some(cwd), &session_id)
-                                .ok()
-                                .map(|(_header, events)| {
+                            read_session_events(store, Some(cwd), &session_id).ok().map(
+                                |(_header, events)| {
                                     crate::history::harvest_citations_for_last_summary(&events)
-                                })
+                                },
+                            )
                         })
                         .unwrap_or_default()
                 })
@@ -4223,8 +4270,12 @@ impl crate::apps::ConversationApi for ChatService {
             occurrence_at,
             prompt
         );
-        ChatService::deliver(self, xgrass_harness::llm::Message::user(text), SendMode::NextTurn)
-            .map_err(|error| xgrass_app::AppError::new(xgrass_app::codes::SERVICE_FAILED, error))?;
+        ChatService::deliver(
+            self,
+            xgrass_harness::llm::Message::user(text),
+            SendMode::NextTurn,
+        )
+        .map_err(|error| xgrass_app::AppError::new(xgrass_app::codes::SERVICE_FAILED, error))?;
         Ok(json!({ "delivered": true, "scheduleId": schedule_id }))
     }
 
@@ -4937,56 +4988,93 @@ pub(crate) fn assemble_worker_pipeline(
             sub_agent_id: Some(sub_agent_id),
         }),
     )));
-    xgrass_harness::mcp::register_resource_tools(&mut pipeline, env.mcp.clone());
-    pipeline.add_dynamic(env.mcp.dynamic_provider_for(class.mcp.clone()));
-    let mut allowed_mcp = class.mcp.clone();
+    let mobile = env.config.is_mobile();
+    let mut allowed_mcp = if mobile {
+        Vec::new()
+    } else {
+        class.mcp.clone()
+    };
+    if !mobile {
+        xgrass_harness::mcp::register_resource_tools(&mut pipeline, env.mcp.clone());
+        pipeline.add_dynamic(env.mcp.dynamic_provider_for(class.mcp.clone()));
+    }
     let (wants_cua, allow_system_input) = {
         let settings = env.settings.read().expect("settings lock");
-        (
-            settings.cua_enabled()
-                && class
-                    .tools
-                    .iter()
-                    .any(|tool| tool == crate::capability::CUA_TOOL)
-                && env.cua.status().ready(),
-            settings.cua_allow_system_input(),
-        )
+        let class_allows = class
+            .tools
+            .iter()
+            .any(|tool| tool == crate::capability::CUA_TOOL);
+        if mobile {
+            (class_allows && env.cua.status().ready(), false)
+        } else {
+            (
+                settings.cua_enabled() && class_allows && env.cua.status().ready(),
+                settings.cua_allow_system_input(),
+            )
+        }
     };
     if wants_cua {
-        pipeline.add_dynamic(env.cua.dynamic_provider(env.supports_images));
+        pipeline.add_dynamic(env.cua.dynamic_provider(env.supports_images, task_id));
         allowed_mcp.push(crate::capability::CUA_SERVER.to_string());
-        pipeline.add_gate(Arc::new(crate::cua::CuaConsentGate::new(
-            env.cua.shared.clone(),
-            task_id,
-            task_name.to_string(),
-            allow_system_input,
-        )));
+        pipeline.add_gate(Arc::new(
+            crate::cua::CuaConsentGate::new(
+                env.cua.shared.clone(),
+                task_id,
+                task_name.to_string(),
+                allow_system_input,
+            )
+            .with_mobile(env.cua.mobile_backend()),
+        ));
     }
     // Running apps visible to this task: add their stdio MCP providers and
     // allowed server names. Starting/stopping an app never mutates this
     // already-built pipeline; it applies to the next worker turn.
-    if let Some(injection) = app_injection {
-        for provider in &injection.providers {
-            pipeline.add_dynamic(provider.clone());
-        }
-        allowed_mcp.extend(injection.allowed_mcp.iter().cloned());
-        for (public, target) in &injection.aliases {
-            pipeline.register(Arc::new(AliasForwardTool::new(
-                public.clone(),
-                target.clone(),
-                injection.providers.clone(),
-            )));
+    if !mobile {
+        if let Some(injection) = app_injection {
+            for provider in &injection.providers {
+                pipeline.add_dynamic(provider.clone());
+            }
+            allowed_mcp.extend(injection.allowed_mcp.iter().cloned());
+            for (public, target) in &injection.aliases {
+                pipeline.register(Arc::new(AliasForwardTool::new(
+                    public.clone(),
+                    target.clone(),
+                    injection.providers.clone(),
+                )));
+            }
         }
     }
     pipeline.add_gate(Arc::new(McpServerAllowlistGate::new(allowed_mcp)));
-    register_terminal_tools(&mut pipeline, env.pty.clone(), Some(jobs));
+    if !mobile {
+        register_terminal_tools(&mut pipeline, env.pty.clone(), Some(jobs));
+    }
     if let Some(backend) = app_backend {
-        pipeline.register(Arc::new(xgrass_harness::AppTool::new(backend)));
+        if !mobile {
+            pipeline.register(Arc::new(xgrass_harness::AppTool::new(backend)));
+        }
     }
     pipeline.register(Arc::new(SummaryTool::new(summary)));
     pipeline.register(Arc::new(PromoteTool::new(promote)));
 
     let mut allowed: std::collections::BTreeSet<String> = class.tools.iter().cloned().collect();
+    if mobile {
+        for desktop_only in [
+            "bash",
+            "pwsh",
+            "job_list",
+            "job_output",
+            "job_kill",
+            "app",
+            "browser",
+            crate::capability::BROWSER_TOOL,
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_mcp_resource",
+            "run_steps",
+        ] {
+            allowed.remove(desktop_only);
+        }
+    }
     // Attachment inspection is always on: the lead prompt and worker prompt
     // both tell the model to `read` / `read_image` uploaded files, even when
     // the routed model is classified as text-only.
@@ -5408,6 +5496,10 @@ async fn build_runtime(
     apps: Arc<AppRuntime>,
     initial_mode: Option<bool>,
 ) -> Result<Runtime, String> {
+    let mut config = config;
+    config.apply_mobile_policy();
+    let mobile = config.is_mobile();
+    let embedded_root = config.embedded_root.clone();
     let permission = config.permission;
     let workdir = config.workdir.clone();
     let sandbox = tokio::task::spawn_blocking(move || Sandbox::new(permission, &workdir))
@@ -5416,10 +5508,12 @@ async fn build_runtime(
         .map_err(|error| format!("prepare sandbox: {error}"))?;
     let runtime_paths =
         Arc::new(crate::runtime::RuntimeLayout::for_data_dir(&config.data_dir).paths());
-    let host = Arc::new(
-        SandboxedEnv::new(config.workdir.clone(), sandbox.clone())
-            .with_runtime(runtime_paths.clone()),
-    );
+    let mut sandboxed = SandboxedEnv::new(config.workdir.clone(), sandbox.clone())
+        .with_runtime(runtime_paths.clone());
+    if let Some(root) = embedded_root.clone() {
+        sandboxed = sandboxed.with_mobile_root(root);
+    }
+    let host = Arc::new(sandboxed);
     let skills = xgrass_harness::skills::load_skills_from(crate::skills::dirs(&config));
     for diagnostic in &skills.diagnostics {
         warn!(
@@ -5445,9 +5539,12 @@ async fn build_runtime(
     });
     let mcp = Arc::new(HarnessMcp::from_workdir(&config.workdir, mcp_sink));
     // Re-activate servers loaded in an earlier run so the replayed tool
-    // additions still have matching schemas.
-    for server in persisted_loaded_mcp_servers(&db) {
-        let _ = mcp.load_tools(&server).await;
+    // additions still have matching schemas. Android embedded nodes never
+    // launch external MCP servers.
+    if !mobile {
+        for server in persisted_loaded_mcp_servers(&db) {
+            let _ = mcp.load_tools(&server).await;
+        }
     }
     let notifier: Arc<dyn JobNotifier> = Arc::new(UiJobNotifier {
         events: events.clone(),
@@ -5543,14 +5640,19 @@ async fn build_runtime(
     // Start installed built-ins in dependency order with isolated failures.
     // Browser autostarts only when worker automation is enabled and a valid
     // local engine exists; a manually stopped Browser is not restarted by tools.
-    let browser_engine_ready = crate::browser::resolve_browser_executable(
-        Some(&config.data_dir),
-        config.browser_executable_path.as_deref(),
-    )
-    .executable
-    .is_some();
-    apps.autostart(config.browser_enabled && browser_engine_ready)
-        .await;
+    let browser_engine_ready = !mobile
+        && crate::browser::resolve_browser_executable(
+            Some(&config.data_dir),
+            config.browser_executable_path.as_deref(),
+        )
+        .executable
+        .is_some();
+    if mobile {
+        // Embedded phone nodes do not execute desktop Apps runtimes.
+    } else {
+        apps.autostart(config.browser_enabled && browser_engine_ready)
+            .await;
+    }
     let subagents = Arc::new(crate::subagent_backend::SubAgentRuntime::new(
         env,
         route.clone(),
@@ -5600,6 +5702,7 @@ async fn build_runtime(
 /// The worker toolset: yesterday's child pipeline minus memory,
 /// Plan exits and the old delegation tools. Platform and feature gates apply.
 fn default_worker_tools(config: &Config, _profile: &ModelProfile) -> Vec<String> {
+    let mobile = config.is_mobile();
     let mut tools: Vec<&str> = vec![
         "read",
         "read_image",
@@ -5635,17 +5738,37 @@ fn default_worker_tools(config: &Config, _profile: &ModelProfile) -> Vec<String>
         "read_mcp_resource",
         "app",
     ];
-    if cfg!(windows) {
+    if mobile {
+        // Embedded Android nodes have no shell, PTY, background jobs, external
+        // Apps or MCP servers. Keep workspace, tasks, models and phone CUA.
+        tools.retain(|tool| {
+            !matches!(
+                *tool,
+                "bash"
+                    | "pwsh"
+                    | "job_list"
+                    | "job_output"
+                    | "job_kill"
+                    | "app"
+                    | "list_mcp_resources"
+                    | "list_mcp_resource_templates"
+                    | "read_mcp_resource"
+            )
+        });
+    }
+    if cfg!(windows) && !mobile {
         tools.push("pwsh");
     }
     if crate::web::enabled(config) {
         tools.push("web_search");
         tools.push("web_fetch");
     }
-    if config.browser_enabled {
+    if config.browser_enabled && !mobile {
         tools.push(crate::capability::BROWSER_TOOL);
     }
-    if config.cua_enabled {
+    if config.cua_enabled || mobile {
+        // On mobile the class keeps the `cua` permission; actual tool
+        // availability follows the phone holder's live timed grant.
         tools.push(crate::capability::CUA_TOOL);
     }
     tools.into_iter().map(str::to_string).collect()
@@ -6349,16 +6472,14 @@ impl ScheduleBackend for UiScheduleBackend {
             }
         }
         let record = if let Some(active) = active {
-            self.schedules
-                .edit(id, title, prompt, rrule, target, now)?;
+            self.schedules.edit(id, title, prompt, rrule, target, now)?;
             if active {
                 self.schedules.resume(id, now)?
             } else {
                 self.schedules.pause(id)?
             }
         } else {
-            self.schedules
-                .edit(id, title, prompt, rrule, target, now)?
+            self.schedules.edit(id, title, prompt, rrule, target, now)?
         };
         let _ = self.events.send(ChatEvent::ScheduleChanged {
             schedule: serde_json::to_value(&record).unwrap_or(Value::Null),
@@ -7654,9 +7775,10 @@ fn persist_stream_path_attachment(
     uploads: &Path,
     id: &str,
 ) -> Result<(u64, &'static str, PathBuf), String> {
-    let raw = source.map(str::trim).filter(|value| !value.is_empty()).ok_or_else(|| {
-        format!("attachment {name} is empty")
-    })?;
+    let raw = source
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("attachment {name} is empty"))?;
     let src = PathBuf::from(raw);
     let metadata = std::fs::metadata(&src).map_err(|e| format!("read attachment {name}: {e}"))?;
     if !metadata.is_file() {
@@ -7679,9 +7801,8 @@ fn persist_stream_path_attachment(
         })
         .filter(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
         .ok_or_else(|| "path attachments are only allowed for audio and video".to_string())?;
-    let (stored, kind) = place_stream_attachment(&src, uploads, id, name).map_err(|error| {
-        format!("无法将 {name} 软链接到 uploads：{error}")
-    })?;
+    let (stored, kind) = place_stream_attachment(&src, uploads, id, name)
+        .map_err(|error| format!("无法将 {name} 软链接到 uploads：{error}"))?;
     tracing::info!(
         name,
         kind,
@@ -7757,7 +7878,10 @@ fn windows_junction_file(target: &Path, uploads: &Path, id: &str) -> std::io::Re
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "media path has no parent")
     })?;
     let file_name = target.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "media path has no file name")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "media path has no file name",
+        )
     })?;
     let dir = uploads.join(id);
     junction::create(strip_verbatim_prefix(parent), &dir)?;
@@ -7916,6 +8040,7 @@ mod tests {
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
+            embedded_root: None,
         }
     }
 
@@ -8500,7 +8625,11 @@ mod tests {
         assert_eq!(files[0].media_type.as_deref(), Some("video/mp4"));
         assert_eq!(files[0].bytes, Some(14));
         let stored = Path::new(files[0].path.as_deref().unwrap());
-        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
+        assert!(
+            stored.starts_with(config.uploads_dir()),
+            "{}",
+            stored.display()
+        );
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp4-bytes");
         assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp4-bytes");
         assert_eq!(
@@ -8546,7 +8675,11 @@ mod tests {
         assert_eq!(files[0].media_type.as_deref(), Some("audio/mpeg"));
         assert_eq!(files[0].bytes, Some(16));
         let stored = Path::new(files[0].path.as_deref().unwrap());
-        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
+        assert!(
+            stored.starts_with(config.uploads_dir()),
+            "{}",
+            stored.display()
+        );
         assert_eq!(std::fs::read(stored).unwrap(), b"fake-mp3-bytes!!");
         assert_eq!(std::fs::read(&source).unwrap(), b"fake-mp3-bytes!!");
         assert_eq!(
@@ -8611,7 +8744,11 @@ mod tests {
             })
             .collect();
         let stored = Path::new(files[0].path.as_deref().unwrap());
-        assert!(stored.starts_with(config.uploads_dir()), "{}", stored.display());
+        assert!(
+            stored.starts_with(config.uploads_dir()),
+            "{}",
+            stored.display()
+        );
         assert_eq!(files[0].bytes, Some(16));
         assert_eq!(std::fs::read(stored).unwrap(), b"real-mp4-bytes!!");
         assert_eq!(std::fs::read(&source).unwrap(), b"real-mp4-bytes!!");
@@ -8640,7 +8777,10 @@ mod tests {
             "tool",
         )
         .unwrap_err();
-        assert!(error.contains("only allowed for audio and video"), "{error}");
+        assert!(
+            error.contains("only allowed for audio and video"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8985,13 +9125,17 @@ mod tests {
         assert!(prompt.contains("The host tells the user you created each new task"));
         assert!(prompt.contains("start with `任务 #<id>`"));
         assert!(prompt.contains("Default to a concise Markdown list"));
-        assert!(prompt.contains("write a concise Markdown list with the most important conclusion first"));
+        assert!(prompt
+            .contains("write a concise Markdown list with the most important conclusion first"));
         assert!(prompt.contains("or a conversational chat reply"));
         assert!(prompt.contains("empty-label link carrying the task id"));
         assert!(prompt.contains("[](cite:t17:1,3;t24:1)"));
         assert!(prompt.contains("never infer omitted source numbers"));
         assert!(prompt.contains("Do not recap report structure, source lists or comparison tables"));
-        assert!(prompt.contains("Keep numbers, replace technical jargon with everyday words") || prompt.contains("keep numbers and replace technical jargon with everyday words"));
+        assert!(
+            prompt.contains("Keep numbers, replace technical jargon with everyday words")
+                || prompt.contains("keep numbers and replace technical jargon with everyday words")
+        );
         assert!(prompt.contains("Never paste the worker's `summary` or a whole report into chat"));
         assert!(!prompt.contains("give the answer in 2-5"));
         assert!(prompt.contains("use 2-4 plain sentences to explain why it failed"));
@@ -9328,7 +9472,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -9396,7 +9541,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         let view = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -12284,7 +12430,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
 
@@ -12307,7 +12454,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "wait");
         assert!(service.inner.after_dispatch_wait.load(Ordering::SeqCst));
@@ -12331,7 +12479,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["afterDispatch"], "continue");
         assert!(!service.inner.after_dispatch_wait.load(Ordering::SeqCst));
@@ -12356,7 +12505,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["onInterrupt"], "message");
         assert!(!service.inner.interrupt_stop.load(Ordering::SeqCst));
@@ -12387,7 +12537,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
 
@@ -12410,7 +12561,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["imageRead"], "tool");
         let _ = std::fs::remove_dir_all(root);
@@ -12440,7 +12592,8 @@ mod tests {
                 None,
                 Some(false),
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
@@ -12448,9 +12601,8 @@ mod tests {
         let saved = service
             .save_appearance(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None,
-                None,
-                None)
+                None, None, None, None,
+            )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
@@ -12473,7 +12625,8 @@ mod tests {
                 None,
                 Some(true),
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], true);
         let _ = std::fs::remove_dir_all(root);
@@ -12503,15 +12656,16 @@ mod tests {
                 None,
                 None,
                 Some(false),
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
         let saved = service
             .save_appearance(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None,
-                None)
+                None, None, None, None,
+            )
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], false);
 
@@ -12534,7 +12688,8 @@ mod tests {
                 None,
                 None,
                 Some(true),
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], true);
         let _ = std::fs::remove_dir_all(root);
@@ -12606,7 +12761,10 @@ mod tests {
     #[tokio::test]
     async fn saving_screenshot_shortcut_updates_the_view() {
         let (service, root) = test_service("screenshot-shortcut").await;
-        assert_eq!(service.settings()["screenshotShortcut"], "Control+Alt+Shift+A");
+        assert_eq!(
+            service.settings()["screenshotShortcut"],
+            "Control+Alt+Shift+A"
+        );
 
         let saved = service
             .save_appearance(
@@ -12627,7 +12785,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
 
@@ -12651,7 +12810,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
         let _ = std::fs::remove_dir_all(root);
@@ -12840,7 +13000,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         let runtime = service.inner.runtime.read().unwrap().subagents.clone();
         let (external, cancel, _steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
@@ -14151,7 +14312,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         let class = service
             .inner
@@ -14290,7 +14452,8 @@ mod tests {
                 None,
                 None,
                 None,
-                None)
+                None,
+            )
             .unwrap();
         let class = service
             .inner

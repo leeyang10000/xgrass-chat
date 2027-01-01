@@ -1684,7 +1684,11 @@ async fn builtin_schedule_seeds_autostarts_protects_tokens_and_rejects_forged_id
         &schedule_manifest,
         &[("ui/index.html", "forged")],
     );
-    std::fs::write(forged_release.join("schedule/.builtin"), b"builtin\nschedule\n").unwrap();
+    std::fs::write(
+        forged_release.join("schedule/.builtin"),
+        b"builtin\nschedule\n",
+    )
+    .unwrap();
     let forged =
         AppManager::new(AppConfig::new(&forged_release, forged_root.join("work"))).unwrap();
     let error = forged.start(&key).await.unwrap_err();
@@ -1723,7 +1727,9 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
 
     // Static UI stays on the gateway and the service is reachable same-origin.
     let health_response = http
-        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/health"))
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/health"
+        ))
         .send()
         .await
         .unwrap();
@@ -1746,7 +1752,11 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
         format!("{gateway_base}/apps/dev/7/protocol_fixture/service/mcp"),
     ] {
         let response = http.get(&blocked).send().await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{blocked}");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{blocked}"
+        );
     }
 
     // Running app capabilities carry an HTTP MCP endpoint and task-bound token.
@@ -1763,7 +1773,9 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
     let http_mcp = mcp.http.as_ref().expect("http mcp metadata");
     assert_eq!(http_mcp.service, "main");
     assert_eq!(http_mcp.path, "/mcp");
-    assert!(http_mcp.url.starts_with(&format!("{gateway_base}/internal/mcp/v1/dev/7/protocol_fixture/")));
+    assert!(http_mcp.url.starts_with(&format!(
+        "{gateway_base}/internal/mcp/v1/dev/7/protocol_fixture/"
+    )));
     let token = http_mcp.token.clone();
     let mcp_url = http_mcp.url.clone();
     assert!(!format!("{mcp:?}").contains(&token));
@@ -1826,7 +1838,9 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
         .unwrap_or_default()
         .starts_with("echo:hi:1"));
     let state: Value = http
-        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/state"))
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/state"
+        ))
         .send()
         .await
         .unwrap()
@@ -1955,10 +1969,7 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(
-        polled_again["body"]["events"].as_array().unwrap().len(),
-        0
-    );
+    assert_eq!(polled_again["body"]["events"].as_array().unwrap().len(), 0);
 
     // Stop revokes MCP tokens, the gateway generation and service credential.
     manager.stop(&key).await.unwrap();
@@ -2019,7 +2030,9 @@ async fn protocol_fixture_dynamic_port_http_mcp_host_api_and_revocation() {
     .unwrap();
     assert_eq!(listed2["result"]["tools"].as_array().unwrap().len(), 2);
     let state2: Value = http
-        .get(format!("{gateway_base}/service/dev/7/protocol_fixture/main/state"))
+        .get(format!(
+            "{gateway_base}/service/dev/7/protocol_fixture/main/state"
+        ))
         .send()
         .await
         .unwrap()

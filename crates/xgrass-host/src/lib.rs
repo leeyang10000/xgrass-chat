@@ -4,12 +4,13 @@
 
 pub mod apps_proxy;
 pub mod auth;
-pub mod discovery;
 pub mod cues;
 pub mod danmaku_box;
+pub mod discovery;
 pub mod hls;
 pub mod keys;
 pub mod lan;
+pub mod lan_cert;
 pub mod notify;
 pub mod relay;
 pub mod router;
@@ -31,6 +32,31 @@ use crate::lan::LanController;
 use crate::relay::RelayManager;
 use crate::state::{allowed_origins_from_env, HostState, PROTOCOL_VERSION};
 
+/// Embedded Android node configuration. `manage_token` is a private in-memory
+/// credential supplied by Kotlin; it is never logged or included in `ReadyInfo`.
+#[derive(Clone, Default)]
+pub struct EmbeddedOptions {
+    /// Private `noBackupFilesDir` child that holds all node data.
+    pub root_dir: PathBuf,
+    /// Random local management token (private channel, never persisted).
+    pub manage_token: String,
+    /// Initial LAN interface IPv4 addresses from ConnectivityManager.
+    pub lan_addresses: Vec<IpAddr>,
+    /// Optional relay web origin / trusted node suffix from build config.
+    pub relay_web_origin: Option<String>,
+    pub relay_node_suffix: Option<String>,
+}
+
+impl std::fmt::Debug for EmbeddedOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedOptions")
+            .field("root_dir", &self.root_dir)
+            .field("manage_token", &"<redacted>")
+            .field("lan_addresses", &self.lan_addresses)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HostOptions {
     /// `--port` (highest precedence). `None` falls back to
@@ -49,6 +75,9 @@ pub struct HostOptions {
     pub pipe_shutdown: bool,
     /// Explicit local management credential (from a parent process env).
     pub manage_token: Option<String>,
+    /// Embedded Android node mode (explicit private paths, local HTTPS,
+    /// strict Bearer auth, mobile capability policy).
+    pub embedded: Option<EmbeddedOptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +89,7 @@ pub struct ResolvedOptions {
     pub lan_enabled: bool,
     /// LAN is forced by startup flags and cannot be toggled from the UI.
     pub lan_managed_by_cli: bool,
-    /// The main listener itself must speak TLS (non-loopback bind).
+    /// The main listener itself must speak TLS (non-loopback bind or embedded).
     pub main_tls: bool,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -68,6 +97,7 @@ pub struct ResolvedOptions {
     pub ensure_key: bool,
     pub pipe_shutdown: bool,
     pub manage_token: Option<String>,
+    pub embedded: Option<EmbeddedOptions>,
 }
 
 pub fn resolve_port(cli_port: Option<u16>, config_port: u16) -> Result<u16, String> {
@@ -94,6 +124,32 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn resolve_options(options: HostOptions) -> Result<ResolvedOptions, String> {
+    if let Some(embedded) = options.embedded.clone() {
+        if embedded.manage_token.trim().is_empty() {
+            return Err("embedded_manage_token_missing: local management token is required".into());
+        }
+        if embedded.root_dir.as_os_str().is_empty() {
+            return Err("embedded_root_missing: private node root is required".into());
+        }
+        let mut config = Config::for_embedded_root(&embedded.root_dir)?;
+        config.adopt_writable_data_dir()?;
+        config.port = 0;
+        return Ok(ResolvedOptions {
+            config,
+            port: 0,
+            bind: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0),
+            lan_enabled: false,
+            lan_managed_by_cli: false,
+            main_tls: true,
+            tls_cert: None,
+            tls_key: None,
+            ui_dir: None,
+            ensure_key: false,
+            pipe_shutdown: false,
+            manage_token: Some(embedded.manage_token.clone()),
+            embedded: Some(embedded),
+        });
+    }
     let mut config = Config::from_env()?;
     config.adopt_writable_data_dir()?;
     let port = resolve_port(options.port, config.port)?;
@@ -176,6 +232,7 @@ pub fn resolve_options(options: HostOptions) -> Result<ResolvedOptions, String> 
         ensure_key: options.ensure_key,
         pipe_shutdown: options.pipe_shutdown || options.ensure_key,
         manage_token,
+        embedded: None,
     })
 }
 
@@ -199,6 +256,12 @@ pub struct RunningHost {
 }
 
 impl RunningHost {
+    /// Local origin (`https://127.0.0.1:<port>` for embedded Android).
+    pub fn origin(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}", self.port)
+    }
+
     /// Trigger graceful shutdown, wait for the listener, close capabilities and
     /// release the data-directory lock. Idempotent.
     pub async fn shutdown(self) {
@@ -255,20 +318,50 @@ async fn start_host_with_default_key(
         }
     }
 
-    let ensure_token = if resolved.ensure_key {
-        Some((store.token_for_ensure_key()?, "api".to_string()))
+    let embedded = resolved.embedded.clone();
+    let mobile = embedded.is_some();
+    if let Some(options) = embedded.as_ref() {
+        if let Some(web_origin) = options.relay_web_origin.as_deref() {
+            let trimmed = web_origin.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                std::env::set_var("XGRASS_RELAY_WEB_ORIGIN", trimmed);
+            }
+        }
+        if let Some(suffix) = options.relay_node_suffix.as_deref() {
+            let trimmed = suffix.trim().trim_matches('.');
+            if !trimmed.is_empty() {
+                std::env::set_var("XGRASS_RELAY_NODE_DOMAIN_SUFFIX", trimmed);
+            }
+        }
+    }
+    let embedded_business_token = if mobile {
+        Some(ensure_embedded_business_token(store.as_ref())?)
     } else {
         None
     };
+    let ensure_token = if resolved.ensure_key {
+        Some((store.token_for_ensure_key()?, "api".to_string()))
+    } else {
+        embedded_business_token.map(|token| (token, "api".to_string()))
+    };
 
-    let service = ChatService::new(resolved.config).await?;
+    let service = if mobile {
+        // Embedded Android registers its accessibility backend through the
+        // process-wide mobile control registry before starting the host.
+        ChatService::new(resolved.config).await?
+    } else {
+        ChatService::new(resolved.config).await?
+    };
     service.start();
     let service = Arc::new(service);
 
     let (revoked_tx, _) = broadcast::channel::<String>(64);
     let apps = Arc::new(AppSessions::new());
     let relay = Arc::new(RelayManager::new());
-    let persisted_lan_enabled = if resolved.main_tls {
+    let bind_is_loopback = resolved.bind.ip().is_loopback();
+    let persisted_lan_enabled = if !bind_is_loopback {
+        false
+    } else if mobile {
         false
     } else {
         store
@@ -282,7 +375,25 @@ async fn start_host_with_default_key(
         resolved.ui_dir.clone(),
         resolved.lan_managed_by_cli,
         resolved.lan_managed_by_cli || persisted_lan_enabled,
+        mobile,
     ));
+    let lan_addresses = embedded
+        .as_ref()
+        .map(|options| {
+            options
+                .lan_addresses
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let relay_web_origin = embedded
+        .as_ref()
+        .and_then(|options| options.relay_web_origin.clone())
+        .unwrap_or_else(state::relay_web_origin_from_env);
     let shutdown = CancellationToken::new();
     let state = HostState {
         service,
@@ -301,7 +412,7 @@ async fn start_host_with_default_key(
         tunnel_port: Arc::new(Mutex::new(None)),
         relay_listener_token: Arc::new(Mutex::new(None)),
         relay_public_origin: Arc::new(Mutex::new(None)),
-        relay_web_origin: state::relay_web_origin_from_env(),
+        relay_web_origin,
         tls: resolved.main_tls,
         lan: lan.clone(),
         apps,
@@ -309,6 +420,10 @@ async fn start_host_with_default_key(
         gateway_http: crate::apps_proxy::loopback_http_client()
             .map_err(|error| format!("app gateway HTTP client: {error}"))?,
         hls: Arc::new(crate::hls::HlsPackager::new(data_dir.clone(), shutdown)),
+        mobile,
+        embedded_root: embedded.as_ref().map(|options| options.root_dir.clone()),
+        require_bearer: mobile,
+        lan_addresses: Arc::new(Mutex::new(lan_addresses)),
     };
 
     // Bind before announcing readiness. A port conflict is a startup error.
@@ -331,10 +446,11 @@ async fn start_host_with_default_key(
         state.add_own_origin(format!("{scheme}://{}:{port}", local_addr.ip()));
     }
 
-    // Loopback main listener is always plain HTTP for the desktop WebView.
+    // Loopback main listener is plain HTTP for the desktop WebView unless the
+    // node is embedded Android (local HTTPS with a separate stable cert).
     // TLS files only feed the optional LAN HTTPS listener; a non-loopback main
     // bind keeps the single-port HTTPS behavior (`--bind 0.0.0.0`).
-    if resolved.main_tls {
+    if !bind_is_loopback && resolved.main_tls {
         lan.mark_external_main(port, true);
     } else if resolved.lan_managed_by_cli {
         lan.start(&state).await?;
@@ -347,8 +463,19 @@ async fn start_host_with_default_key(
     let router = router::build_router(state.clone(), resolved.ui_dir.clone());
     let shutdown_token = state.shutdown.clone();
 
+    let main_tls_files: Option<(PathBuf, PathBuf)> = if mobile {
+        let root = embedded
+            .as_ref()
+            .map(|options| options.root_dir.clone())
+            .ok_or_else(|| "embedded root missing".to_string())?;
+        Some(crate::lan_cert::ensure_local_tls(
+            &root.join(crate::lan_cert::LOCAL_CERT_DIR),
+        )?)
+    } else {
+        resolved.tls_cert.clone().zip(resolved.tls_key.clone())
+    };
     let tls_config = if resolved.main_tls {
-        if let (Some(cert), Some(key)) = (&resolved.tls_cert, &resolved.tls_key) {
+        if let Some((cert, key)) = main_tls_files.as_ref() {
             // Workspace features enable both rustls providers (axum-server pulls in
             // aws-lc-rs, reqwest pulls in ring); install one explicitly so TLS
             // listeners do not panic on the process-level provider lookup.
@@ -396,7 +523,7 @@ async fn start_host_with_default_key(
     notify::spawn_notify_loop(state.clone());
     relay.attach_state(state.clone());
 
-    let mdns_publisher = if resolved.main_tls {
+    let mdns_publisher = if resolved.main_tls && !mobile {
         let name = state
             .store
             .sync_config()
@@ -422,6 +549,9 @@ async fn start_host_with_default_key(
         token,
         token_kind: kind,
     });
+    if mobile {
+        state.add_own_origin(format!("https://127.0.0.1:{port}"));
+    }
 
     tracing::info!(
         "xgrass-harness {} listening on {scheme}://{}:{} (protocol {PROTOCOL_VERSION})",
@@ -439,6 +569,25 @@ async fn start_host_with_default_key(
         lock,
         mdns: Mutex::new(mdns_publisher),
     })
+}
+
+/// Dedicated business API key for the embedded Android local client. Reused
+/// across restarts (decrypted from the node store) so history and keys stay
+/// stable. Never exposed in LAN key listings or management output.
+fn ensure_embedded_business_token(store: &HarnessStore) -> Result<String, String> {
+    let (_, keys) = store.list_keys()?;
+    if let Some(existing) = keys
+        .iter()
+        .find(|key| !key.is_default && key.revoked_at.is_none() && key.name == "Android Local")
+    {
+        if let Ok(token) = store.decrypt_key_token(&existing.id) {
+            if !token.trim().is_empty() {
+                return Ok(token);
+            }
+        }
+    }
+    let created = store.create_key("Android Local", None)?;
+    Ok(created.token)
 }
 
 /// Wait for Ctrl+C, shutdown token, or an optional parent pipe.

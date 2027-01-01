@@ -1531,12 +1531,22 @@ mod tests {
     fn loopback_http_uses_partitioned_secure_cookies() {
         assert!(origin_allows_secure_cookie("http://127.0.0.1:18789"));
         assert!(origin_allows_secure_cookie("http://localhost:1420"));
-        assert!(origin_allows_secure_cookie("https://chat-nodes.example.com"));
+        assert!(origin_allows_secure_cookie(
+            "https://chat-nodes.example.com"
+        ));
         assert!(!origin_allows_secure_cookie("http://192.168.1.9:3443"));
         assert!(!origin_allows_secure_cookie("http://tauri.localhost"));
-        assert!(cookie_secure_transport(false, false, Some("http://127.0.0.1:9")));
+        assert!(cookie_secure_transport(
+            false,
+            false,
+            Some("http://127.0.0.1:9")
+        ));
         assert!(cookie_secure_transport(false, false, None));
-        assert!(cookie_secure_transport(true, false, Some("https://192.168.1.9:3443")));
+        assert!(cookie_secure_transport(
+            true,
+            false,
+            Some("https://192.168.1.9:3443")
+        ));
         assert!(cookie_secure_transport(false, true, None));
         assert!(!cookie_secure_transport(
             false,

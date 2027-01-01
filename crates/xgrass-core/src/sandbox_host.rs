@@ -30,6 +30,12 @@ pub struct SandboxedEnv {
     /// Approved tool-call ids; the set is cleared by `end_escalation`.
     escalations: Mutex<HashSet<String>>,
     runtime: Option<Arc<RuntimePaths>>,
+    /// Embedded Android node root. When set, every read/write path must stay
+    /// inside the workspace (or registered harness temp); node-private files
+    /// (database, keys, certificates, settings) are unreachable and symlink
+    /// escapes are rejected after canonicalization.
+    mobile_root: Option<PathBuf>,
+    mobile_workspace: Option<PathBuf>,
 }
 
 impl SandboxedEnv {
@@ -49,6 +55,8 @@ impl SandboxedEnv {
             harness_temp: Mutex::new(HashSet::new()),
             escalations: Mutex::new(HashSet::new()),
             runtime: None,
+            mobile_root: None,
+            mobile_workspace: None,
         }
     }
 
@@ -59,6 +67,79 @@ impl SandboxedEnv {
         self
     }
 
+    /// Restrict this host to an embedded Android node workspace.
+    pub fn with_mobile_root(mut self, root: PathBuf) -> Self {
+        let workspace = root.join("workspace");
+        let canonical_root = root.canonicalize().unwrap_or(root);
+        let canonical_workspace = workspace.canonicalize().unwrap_or(workspace);
+        let tmp = canonical_root
+            .join("tmp")
+            .join(format!("xgrass-harness-env-{}", uuid::Uuid::new_v4()));
+        self.temp_root = tmp;
+        self.mobile_workspace = Some(canonical_workspace);
+        self.mobile_root = Some(canonical_root);
+        self
+    }
+
+    fn mobile_active(&self) -> bool {
+        self.mobile_root.is_some()
+    }
+
+    fn mobile_denied(&self, path: &Path) -> FileError {
+        FileError::new(
+            FileErrorCode::PermissionDenied,
+            "[mobile sandbox: access outside the node workspace is denied]",
+        )
+        .with_path(path.to_path_buf())
+    }
+
+    /// Resolve symlinks for the deepest existing ancestor so a symlink inside
+    /// the workspace cannot point reads/writes at node-private files.
+    fn resolve_for_mobile(&self, path: &Path) -> Option<PathBuf> {
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let mut current = path.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            match std::fs::canonicalize(&current) {
+                Ok(mut resolved) => {
+                    for name in tail.iter().rev() {
+                        resolved.push(name);
+                    }
+                    return Some(resolved);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let parent = current.parent()?.to_path_buf();
+                    let name = current.file_name()?.to_os_string();
+                    tail.push(name);
+                    current = parent;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn mobile_check(&self, path: &Path) -> Result<(), FileError> {
+        let Some(workspace) = &self.mobile_workspace else {
+            return Ok(());
+        };
+        let Some(resolved) = self.resolve_for_mobile(path) else {
+            return Err(self.mobile_denied(path));
+        };
+        if is_path_under(&resolved, workspace) {
+            return Ok(());
+        }
+        let key = canonical_key(&resolved);
+        if self.is_harness_temp(&key) {
+            return Ok(());
+        }
+        Err(self.mobile_denied(path))
+    }
+
     /// The underlying sandbox.
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
@@ -66,6 +147,9 @@ impl SandboxedEnv {
 
     /// Let one approved tool call bypass the sandbox until it finishes.
     pub fn begin_escalation(&self, tool_call_id: &str) {
+        if self.mobile_active() {
+            return;
+        }
         self.escalations
             .lock()
             .expect("escalation lock")
@@ -91,8 +175,11 @@ impl SandboxedEnv {
         } else {
             self.cwd.join(path)
         };
+        if self.mobile_active() {
+            self.mobile_check(&absolute)?;
+        }
         let key = canonical_key(&absolute);
-        if self.is_harness_temp(&key) || self.is_escalated() {
+        if self.is_harness_temp(&key) || (!self.mobile_active() && self.is_escalated()) {
             return Ok(());
         }
         self.sandbox.check_write(&absolute).map_err(|_| {
@@ -326,6 +413,7 @@ impl HostFs for SandboxedEnv {
 
     async fn read_text_file(&self, path: &str) -> Result<String, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         std::fs::read_to_string(&path).map_err(|error| FileError::io(error, path))
     }
 
@@ -335,6 +423,7 @@ impl HostFs for SandboxedEnv {
         max_bytes: usize,
     ) -> Result<String, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         let bytes = std::fs::read(&path).map_err(|error| FileError::io(error, path))?;
         let slice = if bytes.len() > max_bytes {
             &bytes[..max_bytes]
@@ -355,6 +444,7 @@ impl HostFs for SandboxedEnv {
 
     async fn read_binary_file(&self, path: &str) -> Result<Vec<u8>, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         std::fs::read(&path).map_err(|error| FileError::io(error, path))
     }
 
@@ -424,6 +514,7 @@ impl HostFs for SandboxedEnv {
 
     async fn file_info(&self, path: &str) -> Result<FileInfo, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         let metadata = std::fs::metadata(&path).map_err(|error| FileError::io(error, &path))?;
         Ok(FileInfo {
             path: path.clone(),
@@ -440,6 +531,7 @@ impl HostFs for SandboxedEnv {
 
     async fn list_dir(&self, path: &str) -> Result<Vec<String>, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&path).map_err(|error| FileError::io(error, &path))? {
             let entry = entry.map_err(|error| FileError::io(error, &path))?;
@@ -451,6 +543,7 @@ impl HostFs for SandboxedEnv {
 
     async fn has_file_with_suffix(&self, dir: &str, suffix: &str) -> Result<bool, FileError> {
         let dir = self.absolute_path(dir);
+        self.mobile_check(&dir)?;
         let entries = std::fs::read_dir(&dir).map_err(|error| FileError::io(error, &dir))?;
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().ends_with(suffix) {
@@ -462,6 +555,7 @@ impl HostFs for SandboxedEnv {
 
     async fn canonical_path(&self, path: &str) -> Result<PathBuf, FileError> {
         let path = self.absolute_path(path);
+        self.mobile_check(&path)?;
         match std::fs::canonicalize(&path) {
             Ok(path) => Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -478,7 +572,8 @@ impl HostFs for SandboxedEnv {
     }
 
     async fn exists(&self, path: &str) -> bool {
-        self.absolute_path(path).exists()
+        let path = self.absolute_path(path);
+        self.mobile_check(&path).is_ok() && path.exists()
     }
 
     async fn create_dir(&self, path: &str) -> Result<(), FileError> {
@@ -533,6 +628,12 @@ impl HostShell for SandboxedEnv {
         command: &str,
         options: ShellExecOptions,
     ) -> Result<ShellOutput, ExecutionError> {
+        if self.mobile_active() {
+            return Err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                "shell and background processes are disabled on the Android phone node",
+            ));
+        }
         if !self.sandbox.is_confined() || self.is_escalated() {
             return self.shell.exec(command, options).await;
         }
@@ -965,5 +1066,51 @@ mod tests {
             output.stdout
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mobile_root_fences_reads_writes_traversal_and_shell() {
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let data = root.join("data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("xgrass.db"), b"secret").unwrap();
+        std::fs::write(workspace.join("ok.txt"), b"ok").unwrap();
+        let sandbox = Sandbox::new(SandboxMode::WorkspaceWrite, &workspace).unwrap();
+        let env = SandboxedEnv::new(&workspace, sandbox).with_mobile_root(root.clone());
+
+        assert_eq!(env.read_text_file("ok.txt").await.unwrap(), "ok");
+        let secret = data.join("xgrass.db").to_string_lossy().into_owned();
+        let denied = env.read_text_file(&secret).await.unwrap_err();
+        assert_eq!(denied.code, FileErrorCode::PermissionDenied);
+        let traversal = env.read_text_file("../data/xgrass.db").await.unwrap_err();
+        assert_eq!(traversal.code, FileErrorCode::PermissionDenied);
+        let write_outside = env.write_file(&secret, b"x").await.unwrap_err();
+        assert_eq!(write_outside.code, FileErrorCode::PermissionDenied);
+        assert!(!env.exists(&secret).await);
+        assert!(env
+            .mobile_check(&root.join("local-tls").join("key.pem"))
+            .is_err());
+        // Escalation never unlocks the mobile workspace boundary.
+        env.begin_escalation("call");
+        assert!(env.write_file(&secret, b"x").await.is_err());
+        env.end_escalation("call");
+        // Shell/PTY execution is disabled on embedded mobile nodes.
+        let shell = env
+            .exec("echo hi", ShellExecOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(shell.code, ExecutionErrorCode::ShellUnavailable);
+        // Registered harness temp files remain usable.
+        let temp = env.create_temp_file().await.unwrap();
+        env.write_file(&temp.to_string_lossy(), b"temp")
+            .await
+            .unwrap();
+        assert_eq!(
+            env.read_text_file(&temp.to_string_lossy()).await.unwrap(),
+            "temp"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

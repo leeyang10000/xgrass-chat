@@ -2,7 +2,7 @@
 
 > **主入口**：本目录是 Android 原生主线（Kotlin + Jetpack Compose，`com.xgrass.chat`）。CI 与手动发布从 `android/` 运行 Gradle，产物发布到 `android-v<versionName>`（`xgrass-chat-android-<versionName>.apk` 与 `.sha256`），正式发版前需核对历史版本号、签名和标签，不覆盖旧版。
 
-原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 只是第三个远程壳：工具、浏览器、任务与文件都在节点机器上执行，不在手机运行 `xgrass-harness`、CUA、PTY 或 Apps 运行时。
+原生 Kotlin + Jetpack Compose（`com.xgrass.chat`），对齐 Xgrass 桌面端与 Web 端的连接、聊天、远端设置、任务详情与文件预览。Android 同时是**远程客户端**和**可独立启动的本机节点**：同一 APK 内嵌真实 Rust `xgrass-host` / harness 核心（`libxgrass_android.so`），不依赖电脑、Root、ADB、Shizuku，也不使用模拟服务。远程客户端仍可连接桌面/Server 节点；本机节点可在手机上直接配置模型、聊天、接收 SSE、读取历史，并通过系统无障碍服务在手机持有人限时授权后跨应用执行任务。桌面/其他客户端可经本机、局域网 HTTPS 或现有 Server 中继连接同一个手机节点。
 
 ## 环境与构建
 
@@ -11,17 +11,20 @@
 - Gradle：9.6.0（仓库内 Wrapper，`android/gradlew` / `android/gradlew.bat`）
 - Kotlin 2.2.10 + Compose Compiler Gradle Plugin；AGP 9.5.1
 - 依赖：Compose Material3、OkHttp 4.12、Gson 2.11、AndroidX Security Crypto（Keystore + EncryptedSharedPreferences）、Markwon 4.6.2、Media3 ExoPlayer 1.4.1、PDFBox-Android 2.0.27.0、AndroidSVG 1.4
+- 内嵌节点工具链（Gradle 构建时自动调用）：Rust 1.89+（本机验证 1.99.1）+ targets `aarch64-linux-android`、`x86_64-linux-android`；Android NDK `28.2.13676358`（16 KB 页兼容，固定版本）；`cargo-ndk 3.5.4 --locked`。缺失时先在 SDK 安装 NDK `ndk;28.2.13676358`、`rustup target add aarch64-linux-android x86_64-linux-android`、`cargo install cargo-ndk --locked --version 3.5.4`。Gradle 只读取 `ANDROID_HOME`/`ANDROID_SDK_ROOT`/`local.properties`（不提交 `local.properties`），Cargo 继续使用默认 workspace `target/`，`.so` 输出到 `app/build/generated/xgrassJniLibs/<variant>/jniLibs/<abi>/` 并随 variant 合并，不提交二进制。
 
 ```powershell
-# Windows 示例
+# Windows 示例（本机 JDK 25；项目 source/target 为 Java 17）
 $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\28.2.13676358"
 cd android
-.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
 # 有模拟器/真机时
 .\gradlew.bat :app:connectedDebugAndroidTest
 ```
 
-Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。Release APK（生产 Server 地址，不可覆盖）：`android/app/build/outputs/apk/release/app-release.apk`。未设置 `ANDROID_KEYSTORE_FILE` 时 release 使用 debug keystore，便于本机/CI 侧载。
+Debug APK：`android/app/build/outputs/apk/debug/app-debug.apk`。Release APK（生产 Server 地址，不可覆盖）：`android/app/build/outputs/apk/release/app-release.apk`。未设置 `ANDROID_KEYSTORE_FILE` 时 release 使用 debug keystore，便于本机/CI 侧载。默认 Debug/Release 都包含 `arm64-v8a` 与 `x86_64` 两个 ABI 的 `libxgrass_android.so`；若需给仅支持其他旧 ABI 的设备提供纯远程客户端包，可用 `.\gradlew.bat :app:assembleDebug -PxgrassNoNative=true`（不包含本机节点库，`Application` 初始化不会崩溃，本机节点行显示原生库不可用）。
 
 ```powershell
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
@@ -53,6 +56,31 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 `npm run tauri dev` 使用 `--port 0`，重启后端口可能变化。Windows 在桌面节点和模拟器启动后，于仓库根目录执行 `npm run android:reverse`，再刷新列表。该命令只更新指定模拟器的 `tcp:3000` 映射；多个模拟器时使用 `npm run android:reverse -- -Serial emulator-5554`。节点或模拟器重启后重新执行。
 
 也可从桌面日志 `listening on http://127.0.0.1:<端口>` 读取端口，再执行 `adb reverse tcp:3000 tcp:<端口>`，或手填 `http://10.0.2.2:<端口>`。只有独立 Harness 监听 3000 时才使用 `adb reverse tcp:3000 tcp:3000`。账号服务如需转发另执行 `adb reverse tcp:3100 tcp:3100`。Release APK 不含此探测，也不允许明文 `10.0.2.2`。
+
+## 本机节点与手机自动化
+
+### 本机节点（无需登录 Server）
+
+- 连接面板「本机节点」行：启动 / 连接 / 管理 / 停止 / 失败重试。用户主动启动 `NodeHostService`（不可导出，`specialUse` 前台服务，通知常驻并带显式不可变 PendingIntent 的「停止控制」「停止节点」动作）；不使用 `dataSync`，不自动启动，不承诺强杀后恢复。
+- 节点使用 `noBackupFilesDir/xgrass-node` 私有目录：`data/`（SQLite 与密钥）、`workspace/`（文件工具唯一可读写根）、`apps/`、`tmp/`、`local-tls/`（本机 `https://127.0.0.1:<动态端口>` 独立证书）与 `lan-tls/`（局域网独立证书）。不依赖 HOME、当前目录或共享存储；文件工具拒绝越界路径、`..` 逃逸、符号链接逃逸和切换到节点私有目录；无 bash/PTY/后台任务、无外部 MCP、无桌面浏览器/可执行 Apps，沙箱升级在移动端无效。
+- 节点启动串行化，返回给 Kotlin 的 `Ready` 仅包含 `hostEpoch, protocolVersion, harnessId, origin, trustedCertPem, businessToken`；随机管理凭据只存在于内存的私有 JNI 配置与本地管理客户端，不进入 `Ready`、聊天、日志或持久化。`stop(hostEpoch)` 幂等，只停止匹配实例；旧回调按 `hostEpoch` 丢弃；启动中被停止会释放已创建资源。
+- 本机认证强制 Bearer（不启用 `Open` 匿名 LAN 分支）；业务 Key 不能访问 `/api/node/*`，管理凭据不能访问聊天数据；Android 上业务 `POST /api/keys` 被禁用，外部 Key 只能经本机管理入口创建。`/api/node/*` 在 LAN 与中继路由上被排除。
+- 连接通过 `ConnectionController.connectEmbedded()`：校验 JNI Ready 的本地 origin、协议版本与 `harness_id`，并以 `source = "embedded"` 经 `NodeSessionManager.switchToIfCurrent` 提交；切换远程节点后本机节点继续运行，停止本机只断开 `embedded` 会话，不影响当前远程会话。未授予无障碍权限也可完整聊天、接收 SSE 与读取历史；本机/局域网/中继三条通道互相独立。
+- 管理页（连接面板 → 本机节点 → 管理）：节点状态、外部访问 Key（列表只展示元数据，新建外部 Key 一次性展示，可撤销；不展示默认业务 Key、管理凭据、设备凭据）、局域网开关与地址/端口/证书 SHA-256 指纹、Server 中继（先明确点击「绑定到当前账号」，复用现有同源 Server 会话与本机 `/api/node/login-server`，不保存账号 token 到第二套存储；中继使用 `RelayManager` 私有回环监听与现有策略）、「手机控制」入口。
+
+### 局域网 HTTPS 与发现
+
+- 默认关闭；开启时仅绑定 `ConnectivityManager` 提供的 Wi-Fi/以太网 IPv4 地址（不绑定 `0.0.0.0`/公网接口），网络变化时撤销旧监听、重新签发含新地址 SAN 的 `lan-tls` 证书并更新监听；本机监听使用独立 `local-tls` 证书，LAN 证书轮换不影响本机 SSE。网络丢失时关闭旧监听并提示原因，可手填 HTTPS 地址。
+- `NsdManager` 发布唯一 `_xgrass-harness._tcp.` 服务（TXT `id/name/ver`），Rust 在嵌入模式不再重复发布；发现失败显示原因并允许手填地址；发现列表过滤本机自身节点。首次连接仍需逐 origin 确认证书信任并输入外部 Key；证书变化后必须重新信任。
+
+### 手机控制（仅手机持有人可授权）
+
+- 入口：本机节点管理 →「手机控制」（与「设置 → 桌面 → 桌面控制」的远程 `DesktopPage` 明确区分；远程设置、`cuaEnabled`、`cuaAutoApprove`、`cuaAlwaysAllowApps` 都不能生成或扩大手机授权）。系统无障碍设置必须由用户手动开启；返回应用后重新检查真实绑定状态。
+- 授权：选择可见可启动应用（首次为空，禁止 Xgrass 自身与系统设置/安装/授权界面）、时长 5/10/30 分钟（默认 10）、是否允许窗口截图（默认关，仅 Android 14+），并显示模型/远程客户端可见的数据说明。通知权限不可用或通知被关闭时不进入控制状态。授权不写数据库、`SavedStateHandle`、偏好或云同步；使用 `SystemClock.elapsedRealtime()` 单调截止时间。手动停止、超时、锁屏、无障碍解绑、节点停止、进程重建或远端 `/api/cua/revoke` 立即失效并清空快照/请求/任务租约；不恢复、不可被旧任务借用。通知「停止控制」与界面停止按钮作用一致。
+- 无障碍执行器（`XgrassAccessibilityService`）只在有效授权后读取获准应用的窗口，无授权时不读取/缓存树；`list_apps` 只返回授权启动目标；`launch_app` 只用标准启动入口；`get_window_state` 输出受限的 `package/windowId/snapshotId/elements/truncated`，最多 250 个元素、12 层、截断文本与字节预算，密码控件不返回文本与动作；`click`/`type_text`/`scroll`/`swipe`/`back` 仅操作令牌绑定当前授权/任务/窗口/快照的元素，窗口变化、滚动、旋转、写操作后快照作废；密码框、Xgrass 自身、系统弹窗、未授权应用与过期令牌均拒绝。不读写剪贴板，不提供脚本、任意 Intent/URI/组件、原始坐标、剪贴板或未校验批处理。
+- 窗口截图：仅用户开启、模型支持、任务显式 `include_screenshot` 且 API 34+ 时使用 `takeScreenshotOfWindow`；限制尺寸与字节、及时关闭 HardwareBuffer、不落盘、不写日志、不回退全屏；密码/敏感窗口或失败只返回安全控件信息或明确状态。二进制图像经独立 JNI 参数返回，不作为调试文本保存。
+- Rust 侧通过 `MobileControlBackend` 注入真实 JNI 工具（保留 `mcp__cua-driver__` 前缀与 `cua` 能力/worker 类权限，主协调器不获得动作工具），固定工具 schema，可信运行时填入 `hostEpoch/grantEpoch/taskId/requestId`。`CuaConsentGate` 在桌面免审/永久许可/自动批准之前校验手机授权与单任务租约；执行端 Kotlin 再次校验。结构化错误码：`CONTROL_NOT_GRANTED/CONTROL_EXPIRED/ACCESSIBILITY_UNAVAILABLE/APP_NOT_ALLOWED/WINDOW_CHANGED/STALE_ELEMENT/SENSITIVE_UI/USER_ACTION_REQUIRED/CONTROL_BUSY/ACTION_TIMEOUT/CANCELLED`；写操作超时先报告结果未知，不盲目重试；取消/超时/迟到结果只结算一次。任务结束只释放该任务租约与快照，不结束手机限时授权。
+- 已知边界：不保证所有 OEM/自绘 App 可操作；上架前需另行核实无障碍与前台服务政策，不声称符合商店要求；不提供录屏、全屏远控、自动解锁、绕过系统授权或静默保活。
 
 ## 连接
 
@@ -150,7 +178,8 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 
 ## 测试与已知限制
 
-- 单元测试（JVM，无需设备/Google 配置）：`SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`，以及本轮新增的 `ThemePaletteTest`（Orca 明暗语义色、反相主按钮和旧色板兼容）、`TurnActionsTest`（相邻轮、流式隐藏、历史回放、同轮多段、纯卡片/工具/错误、中止、任务报告/提醒/压缩不抢占、分页半轮、真实脚注）、`UiMetricsTest`（输入按钮状态、动态行数、阅读列、抽屉宽度、时间线间距分类、公共尺寸）；`MarkdownPreviewPluginTest` 补主题重绘状态保留与长围栏用例（202 个，0 失败）。
-- `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` 全部通过（lint `0 errors, 66 warnings, 8 hints`；Debug APK `android/app/build/outputs/apk/debug/app-debug.apk`）。
-- 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置环境时仅在交接报告中标注未验证，不视为通过。
+- Rust 侧（桌面可运行）：`cargo test --locked -p xgrass-android --lib` 覆盖内嵌真实 host 启停/身份复用、严格 Bearer、最后普通 Key 撤销后仍需鉴权、本机/LAN 独立证书、LAN 排除管理路由与 `/api/keys`、网络丢失撤销旧监听；`cargo test --locked -p xgrass-core --lib cua` 覆盖手机控制投影/预加载、授权门禁、旧任务不可借用新授权、JNI 异步请求注入可信标识、截图图像返回、错误映射、写超时结果未知与取消；`cargo test --locked -p xgrass-core --lib pipeline` 覆盖管线；`cargo test --locked -p xgrass-host --lib` 等覆盖桌面 Host 回归。
+- 跨语言契约：`contracts/android-bridge/v1/{success,expired,window_changed,task_cancelled}.json` 同时由 Rust `mobile_control` 与 Kotlin `ControlExecutorTest` 反序列化；公开协议仍在 `contracts/v1`，桥标识、包白名单、密钥不进入公开 SSE。
+- 单元测试（JVM，无需设备/Google 配置）：既有 `SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`、`ThemePaletteTest`、`TurnActionsTest`、`UiMetricsTest`、`MarkdownPreviewPluginTest` 等，以及本轮新增的 `ControlSessionTest`（无障碍/空选择/通知不可用门槛、单调时钟过期、撤销与新授权 epoch、进程重建不恢复）与 `ControlExecutorTest`（拒绝时零读取零动作、停止后无后续动作、未选第三 App、密码框过滤与禁止操作、截图开关/API/敏感窗口、窗口变化与快照失效、任务租约互斥、读取中过期、写超时结果未知、后台启动需人工、旧任务不能借用新授权、契约 fixture）。
+- 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；Android 无障碍跨应用任务、窗口截图、通知与锁屏失效、前后台切换与 Wi-Fi 换网需要 API 34+ 真机人工授权验收；低于 API 34 验证无截图路径，API 26 验证最低版本启动和降级；模拟器不能证明同网段 mDNS。应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置模型/Server/真机时仅在交付报告标注未验证，不视为通过。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

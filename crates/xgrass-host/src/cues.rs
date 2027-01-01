@@ -81,7 +81,11 @@ pub struct CueTrack {
 }
 
 pub fn sidecar_exts(audio: bool) -> &'static [&'static str] {
-    if audio { SIDECAR_AUDIO } else { SIDECAR_VIDEO }
+    if audio {
+        SIDECAR_AUDIO
+    } else {
+        SIDECAR_VIDEO
+    }
 }
 
 pub fn parse_track_id(id: &str) -> Result<(&str, &str), CueError> {
@@ -255,7 +259,11 @@ fn apply_no_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
-async fn run_ffmpeg(ffmpeg: &Path, args: &[&str], limit: Duration) -> Result<(Vec<u8>, String), CueError> {
+async fn run_ffmpeg(
+    ffmpeg: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<(Vec<u8>, String), CueError> {
     let mut cmd = Command::new(ffmpeg);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
@@ -285,9 +293,7 @@ pub async fn list_embedded_tracks(data_dir: &Path, media: &Path) -> Vec<CueTrack
     let mut tracks = Vec::new();
     if let Some((_, stderr)) = probe {
         for (index, lang, codec) in parse_subtitle_streams(&stderr) {
-            let label = lang
-                .clone()
-                .unwrap_or_else(|| codec.to_ascii_uppercase());
+            let label = lang.clone().unwrap_or_else(|| codec.to_ascii_uppercase());
             tracks.push(CueTrack {
                 id: format!("embedded:{index}"),
                 kind: "embedded",
@@ -449,7 +455,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let media = dir.path().join("clip.mp4");
         std::fs::write(&media, b"not-a-real-mp4").unwrap();
-        std::fs::write(dir.path().join("clip.xml"), "<i><d p=\"1,1,25,16777215,0,0,0,0\">hi</d></i>").unwrap();
+        std::fs::write(
+            dir.path().join("clip.xml"),
+            "<i><d p=\"1,1,25,16777215,0,0,0,0\">hi</d></i>",
+        )
+        .unwrap();
         std::fs::write(dir.path().join("clip.json"), "[[1,0,16777215,\"\",\"hi\"]]").unwrap();
         let listed = list_danmaku_tracks(&media);
         assert_eq!(listed.len(), 2);
@@ -468,7 +478,11 @@ mod tests {
         let media = dir.path().join("clip.mp4");
         std::fs::write(&media, b"not-a-real-mp4").unwrap();
         std::fs::write(dir.path().join("clip.vtt"), "WEBVTT\n").unwrap();
-        std::fs::write(dir.path().join("clip.srt"), "1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        std::fs::write(
+            dir.path().join("clip.srt"),
+            "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+        )
+        .unwrap();
         std::fs::write(dir.path().join("clip.lrc"), "[00:00.00]nope").unwrap();
         std::fs::write(dir.path().join("clip.txt"), "ignore").unwrap();
         let listed = list_sidecar_tracks(&media, false);
@@ -510,7 +524,8 @@ mod tests {
         let cue = dir.path().join("song.lrc");
         std::fs::write(&media, b"xx").unwrap();
         let mut file = std::fs::File::create(&cue).unwrap();
-        file.write_all(&vec![b'a'; (MAX_CUE_BYTES as usize) + 8]).unwrap();
+        file.write_all(&vec![b'a'; (MAX_CUE_BYTES as usize) + 8])
+            .unwrap();
         drop(file);
         let err = read_sidecar_file(&cue).unwrap_err();
         assert_eq!(err, CueError::TooLarge);

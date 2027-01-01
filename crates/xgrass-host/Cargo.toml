@@ -43,6 +43,7 @@ url.workspace = true
 cookie.workspace = true
 subtle.workspace = true
 if-addrs = "0.13"
+rcgen = { version = "0.13", features = ["x509-parser"] }
 
 [features]
 default = []
@@ -58,4 +59,3 @@ tar = "0.4"
 flate2 = "1"
 xgrass-server.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql", "tls-rustls"] }
-rcgen = "0.13"

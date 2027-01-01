@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -16,6 +18,70 @@ fun gradleString(value: String): String {
 val productionServerUrl = envOr("XGRASS_SERVER_URL", "https://chat-server.example.com")
 val relayWebOrigin = envOr("XGRASS_RELAY_WEB_ORIGIN", "https://chat.example.com")
 val relayNodeHost = envOr("XGRASS_NODE_DOMAIN_SUFFIX", "chat-nodes.example.com")
+val xgrassNoNative = (project.findProperty("xgrassNoNative")?.toString() ?: "false").toBoolean()
+val xgrassNdkVersion = "28.2.13676358"
+
+fun findAndroidSdkDir(): File? {
+    System.getenv("ANDROID_HOME")?.trim()?.takeIf { it.isNotEmpty() }?.let { return File(it) }
+    System.getenv("ANDROID_SDK_ROOT")?.trim()?.takeIf { it.isNotEmpty() }?.let { return File(it) }
+    val props = rootProject.file("local.properties")
+    if (props.isFile) {
+        val p = Properties()
+        props.inputStream().use { p.load(it) }
+        p.getProperty("sdk.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { return File(it) }
+    }
+    val userHome = System.getProperty("user.home")
+    val local = File(userHome, "AppData/Local/Android/Sdk")
+    if (local.isDirectory) return local
+    return null
+}
+
+// Rust embedded node (libxgrass_android.so) for the two delivered ABIs.
+// Builds into build/generated (never source dirs, never a separate Cargo target dir).
+fun registerCargoNdkTask(variant: String, release: Boolean) = tasks.register<Exec>("cargoBuild${variant.replaceFirstChar { it.uppercase() }}Native") {
+    val repoRootDir = rootProject.projectDir.parentFile
+    val outDir = layout.buildDirectory.dir("generated/xgrassJniLibs/$variant/jniLibs")
+    val sdkDir = findAndroidSdkDir()
+    val ndkDir = sdkDir?.let { File(it, "ndk/$xgrassNdkVersion") }
+    workingDir(repoRootDir)
+    onlyIf { !xgrassNoNative }
+    outputs.dir(outDir)
+    inputs.files(
+        repoRootDir.resolve("Cargo.toml"),
+        repoRootDir.resolve("Cargo.lock"),
+    )
+    inputs.files(
+        fileTree(repoRootDir.resolve("crates")) {
+            include("**/*.rs", "**/Cargo.toml")
+            exclude("**/target/**")
+        },
+    )
+    inputs.property("release", release)
+    inputs.property("abis", "arm64-v8a,x86_64")
+    if (ndkDir != null) environment("ANDROID_NDK_HOME", ndkDir.absolutePath)
+    val cargoExe = System.getenv("CARGO")?.takeIf { it.isNotBlank() } ?: "cargo"
+    val args = mutableListOf(
+        cargoExe, "ndk",
+        "-t", "arm64-v8a",
+        "-t", "x86_64",
+        "-p", "26",
+        "-o", outDir.get().asFile.absolutePath,
+        "build",
+    )
+    if (release) args += "--release"
+    args += listOf("--locked", "-p", "xgrass-android", "--lib")
+    commandLine(args)
+    doFirst {
+        if (ndkDir == null || !ndkDir.isDirectory) {
+            throw GradleException("Android NDK $xgrassNdkVersion not found (SDK: ${sdkDir?.absolutePath ?: "unset"}); set ANDROID_HOME and install NDK $xgrassNdkVersion.")
+        }
+        outDir.get().asFile.deleteRecursively()
+        outDir.get().asFile.mkdirs()
+    }
+}
+
+val debugNativeTask = registerCargoNdkTask("debug", release = false)
+val releaseNativeTask = registerCargoNdkTask("release", release = true)
 
 android {
     namespace = "com.xgrass.chat"
@@ -80,8 +146,15 @@ android {
     }
 
     sourceSets {
+        getByName("debug") {
+            jniLibs.srcDir(layout.buildDirectory.get().asFile.resolve("generated/xgrassJniLibs/debug/jniLibs"))
+        }
+        getByName("release") {
+            jniLibs.srcDir(layout.buildDirectory.get().asFile.resolve("generated/xgrassJniLibs/release/jniLibs"))
+        }
         getByName("test") {
             resources.srcDir(rootProject.file("../contracts/v1"))
+            resources.srcDir(rootProject.file("../contracts/android-bridge/v1"))
         }
     }
 
@@ -110,6 +183,13 @@ android {
         abortOnError = true
         checkReleaseBuilds = false
     }
+}
+
+afterEvaluate {
+    tasks.matching { it.name == "mergeDebugJniLibFolders" || it.name == "mergeDebugNativeLibs" || it.name == "stripDebugDebugSymbols" }
+        .configureEach { dependsOn(debugNativeTask) }
+    tasks.matching { it.name == "mergeReleaseJniLibFolders" || it.name == "mergeReleaseNativeLibs" || it.name == "stripReleaseDebugSymbols" }
+        .configureEach { dependsOn(releaseNativeTask) }
 }
 
 kotlin {

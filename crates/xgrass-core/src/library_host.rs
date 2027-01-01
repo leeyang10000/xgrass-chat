@@ -143,9 +143,8 @@ impl LibraryHost {
                     let (_relative, absolute, _info) = store
                         .resolve_artifact(&workdir, &id)
                         .map_err(artifact_to_app)?;
-                    crate::chat::reveal_in_file_manager(&absolute).map_err(|error| {
-                        AppError::new(xgrass_app::codes::SERVICE_FAILED, error)
-                    })?;
+                    crate::chat::reveal_in_file_manager(&absolute)
+                        .map_err(|error| AppError::new(xgrass_app::codes::SERVICE_FAILED, error))?;
                     Ok(json!({ "ok": true }))
                 })
                 .await

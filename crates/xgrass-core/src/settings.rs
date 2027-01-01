@@ -1228,6 +1228,7 @@ mod tests {
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
+            embedded_root: None,
         }
     }
 

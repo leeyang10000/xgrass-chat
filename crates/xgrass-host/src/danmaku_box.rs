@@ -56,10 +56,10 @@ const DOWNLOAD_URLS: &[&str] = &[
 ];
 
 const STRIP_TAGS: &[&str] = &[
-    "1080p", "720p", "480p", "2160p", "4k", "uhd", "hdr", "hdr10", "web-dl", "webrip",
-    "bluray", "blu-ray", "bdrip", "dvdrip", "x264", "x265", "h264", "h265", "hevc", "avc",
-    "aac", "flac", "dts", "truehd", "10bit", "8bit", "chs", "cht", "sc", "tc", "gb", "big5",
-    "mp4", "mkv", "ass", "srt", "web", "dl", "rip",
+    "1080p", "720p", "480p", "2160p", "4k", "uhd", "hdr", "hdr10", "web-dl", "webrip", "bluray",
+    "blu-ray", "bdrip", "dvdrip", "x264", "x265", "h264", "h265", "hevc", "avc", "aac", "flac",
+    "dts", "truehd", "10bit", "8bit", "chs", "cht", "sc", "tc", "gb", "big5", "mp4", "mkv", "ass",
+    "srt", "web", "dl", "rip",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +268,9 @@ fn episode_token(text: &str) -> Option<String> {
     }
     lower
         .split_whitespace()
-        .find(|token| token.chars().all(|c| c.is_ascii_digit()) && token.len() <= 3 && *token != "0")
+        .find(|token| {
+            token.chars().all(|c| c.is_ascii_digit()) && token.len() <= 3 && *token != "0"
+        })
         .map(|token| token.trim_start_matches('0').to_string())
 }
 
@@ -283,7 +285,8 @@ fn regex_ep(text: &str, prefix: &str, suffix: &str) -> Option<String> {
             if !digits.is_empty() {
                 if suffix.is_empty()
                     || rest[digits.len()..].starts_with(suffix)
-                    || rest[digits.len()..].starts_with(|c: char| c.is_whitespace() || !c.is_ascii_alphabetic())
+                    || rest[digits.len()..]
+                        .starts_with(|c: char| c.is_whitespace() || !c.is_ascii_alphabetic())
                 {
                     return Some(digits.trim_start_matches('0').to_string());
                 }
@@ -341,7 +344,11 @@ pub fn score_match(query: &str, name: &str) -> u32 {
     if !q_tokens.is_empty() {
         let hits = q_tokens
             .iter()
-            .filter(|token| n_tokens.iter().any(|other| other.contains(token.as_str()) || token.contains(other.as_str())))
+            .filter(|token| {
+                n_tokens
+                    .iter()
+                    .any(|other| other.contains(token.as_str()) || token.contains(other.as_str()))
+            })
             .count();
         score += ((hits as f32 / q_tokens.len() as f32) * 500.0) as u32;
         if hits == q_tokens.len() {
@@ -395,7 +402,11 @@ fn rank_hits(query: &str, entries: &[IndexEntry]) -> Vec<DanmakuHit> {
             }
         })
         .collect();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.len().cmp(&b.name.len())));
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+    });
     hits.truncate(MAX_RESULTS);
     hits
 }
@@ -427,7 +438,10 @@ fn decrypt_aes256_ecb(key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, Danm
     if pad == 0 || pad > 16 || buf.len() < pad {
         return Err(DanmakuBoxError::Decrypt);
     }
-    if !buf[buf.len() - pad..].iter().all(|byte| *byte as usize == pad) {
+    if !buf[buf.len() - pad..]
+        .iter()
+        .all(|byte| *byte as usize == pad)
+    {
         return Err(DanmakuBoxError::Decrypt);
     }
     buf.truncate(buf.len() - pad);
@@ -549,7 +563,10 @@ async fn load_index() -> Result<Vec<IndexEntry>, DanmakuBoxError> {
         }
     }
     let listing = fetch_first_ok(
-        INDEX_URLS.iter().map(|base| format!("{base}index")).collect::<Vec<_>>(),
+        INDEX_URLS
+            .iter()
+            .map(|base| format!("{base}index"))
+            .collect::<Vec<_>>(),
         8 * 1024,
     )
     .await?;
@@ -684,7 +701,11 @@ fn write_sidecar(media: &Path, xml: &[u8]) -> Result<(), DanmakuBoxError> {
     Ok(())
 }
 
-pub async fn sync_sidecar(media: &Path, repo: &str, file: &str) -> Result<cues::CueTrack, DanmakuBoxError> {
+pub async fn sync_sidecar(
+    media: &Path,
+    repo: &str,
+    file: &str,
+) -> Result<cues::CueTrack, DanmakuBoxError> {
     if !is_video_source(media) {
         return Err(DanmakuBoxError::NotVideo);
     }
@@ -776,7 +797,10 @@ mod tests {
     #[test]
     fn pick_xml_prefers_matching_name() {
         let files = vec![
-            ("other.xml".into(), b"<i><d p=\"1,1,25,16777215,0,0,0,0\">x</d></i>".to_vec()),
+            (
+                "other.xml".into(),
+                b"<i><d p=\"1,1,25,16777215,0,0,0,0\">x</d></i>".to_vec(),
+            ),
             (
                 "进击的巨人 第01话.xml".into(),
                 b"<i><d p=\"1,1,25,16777215,0,0,0,0\">hi</d></i>".to_vec(),

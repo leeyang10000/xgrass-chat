@@ -189,9 +189,7 @@ impl Db {
                 "collapseTiming" => settings.collapse_timing = Some(value),
                 "foldedReplies" => settings.folded_replies = Some(value),
                 "codeBlockCollapsed" => settings.code_block_collapsed = Some(value != "0"),
-                "allowUnlimitedThinking" => {
-                    settings.allow_unlimited_thinking = Some(value != "0")
-                }
+                "allowUnlimitedThinking" => settings.allow_unlimited_thinking = Some(value != "0"),
                 "previewMode" => settings.preview_mode = Some(value),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),

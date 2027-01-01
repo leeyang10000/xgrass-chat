@@ -354,6 +354,30 @@ class HarnessApi(
         requestJson("DELETE", "/api/node/keys/${encodePathComponent(id)}")
     }
 
+    suspend fun fetchNodeStatus(): JsonObject =
+        requestJson("GET", "/api/node/status") ?: JsonObject()
+
+    suspend fun fetchNodeLanStatus(): JsonObject =
+        requestJson("GET", "/api/node/lan") ?: JsonObject()
+
+    suspend fun setNodeLanEnabled(enabled: Boolean): JsonObject =
+        requestJson("PUT", "/api/node/lan", Json.obj("enabled" to enabled)) ?: JsonObject()
+
+    suspend fun fetchNodeRelayStatus(): JsonObject =
+        requestJson("GET", "/api/node/relay") ?: JsonObject()
+
+    suspend fun setNodeRelayEnabled(enabled: Boolean): JsonObject =
+        requestJson("PUT", "/api/node/relay", Json.obj("enabled" to enabled)) ?: JsonObject()
+
+    suspend fun loginServerForNode(serverUrl: String, sessionToken: String, name: String?): JsonObject {
+        val body = Json.obj(
+            "server_url" to serverUrl,
+            "session_token" to sessionToken,
+        )
+        if (!name.isNullOrBlank()) body.addProperty("name", name)
+        return requestJson("POST", "/api/node/login-server", body) ?: JsonObject()
+    }
+
     /**
      * POST `/apps/__launch/exchange` with the dedicated credential-free client.
      * The caller supplies the JSON ticket + parent origin; `httpOrigin` is only
@@ -639,7 +663,7 @@ class HarnessApi(
                     out.write(buffer, 0, read)
                 }
             }
-            out.toString(Charsets.UTF_8)
+            String(out.toByteArray(), Charsets.UTF_8)
         }
     }
 

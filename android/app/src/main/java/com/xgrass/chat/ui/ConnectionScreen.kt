@@ -194,10 +194,15 @@ fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
     val reauth by connections.lanReauth.collectAsState()
     val certificate by connections.certificatePrompt.collectAsState()
     var route by rememberSaveable { mutableStateOf("home") }
+    var manageLocalNode by rememberSaveable { mutableStateOf(false) }
     val close: (() -> Unit)? = if (session != null && onClose != null) ({
         connections.cancelPendingSelection()
         onClose()
     }) else null
+    if (manageLocalNode) {
+        NodeHostManagementScreen(container, onBack = { manageLocalNode = false })
+        return
+    }
     val other: () -> Unit = {
         connections.cancelPendingSelection()
         route = "other"
@@ -239,8 +244,8 @@ fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
         account.hasSession -> AccountDevicesView(container, session != null, close, other, onAuth = {
             connections.cancelPendingSelection()
             route = "auth"
-        })
-        else -> LoginView(container, session != null, other, close)
+        }, onManageLocal = { manageLocalNode = true })
+        else -> LoginView(container, session != null, other, close, onManageLocal = { manageLocalNode = true })
     }
     certificate?.let { prompt ->
         CertificateDialog(prompt.origin, prompt.pem, onDecision = { prompt.decision.complete(it) })
@@ -304,6 +309,7 @@ private fun LoginView(
     embedded: Boolean,
     onOther: () -> Unit,
     onClose: (() -> Unit)? = null,
+    onManageLocal: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
@@ -422,7 +428,9 @@ private fun LoginView(
             }
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge, modifier = Modifier.testTag("login-brand-title"))
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(14.dp))
+            LocalNodeSection(container, onManage = onManageLocal)
+            Spacer(Modifier.height(8.dp))
             if (account.restoring || connection.connectingLabel != null) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 14.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically) {
@@ -629,6 +637,7 @@ private fun AccountDevicesView(
     onClose: (() -> Unit)?,
     onOther: () -> Unit,
     onAuth: () -> Unit,
+    onManageLocal: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val context = LocalContext.current
@@ -709,12 +718,14 @@ private fun AccountDevicesView(
                     )
                 }
             }
+            LocalNodeSection(container, onManage = onManageLocal)
             if (embedded && session != null) {
                 Text(
                     "当前设备：${session?.label}" + when (session?.source) {
                         "relay" -> " · 中继"
                         "lan", "account-lan" -> " · 局域网"
                         "manual", "account-manual" -> " · 手填"
+                        "embedded" -> " · 本机"
                         else -> ""
                     },
                     color = c.muted, fontSize = 12.sp,

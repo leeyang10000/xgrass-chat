@@ -364,7 +364,10 @@ mod tests {
             )
             .unwrap();
         assert!(!active.paused);
-        assert_eq!(active.next_at, Some(at(2026, 1, 1, 9, 0, 0).timestamp_millis()));
+        assert_eq!(
+            active.next_at,
+            Some(at(2026, 1, 1, 9, 0, 0).timestamp_millis())
+        );
         assert_eq!(store.due_before(at(2026, 1, 1, 9, 0, 0)).len(), 1);
 
         let paused = store.pause(&active.id).unwrap();
@@ -462,7 +465,11 @@ mod tests {
         let base = at(2025, 12, 1, 0, 0, 0).timestamp_millis();
         for i in 0..55 {
             store
-                .append_delivery(&record.id, base + i * 1000, if i == 54 { "run_now" } else { "scheduled" })
+                .append_delivery(
+                    &record.id,
+                    base + i * 1000,
+                    if i == 54 { "run_now" } else { "scheduled" },
+                )
                 .unwrap();
         }
         let deliveries = store.list_deliveries(&record.id, 100).unwrap();
@@ -472,17 +479,20 @@ mod tests {
         // A newer append older than 30 days relative to ... first drop rows
         // older than 30 days before the new occurrence.
         let later = base + 40 * 86_400_000;
-        store.append_delivery(&record.id, later, "scheduled").unwrap();
+        store
+            .append_delivery(&record.id, later, "scheduled")
+            .unwrap();
         let deliveries = store.list_deliveries(&record.id, 100).unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].occurred_at, later);
-        assert!(store
-            .list_deliveries(&record.id, 0)
-            .unwrap()
-            .is_empty());
+        assert!(store.list_deliveries(&record.id, 0).unwrap().is_empty());
         // Deleting the schedule removes its delivery rows.
         store.delete(&record.id).unwrap();
-        assert!(store.db.load_schedule_deliveries(&record.id, 100).unwrap().is_empty());
+        assert!(store
+            .db
+            .load_schedule_deliveries(&record.id, 100)
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

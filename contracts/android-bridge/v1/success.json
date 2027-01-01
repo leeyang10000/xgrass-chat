@@ -1,0 +1,34 @@
+{
+  "request": {
+    "version": 1,
+    "hostEpoch": "host-1",
+    "grantEpoch": 7,
+    "taskId": 42,
+    "requestId": "req-success-1",
+    "op": "get_window_state",
+    "args": { "include_screenshot": false },
+    "timeoutMs": 5000
+  },
+  "result": {
+    "version": 1,
+    "requestId": "req-success-1",
+    "ok": true,
+    "code": null,
+    "message": null,
+    "data": {
+      "package": "com.example.notes",
+      "windowId": 11,
+      "snapshotId": "s1",
+      "truncated": false,
+      "elements": [
+        {
+          "elementToken": "s1:1",
+          "role": "EditText",
+          "text": "Draft",
+          "actions": ["click", "setText"],
+          "bounds": [16, 120, 720, 176]
+        }
+      ]
+    }
+  }
+}

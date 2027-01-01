@@ -2667,7 +2667,10 @@ mod tests {
     #[test]
     fn app_request_headers_forward_schedule_access_only_for_capability_routes() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-schedule-access", HeaderValue::from_static("schedule-token"));
+        headers.insert(
+            "x-schedule-access",
+            HeaderValue::from_static("schedule-token"),
+        );
         headers.insert("x-tasks-access", HeaderValue::from_static("tasks-token"));
         for (method, target) in [
             ("GET", "/apps/release/schedule/schedule"),
@@ -2687,7 +2690,9 @@ mod tests {
             ("GET", "/apps/release/tasks/tasks/board"),
         ] {
             let forwarded = collect_app_request_headers(&headers, method, target);
-            assert!(!forwarded.iter().any(|(name, _)| name == "x-schedule-access"));
+            assert!(!forwarded
+                .iter()
+                .any(|(name, _)| name == "x-schedule-access"));
         }
     }
 }

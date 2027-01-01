@@ -58,6 +58,7 @@ fn config_for(root: &std::path::Path) -> Config {
         context_size_k: 262,
         http_proxy: None,
         retry_mode: None,
+        embedded_root: None,
     }
 }
 
@@ -258,7 +259,9 @@ async fn local_models_e2e_inner() {
     assert!(generation1 > 0);
     assert_eq!(state["models"], json!([]));
     assert_eq!(state["runtimes"], json!([]));
-    assert!(!state.to_string().contains(&root.to_string_lossy().to_string()));
+    assert!(!state
+        .to_string()
+        .contains(&root.to_string_lossy().to_string()));
 
     // Read-only action via UI proxy.
     let (status, list) = rpc_action(&http, &base, "model_list", json!({})).await;
@@ -277,7 +280,11 @@ async fn local_models_e2e_inner() {
         format!("{base}/service/release/local-models/main/mcp"),
     ] {
         let response = http.get(&blocked).send().await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{blocked}");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "{blocked}"
+        );
     }
 
     // Real approval flow. Delete waits > 10 seconds to prove the generic
@@ -293,7 +300,10 @@ async fn local_models_e2e_inner() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::OK, "{accepted}");
-    assert!(accepted["pending_approval"].as_bool().unwrap(), "{accepted}");
+    assert!(
+        accepted["pending_approval"].as_bool().unwrap(),
+        "{accepted}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "business API must return immediately while approval is pending"
@@ -303,13 +313,25 @@ async fn local_models_e2e_inner() {
     assert!(tool_name.contains("model_delete"), "{tool_name}");
     assert!(!rememberable);
     assert!(justification.contains("E2E Model") || justification.contains("delete"));
-    assert!(apps_root.join("local-models/data/models").join(model1).is_dir());
+    assert!(apps_root
+        .join("local-models/data/models")
+        .join(model1)
+        .is_dir());
     // Deliberately wait longer than the default 10 s gateway Host API timeout.
     tokio::time::sleep(Duration::from_secs(11)).await;
     service.answer_approval(&ask_id, true, false).unwrap();
-    let completed = wait_for_operation(&http, &base, &operation_id, &["completed", "failed", "denied"]).await;
+    let completed = wait_for_operation(
+        &http,
+        &base,
+        &operation_id,
+        &["completed", "failed", "denied"],
+    )
+    .await;
     assert_eq!(completed["status"], "completed", "{completed}");
-    assert!(!apps_root.join("local-models/data/models").join(model1).is_dir());
+    assert!(!apps_root
+        .join("local-models/data/models")
+        .join(model1)
+        .is_dir());
 
     // Denied approval has zero side effects and stable error.
     let model2 = "e2e-model-2222222222";
@@ -325,10 +347,14 @@ async fn local_models_e2e_inner() {
     let deny_op = accepted["operation_id"].as_str().unwrap().to_string();
     let (ask_id, _, _, _) = next_approval(&mut events).await;
     service.answer_approval(&ask_id, false, false).unwrap();
-    let denied = wait_for_operation(&http, &base, &deny_op, &["denied", "failed", "completed"]).await;
+    let denied =
+        wait_for_operation(&http, &base, &deny_op, &["denied", "failed", "completed"]).await;
     assert_eq!(denied["status"], "denied", "{denied}");
     assert_eq!(denied["error"]["code"], "APPROVAL_DENIED");
-    assert!(apps_root.join("local-models/data/models").join(model2).is_dir());
+    assert!(apps_root
+        .join("local-models/data/models")
+        .join(model2)
+        .is_dir());
 
     // Same request_id/content while pending shares one card; different
     // content is rejected; repeated completed request is idempotent.
@@ -353,7 +379,9 @@ async fn local_models_e2e_inner() {
     assert_eq!(duplicate["operation_id"], dup_op);
     // No second card within a short window.
     match tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
-        Ok(Ok(ChatEvent::ApprovalAsk { .. })) => panic!("duplicate request opened a second approval card"),
+        Ok(Ok(ChatEvent::ApprovalAsk { .. })) => {
+            panic!("duplicate request opened a second approval card")
+        }
         _ => {}
     }
     let (status, conflict) = rpc_action(
@@ -368,7 +396,10 @@ async fn local_models_e2e_inner() {
     service.answer_approval(&ask_id, true, false).unwrap();
     let done = wait_for_operation(&http, &base, &dup_op, &["completed", "failed", "denied"]).await;
     assert_eq!(done["status"], "completed", "{done}");
-    assert!(!apps_root.join("local-models/data/models").join(model2).is_dir());
+    assert!(!apps_root
+        .join("local-models/data/models")
+        .join(model2)
+        .is_dir());
 
     // UI status action reflects shared state after approvals.
     let (status, state_after) = rpc_action(&http, &base, "state", json!({})).await;
@@ -411,7 +442,13 @@ async fn local_models_e2e_inner() {
     assert!(generation2 > generation1);
     assert_eq!(restarted["models"].as_array().unwrap().len(), 1);
     assert_eq!(restarted["models"][0]["id"], json!(model3));
-    let (status, old_op) = rpc_action(&http, &base, "operation_status", json!({ "operation_id": dup_op })).await;
+    let (status, old_op) = rpc_action(
+        &http,
+        &base,
+        "operation_status",
+        json!({ "operation_id": dup_op }),
+    )
+    .await;
     assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{old_op}");
     assert_eq!(old_op["code"], "NOT_FOUND");
 

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/xgrass-android",
     "crates/xgrass-app",
     "crates/xgrass-core",
     "crates/xgrass-harness",
@@ -19,6 +20,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+xgrass-android = { path = "crates/xgrass-android" }
 xgrass-app = { path = "crates/xgrass-app" }
 xgrass-core = { path = "crates/xgrass-core" }
 xgrass-harness = { path = "crates/xgrass-harness" }

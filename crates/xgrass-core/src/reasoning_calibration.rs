@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 
 use xgrass_harness::reasoning_guard::{
-    CalibrationKey, CalibrationStore, GuardMode, GuardSettings, PolicySnapshot, ReasoningCalibrator,
-    ReasoningSample, CALIBRATION_META_KEY,
+    CalibrationKey, CalibrationStore, GuardMode, GuardSettings, PolicySnapshot,
+    ReasoningCalibrator, ReasoningSample, CALIBRATION_META_KEY,
 };
 
 use crate::db::Db;

@@ -23,6 +23,7 @@ import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -526,6 +527,7 @@ internal fun MediaPreview(
     BackHandler(enabled = isVideo && videoPanel != VideoPanel.None) { closeVideoPanel() }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val rootMaxWidth = maxWidth
         val landscapeLayout = maxWidth > maxHeight
         val portraitDrawer = isVideo && videoPanel == VideoPanel.More && !landscapeLayout
         val rootBg = if (isVideo && lightsOff) Color.Black else c.bg
@@ -877,7 +879,7 @@ internal fun MediaPreview(
                                                 when (kind) {
                                                     PlayerDragKind.Seek -> {
                                                         val span = minOf(max(duration, 15_000L), 180_000L).toFloat()
-                                                        val delta = (travel.x / size.width.coerceAtLeast(1f)) * span
+                                                        val delta = (travel.x / size.width.toFloat().coerceAtLeast(1f)) * span
                                                         val next = (seekAnchor + delta.toLong()).coerceIn(0L, max(0L, duration))
                                                         position = next
                                                         gestureHud = PlayerGestureHud.Seek(next, duration, delta.toLong())
@@ -1138,8 +1140,8 @@ internal fun MediaPreview(
                                     (slideInHorizontally(tween(dur)) { it } + fadeIn(tween(dur))) togetherWith
                                         fadeOut(tween(dur))
                                 } else {
-                                    (slideOutHorizontally(tween(dur)) { it } + fadeOut(tween(dur))) togetherWith
-                                        fadeIn(tween(dur))
+                                    fadeIn(tween(dur)) togetherWith
+                                        (slideOutHorizontally(tween(dur)) { it } + fadeOut(tween(dur)))
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -1150,7 +1152,7 @@ internal fun MediaPreview(
                             } else {
                                 LandscapePanelOverlay(
                                     target = target,
-                                    maxWidth = maxWidth,
+                                    maxWidth = rootMaxWidth,
                                     contentHeight = contentHeight,
                                     safeRight = safeRight,
                                     navBottom = navBottom,
@@ -2729,7 +2731,7 @@ private fun PlayerSeekBar(
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     fun at(x: Float): Long {
-                        val frac = (x / size.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        val frac = (x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
                         return (frac * duration).toLong().coerceIn(0L, duration)
                     }
                     onSeek(at(down.position.x))

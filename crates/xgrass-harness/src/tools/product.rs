@@ -625,7 +625,9 @@ mod tests {
 
         let fetch = WebFetchTool::new(web);
         let description = fetch.schema().description;
-        assert!(description.contains("one merged citation marker after the item's final punctuation"));
+        assert!(
+            description.contains("one merged citation marker after the item's final punctuation")
+        );
         assert!(description.contains("`- **Fact**: ... . [1]`"));
         assert!(!description.contains("end of the paragraph"));
         let outcome = fetch

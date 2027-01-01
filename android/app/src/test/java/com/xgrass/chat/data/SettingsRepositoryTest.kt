@@ -107,7 +107,7 @@ class SettingsRepositoryTest {
         server.enqueue(json("""{"busySend":"now"}"""))
         server.enqueue(json("""{"transcriptView":"verbose"}"""))
         val repo = connect()
-        assertEquals("detailed", repo.presentationPolicy.value.mode)
+        assertEquals("compact", repo.presentationPolicy.value.mode)
         repo.getSettings()
         assertEquals("compact", repo.presentationPolicy.value.mode)
         assertEquals("next-input", repo.presentationPolicy.value.collapseTiming)
@@ -118,7 +118,7 @@ class SettingsRepositoryTest {
         assertEquals("verbose", repo.presentationPolicy.value.mode)
         assertFalse(repo.presentationPolicy.value.foldCompletedTurns)
         repo.onSessionReset()
-        assertEquals("detailed", repo.presentationPolicy.value.mode)
+        assertEquals("compact", repo.presentationPolicy.value.mode)
     }
 
     @Test

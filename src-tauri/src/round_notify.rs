@@ -300,10 +300,7 @@ mod tests {
                 "task_report": { "taskId": 4, "task": "  写夜班安排\n详细列出" }
             }),
         );
-        assert_eq!(
-            notice_body(false, state.take_pending()),
-            "已完成任务 #4"
-        );
+        assert_eq!(notice_body(false, state.take_pending()), "已完成任务 #4");
     }
 
     #[test]

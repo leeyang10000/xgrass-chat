@@ -165,6 +165,13 @@ pub struct HostState {
     pub gateway_http: reqwest::Client,
     /// On-demand ffmpeg HLS packager for video attachment previews.
     pub hls: Arc<crate::hls::HlsPackager>,
+    /// Embedded Android phone node (private root, strict Bearer, mobile caps).
+    pub mobile: bool,
+    pub embedded_root: Option<PathBuf>,
+    /// Android: never allow the no-key `Open` LAN/direct credential.
+    pub require_bearer: bool,
+    /// LAN interface IPv4 addresses supplied by Android ConnectivityManager.
+    pub lan_addresses: Arc<Mutex<Vec<std::net::Ipv4Addr>>>,
 }
 
 impl HostState {
@@ -262,21 +269,26 @@ pub fn allowed_origins_from_env() -> Vec<String> {
 }
 
 /// Capabilities the node declares in `GET /api/meta`.
-pub fn node_capabilities(relay_active: bool, lan_listening: bool) -> serde_json::Value {
+pub fn node_capabilities(
+    relay_active: bool,
+    lan_listening: bool,
+    mobile: bool,
+) -> serde_json::Value {
+    let desktop_only = !mobile;
     serde_json::json!({
-        "apps": true,
-        "apps_remote": true,
+        "apps": desktop_only,
+        "apps_remote": desktop_only,
         "attachments": true,
-        "browser": true,
+        "browser": desktop_only,
         "cua": true,
         "events": true,
         "relay": relay_active,
         "xgrass_relay_v1": true,
         "lan": lan_listening,
-        "mcp": true,
+        "mcp": desktop_only,
         "models": true,
         "node_keys": true,
-        "pty": true,
+        "pty": desktop_only,
         "server_sync": true,
         "skills": true,
         "workspace": true

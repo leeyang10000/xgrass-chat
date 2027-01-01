@@ -1240,7 +1240,9 @@ pub(crate) fn presented_paths_match(a: &str, b: &str) -> bool {
         format!("/{shorter}")
     };
     if windows {
-        longer.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase())
+        longer
+            .to_ascii_lowercase()
+            .ends_with(&suffix.to_ascii_lowercase())
     } else {
         longer.ends_with(&suffix)
     }
@@ -1495,7 +1497,10 @@ pub(crate) fn harvest_citations_for_summary_at(
     events: &[xgrass_harness::session::SessionEvent],
     index: usize,
 ) -> Vec<Value> {
-    let Some(summary) = events.get(index).filter(|event| event.kind == "subagent/summary") else {
+    let Some(summary) = events
+        .get(index)
+        .filter(|event| event.kind == "subagent/summary")
+    else {
         return Vec::new();
     };
     let start = events[..index]
@@ -1607,7 +1612,11 @@ fn transcript_items(
             if let Some(item) = transcript_attempt_item(event, &timings) {
                 items.push(item);
                 let index = items.len() - 1;
-                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64).filter(|turn| *turn > 0)
+                if let Some(turn) = event
+                    .data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .filter(|turn| *turn > 0)
                 {
                     last_assistant_by_turn.insert(turn, index);
                 }
@@ -2948,15 +2957,23 @@ mod tests {
                     }
                 }),
             ),
-            event(3, "assistant/message", json!({
-                "turn": 1,
-                "message": Message::assistant(vec![ContentBlock::text("old answer")], "p", "m"),
-            })),
-            event(4, "subagent/summary", json!({
-                "title": "First",
-                "summary": "First done [1].",
-                "files": [],
-            })),
+            event(
+                3,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "message": Message::assistant(vec![ContentBlock::text("old answer")], "p", "m"),
+                }),
+            ),
+            event(
+                4,
+                "subagent/summary",
+                json!({
+                    "title": "First",
+                    "summary": "First done [1].",
+                    "files": [],
+                }),
+            ),
             event(
                 5,
                 "user/message",
@@ -2973,15 +2990,23 @@ mod tests {
                     }
                 }),
             ),
-            event(7, "assistant/message", json!({
-                "turn": 2,
-                "message": Message::assistant(vec![ContentBlock::text("new answer")], "p", "m"),
-            })),
-            event(8, "subagent/summary", json!({
-                "title": "Second",
-                "summary": "Second done [1].",
-                "files": [],
-            })),
+            event(
+                7,
+                "assistant/message",
+                json!({
+                    "turn": 2,
+                    "message": Message::assistant(vec![ContentBlock::text("new answer")], "p", "m"),
+                }),
+            ),
+            event(
+                8,
+                "subagent/summary",
+                json!({
+                    "title": "Second",
+                    "summary": "Second done [1].",
+                    "files": [],
+                }),
+            ),
         ];
         let first = harvest_citations_for_summary_at(&events, 4);
         assert_eq!(first.len(), 4);
@@ -3045,16 +3070,24 @@ mod tests {
                     }
                 }),
             ),
-            event(2, "assistant/message", json!({
-                "turn": 1,
-                "message": Message::assistant(vec![ContentBlock::text("stored answer")], "p", "m"),
-            })),
-            event(3, "subagent/summary", json!({
-                "title": "Stored",
-                "summary": "Stored done [1].",
-                "files": [],
-                "citations": explicit,
-            })),
+            event(
+                2,
+                "assistant/message",
+                json!({
+                    "turn": 1,
+                    "message": Message::assistant(vec![ContentBlock::text("stored answer")], "p", "m"),
+                }),
+            ),
+            event(
+                3,
+                "subagent/summary",
+                json!({
+                    "title": "Stored",
+                    "summary": "Stored done [1].",
+                    "files": [],
+                    "citations": explicit,
+                }),
+            ),
         ];
         let (messages, summary) = build_task_preview(&events);
         let row = messages
@@ -3063,7 +3096,10 @@ mod tests {
             .iter()
             .find(|item| item["workerSummary"]["title"] == "Stored")
             .expect("stored summary row");
-        assert_eq!(row["workerSummary"]["citations"][0]["url"], "https://explicit.test/1");
+        assert_eq!(
+            row["workerSummary"]["citations"][0]["url"],
+            "https://explicit.test/1"
+        );
         assert_eq!(
             row["workerSummary"]["citations"].as_array().unwrap().len(),
             1
@@ -4061,7 +4097,10 @@ mod tests {
         assert_eq!(messages[1]["error"], "reasoning budget exceeded");
         let turn = build_task_preview_turn(&events, 2).expect("attempt turn");
         assert_eq!(turn["seq"], 2);
-        assert!(turn["thinking"].as_str().unwrap().contains("long private thinking"));
+        assert!(turn["thinking"]
+            .as_str()
+            .unwrap()
+            .contains("long private thinking"));
         let full = build_task_full_for_test(&events);
         assert!(full.iter().any(|message| message["role"] == "assistant"
             && message["seq"] == 2
@@ -4112,7 +4151,10 @@ mod tests {
         ];
         let (outline, _) = build_task_preview(&events);
         let messages = outline.as_array().unwrap();
-        let assistants: Vec<&Value> = messages.iter().filter(|item| item["role"] == "assistant").collect();
+        let assistants: Vec<&Value> = messages
+            .iter()
+            .filter(|item| item["role"] == "assistant")
+            .collect();
         assert_eq!(assistants.len(), 1);
         assert_eq!(assistants[0]["text"], "done");
         assert_eq!(assistants[0]["seq"], 3);

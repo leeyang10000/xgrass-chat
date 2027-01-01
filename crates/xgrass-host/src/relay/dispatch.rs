@@ -872,7 +872,10 @@ mod tests {
     #[test]
     fn loopback_headers_forward_schedule_access_only_for_capability_routes() {
         let pairs = vec![
-            ("x-schedule-access".to_string(), "schedule-token".to_string()),
+            (
+                "x-schedule-access".to_string(),
+                "schedule-token".to_string(),
+            ),
             ("x-tasks-access".to_string(), "tasks-token".to_string()),
         ];
         for (method, target) in [

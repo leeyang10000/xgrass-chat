@@ -104,12 +104,8 @@ impl InterruptKind {
 
     pub fn failure(self) -> LlmFailure {
         let message = match self {
-            Self::Budget => {
-                "reasoning budget exceeded before producing text or a tool call"
-            }
-            Self::Repetition => {
-                "reasoning started repeating before producing text or a tool call"
-            }
+            Self::Budget => "reasoning budget exceeded before producing text or a tool call",
+            Self::Repetition => "reasoning started repeating before producing text or a tool call",
         };
         LlmFailure::new(self.code(), message)
     }
@@ -389,7 +385,10 @@ fn classify_sample(sample: &ReasoningSample, store: &CalibrationStore) -> Sample
         return SampleClass::B;
     }
     if sample.stage == RequestStage::FirstCall || sample.open_sampled {
-        if let Some(follow) = store.follow_up_map(sample.unlimited).get(&sample.bucket_key()) {
+        if let Some(follow) = store
+            .follow_up_map(sample.unlimited)
+            .get(&sample.bucket_key())
+        {
             let mut tokens: Vec<u64> = follow
                 .samples
                 .iter()
@@ -817,7 +816,13 @@ pub fn decide_request(
     let snapshot = calibrator
         .map(|calibrator| calibrator.snapshot(&key))
         .unwrap_or_else(PolicySnapshot::cold_start);
-    let open_sampled = decide_open(stage, snapshot.state_for(stage), recovery, settings, overrides);
+    let open_sampled = decide_open(
+        stage,
+        snapshot.state_for(stage),
+        recovery,
+        settings,
+        overrides,
+    );
     // Unlimited thinking turns the fuse off (`guard = Off`). Do not still
     // arm a token/time deadline that would cancel a long thought.
     let cap_budget = settings.guard == GuardMode::On && !open_sampled;
@@ -946,10 +951,7 @@ mod tests {
             classify_stage(&[human("hi")], false),
             RequestStage::FirstCall
         );
-        assert_eq!(
-            classify_stage(&[human("hi")], true),
-            RequestStage::FollowUp
-        );
+        assert_eq!(classify_stage(&[human("hi")], true), RequestStage::FollowUp);
     }
 
     #[test]
@@ -1223,7 +1225,11 @@ mod tests {
         };
         let messages = vec![
             human("hi"),
-            Message::assistant(vec![ContentBlock::text("ok")], "anthropic", "claude-opus-4-6"),
+            Message::assistant(
+                vec![ContentBlock::text("ok")],
+                "anthropic",
+                "claude-opus-4-6",
+            ),
         ];
         let decision = decide_request(
             &route,
@@ -1325,8 +1331,10 @@ mod tests {
         let follow = store.follow_up.get(&key.as_str()).unwrap();
         assert_ne!(first.state, CalibratorState::Collecting);
         assert_ne!(follow.state, CalibratorState::Collecting);
-        if let (Some(first_budget), Some(follow_budget)) = (first.proposed_budget.or(first.budget), follow.proposed_budget.or(follow.budget))
-        {
+        if let (Some(first_budget), Some(follow_budget)) = (
+            first.proposed_budget.or(first.budget),
+            follow.proposed_budget.or(follow.budget),
+        ) {
             assert!(first_budget > follow_budget);
         }
     }
@@ -1376,8 +1384,14 @@ mod tests {
         assert_eq!(flash_bucket.samples.len(), 30);
         assert_eq!(other_bucket.samples.len(), 30);
         assert_eq!(api_bucket.samples.len(), 10);
-        let flash_line = flash_bucket.proposed_budget.or(flash_bucket.budget).unwrap();
-        let other_line = other_bucket.proposed_budget.or(other_bucket.budget).unwrap();
+        let flash_line = flash_bucket
+            .proposed_budget
+            .or(flash_bucket.budget)
+            .unwrap();
+        let other_line = other_bucket
+            .proposed_budget
+            .or(other_bucket.budget)
+            .unwrap();
         assert!(flash_line < other_line);
         assert_eq!(
             store.snapshot(&flash, GuardMode::On).follow_up_state,
@@ -1424,13 +1438,26 @@ mod tests {
             sample.unlimited = true;
             store.record(sample, GuardMode::On);
         }
-        assert_eq!(store.follow_up.get(&key.as_str()).unwrap().samples.len(), 30);
         assert_eq!(
-            store.unlimited_follow_up.get(&key.as_str()).unwrap().samples.len(),
+            store.follow_up.get(&key.as_str()).unwrap().samples.len(),
             30
         );
         assert_eq!(
-            store.unlimited_first_call.get(&key.as_str()).unwrap().samples.len(),
+            store
+                .unlimited_follow_up
+                .get(&key.as_str())
+                .unwrap()
+                .samples
+                .len(),
+            30
+        );
+        assert_eq!(
+            store
+                .unlimited_first_call
+                .get(&key.as_str())
+                .unwrap()
+                .samples
+                .len(),
             10
         );
         assert!(store
@@ -1500,11 +1527,9 @@ mod tests {
         let mut bucket = BucketState::default();
         let day = 24 * 60 * 60 * 1000;
         for i in 0..25u64 {
-            bucket.samples.push(class_a_sample(
-                RequestStage::FollowUp,
-                1_000,
-                i * day / 2,
-            ));
+            bucket
+                .samples
+                .push(class_a_sample(RequestStage::FollowUp, 1_000, i * day / 2));
         }
         bucket.recompute(RequestStage::FollowUp);
         assert_eq!(bucket.state, CalibratorState::Shadow);
@@ -1514,11 +1539,9 @@ mod tests {
         bucket.recompute(RequestStage::FollowUp);
         assert_eq!(bucket.state, CalibratorState::Active);
         for i in 0..30u64 {
-            bucket.samples.push(class_a_sample(
-                RequestStage::FollowUp,
-                80_000,
-                20 * day + i,
-            ));
+            bucket
+                .samples
+                .push(class_a_sample(RequestStage::FollowUp, 80_000, 20 * day + i));
         }
         bucket.recompute(RequestStage::FollowUp);
         assert_eq!(bucket.state, CalibratorState::RolledBack);

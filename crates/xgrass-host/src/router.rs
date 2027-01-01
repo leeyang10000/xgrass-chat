@@ -41,6 +41,27 @@ enum EventsPending {
     Flush,
 }
 
+/// Outer guard for LAN listeners: node management never exists on LAN, and
+/// Android nodes also refuse business key minting from remote clients.
+async fn external_api_guard(
+    State(state): State<HostState>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    let is_management = path == "/api/node" || path.starts_with("/api/node/");
+    let is_key_mint = path == "/api/keys";
+    if is_management || (state.mobile && is_key_mint) {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "unknown API route");
+    }
+    next.run(request).await
+}
+
+pub fn build_lan_router(state: HostState, ui_dir: Option<std::path::PathBuf>) -> Router {
+    build_router(state.clone(), ui_dir)
+        .layer(middleware::from_fn_with_state(state, external_api_guard))
+}
+
 pub fn build_router(state: HostState, ui_dir: Option<std::path::PathBuf>) -> Router {
     let api = api_routes();
     let api = if let Some(ui_dir) = ui_dir {
@@ -143,8 +164,14 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/attachment/cues", get(attachment_cues))
         .route("/api/attachment/cues/file", get(attachment_cue_file))
-        .route("/api/attachment/danmaku/search", get(attachment_danmaku_search))
-        .route("/api/attachment/danmaku/sync", post(attachment_danmaku_sync))
+        .route(
+            "/api/attachment/danmaku/search",
+            get(attachment_danmaku_search),
+        )
+        .route(
+            "/api/attachment/danmaku/sync",
+            post(attachment_danmaku_sync),
+        )
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         // Remote settings: Web/Android/iOS switch models through this tunnel.
@@ -241,6 +268,7 @@ async fn relay_api_middleware(
     let path = request.uri().path().to_string();
     if path == "/api/node"
         || path.starts_with("/api/node/")
+        || (state.mobile && path == "/api/keys")
         || !path.starts_with("/api/")
         || path.contains("..")
         || path.contains('%')
@@ -469,8 +497,14 @@ fn api_routes() -> Router<HostState> {
         .route("/api/attachment/hls/seg", get(attachment_hls_segment))
         .route("/api/attachment/cues", get(attachment_cues))
         .route("/api/attachment/cues/file", get(attachment_cue_file))
-        .route("/api/attachment/danmaku/search", get(attachment_danmaku_search))
-        .route("/api/attachment/danmaku/sync", post(attachment_danmaku_sync))
+        .route(
+            "/api/attachment/danmaku/search",
+            get(attachment_danmaku_search),
+        )
+        .route(
+            "/api/attachment/danmaku/sync",
+            post(attachment_danmaku_sync),
+        )
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
@@ -602,6 +636,15 @@ async fn api_key_create(
     State(state): State<HostState>,
     Json(request): Json<CreateKeyRequest>,
 ) -> Response {
+    if state.mobile {
+        let mut response = json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "create keys through local node management on this device",
+        );
+        no_store_headers(response.headers_mut());
+        return response;
+    }
     create_key_response(&state, request)
 }
 
@@ -719,6 +762,8 @@ async fn node_status(State(state): State<HostState>) -> Response {
         object.insert("lan".into(), json!(lan));
         object.insert("tls".into(), json!(state.tls));
         object.insert("relay".into(), json!(state.relay.status_view()));
+        object.insert("mobile".into(), json!(state.mobile));
+        object.insert("control".into(), state.service.check_cua());
         object.insert(
             "manage_credentials".into(),
             json!({
@@ -1862,7 +1907,8 @@ async fn attachment_archive(
 }
 
 fn attachment_is_hls_media(path: &std::path::Path) -> bool {
-    attachment_mime(path).is_some_and(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
+    attachment_mime(path)
+        .is_some_and(|mime| mime.starts_with("video/") || mime.starts_with("audio/"))
 }
 
 fn hls_error_response(error: crate::hls::HlsError) -> Response {
@@ -1998,10 +2044,7 @@ async fn attachment_hls_segment(
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("video/mp2t"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=3600"),
@@ -2013,7 +2056,10 @@ async fn attachment_hls_segment(
     response
 }
 
-async fn attachment_cues(State(state): State<HostState>, Query(query): Query<AttachmentQuery>) -> Response {
+async fn attachment_cues(
+    State(state): State<HostState>,
+    Query(query): Query<AttachmentQuery>,
+) -> Response {
     let Ok(path) = state.service.attachment_path(&query.path) else {
         return (
             StatusCode::NOT_FOUND,
@@ -2240,8 +2286,15 @@ async fn meta(State(state): State<HostState>) -> Json<Value> {
         object.insert("protocol_version".into(), json!(PROTOCOL_VERSION));
         object.insert(
             "capabilities".into(),
-            node_capabilities(state.relay.is_active(), state.lan.is_listening()),
+            node_capabilities(
+                state.relay.is_active(),
+                state.lan.is_listening(),
+                state.mobile,
+            ),
         );
+        if state.mobile {
+            object.insert("cua_control".into(), state.service.check_cua());
+        }
     }
     Json(value)
 }
@@ -2475,7 +2528,12 @@ async fn import_skills(
     State(state): State<HostState>,
     Json(request): Json<ImportSkillsRequest>,
 ) -> impl IntoResponse {
-    let zip = match request.data.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    let zip = match request
+        .data
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(data) => match base64::engine::general_purpose::STANDARD.decode(data) {
             Ok(bytes) => Some(bytes),
             Err(error) => {

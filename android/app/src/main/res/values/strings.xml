@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Xgrass Chat</string>
+    <string name="accessibility_service_description">仅在手机持有人主动开启限时控制后，读取获准应用的窗口内容并执行点击、输入、滚动等操作。无授权时不读取任何窗口，不用于其他用途。</string>
 </resources>

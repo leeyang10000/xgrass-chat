@@ -124,7 +124,7 @@ class UiMetricsTest {
         assertEquals(0.4f, tracker.progress, 0.001f)
         assertFalse(tracker.settle(0f))
         assertFalse(tracker.dragging)
-        assertEquals(0.5f, UiMetrics.drawerDragProgress(1f, 20f, 280f), 0.001f)
+        assertEquals(1f, UiMetrics.drawerDragProgress(1f, 20f, 280f), 0.001f)
         assertEquals(0f, UiMetrics.drawerDragProgress(0f, -20f, 0f), 0.001f)
     }
 

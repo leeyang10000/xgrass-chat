@@ -107,6 +107,10 @@ pub struct Config {
     pub http_proxy: Option<String>,
     /// `normal` / `always`; absent keeps the default transient retries.
     pub retry_mode: Option<String>,
+    /// Embedded Android node root (private `noBackupFilesDir` child). When set,
+    /// the process is a mobile node: paths are explicit, no HOME/cwd/env
+    /// fallback is allowed and desktop-only capabilities are disabled.
+    pub embedded_root: Option<PathBuf>,
 }
 
 impl Config {
@@ -200,7 +204,79 @@ impl Config {
             context_size_k: 262,
             http_proxy,
             retry_mode: None,
+            embedded_root: None,
         })
+    }
+
+    /// Explicit embedded node configuration. Never reads HOME, the current
+    /// directory or node environment variables for its paths.
+    pub fn for_embedded_root(root: impl Into<PathBuf>) -> Result<Self, String> {
+        let root = absolute_or_normalized(root.into())?;
+        let data_dir = root.join("data");
+        let workdir = root.join("workspace");
+        let apps_root = root.join("apps");
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|error| format!("create embedded data dir {}: {error}", data_dir.display()))?;
+        std::fs::create_dir_all(&workdir)
+            .map_err(|error| format!("create embedded workdir {}: {error}", workdir.display()))?;
+        std::fs::create_dir_all(&apps_root).map_err(|error| {
+            format!("create embedded apps dir {}: {error}", apps_root.display())
+        })?;
+        Ok(Self {
+            provider: String::new(),
+            api_key: None,
+            base_url: String::new(),
+            model: String::new(),
+            thinking: ThinkingLevel::Off,
+            thinking_explicit: false,
+            reasoning_efforts: None,
+            context_window: None,
+            detected_context_window: None,
+            permission: SandboxMode::WorkspaceWrite,
+            workdir,
+            data_dir,
+            apps_root: Some(apps_root),
+            port: 0,
+            web_search_provider: String::new(),
+            web_search_mode: "balanced".into(),
+            web_search_api_key: None,
+            browser_enabled: false,
+            browser_headless: true,
+            browser_executable_path: None,
+            cua_enabled: false,
+            cua_allow_system_input: false,
+            context_size_k: 262,
+            http_proxy: None,
+            retry_mode: None,
+            embedded_root: Some(root),
+        })
+    }
+
+    pub fn is_mobile(&self) -> bool {
+        self.embedded_root.is_some()
+    }
+
+    /// Re-apply the mobile capability boundary after loading saved or remote
+    /// settings. Embedded nodes never gain desktop-only tools, ptys, browser,
+    /// external MCP or full filesystem access.
+    pub fn apply_mobile_policy(&mut self) {
+        let Some(root) = self.embedded_root.clone() else {
+            return;
+        };
+        let workspace = root.join("workspace");
+        let data_dir = root.join("data");
+        self.data_dir = data_dir;
+        self.workdir = workspace;
+        self.apps_root = Some(root.join("apps"));
+        if self.permission == SandboxMode::DangerFullAccess {
+            self.permission = SandboxMode::WorkspaceWrite;
+        }
+        self.browser_enabled = false;
+        self.browser_executable_path = None;
+        self.cua_allow_system_input = false;
+        // Mobile control is governed by the phone's time-limited grant, never
+        // by the remote desktop switch.
+        self.cua_enabled = false;
     }
 
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
@@ -241,6 +317,36 @@ impl Config {
     /// `~\.xgrass-chat` and `%TEMP%` is common here), move to a directory
     /// this process can write and copy `xgrass.db` so settings survive.
     pub fn adopt_writable_data_dir(&mut self) -> Result<(), String> {
+        if let Some(root) = &self.embedded_root {
+            let root = root.clone();
+            let candidates: Vec<(&str, &Path)> = vec![
+                ("data", self.data_dir.as_path()),
+                ("workdir", self.workdir.as_path()),
+                ("root", root.as_path()),
+            ];
+            for (label, path) in candidates {
+                if !dir_is_writable(path) {
+                    return Err(format!(
+                        "embedded {label} directory is not writable: {}",
+                        path.display()
+                    ));
+                }
+            }
+            let tmp = root.join("tmp");
+            std::fs::create_dir_all(&tmp)
+                .map_err(|error| format!("create embedded tmp {}: {error}", tmp.display()))?;
+            if !dir_is_writable(&tmp) {
+                return Err(format!(
+                    "embedded temp directory is not writable: {}",
+                    tmp.display()
+                ));
+            }
+            // Embedded processes must not depend on a shared/global temp tree.
+            std::env::set_var("TMP", &tmp);
+            std::env::set_var("TEMP", &tmp);
+            std::env::set_var("TMPDIR", &tmp);
+            return Ok(());
+        }
         let preferred = self.data_dir.clone();
         let chosen = first_writable_data_dir(&preferred)?;
         if chosen != preferred {
@@ -405,6 +511,15 @@ fn absolute_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+fn absolute_or_normalized(path: PathBuf) -> Result<PathBuf, String> {
+    let absolute = absolute_path(&path)?;
+    std::fs::create_dir_all(&absolute)
+        .map_err(|e| format!("create directory {}: {e}", absolute.display()))?;
+    absolute
+        .canonicalize()
+        .map_err(|e| format!("resolve directory {}: {e}", absolute.display()))
+}
+
 /// Workspace checkout of a bundled resource (`built-in-apps`, `built-in-skills`).
 fn workspace_bundled_dir(dir_name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -540,6 +655,7 @@ mod tests {
             context_size_k: 262,
             http_proxy: None,
             retry_mode: None,
+            embedded_root: None,
         }
     }
 

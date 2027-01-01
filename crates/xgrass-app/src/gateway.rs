@@ -2749,7 +2749,10 @@ async fn schedule_events_release(
                     return None;
                 }
                 state.started = true;
-                return Some((Ok::<Event, Infallible>(schedule_event("ready")), Some(state)));
+                return Some((
+                    Ok::<Event, Infallible>(schedule_event("ready")),
+                    Some(state),
+                ));
             }
             loop {
                 if !crate::catalog::host_access_valid(
@@ -3399,7 +3402,11 @@ fn resolve_service_target_by_id(
             format!("service {:?} is not running for app {key}", service.id),
         ));
     };
-    let Some(process) = entry.processes.iter_mut().find(|process| process.id == service.id) else {
+    let Some(process) = entry
+        .processes
+        .iter_mut()
+        .find(|process| process.id == service.id)
+    else {
         return Err(service_failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "service_unavailable",
@@ -3454,7 +3461,10 @@ const RESERVED_APP_CAPS: &[&str] = &[
 ];
 
 fn default_service_id(app: &InstalledApp) -> Option<String> {
-    app.manifest.services.first().map(|service| service.id.clone())
+    app.manifest
+        .services
+        .first()
+        .map(|service| service.id.clone())
 }
 
 async fn cap_proxy_release_root(
@@ -3815,14 +3825,7 @@ async fn top_service_dev_path(
     Path((task_id, id, service_id, path)): Path<(String, String, String, String)>,
     request: Request,
 ) -> Response {
-    service_by_id_proxy(
-        state,
-        dev_key(&task_id, &id),
-        service_id,
-        path,
-        request,
-    )
-    .await
+    service_by_id_proxy(state, dev_key(&task_id, &id), service_id, path, request).await
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -3844,7 +3847,14 @@ async fn internal_mcp_release(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
-    internal_mcp_proxy(state, key_for("release", None, &id), server, headers, request).await
+    internal_mcp_proxy(
+        state,
+        key_for("release", None, &id),
+        server,
+        headers,
+        request,
+    )
+    .await
 }
 
 async fn internal_mcp_dev(
@@ -3871,9 +3881,12 @@ async fn internal_mcp_proxy(
         Ok(app) => app,
         Err(error) => return host_error_response(error),
     };
-    let Some(server) = app.manifest.mcp.iter().find(|server| {
-        server.name == server_name && server.is_http_mcp()
-    }) else {
+    let Some(server) = app
+        .manifest
+        .mcp
+        .iter()
+        .find(|server| server.name == server_name && server.is_http_mcp())
+    else {
         return host_error_response(AppError::new(
             codes::NOT_FOUND,
             format!("HTTP MCP server {server_name:?} is not declared by app {key}"),
@@ -3912,7 +3925,11 @@ async fn internal_mcp_proxy(
                 format!("app {key} is not running"),
             ));
         };
-        let Some(process) = entry.processes.iter_mut().find(|process| process.id == service_id) else {
+        let Some(process) = entry
+            .processes
+            .iter_mut()
+            .find(|process| process.id == service_id)
+        else {
             return host_error_response(AppError::new(
                 codes::SERVICE_FAILED,
                 format!("service {service_id:?} is not running for app {key}"),
@@ -4077,7 +4094,10 @@ async fn host_api_route(
     {
         return error_response(AppError::new(
             codes::UNAUTHORIZED,
-            format!("app {} did not declare host capability {capability:?}", app.key),
+            format!(
+                "app {} did not declare host capability {capability:?}",
+                app.key
+            ),
         ));
     }
     let method = request.method().clone();
@@ -4209,16 +4229,14 @@ async fn host_api_route(
                 ))
             } else {
                 match serde_json::from_value::<AppMessageInput>(body.clone()) {
-                    Ok(input) => crate::catalog::submit_message_inner(
-                        &state.inner,
-                        &app.key,
-                        input,
-                    )
-                    .and_then(|record| {
-                        serde_json::to_value(record).map_err(|error| {
-                            AppError::new(codes::IO, format!("serialize message: {error}"))
-                        })
-                    }),
+                    Ok(input) => {
+                        crate::catalog::submit_message_inner(&state.inner, &app.key, input)
+                            .and_then(|record| {
+                                serde_json::to_value(record).map_err(|error| {
+                                    AppError::new(codes::IO, format!("serialize message: {error}"))
+                                })
+                            })
+                    }
                     Err(error) => Err(AppError::new(
                         codes::INVALID_ARGUMENTS,
                         format!("invalid message payload: {error}"),
@@ -4269,7 +4287,10 @@ async fn host_api_route(
     if state.inner.current_generation(&app.key) != Some(generation_before) {
         return error_response(AppError::new(
             codes::APP_STOPPED,
-            format!("app {} is no longer running in generation {generation_before}", app.key),
+            format!(
+                "app {} is no longer running in generation {generation_before}",
+                app.key
+            ),
         ));
     }
     match result {
