@@ -1116,4 +1116,17 @@ final class TaskMentionsTests: XCTestCase {
         XCTAssertTrue(UiMetrics.drawerShouldOpen(progress: 0.6, velocity: 0))
         XCTAssertFalse(UiMetrics.drawerShouldOpen(progress: 0.4, velocity: 0))
     }
+
+    func testDrawerSwipeHostPicksOutermostSameSizeAncestor() {
+        let stage = CGSize(width: 390, height: 844)
+        XCTAssertFalse(DrawerSwipeHost.matches(CGSize(width: 10, height: 10), stage: stage))
+        XCTAssertTrue(DrawerSwipeHost.matches(stage, stage: stage))
+        XCTAssertEqual(
+            DrawerSwipeHost.lastMatchingIndex(
+                sizes: [CGSize(width: 10, height: 10), stage, stage],
+                stage: stage
+            ),
+            2
+        )
+    }
 }

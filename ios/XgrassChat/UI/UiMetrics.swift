@@ -172,6 +172,37 @@ enum DrawerDragAxis: Equatable {
     case vertical
 }
 
+/// Picks the chat-stage host for the drawer pan.
+///
+/// The catcher is a `.background` sibling of the timeline, so attaching to it
+/// (or the nearest same-size wrapper) never sees chat swipes. Use the
+/// outermost same-size ancestor below the window. Preview pages share that
+/// root, so the recognizer is disabled while an overlay covers chat.
+enum DrawerSwipeHost {
+    static func matches(_ bounds: CGSize, stage: CGSize) -> Bool {
+        stage.width > 1 && stage.height > 1
+            && abs(bounds.width - stage.width) < 2
+            && abs(bounds.height - stage.height) < 2
+    }
+
+    static func lastMatchingIndex(sizes: [CGSize], stage: CGSize) -> Int? {
+        sizes.lastIndex { matches($0, stage: stage) }
+    }
+
+    static func preferredHost(from start: UIView, size: CGSize) -> UIView? {
+        var match: UIView?
+        var current: UIView? = start
+        while let view = current {
+            if view is UIWindow { break }
+            if view !== start, matches(view.bounds.size, stage: size) {
+                match = view
+            }
+            current = view.superview
+        }
+        return match ?? start.superview
+    }
+}
+
 /// Full-screen drawer swipe: claim horizontal pans except inside a view that
 /// can actually scroll horizontally (overflowing content, not a vertical list).
 enum DrawerSwipePolicy {
@@ -589,6 +620,7 @@ struct WindowKeyboardDismissTap: UIViewRepresentable {
 struct DrawerSwipeCatcher: UIViewRepresentable {
     var width: CGFloat
     var size: CGSize
+    var enabled: Bool = true
     var onChanged: (CGSize) -> Void
     var onEnded: (CGSize, CGSize) -> Void
     var onCancel: () -> Void
@@ -605,12 +637,14 @@ struct DrawerSwipeCatcher: UIViewRepresentable {
     func updateUIView(_ uiView: DrawerSwipeInstaller, context: Context) {
         uiView.coordinator = context.coordinator
         updateCoordinator(context.coordinator)
+        uiView.panEnabled = enabled
         uiView.reattachIfNeeded()
     }
 
     private func updateCoordinator(_ coordinator: Coordinator) {
         coordinator.width = width
         coordinator.size = size
+        coordinator.enabled = enabled
         coordinator.onChanged = onChanged
         coordinator.onEnded = onEnded
         coordinator.onCancel = onCancel
@@ -619,6 +653,7 @@ struct DrawerSwipeCatcher: UIViewRepresentable {
     final class Coordinator {
         var width: CGFloat = 0
         var size: CGSize = .zero
+        var enabled = true
         var onChanged: (CGSize) -> Void = { _ in }
         var onEnded: (CGSize, CGSize) -> Void = { _, _ in }
         var onCancel: () -> Void = {}
@@ -629,6 +664,9 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
     var coordinator: DrawerSwipeCatcher.Coordinator?
     private var pan: UIPanGestureRecognizer?
     private weak var host: UIView?
+    var panEnabled = true {
+        didSet { pan?.isEnabled = panEnabled }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -656,19 +694,7 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
     }
 
     private func stageHost() -> UIView? {
-        let size = coordinator?.size ?? bounds.size
-        var match: UIView?
-        var current: UIView? = self
-        while let view = current {
-            if size.width > 1, size.height > 1,
-               abs(view.bounds.width - size.width) < 2,
-               abs(view.bounds.height - size.height) < 2 {
-                match = view
-            }
-            if view is UIWindow { break }
-            current = view.superview
-        }
-        return match ?? superview
+        DrawerSwipeHost.preferredHost(from: self, size: coordinator?.size ?? bounds.size)
     }
 
     func reattachIfNeeded() {
@@ -685,6 +711,7 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
         recognizer.delegate = self
         recognizer.cancelsTouchesInView = true
         recognizer.maximumNumberOfTouches = 1
+        recognizer.isEnabled = coordinator?.enabled ?? panEnabled
         host.addGestureRecognizer(recognizer)
         pan = recognizer
         self.host = host
@@ -722,7 +749,7 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard let host else { return false }
+        guard coordinator?.enabled == true, let host else { return false }
         var view: UIView? = touch.view
         var insideHost = false
         while let current = view {
@@ -737,6 +764,7 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard coordinator?.enabled == true else { return false }
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return false }
         return DrawerSwipePolicy.isHorizontalIntent(
             translation: Self.size(pan.translation(in: view)),

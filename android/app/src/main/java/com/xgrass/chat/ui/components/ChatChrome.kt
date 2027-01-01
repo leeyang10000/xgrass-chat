@@ -210,6 +210,7 @@ fun ChatDrawer(
     onOpenSettings: () -> Unit,
     onOpenTask: (Int) -> Unit,
     onDragActiveChange: (Boolean) -> Unit = {},
+    swipeEnabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val c = LocalXColors.current
@@ -240,6 +241,12 @@ fun ChatDrawer(
         if (draggingDrawer) return@LaunchedEffect
         // Drag settlement already started the single animation toward this target.
         if (animTarget == open && animJob?.isActive == true) return@LaunchedEffect
+        animateDrawerTo(open)
+    }
+    LaunchedEffect(swipeEnabled) {
+        if (swipeEnabled || !draggingDrawer) return@LaunchedEffect
+        draggingDrawer = false
+        onDragActiveChange(false)
         animateDrawerTo(open)
     }
     DisposableEffect(Unit) {
@@ -331,6 +338,7 @@ fun ChatDrawer(
         Box(
             Modifier.fillMaxSize().drawerSwipeGesture(
                 widthPx = widthPx,
+                enabled = swipeEnabled,
                 onStart = {
                     animJob?.cancel()
                     animTarget = null
@@ -452,6 +460,7 @@ fun ChatDrawer(
 
 private fun Modifier.drawerSwipeGesture(
     widthPx: Float,
+    enabled: Boolean,
     onStart: () -> Unit,
     onDelta: (Float) -> Unit,
     onStop: (Float) -> Unit,
@@ -461,8 +470,8 @@ private fun Modifier.drawerSwipeGesture(
     val delta = rememberUpdatedState(onDelta)
     val stop = rememberUpdatedState(onStop)
     val cancel = rememberUpdatedState(onCancel)
-    pointerInput(widthPx) {
-        if (widthPx <= 0f) return@pointerInput
+    pointerInput(widthPx, enabled) {
+        if (widthPx <= 0f || !enabled) return@pointerInput
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val velocityTracker = VelocityTracker()
@@ -471,37 +480,40 @@ private fun Modifier.drawerSwipeGesture(
             var dragging = false
             var settled = false
             val slop = viewConfiguration.touchSlop
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Final)
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (change.changedToUpIgnoreConsumed()) {
-                    if (dragging) {
-                        stop.value(velocityTracker.calculateVelocity().x)
-                        settled = true
-                    }
-                    break
-                }
-                val step = change.position - change.previousPosition
-                total += Offset(step.x, step.y)
-                if (!dragging) {
-                    when (DrawerSwipePolicy.shouldClaim(total.x, total.y, slop, change.isConsumed)) {
-                        null -> continue
-                        false -> break
-                        true -> {
-                            dragging = true
-                            start.value()
-                            change.consume()
-                            delta.value(step.x)
-                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Final)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (change.changedToUpIgnoreConsumed()) {
+                        if (dragging) {
+                            stop.value(velocityTracker.calculateVelocity().x)
+                            settled = true
                         }
+                        break
                     }
-                } else {
-                    change.consume()
-                    delta.value(step.x)
-                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    val step = change.position - change.previousPosition
+                    total += Offset(step.x, step.y)
+                    if (!dragging) {
+                        when (DrawerSwipePolicy.shouldClaim(total.x, total.y, slop, change.isConsumed)) {
+                            null -> continue
+                            false -> break
+                            true -> {
+                                dragging = true
+                                start.value()
+                                change.consume()
+                                delta.value(step.x)
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            }
+                        }
+                    } else {
+                        change.consume()
+                        delta.value(step.x)
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    }
                 }
+            } finally {
+                if (dragging && !settled) cancel.value()
             }
-            if (dragging && !settled) cancel.value()
         }
     }
 }

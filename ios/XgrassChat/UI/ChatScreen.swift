@@ -10,6 +10,7 @@ struct ChatScreen: View {
     let session: SessionInfo
     @ObservedObject var taskRepository: TaskRepository
     @Binding var drawerOpen: Bool
+    var drawerSwipeEnabled: Bool = true
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
     var onOpenApps: () -> Void
@@ -36,6 +37,7 @@ struct ChatScreen: View {
                 generation: session.generation,
                 size: size,
                 drawerWidth: drawerW,
+                swipeEnabled: drawerSwipeEnabled,
                 drawerContent: IsolatedStageContent(
                     key: DrawerPanelKey(
                         generation: session.generation,
@@ -253,6 +255,7 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     let generation: Int64
     let size: CGSize
     let drawerWidth: CGFloat
+    var swipeEnabled: Bool = true
     let drawerContent: DrawerContent
     let chatContent: ChatContent
 
@@ -301,6 +304,7 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
             DrawerSwipeCatcher(
                 width: drawerWidth,
                 size: size,
+                enabled: swipeEnabled,
                 onChanged: { translation in handleDrawerDragChanged(translation, width: drawerWidth) },
                 onEnded: { translation, predicted in handleDrawerDragEnded(translation: translation, predicted: predicted, width: drawerWidth) },
                 onCancel: { cancelDrawerDrag() }
@@ -314,6 +318,9 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
         .onChange(of: open) { _, next in
             guard !dragState.dragging else { return }
             motion.animate(to: next ? 1 : 0, animated: !reduceMotion)
+        }
+        .onChange(of: swipeEnabled) { _, enabled in
+            if !enabled { cancelDrawerDrag() }
         }
         .onChange(of: generation) { _, _ in
             dragState.reset()

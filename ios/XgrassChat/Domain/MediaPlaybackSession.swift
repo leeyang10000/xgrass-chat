@@ -19,4 +19,12 @@ enum MediaPlaybackSession {
     static func deactivate() {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
+
+    /// Audio hardware teardown can stall the current frame for seconds. Leave
+    /// the preview first, then drop the session on the next turn of the run loop.
+    static func deactivateAfterCurrentFrame() {
+        DispatchQueue.main.async {
+            deactivate()
+        }
+    }
 }

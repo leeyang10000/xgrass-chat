@@ -10,4 +10,10 @@ final class MediaPlaybackSessionTests: XCTestCase {
         XCTAssertTrue(MediaPlaybackSession.options.contains(.allowBluetoothA2DP))
         XCTAssertTrue(MediaPlaybackSession.options.contains(.allowAirPlay))
     }
+
+    func testDeactivateAfterCurrentFrameDoesNotBlockTheCaller() {
+        let start = CFAbsoluteTimeGetCurrent()
+        MediaPlaybackSession.deactivateAfterCurrentFrame()
+        XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - start, 0.05)
+    }
 }

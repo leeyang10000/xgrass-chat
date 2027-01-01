@@ -284,7 +284,15 @@ internal fun MediaPreview(
         }
     }
     DisposableEffect(player) {
-        onDispose { runCatching { player.release() } }
+        onDispose {
+            runCatching { player.pause() }
+            val dying = player
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                runCatching { dying.stop() }
+                runCatching { dying.clearMediaItems() }
+                runCatching { dying.release() }
+            }
+        }
     }
     LaunchedEffect(player, stream) {
         runCatching {
@@ -406,31 +414,46 @@ internal fun MediaPreview(
         }.getOrDefault(emptyList())
     }
     val restoreOrientation = remember { mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
+    val lockedOrientation = remember { mutableStateOf(false) }
     DisposableEffect(fullscreen, isVideo) {
         val activity = context as? Activity
         if (activity != null && isVideo) {
             val window = activity.window
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             if (fullscreen) {
-                restoreOrientation.intValue = activity.requestedOrientation
+                if (!lockedOrientation.value) {
+                    restoreOrientation.intValue = activity.requestedOrientation
+                    lockedOrientation.value = true
+                }
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 controller.hide(WindowInsetsCompat.Type.systemBars())
                 controller.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             } else {
-                activity.requestedOrientation = restoreOrientation.intValue
+                if (lockedOrientation.value) {
+                    activity.requestedOrientation = restoreOrientation.intValue
+                    lockedOrientation.value = false
+                }
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
         onDispose {
             val restoreActivity = context as? Activity
-            restoreActivity?.requestedOrientation = restoreOrientation.intValue
+            if (lockedOrientation.value) {
+                restoreActivity?.requestedOrientation = restoreOrientation.intValue
+                lockedOrientation.value = false
+            }
             val restore = restoreActivity?.window
             if (restore != null) {
                 WindowCompat.getInsetsController(restore, restore.decorView)
                     .show(WindowInsetsCompat.Type.systemBars())
             }
         }
+    }
+
+    fun leavePreview() {
+        runCatching { player.pause() }
+        onBack()
     }
 
     fun togglePlay() {
@@ -537,7 +560,7 @@ internal fun MediaPreview(
                     MediaTopBar(
                         title = null,
                         en = en,
-                        onBack = onBack,
+                        onBack = { leavePreview() },
                         onShare = onShare,
                     )
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -936,7 +959,7 @@ internal fun MediaPreview(
                             MediaTopBar(
                                 title = prepared.displayName,
                                 en = en,
-                                onBack = { if (fullscreen) setFullscreen(false) else onBack() },
+                                onBack = { if (fullscreen) setFullscreen(false) else leavePreview() },
                                 onShare = null,
                                 onMore = {
                                     showControls = true

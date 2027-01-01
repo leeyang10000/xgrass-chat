@@ -1325,7 +1325,7 @@ struct MediaPlayerView: View {
                 if fullscreen {
                     fullscreen = false
                 } else {
-                    onBack()
+                    dismissPreview()
                 }
             }
             if showTitle {
@@ -2070,6 +2070,12 @@ struct MediaPlayerView: View {
         player = next
     }
 
+    private func dismissPreview() {
+        player?.pause()
+        playing = false
+        onBack()
+    }
+
     private func teardown() {
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)
@@ -2078,24 +2084,41 @@ struct MediaPlayerView: View {
             NotificationCenter.default.removeObserver(endObserver)
         }
         statusObserver?.invalidate()
-        player?.pause()
-        player = nil
-        MediaPlaybackSession.deactivate()
-        mediaProxy?.stop()
-        mediaProxy = nil
         timeObserver = nil
         endObserver = nil
         statusObserver = nil
         playing = false
         ready = false
-        applyInterfaceOrientation(landscape: restoreLandscape)
+        let dyingPlayer = player
+        player = nil
+        dyingPlayer?.pause()
+        let proxy = mediaProxy
+        mediaProxy = nil
         if let savedBrightness {
             UIScreen.main.brightness = savedBrightness
+            self.savedBrightness = nil
         }
+        if needsOrientationRestore {
+            applyInterfaceOrientation(landscape: restoreLandscape)
+        }
+        DispatchQueue.main.async {
+            dyingPlayer?.replaceCurrentItem(with: nil)
+            proxy?.stop()
+            MediaPlaybackSession.deactivate()
+        }
+    }
+
+    private var needsOrientationRestore: Bool {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            return false
+        }
+        return scene.effectiveGeometry.interfaceOrientation.isLandscape != restoreLandscape
     }
 
     private func applyInterfaceOrientation(landscape: Bool) {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let isLandscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
+        guard isLandscape != landscape else { return }
         let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }

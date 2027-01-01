@@ -109,6 +109,7 @@ fun ChatScreen(
     modifier: Modifier = Modifier,
     focused: Boolean = true,
     drawerOpen: Boolean = false,
+    drawerSwipeEnabled: Boolean = true,
     onOpenDrawer: () -> Unit = {},
     onCloseDrawer: () -> Unit = {},
     onOpenConnection: () -> Unit,
@@ -296,6 +297,7 @@ fun ChatScreen(
         onOpenSettings = onOpenSettings,
         onOpenTask = onOpenTask,
         onDragActiveChange = { drawerDragging = it },
+        swipeEnabled = drawerSwipeEnabled,
     ) {
         Column(
             Modifier

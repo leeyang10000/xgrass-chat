@@ -211,11 +211,15 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             } else {
                 val covered = connectPanelOpen || settingsOpen || taskId != null ||
                     previewStack.value.isNotEmpty() || appsLaunchpadOpen || appViewerOpen
+                LaunchedEffect(covered) {
+                    if (covered) drawerOpen = false
+                }
                 ChatScreen(
                     container = container,
                     modifier = if (covered) Modifier.clearAndSetSemantics {} else Modifier,
                     focused = !covered && !drawerOpen,
                     drawerOpen = drawerOpen,
+                    drawerSwipeEnabled = !covered,
                     onOpenDrawer = { if (session != null) drawerOpen = true },
                     onCloseDrawer = { drawerOpen = false },
                     onOpenConnection = {

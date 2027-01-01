@@ -118,6 +118,9 @@ struct RootView: View {
         .onChange(of: appsUiVisible) { _, visible in
             apps.setUiVisible(visible)
         }
+        .onChange(of: overlayCoveringChat) { _, covering in
+            if covering { drawerOpen = false }
+        }
         .onChange(of: push.pendingTarget) { _, _ in routePendingNotification() }
         .onAppear {
             push.setAppActive(scenePhase == .active)
@@ -155,6 +158,11 @@ struct RootView: View {
     private var tasksActive: Bool {
         scenePhase == .active && appViewerOpen && !connectPanelOpen && !settingsOpen
             && taskId == nil && previews.isEmpty && !launchpadOpen && !drawerOpen
+    }
+
+    private var overlayCoveringChat: Bool {
+        connectPanelOpen || settingsOpen || taskId != nil || !previews.isEmpty
+            || launchpadOpen || appViewerOpen || lightbox != nil || lightboxLoadingName != nil
     }
 
     private func closeAllOverlays() {
@@ -221,6 +229,7 @@ struct RootView: View {
         ChatScreen(
             chat: chat, appearance: appearance, settings: settings, apps: apps, connections: connections,
             session: session, taskRepository: container.taskRepository, drawerOpen: $drawerOpen,
+            drawerSwipeEnabled: !overlayCoveringChat,
             onOpenConnection: { connectPanelOpen = true },
             onOpenSettings: { settingsOpen = true },
             onOpenApps: { launchpadOpen = true; appReturnTarget = "chat"; appReturnGeneration = nil },
