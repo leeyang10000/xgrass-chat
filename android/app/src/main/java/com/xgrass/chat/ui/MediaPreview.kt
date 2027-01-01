@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -884,58 +885,51 @@ private fun VideoDock(
     modifier: Modifier = Modifier,
 ) {
     val c = LocalXColors.current
+    val onVideo = Color.White
     Column(
         modifier
             .fillMaxWidth()
             .background(
                 androidx.compose.ui.graphics.Brush.verticalGradient(
-                    listOf(androidx.compose.ui.graphics.Color.Transparent, c.bg.copy(alpha = 0.82f)),
+                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
                 ),
             )
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
     ) {
-        PlayerTimeline(position, duration, sliderColors, onSeek, muted = false)
-        Row(
-            Modifier.fillMaxWidth().padding(top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
-            Spacer(Modifier.weight(1f))
-            SkipButton(-10, en) { onSeekBy(-10_000L) }
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .padding(horizontal = 8.dp)
-                    .size(56.dp)
-                    .background(c.primary, CircleShape),
-            ) {
-                Icon(
-                    if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
-                    if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
-                    tint = c.primaryForeground,
-                )
-            }
-            SkipButton(10, en) { onSeekBy(10_000L) }
-            Spacer(Modifier.weight(1f))
-            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-            IconButton(onClick = onFullscreen, modifier = Modifier.size(48.dp)) {
-                Icon(
-                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                    label,
-                    tint = c.text,
-                )
-            }
-        }
-        if (canSearch || tracks.isNotEmpty() || hasDanmaku) {
+        PlayerTimeline(position, duration, sliderColors, onSeek, muted = false, showTimes = false)
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.End,
         ) {
+            IconButton(onClick = onTogglePlay, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
+                    if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
+                    tint = onVideo,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                "${formatPlayerTime(position)} / ${formatPlayerTime(duration)}",
+                color = onVideo,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.weight(1f))
+            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed, overlay = true)
+            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(40.dp)) {
+                Icon(
+                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                    label,
+                    tint = onVideo,
+                )
+            }
+            if (canSearch || tracks.isNotEmpty() || hasDanmaku) {
                 IconButton(
                     onClick = { onDanmaku(!danmakuOn) },
                     enabled = hasDanmaku,
-                    modifier = Modifier.size(48.dp).semantics {
+                    modifier = Modifier.size(40.dp).semantics {
                         contentDescription = if (danmakuOn) {
                             if (en) "Hide danmaku" else "关闭弹幕"
                         } else {
@@ -946,24 +940,24 @@ private fun VideoDock(
                 ) {
                     DanmakuToggleIcon(
                         on = hasDanmaku && danmakuOn,
-                        tint = if (hasDanmaku && danmakuOn) c.blue else c.text.copy(alpha = if (hasDanmaku) 1f else 0.45f),
+                        tint = if (hasDanmaku && danmakuOn) c.blue else onVideo.copy(alpha = if (hasDanmaku) 1f else 0.45f),
                     )
                 }
                 if (canSearch) {
                     IconButton(
                         onClick = onSearch,
-                        modifier = Modifier.size(48.dp).semantics {
+                        modifier = Modifier.size(40.dp).semantics {
                             contentDescription = if (en) "Search danmaku" else "搜索弹幕"
                         },
                     ) {
                         Icon(
                             Icons.Outlined.Search,
                             contentDescription = null,
-                            tint = if (searchOpen) c.blue else c.text,
+                            tint = if (searchOpen) c.blue else onVideo,
                         )
                     }
                 }
-                CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
+                CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en, overlay = true)
             }
         }
         if (errorText != null) {
@@ -996,13 +990,16 @@ private fun SpeedMenu(
     setOpen: (Boolean) -> Unit,
     en: Boolean,
     onSpeed: (Float) -> Unit,
+    overlay: Boolean = false,
 ) {
     val c = LocalXColors.current
     Box {
-        TextButton(onClick = { setOpen(true) }, modifier = Modifier.height(48.dp)) {
+        TextButton(onClick = { setOpen(true) }, modifier = Modifier.height(40.dp)) {
             Text(
                 if (speed == 1f) (if (en) "Speed" else "倍速") else "${speed}x",
-                color = c.blue,
+                color = if (overlay) Color.White else c.blue,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
             )
         }
         DropdownMenu(expanded = open, onDismissRequest = { setOpen(false) }) {
@@ -1025,6 +1022,7 @@ private fun CueMenu(
     setOpen: (Boolean) -> Unit,
     onTrack: (String) -> Unit,
     en: Boolean,
+    overlay: Boolean = false,
 ) {
     if (tracks.isEmpty()) return
     val c = LocalXColors.current
@@ -1032,9 +1030,9 @@ private fun CueMenu(
     Box {
         TextButton(
             onClick = { setOpen(!open) },
-            modifier = Modifier.height(48.dp).semantics { contentDescription = label },
+            modifier = Modifier.height(40.dp).semantics { contentDescription = label },
         ) {
-            Text(label, color = c.blue)
+            Text(label, color = if (overlay) Color.White else c.blue, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         }
         DropdownMenu(expanded = open, onDismissRequest = { setOpen(false) }) {
             DropdownMenuItem(
@@ -1067,9 +1065,22 @@ private fun PlayerTimeline(
     sliderColors: androidx.compose.material3.SliderColors,
     onSeek: (Long) -> Unit,
     muted: Boolean,
+    showTimes: Boolean = true,
 ) {
     val c = LocalXColors.current
     val color = if (muted) c.tertiary else c.text
+    val bar = Modifier.then(if (showTimes) Modifier.weight(1f).padding(horizontal = 8.dp) else Modifier.fillMaxWidth())
+    if (!showTimes) {
+        Slider(
+            value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
+            onValueChange = { onSeek(it.toLong()) },
+            valueRange = 0f..max(1L, duration).toFloat(),
+            enabled = duration > 0,
+            colors = sliderColors,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        return
+    }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
             formatPlayerTime(position),
@@ -1083,7 +1094,7 @@ private fun PlayerTimeline(
             valueRange = 0f..max(1L, duration).toFloat(),
             enabled = duration > 0,
             colors = sliderColors,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            modifier = bar,
         )
         Text(
             formatPlayerTime(duration),

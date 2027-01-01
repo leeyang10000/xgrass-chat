@@ -24,8 +24,9 @@ import { DanmakuSearchIcon, DanmakuToggleIcon } from "./DanmakuToggleIcon";
 import { useDanmakuBox } from "../lib/useDanmakuBox";
 
 /**
- * DPlayer chrome overlays the picture: progress sits above the control
- * row and auto-hides. `<video src>` cannot send the node Bearer, so
+ * DPlayer chrome overlays the picture: a full-width progress bar sits
+ * above one control row (play + clock on the left, the rest on the
+ * right) and auto-hides. `<video src>` cannot send the node Bearer, so
  * hls.js uses `NodeHlsLoader`.
  */
 export function MediaPlayer({
@@ -136,19 +137,31 @@ export function MediaPlayer({
     const iconsRight = host.querySelector(".dplayer-icons-right");
     const dock = document.createElement("div");
     dock.className = "media-player-cue-dock";
+    const speedBtn = document.createElement("button");
+    speedBtn.type = "button";
+    speedBtn.className = "dplayer-icon media-player-speed";
+    speedBtn.setAttribute("aria-label", t("player.speed"));
+    const speedText = document.createElement("span");
+    speedText.className = "media-player-speed-label";
+    speedBtn.append(speedText);
+    const volume = host.querySelector(".dplayer-volume");
     if (iconsRight) {
-      iconsRight.insertBefore(dock, iconsRight.firstChild);
+      iconsRight.insertBefore(speedBtn, iconsRight.firstChild);
+      if (volume) iconsRight.insertBefore(volume, speedBtn.nextSibling);
+      iconsRight.append(dock);
       setCueDock(dock);
     }
     playlistDurationRef.current = 0;
-    const timeline = document.createElement("div");
-    timeline.className = "media-player-timeline";
     const ptime = host.querySelector(".dplayer-ptime");
     const dtime = host.querySelector(".dplayer-dtime");
-    const barWrap = host.querySelector(".dplayer-bar-wrap");
-    if (ptime && dtime && barWrap?.parentElement) {
-      barWrap.parentElement.insertBefore(timeline, barWrap);
-      timeline.append(ptime, barWrap, dtime);
+    const iconsLeft = host.querySelector(".dplayer-icons-left");
+    if (ptime && dtime && !ptime.parentElement?.classList.contains("dplayer-time") && iconsLeft) {
+      const clock = document.createElement("span");
+      clock.className = "dplayer-time";
+      clock.append(ptime, document.createTextNode(" / "), dtime);
+      const play = iconsLeft.querySelector(".dplayer-play-icon");
+      if (play?.nextSibling) iconsLeft.insertBefore(clock, play.nextSibling);
+      else iconsLeft.append(clock);
     }
     const onPlay = () => setPaused(false);
     const onPause = () => setPaused(true);
@@ -184,6 +197,27 @@ export function MediaPlayer({
       event.stopPropagation();
       settingBox?.classList.remove("dplayer-setting-box-speed", "dplayer-setting-box-narrow");
     };
+    const onSpeedOpen = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const open =
+        settingBox?.classList.contains("dplayer-setting-box-open") &&
+        settingBox?.classList.contains("dplayer-setting-box-speed");
+      if (open) {
+        settingBox?.classList.remove(
+          "dplayer-setting-box-open",
+          "dplayer-setting-box-speed",
+          "dplayer-setting-box-narrow",
+        );
+        return;
+      }
+      settingBox?.classList.add(
+        "dplayer-setting-box-open",
+        "dplayer-setting-box-speed",
+        "dplayer-setting-box-narrow",
+      );
+    };
+    speedBtn.addEventListener("click", onSpeedOpen);
     let speedBack: HTMLButtonElement | null = null;
     if (speedPanel) {
       speedBack = document.createElement("button");
@@ -196,6 +230,7 @@ export function MediaPlayer({
     }
     const syncSpeed = () => {
       const rate = player.video.playbackRate;
+      speedText.textContent = rate === 1 ? t("player.speed") : `${rate}x`;
       host.querySelectorAll(".dplayer-setting-speed-item").forEach((item) => {
         item.classList.toggle("is-current", Number(item.getAttribute("data-speed")) === rate);
       });
@@ -292,6 +327,7 @@ export function MediaPlayer({
       player.video.removeEventListener("durationchange", syncClock);
       player.video.removeEventListener("progress", syncClock);
       player.video.removeEventListener("ratechange", syncSpeed);
+      speedBtn.removeEventListener("click", onSpeedOpen);
       speedBack?.removeEventListener("click", onSpeedBack);
       gate?.dispose();
       void fullscreen?.dispose();

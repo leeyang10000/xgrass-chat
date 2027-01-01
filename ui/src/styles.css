@@ -5947,7 +5947,7 @@ button.action-time:hover {
 }
 
 .media-player-host .dplayer-controller-mask {
-  height: 108px;
+  height: 88px;
   background: linear-gradient(transparent, rgb(0 0 0 / 0.78));
 }
 
@@ -5957,8 +5957,8 @@ button.action-time:hover {
   right: 0;
   bottom: 0;
   z-index: 2;
-  height: 68px;
-  padding: 0 0 4px;
+  height: 48px;
+  padding: 0;
   overflow: visible;
   background: transparent;
   transition: opacity 150ms ease, transform 150ms ease;
@@ -5970,44 +5970,19 @@ button.action-time:hover {
   pointer-events: none;
 }
 
-.media-player-host .dplayer-controller .media-player-timeline {
-  position: absolute;
-  right: 12px;
-  bottom: 40px;
-  left: 12px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 18px;
-}
-
-.media-player-host .dplayer-controller .media-player-timeline .dplayer-ptime,
-.media-player-host .dplayer-controller .media-player-timeline .dplayer-dtime {
-  flex: none;
-  min-width: 40px;
-  color: rgb(255 255 255);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-  line-height: 1;
-  pointer-events: none;
-  user-select: none;
-}
-
-.media-player-host .dplayer-controller .media-player-timeline .dplayer-dtime {
-  text-align: right;
-}
-
 .media-player-host .dplayer-controller .dplayer-bar-wrap {
-  position: static;
-  flex: 1;
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
   width: auto;
-  height: 4px;
-  padding: 8px 0;
+  height: 3px;
+  padding: 10px 12px 0;
   box-sizing: content-box;
 }
 
 .media-player-host .dplayer-controller .dplayer-bar-wrap:hover {
-  height: 6px;
+  height: 5px;
 }
 
 .media-player-host .dplayer-controller .dplayer-bar {
@@ -6036,9 +6011,14 @@ button.action-time:hover {
   display: flex;
   align-items: center;
   width: 100%;
-  height: 40px;
-  padding: 0 8px;
+  height: 36px;
+  padding: 0 6px;
   box-sizing: border-box;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons.dplayer-icons-left {
+  width: auto;
+  gap: 2px;
 }
 
 .media-player-host .dplayer-controller .dplayer-icons.dplayer-icons-right {
@@ -6048,10 +6028,49 @@ button.action-time:hover {
   overflow: visible;
 }
 
+.media-player-host .dplayer-controller .dplayer-time {
+  display: flex;
+  align-items: center;
+  margin: 0 6px 0 4px;
+  color: rgb(255 255 255);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
 .media-player-host .dplayer-controller .dplayer-ptime,
 .media-player-host .dplayer-controller .dplayer-dtime,
 .media-player-host .dplayer-controller .dplayer-icon {
   color: rgb(255 255 255);
+}
+
+.media-player-host .dplayer-controller .dplayer-icon {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.media-player-host .dplayer-volume {
+  width: auto;
+}
+
+.media-player-speed {
+  width: auto !important;
+  padding: 0 8px !important;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgb(255 255 255);
+}
+
+.media-player-speed-label {
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 .media-player-host .dplayer-controller .dplayer-icon path {
@@ -6076,7 +6095,7 @@ button.action-time:hover {
 
 .media-player-host .dplayer-controller .dplayer-icons .dplayer-setting .dplayer-setting-box {
   right: 8px;
-  bottom: 44px;
+  bottom: 40px;
   width: 168px;
   padding: 6px;
   overflow: hidden;
@@ -6289,11 +6308,11 @@ button.action-time:hover {
 .media-player-host .dplayer-controller .media-player-cue-dock {
   display: flex;
   align-items: center;
-  height: 40px;
+  height: 36px;
 }
 
 .media-player-host .dplayer-controller .media-player-cue-dock .player-cue-list {
-  bottom: 44px;
+  bottom: 40px;
 }
 
 .media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon {

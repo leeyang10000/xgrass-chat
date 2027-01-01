@@ -402,7 +402,7 @@ struct MediaPlayerView: View {
                 )
                 .tint(c.blue)
                 .accessibilityLabel(en ? "Volume" : "音量")
-                speedMenu
+                speedMenu()
                 cueMenu(lyrics: true)
             }
         }
@@ -465,64 +465,73 @@ struct MediaPlayerView: View {
     private func playButton(filled: Bool) -> some View {
         Button(action: togglePlay) {
             Image(systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"))
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(filled ? c.primaryForeground : c.text)
-                .frame(width: 56, height: 56)
+                .font(.system(size: filled ? 18 : 16, weight: .semibold))
+                .foregroundStyle(filled ? c.primaryForeground : Color.white)
+                .frame(width: filled ? 56 : 40, height: filled ? 56 : 40)
                 .background(filled ? c.primary : Color.clear, in: Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(playing ? (en ? "Pause" : "暂停") : (ended ? (en ? "Replay" : "重播") : (en ? "Play" : "播放")))
     }
 
-    private func timelineSlider(mono: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(formatClock(current))
-                .font(.system(size: 12 * scale, design: .monospaced))
-                .foregroundStyle(mono ? c.tertiary : c.text)
-                .frame(minWidth: 40, alignment: .leading)
-            Slider(
-                value: Binding(get: { current }, set: { current = $0 }),
-                in: 0...max(duration, 0.001),
-                onEditingChanged: seekEnded
-            )
-            .tint(c.blue)
-            .disabled(duration <= 0)
-            Text(formatClock(duration))
-                .font(.system(size: 12 * scale, design: .monospaced))
-                .foregroundStyle(mono ? c.tertiary : c.text)
-                .frame(minWidth: 40, alignment: .trailing)
+    @ViewBuilder
+    private func timelineSlider(mono: Bool, showTimes: Bool = true) -> some View {
+        if showTimes {
+            HStack(spacing: 8) {
+                Text(formatClock(current))
+                    .font(.system(size: 12 * scale, design: .monospaced))
+                    .foregroundStyle(mono ? c.tertiary : c.text)
+                    .frame(minWidth: 40, alignment: .leading)
+                seekSlider
+                Text(formatClock(duration))
+                    .font(.system(size: 12 * scale, design: .monospaced))
+                    .foregroundStyle(mono ? c.tertiary : c.text)
+                    .frame(minWidth: 40, alignment: .trailing)
+            }
+            .accessibilityElement(children: .contain)
+        } else {
+            seekSlider
+                .accessibilityLabel(en ? "Seek" : "进度")
         }
-        .accessibilityElement(children: .contain)
+    }
+
+    private var seekSlider: some View {
+        Slider(
+            value: Binding(get: { current }, set: { current = $0 }),
+            in: 0...max(duration, 0.001),
+            onEditingChanged: seekEnded
+        )
+        .tint(c.blue)
+        .disabled(duration <= 0)
     }
 
     private func videoDock(safeBottom: CGFloat) -> some View {
-        VStack(spacing: 10) {
-            timelineSlider(mono: false)
+        VStack(spacing: 0) {
+            timelineSlider(mono: false, showTimes: false)
             if !locked {
-                HStack(spacing: 8) {
-                    speedMenu
-                    Spacer(minLength: 0)
-                    skipButton(-10, "gobackward.10", en ? "Skip back 10 seconds" : "快退 10 秒")
-                    playButton(filled: true)
-                    skipButton(10, "goforward.10", en ? "Skip forward 10 seconds" : "快进 10 秒")
-                    Spacer(minLength: 0)
+                HStack(spacing: 0) {
+                    playButton(filled: false)
+                    Text("\(formatClock(current)) / \(formatClock(duration))")
+                        .font(.system(size: 12 * scale, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white)
+                    Spacer(minLength: 8)
+                    speedMenu(light: true)
                     XIconButton(
                         systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏")
+                        label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏"),
+                        size: 40,
+                        tint: .white
                     ) {
                         toggleFullscreen()
                     }
-                }
-                if sourcePath != nil || !captionTracks.isEmpty || !danmakuTracks.isEmpty {
-                    HStack(spacing: 4) {
-                        Spacer(minLength: 0)
+                    if sourcePath != nil || !captionTracks.isEmpty || !danmakuTracks.isEmpty {
                         Button {
                             guard !danmakuTracks.isEmpty else { return }
                             danmakuOn.toggle()
                         } label: {
                             DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
                                 .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
-                                .frame(width: 44, height: 44)
+                                .frame(width: 40, height: 40)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -537,26 +546,26 @@ struct MediaPlayerView: View {
                                 Image(systemName: "magnifyingglass")
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: 40, height: 40)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
                         }
-                        cueMenu(lyrics: false)
+                        cueMenu(lyrics: false, light: true)
                     }
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, max(12, safeBottom + 6))
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
+        .padding(.bottom, max(6, safeBottom))
         .background(
-            LinearGradient(colors: [c.bg.opacity(0), c.bg.opacity(0.86)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
         )
     }
 
-    private var speedMenu: some View {
+    private func speedMenu(light: Bool = false) -> some View {
         Menu {
             ForEach(rates, id: \.self) { rate in
                 Button(rate == 1 ? (en ? "Normal" : "正常") : String(format: "%gx", rate)) {
@@ -566,14 +575,14 @@ struct MediaPlayerView: View {
         } label: {
             Text(speed == 1 ? (en ? "Speed" : "倍速") : String(format: "%gx", speed))
                 .font(.system(size: 13 * scale, weight: .semibold))
-                .foregroundStyle(c.blue)
-                .frame(minWidth: 44, minHeight: 44)
+                .foregroundStyle(light ? Color.white : c.blue)
+                .frame(minWidth: 40, minHeight: 40)
         }
         .accessibilityLabel(en ? "Speed" : "倍速")
     }
 
     @ViewBuilder
-    private func cueMenu(lyrics: Bool) -> some View {
+    private func cueMenu(lyrics: Bool, light: Bool = false) -> some View {
         if captionTracks.isEmpty {
             EmptyView()
         } else {
@@ -595,8 +604,8 @@ struct MediaPlayerView: View {
             } label: {
                 Text(lyrics ? (en ? "Lyrics" : "歌词") : (en ? "Captions" : "字幕"))
                     .font(.system(size: 13 * scale, weight: .semibold))
-                    .foregroundStyle(c.blue)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .foregroundStyle(light ? Color.white : c.blue)
+                    .frame(minWidth: 40, minHeight: 40)
             }
             .accessibilityLabel(lyrics ? (en ? "Lyrics" : "歌词") : (en ? "Captions" : "字幕"))
         }
