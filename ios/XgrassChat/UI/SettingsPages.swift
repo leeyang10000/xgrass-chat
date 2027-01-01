@@ -219,7 +219,11 @@ struct ModelsSettingsPage: View {
         }
         .task { await load() }
         .sheet(isPresented: $showEditor) {
-            ProviderEditorView(settings: settings, editing: editorTarget) {
+            ProviderEditorView(
+                settings: settings,
+                editing: editorTarget,
+                taken: Set((providers?.providers ?? []).map(\.id))
+            ) {
                 showEditor = false
                 Task { await load() }
             }
@@ -528,11 +532,16 @@ struct ModelPickerView: View {
 struct ProviderEditorView: View {
     @ObservedObject var settings: SettingsRepository
     let editing: JSONValue?
+    var taken: Set<String> = []
     let onDone: () -> Void
     @State private var name = ""
     @State private var baseUrl = ""
     @State private var apiKey = ""
     @State private var modelsText = ""
+    @State private var source = "custom"
+    @State private var catalogId = ""
+    @State private var env: [String] = []
+    @State private var baseUrlEnv: [String] = []
     @State private var busy = false
     @State private var fetching = false
     @State private var error: String? = nil
@@ -542,43 +551,131 @@ struct ProviderEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var editingId: String? { editing?.strOrNull("id") }
+    private var isNew: Bool { editingId == nil }
+    private var catalogMode: Bool { isNew && source == "catalog" }
     private var editingProvider: ProviderView? { editing.map { ProviderView.from($0) } }
+    private var available: [CatalogProviderEntry] { ProviderCatalog.available(taken: taken) }
+    private var selectedCatalog: CatalogProviderEntry? { ProviderCatalog.byId(catalogId) }
 
     var body: some View {
         VStack(spacing: 0) {
-            XScreenHeader(title: editingId == nil ? "添加提供商" : "编辑提供商", onBack: { if !busy { dismiss() } })
+            XScreenHeader(title: isNew ? "添加提供商" : "编辑提供商", onBack: { if !busy { dismiss() } })
             SettingsPageScroll {
                 if let error { XBanner(text: error, kind: .error) }
-                XFieldLabel(text: "名称")
-                XTextField(placeholder: "例如：OpenAI", text: $name)
-                XFieldLabel(text: "接口地址", hint: "以 http:// 或 https:// 开头；内置/目录提供商可留空")
-                XTextField(placeholder: "https://api.example.com/v1", text: $baseUrl)
-                XFieldLabel(text: "API Key", hint: editingProvider?.hasApiKey == true ? "已配置密钥；留空保持不变" : "可选")
-                XTextField(placeholder: editingProvider?.hasApiKey == true ? "已配置，留空不变" : "输入 API Key", text: $apiKey, secure: true)
-                HStack {
-                    XFieldLabel(text: "模型列表（每行 id 或 id|显示名）")
-                    Spacer()
-                    XButton(text: fetching ? "获取中…" : "获取模型", kind: .secondary, enabled: !fetching && !baseUrl.isEmpty) {
-                        fetchRemote()
+                if isNew {
+                    addModeRow
+                    Text(catalogMode
+                         ? "从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。保存后会自动使用该提供商的内置模型列表。"
+                         : "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic / Gemini 协议的接口，需填写 API 地址和模型。")
+                        .font(.system(size: 12 * scale)).foregroundStyle(c.muted)
+                    if catalogMode {
+                        if available.isEmpty {
+                            Text("目录中的提供商都已添加，可以改用自定义模型 API。")
+                                .font(.system(size: 12 * scale)).foregroundStyle(c.muted)
+                        } else {
+                            XSelectRow(
+                                label: "提供商",
+                                options: available.map { ($0.id, $0.displayName) },
+                                value: catalogId,
+                                enabled: !busy
+                            ) { pickCatalog($0) }
+                        }
                     }
                 }
-                XTextField(placeholder: "model-id\nmodel-2|显示名", text: $modelsText, axis: .vertical, lineLimit: 4...12)
+                XFieldLabel(text: "名称")
+                XTextField(placeholder: "例如：OpenAI", text: $name)
+                XFieldLabel(text: "接口地址", hint: source != "custom" ? "目录提供商可留空，使用内置地址" : "以 http:// 或 https:// 开头")
+                XTextField(placeholder: selectedCatalog?.baseUrl.isEmpty == false ? selectedCatalog!.baseUrl : "https://api.example.com/v1", text: $baseUrl)
+                XFieldLabel(text: "API Key", hint: editingProvider?.hasApiKey == true ? "已配置密钥；留空保持不变" : "可选")
+                XTextField(placeholder: editingProvider?.hasApiKey == true ? "已配置，留空不变" : "输入 API Key", text: $apiKey, secure: true)
+                if catalogMode {
+                    Text("保存后会自动使用该提供商的内置模型列表。")
+                        .font(.system(size: 12 * scale)).foregroundStyle(c.muted)
+                } else {
+                    HStack {
+                        XFieldLabel(text: "模型列表（每行 id 或 id|显示名）")
+                        Spacer()
+                        XButton(
+                            text: fetching ? "获取中…" : "获取模型",
+                            kind: .secondary,
+                            enabled: !fetching && (!baseUrl.isEmpty || selectedCatalog?.fetchesRemote == true)
+                        ) { fetchRemote() }
+                    }
+                    XTextField(placeholder: "model-id\nmodel-2|显示名", text: $modelsText, axis: .vertical, lineLimit: 4...12)
+                }
                 XButton(text: busy ? "保存中…" : "保存提供商", kind: .primary, enabled: !busy, fullWidth: true) {
                     save()
                 }
             }
         }
         .background(c.bg.ignoresSafeArea())
-        .onAppear {
-            guard !initialized else { return }
-            initialized = true
-            guard let provider = editingProvider else { return }
+        .onAppear { bootstrap() }
+    }
+
+    private var addModeRow: some View {
+        HStack(spacing: 2) {
+            addModeChip("第三方模型提供商", selected: catalogMode, enabled: !available.isEmpty) {
+                if let first = available.first { pickCatalog(first.id) }
+            }
+            addModeChip("自定义模型 API", selected: !catalogMode, enabled: true) {
+                source = "custom"
+                catalogId = ""
+                env = []
+                baseUrlEnv = []
+                if editingId == nil { name = ""; baseUrl = ""; modelsText = "" }
+            }
+        }
+        .padding(3)
+        .background(c.bgSoft)
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(c.border, lineWidth: 0.5))
+    }
+
+    private func addModeChip(_ title: String, selected: Bool, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13 * scale, weight: selected ? .semibold : .medium))
+                .foregroundStyle(!enabled ? c.caption : (selected ? c.text : c.secondary))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(selected ? c.surface : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func bootstrap() {
+        guard !initialized else { return }
+        initialized = true
+        if let provider = editingProvider {
             name = provider.displayName
             baseUrl = provider.baseUrl
+            source = provider.source
+            env = provider.env
+            baseUrlEnv = provider.baseUrlEnv
             modelsText = provider.models.map { model in
                 model.name.isEmpty || model.name == model.id ? model.id : "\(model.id)|\(model.name)"
             }.joined(separator: "\n")
+            return
         }
+        if let first = available.first {
+            pickCatalog(first.id)
+        } else {
+            source = "custom"
+        }
+    }
+
+    private func pickCatalog(_ id: String) {
+        guard let entry = ProviderCatalog.byId(id) else { return }
+        catalogId = entry.id
+        name = entry.displayName
+        baseUrl = ""
+        source = "catalog"
+        env = entry.env
+        baseUrlEnv = entry.baseUrlEnv
+        modelsText = ""
+        error = nil
     }
 
     private func parsedModels() -> [ProviderModel] {
@@ -596,8 +693,11 @@ struct ProviderEditorView: View {
         Task {
             defer { fetching = false }
             do {
-                let remote = try await settings.listRemoteModels(baseUrl: baseUrl.trimmingCharacters(in: .whitespaces),
-                                                                 apiKey: apiKey.isEmpty ? nil : apiKey, providerId: editingId)
+                let remote = try await settings.listRemoteModels(
+                    baseUrl: baseUrl.trimmingCharacters(in: .whitespaces),
+                    apiKey: apiKey.isEmpty ? nil : apiKey,
+                    providerId: catalogId.isEmpty ? editingId : catalogId
+                )
                 if remote.isEmpty { error = "未获取到模型列表" }
                 else {
                     modelsText = remote.map { $0.name.isEmpty || $0.name == $0.id ? $0.id : "\($0.id)|\($0.name)" }.joined(separator: "\n")
@@ -610,19 +710,27 @@ struct ProviderEditorView: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { error = "请填写名称"; return }
-        if editingId == nil && base.isEmpty { error = "请填写接口地址"; return }
+        if source == "custom" && isNew && base.isEmpty { error = "请填写接口地址"; return }
         if !base.isEmpty && !base.lowercased().hasPrefix("http://") && !base.lowercased().hasPrefix("https://") {
             error = "接口地址需以 http:// 或 https:// 开头"; return
         }
         let models = parsedModels()
-        guard !models.isEmpty else { error = "至少添加一个模型"; return }
+        if source == "custom" && models.isEmpty { error = "至少添加一个模型"; return }
         var body: JSONValue = [
-            "displayName": .string(trimmedName), "baseUrl": .string(base),
-            "source": .string(editing?.str("source", "custom") ?? "custom"),
+            "displayName": .string(trimmedName),
+            "baseUrl": .string(base),
+            "source": .string(source),
             "models": .array(models.map { $0.toJSON() }),
         ]
-        if let id = editingId { body.set("id", .string(id)) }
-        else {
+        if !env.isEmpty { body.set("env", .array(env.map { .string($0) })) }
+        if !baseUrlEnv.isEmpty { body.set("baseUrlEnv", .array(baseUrlEnv.map { .string($0) })) }
+        if let id = editingId {
+            body.set("id", .string(id))
+        } else if catalogMode {
+            guard let catalogId = selectedCatalog?.id, !catalogId.isEmpty else { error = "请选择提供商"; return }
+            if taken.contains(catalogId) { error = "该提供商已添加"; return }
+            body.set("id", .string(catalogId))
+        } else {
             let baseId = trimmedName.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
             body.set("id", .string(baseId.isEmpty ? "provider" : baseId))

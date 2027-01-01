@@ -456,6 +456,15 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertFalse(state.busy)
     }
 
+    func testProviderCatalogListsPresetsAndFiltersTaken() {
+        XCTAssertTrue(ProviderCatalog.all.contains(where: { $0.id == "opencode" && $0.displayName == "opencode" }))
+        XCTAssertTrue(ProviderCatalog.all.contains(where: { $0.id == "openai" }))
+        XCTAssertEqual(ProviderCatalog.byId("opencode-go")?.fetchesRemote, true)
+        XCTAssertEqual(ProviderCatalog.byId("opencode")?.fetchesRemote, false)
+        XCTAssertFalse(ProviderCatalog.available(taken: ["opencode", "openai"]).contains(where: { $0.id == "opencode" }))
+        XCTAssertTrue(ProviderCatalog.available(taken: ["opencode"]).contains(where: { $0.id == "anthropic" }))
+    }
+
     func testConnectionRouteLabelUsesLanRelayLocalOrDisconnected() {
         XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "lan", locale: "en"), "LAN")
         XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "account-lan", locale: "zh"), "局域网")

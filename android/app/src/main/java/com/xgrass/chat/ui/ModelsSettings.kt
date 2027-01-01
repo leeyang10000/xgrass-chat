@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.mutableStateListOf
@@ -51,8 +52,10 @@ import androidx.compose.ui.unit.sp
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.CatalogProviderEntry
 import com.xgrass.chat.data.HarnessApi
 import com.xgrass.chat.data.Json
+import com.xgrass.chat.data.ProviderCatalog
 import com.xgrass.chat.data.ProviderModel
 import com.xgrass.chat.data.ProviderView
 import com.xgrass.chat.data.ProvidersPayload
@@ -114,6 +117,25 @@ private data class ProviderEditForm(
     val fetching: Boolean = false,
     val error: String? = null,
     val envStatus: Map<String, Boolean> = emptyMap(),
+    val isNew: Boolean = false,
+)
+
+private fun formFromCatalog(entry: CatalogProviderEntry, apiKey: String = "") = ProviderEditForm(
+    id = entry.id,
+    displayName = entry.displayName,
+    baseUrl = "",
+    apiKey = apiKey,
+    hasSavedKey = false,
+    models = emptyList(),
+    source = "catalog",
+    env = entry.env,
+    baseUrlEnv = entry.baseUrlEnv,
+    isNew = true,
+)
+
+private fun emptyCustomForm(apiKey: String = "") = ProviderEditForm(
+    id = null, displayName = "", baseUrl = "", apiKey = apiKey, hasSavedKey = false,
+    models = emptyList(), source = "custom", isNew = true,
 )
 
 @Composable
@@ -182,14 +204,15 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     }
 
     fun openEditor(provider: ProviderView?) {
-        editing = if (provider == null) ProviderEditForm(
-            id = null, displayName = "", baseUrl = "", apiKey = "", hasSavedKey = false,
-            models = emptyList(), source = "custom",
-        ) else ProviderEditForm(
+        editing = if (provider == null) {
+            val taken = payload?.providers.orEmpty().map { it.id }.toSet()
+            val available = ProviderCatalog.available(taken)
+            if (available.isNotEmpty()) formFromCatalog(available.first()) else emptyCustomForm()
+        } else ProviderEditForm(
             id = provider.id, displayName = provider.displayName, baseUrl = provider.baseUrl,
             apiKey = "", hasSavedKey = provider.hasApiKey, models = provider.models,
             source = provider.source, env = provider.env, baseUrlEnv = provider.baseUrlEnv,
-            retryMode = provider.retryMode,
+            retryMode = provider.retryMode, isNew = false,
         )
         if (provider != null && provider.env.isNotEmpty()) {
             scope.launch {
@@ -209,14 +232,23 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
             editing = form.copy(error = "接口地址需以 http:// 或 https:// 开头"); return
         }
         val models = form.models.filter { it.id.isNotBlank() }
-        if (models.isEmpty()) { editing = form.copy(error = "至少添加一个模型"); return }
+        if (form.source == "custom" && models.isEmpty()) { editing = form.copy(error = "至少添加一个模型"); return }
         val existing = payload?.providers.orEmpty()
-        val id = form.id ?: run {
-            val baseId = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "provider" }
-            var candidate = baseId
-            var n = 2
-            while (existing.any { it.id == candidate }) { candidate = "$baseId-${n++}" }
-            candidate
+        val id = if (form.source == "catalog") {
+            val catalogId = form.id?.trim().orEmpty()
+            if (catalogId.isEmpty()) { editing = form.copy(error = "请选择提供商"); return }
+            if (form.isNew && existing.any { it.id == catalogId }) {
+                editing = form.copy(error = "该提供商已添加"); return
+            }
+            catalogId
+        } else {
+            form.id ?: run {
+                val baseId = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "provider" }
+                var candidate = baseId
+                var n = 2
+                while (existing.any { it.id == candidate }) { candidate = "$baseId-${n++}" }
+                candidate
+            }
         }
         val body = Json.obj(
             "id" to id,
@@ -245,7 +277,10 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
 
     fun fetchRemoteModels(form: ProviderEditForm) {
         val base = form.baseUrl.trim()
-        if (base.isEmpty()) { editing = form.copy(error = "请先填写接口地址"); return }
+        val catalog = form.id?.let { ProviderCatalog.byId(it) }
+        if (base.isEmpty() && catalog?.fetchesRemote != true) {
+            editing = form.copy(error = "请先填写接口地址"); return
+        }
         editing = form.copy(fetching = true, error = null)
         scope.launch {
             try {
@@ -274,6 +309,7 @@ internal fun ModelsPage(container: AppContainer, session: SessionInfo?, onBack: 
     if (currentEdit != null) {
         ProviderEditorPage(
             form = currentEdit,
+            takenIds = payload?.providers.orEmpty().map { it.id }.toSet(),
             onChange = { editing = it },
             onBack = { editing = null },
             onForceClose = { editing = null },
@@ -607,6 +643,7 @@ private fun modelEffortOptions(providerId: String, model: ProviderModel, payload
 @Composable
 private fun ProviderEditorPage(
     form: ProviderEditForm,
+    takenIds: Set<String>,
     onChange: (ProviderEditForm) -> Unit,
     onBack: () -> Unit,
     onForceClose: () -> Unit,
@@ -614,6 +651,8 @@ private fun ProviderEditorPage(
     onFetchModels: (ProviderEditForm) -> Unit,
 ) {
     val c = LocalXColors.current
+    val available = remember(takenIds) { ProviderCatalog.available(takenIds) }
+    val catalogMode = form.isNew && form.source == "catalog"
     var confirmDiscard by remember { mutableStateOf(false) }
     val nameFocus = remember { FocusRequester() }
     val baseFocus = remember { FocusRequester() }
@@ -640,7 +679,7 @@ private fun ProviderEditorPage(
 
     Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
         TopBar(
-            title = if (form.id == null) "添加提供商" else "编辑提供商",
+            title = if (form.isNew) "添加提供商" else "编辑提供商",
             subtitle = "正在配置：${form.displayName.ifBlank { form.id ?: "新提供商" }}",
             onBack = { requestBack() },
             actions = { Text("保存", color = if (form.saving) c.muted else c.blue, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(enabled = !form.saving) { onSave(form) }.padding(12.dp)) },
@@ -663,6 +702,43 @@ private fun ProviderEditorPage(
                     color = c.muted, fontSize = 11.sp,
                 )
             }
+            if (form.isNew) {
+                Spacer(Modifier.height(12.dp))
+                AddProviderModeRow(
+                    catalog = catalogMode,
+                    catalogEnabled = available.isNotEmpty(),
+                    onCatalog = {
+                        val picked = available.firstOrNull { it.id == form.id } ?: available.firstOrNull()
+                        if (picked != null) onChange(formFromCatalog(picked, form.apiKey))
+                    },
+                    onCustom = { onChange(emptyCustomForm(form.apiKey)) },
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (catalogMode) "从内置目录中选择 OpenAI、Anthropic、Kimi 等提供商，填入其 API 密钥即可使用。保存后会自动使用该提供商的内置模型列表。"
+                    else "连接中转站、自部署服务或其他兼容 OpenAI / Anthropic / Gemini 协议的接口，需填写 API 地址和模型。",
+                    color = c.muted, fontSize = 12.sp,
+                )
+                if (catalogMode) {
+                    if (available.isEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("目录中的提供商都已添加，可以改用自定义模型 API。", color = c.muted, fontSize = 12.sp)
+                    } else {
+                        Spacer(Modifier.height(10.dp))
+                        SettingsGroup {
+                            SettingsSelectRow(
+                                title = "提供商",
+                                options = available.map { it.id to it.displayName },
+                                value = form.id.orEmpty(),
+                                enabled = !form.saving,
+                                onSelect = { id ->
+                                    ProviderCatalog.byId(id)?.let { onChange(formFromCatalog(it, form.apiKey)) }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(12.dp))
             FieldLabel("名称")
             XTextField(
@@ -673,10 +749,11 @@ private fun ProviderEditorPage(
                 focusRequester = nameFocus,
             )
             Spacer(Modifier.height(12.dp))
-            FieldLabel("接口地址")
+            FieldLabel("接口地址", if (form.source != "custom") "目录提供商可留空，使用内置地址" else null)
             XTextField(
                 value = form.baseUrl, onValueChange = { onChange(form.copy(baseUrl = it, error = null)) },
-                placeholder = "https://api.example.com", enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
+                placeholder = ProviderCatalog.byId(form.id.orEmpty())?.baseUrl?.takeIf { it.isNotBlank() } ?: "https://api.example.com",
+                enabled = !form.saving, modifier = Modifier.fillMaxWidth(),
                 keyboardType = KeyboardType.Uri,
                 imeAction = ImeAction.Next,
                 onImeAction = { keyFocus.requestFocus() },
@@ -695,6 +772,9 @@ private fun ProviderEditorPage(
                 focusRequester = keyFocus,
             )
             Spacer(Modifier.height(14.dp))
+            if (catalogMode) {
+                Text("保存后会自动使用该提供商的内置模型列表。", color = c.muted, fontSize = 12.sp)
+            } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("模型列表", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                 if (form.fetching) {
@@ -768,6 +848,7 @@ private fun ProviderEditorPage(
                     style = XType.base(13f, 1.4f, FontWeight.Medium),
                 )
             }
+            }
             if (form.error != null) {
                 Spacer(Modifier.height(4.dp))
                 Text(form.error, color = c.muted, style = MaterialTheme.typography.bodySmall)
@@ -789,6 +870,60 @@ private fun ProviderEditorPage(
             confirmLabel = "放弃", danger = true,
             onConfirm = { confirmDiscard = false; onForceClose() },
             onDismiss = { confirmDiscard = false },
+        )
+    }
+}
+
+@Composable
+private fun AddProviderModeRow(
+    catalog: Boolean,
+    catalogEnabled: Boolean,
+    onCatalog: () -> Unit,
+    onCustom: () -> Unit,
+) {
+    val c = LocalXColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(c.bgSoft, RoundedCornerShape(11.dp))
+            .border(UiRadius.hairline, c.border, RoundedCornerShape(11.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        AddProviderModeChip("第三方模型提供商", selected = catalog, enabled = catalogEnabled, onClick = onCatalog, modifier = Modifier.weight(1f))
+        AddProviderModeChip("自定义模型 API", selected = !catalog, enabled = true, onClick = onCustom, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun AddProviderModeChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalXColors.current
+    Box(
+        modifier
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) c.surface else Color.Transparent)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = when {
+                !enabled -> c.caption
+                selected -> c.text
+                else -> c.secondary
+            },
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
