@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" role="img" aria-labelledby="share-logo-title">
+  <title id="share-logo-title">Share</title>
+  <rect x="8" y="3.5" width="12" height="14" rx="2"/>
+  <path d="M16 17.5v1A2 2 0 0 1 14 20.5H4.5A2 2 0 0 1 2.5 18.5v-9A2 2 0 0 1 4.5 7.5H8"/>
+</svg>

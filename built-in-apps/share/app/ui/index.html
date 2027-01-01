@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Share</title>
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="theme.js"></script>
+  </head>
+  <body>
+    <div id="sh-app" class="sh-app" data-pane="pad">
+      <header class="sh-bar">
+        <div class="sh-brand">
+          <span class="sh-brand-mark" data-icon="share" aria-hidden="true"></span>
+          <h1 id="sh-title" class="sh-title"></h1>
+        </div>
+        <div class="sh-tabs" role="tablist">
+          <button id="sh-tab-pad" class="sh-tab" type="button" role="tab" aria-controls="sh-pad" aria-selected="true"></button>
+          <button id="sh-tab-files" class="sh-tab" type="button" role="tab" aria-controls="sh-files" aria-selected="false"></button>
+        </div>
+        <span id="sh-live" class="sh-live" data-state="connecting" role="img">
+          <span class="sh-live-dot" aria-hidden="true"></span>
+          <span id="sh-live-label" class="sh-live-label"></span>
+        </span>
+      </header>
+      <main class="sh-page">
+        <aside id="sh-files" class="sh-files" aria-labelledby="sh-files-title">
+          <div class="sh-files-head">
+            <h2 id="sh-files-title" class="sh-files-title"></h2>
+            <button id="sh-upload" class="sh-btn sh-btn-primary" type="button">
+              <span data-icon="upload" aria-hidden="true"></span>
+              <span id="sh-upload-label"></span>
+            </button>
+            <input id="sh-file-input" class="sh-sr" type="file" multiple />
+          </div>
+          <div class="sh-search-field">
+            <span data-icon="search" class="sh-search-icon" aria-hidden="true"></span>
+            <input id="sh-search" type="search" spellcheck="false" autocomplete="off" enterkeyhint="search" />
+            <button id="sh-search-clear" class="sh-btn sh-icon-btn sh-search-clear" type="button" hidden>
+              <span data-icon="close" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div id="sh-file-list" class="sh-file-list" role="list"></div>
+          <div id="sh-files-empty" class="sh-empty" hidden>
+            <span class="sh-empty-mark" data-icon="file" aria-hidden="true"></span>
+            <p id="sh-empty-title" class="sh-empty-title"></p>
+            <p id="sh-empty-hint" class="sh-empty-hint"></p>
+          </div>
+        </aside>
+        <section id="sh-pad" class="sh-pad" aria-labelledby="sh-pad-title">
+          <label id="sh-pad-title" class="sh-sr" for="sh-editor"></label>
+          <textarea id="sh-editor" class="sh-editor" spellcheck="true"></textarea>
+        </section>
+      </main>
+      <footer class="sh-foot">
+        <span id="sh-foot-save"></span>
+        <span id="sh-foot-files"></span>
+      </footer>
+      <div id="sh-drop" class="sh-drop" hidden>
+        <span data-icon="upload" aria-hidden="true"></span>
+        <span id="sh-drop-label"></span>
+      </div>
+      <div id="sh-banner" class="sh-banner" role="status" hidden></div>
+      <div id="sh-live-region" class="sh-sr" aria-live="polite" aria-atomic="true"></div>
+      <dialog id="sh-dialog" class="sh-dialog" aria-labelledby="sh-dialog-title"></dialog>
+    </div>
+    <script src="lib.js" defer></script>
+    <script src="i18n.js" defer></script>
+    <script src="icons.js" defer></script>
+    <script src="app.js" defer></script>
+  </body>
+</html>

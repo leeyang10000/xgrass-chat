@@ -1,0 +1,62 @@
+{
+  "id": "share",
+  "name": "Share",
+  "version": "0.1.0",
+  "description": "Node-local shared notepad and file drop. Every client connected to this node sees the same pad and files.",
+  "i18n": {
+    "zh": {
+      "name": "共享",
+      "description": "本机节点上的共享编辑框和文件投递。连到同一节点的所有客户端看到同一份草稿和文件。"
+    }
+  },
+  "channel": "release",
+  "icon": "⧉",
+  "category": "system",
+  "multiInstance": false,
+  "ui": {
+    "type": "static",
+    "entry": "ui/index.html"
+  },
+  "mcp": [
+    {
+      "name": "share",
+      "service": "main",
+      "path": "/mcp",
+      "aliases": {
+        "share_read": "pad_read",
+        "share_write": "pad_write",
+        "share_list": "files_list",
+        "share_get": "files_get",
+        "share_put": "files_put",
+        "share_delete": "files_delete"
+      }
+    }
+  ],
+  "skills": [
+    "skills/share/SKILL.md"
+  ],
+  "xgrassChatVersionRequirement": ">=0.1.0",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "protocolVersion": 1,
+  "autostart": true,
+  "capabilities": [
+    "ui.show",
+    "ui.focus"
+  ],
+  "services": [
+    {
+      "id": "main",
+      "runtime": "node",
+      "script": "service/server.js",
+      "waitFor": {
+        "type": "http",
+        "path": "/health",
+        "timeoutMs": 8000
+      }
+    }
+  ]
+}
