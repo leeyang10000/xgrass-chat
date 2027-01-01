@@ -357,7 +357,7 @@ class HarnessApiTest {
         assertEquals("Phone", body.str("name"))
         assertFalse(body.has("token"))
 
-        val custom = "xg_custom_token_0123456789abcdefghijklmnop"
+        val custom = "Newline1"
         server.enqueue(jsonResponse(response.replace("xg_generated_token_000000000000", custom)))
         val created = runBlocking { api.createKey("Custom", custom) }
         assertEquals(custom, created.token)
@@ -381,6 +381,34 @@ class HarnessApiTest {
         } catch (e: HarnessError) {
             assertEquals("invalid_response", e.code)
         }
+    }
+
+    @Test
+    fun createNodeManagedKeyPostsOptionalCustomToken() {
+        val response =
+            """{"revision":5,"key":{"id":"key_phone","name":"Phone","default":false},"token":"xg_generated_token_000000000000","token_once":true}"""
+        server.enqueue(jsonResponse(response))
+        val api = HarnessApi(origin(), "xg_key", allowLoopbackHttp = true)
+        runBlocking { api.createNodeManagedKey("Phone") }
+        val generated = Json.parseObject(server.takeRequest().body.readUtf8())!!
+        assertEquals("Phone", generated.str("name"))
+        assertFalse(generated.has("token"))
+
+        val custom = "Newline1"
+        server.enqueue(jsonResponse(response.replace("xg_generated_token_000000000000", custom)))
+        val created = runBlocking { api.createNodeManagedKey("Custom", custom) }
+        assertEquals(custom, created.token)
+        val customReq = server.takeRequest()
+        assertEquals("POST", customReq.method)
+        assertEquals("/api/node/keys", customReq.path)
+        val customBody = Json.parseObject(customReq.body.readUtf8())!!
+        assertEquals("Custom", customBody.str("name"))
+        assertEquals(custom, customBody.str("token"))
+
+        server.enqueue(jsonResponse(response))
+        runBlocking { api.createNodeManagedKey("Blank", "   ") }
+        val blankBody = Json.parseObject(server.takeRequest().body.readUtf8())!!
+        assertFalse(blankBody.has("token"))
     }
 
     @Test

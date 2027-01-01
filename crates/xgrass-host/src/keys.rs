@@ -320,19 +320,18 @@ fn migrate_node_tables(
     Ok(harness_id)
 }
 
-/// Validate a node API token (`xg_` plus 32–128 URL-safe characters).
+/// Validate a node API token. Manual keys are 1–128 ASCII letters, digits,
+/// `_` or `-` (no `xg_` prefix required). Generated keys still use `xg_`.
 /// The error never echoes the rejected input.
 pub fn parse_node_api_token(raw: &str) -> Result<String, String> {
-    let valid = raw.strip_prefix("xg_").is_some_and(|suffix| {
-        (32..=128).contains(&suffix.len())
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    });
+    let valid = (1..=128).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     if valid {
         Ok(raw.to_string())
     } else {
-        Err("invalid_token: API key must match xg_[A-Za-z0-9_-]{32,128}".into())
+        Err("invalid_token: API key must be 1–128 letters, digits, _ or -".into())
     }
 }
 
@@ -357,7 +356,7 @@ fn seed_configured_key(
     let token = key
         .to_str()
         .and_then(|raw| parse_node_api_token(raw).ok())
-        .ok_or("XGRASS_DEFAULT_API_KEY must match xg_[A-Za-z0-9_-]{32,128}")?;
+        .ok_or("XGRASS_DEFAULT_API_KEY must be 1–128 letters, digits, _ or -")?;
     insert_default_key_tx(tx, master_key, Some(&token))?;
     Ok(true)
 }
@@ -1465,24 +1464,36 @@ mod tests {
         // Surrounding whitespace is trimmed before validation/storage.
         let trimmed = store.create_key("Trimmed", Some(&format!("  {token}\n")));
         assert!(matches!(trimmed, Err(error) if error.starts_with("token_conflict")));
+
+        let short = store.create_key("Short", Some("Newline1")).unwrap();
+        assert_eq!(short.token, "Newline1");
+        assert_eq!(
+            store
+                .authenticate_api_token("Newline1")
+                .unwrap()
+                .unwrap()
+                .0,
+            short.meta.id
+        );
     }
 
     #[test]
     fn create_key_rejects_invalid_custom_token_without_echoing_input() {
         let dir = tempfile::tempdir().unwrap();
         let store = HarnessStore::open(dir.path()).unwrap();
-        let valid_suffix = "a".repeat(32);
         let invalid_tokens = [
-            "xg_short".to_string(),
-            format!("bad_{valid_suffix}"),
-            format!("xg_{} {}", &"a".repeat(31), "b"),
-            format!("xg_{}密钥", &"a".repeat(30)),
-            format!("xg_{}", "a".repeat(129)),
+            "has space".to_string(),
+            "密钥abc".to_string(),
+            "abc@123".to_string(),
+            "a".repeat(129),
         ];
         for raw in invalid_tokens {
             let error = store.create_key("Bad", Some(&raw)).err().unwrap();
             assert!(error.starts_with("invalid_token: "), "{error}");
-            assert!(error.contains("xg_[A-Za-z0-9_-]{32,128}"), "{error}");
+            assert!(
+                error.contains("1–128 letters, digits, _ or -"),
+                "{error}"
+            );
             assert!(!error.contains(&raw), "error echoed token: {error}");
         }
     }
@@ -1565,8 +1576,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let open = |key: &str| HarnessStore::open_with_default_key(dir.path(), Some(key.as_ref()));
         for invalid in [
-            "xg_short",
-            "bad_prefix_012345678901234567890123456789012345",
+            "has space",
+            "密钥abc",
+            "abc@123",
             "xg_01234567890123456789012345678901 ",
         ] {
             let error = open(invalid).err().unwrap();

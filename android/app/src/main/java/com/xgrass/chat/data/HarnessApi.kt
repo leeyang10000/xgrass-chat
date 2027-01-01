@@ -332,8 +332,11 @@ class HarnessApi(
     }
 
     /** Create a node-managed key (`POST /api/node/keys`). The token is shown once. */
-    suspend fun createNodeManagedKey(name: String): CreatedNodeKey {
-        val payload = requestJson("POST", "/api/node/keys", Json.obj("name" to name))
+    suspend fun createNodeManagedKey(name: String, token: String? = null): CreatedNodeKey {
+        val body = Json.obj("name" to name)
+        val customToken = token?.trim()
+        if (!customToken.isNullOrEmpty()) body.addProperty("token", customToken)
+        val payload = requestJson("POST", "/api/node/keys", body)
             ?: throw HarnessError("节点未返回新 Key 令牌", code = "invalid_response")
         val token = payload.strOrNull("token")?.takeIf { it.isNotEmpty() }
             ?: throw HarnessError("节点未返回新 Key 令牌", code = "invalid_response")

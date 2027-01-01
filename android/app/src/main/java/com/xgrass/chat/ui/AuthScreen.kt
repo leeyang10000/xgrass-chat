@@ -60,6 +60,7 @@ import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.NoticeTone
 import com.xgrass.chat.ui.components.XCardRowDivider
 import com.xgrass.chat.ui.components.XGroupTitle
+import com.xgrass.chat.ui.components.XInlineIconButton
 import com.xgrass.chat.ui.components.XNoticeBanner
 import kotlinx.coroutines.launch
 
@@ -118,6 +119,8 @@ private fun NodeKeysSection(container: AppContainer) {
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var newName by remember { mutableStateOf("") }
+    var newToken by remember { mutableStateOf("") }
+    var showNewToken by remember { mutableStateOf(false) }
     var created by remember { mutableStateOf<CreatedNodeKey?>(null) }
     var createdCopied by remember { mutableStateOf(false) }
     var createBusy by remember { mutableStateOf(false) }
@@ -146,10 +149,39 @@ private fun NodeKeysSection(container: AppContainer) {
         }
     }
 
+    fun submitCreate() {
+        if (createBusy) return
+        if (newName.trim().isEmpty()) {
+            error = "请填写密钥名称"
+            return
+        }
+        createBusy = true
+        error = null
+        val generation = session?.generation
+        scope.launch {
+            val result = container.connections.createManagedNodeKey(newName, newToken)
+            createBusy = false
+            if (container.nodeManager.info.value?.generation != generation) return@launch
+            result.fold(
+                onSuccess = {
+                    created = it
+                    createdCopied = false
+                    newName = ""
+                    newToken = ""
+                    showNewToken = false
+                    loadKeys()
+                },
+                onFailure = { error = it.message ?: "创建失败" },
+            )
+        }
+    }
+
     LaunchedEffect(session?.generation) {
         created = null
         createdCopied = false
         newName = ""
+        newToken = ""
+        showNewToken = false
         notice = null
         error = null
         loadKeys()
@@ -210,34 +242,35 @@ private fun NodeKeysSection(container: AppContainer) {
                     placeholder = "密钥名称",
                     enabled = !createBusy,
                     modifier = Modifier.fillMaxWidth(),
+                    imeAction = ImeAction.Next,
+                )
+                FieldLabel("API Key", "留空则自动生成；手填须为字母或数字")
+                XTextField(
+                    value = newToken,
+                    onValueChange = { newToken = it },
+                    placeholder = "留空则自动生成",
+                    password = true,
+                    showPassword = showNewToken,
+                    enabled = !createBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    keyboardType = KeyboardType.Password,
                     imeAction = ImeAction.Done,
+                    onImeAction = { submitCreate() },
+                    trailing = {
+                        XInlineIconButton(
+                            icon = if (showNewToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = if (showNewToken) "隐藏 API Key" else "显示 API Key",
+                            onClick = { showNewToken = !showNewToken },
+                            enabled = !createBusy,
+                            visualSize = 32.dp,
+                            iconSize = 18.dp,
+                            tint = c.tertiary,
+                        )
+                    },
                 )
                 XButton(
                     text = if (createBusy) "创建中…" else "创建 API Key",
-                    onClick = {
-                        if (createBusy) return@XButton
-                        if (newName.trim().isEmpty()) {
-                            error = "请填写密钥名称"
-                            return@XButton
-                        }
-                        createBusy = true
-                        error = null
-                        val generation = session?.generation
-                        scope.launch {
-                            val result = container.connections.createManagedNodeKey(newName)
-                            createBusy = false
-                            if (container.nodeManager.info.value?.generation != generation) return@launch
-                            result.fold(
-                                onSuccess = {
-                                    created = it
-                                    createdCopied = false
-                                    newName = ""
-                                    loadKeys()
-                                },
-                                onFailure = { error = it.message ?: "创建失败" },
-                            )
-                        }
-                    },
+                    onClick = { submitCreate() },
                     enabled = !createBusy,
                 )
             }
@@ -392,7 +425,7 @@ fun AuthScreen(container: AppContainer, onBack: () -> Unit, onRequireLogin: (() 
         } else {
             Text(if (en) "Enter the node API key to add this device to your account." else "输入节点生成的 API Key，节点会出现在账号认领列表。", color = c.secondary)
             Spacer(Modifier.height(12.dp))
-            XTextField(input, { input = it; error = null }, placeholder = if (en) "Node API key starting with xg_" else "xg_ 开头的节点 API Key",
+            XTextField(input, { input = it; error = null }, placeholder = if (en) "Node API key" else "节点 API Key",
                 password = true, enabled = !busy, modifier = Modifier.fillMaxWidth(), keyboardType = KeyboardType.Password,
                 imeAction = ImeAction.Done, onImeAction = { submit() })
             Spacer(Modifier.height(12.dp))

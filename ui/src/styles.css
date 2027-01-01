@@ -13435,6 +13435,9 @@ html.tauri .chat-viewport > .task-preview-body {
   flex: 1;
   width: 100%;
   min-width: 0;
+}
+
+.connection-input-wrap:has(.connection-input-icon) .connection-input {
   padding-left: 36px;
 }
 

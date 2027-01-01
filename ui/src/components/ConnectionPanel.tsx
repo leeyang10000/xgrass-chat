@@ -1144,7 +1144,7 @@ export function ConnectionPanel({
               </div>
             </div>
             <div className="connection-field">
-              <span>{L("节点 key（xg_…）", "Node key (xg_…)")}</span>
+              <span>{L("节点 key", "Node key")}</span>
               <div className="connection-input-wrap">
                 <KeyRound className="connection-input-icon" size={16} />
                 <input
@@ -1153,7 +1153,7 @@ export function ConnectionPanel({
                   type={showManualKey ? "text" : "password"}
                   value={localAddKey}
                   onChange={(event) => setLocalAddKey(event.target.value)}
-                  placeholder="xg_..."
+                  placeholder={L("节点 API Key", "Node API key")}
                   autoComplete="off"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void submitLocalAdd();
@@ -1233,7 +1233,7 @@ export function ConnectionPanel({
             </label>
             <div className="connection-field">
               <span className="connection-field-label">
-                {L("节点 key（xg_…）", "Node key (xg_…)")}
+                {L("节点 key", "Node key")}
                 <InfoTip
                   text={L(
                     "key 只会发送到该节点地址；知晓有效 key 即可直连，请只发给可信人员。",
@@ -1251,7 +1251,7 @@ export function ConnectionPanel({
                   onChange={(event) =>
                     setManualDraft((current) => ({ ...current, token: event.target.value }))
                   }
-                  placeholder="xg_..."
+                  placeholder={L("节点 API Key", "Node API key")}
                   autoComplete="off"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void submitManualAdd();
@@ -1306,7 +1306,7 @@ export function ConnectionPanel({
             </div>
             <div className="connection-field">
               <span className="connection-field-label">
-                {L("节点 key（xg_…）", "Node key (xg_…)")}
+                {L("节点 key", "Node key")}
                 <InfoTip
                   text={L(
                     "key 只会发送给这个局域网节点，并按节点 ID 记住；节点端口变化后仍会复用。",
@@ -1322,7 +1322,7 @@ export function ConnectionPanel({
                   type={showLanKey ? "text" : "password"}
                   value={lanKeyInput}
                   onChange={(event) => setLanKeyInput(event.target.value)}
-                  placeholder="xg_..."
+                  placeholder={L("节点 API Key", "Node API key")}
                   autoComplete="off"
                   autoFocus
                   onKeyDown={(event) => {
@@ -1559,8 +1559,8 @@ export function ConnectionPanel({
               <div className="connection-group-actions">
                 <InfoTip
                   text={L(
-                    "自动发现同一局域网内的节点；首次连接填写该节点的 xg_ key，之后按节点记住。",
-                    "Automatically discovers nodes on this LAN; enter a node's xg_ key once and it is remembered per node.",
+                    "自动发现同一局域网内的节点；首次连接填写该节点的 API Key，之后按节点记住。",
+                    "Automatically discovers nodes on this LAN; enter a node's API key once and it is remembered per node.",
                   )}
                 />
                 <button

@@ -343,8 +343,8 @@ export function AuthPanel({
     if (error instanceof HarnessError) {
       if (error.code === "invalid_token") {
         return L(
-          "API Key 格式无效，须为 xg_ 加 32–128 位字母数字 _-",
-          "Invalid API key: must be xg_ followed by 32–128 letters, digits, _ or -",
+          "API Key 格式无效，须为字母或数字",
+          "Invalid API key: use letters and digits only",
         );
       }
       if (error.code === "token_conflict") {
@@ -702,8 +702,8 @@ export function AuthPanel({
                 </div>
                 <span className="settings-hint">
                   {L(
-                    "手填须以 xg_ 开头；关闭后原值只显示一次。",
-                    "Custom keys must start with xg_; the value is shown only once after closing.",
+                    "手填须为字母或数字；关闭后原值只显示一次。",
+                    "Custom keys may use letters and digits; the value is shown only once after closing.",
                   )}
                 </span>
               </div>

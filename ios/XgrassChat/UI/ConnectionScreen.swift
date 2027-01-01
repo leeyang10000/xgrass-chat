@@ -597,7 +597,7 @@ private struct AuthClaimView: View {
                 } else {
                     Text("输入节点生成的 API Key，节点会出现在账号认领列表。")
                         .font(.system(size: 13 * scale)).foregroundStyle(c.secondary)
-                    XTextField(placeholder: "xg_ 开头的节点 API Key", text: $claimInput, secure: true)
+                    XTextField(placeholder: "节点 API Key", text: $claimInput, secure: true)
                     XButton(text: connections.claiming ? "认领中…" : "认领到账号",
                             kind: .primary, enabled: !connections.claiming && !claimInput.trimmingCharacters(in: .whitespaces).isEmpty,
                             fullWidth: true) {
@@ -857,7 +857,7 @@ private struct LanKeyDialog: View {
                 Text("\(prompt.candidate.host):\(prompt.candidate.port)").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                 if let error = prompt.error { XBanner(text: error, kind: .error) }
                 Text("API Key").font(.system(size: 12 * scale)).foregroundStyle(c.muted)
-                XTextField(placeholder: "xg_…", text: $key, secure: true)
+                XTextField(placeholder: "节点 API Key", text: $key, secure: true)
                 Toggle(isOn: $remember) {
                     Text("记住此设备").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
                 }.tint(c.primary)
@@ -904,7 +904,7 @@ private struct ManualNodeForm: View {
                     field("节点地址")
                     XTextField(placeholder: "https://node.example.com", text: $origin, keyboard: .URL)
                     field("节点 Key")
-                    XTextField(placeholder: "xg_…", text: $token, secure: true)
+                    XTextField(placeholder: "节点 API Key", text: $token, secure: true)
                     Text("仅连接你信任的节点。").font(.system(size: 12 * scale)).foregroundStyle(c.muted)
                     XButton(text: busy ? "验证中…" : "验证并连接", kind: .primary, enabled: !busy, fullWidth: true) {
                         busy = true

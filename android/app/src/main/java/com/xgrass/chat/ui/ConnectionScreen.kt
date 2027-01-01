@@ -1653,7 +1653,7 @@ private fun LanKeyDialog(
         XTextField(
             value = dialog.apiKey,
             onValueChange = { if (!dialog.busy) onChangeKey(it) },
-            placeholder = "xg_…",
+            placeholder = "节点 API Key",
             password = true,
             showPassword = dialog.showKey,
             enabled = !dialog.busy,
@@ -1744,7 +1744,7 @@ private fun ManualNodeDialog(
             Spacer(Modifier.height(4.dp))
             XTextField(
                 value = dialog.token, onValueChange = { onChange(dialog.copy(token = it, error = null)) },
-                placeholder = "xg_…", password = true, showPassword = dialog.showKey,
+                placeholder = "节点 API Key", password = true, showPassword = dialog.showKey,
                 enabled = !dialog.busy, modifier = Modifier.fillMaxWidth(),
                 imeAction = ImeAction.Go,
                 onImeAction = { if (!dialog.busy) onSubmit() },

@@ -1011,7 +1011,7 @@ class ConnectionController(
             }
         }
 
-    suspend fun createManagedNodeKey(name: String): Result<CreatedNodeKey> =
+    suspend fun createManagedNodeKey(name: String, token: String? = null): Result<CreatedNodeKey> =
         withContext(Dispatchers.IO) {
             val api = nodeManager.currentApi()
                 ?: return@withContext Result.failure(IllegalStateException("请先连接节点"))
@@ -1019,8 +1019,9 @@ class ConnectionController(
             if (effectiveName.isEmpty()) {
                 return@withContext Result.failure(IllegalStateException("请输入密钥名称"))
             }
+            val customToken = token?.trim()?.takeIf { it.isNotEmpty() }
             try {
-                Result.success(withTimeout(15_000) { api.createNodeManagedKey(effectiveName) })
+                Result.success(withTimeout(15_000) { api.createNodeManagedKey(effectiveName, customToken) })
             } catch (e: TimeoutCancellationException) {
                 Result.failure(IllegalStateException("创建超时，请重试"))
             } catch (e: CancellationException) {
@@ -1073,7 +1074,7 @@ class ConnectionController(
         }
 
     private fun describeNodeKeyError(e: HarnessError, fallback: String): String = when {
-        e.code == "invalid_token" -> "API Key 格式无效，须为 xg_ 加 32–128 位字母数字 _-"
+        e.code == "invalid_token" -> "API Key 格式无效，须为字母或数字"
         e.code == "token_conflict" -> "该 API Key 已存在"
         e.status == 401 -> "节点认证已失效，请重新连接"
         e.status == 403 -> "当前节点凭据无权管理 API Key"

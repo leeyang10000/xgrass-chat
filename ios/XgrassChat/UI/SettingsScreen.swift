@@ -218,6 +218,7 @@ struct AuthSettingsPage: View {
     @State private var loading = false
     @State private var error: String? = nil
     @State private var newName = ""
+    @State private var newToken = ""
     @State private var created: CreatedNodeKey? = nil
     @State private var createdCopied = false
     @State private var busy = false
@@ -279,6 +280,8 @@ struct AuthSettingsPage: View {
                         } else {
                             XFieldLabel(text: "密钥名称", hint: "例如 iPhone")
                             XTextField(placeholder: "密钥名称", text: $newName, enabled: !busy, onSubmit: { createKey() })
+                            XFieldLabel(text: "API Key", hint: "留空则自动生成；手填须为字母或数字")
+                            XTextField(placeholder: "留空则自动生成", text: $newToken, secure: true, enabled: !busy, onSubmit: { createKey() })
                             XButton(text: busy ? "创建中…" : "创建 API Key", kind: .primary, enabled: !busy) {
                                 createKey()
                             }
@@ -323,7 +326,15 @@ struct AuthSettingsPage: View {
             Text("本机只保存连接所用的 Key；列表中的元数据不会返回明文令牌。忘记本机记录不会撤销远端节点 Key。")
                 .font(.system(size: 11 * scale)).foregroundStyle(c.tertiary)
         }
-        .task(id: session?.generation) { await loadKeys() }
+        .task(id: session?.generation) {
+            created = nil
+            createdCopied = false
+            newName = ""
+            newToken = ""
+            notice = nil
+            error = nil
+            await loadKeys()
+        }
         .onAppear { Task { if connections.claimedKeys.isEmpty { await connections.refreshKeys() } } }
         .alert("重命名节点 Key", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
             TextField("新名称", text: $renameDraft)
@@ -343,6 +354,14 @@ struct AuthSettingsPage: View {
             Button("取消", role: .cancel) { revokeTarget = nil }
         } message: {
             Text("撤销后使用该 Key 的其他客户端会立即失效。")
+        }
+    }
+
+    private func describeCreateKeyError(_ error: XgrassError) -> String {
+        switch error.code {
+        case "invalid_token": return "API Key 格式无效，须为字母或数字"
+        case "token_conflict": return "该 API Key 已存在"
+        default: return error.message
         }
     }
 
@@ -374,7 +393,10 @@ struct AuthSettingsPage: View {
         Task {
             defer { busy = false }
             do {
-                let payload = try await session.api.requestJSON("POST", "/api/node/keys", body: ["name": .string(name)])
+                var body: JSONValue = ["name": .string(name)]
+                let customToken = newToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !customToken.isEmpty { body.set("token", .string(customToken)) }
+                let payload = try await session.api.requestJSON("POST", "/api/node/keys", body: body)
                 guard connections.nodeManager.isCurrent(session.generation) else { return }
                 guard let payload, let token = payload.strOrNull("token"), !token.isEmpty else {
                     throw XgrassError.node("节点未返回新 Key 令牌", code: "invalid_response")
@@ -385,12 +407,13 @@ struct AuthSettingsPage: View {
                 created = CreatedNodeKey(id: id, name: keyName, token: token)
                 createdCopied = false
                 newName = ""
+                newToken = ""
                 await loadKeys()
             } catch let e as XgrassError {
                 if e.isNodeAuthRejected, connections.nodeManager.isCurrent(session.generation) {
                     connections.nodeManager.reportAuthFailure(session.generation, status: 401)
                 }
-                error = e.message
+                error = describeCreateKeyError(e)
             } catch { self.error = friendlyError(error) }
         }
     }

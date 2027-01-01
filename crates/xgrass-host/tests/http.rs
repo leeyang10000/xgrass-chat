@@ -453,10 +453,30 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(response.status(), 409);
     assert_eq!(json_body(response).await["code"], "token_conflict");
 
+    // Short alphanumeric custom tokens are accepted (no xg_ prefix required).
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Short", "token": "Newline1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let short_created = json_body(response).await;
+    assert_eq!(short_created["token"], "Newline1");
+    let short_id = short_created["key"]["id"].as_str().unwrap().to_string();
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth("Newline1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
     // Invalid custom token is rejected without echoing the input.
     for invalid in [
-        "xg_short",
-        "bad_prefix_012345678901234567890123456789012",
+        "has space",
+        "abc@123",
         "xg_has space_012345678901234567890123456789",
     ] {
         let response = http
@@ -509,7 +529,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     let response = http
         .post(format!("{base}/api/keys"))
         .bearer_auth(&ready.token)
-        .json(&json!({"name": "Bad", "token": "xg_invalid"}))
+        .json(&json!({"name": "Bad", "token": "bad token!"}))
         .send()
         .await
         .unwrap();
@@ -528,7 +548,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
 
     // Revoke the extra ordinary keys so later restart assertions see only the
     // default key active.
-    for id in [office_id, custom_id, phone_id] {
+    for id in [office_id, custom_id, short_id, phone_id] {
         let response = http
             .delete(format!("{base}/api/node/keys/{id}"))
             .bearer_auth(manage_token)

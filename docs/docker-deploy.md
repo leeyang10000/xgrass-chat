@@ -38,7 +38,7 @@
 
 `.env.node`：
 
-- `XGRASS_DEFAULT_API_KEY`（可选）：首次设置时给新节点或已有节点额外添加一把节点访问密钥（`Configured Default`），不是模型提供商密钥。系统仍会随机生成 `Default`，两把均可鉴权、不可撤销。`--ensure-key` 和不带 `--id` 的 `keys copy` 始终使用系统生成的密钥。用 `printf 'xg_%s\n' "$(openssl rand -hex 32)"` 生成，格式为 `xg_` 后接 32–128 个字母、数字、`_` 或 `-`。留空不添加第二把密钥，首次添加时格式错误会导致启动失败。只放在权限为 `600` 的 `.env.node`，不要写进镜像。Docker 容器配置中可见环境变量，初始化后应移除此项并保留原数据卷重建容器；已有节点不会因变量变化而重置密钥。
+- `XGRASS_DEFAULT_API_KEY`（可选）：首次设置时给新节点或已有节点额外添加一把节点访问密钥（`Configured Default`），不是模型提供商密钥。系统仍会随机生成 `Default`，两把均可鉴权、不可撤销。`--ensure-key` 和不带 `--id` 的 `keys copy` 始终使用系统生成的密钥。用 `printf 'xg_%s\n' "$(openssl rand -hex 32)"` 生成，格式为 1–128 个字母、数字、`_` 或 `-`（系统生成的密钥仍带 `xg_` 前缀）。留空不添加第二把密钥，首次添加时格式错误会导致启动失败。只放在权限为 `600` 的 `.env.node`，不要写进镜像。Docker 容器配置中可见环境变量，初始化后应移除此项并保留原数据卷重建容器；已有节点不会因变量变化而重置密钥。
 - `IMAGE_PREFIX`、`IMAGE_TAG`（对应 `publish-harness.yml` 发布版本）；推荐填写 `XGRASS_SERVER_URL=https://chat-server.example.com`、`XGRASS_LOGIN_EMAIL`、`XGRASS_LOGIN_PASSWORD` 让首次 `up` 自动登录入网并绑定账号（密码只在本地 `600` 环境文件，后续复用卷内加密 `xgd_`）。三项必须同时提供或有/无一致，否则启动报错。
 - `XGRASS_ALLOWED_ORIGINS=https://chat.example.com`；LAN TLS 使用只读挂载的 `XGRASS_TLS_CERT` / `XGRASS_TLS_KEY`（文件对 UID/GID 10001 可读）。
 - 远程访问：`XGRASS_RELAY_ENABLED=0` 默认关闭；Docker 中设为 `1` 表示管理员显式授权，UI 只读显示 `managed_by_env`，不能在本机 UI 关闭；还需 Server 总开关、所有者策略/配额、绑定与访问会话全部允许，可选试点 allowlist 非空时须包含该节点。`XGRASS_RELAY_WEB_ORIGIN`、`XGRASS_RELAY_NODE_DOMAIN_SUFFIX` 用于本地信任校验，自托管自定义 CA 使用 `XGRASS_RELAY_CA_FILE`。
