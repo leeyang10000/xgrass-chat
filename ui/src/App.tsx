@@ -3098,11 +3098,15 @@ export default function App() {
       : sourceCopy.zh
     : null;
   const disconnectedLabel = locale === "en" ? "Disconnected" : "未连接";
+  const unsignedLabel = locale === "en" ? "Not signed in" : "未登录";
   const connected =
-    sseStatus === "open" || sseStatus === "reconnecting";
+    sseStatus === "open" ||
+    sseStatus === "connecting" ||
+    sseStatus === "reconnecting";
   const triggerIdentity = connectionChromeIdentity({
     email: sessionState.user?.email,
     sourceText,
+    unsignedLabel,
     disconnectedLabel,
     connected: Boolean(connection) && connected,
   });

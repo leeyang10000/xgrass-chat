@@ -485,12 +485,14 @@ export function connectionChromeIdentity(input: {
   email?: string | null;
   deviceLabel?: string | null;
   sourceText?: string | null;
+  unsignedLabel?: string | null;
   disconnectedLabel: string;
   connected: boolean;
 }): { primary: string; secondary: string | null; secondaryIsStatus: boolean } {
   const email = input.email?.trim() || null;
   const device = input.deviceLabel?.trim() || null;
   const source = input.sourceText?.trim() || null;
+  const unsigned = input.unsignedLabel?.trim() || null;
   if (email) {
     if (device) {
       return {
@@ -505,12 +507,22 @@ export function connectionChromeIdentity(input: {
       secondaryIsStatus: true,
     };
   }
+  if (unsigned) {
+    return {
+      primary: unsigned,
+      secondary: input.connected ? source || device : input.disconnectedLabel,
+      secondaryIsStatus: true,
+    };
+  }
   if (device) {
     return {
       primary: device,
       secondary: input.connected ? source : input.disconnectedLabel,
       secondaryIsStatus: true,
     };
+  }
+  if (input.connected && source) {
+    return { primary: source, secondary: null, secondaryIsStatus: true };
   }
   return { primary: input.disconnectedLabel, secondary: null, secondaryIsStatus: true };
 }

@@ -176,6 +176,27 @@ test("claimed key relay states stay honest without server status", () => {
     }),
     { primary: "macos", secondary: "本机", secondaryIsStatus: true },
   );
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: null,
+      deviceLabel: null,
+      sourceText: "本机",
+      unsignedLabel: "未登录",
+      disconnectedLabel: "未连接",
+      connected: true,
+    }),
+    { primary: "未登录", secondary: "本机", secondaryIsStatus: true },
+  );
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: null,
+      sourceText: "本机",
+      unsignedLabel: "未登录",
+      disconnectedLabel: "未连接",
+      connected: false,
+    }),
+    { primary: "未登录", secondary: "未连接", secondaryIsStatus: true },
+  );
   assert.equal(connectionSourceCopy(null), null);
   assert.deepEqual(connectionSourceCopy({ source: "sidecar", local: true }), {
     zh: "本机",
