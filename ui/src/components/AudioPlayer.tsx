@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import Hls from "hls.js";
-import { Check, Copy, ExternalLink, Music, Pause, Play, Volume2, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Music, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
 import { useLocale } from "../lib/locale";
 import {
   formatMediaClock,
-  formatPlaybackRate,
+  formatSpeedLabel,
   PLAYBACK_RATES,
 } from "../lib/mediaClock";
 import {
@@ -53,9 +53,14 @@ export function AudioPlayer({
   const [rate, setRate] = useState(1);
   const [error, setError] = useState(false);
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [volumeOpen, setVolumeOpen] = useState(false);
   const [cueOpen, setCueOpen] = useState(false);
+  const volumeWrapRef = useRef<HTMLDivElement | null>(null);
+  const volumeTrackRef = useRef<HTMLDivElement | null>(null);
+  const lastVolumeRef = useRef(0.8);
   const cues = useMediaCues(path);
   const lyrics = lyricsWindow(cues.cues, current);
+  const volumePct = Math.round(volume * 100);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -118,7 +123,19 @@ export function AudioPlayer({
   useEffect(() => {
     const audio = audioRef.current;
     if (audio) audio.volume = volume;
+    if (volume > 0) lastVolumeRef.current = volume;
   }, [volume]);
+
+  useEffect(() => {
+    const el = volumeWrapRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      setVolume((value) => Math.max(0, Math.min(1, value + (event.deltaY < 0 ? 0.05 : -0.05))));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -126,14 +143,25 @@ export function AudioPlayer({
   }, [rate]);
 
   useEffect(() => {
-    if (!speedOpen && !cueOpen) return;
+    if (!speedOpen && !cueOpen && !volumeOpen) return;
     const close = () => {
       setSpeedOpen(false);
       setCueOpen(false);
+      setVolumeOpen(false);
     };
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
-  }, [speedOpen, cueOpen]);
+  }, [speedOpen, cueOpen, volumeOpen]);
+
+  const applyVolumeFromPointer = (event: PointerEvent<HTMLDivElement>) => {
+    const rect = volumeTrackRef.current?.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return;
+    setVolume(Math.max(0, Math.min(1, 1 - (event.clientY - rect.top) / rect.height)));
+  };
+
+  const nudgeVolume = (delta: number) => {
+    setVolume((value) => Math.max(0, Math.min(1, value + delta)));
+  };
 
   const togglePlay = () => {
     const audio = audioRef.current;
@@ -280,17 +308,79 @@ export function AudioPlayer({
           </div>
           <div className="audio-player-row">
             <div className="audio-player-side">
-              <Volume2 size={14} strokeWidth={1.8} aria-hidden="true" />
-              <input
-                type="range"
-                className="audio-player-volume"
-                min={0}
-                max={1}
-                step={0.01}
-                value={volume}
-                aria-label={t("player.volume")}
-                onChange={(event) => setVolume(Number(event.currentTarget.value))}
-              />
+              <div
+                ref={volumeWrapRef}
+                className={`audio-player-volume${volumeOpen ? " is-open" : ""}`}
+                onPointerDown={(event) => event.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="audio-player-icon"
+                  aria-label={t("player.volume")}
+                  aria-expanded={volumeOpen}
+                  aria-haspopup="true"
+                  onClick={() => {
+                    if (window.matchMedia("(pointer: coarse)").matches) {
+                      setSpeedOpen(false);
+                      setCueOpen(false);
+                      setVolumeOpen((open) => !open);
+                      return;
+                    }
+                    setVolume((value) => (value > 0 ? 0 : lastVolumeRef.current || 0.8));
+                  }}
+                >
+                  {volume <= 0 ? (
+                    <VolumeX size={14} strokeWidth={1.8} aria-hidden="true" />
+                  ) : (
+                    <Volume2 size={14} strokeWidth={1.8} aria-hidden="true" />
+                  )}
+                </button>
+                <div className="audio-player-volume-popup">
+                  <div className="audio-player-volume-value">{volumePct}</div>
+                  <div
+                    ref={volumeTrackRef}
+                    className="audio-player-volume-track"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label={t("player.volume")}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={volumePct}
+                    aria-valuetext={`${volumePct}%`}
+                    style={{ ["--vol" as string]: String(volumePct) }}
+                    onPointerDown={(event) => {
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      applyVolumeFromPointer(event);
+                    }}
+                    onPointerMove={(event) => {
+                      if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                      applyVolumeFromPointer(event);
+                    }}
+                    onKeyDown={(event) => {
+                      const step = event.key === "PageUp" || event.key === "PageDown" ? 0.1 : 0.05;
+                      if (event.key === "ArrowUp" || event.key === "PageUp") {
+                        event.preventDefault();
+                        nudgeVolume(step);
+                      } else if (event.key === "ArrowDown" || event.key === "PageDown") {
+                        event.preventDefault();
+                        nudgeVolume(-step);
+                      } else if (event.key === "Home") {
+                        event.preventDefault();
+                        setVolume(1);
+                      } else if (event.key === "End") {
+                        event.preventDefault();
+                        setVolume(0);
+                      }
+                    }}
+                  >
+                    <div
+                      className="audio-player-volume-fill"
+                      style={{ height: `${volumePct}%` }}
+                    />
+                    <div className="audio-player-volume-thumb" />
+                  </div>
+                </div>
+              </div>
             </div>
             <button
               type="button"
@@ -306,7 +396,7 @@ export function AudioPlayer({
             </button>
             <div className="audio-player-side audio-player-side-end">
               <div
-                className="audio-player-speed"
+                className={`audio-player-speed${speedOpen ? " is-open" : ""}`}
                 onPointerDown={(event) => event.stopPropagation()}
               >
                 <button
@@ -317,30 +407,29 @@ export function AudioPlayer({
                   aria-haspopup="listbox"
                   onClick={() => {
                     setCueOpen(false);
+                    setVolumeOpen(false);
                     setSpeedOpen((open) => !open);
                   }}
                 >
-                  {formatPlaybackRate(rate)}
+                  {rate === 1 ? t("player.speed") : `${rate}x`}
                 </button>
-                {speedOpen ? (
-                  <ul className="audio-player-speed-menu" role="listbox">
-                    {PLAYBACK_RATES.map((item) => (
-                      <li key={item}>
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={item === rate}
-                          onClick={() => {
-                            setRate(item);
-                            setSpeedOpen(false);
-                          }}
-                        >
-                          {formatPlaybackRate(item)}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                <ul className="audio-player-speed-menu" role="listbox">
+                  {[...PLAYBACK_RATES].reverse().map((item) => (
+                    <li key={item}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={item === rate}
+                        onClick={() => {
+                          setRate(item);
+                          setSpeedOpen(false);
+                        }}
+                      >
+                        {formatSpeedLabel(item)}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </div>
               <CueTrackMenu
                 kind="lyrics"
@@ -349,6 +438,7 @@ export function AudioPlayer({
                 open={cueOpen}
                 onToggle={() => {
                   setSpeedOpen(false);
+                  setVolumeOpen(false);
                   setCueOpen((open) => !open);
                 }}
                 onSelect={(id) => {

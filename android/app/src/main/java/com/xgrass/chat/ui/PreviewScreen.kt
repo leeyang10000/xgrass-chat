@@ -257,7 +257,7 @@ fun PreviewScreen(
         if (!videoFullscreen && !mediaKind) header()
         Box(
             Modifier.weight(1f).fillMaxWidth().then(
-                if (videoFullscreen) Modifier else Modifier.navigationBarsPadding(),
+                if (videoFullscreen || prepared?.kind == "video") Modifier else Modifier.navigationBarsPadding(),
             ),
         ) {
             when {

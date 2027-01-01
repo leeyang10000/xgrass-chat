@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPlayerClickGate, PLAYER_CLICK_DELAY_MS } from "./playerClick.ts";
+import {
+  createPlayerClickGate,
+  PLAYER_CLICK_DELAY_MS,
+  playbackClickAction,
+} from "./playerClick.ts";
 
 test("a lone click fires after the delay", () => {
   const queued: Array<() => void> = [];
@@ -56,6 +60,11 @@ test("double-click cancels the pending play toggle", () => {
   assert.equal(clicks, 0);
   assert.equal(dbl, 1);
   gate.dispose();
+});
+
+test("an open overlay swallows the picture click", () => {
+  assert.equal(playbackClickAction(true), "dismiss");
+  assert.equal(playbackClickAction(false), "toggle");
 });
 
 test("dispose clears a pending click", () => {

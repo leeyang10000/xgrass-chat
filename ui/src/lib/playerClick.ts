@@ -6,6 +6,11 @@ export type PlayerClickGate = {
   dispose: () => void;
 };
 
+/** Clicking the picture dismisses an open menu; only a clear picture click toggles play. */
+export function playbackClickAction(overlayOpen: boolean): "dismiss" | "toggle" {
+  return overlayOpen ? "dismiss" : "toggle";
+}
+
 /**
  * Single click plays/pauses after a short wait. A double-click cancels that
  * wait so fullscreen can toggle without flipping playback.

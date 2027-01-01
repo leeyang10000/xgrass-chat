@@ -5908,7 +5908,13 @@ button.action-time:hover {
   pointer-events: none;
 }
 
-.media-player.is-settings-open .media-player-bezel {
+.media-player.is-settings-open .media-player-bezel,
+.media-player.is-cue-menu-open .media-player-bezel,
+.media-player:has(.media-player-setting:hover) .media-player-bezel,
+.media-player:has(.media-player-setting:focus-within) .media-player-bezel,
+.media-player:has(.media-player-setting.is-open) .media-player-bezel,
+.media-player:has(.media-player-speed-menu.is-open) .media-player-bezel,
+.media-player:has(.media-player-volume.is-open) .media-player-bezel {
   display: none;
 }
 
@@ -5916,6 +5922,12 @@ button.action-time:hover {
 .media-player.is-cue-menu-open .dplayer.dplayer-hide-controller .dplayer-controller-mask,
 .media-player.is-settings-open .dplayer.dplayer-hide-controller .dplayer-controller,
 .media-player.is-settings-open .dplayer.dplayer-hide-controller .dplayer-controller-mask,
+.media-player:has(.media-player-setting:hover) .dplayer.dplayer-hide-controller .dplayer-controller,
+.media-player:has(.media-player-setting:hover) .dplayer.dplayer-hide-controller .dplayer-controller-mask,
+.media-player:has(.media-player-setting:focus-within) .dplayer.dplayer-hide-controller .dplayer-controller,
+.media-player:has(.media-player-setting:focus-within) .dplayer.dplayer-hide-controller .dplayer-controller-mask,
+.media-player:has(.media-player-setting.is-open) .dplayer.dplayer-hide-controller .dplayer-controller,
+.media-player:has(.media-player-setting.is-open) .dplayer.dplayer-hide-controller .dplayer-controller-mask,
 .media-player:has(.media-player-speed-menu.is-open) .dplayer.dplayer-hide-controller .dplayer-controller,
 .media-player:has(.media-player-speed-menu.is-open) .dplayer.dplayer-hide-controller .dplayer-controller-mask,
 .media-player:has(.media-player-volume:hover) .dplayer.dplayer-hide-controller .dplayer-controller,
@@ -6262,6 +6274,19 @@ button.action-time:hover {
   overflow: visible;
 }
 
+.media-player-setting:hover,
+.media-player-setting:focus-within,
+.media-player-setting.is-open {
+  z-index: 9;
+}
+
+.media-player:has(.media-player-setting:hover) .media-player-host,
+.media-player:has(.media-player-setting:focus-within) .media-player-host,
+.media-player:has(.media-player-setting.is-open) .media-player-host,
+.media-player.is-settings-open .media-player-host {
+  z-index: 5;
+}
+
 .media-player-host .dplayer-controller .dplayer-icon.media-player-speed {
   width: auto !important;
   min-width: var(--player-btn);
@@ -6370,10 +6395,32 @@ button.action-time:hover {
 }
 
 .player-settings-panel {
-  right: 12px;
-  bottom: 60px;
+  right: 0;
+  bottom: calc(100% + 4px);
   width: 220px;
   box-sizing: border-box;
+  overflow: visible;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 150ms ease, visibility 150ms ease;
+}
+
+.player-settings-panel::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -10px;
+  height: 10px;
+}
+
+.media-player-setting:hover .player-settings-panel,
+.media-player-setting:focus-within .player-settings-panel,
+.media-player-setting.is-open .player-settings-panel {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .player-settings-panel.is-more {
@@ -6575,6 +6622,7 @@ button.action-time:hover {
 
 @media (prefers-reduced-motion: reduce) {
   .media-player-volume-popup,
+  .player-settings-panel,
   .player-settings-switch,
   .player-settings-switch::after {
     transition: none;
@@ -7088,6 +7136,7 @@ html.tauri .attachment-preview-overlay.is-player-fullscreen {
   gap: 6px;
   width: 100%;
   padding: 10px 16px 14px;
+  overflow: visible;
   background: var(--surface);
 }
 
@@ -7191,7 +7240,7 @@ html.tauri .attachment-preview-overlay.is-player-fullscreen {
 .audio-player-play:focus-visible,
 .audio-player-speed-btn:focus-visible,
 .audio-player-seek:focus-visible,
-.audio-player-volume:focus-visible {
+.audio-player-volume-track:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
 }
@@ -7203,17 +7252,11 @@ html.tauri .attachment-preview-overlay.is-player-fullscreen {
   line-height: 1.4;
 }
 
-.audio-player-seek,
-.audio-player-volume {
+.audio-player-seek {
   width: 100%;
   height: 4px;
   margin: 0;
   accent-color: var(--blue);
-}
-
-.audio-player-volume {
-  width: 88px;
-  flex: none;
 }
 
 .audio-player-timeline {
@@ -7254,6 +7297,7 @@ html.tauri .attachment-preview-overlay.is-player-fullscreen {
   align-items: center;
   gap: 10px;
   padding-top: 4px;
+  overflow: visible;
 }
 
 .audio-player-side {
@@ -7281,40 +7325,152 @@ html.tauri .attachment-preview-overlay.is-player-fullscreen {
   filter: brightness(1.08);
 }
 
+.audio-player-volume,
 .audio-player-speed {
   position: relative;
+  overflow: visible;
 }
 
+.audio-player-volume {
+  width: 32px;
+  flex: none;
+}
+
+.audio-player-volume-popup,
 .audio-player-speed-menu {
   position: absolute;
-  right: 0;
-  bottom: 36px;
-  z-index: 2;
-  margin: 0;
-  padding: 4px;
-  list-style: none;
+  z-index: 8;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   border: 0.5px solid var(--border);
-  border-radius: 8px;
   background: var(--surface);
   box-shadow: var(--menu-shadow);
+  transition: opacity 150ms ease, visibility 150ms ease;
 }
 
-.audio-player-speed-menu button {
-  display: block;
-  width: 100%;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
+.audio-player-volume-popup {
+  left: 50%;
+  bottom: calc(100% + 4px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 36px;
+  padding: 10px 0 12px;
+  border-radius: 8px;
   color: var(--text);
-  text-align: left;
+  transform: translateX(-50%);
+}
+
+.audio-player-volume-popup::after,
+.audio-player-speed-menu::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -10px;
+  height: 10px;
+}
+
+.audio-player-volume-value {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.audio-player-volume-track {
+  position: relative;
+  width: 3px;
+  height: 72px;
+  border-radius: 999px;
+  background: var(--border-strong);
   cursor: pointer;
 }
 
-.audio-player-speed-menu button[aria-selected="true"],
+.audio-player-volume-fill {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: inherit;
+  background: var(--blue);
+  pointer-events: none;
+}
+
+.audio-player-volume-thumb {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--vol, 80) * 1% - 6px);
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--blue);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.audio-player-speed-menu {
+  left: 50%;
+  bottom: calc(100% + 8px);
+  z-index: 8;
+  width: 72px;
+  margin: 0;
+  padding: 6px 0;
+  list-style: none;
+  border-radius: 12px;
+  transform: translateX(-50%);
+}
+
+.audio-player-speed-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  cursor: pointer;
+}
+
+.audio-player-speed-menu button[aria-selected="true"] {
+  color: var(--blue);
+  font-weight: 600;
+}
+
 .audio-player-speed-menu button:hover {
   background: var(--hover);
+}
+
+.audio-player-volume:focus-within .audio-player-volume-popup,
+.audio-player-volume.is-open .audio-player-volume-popup,
+.audio-player-speed:focus-within .audio-player-speed-menu,
+.audio-player-speed.is-open .audio-player-speed-menu {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .audio-player-volume:hover .audio-player-volume-popup,
+  .audio-player-speed:hover .audio-player-speed-menu {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .audio-player-volume-popup,
+  .audio-player-speed-menu {
+    transition: none;
+  }
 }
 
 .attachment-preview-body[data-kind="pdf"],

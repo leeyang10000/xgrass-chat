@@ -23,7 +23,7 @@ import {
 import { DanmakuLayer } from "./DanmakuLayer";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
 import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscreen";
-import { createPlayerClickGate, type PlayerClickGate } from "../lib/playerClick";
+import { createPlayerClickGate, playbackClickAction, type PlayerClickGate } from "../lib/playerClick";
 import { useMediaCues } from "../lib/useMediaCues";
 import { CueTrackMenu } from "./CueTrackMenu";
 import { DanmakuSearchPanel } from "./DanmakuSearchPanel";
@@ -63,6 +63,7 @@ export function MediaPlayer({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<DPlayer | null>(null);
   const gateRef = useRef<PlayerClickGate | null>(null);
+  const dismissOverlaysRef = useRef<() => boolean>(() => false);
   const fullscreenRef = useRef<OwnedFullscreen | null>(null);
   const [paused, setPaused] = useState(true);
   const [nativeFs, setNativeFs] = useState(false);
@@ -79,13 +80,10 @@ export function MediaPlayer({
   const hasSidecar = cues.danmakuTracks.length > 0;
   const danmakuBox = useDanmakuBox(path, cues.tracksReady, hasSidecar, cues.reload);
   const caption = lyricsWindow(cues.cues, current).current;
-
-  useEffect(() => {
-    if (!cueOpen) return;
-    const close = () => setCueOpen(false);
-    window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
-  }, [cueOpen]);
+  const settingsOpenRef = useRef(settingsOpen);
+  const cueOpenRef = useRef(cueOpen);
+  settingsOpenRef.current = settingsOpen;
+  cueOpenRef.current = cueOpen;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -356,26 +354,63 @@ export function MediaPlayer({
 
     const settingIcon = host.querySelector(".dplayer-setting-icon");
     settingIcon?.setAttribute("aria-label", t("player.settings"));
-    settingIcon?.setAttribute("title", t("player.settings"));
+    settingIcon?.setAttribute("aria-haspopup", "menu");
+    settingIcon?.setAttribute("aria-expanded", "false");
     const onSettingClick = (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
       closeSpeed();
       volumeEl?.classList.remove("is-open");
+      if (!window.matchMedia("(pointer: coarse)").matches) return;
       setSettingsOpen((open) => !open);
       setSettingsPage("main");
     };
+    const onSettingEnter = () => {
+      closeSpeed();
+      volumeEl?.classList.remove("is-open");
+      setCueOpen(false);
+    };
+    const onSettingLeave = () => {
+      if (settingsOpenRef.current) return;
+      setSettingsPage("main");
+    };
     settingIcon?.addEventListener("click", onSettingClick, true);
+    if (setting instanceof HTMLElement) {
+      setting.addEventListener("mouseenter", onSettingEnter);
+      setting.addEventListener("mouseleave", onSettingLeave);
+    }
 
+    const overlayOpen = () =>
+      speedWrap.classList.contains("is-open") ||
+      Boolean(volumeEl?.classList.contains("is-open")) ||
+      settingsOpenRef.current ||
+      cueOpenRef.current;
+    const dismissOverlays = () => {
+      if (!overlayOpen()) return false;
+      closeSpeed();
+      volumeEl?.classList.remove("is-open");
+      setSettingsOpen(false);
+      setSettingsPage("main");
+      setCueOpen(false);
+      return true;
+    };
+    dismissOverlaysRef.current = dismissOverlays;
     const onDocPointer = (event: Event) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (speedWrap.contains(target) || volumeEl?.contains(target) || setting?.contains(target)) {
         return;
       }
-      closeSpeed();
-      volumeEl?.classList.remove("is-open");
+      const wrapEl = host.querySelector(".dplayer-video-wrap");
+      const bezel = root?.querySelector(".media-player-bezel");
+      if (
+        (wrapEl instanceof Node && wrapEl.contains(target)) ||
+        (bezel instanceof Node && bezel.contains(target))
+      ) {
+        return;
+      }
+      dismissOverlays();
     };
     window.addEventListener("pointerdown", onDocPointer);
 
@@ -422,6 +457,12 @@ export function MediaPlayer({
 
     const wrap = host.querySelector(".dplayer-video-wrap");
     const onWrapClick = (event: Event) => {
+      if (playbackClickAction(overlayOpen()) === "dismiss") {
+        dismissOverlays();
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        return;
+      }
       if (!gate) return;
       event.stopImmediatePropagation();
       event.preventDefault();
@@ -433,9 +474,9 @@ export function MediaPlayer({
       event.preventDefault();
       gate.handleDblClick();
     };
-    if (gate && wrap) {
+    if (wrap) {
       wrap.addEventListener("click", onWrapClick, true);
-      wrap.addEventListener("dblclick", onWrapDblClick, true);
+      if (gate) wrap.addEventListener("dblclick", onWrapDblClick, true);
     }
 
     if (isTauri && player.fullScreen && fullscreen) {
@@ -473,7 +514,7 @@ export function MediaPlayer({
 
     return () => {
       wrap?.removeEventListener("click", onWrapClick, true);
-      wrap?.removeEventListener("dblclick", onWrapDblClick, true);
+      if (gate) wrap?.removeEventListener("dblclick", onWrapDblClick, true);
       window.removeEventListener("keydown", onKey, true);
       stopResize?.();
       player.video.removeEventListener("timeupdate", syncClock);
@@ -490,6 +531,10 @@ export function MediaPlayer({
       volumeEl?.removeEventListener("wheel", onVolumeWheel);
       volumeIcon?.removeEventListener("click", onVolumeToggle, true);
       settingIcon?.removeEventListener("click", onSettingClick, true);
+      if (setting instanceof HTMLElement) {
+        setting.removeEventListener("mouseenter", onSettingEnter);
+        setting.removeEventListener("mouseleave", onSettingLeave);
+      }
       window.removeEventListener("pointerdown", onDocPointer);
       gate?.dispose();
       void fullscreen?.dispose();
@@ -497,6 +542,7 @@ export function MediaPlayer({
       root?.classList.remove("is-lights-off");
       overlay?.classList.remove("is-player-lights-off");
       gateRef.current = null;
+      dismissOverlaysRef.current = () => false;
       fullscreenRef.current = null;
       playerRef.current = null;
       setCueDock(null);
@@ -515,21 +561,19 @@ export function MediaPlayer({
   }, [path, src]);
 
   useEffect(() => {
+    const wrap = hostRef.current?.querySelector(".media-player-setting");
+    wrap?.classList.toggle("is-open", settingsOpen);
+    wrap
+      ?.querySelector(".dplayer-setting-icon")
+      ?.setAttribute("aria-expanded", settingsOpen ? "true" : "false");
+  }, [settingsOpen, settingDock]);
+
+  useEffect(() => {
     const player = playerRef.current;
     const host = hostRef.current;
     if (!player || !host) return;
     applyPlayerChrome(player.video, host, rootRef.current, settings);
   }, [settings]);
-
-  useEffect(() => {
-    if (!settingsOpen) return;
-    const close = () => {
-      setSettingsOpen(false);
-      setSettingsPage("main");
-    };
-    window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
-  }, [settingsOpen]);
 
   useEffect(() => {
     const video = playerRef.current?.video;
@@ -546,6 +590,10 @@ export function MediaPlayer({
   }, [path, src, settingDock]);
 
   const onBezelClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (dismissOverlaysRef.current()) {
+      event.preventDefault();
+      return;
+    }
     const gate = gateRef.current;
     if (gate) {
       event.preventDefault();
@@ -631,7 +679,7 @@ export function MediaPlayer({
         paused={paused}
         enabled={cues.danmakuOn}
       />
-      {settingsOpen && rootRef.current
+      {settingDock
         ? createPortal(
             <PlayerSettingsPanel
               settings={settings}
@@ -655,7 +703,7 @@ export function MediaPlayer({
                 }
               }}
             />,
-            rootRef.current,
+            settingDock,
           )
         : null}
       {danmakuBox.open ? (

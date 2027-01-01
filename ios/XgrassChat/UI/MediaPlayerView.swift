@@ -3,6 +3,33 @@ import AVKit
 import AVFoundation
 import UIKit
 
+private enum VideoPanel: Equatable {
+    case none, captions, speed, more
+}
+
+private enum PlayerDragKind {
+    case undecided, seek, volume, brightness, pan
+}
+
+private enum PlayerGestureHud: Equatable {
+    case seek(current: Double, duration: Double, delta: Double)
+    case volume(Float)
+    case brightness(CGFloat)
+}
+
+private struct DrawerScrollTopKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var gravity: AVLayerVideoGravity = .resizeAspect
@@ -60,18 +87,30 @@ struct MediaPlayerView: View {
     @State private var speed: Float = 1
     @State private var volume: Float = 1
     @State private var speedOpen = false
-    @State private var settingsOpen = false
-    @State private var settingsMore = false
-    @State private var cueOpen = false
+    @State private var panel: VideoPanel = .none
+    @State private var lastCaptionTrack = "off"
+    @State private var shareSheetOpen = false
+    @State private var drawerAtTop = true
     @AppStorage("xgrass.player.mirror") private var mirror = false
     @AppStorage("xgrass.player.loop") private var loop = false
     @AppStorage("xgrass.player.autoplay") private var autoplay = false
     @AppStorage("xgrass.player.ratio") private var ratio = "auto"
     @AppStorage("xgrass.player.hideBars") private var hideBars = false
     @AppStorage("xgrass.player.lightsOff") private var lightsOff = false
-    @AppStorage("xgrass.player.playbackMode") private var playbackMode = "pause"
     @AppStorage("xgrass.player.captionLarge") private var captionLarge = false
     @State private var hud: String? = nil
+    @State private var gestureHud: PlayerGestureHud? = nil
+    @State private var dragKind: PlayerDragKind = .undecided
+    @State private var seekAnchor = 0.0
+    @State private var volumeAnchor: Float = 1
+    @State private var brightnessAnchor: CGFloat = 1
+    @State private var videoZoom: CGFloat = 1
+    @State private var videoPan: CGSize = .zero
+    @State private var pinchBase: CGFloat = 1
+    @State private var panAnchor: CGSize = .zero
+    @State private var pinching = false
+    @State private var lastLiveSeek = -1.0
+    @State private var lastLiveSeekAt: CFTimeInterval = 0
     @State private var savedBrightness: CGFloat?
     @State private var timeObserver: Any? = nil
     @State private var endObserver: NSObjectProtocol? = nil
@@ -108,90 +147,78 @@ struct MediaPlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                lightsOff && !isAudio ? Color.black : c.bg
-                if let player, !isAudio {
-                    videoLayer(player: player)
-                    DanmakuOverlay(
-                        items: danmakuItems,
-                        time: current,
-                        playing: playing,
-                        enabled: danmakuOn,
-                        reduceMotion: reduceMotion
-                    )
-                    if !lyrics.current.isEmpty {
-                        Text(lyrics.current)
-                            .font(.system(size: (captionLarge ? 20 : 15) * scale, weight: .semibold))
-                            .foregroundStyle(c.text)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(c.bg.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, chromeVisible && !locked ? 132 : 28)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                            .allowsHitTesting(false)
-                    }
+            let landscape = geo.size.width > geo.size.height
+            let insets = geo.safeAreaInsets
+            let portraitDrawer = !isAudio && !landscape && panel == .more
+            let drawerMin: CGFloat = 200
+            let stageHeight = portraitDrawer
+                ? min(geo.size.width * 9 / 16, max(120, geo.size.height - drawerMin))
+                : geo.size.height
+            let sidePanelHidden = !isAudio && landscape && panel != .none
+            let panelForcesChrome = !isAudio && !landscape && panel == .more
+            let chromeVisible = isAudio || (!locked && !sidePanelHidden && (showControls || !playing || panelForcesChrome))
+            ZStack(alignment: .topLeading) {
+                if portraitDrawer {
+                    c.bgSoft.ignoresSafeArea(edges: .bottom)
+                } else if lightsOff && !isAudio {
+                    Color.black.ignoresSafeArea()
                 } else {
-                    audioStage(size: geo.size, safeBottom: geo.safeAreaInsets.bottom)
+                    c.bg.ignoresSafeArea()
                 }
-                if !isAudio {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .gesture(videoGestures(size: geo.size))
-                }
-                if player != nil && !ready && errorText == nil {
-                    ProgressView()
-                }
-                if let errorText, !isAudio {
-                    Text(errorText)
-                        .font(.system(size: 13 * scale))
-                        .foregroundStyle(c.red)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(c.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(.horizontal, 24)
-                }
-                if let hud {
-                    Text(hud)
-                        .font(.system(size: 14 * scale, weight: .semibold))
-                        .foregroundStyle(c.text)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                if chromeVisible && !(overlayOpen && fullscreen) {
-                    chrome(safeBottom: geo.safeAreaInsets.bottom)
-                }
-                if !isAudio {
-                    if !(overlayOpen && fullscreen) {
-                        lockChips(
-                            landscape: fullscreen,
-                            safeLeading: geo.safeAreaInsets.leading,
-                            safeTrailing: geo.safeAreaInsets.trailing
-                        )
-                    }
-                    playerOverlays(
-                        landscape: fullscreen,
-                        size: geo.size,
-                        safeTrailing: geo.safeAreaInsets.trailing,
-                        safeBottom: geo.safeAreaInsets.bottom
+                if let player, !isAudio {
+                    videoStage(
+                        player: player,
+                        size: CGSize(width: geo.size.width, height: stageHeight),
+                        landscape: landscape,
+                        chromeVisible: chromeVisible,
+                        safeLeading: insets.leading,
+                        safeTrailing: insets.trailing,
+                        safeBottom: insets.bottom
                     )
+                    .frame(width: geo.size.width, height: stageHeight)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    audioStage(size: geo.size, safeBottom: insets.bottom)
+                }
+                if !isAudio {
+                    playerPanels(
+                        landscape: landscape,
+                        size: geo.size,
+                        stageHeight: stageHeight,
+                        safeTop: insets.top,
+                        safeBottom: insets.bottom,
+                        safeTrailing: insets.trailing
+                    )
+                }
+            }
+            .sheet(isPresented: $shareSheetOpen, onDismiss: {
+                if panel == .more { closePanelAnimated() }
+            }) {
+                if let shareURL {
+                    ActivityShareSheet(items: [shareURL])
+                        .ignoresSafeArea()
                 }
             }
             .statusBarHidden(fullscreen && !isAudio)
             .persistentSystemOverlays(fullscreen && !isAudio ? .hidden : .automatic)
-            .ignoresSafeArea(edges: fullscreen && !isAudio ? .all : [])
+            .onChange(of: geo.size) { old, new in
+                let was = old.width > old.height
+                let now = new.width > new.height
+                if was && !now && (panel == .captions || panel == .speed) {
+                    panel = .none
+                }
+            }
         }
+        .ignoresSafeArea(edges: fullscreen && !isAudio ? .all : [])
         .task { await setup() }
         .onDisappear { teardown() }
         .onChange(of: fullscreen) { _, on in
             applyInterfaceOrientation(landscape: on && !isAudio ? true : restoreLandscape && !isAudio)
         }
-        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)-\(danmakuSearchOpen)-\(speedOpen)-\(settingsOpen)-\(cueOpen)") {
-            guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen, !speedOpen, !settingsOpen, !cueOpen else { return }
+        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)-\(danmakuSearchOpen)-\(speedOpen)-\(panel)-\(gestureHud != nil)") {
+            guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen, !speedOpen, panel == .none, gestureHud == nil else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if playing && !locked && !danmakuSearchOpen && !speedOpen && !settingsOpen && !cueOpen { showControls = false }
+            if playing && !locked && !danmakuSearchOpen && !speedOpen && panel == .none, gestureHud == nil { showControls = false }
         }
         .task(id: "\(showUnlock)-\(locked)") {
             guard locked, showUnlock else { return }
@@ -212,6 +239,9 @@ struct MediaPlayerView: View {
             danmakuSuggestedId = nil
             danmakuStatus = .idle
             danmakuSyncingId = nil
+            panel = .none
+            lastCaptionTrack = "off"
+            resetVideoTransform()
             guard let sourcePath, let repository else {
                 tracks = []
                 trackId = "off"
@@ -224,6 +254,7 @@ struct MediaPlayerView: View {
             let list = await repository.listCueTracks(path: sourcePath)
             tracks = list
             trackId = MediaCues.defaultCueTrack(list)?.id ?? "off"
+            lastCaptionTrack = trackId
             danmakuOn = MediaCues.defaultDanmakuTrack(list) != nil
             tracksReady = true
         }
@@ -262,10 +293,6 @@ struct MediaPlayerView: View {
         }
     }
 
-    private var chromeVisible: Bool {
-        isAudio || (!locked && (showControls || !playing))
-    }
-
     @ViewBuilder
     private func videoLayer(player: AVPlayer) -> some View {
         let layer = PlayerLayerView(
@@ -282,13 +309,127 @@ struct MediaPlayerView: View {
         }
     }
 
-    private var overlayOpen: Bool { speedOpen || settingsOpen || cueOpen }
+    private func subtitleBottomInset(landscape: Bool, chromeVisible: Bool, safeBottom: CGFloat) -> CGFloat {
+        guard chromeVisible, !locked else { return 28 }
+        if landscape { return 96 + max(8, safeBottom) }
+        return 52
+    }
+
+    private func videoStage(
+        player: AVPlayer,
+        size: CGSize,
+        landscape: Bool,
+        chromeVisible: Bool,
+        safeLeading: CGFloat,
+        safeTrailing: CGFloat,
+        safeBottom: CGFloat
+    ) -> some View {
+        ZStack {
+            videoLayer(player: player)
+                .scaleEffect(videoZoom)
+                .offset(videoPan)
+                .animation(nil, value: videoZoom)
+                .animation(nil, value: videoPan)
+            DanmakuOverlay(
+                items: danmakuItems,
+                time: current,
+                playing: playing,
+                enabled: danmakuOn,
+                reduceMotion: reduceMotion
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !lyrics.current.isEmpty {
+                Text(lyrics.current)
+                    .font(.system(size: (captionLarge ? 20 : 15) * scale, weight: .semibold))
+                    .foregroundStyle(c.text)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(c.bg.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, subtitleBottomInset(landscape: landscape, chromeVisible: chromeVisible, safeBottom: safeBottom))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .allowsHitTesting(false)
+            }
+            if panel == .none {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(videoGestures(size: size))
+                    .simultaneousGesture(videoPinchGesture(size: size))
+            } else {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !locked { closePanelAnimated() }
+                    }
+            }
+            if player != nil && !ready && errorText == nil {
+                ProgressView()
+            }
+            if let errorText {
+                Text(errorText)
+                    .font(.system(size: 13 * scale))
+                    .foregroundStyle(c.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(c.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.horizontal, 24)
+            }
+            if let gestureHud {
+                gestureHudCard(gestureHud)
+            } else if let hud {
+                Text(hud)
+                    .font(.system(size: 14 * scale, weight: .semibold))
+                    .foregroundStyle(c.text)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            if chromeVisible {
+                chrome(
+                    landscape: landscape,
+                    safeBottom: safeBottom,
+                    safeLeading: safeLeading,
+                    safeTrailing: safeTrailing
+                )
+            }
+            if videoZoomed {
+                resetVideoButton(landscape: landscape, chromeVisible: chromeVisible, safeBottom: safeBottom)
+            }
+            if landscape {
+                lockChips(
+                    landscape: fullscreen,
+                    safeLeading: safeLeading,
+                    safeTrailing: safeTrailing,
+                    chromeVisible: chromeVisible
+                )
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+        .accessibilityHidden(landscape && panel != .none)
+    }
+
+    private var overlayOpen: Bool { speedOpen || panel != .none }
+
+    private func setPanel(_ next: VideoPanel) {
+        guard panel != next else { return }
+        if reduceMotion {
+            panel = next
+        } else {
+            withAnimation(.easeOut(duration: 0.18)) { panel = next }
+        }
+    }
+
+    private func closePanelAnimated() {
+        guard panel != .none else { return }
+        setPanel(.none)
+        showControls = true
+    }
 
     private func closeOverlays() {
         speedOpen = false
-        settingsOpen = false
-        settingsMore = false
-        cueOpen = false
+        if panel != .none { panel = .none }
     }
 
     private func toggleLock() {
@@ -304,10 +445,653 @@ struct MediaPlayerView: View {
         }
     }
 
+    private func sidePanelMetrics(kind: VideoPanel, size: CGSize, safeTrailing: CGFloat) -> (width: CGFloat, trailing: CGFloat, gradientStart: CGFloat) {
+        let trailing: CGFloat
+        let width: CGFloat
+        switch kind {
+        case .captions:
+            width = min(280, max(208, size.width * 0.24))
+            trailing = max(size.width * 0.04, safeTrailing + 8)
+        case .more:
+            width = min(400, max(296, size.width * 0.37))
+            trailing = max(size.width * 0.09, safeTrailing + 8)
+        case .speed:
+            width = 128
+            trailing = max(16, safeTrailing + 8)
+        case .none:
+            width = 0
+            trailing = 0
+        }
+        let available = max(160, size.width - trailing - 16)
+        let fitted = min(width, available)
+        let left = size.width - trailing - fitted
+        let gradientStart = max(0, min(0.9, (left - size.width * 0.16) / max(size.width, 1)))
+        return (fitted, trailing, gradientStart)
+    }
+
     @ViewBuilder
-    private func lockChips(landscape: Bool, safeLeading: CGFloat, safeTrailing: CGFloat) -> some View {
+    private func playerPanels(
+        landscape: Bool,
+        size: CGSize,
+        stageHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        safeTrailing: CGFloat
+    ) -> some View {
+        if landscape {
+            if panel != .none {
+                landscapePanel(kind: panel, size: size, safeTop: safeTop, safeBottom: safeBottom, safeTrailing: safeTrailing)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                    .zIndex(5)
+            }
+        } else if panel == .more {
+            portraitDrawer(size: size, safeBottom: safeBottom)
+                .frame(width: size.width, height: max(0, size.height - stageHeight))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom))
+                .frame(width: size.width, height: size.height, alignment: .bottom)
+                .zIndex(5)
+        }
+    }
+
+    private func landscapePanel(
+        kind: VideoPanel,
+        size: CGSize,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        safeTrailing: CGFloat
+    ) -> some View {
+        let metrics = sidePanelMetrics(kind: kind, size: size, safeTrailing: safeTrailing)
+        let contentHeight = max(0, size.height - safeTop - safeBottom)
+        return ZStack(alignment: .topLeading) {
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0), location: metrics.gradientStart),
+                    .init(color: Color.black.opacity(0.42), location: metrics.gradientStart + (1 - metrics.gradientStart) * 0.45),
+                    .init(color: Color.black.opacity(0.84), location: 1),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: size.width, height: size.height)
+            .contentShape(Rectangle())
+            .onTapGesture { closePanelAnimated() }
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Group {
+                    switch kind {
+                    case .captions:
+                        captionsSideContent(width: metrics.width, availableHeight: contentHeight)
+                    case .more:
+                        moreSideContent(width: metrics.width, safeBottom: safeBottom)
+                    case .speed:
+                        speedSideContent(width: metrics.width)
+                    case .none:
+                        EmptyView()
+                    }
+                }
+                .frame(width: metrics.width)
+                .frame(maxHeight: .infinity, alignment: kind == .captions || kind == .speed ? .center : .top)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded {})
+                .simultaneousGesture(sideSwipeGesture())
+            }
+            .padding(.top, safeTop)
+            .padding(.bottom, safeBottom)
+            .padding(.trailing, metrics.trailing)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+        }
+        .environment(\.colorScheme, .dark)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { closePanelAnimated() }
+    }
+
+    private func sideSwipeGesture() -> some Gesture {
+        DragGesture(minimumDistance: 24).onEnded { value in
+            let dx = value.translation.width
+            let dy = value.translation.height
+            if dx > 60 && abs(dx) > abs(dy) {
+                closePanelAnimated()
+            }
+        }
+    }
+
+    private func captionDisplayLabel(_ track: CueTrack) -> String {
+        let duplicate = captionTracks.filter { $0.label == track.label }.count > 1
+        guard duplicate else { return track.label }
+        let lang = (track.lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lang.isEmpty { return "\(track.label) · \(lang)" }
+        return "\(track.label) · \(track.kind == "sidecar" ? (en ? "Sidecar" : "侧车") : (en ? "Embedded" : "内嵌"))"
+    }
+
+    private func captionFullLabel(_ track: CueTrack) -> String {
+        let lang = (track.lang ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = track.kind == "sidecar" ? (en ? "Sidecar" : "侧车") : (en ? "Embedded" : "内嵌")
+        return [track.label, lang, source].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func selectCaption(_ id: String) {
+        trackId = id
+        if id != "off" { lastCaptionTrack = id }
+    }
+
+    private func toggleCaptions() {
+        guard !captionTracks.isEmpty else { return }
+        if trackId == "off" {
+            if let restored = captionTracks.first(where: { $0.id == lastCaptionTrack }) {
+                selectCaption(restored.id)
+            } else if let first = captionTracks.first {
+                selectCaption(first.id)
+            }
+        } else {
+            trackId = "off"
+        }
+    }
+
+    private func captionsSideContent(width: CGFloat, availableHeight: CGFloat) -> some View {
+        let rowCount = captionTracks.count + 1
+        let titleHeight = 22 * max(1, scale)
+        let reserved = titleHeight + 13 + 16 + 52 + 4
+        let maxList = max(52, availableHeight - reserved)
+        let listHeight = min(CGFloat(rowCount) * 52, maxList)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(en ? "Captions" : "字幕")
+                .font(.system(size: 13 * scale))
+                .foregroundStyle(Color.white.opacity(0.55))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer().frame(height: 13)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    captionChoiceRow(label: en ? "Off" : "关闭", selected: trackId == "off", a11y: en ? "Off" : "关闭") {
+                        selectCaption("off")
+                    }
+                    ForEach(captionTracks) { track in
+                        Rectangle()
+                            .fill(Color.white.opacity(0.08))
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 16)
+                        captionChoiceRow(
+                            label: captionDisplayLabel(track),
+                            selected: trackId == track.id,
+                            a11y: captionFullLabel(track)
+                        ) {
+                            selectCaption(track.id)
+                        }
+                    }
+                }
+            }
+            .frame(height: listHeight)
+            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Spacer().frame(height: 16)
+            Toggle(isOn: Binding(get: { captionLarge }, set: { _ in captionLarge.toggle() })) {
+                Text(en ? "Large captions" : "字幕大字号")
+                    .font(.system(size: 15 * scale))
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .tint(c.blue)
+            .padding(.horizontal, 16)
+            .frame(height: 52)
+            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .accessibilityLabel(en ? "Large captions" : "字幕大字号")
+        }
+        .frame(width: width)
+    }
+
+    private func captionChoiceRow(label: String, selected: Bool, a11y: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 15 * scale, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? c.blue : Color.white)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 52)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(a11y)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func moreSideContent(width: CGFloat, safeBottom: CGFloat) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
+                if shareURL != nil || sourcePath != nil {
+                    quickActionsRow(dark: true, boxSize: 52)
+                }
+                ratioSection()
+                sidePreferencesCard()
+            }
+            .padding(.top, 16)
+            .padding(.bottom, max(16, safeBottom + 12))
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: width)
+    }
+
+    private func quickActionsRow(dark: Bool, boxSize: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 18) {
+            if shareURL != nil {
+                quickActionButton(icon: "square.and.arrow.up", label: en ? "Share" : "分享", dark: dark, boxSize: boxSize) {
+                    shareSheetOpen = true
+                }
+            }
+            if sourcePath != nil {
+                quickActionButton(icon: "magnifyingglass", label: en ? "Search danmaku" : "搜索弹幕", dark: dark, boxSize: boxSize) {
+                    panel = .none
+                    showControls = false
+                    danmakuSearchOpen = true
+                }
+            }
+        }
+    }
+
+    private func quickActionButton(icon: String, label: String, dark: Bool, boxSize: CGFloat, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(dark ? Color.white.opacity(0.14) : c.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(dark ? Color.clear : c.border, lineWidth: 0.5)
+                        )
+                    Image(systemName: icon)
+                        .font(.system(size: 19 * min(max(scale, 0.9), 1.4), weight: .medium))
+                        .foregroundStyle(dark ? Color.white : c.text)
+                }
+                .frame(width: boxSize, height: boxSize)
+                Text(label)
+                    .font(.system(size: 12 * scale, weight: .medium))
+                    .foregroundStyle(dark ? Color.white.opacity(0.9) : c.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private func ratioSection() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(en ? "Aspect ratio" : "视频比例")
+                .font(.system(size: 13 * scale, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.72))
+            HStack(spacing: 0) {
+                ratioChoice("auto", label: en ? "Auto" : "自动")
+                verticalHairline(dark: true)
+                ratioChoice("4:3", label: "4:3")
+                verticalHairline(dark: true)
+                ratioChoice("16:9", label: "16:9")
+            }
+            .frame(height: 52)
+            .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func ratioChoice(_ value: String, label: String) -> some View {
+        let selected = ratio == value
+        return Button {
+            ratio = value
+        } label: {
+            Text(label)
+                .font(.system(size: 14 * scale, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? c.blue : Color.white.opacity(0.82))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func verticalHairline(dark: Bool) -> some View {
+        Rectangle()
+            .fill(dark ? Color.white.opacity(0.2) : c.border)
+            .frame(width: 0.5, height: 18)
+    }
+
+    private func sidePreferencesCard() -> some View {
+        VStack(spacing: 0) {
+            panelToggleRow(icon: "play.square", title: en ? "Autoplay" : "自动开播", isOn: $autoplay, dark: true)
+            rowDivider(dark: true)
+            loopControlRow(dark: true)
+            rowDivider(dark: true)
+            panelToggleRow(icon: "arrow.left.and.right", title: en ? "Mirror" : "镜像翻转", isOn: $mirror, dark: true)
+            rowDivider(dark: true)
+            panelToggleRow(icon: "rectangle.inset.filled", title: en ? "Crop black bars" : "隐藏黑边", isOn: $hideBars, dark: true)
+            rowDivider(dark: true)
+            panelToggleRow(icon: "lightbulb", title: en ? "Lights off" : "关灯模式", isOn: $lightsOff, dark: true)
+        }
+        .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func rowDivider(dark: Bool) -> some View {
+        Rectangle()
+            .fill(dark ? Color.white.opacity(0.1) : c.border)
+            .frame(height: 0.5)
+            .padding(.leading, 48)
+            .padding(.trailing, 16)
+    }
+
+    private func rowIcon(_ icon: String, dark: Bool) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(dark ? Color.white.opacity(0.92) : c.text.opacity(0.86))
+            .frame(width: 22)
+            .accessibilityHidden(true)
+    }
+
+    private func rowTitle(_ title: String, dark: Bool) -> some View {
+        Text(title)
+            .font(.system(size: 15 * scale))
+            .foregroundStyle(dark ? Color.white : c.text)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func panelToggleRow(icon: String?, title: String, isOn: Binding<Bool>, dark: Bool) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 10) {
+                if let icon { rowIcon(icon, dark: dark) }
+                rowTitle(title, dark: dark)
+                Spacer(minLength: 8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .toggleStyle(.switch)
+        .tint(c.blue)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+        .accessibilityLabel(title)
+    }
+
+    @ViewBuilder
+    private func adaptiveOptionRow<Options: View>(
+        icon: String,
+        title: String,
+        dark: Bool,
+        @ViewBuilder options: () -> Options
+    ) -> some View {
+        if scale >= 1.3 {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 10) {
+                    rowIcon(icon, dark: dark)
+                    rowTitle(title, dark: dark)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    options()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+            .frame(minHeight: 52)
+        } else {
+            HStack(spacing: 10) {
+                rowIcon(icon, dark: dark)
+                rowTitle(title, dark: dark)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                options()
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 52)
+        }
+    }
+
+    private func loopControlRow(dark: Bool) -> some View {
+        adaptiveOptionRow(icon: "repeat", title: en ? "Loop" : "循环播放", dark: dark) {
+            HStack(spacing: 0) {
+                inlineChoice(label: en ? "This video" : "单集循环", selected: loop, dark: dark) { loop = true }
+                verticalHairline(dark: dark)
+                inlineChoice(label: en ? "Off" : "不循环", selected: !loop, dark: dark) { loop = false }
+            }
+        }
+    }
+
+    private func ratioControlRow(dark: Bool) -> some View {
+        adaptiveOptionRow(icon: "aspectratio", title: en ? "Aspect ratio" : "视频比例", dark: dark) {
+            HStack(spacing: 0) {
+                inlineChoice(label: en ? "Auto" : "自动", selected: ratio == "auto", dark: dark) { ratio = "auto" }
+                verticalHairline(dark: dark)
+                inlineChoice(label: "4:3", selected: ratio == "4:3", dark: dark) { ratio = "4:3" }
+                verticalHairline(dark: dark)
+                inlineChoice(label: "16:9", selected: ratio == "16:9", dark: dark) { ratio = "16:9" }
+            }
+        }
+    }
+
+    private func inlineChoice(label: String, selected: Bool, dark: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 14 * scale, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? c.blue : (dark ? Color.white.opacity(0.78) : c.secondary))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func speedSideContent(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rates.reversed(), id: \.self) { rate in
+                let selected = abs(speed - rate) < 0.001
+                Button {
+                    applySpeed(rate)
+                    closePanelAnimated()
+                } label: {
+                    Text(speedLabel(rate))
+                        .font(.system(size: 15 * scale, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? c.blue : Color.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(speedLabel(rate))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 8)
+        .frame(width: width)
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func portraitDrawer(size: CGSize, safeBottom: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(c.borderStrong)
+                .frame(width: 32, height: 4)
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .contentShape(Rectangle())
+                .gesture(handleSwipeGesture())
+                .accessibilityHidden(true)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if shareURL != nil || sourcePath != nil {
+                        quickActionsRow(dark: false, boxSize: 48)
+                    }
+                    portraitPreferencesCard()
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, max(16, safeBottom + 12))
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: DrawerScrollTopKey.self, value: proxy.frame(in: .named("drawerScroll")).minY)
+                    }
+                )
+            }
+            .coordinateSpace(name: "drawerScroll")
+            .onPreferenceChange(DrawerScrollTopKey.self) { value in
+                drawerAtTop = value >= -0.5
+            }
+            .simultaneousGesture(listSwipeGesture())
+        }
+        .background(
+            c.bgSoft,
+            in: UnevenRoundedRectangle(
+                topLeadingRadius: 16,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 16,
+                style: .continuous
+            )
+        )
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { closePanelAnimated() }
+    }
+
+    private func handleSwipeGesture() -> some Gesture {
+        DragGesture(minimumDistance: 12).onEnded { value in
+            let dy = value.translation.height
+            let dx = value.translation.width
+            if dy > 60 && abs(dy) > abs(dx) {
+                closePanelAnimated()
+            }
+        }
+    }
+
+    private func listSwipeGesture() -> some Gesture {
+        DragGesture(minimumDistance: 20).onEnded { value in
+            let dy = value.translation.height
+            let dx = value.translation.width
+            if drawerAtTop && dy > 60 && abs(dy) > abs(dx) {
+                closePanelAnimated()
+            }
+        }
+    }
+
+    private func portraitPreferencesCard() -> some View {
+        VStack(spacing: 0) {
+            speedSettingRow()
+            rowDivider(dark: false)
+            panelToggleRow(icon: "play.square", title: en ? "Autoplay" : "自动开播", isOn: $autoplay, dark: false)
+            rowDivider(dark: false)
+            loopControlRow(dark: false)
+            if !captionTracks.isEmpty {
+                rowDivider(dark: false)
+                panelToggleRow(
+                    icon: "captions.bubble",
+                    title: en ? "Captions" : "字幕",
+                    isOn: Binding(get: { trackId != "off" }, set: { _ in toggleCaptions() }),
+                    dark: false
+                )
+            }
+            rowDivider(dark: false)
+            panelToggleRow(icon: "arrow.left.and.right", title: en ? "Mirror" : "镜像翻转", isOn: $mirror, dark: false)
+            rowDivider(dark: false)
+            ratioControlRow(dark: false)
+            rowDivider(dark: false)
+            panelToggleRow(icon: "rectangle.inset.filled", title: en ? "Crop black bars" : "隐藏黑边", isOn: $hideBars, dark: false)
+            rowDivider(dark: false)
+            panelToggleRow(icon: "lightbulb", title: en ? "Lights off" : "关灯模式", isOn: $lightsOff, dark: false)
+        }
+        .background(c.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(c.border, lineWidth: 0.5)
+        )
+    }
+
+    private func rateText(_ rate: Float) -> String {
+        let raw = String(format: "%g", rate)
+        return rate.truncatingRemainder(dividingBy: 1) == 0 ? raw + ".0" : raw
+    }
+
+    private func speedSettingRow() -> some View {
+        HStack(spacing: 10) {
+            rowIcon("gauge.with.dots.needle.67percent", dark: false)
+            rowTitle(en ? "Speed" : "倍速", dark: false)
+                .lineLimit(1)
+                .layoutPriority(1)
+            speedSelector()
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+        }
+        .padding(.horizontal, 16)
+        .frame(minHeight: 52)
+    }
+
+    private func speedSelector() -> some View {
+        GeometryReader { proxy in
+            let optionWidth = max(44, proxy.size.width / 4)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 0) {
+                        ForEach(rates, id: \.self) { rate in
+                            let selected = abs(speed - rate) < 0.001
+                            Button {
+                                applySpeed(rate)
+                            } label: {
+                                Text(rateText(rate))
+                                    .font(.system(size: 14 * scale, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? c.blue : c.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(width: optionWidth, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .overlay(alignment: .leading) {
+                                if rate != rates.first {
+                                    Rectangle()
+                                        .fill(c.border)
+                                        .frame(width: 0.5, height: 16)
+                                }
+                            }
+                            .id(rate)
+                            .accessibilityLabel(rateText(rate))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }
+                .onAppear {
+                    if speed < 1 {
+                        reader.scrollTo(roundRate(speed), anchor: .center)
+                    } else {
+                        reader.scrollTo(roundRate(2), anchor: .trailing)
+                    }
+                }
+                .onChange(of: speed) { _, next in
+                    if next < 1 {
+                        reader.scrollTo(roundRate(next), anchor: .center)
+                    } else {
+                        reader.scrollTo(roundRate(2), anchor: .trailing)
+                    }
+                }
+            }
+        }
+    }
+
+    private func roundRate(_ value: Float) -> Float {
+        rates.min(by: { abs($0 - value) < abs($1 - value) }) ?? value
+    }
+
+    @ViewBuilder
+    private func lockChips(
+        landscape: Bool,
+        safeLeading: CGFloat,
+        safeTrailing: CGFloat,
+        chromeVisible: Bool
+    ) -> some View {
         let unlocking = locked
-        let show = landscape && ((locked && showUnlock) || (!locked && chromeVisible))
+        let show = landscape && panel == .none && ((locked && showUnlock) || (!locked && chromeVisible))
         if show {
             VStack {
                 Spacer(minLength: 0)
@@ -335,39 +1119,6 @@ struct MediaPlayerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(unlocking ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定"))
-    }
-
-    @ViewBuilder
-    private func playerOverlays(landscape: Bool, size: CGSize, safeTrailing: CGFloat, safeBottom: CGFloat) -> some View {
-        let panelWidth = min(360, max(280, size.width * 0.44))
-        Group {
-            if overlayOpen {
-                Color.black.opacity(0.18)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture { closeOverlays() }
-            }
-            if speedOpen && landscape {
-                speedPanel
-                    .padding(.trailing, max(10, safeTrailing))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-            }
-            if cueOpen && landscape {
-                captionsPanel
-                    .frame(width: panelWidth)
-                    .padding(.trailing, max(10, safeTrailing))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-            }
-            if settingsOpen {
-                settingsPanel(width: panelWidth, landscape: landscape, safeBottom: safeBottom)
-                    .padding(.trailing, landscape ? max(10, safeTrailing) : 0)
-                    .frame(
-                        maxWidth: .infinity,
-                        maxHeight: .infinity,
-                        alignment: landscape ? .trailing : .bottom
-                    )
-            }
-        }
     }
 
     private func audioStage(size: CGSize, safeBottom: CGFloat) -> some View {
@@ -533,18 +1284,41 @@ struct MediaPlayerView: View {
     }
 
     @ViewBuilder
-    private func chrome(safeBottom: CGFloat) -> some View {
+    private func chrome(
+        landscape: Bool,
+        safeBottom: CGFloat,
+        safeLeading: CGFloat,
+        safeTrailing: CGFloat
+    ) -> some View {
         VStack(spacing: 0) {
             if !locked {
-                topBar(showTitle: !isAudio, onVideo: !isAudio)
+                topBar(
+                    showTitle: !isAudio,
+                    onVideo: !isAudio,
+                    safeLeading: safeLeading,
+                    safeTrailing: safeTrailing
+                )
             }
             Spacer(minLength: 0)
-            if !isAudio { videoDock(safeBottom: safeBottom) }
+            if !isAudio {
+                videoDock(
+                    landscape: landscape,
+                    safeBottom: safeBottom,
+                    safeLeading: safeLeading,
+                    safeTrailing: safeTrailing
+                )
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(true)
     }
 
-    private func topBar(showTitle: Bool, onVideo: Bool = false) -> some View {
+    private func topBar(
+        showTitle: Bool,
+        onVideo: Bool = false,
+        safeLeading: CGFloat = 0,
+        safeTrailing: CGFloat = 0
+    ) -> some View {
         let tint = onVideo ? Color.white : c.text
         return HStack(spacing: 4) {
             XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回", tint: tint) {
@@ -559,7 +1333,7 @@ struct MediaPlayerView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if let shareURL {
+            if let shareURL, !onVideo {
                 ShareLink(item: shareURL) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 16, weight: .medium))
@@ -569,15 +1343,13 @@ struct MediaPlayerView: View {
             }
             if onVideo {
                 XIconButton(systemName: "ellipsis", label: en ? "More" : "更多", size: 44, tint: tint) {
-                    settingsOpen.toggle()
-                    settingsMore = false
-                    speedOpen = false
-                    cueOpen = false
                     showControls = true
+                    if panel == .more { closePanelAnimated() } else { setPanel(.more) }
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 8 + (onVideo ? safeLeading : 0))
+        .padding(.trailing, 8 + (onVideo ? safeTrailing : 0))
         .padding(.top, 8)
         .background(
             LinearGradient(
@@ -609,7 +1381,7 @@ struct MediaPlayerView: View {
                     .font(.system(size: 12 * scale, design: .monospaced))
                     .foregroundStyle(color)
                     .frame(minWidth: 40, alignment: .leading)
-                seekSlider
+                seekSlider(onVideo: onVideo)
                 Text(formatClock(duration))
                     .font(.system(size: 12 * scale, design: .monospaced))
                     .foregroundStyle(color)
@@ -617,74 +1389,134 @@ struct MediaPlayerView: View {
             }
             .accessibilityElement(children: .contain)
         } else {
-            seekSlider
-                .accessibilityLabel(en ? "Seek" : "进度")
+            seekSlider(onVideo: onVideo)
         }
     }
 
-    private var seekSlider: some View {
-        Slider(
-            value: Binding(get: { current }, set: { current = $0 }),
-            in: 0...max(duration, 0.001),
-            onEditingChanged: seekEnded
-        )
-        .tint(c.blue)
-        .disabled(duration <= 0)
+    private func seekSlider(onVideo: Bool) -> some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let frac = CGFloat(duration > 0 ? min(1, max(0, current / duration)) : 0)
+            let track = onVideo ? Color.white.opacity(0.32) : c.border
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(track)
+                    .frame(height: 3)
+                Capsule()
+                    .fill(c.blue)
+                    .frame(width: max(3, width * frac), height: 3)
+                Circle()
+                    .fill(c.blue)
+                    .frame(width: 14, height: 14)
+                    .offset(x: (width - 14) * frac)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        applySeekBar(x: value.location.x, width: width, ended: false)
+                    }
+                    .onEnded { value in
+                        applySeekBar(x: value.location.x, width: width, ended: true)
+                    }
+            )
+        }
+        .frame(height: 44)
+        .opacity(duration > 0 ? 1 : 0.4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(en ? "Seek" : "进度")
+        .accessibilityValue("\(formatClock(current)) / \(formatClock(duration))")
+        .accessibilityAdjustableAction { direction in
+            let step = max(10, duration * 0.05)
+            switch direction {
+            case .increment: seek(to: current + step)
+            case .decrement: seek(to: current - step)
+            default: break
+            }
+        }
     }
 
-    private func videoDock(safeBottom: CGFloat) -> some View {
-        let landscape = fullscreen
-        return VStack(spacing: 4) {
+    private func applySeekBar(x: CGFloat, width: CGFloat, ended: Bool) {
+        guard duration > 0 else { return }
+        let next = Double(min(1, max(0, x / width))) * duration
+        scrubbing = !ended
+        showControls = true
+        if ended {
+            seek(to: next)
+        } else {
+            previewSeek(next)
+        }
+    }
+
+    private func videoDock(
+        landscape: Bool,
+        safeBottom: CGFloat,
+        safeLeading: CGFloat,
+        safeTrailing: CGFloat
+    ) -> some View {
+        Group {
             if landscape {
-                timelineSlider(mono: false, showTimes: true, onVideo: true)
-            } else {
-                timelineSlider(mono: false, showTimes: false, onVideo: true)
-            }
-            if !locked {
+                VStack(spacing: 4) {
+                    timelineSlider(mono: false, showTimes: true, onVideo: true)
+                    if !locked {
+                        HStack(spacing: 4) {
+                            playButton(filled: false)
+                            danmakuToggle
+                            if sourcePath != nil {
+                                danmakuSearchButton
+                            }
+                            Spacer(minLength: 8)
+                            if !captionTracks.isEmpty {
+                                dockTextButton(en ? "Captions" : "字幕", on: panel == .captions || trackId != "off") {
+                                    showControls = true
+                                    if panel == .captions { closePanelAnimated() } else { setPanel(.captions) }
+                                }
+                            }
+                            dockTextButton(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed), on: panel == .speed) {
+                                showControls = true
+                                if panel == .speed { closePanelAnimated() } else { setPanel(.speed) }
+                            }
+                        }
+                    }
+                }
+            } else if !locked {
                 HStack(spacing: 4) {
                     playButton(filled: false)
                     danmakuToggle
-                    if landscape, sourcePath != nil {
-                        danmakuSearchButton
-                    }
-                    Spacer(minLength: 8)
-                    if landscape {
-                        if !captionTracks.isEmpty {
-                            dockTextButton(en ? "Captions" : "字幕", on: cueOpen || trackId != "off") {
-                                cueOpen.toggle()
-                                speedOpen = false
-                                settingsOpen = false
-                                showControls = true
-                            }
-                        }
-                        dockTextButton(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed), on: speedOpen) {
-                            speedOpen.toggle()
-                            cueOpen = false
-                            settingsOpen = false
-                            showControls = true
-                        }
-                    } else {
-                        Text("\(formatClock(current)) / \(formatClock(duration))")
-                            .font(.system(size: 12 * scale, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Color.white)
-                        XIconButton(
-                            systemName: "arrow.up.left.and.arrow.down.right",
-                            label: en ? "Full screen" : "全屏",
-                            size: 40,
-                            tint: .white
-                        ) {
-                            toggleFullscreen()
-                        }
+                    seekSlider(onVideo: true)
+                        .frame(maxWidth: .infinity)
+                    compactTimeLabel
+                    XIconButton(
+                        systemName: "arrow.up.left.and.arrow.down.right",
+                        label: en ? "Full screen" : "全屏",
+                        size: 44,
+                        tint: .white
+                    ) {
+                        toggleFullscreen()
                     }
                 }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, (landscape ? 12 : 8) + safeLeading)
+        .padding(.trailing, (landscape ? 12 : 8) + safeTrailing)
         .padding(.top, 4)
-        .padding(.bottom, max(8, safeBottom))
+        .padding(.bottom, landscape ? max(8, safeBottom) : (panel == .more ? 4 : max(4, safeBottom)))
         .background(
             LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
         )
+    }
+
+    private var compactTimeLabel: some View {
+        let full = "\(formatClock(current))/\(formatClock(duration))"
+        let compact = (scale > 1.25 || full.count > 11) ? formatClock(current) : full
+        return Text(compact)
+            .font(.system(size: 12 * scale, weight: .medium, design: .monospaced))
+            .foregroundStyle(Color.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(en ? "Time" : "时间")
+            .accessibilityValue("\(formatClock(current)) / \(formatClock(duration))")
     }
 
     private var danmakuToggle: some View {
@@ -729,13 +1561,12 @@ struct MediaPlayerView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private func speedMenu(light: Bool = false) -> some View {
         Button {
             speedOpen.toggle()
-            settingsOpen = false
-            cueOpen = false
             showControls = true
         } label: {
             Text(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed))
@@ -775,202 +1606,6 @@ struct MediaPlayerView: View {
         .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private var captionsPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(en ? "Captions" : "字幕")
-                .font(.system(size: 13 * scale))
-                .foregroundStyle(Color.white.opacity(0.55))
-            VStack(spacing: 0) {
-                captionRow(en ? "Off" : "关闭", selected: trackId == "off") { trackId = "off" }
-                ForEach(captionTracks) { track in
-                    captionRow(track.label, selected: trackId == track.id) { trackId = track.id }
-                }
-            }
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            overlayToggleRow(icon: nil, title: en ? "Large captions" : "字幕大字号", on: captionLarge) {
-                captionLarge.toggle()
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func captionRow(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 15 * scale, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? c.blue : Color.white)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .frame(height: 48)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func settingsPanel(width: CGFloat, landscape: Bool, safeBottom: CGFloat = 0) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if settingsMore {
-                Button { settingsMore = false } label: {
-                    overlayRow(icon: "chevron.left", title: en ? "Back" : "返回") {
-                        EmptyView()
-                    }
-                }
-                .buttonStyle(.plain)
-                settingsSection(en ? "Playback" : "播放方式") {
-                    HStack(spacing: 16) {
-                        textChoice(en ? "Play next" : "自动切集", on: playbackMode == "continue") { playbackMode = "continue" }
-                        textChoice(en ? "Pause when finished" : "播完暂停", on: playbackMode == "pause") { playbackMode = "pause" }
-                    }
-                }
-                settingsSection(en ? "Aspect ratio" : "视频比例") {
-                    HStack(spacing: 16) {
-                        textChoice(en ? "Auto" : "自动", on: ratio == "auto") { ratio = "auto" }
-                        textChoice("4:3", on: ratio == "4:3") { ratio = "4:3" }
-                        textChoice("16:9", on: ratio == "16:9") { ratio = "16:9" }
-                    }
-                }
-                settingsSection(en ? "Other" : "其他设置") {
-                    VStack(alignment: .leading, spacing: 0) {
-                        overlayCheckRow(en ? "Crop black bars" : "隐藏黑边", hideBars) { hideBars.toggle() }
-                        overlayCheckRow(en ? "Lights off" : "关灯模式", lightsOff) { lightsOff.toggle() }
-                        overlayToggleRow(icon: "play.square", title: en ? "Autoplay" : "自动开播", on: autoplay) { autoplay.toggle() }
-                    }
-                }
-            } else {
-                if !landscape {
-                    overlayRow(icon: "gauge.with.dots.needle.67percent", title: en ? "Speed" : "倍速") {
-                        HStack(spacing: 16) {
-                            ForEach(rates.filter { $0 >= 1 }, id: \.self) { rate in
-                                textChoice(speedLabel(rate), on: speed == rate) { applySpeed(rate) }
-                            }
-                        }
-                    }
-                }
-                overlayToggleRow(
-                    icon: "forward.end",
-                    title: en ? "Play next" : "自动连播",
-                    on: playbackMode == "continue"
-                ) {
-                    playbackMode = playbackMode == "continue" ? "pause" : "continue"
-                }
-                overlayRow(icon: "repeat", title: en ? "Loop" : "循环播放") {
-                    HStack(spacing: 16) {
-                        textChoice(en ? "This video" : "单集循环", on: loop) { loop = true }
-                        textChoice(en ? "Off" : "不循环", on: !loop) { loop = false }
-                    }
-                }
-                if !captionTracks.isEmpty && !landscape {
-                    overlayToggleRow(icon: "captions.bubble", title: en ? "Captions" : "字幕", on: trackId != "off") {
-                        trackId = trackId == "off" ? (captionTracks.first?.id ?? "off") : "off"
-                    }
-                }
-                if sourcePath != nil {
-                    overlayChevronRow(icon: "text.bubble", title: en ? "Danmaku settings" : "弹幕设置") {
-                        settingsOpen = false
-                        danmakuSearchOpen = true
-                    }
-                }
-                overlayToggleRow(icon: "arrow.left.and.right", title: en ? "Mirror" : "镜像翻转", on: mirror) {
-                    mirror.toggle()
-                }
-                overlayChevronRow(icon: "slider.horizontal.3", title: en ? "More playback settings" : "更多播放设置") {
-                    settingsMore = true
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, landscape ? 10 : 8)
-        .padding(.bottom, landscape ? 10 : max(10, safeBottom + 4))
-        .frame(width: landscape ? width : nil, alignment: .leading)
-        .frame(maxWidth: landscape ? width : .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .background(
-            Color.black.opacity(0.82),
-            in: UnevenRoundedRectangle(
-                topLeadingRadius: landscape ? 12 : 16,
-                bottomLeadingRadius: landscape ? 12 : 0,
-                bottomTrailingRadius: landscape ? 12 : 0,
-                topTrailingRadius: landscape ? 12 : 16,
-                style: .continuous
-            )
-        )
-    }
-
-    private func overlayRow<Trailing: View>(icon: String?, title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 10) {
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .frame(width: 22)
-            }
-            Text(title)
-                .font(.system(size: 15 * scale))
-                .foregroundStyle(Color.white)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            trailing()
-        }
-        .frame(minHeight: 50)
-        .contentShape(Rectangle())
-    }
-
-    private func overlayToggleRow(icon: String?, title: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            overlayRow(icon: icon, title: title) {
-                Capsule()
-                    .fill(on ? c.blue : Color.white.opacity(0.28))
-                    .frame(width: 40, height: 24)
-                    .overlay(alignment: on ? .trailing : .leading) {
-                        Circle().fill(Color.white).frame(width: 20, height: 20).padding(2)
-                    }
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func overlayChevronRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            overlayRow(icon: icon, title: title) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.45))
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func overlayCheckRow(_ label: String, _ on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            overlayRow(icon: on ? "checkmark.square.fill" : "square", title: label) {
-                EmptyView()
-            }
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func textChoice(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 14 * scale, weight: on ? .semibold : .regular))
-                .foregroundStyle(on ? c.blue : Color.white.opacity(0.78))
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.white.opacity(0.55))
-            content()
-        }
-        .padding(.vertical, 8)
-    }
-
     @ViewBuilder
     private func cueMenu(lyrics: Bool, light: Bool = false) -> some View {
         if captionTracks.isEmpty {
@@ -1005,6 +1640,161 @@ struct MediaPlayerView: View {
         XIconButton(systemName: icon, label: label) { seek(by: seconds) }
     }
 
+    private var videoZoomed: Bool { videoZoom > 1.02 || abs(videoPan.width) > 2 || abs(videoPan.height) > 2 }
+
+    private func resetVideoTransform() {
+        videoZoom = 1
+        videoPan = .zero
+        pinchBase = 1
+        panAnchor = .zero
+        pinching = false
+    }
+
+    private func clampVideoPan(_ pan: CGSize, zoom: CGFloat, size: CGSize) -> CGSize {
+        let maxX = max(0, size.width * (zoom - 1) / 2)
+        let maxY = max(0, size.height * (zoom - 1) / 2)
+        return CGSize(
+            width: pan.width.clamped(lo: -maxX, hi: maxX),
+            height: pan.height.clamped(lo: -maxY, hi: maxY)
+        )
+    }
+
+    private func seekSpan(for duration: Double) -> Double {
+        min(max(duration, 15), 180)
+    }
+
+    private func previewSeek(_ seconds: Double) {
+        current = seconds
+        ended = false
+        let now = CACurrentMediaTime()
+        if abs(seconds - lastLiveSeek) < 0.12 && now - lastLiveSeekAt < 0.04 { return }
+        lastLiveSeek = seconds
+        lastLiveSeekAt = now
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let slop = CMTime(seconds: 0.12, preferredTimescale: 600)
+        player?.seek(to: time, toleranceBefore: slop, toleranceAfter: slop)
+    }
+
+    private func finishDragGesture() {
+        if dragKind == .seek {
+            seek(to: current)
+            scrubbing = false
+        }
+        dragKind = .undecided
+        gestureHud = nil
+        panAnchor = videoPan
+    }
+
+    private func resetButtonBottom(landscape: Bool, chromeVisible: Bool, safeBottom: CGFloat) -> CGFloat {
+        if !chromeVisible { return 36 }
+        if landscape { return 96 + max(8, safeBottom) }
+        if panel == .more { return 60 }
+        return 52 + max(4, safeBottom)
+    }
+
+    private func resetVideoButton(landscape: Bool, chromeVisible: Bool, safeBottom: CGFloat) -> some View {
+        Button(action: resetVideoTransform) {
+            Text(en ? "Reset" : "还原画面")
+                .font(.system(size: 13 * scale, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(Color.black.opacity(0.58), in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(en ? "Reset video size" : "还原画面")
+        .padding(.bottom, resetButtonBottom(landscape: landscape, chromeVisible: chromeVisible, safeBottom: safeBottom))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .zIndex(4)
+    }
+
+    private func gestureHudCard(_ item: PlayerGestureHud) -> some View {
+        Group {
+            switch item {
+            case .seek(let cur, let dur, let delta):
+                VStack(spacing: 8) {
+                    Text(String(format: "%@%ds", delta >= 0 ? "+" : "−", abs(Int(delta.rounded()))))
+                        .font(.system(size: 20 * scale, weight: .semibold, design: .rounded))
+                    Text("\(formatClock(cur)) / \(formatClock(dur))")
+                        .font(.system(size: 13 * scale, design: .monospaced))
+                    GeometryReader { bar in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.22))
+                            Capsule()
+                                .fill(c.blue)
+                                .frame(width: bar.size.width * CGFloat(dur > 0 ? min(1, max(0, cur / dur)) : 0))
+                        }
+                    }
+                    .frame(width: 188, height: 4)
+                }
+                .foregroundStyle(Color.white)
+            case .volume(let value):
+                meterHud(icon: volumeIcon(value), progress: CGFloat(value), label: "\(Int((value * 100).rounded()))%")
+            case .brightness(let value):
+                meterHud(icon: "sun.max.fill", progress: value, label: "\(Int((value * 100).rounded()))%")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func volumeIcon(_ value: Float) -> String {
+        if value < 0.01 { return "speaker.slash.fill" }
+        if value < 0.34 { return "speaker.wave.1.fill" }
+        if value < 0.67 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
+    private func meterHud(icon: String, progress: CGFloat, label: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .frame(height: 22)
+            ZStack(alignment: .bottom) {
+                Capsule().fill(Color.white.opacity(0.22))
+                Capsule()
+                    .fill(c.blue)
+                    .frame(height: 88 * min(1, max(0, progress)))
+            }
+            .frame(width: 8, height: 88)
+            Text(label)
+                .font(.system(size: 13 * scale, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color.white)
+        }
+        .frame(minWidth: 72)
+    }
+
+    private func videoPinchGesture(size: CGSize) -> some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                guard !locked else { return }
+                if !pinching {
+                    pinching = true
+                    pinchBase = videoZoom
+                    dragKind = .undecided
+                    gestureHud = nil
+                }
+                let next = (pinchBase * value.magnification).clamped(lo: 1, hi: 4)
+                videoZoom = next
+                videoPan = clampVideoPan(videoPan, zoom: next, size: size)
+            }
+            .onEnded { _ in
+                pinching = false
+                pinchBase = videoZoom
+                if videoZoom <= 1.02 {
+                    resetVideoTransform()
+                } else {
+                    videoPan = clampVideoPan(videoPan, zoom: videoZoom, size: size)
+                }
+            }
+    }
+
     private func videoGestures(size: CGSize) -> some Gesture {
         let tap = TapGesture().onEnded {
             if locked {
@@ -1015,35 +1805,27 @@ struct MediaPlayerView: View {
                 closeOverlays()
                 return
             }
-            togglePlay()
+            showControls.toggle()
         }
         let doubleTap = TapGesture(count: 2).onEnded {
             if locked { return }
-            toggleFullscreen()
-        }
-        let drag = DragGesture(minimumDistance: 16).onChanged { value in
-            if locked { return }
-            if value.startLocation.x < 24 { return }
-            let dy = value.translation.height
-            let dx = value.translation.width
-            guard abs(dy) > abs(dx) else { return }
-            let frac = (-dy / max(size.height, 1)).clamped(lo: -1, hi: 1)
-            if value.startLocation.x < size.width * 0.42 {
-                if savedBrightness == nil { savedBrightness = UIScreen.main.brightness }
-                let next = (UIScreen.main.brightness + frac).clamped(lo: 0.05, hi: 1)
-                UIScreen.main.brightness = next
-                hud = en ? "Brightness \(Int(next * 100))%" : "亮度 \(Int(next * 100))%"
-            } else if value.startLocation.x > size.width * 0.58 {
-                let next = (CGFloat(player?.volume ?? 1) + frac).clamped(lo: 0, hi: 1)
-                player?.volume = Float(next)
-                volume = Float(next)
-                hud = en ? "Volume \(Int(next * 100))%" : "音量 \(Int(next * 100))%"
+            if overlayOpen {
+                closeOverlays()
+                return
             }
+            togglePlay()
         }
+        let drag = DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                applyPlayerDrag(value, size: size)
+            }
+            .onEnded { _ in
+                finishDragGesture()
+            }
         let pressHold = LongPressGesture(minimumDuration: 0.45)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { value in
-                guard !locked else { return }
+                guard !locked, !pinching, dragKind == .undecided else { return }
                 if case .second(true, _) = value, player?.rate != 2 {
                     player?.rate = 2
                     hud = "2.0x"
@@ -1056,6 +1838,57 @@ struct MediaPlayerView: View {
                 if hud == "2.0x" { hud = nil }
             }
         return doubleTap.exclusively(before: tap).simultaneously(with: drag).simultaneously(with: pressHold)
+    }
+
+    private func applyPlayerDrag(_ value: DragGesture.Value, size: CGSize) {
+        guard !locked, !pinching else { return }
+        if value.startLocation.x < 24 { return }
+        let dx = value.translation.width
+        let dy = value.translation.height
+        if dragKind == .undecided {
+            guard sqrt(dx * dx + dy * dy) >= 12 else { return }
+            if videoZoomed {
+                dragKind = .pan
+                panAnchor = videoPan
+            } else if abs(dx) >= abs(dy) {
+                dragKind = .seek
+                seekAnchor = current
+                scrubbing = true
+                showControls = true
+            } else if value.startLocation.x < size.width * 0.5 {
+                dragKind = .brightness
+                if savedBrightness == nil { savedBrightness = UIScreen.main.brightness }
+                brightnessAnchor = UIScreen.main.brightness
+            } else {
+                dragKind = .volume
+                volumeAnchor = volume
+            }
+        }
+        let reach = max(size.height * 0.7, 1)
+        switch dragKind {
+        case .seek:
+            let delta = Double(dx / max(size.width, 1)) * seekSpan(for: duration)
+            let next = max(0, min(duration, seekAnchor + delta))
+            gestureHud = .seek(current: next, duration: duration, delta: delta)
+            previewSeek(next)
+        case .brightness:
+            let next = (brightnessAnchor + CGFloat(-dy) / reach).clamped(lo: 0.05, hi: 1)
+            UIScreen.main.brightness = next
+            gestureHud = .brightness(next)
+        case .volume:
+            let next = (CGFloat(volumeAnchor) + CGFloat(-dy) / reach).clamped(lo: 0, hi: 1)
+            volume = Float(next)
+            player?.volume = Float(next)
+            gestureHud = .volume(Float(next))
+        case .pan:
+            videoPan = clampVideoPan(
+                CGSize(width: panAnchor.width + dx, height: panAnchor.height + dy),
+                zoom: videoZoom,
+                size: size
+            )
+        case .undecided:
+            break
+        }
     }
 
     private func togglePlay() {
@@ -1089,15 +1922,6 @@ struct MediaPlayerView: View {
         player?.seek(to: CMTime(seconds: next, preferredTimescale: 600))
         current = next
         ended = false
-    }
-
-    private func seekEnded(_ editing: Bool) {
-        scrubbing = editing
-        if !editing {
-            player?.seek(to: CMTime(seconds: current, preferredTimescale: 600))
-            ended = false
-        }
-        showControls = true
     }
 
     private func applySpeed(_ rate: Float) {
@@ -1190,10 +2014,12 @@ struct MediaPlayerView: View {
     }
 
     private func attach(asset: AVURLAsset) {
+        MediaPlaybackSession.activate(audioOnly: isAudio)
         let item = AVPlayerItem(asset: asset)
         let next = AVPlayer(playerItem: item)
         next.actionAtItemEnd = .pause
         next.volume = volume
+        next.isMuted = false
         if autoplay {
             next.play()
             playing = true
@@ -1254,6 +2080,7 @@ struct MediaPlayerView: View {
         statusObserver?.invalidate()
         player?.pause()
         player = nil
+        MediaPlaybackSession.deactivate()
         mediaProxy?.stop()
         mediaProxy = nil
         timeObserver = nil
