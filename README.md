@@ -214,7 +214,9 @@ Env vars, packaging, and the Apps platform: [technical guide](docs/technical-gui
 
 ## Credits
 
-The agent loop, tool discipline, session layout, sandbox modes, and parts of browser/CUA policy were informed by [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (MIT). The runtime here is Rust. It does not use Node and does not copy a Cordis plugin marketplace or a `cua_run_code` REPL. Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+In the spirit of [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh), [Codex](https://github.com/openai/codex), and [OpenCode](https://github.com/anomalyco/opencode).
+
+The agent loop, tool discipline, session layout, sandbox modes, and parts of browser/CUA policy were informed by DeepSeek Harness (MIT). The runtime here is Rust. It does not use Node and does not copy a Cordis plugin marketplace or a `cua_run_code` REPL. Third-party notices: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 

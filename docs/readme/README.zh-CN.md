@@ -214,7 +214,9 @@ Crate README 只用英文。这些包尚未发布到 crates.io，请用 `path` �
 
 ## 致敬
 
-Agent 循环、工具纪律、session 布局、沙箱模式与部分浏览器/CUA 策略借鉴了 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（MIT）。运行时是本仓库的 Rust 实现，不依赖 Node，也不复制 Cordis 插件市场或 `cua_run_code` REPL。第三方组件见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
+向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）、[Codex](https://github.com/openai/codex) 与 [OpenCode](https://github.com/anomalyco/opencode) 致敬。
+
+Agent 循环、工具纪律、session 布局、沙箱模式与部分浏览器/CUA 策略借鉴了 DeepSeek Harness（MIT）。运行时是本仓库的 Rust 实现，不依赖 Node，也不复制 Cordis 插件市场或 `cua_run_code` REPL。第三方组件见 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
 
 ## 开源协议
 
