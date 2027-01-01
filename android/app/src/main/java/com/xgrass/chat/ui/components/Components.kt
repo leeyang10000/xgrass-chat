@@ -7,6 +7,7 @@ import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.MetricAffectingSpan
 import android.util.TypedValue
+import android.view.ViewTreeObserver
 import android.widget.TextView
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -54,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.collectAsState
@@ -275,6 +277,10 @@ fun MarkdownText(
     val spSize = (if (compact) 13f else UiMetrics.chatTextSize) * chatFontScale()
     val lineRatio = if (compact) 1.4f else UiMetrics.chatLineRatio
     val version = activeRenderer.version.intValue
+    val registry = LocalMessageTextRegistry.current
+    val nativeSelectable = selectable && registry == null
+    val reportId = remember { Any() }
+    var tvRef by remember { mutableStateOf<TextView?>(null) }
     val initialKey = "${activeRenderer.styleKey}|$spSize|$selectable|$version|$text"
     var rendered by remember(activeRenderer) { mutableStateOf<CharSequence?>(MarkdownRenderCache.get(initialKey)) }
     var hasRendered by remember(activeRenderer) { mutableStateOf(rendered != null) }
@@ -315,7 +321,7 @@ fun MarkdownText(
             modifier = modifier.fillMaxWidth(),
             factory = { ctx ->
                 TextView(ctx).apply {
-                    setTextIsSelectable(selectable)
+                    setTextIsSelectable(nativeSelectable)
                     movementMethod = LinkMovementMethod.getInstance()
                     includeFontPadding = false
                     typeface = Typeface.DEFAULT
@@ -326,7 +332,8 @@ fun MarkdownText(
                 }
             },
             update = { tv ->
-                if (tv.isTextSelectable != selectable) tv.setTextIsSelectable(selectable)
+                tvRef = tv
+                if (tv.isTextSelectable != nativeSelectable) tv.setTextIsSelectable(nativeSelectable)
                 val colorArgb = textColor.toArgb()
                 if (tv.currentTextColor != colorArgb) tv.setTextColor(colorArgb)
                 val linkArgb = colors.blue.toArgb()
@@ -347,14 +354,39 @@ fun MarkdownText(
                         tv.text = value
                     }
                 }
+                if (registry != null) {
+                    tv.post {
+                        val (plain, glyphs) = tv.messageGlyphsInWindow()
+                        if (plain.isNotEmpty()) registry.report(reportId, plain, glyphs)
+                    }
+                }
             },
         )
     }
-    if (selectable) SelectionContainer { content() } else content()
+    DisposableEffect(registry, reportId, tvRef, rendered) {
+        val view = tvRef
+        if (registry == null || view == null) {
+            onDispose { registry?.remove(reportId) }
+        } else {
+            val listener = ViewTreeObserver.OnGlobalLayoutListener {
+                val (plain, glyphs) = view.messageGlyphsInWindow()
+                if (plain.isNotEmpty()) registry.report(reportId, plain, glyphs)
+            }
+            view.viewTreeObserver.addOnGlobalLayoutListener(listener)
+            view.post { listener.onGlobalLayout() }
+            onDispose {
+                if (view.viewTreeObserver.isAlive) {
+                    view.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+                }
+                registry.remove(reportId)
+            }
+        }
+    }
+    if (nativeSelectable) SelectionContainer { content() } else content()
 }
 
 /** Set line height from measured font metrics, not Flutter's raw multiplier. */
-private fun applyLineHeight(tv: TextView, ratio: Float) {
+internal fun applyLineHeight(tv: TextView, ratio: Float) {
     val paint = tv.paint
     val desired = paint.textSize * ratio
     val extra = (desired - paint.fontSpacing).coerceAtLeast(0f)

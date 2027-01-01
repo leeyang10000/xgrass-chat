@@ -41,6 +41,15 @@ class TurnActionsTest {
     )
 
     @Test
+    fun copyTextJoinsReplyAndTaskReportTitle() {
+        val entry = assistant("a", text = "hello", reports = listOf(report()))
+        val copied = entry.copyText()
+        assertTrue(copied.contains("hello"))
+        assertTrue(copied.contains("Title"))
+        assertTrue(copied.contains("report summary"))
+    }
+
+    @Test
     fun adjacentTurnsAttachOneRowToEachLastBody() {
         val entries = listOf(
             user("u1"),

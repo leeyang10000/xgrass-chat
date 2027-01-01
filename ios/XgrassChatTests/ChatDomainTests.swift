@@ -650,6 +650,25 @@ final class TurnActionsTests: XCTestCase {
         XCTAssertFalse(TurnActions.lastTurnOffscreen(viewportHeight: 0, bounds: TurnActions.LastTurnBounds()))
     }
 
+    func testMessageSelectionStartsInPressedParagraphWithoutLineBreaks() {
+        let text = "标题\n第一段\r\n第二段 𝟠 和中文\n末段" as NSString
+        for paragraph in ["标题", "第一段", "第二段 𝟠 和中文", "末段"] {
+            let expected = text.range(of: paragraph)
+            let range = MessageSelectionLayout.paragraph(in: text, at: NSMaxRange(expected) - 1)
+            XCTAssertEqual(range, expected)
+        }
+    }
+
+    func testCopyTextJoinsReplyAndTaskReportTitle() {
+        guard case .assistant(let entry) = assistant(id: "a", text: "hello", reports: 1) else {
+            return XCTFail("expected assistant entry")
+        }
+        let copied = TurnActions.copyText(of: entry)
+        XCTAssertTrue(copied.contains("hello"))
+        XCTAssertTrue(copied.contains("r"))
+        XCTAssertFalse(copied.isEmpty)
+    }
+
     func testPureTaskReportTurnGetsCopyFooter() {
         let entries: [ChatEntry] = [
             .user(UserEntry(id: "u", text: "q", timestamp: 1)),

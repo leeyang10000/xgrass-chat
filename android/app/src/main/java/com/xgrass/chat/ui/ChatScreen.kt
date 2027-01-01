@@ -136,6 +136,7 @@ fun ChatScreen(
     val configuration = LocalConfiguration.current
     val latestChat = rememberUpdatedState(chat)
     var drawerDragging by remember { mutableStateOf(false) }
+    var selectingMessage by remember { mutableStateOf(false) }
     val drawerActive = drawerOpen || drawerDragging
     val follow = rememberChatFollowController(
         listState = listState,
@@ -297,7 +298,7 @@ fun ChatScreen(
         onOpenSettings = onOpenSettings,
         onOpenTask = onOpenTask,
         onDragActiveChange = { drawerDragging = it },
-        swipeEnabled = drawerSwipeEnabled,
+        swipeEnabled = drawerSwipeEnabled && !selectingMessage,
     ) {
         Column(
             Modifier
@@ -327,6 +328,7 @@ fun ChatScreen(
                             onOpenApp = { key -> container.appsController.openApp(key) },
                             onQuote = { container.chatController.addQuote(it) },
                             onOpenCitation = { citationSheet = it },
+                            onSelectingChange = { selectingMessage = it },
                             topReserve = headerOverlayDp,
                             bottomReserve = reserve,
                         )

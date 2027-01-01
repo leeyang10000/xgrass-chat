@@ -23,6 +23,7 @@ struct ChatScreen: View {
     @Environment(\.xFontScale) private var scale
     @State private var composerOverlayHeight: CGFloat = 0
     @State private var headerOverlayHeight: CGFloat = 0
+    @State private var selectingMessage = false
 
     var body: some View {
         GeometryReader { geo in
@@ -37,7 +38,7 @@ struct ChatScreen: View {
                 generation: session.generation,
                 size: size,
                 drawerWidth: drawerW,
-                swipeEnabled: drawerSwipeEnabled,
+                swipeEnabled: drawerSwipeEnabled && !selectingMessage,
                 drawerContent: IsolatedStageContent(
                     key: DrawerPanelKey(
                         generation: session.generation,
@@ -65,6 +66,7 @@ struct ChatScreen: View {
                                        leadingInset: insets.leading, trailingInset: insets.trailing)
             )
         }
+        .onPreferenceChange(MessageSelectionActive.self) { selectingMessage = $0 }
         .ignoresSafeArea(.container)
         .background(c.bg.ignoresSafeArea(.container))
     }

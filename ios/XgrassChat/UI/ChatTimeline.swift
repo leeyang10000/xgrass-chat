@@ -65,7 +65,16 @@ private final class TimelineScroller {
 /// Owns all high-frequency scroll observation (UIScrollView KVO, pan target,
 /// row frame registry) and publishes only coarse state changes to SwiftUI:
 /// follow/read-history, prefetch zone and last-turn visibility.
-private final class TimelineCoordinator: NSObject, ObservableObject {
+private final class TimelineCoordinator: NSObject, ObservableObject, UIGestureRecognizerDelegate {
+    private let pressObserver = UITapGestureRecognizer()
+    private(set) var pressPoint: CGPoint?
+
+    // The subsequent tap on the context menu is outside the transcript scroll view.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        pressPoint = touch.location(in: nil)
+        return false
+    }
+
     @Published private(set) var following = true
     @Published private(set) var inPrefetchZone = false
     @Published private(set) var farFromBottom = false
@@ -133,6 +142,8 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
         if observedScrollView === scroll { return }
         teardownScrollObservers()
         observedScrollView = scroll
+        pressObserver.delegate = self
+        scroll.addGestureRecognizer(pressObserver)
         scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
         panObserverInstalled = true
         offsetObservation = scroll.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
@@ -162,6 +173,7 @@ private final class TimelineCoordinator: NSObject, ObservableObject {
             observedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
         }
         panObserverInstalled = false
+        observedScrollView?.removeGestureRecognizer(pressObserver)
         stopInteractionWatch()
         observedScrollView = nil
     }
@@ -726,6 +738,7 @@ struct ChatTimelineView: View {
     @State private var metrics: [String: AssistantMetrics] = [:]
     @State private var usageMetrics: UsageBox? = nil
     @State private var citationRequest: CitationSheetRequest? = nil
+    @State private var selection: MessageSelectionRequest?
     @State private var pagination = OlderPaginationGuard()
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
@@ -879,7 +892,10 @@ struct ChatTimelineView: View {
                 .padding(.top, topReserve + UiMetrics.transcriptTopGap)
                 .padding(.bottom, reserve)
                 .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture().onEnded { dismissKeyboard() })
+                .simultaneousGesture(TapGesture().onEnded {
+                    selection = nil
+                    dismissKeyboard()
+                })
                 .background(ScrollViewLocator(coordinator: coordinator).frame(width: 0, height: 0))
             }
             .coordinateSpace(name: "timeline")
@@ -909,6 +925,20 @@ struct ChatTimelineView: View {
             .zIndex(20)
         }
         .frame(width: outer.size.width, height: outer.size.height)
+        .preference(key: MessageSelectionActive.self, value: selection != nil)
+        .overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+            if let selection {
+                GeometryReader { proxy in
+                    let viewport = CGRect(x: 0, y: topReserve, width: proxy.size.width,
+                                          height: max(0, proxy.size.height - topReserve - bottomReserve))
+                    let origin = proxy.frame(in: .global).origin
+                    MessageSelectionOverlay(request: selection, origin: origin,
+                                            layout: MessageSelectionLayout(layouts, in: proxy),
+                                            viewport: viewport, dismiss: { self.selection = nil })
+                        .id(selection.id)
+                }
+            }
+        }
         .clipped()
     }
 
@@ -1037,7 +1067,11 @@ struct ChatTimelineView: View {
                              processErrors: processErrors,
                              onRevealProcess: { onRevealProcess?(assistant) },
                              onRetryProcess: { seq in onRetryProcess?(assistant, seq) },
-                             onOpenCitation: { request in citationRequest = request })
+                             onOpenCitation: { request in citationRequest = request },
+                             selectingText: selection?.messageID == assistant.id,
+                             onSelectText: {
+                                 selection = MessageSelectionRequest(messageID: assistant.id, point: coordinator.pressPoint)
+                             })
             case .compact(let compact):
                 compactRow(compact)
             case .reminder(let reminder):
@@ -1079,18 +1113,17 @@ struct ChatTimelineView: View {
                             Label("计划模式", systemImage: "list.bullet.clipboard")
                                 .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(c.userBubbleForeground)
                         }
-                        Text(user.text)
+                        Text.message(AttributedString(user.text), selecting: selection?.messageID == user.id)
                             .font(.system(size: UiMetrics.chatTextSize * scale, weight: .regular))
                             .tracking(0)
                             .lineSpacing(UiMetrics.chatLineSpacing(for: UiMetrics.chatTextSize * scale))
                             .foregroundStyle(c.userBubbleForeground)
-                            .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .contextMenu {
-                                Button {
-                                    UIPasteboard.general.string = user.text
-                                } label: { Label("复制", systemImage: "doc.on.doc") }
-                                Button { onQuote(user.text) } label: { Label("引用", systemImage: "quote.opening") }
+                                messageTextActions(copyText: user.text, quoteText: user.text,
+                                                   locale: locale, onQuote: onQuote) {
+                                    selection = MessageSelectionRequest(messageID: user.id, point: coordinator.pressPoint, user: true)
+                                }
                             }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1137,6 +1170,24 @@ struct ChatTimelineView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(c.surface).clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+@ViewBuilder
+private func messageTextActions(copyText: String, quoteText: String, locale: String,
+                                onQuote: @escaping (String) -> Void,
+                                onSelect: @escaping () -> Void) -> some View {
+    let en = locale == "en"
+    Button(action: onSelect) {
+        Label(en ? "Select text" : "选择", systemImage: "character.cursor.ibeam")
+    }
+    Button {
+        UIPasteboard.general.string = copyText
+    } label: {
+        Label(en ? "Copy" : "复制", systemImage: "doc.on.doc")
+    }
+    Button { onQuote(quoteText) } label: {
+        Label(en ? "Quote" : "引用", systemImage: "quote.opening")
     }
 }
 
@@ -1192,8 +1243,10 @@ struct AssistantRow: View {
     var onRetryProcess: ((Int) -> Void)? = nil
     var onOpenCitation: (CitationSheetRequest) -> Void = { _ in }
 
+    var selectingText: Bool
+    var onSelectText: () -> Void
+
     @State private var processToggled: Bool? = nil
-    @State private var copied = false
     @Environment(\.xColors) private var c
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
@@ -1252,6 +1305,7 @@ struct AssistantRow: View {
                     .foregroundStyle(c.amber)
             }
             if !visibleText.isEmpty {
+                let payload = TurnActions.copyText(of: assistant)
                 AssistantMarkdownBubble(text: visibleText, defaultCollapseCode: codeCollapsed,
                                         cacheable: !assistant.live,
                                         onPreviewFence: onPreviewFence, tasks: mentions, onOpenTask: onOpenTask,
@@ -1260,8 +1314,11 @@ struct AssistantRow: View {
                                             onOpenCitation(.single(answerId: assistant.id, number: number,
                                                                    scope: mainCitationScope))
                                         })
+                    .environment(\.selectingMessage, selectingText)
                     .contextMenu {
-                        Button { onQuote(assistant.text) } label: { Label("引用", systemImage: "quote.opening") }
+                        messageTextActions(copyText: payload.isEmpty ? assistant.text : payload,
+                                           quoteText: assistant.text, locale: locale, onQuote: onQuote,
+                                           onSelect: onSelectText)
                     }
             } else if !leftoverMentions.isEmpty {
                 ForEach(leftoverMentions, id: \.taskId) { task in
@@ -1363,20 +1420,6 @@ struct AssistantRow: View {
             }
             if let footer {
                 HStack(spacing: 4) {
-                    if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button {
-                            UIPasteboard.general.string = footer.text
-                            copied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
-                        } label: {
-                            Image(systemName: copied ? "checkmark" : "square.on.square")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(copyColor)
-                                .frame(width: 36, height: 36)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(copied ? "已复制" : "复制回复")
-                    }
                     if footer.timestamp > 0 {
                         TimestampToggle(milliseconds: footer.timestamp, locale: locale)
                     }
@@ -1397,8 +1440,6 @@ struct AssistantRow: View {
             }
         }
     }
-
-    private var copyColor: Color { copied ? c.green : c.tertiary }
 
     private var mentions: [TaskMentionRef] {
         TaskMentions.from(cards: assistant.taskCards, reports: assistant.taskReports)

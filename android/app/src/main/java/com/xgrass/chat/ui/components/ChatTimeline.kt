@@ -35,8 +35,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Assignment
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.FormatQuote
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,14 +53,24 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +94,7 @@ import com.xgrass.chat.domain.PreviewKindClassifier
 import com.xgrass.chat.domain.ReminderEntry
 import com.xgrass.chat.domain.TurnFooterTarget
 import com.xgrass.chat.domain.UserEntry
+import com.xgrass.chat.domain.copyText
 import com.xgrass.chat.domain.TaskMentionRef
 import com.xgrass.chat.domain.defaultProcessExpanded
 import com.xgrass.chat.domain.deriveTurnFooters
@@ -128,61 +142,122 @@ fun ChatTimeline(
     onQuote: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
+    onSelectingChange: (Boolean) -> Unit = {},
     topReserve: Dp = 0.dp,
     bottomReserve: Dp = 0.dp,
 ) {
     val footers = remember(entries) { deriveTurnFooters(entries) }
     val latestAssistantId = remember(entries) { entries.lastOrNull { it is AssistantEntry }?.id }
     val lastUserIndex = remember(entries) { lastUserEntryIndex(entries) }
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().transcriptSource(),
-        contentPadding = PaddingValues(
-            top = topReserve + UiMetrics.transcriptTopGap.dp,
-            bottom = bottomReserve + UiMetrics.transcriptBottomGap.dp,
-        ),
+    var selection by remember { mutableStateOf<MessageSelectionRequest?>(null) }
+    val registry = remember { MessageTextRegistry() }
+    var host by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var lastPressWindow by remember { mutableStateOf(Offset.Zero) }
+    val selecting = selection != null
+    LaunchedEffect(selecting) { onSelectingChange(selecting) }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { host = it }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull() ?: continue
+                        if (change.changedToDown()) {
+                            lastPressWindow = host?.localToWindow(change.position) ?: change.position
+                        }
+                    }
+                }
+            },
     ) {
-        itemsIndexed(entries, key = { _, entry -> entry.id }, contentType = { _, entry -> rowKind(entry) }) { index, entry ->
-            val previous = entries.getOrNull(index - 1)?.let(::rowKind)
-            val gap = timelineGapBefore(previous, rowKind(entry)).dp
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                Box(
-                    Modifier.widthIn(max = UiMetrics.columnMaxWidth.dp).fillMaxWidth()
-                        .padding(top = gap).padding(horizontal = UiMetrics.readingGutter.dp),
-                ) {
-                    when (entry) {
-                        is UserEntry -> UserMessage(entry, onOpenPreview, onQuote)
-                        is ReminderEntry -> ReminderCard(entry.schedule, entry.occurrenceAt, entry.prompt, chatStyle = true)
-                        is CompactEntry -> CompactSummary(entry)
-                        is JobEntry -> JobMessage(entry)
-                        is AssistantEntry -> {
-                            val stale = index < lastUserIndex
-                            val display = if (stale && (entry.live || !entry.finalized || entry.thinkingRunning)) {
-                                entry.copy(live = false, finalized = true, thinkingRunning = false)
-                            } else entry
-                            AssistantMessage(
-                                entry = display,
-                                footer = footers[display.id],
-                                todos = if (display.live && index == entries.lastIndex) todos else emptyList(),
-                                isLatest = display.id == latestAssistantId,
-                                onOpenTask = onOpenTask,
-                                onOpenPreview = onOpenPreview,
-                                onOpenApp = onOpenApp,
-                                onQuote = onQuote,
-                                onRevealProcess = onRevealProcess,
-                                onOpenCitation = onOpenCitation,
+        LazyColumn(
+            state = listState,
+            userScrollEnabled = !selecting,
+            modifier = Modifier.fillMaxSize().transcriptSource(),
+            contentPadding = PaddingValues(
+                top = topReserve + UiMetrics.transcriptTopGap.dp,
+                bottom = bottomReserve + UiMetrics.transcriptBottomGap.dp,
+            ),
+        ) {
+            itemsIndexed(entries, key = { _, entry -> entry.id }, contentType = { _, entry -> rowKind(entry) }) { index, entry ->
+                val previous = entries.getOrNull(index - 1)?.let(::rowKind)
+                val gap = timelineGapBefore(previous, rowKind(entry)).dp
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Box(
+                        Modifier.widthIn(max = UiMetrics.columnMaxWidth.dp).fillMaxWidth()
+                            .padding(top = gap).padding(horizontal = UiMetrics.readingGutter.dp),
+                    ) {
+                        when (entry) {
+                            is UserEntry -> UserMessage(
+                                entry,
+                                onOpenPreview,
+                                onQuote,
+                                selecting = selection?.id == entry.id,
+                                registry = registry,
+                                onSelect = {
+                                    registry.clear()
+                                    selection = MessageSelectionRequest(entry.id, lastPressWindow, user = true)
+                                },
                             )
+                            is ReminderEntry -> ReminderCard(entry.schedule, entry.occurrenceAt, entry.prompt, chatStyle = true)
+                            is CompactEntry -> CompactSummary(entry)
+                            is JobEntry -> JobMessage(entry)
+                            is AssistantEntry -> {
+                                val stale = index < lastUserIndex
+                                val display = if (stale && (entry.live || !entry.finalized || entry.thinkingRunning)) {
+                                    entry.copy(live = false, finalized = true, thinkingRunning = false)
+                                } else entry
+                                AssistantMessage(
+                                    entry = display,
+                                    footer = footers[display.id],
+                                    todos = if (display.live && index == entries.lastIndex) todos else emptyList(),
+                                    isLatest = display.id == latestAssistantId,
+                                    selecting = selection?.id == display.id,
+                                    registry = registry,
+                                    onSelect = {
+                                        registry.clear()
+                                        selection = MessageSelectionRequest(display.id, lastPressWindow, user = false)
+                                    },
+                                    onOpenTask = onOpenTask,
+                                    onOpenPreview = onOpenPreview,
+                                    onOpenApp = onOpenApp,
+                                    onQuote = onQuote,
+                                    onRevealProcess = onRevealProcess,
+                                    onOpenCitation = onOpenCitation,
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+        val request = selection
+        val coords = host
+        if (request != null && coords != null && coords.isAttached) {
+            MessageSelectionOverlay(
+                request = request,
+                registry = registry,
+                host = coords,
+                onDismiss = {
+                    selection = null
+                    registry.clear()
+                },
+            )
         }
     }
 }
 
 @Composable
 @OptIn(ExperimentalFoundationApi::class)
-private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Unit, onQuote: (String) -> Unit) {
+private fun UserMessage(
+    entry: UserEntry,
+    onOpenPreview: (PreviewRequest) -> Unit,
+    onQuote: (String) -> Unit,
+    selecting: Boolean,
+    registry: MessageTextRegistry,
+    onSelect: () -> Unit,
+) {
     val c = LocalXColors.current
     val scale = chatFontScale()
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopEnd) {
@@ -199,9 +274,14 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
             if (entry.text.isNotBlank()) {
                 val shape = RoundedCornerShape(UiMetrics.userBubbleRadius.dp)
                 var menu by remember { mutableStateOf(false) }
+                var layout by remember(entry.id) { mutableStateOf<TextLayoutResult?>(null) }
+                var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
                 Column(
                     Modifier.background(c.userBubble, shape)
-                        .combinedClickable(onClick = {}, onLongClick = { menu = true })
+                        .then(
+                            if (selecting) Modifier
+                            else Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }),
+                        )
                         .padding(horizontal = UiMetrics.userBubblePaddingH.dp, vertical = UiMetrics.userBubblePaddingV.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -212,16 +292,69 @@ private fun UserMessage(entry: UserEntry, onOpenPreview: (PreviewRequest) -> Uni
                                 style = XType.base(10f * scale, 1.35f, FontWeight.SemiBold))
                         }
                     }
-                    SelectionContainer { Text(entry.text, color = c.userBubbleForeground, style = XType.chatBody(scale)) }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(
-                            text = { Text(if (LocalAppLocale.current == "en") "Quote" else "引用") },
-                            onClick = { menu = false; onQuote(entry.text) },
-                        )
+                    CompositionLocalProvider(LocalMessageTextRegistry provides registry.takeIf { selecting }) {
+                        MessageTextLayoutReporter(entry.id, entry.text, layout, coords)
+                        val body: @Composable () -> Unit = {
+                            Text(
+                                entry.text,
+                                color = c.userBubbleForeground,
+                                style = XType.chatBody(scale),
+                                onTextLayout = { layout = it },
+                                modifier = Modifier.onGloballyPositioned { coords = it },
+                            )
+                        }
+                        if (selecting) body() else SelectionContainer { body() }
                     }
+                    MessageActionMenu(
+                        expanded = menu,
+                        onDismiss = { menu = false },
+                        copyText = entry.text,
+                        quoteText = entry.text,
+                        onQuote = onQuote,
+                        onSelect = onSelect,
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MessageActionMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    copyText: String,
+    quoteText: String,
+    onQuote: (String) -> Unit,
+    onSelect: () -> Unit,
+) {
+    val en = LocalAppLocale.current == "en"
+    val clipboard = LocalClipboardManager.current
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        DropdownMenuItem(
+            text = { Text(if (en) "Select text" else "选择") },
+            leadingIcon = { Icon(Icons.Outlined.SelectAll, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onSelect()
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(if (en) "Copy" else "复制") },
+            leadingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                clipboard.setText(AnnotatedString(copyText))
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(if (en) "Quote" else "引用") },
+            leadingIcon = { Icon(Icons.Outlined.FormatQuote, contentDescription = null) },
+            onClick = {
+                onDismiss()
+                onQuote(quoteText)
+            },
+        )
     }
 }
 
@@ -410,6 +543,9 @@ private fun AssistantMessage(
     footer: TurnFooterTarget?,
     todos: List<TodoItem>,
     isLatest: Boolean,
+    selecting: Boolean,
+    registry: MessageTextRegistry,
+    onSelect: () -> Unit,
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
@@ -475,21 +611,32 @@ private fun AssistantMessage(
         }
         if (body.isNotBlank()) {
             var menu by remember { mutableStateOf(false) }
-            Box(Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true })) {
-                AssistantMarkdownBubble(
-                    body,
-                    messageKey = entry.id,
-                    tasks = mentions,
-                    onOpenTask = onOpenTask,
-                    citationScope = mainScope,
-                    onOpenCitation = openSingleMain,
-                )
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(if (en) "Quote" else "引用") },
-                        onClick = { menu = false; onQuote(entry.text) },
+            val copyPayload = entry.copyText().ifBlank { entry.text }
+            Box(
+                Modifier.then(
+                    if (selecting) Modifier
+                    else Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }),
+                ),
+            ) {
+                CompositionLocalProvider(LocalMessageTextRegistry provides registry.takeIf { selecting }) {
+                    AssistantMarkdownBubble(
+                        body,
+                        messageKey = entry.id,
+                        selectable = !selecting,
+                        tasks = mentions,
+                        onOpenTask = onOpenTask,
+                        citationScope = mainScope,
+                        onOpenCitation = openSingleMain,
                     )
                 }
+                MessageActionMenu(
+                    expanded = menu,
+                    onDismiss = { menu = false },
+                    copyText = copyPayload,
+                    quoteText = entry.text,
+                    onQuote = onQuote,
+                    onSelect = onSelect,
+                )
             }
         } else {
             val leftover = mentions.filter { it.taskId !in headerIds }

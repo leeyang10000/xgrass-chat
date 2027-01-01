@@ -24,7 +24,7 @@ data class TurnFooterTarget(
     val timestamp: Long = 0L,
 )
 
-private fun AssistantEntry.copyText(): String = buildList {
+internal fun AssistantEntry.copyText(): String = buildList {
     if (text.isNotBlank()) add(stripCitationsForCopy(text))
     for (report in taskReports) {
         report.title?.trim()?.takeIf { it.isNotEmpty() }?.let { add(stripCitationsForCopy(it)) }

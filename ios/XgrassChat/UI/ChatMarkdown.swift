@@ -301,6 +301,8 @@ struct ChatMarkdownView: View {
     @Environment(\.xChatFontScale) private var scale
     @Environment(\.xLocale) private var locale
 
+    @Environment(\.selectingMessage) private var selecting
+
     private var bodySize: CGFloat { (compact ? 13 : UiMetrics.chatTextSize) * scale }
     private var bodyColor: Color { compact ? c.secondary : c.text }
 
@@ -378,19 +380,19 @@ struct ChatMarkdownView: View {
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let text):
-            Text(inlineText(text))
+            Text.message(inlineText(text), selecting: selecting)
                 .font(.system(size: headingSize(level) * scale, weight: .semibold))
                 .tracking(0)
                 .foregroundStyle(bodyColor)
                 .padding(.top, compact ? 0 : 2)
-                .textSelection(.enabled)
+                .nativeSelectionOutsideMessages(selecting)
         case .paragraph(let text):
-            Text(inlineText(text))
+            Text.message(inlineText(text), selecting: selecting)
                 .font(.system(size: bodySize, weight: .regular))
                 .tracking(0)
                 .foregroundStyle(bodyColor)
                 .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
-                .textSelection(.enabled)
+                .nativeSelectionOutsideMessages(selecting)
         case .code(let lang, let text):
             CodeBlockView(lang: lang, code: text, defaultCollapsed: defaultCollapseCode, onPreview: onPreviewFence)
         case .listItem(let ordered, let number, let text):
@@ -404,12 +406,12 @@ struct ChatMarkdownView: View {
         case .quote(let text):
             HStack(alignment: .top, spacing: compact ? 8 : 10) {
                 Rectangle().fill(c.borderStrong).frame(width: 3)
-                Text(inlineText(text))
+                Text.message(inlineText(text), selecting: selecting)
                     .font(.system(size: bodySize, weight: .regular))
                     .tracking(0)
                     .foregroundStyle(c.secondary)
                     .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
-                    .textSelection(.enabled)
+                    .nativeSelectionOutsideMessages(selecting)
             }
             .padding(.vertical, compact ? 0 : 2)
         case .table(let rows):
@@ -418,12 +420,12 @@ struct ChatMarkdownView: View {
                     ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-                                Text(styleInlineMarkdown(inlineMarkdown(cell), baseSize: 13 * scale, citationBadgeSize: 10 * scale))
+                                Text.message(styleInlineMarkdown(inlineMarkdown(cell), baseSize: 13 * scale, citationBadgeSize: 10 * scale), selecting: selecting)
                                     .font(.system(size: 13 * scale, weight: rowIndex == 0 ? .semibold : .regular))
                                     .foregroundStyle(c.text)
                                     .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 5 : 7)
                                     .frame(minWidth: 72, alignment: .leading)
-                                    .textSelection(.enabled)
+                                    .nativeSelectionOutsideMessages(selecting)
                             }
                         }
                         .background(rowIndex == 0 ? c.bgSoft : Color.clear)
@@ -443,12 +445,12 @@ struct ChatMarkdownView: View {
                 .font(.system(size: bodySize, weight: .regular))
                 .foregroundStyle(c.tertiary)
                 .frame(minWidth: compact ? 14 : 16, alignment: .trailing)
-            Text(inlineText(text, baseSize: bodySize))
+            Text.message(inlineText(text, baseSize: bodySize), selecting: selecting)
                 .font(.system(size: bodySize, weight: .regular))
                 .tracking(0)
                 .foregroundStyle(bodyColor)
                 .lineSpacing(compact ? 1 : UiMetrics.chatLineSpacing(for: bodySize))
-                .textSelection(.enabled)
+                .nativeSelectionOutsideMessages(selecting)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.leading, CGFloat(depth) * 14)
@@ -650,11 +652,13 @@ struct CodeBlockView: View {
         .overlay(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous).stroke(c.border, lineWidth: 0.5))
     }
 
+    @Environment(\.selectingMessage) private var selecting
+
     private var codeBody: some View {
-        Text(code)
+        Text.message(AttributedString(code), selecting: selecting)
             .font(.system(size: 13 * scale, design: .monospaced))
             .foregroundStyle(c.text)
-            .textSelection(.enabled)
+            .nativeSelectionOutsideMessages(selecting)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.top, 16)

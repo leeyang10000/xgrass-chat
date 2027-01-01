@@ -35,12 +35,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -601,6 +604,10 @@ private fun ChatCodeBlockView(
                 top = 16.dp,
                 bottom = if (!expanded) 8.dp else 16.dp,
             )
+            var layout by remember(stateKey) { mutableStateOf<TextLayoutResult?>(null) }
+            var coords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+            val overlaySelecting = LocalMessageTextRegistry.current != null
+            MessageTextLayoutReporter("$stateKey#code", fullCode, layout, coords)
             val body: @Composable () -> Unit = {
                 Text(
                     highlighted,
@@ -608,10 +615,14 @@ private fun ChatCodeBlockView(
                     softWrap = true,
                     maxLines = if (expanded) Int.MAX_VALUE else PEEK_LINES,
                     overflow = TextOverflow.Clip,
-                    modifier = Modifier.fillMaxWidth().then(textModifier),
+                    onTextLayout = { layout = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(textModifier)
+                        .onGloballyPositioned { coords = it },
                 )
             }
-            if (selectable) SelectionContainer { body() } else body()
+            if (selectable && !overlaySelecting) SelectionContainer { body() } else body()
             if (!expanded && showsCodeFade(fullCode)) {
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                     0.4f to c.codeBg.copy(alpha = 0f), 0.72f to c.codeBg.copy(alpha = 0.72f), 1f to c.codeBg,
