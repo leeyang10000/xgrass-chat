@@ -208,8 +208,13 @@ final class PreviewTests: XCTestCase {
             ImageLightboxGestures.scaleForPinch(base: 2, currentDistance: 150, startDistance: 100),
             3
         )
-        XCTAssertEqual(ImageLightboxGestures.clampScale(16), 8)
-        XCTAssertEqual(ImageLightboxGestures.clampScale(0.2), 1)
+        XCTAssertEqual(
+            ImageLightboxGestures.scaleForPinch(base: 1, currentDistance: 40, startDistance: 80),
+            0.5
+        )
+        XCTAssertEqual(ImageLightboxGestures.clampScale(32), 16)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(0.2), 0.2)
+        XCTAssertEqual(ImageLightboxGestures.clampScale(0.01), 0.1)
     }
 
     func testLightboxPanAddsFingerTravelToCurrentOffset() {

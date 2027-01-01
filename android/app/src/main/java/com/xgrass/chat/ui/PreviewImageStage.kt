@@ -74,10 +74,12 @@ internal fun PreviewImageStage(
         }.pointerInput(imageSize) {
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                var live = transform
                 var start = down.position
                 var dragging = false
                 var span = 0f
-                var base = transform.scale
+                var base = live.scale
+                var pinching = false
                 while (true) {
                     val event = awaitPointerEvent()
                     val fingers = event.changes.filter { it.pressed }
@@ -86,21 +88,25 @@ internal fun PreviewImageStage(
                     if (fingers.size >= 2) {
                         val second = fingers[1]
                         val distance = (second.position - first.position).getDistance()
-                        if (span == 0f || !first.previousPressed || !second.previousPressed) {
-                            base = transform.scale
+                        if (!pinching) {
+                            base = live.scale
                             span = distance
+                            pinching = true
                         }
                         val anchor = (first.position + second.position) / 2f - size.toSize().center
-                        transform = transform.pinch(base, span, distance, anchor)
+                        live = live.pinch(base, span, distance, anchor)
+                        transform = live
                         event.changes.forEach { it.consume() }
-                    } else if (span > 0f) {
+                    } else if (pinching) {
+                        pinching = false
                         span = 0f
                         start = first.position
                         dragging = false
                     } else {
                         val travel = first.position - start
                         if (dragging || travel.getDistance() > viewConfiguration.touchSlop) {
-                            transform = transform.pan(travel)
+                            live = live.pan(travel)
+                            transform = live
                             dragging = true
                             start = first.position
                             first.consume()
@@ -115,11 +121,17 @@ internal fun PreviewImageStage(
                     .background(c.surface.copy(alpha = 0.96f), RoundedCornerShape(24.dp)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = { transform = transform.zoom(transform.scale - 0.25f) }, enabled = transform.scale > 1f) {
+                IconButton(
+                    onClick = { transform = transform.zoom(transform.scale / PreviewImageTransform.STEP) },
+                    enabled = transform.scale > PreviewImageTransform.MIN_SCALE,
+                ) {
                     Icon(Icons.Outlined.Remove, if (en) "Zoom out" else "缩小")
                 }
                 Text(percent, color = c.text, style = MaterialTheme.typography.bodyMedium)
-                IconButton(onClick = { transform = transform.zoom(transform.scale + 0.25f) }, enabled = transform.scale < PreviewImageTransform.MAX_SCALE) {
+                IconButton(
+                    onClick = { transform = transform.zoom(transform.scale * PreviewImageTransform.STEP) },
+                    enabled = transform.scale < PreviewImageTransform.MAX_SCALE,
+                ) {
                     Icon(Icons.Outlined.Add, if (en) "Zoom in" else "放大")
                 }
                 IconButton(onClick = { transform = PreviewImageTransform() }) {

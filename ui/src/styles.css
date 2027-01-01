@@ -5703,8 +5703,11 @@ button.action-time:hover {
 }
 
 .attachment-preview-body[data-kind="image"] {
-  align-items: center;
-  justify-content: center;
+  position: relative;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
+  overflow: hidden;
   background: var(--bg-soft);
 }
 
@@ -5775,8 +5778,7 @@ button.action-time:hover {
   text-align: center;
 }
 
-.attachment-preview-body[data-kind="file"],
-.attachment-preview-body[data-kind="image"] {
+.attachment-preview-body[data-kind="file"] {
   align-items: center;
   justify-content: center;
   padding: 30px;
@@ -7514,8 +7516,21 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   touch-action: none;
 }
 
-.image-lightbox.is-panning .image-lightbox-image {
+.image-lightbox.is-panning .image-lightbox-image,
+.image-lightbox-stage.is-panning .image-lightbox-image {
   cursor: grabbing;
+}
+
+.image-lightbox-stage.image-zoom-embedded {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 24px;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .image-lightbox-close {

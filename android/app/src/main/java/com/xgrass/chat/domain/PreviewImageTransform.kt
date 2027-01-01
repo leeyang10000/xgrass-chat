@@ -8,8 +8,9 @@ import kotlin.math.min
 /** Offsets and zoom anchors are in stage pixels relative to its centre. */
 internal data class PreviewImageTransform(val scale: Float = 1f, val offset: Offset = Offset.Zero) {
     fun zoom(target: Float, anchor: Offset = Offset.Zero): PreviewImageTransform {
-        val next = target.coerceIn(1f, MAX_SCALE)
-        return PreviewImageTransform(next, anchor + (offset - anchor) * (next / scale))
+        val next = target.coerceIn(MIN_SCALE, MAX_SCALE)
+        val from = scale.coerceAtLeast(0.001f)
+        return PreviewImageTransform(next, anchor + (offset - anchor) * (next / from))
     }
 
     fun pinch(base: Float, startSpan: Float, span: Float, anchor: Offset): PreviewImageTransform =
@@ -17,7 +18,8 @@ internal data class PreviewImageTransform(val scale: Float = 1f, val offset: Off
 
     fun pan(travel: Offset) = copy(offset = offset + travel)
 
-    fun doubleTap(anchor: Offset) = if (scale > 1.05f) PreviewImageTransform() else zoom(2f, anchor)
+    fun doubleTap(anchor: Offset) =
+        if (scale > 1.05f || scale < 0.95f) PreviewImageTransform() else zoom(2f, anchor)
 
     fun contains(point: Offset, image: Size, stage: Size): Boolean {
         if (image.isEmpty() || stage.isEmpty()) return false
@@ -27,6 +29,8 @@ internal data class PreviewImageTransform(val scale: Float = 1f, val offset: Off
     }
 
     companion object {
-        const val MAX_SCALE = 8f
+        const val MIN_SCALE = 0.1f
+        const val MAX_SCALE = 16f
+        const val STEP = 1.25f
     }
 }

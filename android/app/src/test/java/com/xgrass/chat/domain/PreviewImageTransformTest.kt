@@ -17,8 +17,9 @@ class PreviewImageTransformTest {
         val triple = twice.pinch(2f, 100f, 150f, anchor)
         assertEquals(3f, triple.scale, 0f)
         assertEquals(anchor, triple.offset + anchor * triple.scale)
-        assertEquals(8f, triple.zoom(16f).scale, 0f)
-        assertEquals(1f, triple.zoom(0.2f).scale, 0f)
+        assertEquals(16f, triple.zoom(32f).scale, 0f)
+        assertEquals(0.1f, triple.zoom(0.01f).scale, 0f)
+        assertEquals(0.2f, triple.zoom(0.2f).scale, 0f)
         assertEquals(triple, triple.pinch(1f, 0f, 100f, anchor))
     }
 
@@ -30,6 +31,7 @@ class PreviewImageTransformTest {
         assertEquals(2f, twice.scale, 0f)
         assertEquals(moved.offset, twice.offset)
         assertEquals(PreviewImageTransform(), twice.doubleTap(Offset.Zero))
+        assertEquals(PreviewImageTransform(), PreviewImageTransform(0.5f).doubleTap(Offset.Zero))
     }
 
     @Test

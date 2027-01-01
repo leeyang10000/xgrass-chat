@@ -35,6 +35,7 @@ import { dialogPortalTarget, useDialogChrome } from "../lib/useDialogChrome";
 import { useAttachmentUrl } from "../lib/useAttachmentUrl";
 import { Markdown } from "./Markdown";
 import { AudioPlayer } from "./AudioPlayer";
+import { ImageZoomStage } from "./ImageLightbox";
 import { MediaPlayer } from "./MediaPlayer";
 import { ArchivePreview } from "./preview/ArchivePreview";
 import { DocxPreview } from "./preview/DocxPreview";
@@ -535,10 +536,10 @@ export function FilePreview({
     }
     if (kind === "image" && media.src) {
       return (
-        <img
-          className="attachment-preview-image"
+        <ImageZoomStage
           src={media.src}
           alt={name}
+          embedded
           onError={media.onError}
         />
       );

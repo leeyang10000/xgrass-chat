@@ -98,8 +98,8 @@ struct ImageLightboxItem: Identifiable {
 /// span at pinch-start, applied onto the scale already on screen. Pan adds
 /// this drag's translation to the committed offset — not clamped to a box.
 enum ImageLightboxGestures {
-    static let minScale: CGFloat = 1
-    static let maxScale: CGFloat = 8
+    static let minScale: CGFloat = 0.1
+    static let maxScale: CGFloat = 16
 
     static func clampScale(_ value: CGFloat) -> CGFloat {
         min(maxScale, max(minScale, value))
@@ -120,8 +120,7 @@ enum ImageLightboxGestures {
     }
 
     static func commitScale(_ scale: CGFloat) -> (scale: CGFloat, resetOffset: Bool) {
-        if scale < 1 { return (1, true) }
-        return (clampScale(scale), false)
+        (clampScale(scale), false)
     }
 
     /// Aspect-fit into the stage. May upscale so the image can use the full
@@ -143,6 +142,7 @@ final class ZoomableImageCanvas: UIView, UIGestureRecognizerDelegate {
     private let imageView = UIImageView()
     private var baseScale: CGFloat = 1
     private var currentScale: CGFloat = 1
+    private var pinchStartSpan: CGFloat = 0
     private var offset: CGSize = .zero
     private var panStartOffset: CGSize = .zero
     private var lastBounds: CGSize = .zero
@@ -219,21 +219,35 @@ final class ZoomableImageCanvas: UIView, UIGestureRecognizerDelegate {
         applyTransform()
     }
 
+    private func pinchSpan(_ gesture: UIPinchGestureRecognizer) -> CGFloat {
+        guard gesture.numberOfTouches >= 2 else { return 0 }
+        let a = gesture.location(ofTouch: 0, in: self)
+        let b = gesture.location(ofTouch: 1, in: self)
+        return hypot(b.x - a.x, b.y - a.y)
+    }
+
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         switch gesture.state {
         case .began:
             baseScale = currentScale
+            pinchStartSpan = pinchSpan(gesture)
         case .changed:
-            zoom(
-                to: ImageLightboxGestures.scaleForPinch(
+            let span = pinchSpan(gesture)
+            let next = pinchStartSpan > 0 && span > 0
+                ? ImageLightboxGestures.scaleForPinch(
+                    base: baseScale,
+                    currentDistance: span,
+                    startDistance: pinchStartSpan
+                )
+                : ImageLightboxGestures.scaleForPinch(
                     base: baseScale,
                     currentDistance: gesture.scale,
                     startDistance: 1
-                ),
-                around: gesture.location(in: self)
-            )
+                )
+            zoom(to: next, around: gesture.location(in: self))
         case .ended, .cancelled:
             baseScale = currentScale
+            pinchStartSpan = 0
         default:
             break
         }
@@ -256,7 +270,7 @@ final class ZoomableImageCanvas: UIView, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        if currentScale > 1.05 {
+        if currentScale > 1.05 || currentScale < 0.95 {
             currentScale = 1
             baseScale = 1
             offset = .zero
