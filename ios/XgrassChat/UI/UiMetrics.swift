@@ -237,6 +237,12 @@ enum DrawerSwipePolicy {
             isScrollEnabled: scroll.isScrollEnabled
         )
     }
+
+    /// Tapping the visible chat card while the drawer is open. A live keyboard
+    /// is dismissed first; the next tap closes the drawer.
+    static func chatScrimClosesDrawer(keyboardVisible: Bool) -> Bool {
+        !keyboardVisible
+    }
 }
 
 /// Pure drawer drag state machine. Horizontal intent must be confirmed before
@@ -639,10 +645,92 @@ func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
+/// Tracks IME visibility from keyboard notifications. `willHide` is ignored so
+/// a tap that resigns first-responder still sees the keyboard as present.
+enum KeyboardPresence {
+    private(set) static var isVisible = false
+    private static var installed = false
+
+    static func install() {
+        guard !installed else { return }
+        installed = true
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { _ in
+            isVisible = true
+        }
+        center.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in
+            isVisible = true
+        }
+        center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in
+            isVisible = false
+        }
+    }
+}
+
 /// Window-level tap that resigns the keyboard without eating button or field hits.
 struct WindowKeyboardDismissTap: UIViewRepresentable {
-    func makeUIView(context: Context) -> KeyboardDismissInstaller { KeyboardDismissInstaller() }
+    func makeUIView(context: Context) -> KeyboardDismissInstaller {
+        KeyboardPresence.install()
+        return KeyboardDismissInstaller()
+    }
     func updateUIView(_ uiView: KeyboardDismissInstaller, context: Context) {}
+}
+
+/// Chat-card overlay while the drawer is open. Snapshots keyboard visibility
+/// at touch-down so a simultaneous window tap that resigns first-responder
+/// cannot also close the drawer.
+struct DrawerChatScrim: UIViewRepresentable {
+    var accessibilityLabel: String
+    var onTap: (Bool) -> Void
+
+    func makeUIView(context: Context) -> DrawerChatScrimView {
+        KeyboardPresence.install()
+        let view = DrawerChatScrimView()
+        view.accessibilityLabel = accessibilityLabel
+        view.onTap = onTap
+        return view
+    }
+
+    func updateUIView(_ uiView: DrawerChatScrimView, context: Context) {
+        uiView.accessibilityLabel = accessibilityLabel
+        uiView.onTap = onTap
+    }
+}
+
+final class DrawerChatScrimView: UIView, UIGestureRecognizerDelegate {
+    var onTap: ((Bool) -> Void)?
+    private var tap: UITapGestureRecognizer?
+    private var keyboardAtTouchDown = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        backgroundColor = .clear
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        recognizer.cancelsTouchesInView = false
+        recognizer.delegate = self
+        addGestureRecognizer(recognizer)
+        tap = recognizer
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        keyboardAtTouchDown = KeyboardPresence.isVisible
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    @objc private func handleTap() {
+        onTap?(keyboardAtTouchDown)
+    }
 }
 
 /// Installs a pan on the chat stage so a right swipe anywhere can open the

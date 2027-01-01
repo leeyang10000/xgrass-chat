@@ -188,6 +188,10 @@ object UiMetrics {
         return (base + deltaPx / widthPx).coerceIn(0f, 1f)
     }
 
+    /** Tapping the visible chat card while the drawer is open. A live keyboard
+     *  is dismissed first; the next tap closes the drawer. */
+    fun drawerScrimClosesDrawer(keyboardVisible: Boolean): Boolean = !keyboardVisible
+
     /**
      * Composer input max lines derived from the keyboard-adjusted available
      * height (40% of it), clamped to 2..6.

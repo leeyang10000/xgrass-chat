@@ -21,6 +21,11 @@ final class DrawerInteractionPolicyTests: XCTestCase {
             contentWidth: 720, boundsWidth: 320, isScrollEnabled: false))
     }
 
+    func testChatScrimKeepsDrawerOpenWhileKeyboardIsVisible() {
+        XCTAssertFalse(DrawerSwipePolicy.chatScrimClosesDrawer(keyboardVisible: true))
+        XCTAssertTrue(DrawerSwipePolicy.chatScrimClosesDrawer(keyboardVisible: false))
+    }
+
     func testHorizontalIntentMustBeConfirmedBeforeAnyMovement() {
         var drag = DrawerDragPolicy()
         drag.begin(at: 0)

@@ -80,6 +80,12 @@ class UiMetricsTest {
     }
 
     @Test
+    fun drawerScrimKeepsDrawerOpenWhileKeyboardIsVisible() {
+        assertFalse(UiMetrics.drawerScrimClosesDrawer(true))
+        assertTrue(UiMetrics.drawerScrimClosesDrawer(false))
+    }
+
+    @Test
     fun drawerSwipeClaimsFullScreenHorizontalExceptConsumedChildScroll() {
         assertTrue(DrawerSwipePolicy.isHorizontalIntent(16f, 4f))
         assertFalse(DrawerSwipePolicy.isHorizontalIntent(4f, 16f))

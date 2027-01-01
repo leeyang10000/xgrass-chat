@@ -279,6 +279,7 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     @StateObject private var motion = DrawerMotionModel()
     @State private var dragState = DrawerDragPolicy()
     @Environment(\.xColors) private var c
+    @Environment(\.xLocale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -310,9 +311,16 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
                     Color.clear
                         .frame(width: drawerWidth)
                         .allowsHitTesting(false)
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture { closeDrawer() }
+                    DrawerChatScrim(
+                        accessibilityLabel: locale == "en" ? "Close menu" : "关闭菜单"
+                    ) { keyboardVisible in
+                        if DrawerSwipePolicy.chatScrimClosesDrawer(keyboardVisible: keyboardVisible) {
+                            closeDrawer()
+                        } else {
+                            dismissKeyboard()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -347,7 +348,16 @@ fun ChatDrawer(
             if (container.nodeManager.current()?.generation == gen) taskLoading = false
         }
     }
-    BackHandler(enabled = open, onBack = onDismiss)
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    BackHandler(enabled = open) {
+        if (imeVisible) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        } else {
+            onDismiss()
+        }
+    }
     BoxWithConstraints(modifier.fillMaxSize().background(c.bg).clipToBounds()) {
         val safe = WindowInsets.safeDrawing.asPaddingValues()
         val left = safe.calculateLeftPadding(LocalLayoutDirection.current)
@@ -496,10 +506,17 @@ fun ChatDrawer(
             clip = t > 0f
         }.background(c.bg).then(if (open) Modifier.clearAndSetSemantics {} else Modifier)) { content() }
         if (open) {
+            val closeMenu = if (en) "Close menu" else "关闭菜单"
             Box(
                 Modifier.fillMaxSize().padding(start = width)
-                    .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onDismiss)
-                    .semantics { contentDescription = if (en) "Close menu" else "关闭菜单" },
+                    .clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = {
+                        if (UiMetrics.drawerScrimClosesDrawer(imeVisible)) onDismiss()
+                        else {
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                        }
+                    })
+                    .semantics { contentDescription = closeMenu },
             )
         }
         }
