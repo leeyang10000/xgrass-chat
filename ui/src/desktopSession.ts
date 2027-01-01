@@ -338,7 +338,6 @@ export class DesktopSessionController {
   private healthInFlight = false;
   private healthAttempt = 0;
   private keysAttempt = 0;
-  private lanRelayFallbackInFlight = false;
   private visibilityHandler: (() => void) | null = null;
 
   constructor() {
@@ -1334,7 +1333,6 @@ export class DesktopSessionController {
     key: ClaimedKey,
     keys: ClaimedKey[],
     sidecar: SidecarInfo | null,
-    options: { skipLan?: boolean } = {},
   ): Promise<{ ok: boolean; error?: string }> {
     const label = this.keyLabel(key, keys);
     const target: SessionTarget = { harnessId: key.harness_id, label };
@@ -1348,19 +1346,17 @@ export class DesktopSessionController {
       lastDeviceId: this.state.lastDeviceId,
     });
     try {
-      await connectAccountDevice({
+      const connection = await connectAccountDevice({
         key,
         displayName: label,
         isTauri: desktop.isTauri,
         serverUrl: this.state.serverUrl,
         sidecar,
-        skipLan: options.skipLan,
         isCurrent: () => epoch === this.epoch,
       });
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
       await rememberLastDevice(this.state.serverUrl, user.id, key.harness_id).catch(() => {});
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
-      this.lanRelayFallbackInFlight = false;
       this.setState({
         status: "ready",
         user,
@@ -1373,10 +1369,12 @@ export class DesktopSessionController {
         keys,
         showOther: false,
       });
+      if (connection.source === "relay" && desktop.isTauri) {
+        void this.upgradeRelayToLan(epoch, user, key, keys, sidecar, label);
+      }
       diagEvent(this.diagOp, "final", { page: "ready" });
       return { ok: true };
     } catch (error) {
-      this.lanRelayFallbackInFlight = false;
       if (epoch !== this.epoch) return { ok: false, error: "已取消" };
       if (error instanceof HarnessError && error.code === "stale_connection") {
         return { ok: false, error: "连接选择已变更" };
@@ -1609,21 +1607,6 @@ export class DesktopSessionController {
   handleAccountNodeAuthFailure(status = 401): boolean {
     const current = getConnection();
     if (!current?.accountBound || !this.state.user) return false;
-    if (
-      status === 403 &&
-      current.source === "lan" &&
-      !this.lanRelayFallbackInFlight
-    ) {
-      const key = this.state.keys.find(
-        (item) => item.harness_id === (current.harnessId ?? current.id),
-      );
-      if (key) {
-        this.lanRelayFallbackInFlight = true;
-        void this.connectKey(key, current.label, { skipLan: true });
-        return true;
-      }
-    }
-    this.lanRelayFallbackInFlight = false;
     this.epoch += 1;
     transport.disconnectNode(status === 403 ? "account_forbidden" : "account_key_rejected");
     this.setError(
@@ -1870,17 +1853,42 @@ export class DesktopSessionController {
     }
   }
 
-  /** Explicit account-device switch (also used after restore errors). */
-  async connectKey(
+  /**
+   * Connected via relay while a LAN path may still exist: keep chatting on
+   * relay, then silently switch if the same device verifies on the LAN.
+   */
+  private async upgradeRelayToLan(
+    epoch: number,
+    user: ServerUser,
     key: ClaimedKey,
-    displayName?: string,
-    options: { skipLan?: boolean } = {},
-  ): Promise<{ ok: boolean; error?: string }> {
+    keys: ClaimedKey[],
+    sidecar: SidecarInfo | null,
+    label: string,
+  ): Promise<void> {
+    if (!desktop.isTauri || epoch !== this.epoch) return;
+    try {
+      const upgraded = await connectAccountDevice({
+        key,
+        displayName: label,
+        isTauri: true,
+        serverUrl: this.state.serverUrl,
+        sidecar,
+        skipRelay: true,
+        lanWaitMs: 5000,
+        isCurrent: () => epoch === this.epoch,
+      });
+      if (epoch !== this.epoch || upgraded.source !== "lan") return;
+      await rememberLastDevice(this.state.serverUrl, user.id, key.harness_id).catch(() => {});
+    } catch {
+      // Stay on the working relay path.
+    }
+  }
+
+  /** Explicit account-device switch (also used after restore errors). */
+  async connectKey(key: ClaimedKey, displayName?: string): Promise<{ ok: boolean; error?: string }> {
     const user = this.state.user;
     if (!user) return { ok: false, error: "请先登录账号" };
-    if (this.state.connectingHarnessId && !options.skipLan) {
-      return { ok: false, error: "正在连接，请稍候" };
-    }
+    if (this.state.connectingHarnessId) return { ok: false, error: "正在连接，请稍候" };
     if (!desktop.isTauri && !claimedKeyIsRelayReady(key)) {
       return { ok: false, error: "暂无可用地址" };
     }
@@ -1898,7 +1906,6 @@ export class DesktopSessionController {
       { ...key },
       keys,
       getSidecarConnectionState().info,
-      { skipLan: options.skipLan },
     );
     if (!result.ok && hadConnection && epoch === this.epoch) {
       // Switching failed: keep the old verified chat available.

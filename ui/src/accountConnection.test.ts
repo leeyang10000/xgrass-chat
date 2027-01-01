@@ -360,3 +360,40 @@ test("skipLan connects the same account key through the relay only", async () =>
   assert.equal(configureCalls[0].token, "xg_claimed_server");
   assert.equal(result.source, "relay");
 });
+
+test("skipRelay upgrades an existing relay session using LAN only", async () => {
+  const configureCalls: ConfigureNodeInput[] = [];
+  const result = await connectAccountDevice({
+    key: debianKey(),
+    isTauri: true,
+    serverUrl: SERVER_URL,
+    sidecar: null,
+    skipRelay: true,
+    lanWaitMs: 10,
+    deps: {
+      loadLanNodes: async () => [
+        {
+          harnessId: "h_debian",
+          name: "debian",
+          origin: SAVED_LAN_ORIGIN,
+          token: "xg_stale_local_key",
+        },
+      ],
+      loadLanTrusted: async () => ({ [SAVED_LAN_ORIGIN]: "PEM-DEBIAN" }),
+      discoverLan: async () => [],
+      verifyLan: async () => ({ ok: true, kind: "ok", message: "" }),
+      configureNode: async (input) => {
+        configureCalls.push(input);
+        return connectionFor(input);
+      },
+    },
+  });
+  assert.equal(configureCalls.length, 1);
+  assert.equal(configureCalls[0].source, "lan");
+  assert.equal(configureCalls[0].origin, SAVED_LAN_ORIGIN);
+  assert.equal(
+    configureCalls.some((call) => call.source === "relay"),
+    false,
+  );
+  assert.equal(result.source, "lan");
+});

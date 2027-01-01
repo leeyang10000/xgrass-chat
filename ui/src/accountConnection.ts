@@ -51,6 +51,8 @@ export interface ConnectAccountDeviceOptions {
   lanWaitMs?: number;
   /** Skip LAN candidates and go straight to the trusted relay. */
   skipLan?: boolean;
+  /** Skip the relay candidate; used to upgrade an existing relay session to LAN. */
+  skipRelay?: boolean;
   /** Test/embedding seam; production uses the Tauri bridge and transport. */
   deps?: AccountConnectionDeps;
 }
@@ -278,7 +280,7 @@ export async function connectAccountDevice(
     selectedNode: {
       id: key.harness_id,
       name: label,
-      relayEndpoint: key.relay_endpoint ?? null,
+      relayEndpoint: options.skipRelay ? null : key.relay_endpoint ?? null,
       localHint: key.local,
       keyId: key.id,
     },
@@ -313,8 +315,16 @@ export async function connectAccountDevice(
         accountBound: true,
       });
       check();
-      if (candidate.kind === "lan" && connection.trustedCa) {
-        void rememberLanTrusted(connection.origin, connection.trustedCa).catch(() => {});
+      if (candidate.kind === "lan") {
+        if (connection.trustedCa) {
+          void rememberLanTrusted(connection.origin, connection.trustedCa).catch(() => {});
+        }
+        void rememberLanNode({
+          harnessId: key.harness_id,
+          name: label,
+          origin: connection.origin,
+          token: key.token,
+        }).catch(() => {});
       }
       return connection;
     } catch (error) {
