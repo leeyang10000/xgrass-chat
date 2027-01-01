@@ -200,4 +200,22 @@ class PreviewRepositoryTest {
             manager.disconnect()
         }
     }
+
+    @Test
+    fun nodeAudioAndVideoUseHls() {
+        val (repository, manager) = repository()
+        try {
+            val audio = repository.mediaStream(PreviewSource.NodeFile(path = "/tmp/xzy.mp3", name = "xzy.mp3"))
+            assertNotNull(audio)
+            assertTrue(audio!!.hls)
+            assertTrue(audio.url.contains("/api/attachment/hls?path="))
+
+            val video = repository.mediaStream(PreviewSource.NodeFile(path = "/tmp/clip.mp4", name = "clip.mp4"))
+            assertNotNull(video)
+            assertTrue(video!!.hls)
+            assertTrue(video.url.contains("/api/attachment/hls?path="))
+        } finally {
+            manager.disconnect()
+        }
+    }
 }

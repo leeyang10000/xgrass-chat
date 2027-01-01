@@ -36,14 +36,9 @@ struct PreparedPreview: Equatable {
     var pptx: ParsedPptx? = nil
 }
 
-struct MediaStreamInfo {
-    let url: URL
-    let headers: [String: String]
-    let mime: String
-    var hls: Bool = false
-    var origin: String = ""
-    var pinnedPEM: String? = nil
-    var allowsHTTP: Bool = false
+enum MediaStreamInfo {
+    case nodeHLS(api: HarnessAPI, path: String)
+    case url(URL)
 }
 
 @MainActor
@@ -212,38 +207,17 @@ final class PreviewRepository: ObservableObject {
     }
 
     func mediaStream(_ source: PreviewSource) async -> MediaStreamInfo? {
-        guard let session = nodeManager.current else { return nil }
         switch source {
-        case .nodeFile(let path, let name, let mime):
-            let kind = PreviewKindClassifier.previewKind(name, mime: mime)
-            let hls = kind == "video" || kind == "audio"
-            guard let url = session.api.mediaURL(path: path, hls: hls) else { return nil }
-            var headers: [String: String] = ["Accept": "*/*"]
-            if let token = session.token as String?, !token.isEmpty {
-                headers["Authorization"] = "Bearer \(token)"
-            }
-            if let relay = session.relayAccess, let ticket = try? await relay.ensureToken() {
-                headers["X-Xgrass-Relay-Access"] = ticket
-            }
-            let effective = hls
-                ? "application/vnd.apple.mpegurl"
-                : (mime.isEmpty ? PreviewKindClassifier.mimeForExtension(name) : mime)
-            return MediaStreamInfo(
-                url: url,
-                headers: headers,
-                mime: effective,
-                hls: hls,
-                origin: session.origin,
-                pinnedPEM: session.api.pinnedCertPEM,
-                allowsHTTP: session.api.allowsLoopbackHTTP
-            )
+        case .nodeFile(let path, _, _):
+            guard let session = nodeManager.current else { return nil }
+            return .nodeHLS(api: session.api, path: path)
         case .localFile(let file):
             let url = makeCacheFile(account: "media", node: "local", extra: UUID().uuidString, name: file.name)
             try? file.data.write(to: url, options: .atomic)
-            return MediaStreamInfo(url: url, headers: [:], mime: file.mime ?? PreviewKindClassifier.mimeForExtension(file.name))
-        case .externalImage(let urlString, let name):
+            return .url(url)
+        case .externalImage(let urlString, _):
             guard let url = URL(string: urlString) else { return nil }
-            return MediaStreamInfo(url: url, headers: [:], mime: PreviewKindClassifier.mimeForExtension(name))
+            return .url(url)
         case .inlineText:
             return nil
         }

@@ -55,7 +55,7 @@ struct MediaPlayerView: View {
     @State private var timeObserver: Any? = nil
     @State private var endObserver: NSObjectProtocol? = nil
     @State private var statusObserver: NSKeyValueObservation? = nil
-    @State private var mediaLoader: NodeMediaResourceLoader? = nil
+    @State private var mediaProxy: NodeMediaProxy? = nil
     @State private var errorText: String? = nil
     @State private var coverExpanded = true
     @State private var tracks: [CueTrack] = []
@@ -150,7 +150,7 @@ struct MediaPlayerView: View {
             .persistentSystemOverlays(fullscreen && !isAudio ? .hidden : .automatic)
             .ignoresSafeArea(edges: fullscreen && !isAudio ? .all : [])
         }
-        .onAppear { setup() }
+        .task { await setup() }
         .onDisappear { teardown() }
         .onChange(of: fullscreen) { _, on in
             applyInterfaceOrientation(landscape: on && !isAudio ? true : restoreLandscape && !isAudio)
@@ -780,25 +780,27 @@ struct MediaPlayerView: View {
         danmakuOn = MediaCues.defaultDanmakuTrack(list) != nil
     }
 
-    private func setup() {
-        guard let info else { return }
-        if info.hls {
-            let loader = NodeMediaResourceLoader(
-                origin: info.origin,
-                headers: info.headers,
-                pinnedPEM: info.pinnedPEM,
-                allowsHTTP: info.allowsHTTP
-            )
-            mediaLoader = loader
-            let asset = AVURLAsset(url: HlsPlaylist.playbackURL(from: info.url))
-            asset.resourceLoader.setDelegate(loader, queue: .global(qos: .userInitiated))
-            attach(asset: asset)
-            return
+    private func setup() async {
+        errorText = nil
+        switch info {
+        case .nodeHLS(let api, let path):
+            do {
+                let proxy = try NodeMediaProxy(api: api, path: path)
+                mediaProxy = proxy
+                let url = try await proxy.start()
+                guard !Task.isCancelled, mediaProxy === proxy else { proxy.stop(); return }
+                attach(asset: AVURLAsset(url: url))
+            } catch {
+                guard !Task.isCancelled else { return }
+                mediaProxy?.stop()
+                mediaProxy = nil
+                errorText = en ? "Could not start local media proxy" : "无法启动本地媒体代理"
+            }
+        case .url(let url):
+            attach(asset: AVURLAsset(url: url))
+        case nil:
+            errorText = en ? "Media unavailable" : "无法获取媒体地址"
         }
-        mediaLoader = nil
-        var options: [String: Any] = [:]
-        if !info.headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = info.headers }
-        attach(asset: AVURLAsset(url: info.url, options: options))
     }
 
     private func attach(asset: AVURLAsset) {
@@ -823,8 +825,9 @@ struct MediaPlayerView: View {
             playing = false
             ended = true
         }
-        statusObserver = item.observe(\.status, options: [.new]) { item, _ in
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { item, _ in
             DispatchQueue.main.async {
+                guard player?.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
                     errorText = nil
@@ -834,8 +837,12 @@ struct MediaPlayerView: View {
                     }
                     ready = true
                 case .failed:
-                    errorText = item.error?.localizedDescription
-                        ?? (en ? "Could not read the media stream" : "无法读取媒体流")
+                    playing = false
+                    if let status = item.errorLog()?.events.last?.errorStatusCode, (400...599).contains(status) {
+                        errorText = en ? "HLS request failed (HTTP \(status))" : "HLS 请求失败（HTTP \(status)）"
+                    } else {
+                        errorText = describeItemError(item.error)
+                    }
                     ready = true
                 default:
                     break
@@ -843,14 +850,6 @@ struct MediaPlayerView: View {
             }
         }
         player = next
-        Task {
-            if let loaded = try? await asset.load(.duration), loaded.isNumeric, loaded.seconds > 0 {
-                duration = loaded.seconds
-                ready = true
-            } else {
-                ready = true
-            }
-        }
     }
 
     private func teardown() {
@@ -863,7 +862,8 @@ struct MediaPlayerView: View {
         statusObserver?.invalidate()
         player?.pause()
         player = nil
-        mediaLoader = nil
+        mediaProxy?.stop()
+        mediaProxy = nil
         timeObserver = nil
         endObserver = nil
         statusObserver = nil
@@ -879,6 +879,25 @@ struct MediaPlayerView: View {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
         let mask: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+
+    private func describeItemError(_ error: Error?) -> String {
+        guard let error else {
+            return en ? "Could not play this HLS stream" : "无法播放此 HLS 流"
+        }
+        var current: NSError? = error as NSError
+        while let err = current {
+            let text = err.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if err.domain == "XgrassMedia" || text.contains("HTTP") || text.contains("节点") {
+                return text
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        let raw = (error as NSError).localizedDescription
+        if raw == "打不开" || raw.isEmpty {
+            return en ? "Could not play this HLS stream" : "无法播放此 HLS 流"
+        }
+        return raw
     }
 
     private func formatClock(_ seconds: Double) -> String {

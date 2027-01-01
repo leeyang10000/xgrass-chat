@@ -1,8 +1,7 @@
 //! On-demand HLS packaging for video and audio attachment previews.
 //!
-//! `ffmpeg` remuxes (copy) or transcodes the source into MPEG-TS segments so
-//! players can start before the whole file is read. Audio-only files skip the
-//! video encoder. Playlists rewrite segment names to authenticated
+//! `ffmpeg` packages MPEG-TS segments with AAC-LC audio, copying video when
+//! possible. Playlists rewrite segment names to authenticated
 //! `/api/attachment/hls/seg` URLs.
 
 use std::collections::HashMap;
@@ -22,6 +21,9 @@ const PLAYLIST_NAME: &str = "index.m3u8";
 const HLS_TIME_SECS: &str = "2";
 const FIRST_SEGMENT_COPY: Duration = Duration::from_secs(12);
 const FIRST_SEGMENT_TRANSCODE: Duration = Duration::from_secs(45);
+/// Invalidate copy-muxed MP3-in-TS caches after switching audio to AAC-LC
+/// and video copy to `-c:v copy -c:a aac`.
+const PACKAGER_REVISION: &[u8] = b"aac-audio-video-2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -195,8 +197,14 @@ impl HlsPackager {
     }
 }
 
+fn copy_first(source: &Path) -> bool {
+    !source_is_audio(source)
+}
+
 fn cache_key(source: &Path) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(PACKAGER_REVISION);
+    hasher.update([0]);
     hasher.update(source.to_string_lossy().as_bytes());
     hasher.update([0]);
     if let Ok(meta) = std::fs::metadata(source) {
@@ -244,36 +252,38 @@ fn spawn_packager(
             return;
         }
         let ffmpeg = ffmpeg_binary(&data_dir);
-        job.set_phase(Phase::Copy, None);
-        let copy_ok = run_ffmpeg(
-            &ffmpeg,
-            &source,
-            &job,
-            false,
-            FIRST_SEGMENT_COPY,
-            shutdown.clone(),
-        )
-        .await;
-        match copy_ok {
-            Ok(true) => {
+        if copy_first(&source) {
+            job.set_phase(Phase::Copy, None);
+            let copy_ok = run_ffmpeg(
+                &ffmpeg,
+                &source,
+                &job,
+                false,
+                FIRST_SEGMENT_COPY,
+                shutdown.clone(),
+            )
+            .await;
+            match copy_ok {
+                Ok(true) => {
+                    job.set_phase(Phase::Done, None);
+                    return;
+                }
+                Ok(false) => {}
+                Err(HlsError::FfmpegMissing) => {
+                    job.set_phase(Phase::Failed, Some("ffmpeg missing".into()));
+                    return;
+                }
+                Err(_) => {}
+            }
+            if job.playlist_has_segment() {
+                // Copy produced a playable prefix even if it later failed.
                 job.set_phase(Phase::Done, None);
                 return;
             }
-            Ok(false) => {}
-            Err(HlsError::FfmpegMissing) => {
-                job.set_phase(Phase::Failed, Some("ffmpeg missing".into()));
-                return;
+            let _ = std::fs::remove_file(job.playlist_path());
+            for leftover in glob_segments(&job.dir) {
+                let _ = std::fs::remove_file(leftover);
             }
-            Err(_) => {}
-        }
-        if job.playlist_has_segment() {
-            // Copy produced a playable prefix even if it later failed.
-            job.set_phase(Phase::Done, None);
-            return;
-        }
-        let _ = std::fs::remove_file(job.playlist_path());
-        for leftover in glob_segments(&job.dir) {
-            let _ = std::fs::remove_file(leftover);
         }
         job.set_phase(Phase::Transcode, None);
         match run_ffmpeg(
@@ -328,9 +338,7 @@ async fn run_ffmpeg(
         cmd.arg("-vn").arg("-map").arg("0:a:0");
     } else {
         cmd.arg("-map").arg("0:v:0?").arg("-map").arg("0:a:0?");
-    }
-    if transcode {
-        if !audio_only {
+        if transcode {
             cmd.arg("-c:v")
                 .arg("libx264")
                 .arg("-preset")
@@ -345,19 +353,21 @@ async fn run_ffmpeg(
                 .arg("48")
                 .arg("-sc_threshold")
                 .arg("0");
+        } else {
+            cmd.arg("-c:v").arg("copy");
         }
-        cmd.arg("-c:a")
-            .arg("aac")
-            .arg("-ac")
-            .arg("2")
-            .arg("-ar")
-            .arg("44100")
-            .arg("-b:a")
-            .arg("128k");
-    } else {
-        cmd.arg("-c").arg("copy");
     }
-    cmd.arg("-f")
+    cmd.arg("-c:a")
+        .arg("aac")
+        .arg("-profile:a")
+        .arg("aac_low")
+        .arg("-ac")
+        .arg("2")
+        .arg("-ar")
+        .arg("44100")
+        .arg("-b:a")
+        .arg("128k")
+        .arg("-f")
         .arg("hls")
         .arg("-hls_time")
         .arg(HLS_TIME_SECS)
@@ -532,6 +542,13 @@ mod tests {
         assert!(source_is_audio(Path::new("C:\\\\a\\\\note.m4a")));
         assert!(!source_is_audio(Path::new("clip.mp4")));
         assert!(!source_is_audio(Path::new("photo.png")));
+    }
+
+    #[test]
+    fn audio_skips_copy_and_goes_straight_to_aac() {
+        assert!(!copy_first(Path::new("song.mp3")));
+        assert!(!copy_first(Path::new("note.wav")));
+        assert!(copy_first(Path::new("clip.mp4")));
     }
 
     #[test]

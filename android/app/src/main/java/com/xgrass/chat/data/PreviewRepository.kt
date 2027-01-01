@@ -127,7 +127,8 @@ class PreviewRepository private constructor(
 
     /**
      * Streaming media source for node audio/video. Both use HLS
-     * (`GET /api/attachment/hls`). Bearer is attached only to the exact node origin.
+     * (`GET /api/attachment/hls`); the node transcodes audio to AAC-LC.
+     * Bearer is attached only to the exact node origin.
      */
     fun mediaStream(source: PreviewSource): MediaStreamInfo? {
         return when (source) {

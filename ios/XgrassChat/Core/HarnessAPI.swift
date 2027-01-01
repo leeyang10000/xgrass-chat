@@ -279,11 +279,21 @@ final class HarnessAPI: @unchecked Sendable {
         return url
     }
 
-    func mediaURL(path: String, hls: Bool = false) -> URL? {
-        let route = hls ? "/api/attachment/hls" : "/api/attachment"
-        var components = URLComponents(string: origin + route)
+    func hlsRequest(path: String, segment: String?) async throws -> URLRequest {
+        let route = HlsPlaylist.route + (segment == nil ? "" : "/seg")
+        var components = URLComponents(url: try urlFor(route), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "path", value: path)]
-        return components?.url
+        if let segment { components?.queryItems?.append(URLQueryItem(name: "name", value: segment)) }
+        // Axum decodes a literal plus in the query as a space.
+        let query = components?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        components?.percentEncodedQuery = query
+        guard let url = components?.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let ticket = try await relayTicket(for: route, tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        return request
     }
 
     func cuesURL(path: String) -> URL? {

@@ -1,62 +1,33 @@
 import Foundation
 
-/// Node HLS playlists rewrite ffmpeg's `seg_XXXXX.ts` names into root-absolute
-/// `/api/attachment/hls/seg…` URIs. Desktop hls.js maps those back through
-/// `nodeFetch`. Native players resolve them against the HTTP host, which drops a
-/// relay prefix such as `/n/<label>` and 401s/404s because AVPlayer also will
-/// not send `AVURLAssetHTTPHeaderFieldsKey` on HLS media requests.
 enum HlsPlaylist {
-    static let apiMarker = "/api/attachment/hls"
-    static let resourceScheme = "xgmedia"
+    static let index = "index.m3u8"
+    static let route = "/api/attachment/hls"
 
-    static func isPlaylistPath(_ path: String) -> Bool {
-        path.hasSuffix(apiMarker)
+    static func isSegment(_ name: String) -> Bool {
+        name.utf8.count == 12 && name.hasPrefix("seg_") && name.hasSuffix(".ts")
+            && name.utf8.dropFirst(4).prefix(5).allSatisfy { (48...57).contains($0) }
     }
 
-    static func absolutize(_ raw: String, origin: String) -> String {
-        let prefix = origin.hasSuffix("/") ? String(origin.dropLast()) : origin
-        guard !prefix.isEmpty else { return raw }
-        var out = ""
-        out.reserveCapacity(raw.count + prefix.count)
-        var index = raw.startIndex
-        while index < raw.endIndex {
-            let newline = raw[index...].firstIndex(of: "\n") ?? raw.endIndex
-            var line = String(raw[index..<newline])
-            let hadCr = line.hasSuffix("\r")
-            if hadCr { line.removeLast() }
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix(apiMarker) {
-                out.append(prefix)
-                out.append(trimmed)
-            } else {
-                out.append(line)
+    // Only the segment name crosses into AVPlayer. The node origin, relay prefix
+    // and attachment path are fixed by the session, never by an incoming HTTP request.
+    static func localize(_ data: Data) throws -> Data {
+        guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotParseResponse) }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard lines.first == "#EXTM3U" else { throw URLError(.cannotParseResponse) }
+        var output = ""
+        for line in lines {
+            if line.hasPrefix("#") {
+                guard !line.contains("URI=") else { throw URLError(.unsupportedURL) }
+                output += line + "\n"
+                continue
             }
-            if hadCr { out.append("\r") }
-            if newline < raw.endIndex { out.append("\n") }
-            index = newline == raw.endIndex ? raw.endIndex : raw.index(after: newline)
+            guard line.hasPrefix(route + "/seg?"),
+                  let components = URLComponents(string: String(line)),
+                  let name = components.queryItems?.first(where: { $0.name == "name" })?.value,
+                  isSegment(name) else { throw URLError(.unsupportedURL) }
+            output += name + "\n"
         }
-        return out
-    }
-
-    static func customOriginPrefix(realOrigin: String) -> String {
-        guard var components = URLComponents(string: realOrigin) else { return realOrigin }
-        components.scheme = resourceScheme
-        components.query = nil
-        components.fragment = nil
-        var value = components.string ?? realOrigin
-        if value.hasSuffix("/") { value.removeLast() }
-        return value
-    }
-
-    static func playbackURL(from real: URL) -> URL {
-        var components = URLComponents(url: real, resolvingAgainstBaseURL: false) ?? URLComponents()
-        components.scheme = resourceScheme
-        return components.url ?? real
-    }
-
-    static func realURL(from custom: URL, scheme: String) -> URL? {
-        var components = URLComponents(url: custom, resolvingAgainstBaseURL: false)
-        components?.scheme = scheme
-        return components?.url
+        return Data(output.utf8)
     }
 }
