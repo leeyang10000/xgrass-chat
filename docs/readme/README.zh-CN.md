@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <sub><a href="../../README.md">English</a></sub>
+  <sub><a href="../../README.md">English</a> &nbsp;|&nbsp; <strong>中文</strong></sub>
 </p>
 
 <h2 align="center">你的 Agent，跑在你的机器上</h2>
