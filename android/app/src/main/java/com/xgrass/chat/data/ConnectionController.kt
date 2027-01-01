@@ -25,6 +25,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -1417,6 +1418,48 @@ class ConnectionController(
     }
 
     // -------------------------------------------------------- embedded phone node
+
+    /**
+     * Wait until the embedded node is RUNNING (the UI starts
+     * [com.xgrass.chat.node.NodeHostService] first), then [connectEmbedded].
+     */
+    suspend fun waitAndConnectEmbedded(timeoutMs: Long = 45_000L): ConnectOutcome {
+        val host = nodeHost ?: return ConnectOutcome.Error("本机节点不可用")
+        if (host.state.value.phase == NodePhase.RUNNING) return connectEmbedded()
+        if (host.state.value.phase == NodePhase.STOPPING) {
+            updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = "本机节点正在停止") }
+            return ConnectOutcome.Error("本机节点正在停止")
+        }
+        updateConnection {
+            it.copy(connectingKey = "embedded:local", connectingLabel = "正在启动本机节点…", error = null, notice = null)
+        }
+        val readyState = try {
+            withTimeout(timeoutMs) {
+                // Do not treat a leftover FAILED as success/failure until start() has
+                // moved the host to STARTING (UI calls retainForRetry + start first).
+                host.state.first { state ->
+                    state.phase == NodePhase.STARTING ||
+                        state.phase == NodePhase.RUNNING ||
+                        state.phase == NodePhase.FAILED
+                }
+                host.state.first { state ->
+                    state.phase == NodePhase.RUNNING || state.phase == NodePhase.FAILED
+                }
+            }
+        } catch (_: TimeoutCancellationException) {
+            updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = "本机节点启动超时") }
+            return ConnectOutcome.Error("本机节点启动超时")
+        } catch (e: CancellationException) {
+            updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
+            throw e
+        }
+        if (readyState.phase != NodePhase.RUNNING) {
+            val message = readyState.error ?: "本机节点启动失败"
+            updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = message) }
+            return ConnectOutcome.Error(message)
+        }
+        return connectEmbedded()
+    }
 
     /**
      * Connect to the embedded Rust node using only the trusted JNI Ready

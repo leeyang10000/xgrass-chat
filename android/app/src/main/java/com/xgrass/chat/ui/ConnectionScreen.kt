@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -119,6 +120,10 @@ import com.xgrass.chat.data.SessionInfo
 import com.xgrass.chat.data.isEmulatorDevice
 import com.xgrass.chat.data.lanOrigin
 import com.xgrass.chat.data.resolveLanDiscoveryNotice
+import com.xgrass.chat.domain.localNodeRowStatus
+import com.xgrass.chat.domain.shouldStartLocalNode
+import com.xgrass.chat.node.NodeHostService
+import com.xgrass.chat.node.NodePhase
 import com.xgrass.chat.ui.components.ErrorBanner
 import com.xgrass.chat.ui.components.NoticeBanner
 import com.xgrass.chat.ui.components.XDialogActionButton
@@ -240,12 +245,13 @@ fun ConnectionScreen(container: AppContainer, onClose: (() -> Unit)?) {
         route == "other" -> OtherConnectionsScreen(
             container, if (!account.hasSession) "返回登录" else "返回",
             onBack = { connections.cancelPendingSelection(); route = "home" },
+            onManageLocal = { manageLocalNode = true },
         )
         account.hasSession -> AccountDevicesView(container, session != null, close, other, onAuth = {
             connections.cancelPendingSelection()
             route = "auth"
-        }, onManageLocal = { manageLocalNode = true })
-        else -> LoginView(container, session != null, other, close, onManageLocal = { manageLocalNode = true })
+        })
+        else -> LoginView(container, session != null, other, close)
     }
     certificate?.let { prompt ->
         CertificateDialog(prompt.origin, prompt.pem, onDecision = { prompt.decision.complete(it) })
@@ -309,7 +315,6 @@ private fun LoginView(
     embedded: Boolean,
     onOther: () -> Unit,
     onClose: (() -> Unit)? = null,
-    onManageLocal: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
@@ -429,8 +434,6 @@ private fun LoginView(
             Spacer(Modifier.height(10.dp))
             Text("Xgrass", style = MaterialTheme.typography.titleLarge, modifier = Modifier.testTag("login-brand-title"))
             Spacer(Modifier.height(14.dp))
-            LocalNodeSection(container, onManage = onManageLocal)
-            Spacer(Modifier.height(8.dp))
             if (account.restoring || connection.connectingLabel != null) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 14.dp).semantics { liveRegion = LiveRegionMode.Polite },
                     verticalAlignment = Alignment.CenterVertically) {
@@ -637,7 +640,6 @@ private fun AccountDevicesView(
     onClose: (() -> Unit)?,
     onOther: () -> Unit,
     onAuth: () -> Unit,
-    onManageLocal: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val context = LocalContext.current
@@ -718,7 +720,6 @@ private fun AccountDevicesView(
                     )
                 }
             }
-            LocalNodeSection(container, onManage = onManageLocal)
             if (embedded && session != null) {
                 Text(
                     "当前设备：${session?.label}" + when (session?.source) {
@@ -914,12 +915,14 @@ private fun OtherConnectionsScreen(
     container: AppContainer,
     backLabel: String,
     onBack: () -> Unit,
+    onManageLocal: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val scope = rememberCoroutineScope()
     val session by container.nodeManager.info.collectAsState()
     val discovery by container.lanDiscovery.state.collectAsState()
     val connection by container.connections.connection.collectAsState()
+    val nodeState by container.nodeHost.state.collectAsState()
     val bindings by container.connections.lanBindings.collectAsState()
     val legacyNodes by container.connections.manualNodes.collectAsState()
     val manualNodes = remember(legacyNodes, bindings) { legacyNodes + bindings.flatMap { it.manualEntries() } }
@@ -1318,7 +1321,7 @@ private fun OtherConnectionsScreen(
             )
             if (lanInfo) {
                 Text(
-                    "节点需开启 LAN + TLS 才会出现在这里。自动发现只接收系统广播线索，不发送 API Key，也不会自动连接或切换节点。" +
+                    "点「本机」会启动并连接手机上的节点。其他节点需开启 LAN + TLS 才会出现在这里。自动发现只接收系统广播线索，不发送 API Key，也不会自动连接或切换节点。" +
                         if (discovery.emulatorNetwork) {
                             " 模拟器无法用 mDNS 发现电脑上的节点；Debug 会每 30 秒探测一次 http://127.0.0.1:3000（adb reverse）和 http://10.0.2.2:3000。"
                         } else {
@@ -1329,33 +1332,61 @@ private fun OtherConnectionsScreen(
                 )
             }
             DiscoveryNotice(lanNotice, onRefresh = { refreshLanScanOrRequestPermission() })
-            if (rows.isEmpty()) {
-                if (lanNotice == null) {
-                    Text(
-                        "暂无设备",
-                        color = c.muted, style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            val localConnecting = connection.connectingKey?.startsWith("embedded:") == true
+            val localConnected = session?.source == "embedded" &&
+                session?.harnessId != null &&
+                session?.harnessId == nodeState.harnessId
+            Column(Modifier.fillMaxWidth()) {
+                LocalLanDeviceRow(
+                    phase = nodeState.phase,
+                    error = nodeState.error,
+                    origin = nodeState.origin,
+                    connected = localConnected,
+                    connecting = localConnecting,
+                    onConnect = {
+                        if (localConnected) {
+                            onBack()
+                            return@LocalLanDeviceRow
+                        }
+                        if (localConnecting || nodeState.phase == NodePhase.STOPPING) return@LocalLanDeviceRow
+                        if (shouldStartLocalNode(nodeState.phase)) {
+                            container.nodeHost.retainForRetry()
+                            NodeHostService.start(context)
+                        }
+                        actionError = null
+                        scope.launch {
+                            when (val outcome = container.connections.waitAndConnectEmbedded()) {
+                                is ConnectOutcome.Success -> {
+                                    actionNotice = outcome.notice
+                                    actionError = null
+                                }
+                                is ConnectOutcome.Error -> actionError = outcome.message
+                                is ConnectOutcome.NeedKey -> actionError = outcome.message
+                                ConnectOutcome.Cancelled -> actionError = null
+                            }
+                        }
+                    },
+                    onManage = onManageLocal,
+                    onStop = { NodeHostService.stopNode(context) },
+                )
+                for (row in rows) {
+                    if (!nodeState.harnessId.isNullOrBlank() && row.id == nodeState.harnessId) continue
+                    if (!nodeState.origin.isNullOrBlank() && lanOrigin(row.host, row.port, row.scheme) == nodeState.origin) continue
+                    LanDeviceRow(
+                        row = row,
+                        session = session,
+                        connectingLabel = if (connection.connectingKey == row.id) connection.connectingLabel else null,
+                        onClick = { connectRow(row) },
+                        onChangeKey = {
+                            val b = row.binding ?: return@LanDeviceRow
+                            lanDialog = LanDialogState(
+                                target = LanConnectTarget(row.id, b.name, row.host, row.port, isChange = true, scheme = row.scheme),
+                                remember = true,
+                                hint = "输入新的 API Key；验证成功前会保留原有有效记录。",
+                            )
+                        },
+                        onForget = { row.binding?.let { forgotTarget = it } },
                     )
-                }
-            } else {
-                Column(Modifier.fillMaxWidth()) {
-                    for (row in rows) {
-                        LanDeviceRow(
-                            row = row,
-                            session = session,
-                            connectingLabel = if (connection.connectingKey == row.id) connection.connectingLabel else null,
-                            onClick = { connectRow(row) },
-                            onChangeKey = {
-                                val b = row.binding ?: return@LanDeviceRow
-                                lanDialog = LanDialogState(
-                                    target = LanConnectTarget(row.id, b.name, row.host, row.port, isChange = true, scheme = row.scheme),
-                                    remember = true,
-                                    hint = "输入新的 API Key；验证成功前会保留原有有效记录。",
-                                )
-                            },
-                            onForget = { row.binding?.let { forgotTarget = it } },
-                        )
-                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -1598,6 +1629,93 @@ private fun DiscoveryNotice(notice: LanDiscoveryNotice?, onRefresh: () -> Unit) 
                 },
             ),
     )
+}
+
+@Composable
+private fun LocalLanDeviceRow(
+    phase: NodePhase,
+    error: String?,
+    origin: String?,
+    connected: Boolean,
+    connecting: Boolean,
+    onConnect: () -> Unit,
+    onManage: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val status = localNodeRowStatus(phase, connected, connecting)
+    val statusColor = when {
+        status.connected -> c.green
+        connecting || phase == NodePhase.STARTING -> c.blue
+        phase == NodePhase.FAILED -> c.danger
+        else -> c.blue
+    }
+    val subtitle = when {
+        phase == NodePhase.FAILED && !error.isNullOrBlank() -> error
+        !origin.isNullOrBlank() -> origin.removePrefix("https://").removePrefix("http://")
+        else -> null
+    }
+    val hasMenu = phase == NodePhase.RUNNING || phase == NodePhase.STARTING
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 54.dp)
+            .background(if (status.connected) c.blueSoft else Color.Transparent, RoundedCornerShape(UiRadius.md))
+            .border(UiRadius.hairline, if (status.connected) c.blue.copy(alpha = 0.35f) else Color.Transparent, RoundedCornerShape(UiRadius.md))
+            .clickable(enabled = !status.busy || status.connected, role = Role.Button, onClick = onConnect)
+            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)
+            .testTag("local-lan-row")
+            .semantics { contentDescription = "本机 · ${status.status}" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                status.title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = c.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    color = if (phase == NodePhase.FAILED) c.danger else c.muted,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (status.connected) {
+                Box(Modifier.padding(end = 5.dp).background(c.green, RoundedCornerShape(4.dp)).padding(4.dp))
+            }
+            if (status.busy && !status.connected) {
+                CircularProgressIndicator(
+                    Modifier
+                        .padding(end = 6.dp)
+                        .size(13.dp),
+                    color = c.blue,
+                    strokeWidth = 1.5.dp,
+                )
+            }
+            Text(
+                status.status,
+                color = statusColor,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.widthIn(max = 116.dp),
+            )
+        }
+        if (hasMenu) {
+            val items = buildList {
+                if (phase == NodePhase.RUNNING) add("管理" to onManage)
+                add("停止" to onStop)
+            }
+            SmallMenu(items = items)
+        } else {
+            Spacer(Modifier.width(8.dp))
+        }
+    }
 }
 
 @Composable
