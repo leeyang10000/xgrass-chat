@@ -69,6 +69,16 @@ test("canvas fit keeps aspect ratio and viewport clamping enforces bounds", () =
   assert.deepEqual(Lib.clampViewport(1000.4, 700.6, 2), { width: 1000, height: 701, dpr: 2 });
 });
 
+test("stage box is unread until both axes are laid out", () => {
+  assert.equal(Lib.readElementBox(null), null);
+  assert.equal(Lib.readElementBox({ clientWidth: 0, clientHeight: 600 }), null);
+  assert.equal(Lib.readElementBox({ clientWidth: 900, clientHeight: 0 }), null);
+  assert.deepEqual(Lib.readElementBox({ clientWidth: 900, clientHeight: 640 }), {
+    width: 900,
+    height: 640,
+  });
+});
+
 test("modifier bitmask matches CDP alt/ctrl/meta/shift bits", () => {
   assert.equal(Lib.modifiersBitmask({}), 0);
   assert.equal(

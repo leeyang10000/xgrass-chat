@@ -921,6 +921,7 @@ export function AppPane({
             >
               <FilePreview
                 layout="pane"
+                active={selected}
                 name={tab.name}
                 size={tab.size}
                 src={tab.src}

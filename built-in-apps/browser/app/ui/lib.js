@@ -269,6 +269,15 @@
     return { push: push, flush: flushNow, cancel: cancel, hasPending: hasPending };
   }
 
+  /** CSS-pixel box, or null until both axes are laid out. Never invent 800×600. */
+  function readElementBox(el) {
+    if (!el) return null;
+    var width = Number(el.clientWidth) || 0;
+    var height = Number(el.clientHeight) || 0;
+    if (!(width > 0) || !(height > 0)) return null;
+    return { width: width, height: height };
+  }
+
   function fitCanvasBox(containerWidth, containerHeight, viewportWidth, viewportHeight) {
     var cw = Math.max(1, Number(containerWidth) || 1);
     var ch = Math.max(1, Number(containerHeight) || 1);
@@ -601,6 +610,7 @@
     mapCanvasDelta: mapCanvasDelta,
     createTouchGesture: createTouchGesture,
     createWheelCoalescer: createWheelCoalescer,
+    readElementBox: readElementBox,
     fitCanvasBox: fitCanvasBox,
     clampViewport: clampViewport,
     effectiveVideoRect: effectiveVideoRect,

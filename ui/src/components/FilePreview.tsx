@@ -303,6 +303,7 @@ export function FilePreview({
   mime,
   content,
   layout = "dialog",
+  active = true,
   onClose,
 }: {
   name: string;
@@ -314,6 +315,8 @@ export function FilePreview({
   /** Embedded text for a card whose file is no longer on disk. */
   content?: string;
   layout?: "dialog" | "pane";
+  /** False while this pane tab is hidden so image fit waits for real size. */
+  active?: boolean;
   onClose: () => void;
 }) {
   const { t } = useLocale();
@@ -548,6 +551,7 @@ export function FilePreview({
           src={media.src}
           alt={name}
           embedded
+          active={active}
           onError={media.onError}
         />
       );

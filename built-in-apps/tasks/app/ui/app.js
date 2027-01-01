@@ -1206,19 +1206,25 @@ function mapCenterId() {
 
 function mapViewport() {
   var wrap = byId('map-wrap');
-  return { width: wrap.clientWidth || 800, height: wrap.clientHeight || 600 };
+  if (!wrap) return null;
+  var width = wrap.clientWidth;
+  var height = wrap.clientHeight;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { width: width, height: height };
 }
 
 function applyMapView() {
-  if (!state.layout || !state.mapGroup) return;
-  state.view = Lib.clampView(state.view, { width: state.layout.width, height: state.layout.height }, mapViewport(), 80);
+  var viewport = mapViewport();
+  if (!state.layout || !state.mapGroup || !viewport) return;
+  state.view = Lib.clampView(state.view, { width: state.layout.width, height: state.layout.height }, viewport, 80);
   state.mapGroup.setAttribute('transform', 'translate(' + state.view.panX + ',' + state.view.panY + ') scale(' + state.view.zoom + ')');
   byId('map-zoom-label').textContent = Math.round(state.view.zoom * 100) + '%';
 }
 
 function fitMap() {
-  if (!state.layout || !state.layout.nodes.length) return;
-  state.view = Lib.fitView({ width: state.layout.width, height: state.layout.height }, mapViewport(), 24);
+  var viewport = mapViewport();
+  if (!state.layout || !state.layout.nodes.length || !viewport) return;
+  state.view = Lib.fitView({ width: state.layout.width, height: state.layout.height }, viewport, 24);
   applyMapView();
 }
 
@@ -1301,6 +1307,7 @@ function setMapView(view) {
 function onMapKeydown(event) {
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   var size = mapViewport();
+  if (!size) return;
   var next = Lib.applyMapKey(state.view, event.key, { width: size.width, height: size.height, shift: event.shiftKey });
   if (!next) return;
   event.preventDefault();
@@ -1345,6 +1352,7 @@ function onMapPointerEnd(event) {
 
 function mapZoomButton(factor) {
   var size = mapViewport();
+  if (!size) return;
   setMapView(Lib.zoomAbout(state.view, factor, size.width / 2, size.height / 2));
 }
 

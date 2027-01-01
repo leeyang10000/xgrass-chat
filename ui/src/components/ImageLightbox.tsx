@@ -136,12 +136,15 @@ export function ImageZoomStage({
   onBackgroundTap,
   onError,
   embedded = false,
+  active = true,
 }: {
   src: string;
   alt?: string;
   onBackgroundTap?: () => void;
   onError?: (event: SyntheticEvent<HTMLImageElement>) => void;
   embedded?: boolean;
+  /** False while the pane tab is `display:none`; skip 0×0 measures. */
+  active?: boolean;
 }) {
   const [view, setView] = useState<View>({ zoom: 1, x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
@@ -191,7 +194,9 @@ export function ImageZoomStage({
     const stageEl = stageRef.current;
     if (!stageEl) return;
     const measure = () => {
+      if (!active) return;
       const next = stageContentSize(stageEl);
+      if (!(next.width > 0) || !(next.height > 0)) return;
       setStage((current) =>
         current.w === next.width && current.h === next.height
           ? current
@@ -199,10 +204,16 @@ export function ImageZoomStage({
       );
     };
     measure();
+    const frame = window.requestAnimationFrame(() => {
+      measure();
+    });
     const observer = new ResizeObserver(measure);
     observer.observe(stageEl);
-    return () => observer.disconnect();
-  }, []);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [active, src]);
 
   useEffect(
     () => () => {

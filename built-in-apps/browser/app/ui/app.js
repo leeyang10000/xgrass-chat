@@ -2105,15 +2105,14 @@
   }
 
   function computeViewport() {
-    var stage = byId("stage");
-    var dpr = window.devicePixelRatio || 1;
-    var width = stage.clientWidth || 800;
-    var height = stage.clientHeight || 600;
-    return Lib.clampViewport(width, height, dpr);
+    var box = Lib.readElementBox(byId("stage"));
+    if (!box) return null;
+    return Lib.clampViewport(box.width, box.height, window.devicePixelRatio || 1);
   }
 
   function makeSubscriptionTarget(tabId) {
     var vp = computeViewport();
+    if (!vp) return null;
     return {
       tabId: tabId,
       width: vp.width,
@@ -2130,7 +2129,13 @@
       updateReadinessUI();
       return;
     }
-    state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    var target = makeSubscriptionTarget(state.activeTabId);
+    if (!target) {
+      state.subTarget = null;
+      updateReadinessUI();
+      return;
+    }
+    state.subTarget = target;
     maybeSendSubscription();
     updateReadinessUI();
   }
@@ -2217,6 +2222,10 @@
     }
     state.recoveryUsed = true;
     state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    if (!state.subTarget) {
+      updateReadinessUI();
+      return;
+    }
     var confirmedStillMatches = Boolean(
       state.confirmed &&
       state.confirmed.tabId === state.subTarget.tabId &&
@@ -2235,6 +2244,7 @@
     }
     state.recoveryUsed = true;
     state.subTarget = makeSubscriptionTarget(state.activeTabId);
+    if (!state.subTarget) return;
     maybeSendSubscription(true);
   }
 
@@ -2476,6 +2486,13 @@
     );
   }
   function scheduleStageResizeCheck() {
+    var waitingForBox = Boolean(state.activeTabId && !isWebviewActive() && !state.subTarget);
+    if (waitingForBox && Lib.readElementBox(byId("stage"))) {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = null;
+      onStageResize();
+      return;
+    }
     if (resizeTimer) window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(onStageResize, 120);
   }
@@ -2524,9 +2541,10 @@
   function layoutCanvas() {
     var canvas = byId("canvas");
     var video = byId("preview-video");
-    var stage = byId("stage");
+    var stageBox = Lib.readElementBox(byId("stage"));
+    if (!stageBox) return;
     var meta = metaViewport(state.metadata);
-    var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
+    var box = Lib.fitCanvasBox(stageBox.width, stageBox.height, meta.viewportWidth, meta.viewportHeight);
     canvas.style.width = box.width + "px";
     canvas.style.height = box.height + "px";
     canvas.style.imageRendering = bitmapMatchesBox(canvas, box) ? "crisp-edges" : "auto";
@@ -3002,10 +3020,11 @@
       };
       state.displayTabId = frame.tabId;
       state.displaySeq = frame.seq;
-      var stage = byId("stage");
+      var stageBox = Lib.readElementBox(byId("stage"));
+      if (!stageBox) return;
       var box = Lib.fitCanvasBox(
-        stage.clientWidth || 800,
-        stage.clientHeight || 600,
+        stageBox.width,
+        stageBox.height,
         state.displayMeta.viewportWidth,
         state.displayMeta.viewportHeight
       );

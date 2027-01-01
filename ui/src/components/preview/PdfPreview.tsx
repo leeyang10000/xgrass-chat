@@ -90,7 +90,8 @@ function PdfPageView({
     const canvas = canvasRef.current;
     const size = naturalSize.current;
     if (!host || !canvas || !size) return;
-    const width = Math.min(size.width, host.clientWidth || size.width);
+    if (!(host.clientWidth > 0)) return;
+    const width = Math.min(size.width, host.clientWidth);
     canvas.style.width = `${width}px`;
     canvas.style.height = `${width * (size.height / size.width)}px`;
   }, []);
