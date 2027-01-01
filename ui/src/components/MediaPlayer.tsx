@@ -3,16 +3,23 @@ import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import DPlayer from "dplayer";
 import Hls from "hls.js";
-import { Check, Copy, ExternalLink, Lock, LockOpen, Play, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
 import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
-import { formatMediaClock, PLAYBACK_RATES } from "../lib/mediaClock";
+import { formatMediaClock, formatSpeedLabel, PLAYBACK_RATES } from "../lib/mediaClock";
 import {
   elementDurationSeconds,
   mediaSeekableEnd,
   resolveMediaDuration,
 } from "../lib/mediaDuration";
 import { lyricsWindow } from "../lib/mediaCues";
+import {
+  applyPlayerChrome,
+  loadPlayerChrome,
+  pictureInPictureSupported,
+  savePlayerChrome,
+  type PlayerChromeSettings,
+} from "../lib/playerChrome";
 import { DanmakuLayer } from "./DanmakuLayer";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
 import { createOwnedFullscreen, type OwnedFullscreen } from "../lib/ownedFullscreen";
@@ -22,6 +29,7 @@ import { CueTrackMenu } from "./CueTrackMenu";
 import { DanmakuSearchPanel } from "./DanmakuSearchPanel";
 import { DanmakuSearchIcon, DanmakuToggleIcon } from "./DanmakuToggleIcon";
 import { useDanmakuBox } from "../lib/useDanmakuBox";
+import { PlayerSettingsPanel, type PlayerSettingsPage } from "./PlayerSettingsPanel";
 
 /**
  * DPlayer chrome overlays the picture: a full-width progress bar sits
@@ -57,15 +65,16 @@ export function MediaPlayer({
   const gateRef = useRef<PlayerClickGate | null>(null);
   const fullscreenRef = useRef<OwnedFullscreen | null>(null);
   const [paused, setPaused] = useState(true);
-  const [locked, setLocked] = useState(false);
-  const [showUnlock, setShowUnlock] = useState(false);
   const [nativeFs, setNativeFs] = useState(false);
   const [current, setCurrent] = useState(0);
   const playlistDurationRef = useRef(0);
-  const lockedRef = useRef(false);
-  lockedRef.current = locked;
   const [cueOpen, setCueOpen] = useState(false);
   const [cueDock, setCueDock] = useState<HTMLElement | null>(null);
+  const [settingDock, setSettingDock] = useState<HTMLElement | null>(null);
+  const [settings, setSettings] = useState<PlayerChromeSettings>(loadPlayerChrome);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<PlayerSettingsPage>("main");
+  const [pipActive, setPipActive] = useState(false);
   const cues = useMediaCues(path);
   const hasSidecar = cues.danmakuTracks.length > 0;
   const danmakuBox = useDanmakuBox(path, cues.tracksReady, hasSidecar, cues.reload);
@@ -141,18 +150,27 @@ export function MediaPlayer({
     const iconsRight = host.querySelector(".dplayer-icons-right");
     const dock = document.createElement("div");
     dock.className = "media-player-cue-dock";
+    const speedWrap = document.createElement("div");
+    speedWrap.className = "media-player-speed-menu";
     const speedBtn = document.createElement("button");
     speedBtn.type = "button";
     speedBtn.className = "dplayer-icon media-player-speed";
     speedBtn.setAttribute("aria-label", t("player.speed"));
+    speedBtn.setAttribute("aria-haspopup", "listbox");
     const speedText = document.createElement("span");
     speedText.className = "media-player-speed-label";
     speedBtn.append(speedText);
+    speedWrap.append(speedBtn);
     const volume = host.querySelector(".dplayer-volume");
     const full = host.querySelector(".dplayer-full");
+    const setting = host.querySelector(".dplayer-setting");
+    if (setting instanceof HTMLElement) {
+      setting.classList.add("media-player-setting");
+      setSettingDock(setting);
+    }
     if (iconsRight) {
-      iconsRight.insertBefore(speedBtn, iconsRight.firstChild);
-      if (volume) iconsRight.insertBefore(volume, speedBtn.nextSibling);
+      iconsRight.insertBefore(speedWrap, iconsRight.firstChild);
+      if (volume) iconsRight.insertBefore(volume, speedWrap.nextSibling);
       iconsRight.append(dock);
       if (full) iconsRight.append(full);
       setCueDock(dock);
@@ -194,46 +212,45 @@ export function MediaPlayer({
       else player.notice(t("attachment.hlsFailed"), 4000, 0.9);
     });
 
-    const settingBox = host.querySelector(".dplayer-setting-box");
     const speedPanel = host.querySelector(".dplayer-setting-speed-panel");
-    const speedLabel = host.querySelector(".dplayer-setting-speed .dplayer-label");
-    if (speedLabel) speedLabel.textContent = t("player.speed");
-    const onSpeedBack = (event: Event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      settingBox?.classList.remove("dplayer-setting-box-speed", "dplayer-setting-box-narrow");
+    const closeSpeed = () => {
+      speedWrap.classList.remove("is-open");
+      speedBtn.setAttribute("aria-expanded", "false");
     };
     const onSpeedOpen = (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
-      const open =
-        settingBox?.classList.contains("dplayer-setting-box-open") &&
-        settingBox?.classList.contains("dplayer-setting-box-speed");
+      const open = !speedWrap.classList.contains("is-open");
+      speedWrap.classList.toggle("is-open", open);
+      speedBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      volume?.classList.remove("is-open");
       if (open) {
-        settingBox?.classList.remove(
-          "dplayer-setting-box-open",
-          "dplayer-setting-box-speed",
-          "dplayer-setting-box-narrow",
-        );
-        return;
+        setSettingsOpen(false);
+        setSettingsPage("main");
       }
-      settingBox?.classList.add(
-        "dplayer-setting-box-open",
-        "dplayer-setting-box-speed",
-        "dplayer-setting-box-narrow",
-      );
     };
     speedBtn.addEventListener("click", onSpeedOpen);
-    let speedBack: HTMLButtonElement | null = null;
     if (speedPanel) {
-      speedBack = document.createElement("button");
-      speedBack.type = "button";
-      speedBack.className = "dplayer-setting-speed-back";
-      speedBack.setAttribute("aria-label", t("common.back"));
-      speedBack.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>${t("common.back")}</span>`;
-      speedBack.addEventListener("click", onSpeedBack);
-      speedPanel.prepend(speedBack);
+      speedPanel.classList.add("media-player-speed-panel");
+      speedWrap.append(speedPanel);
+      const items = Array.from(speedPanel.querySelectorAll(".dplayer-setting-speed-item"));
+      items
+        .sort(
+          (a, b) =>
+            Number(b.getAttribute("data-speed")) - Number(a.getAttribute("data-speed")),
+        )
+        .forEach((item) => {
+          item.textContent = formatSpeedLabel(Number(item.getAttribute("data-speed")));
+          speedPanel.append(item);
+        });
     }
+    const onSpeedPick = (event: Event) => {
+      const item = event.target instanceof Element
+        ? event.target.closest(".dplayer-setting-speed-item")
+        : null;
+      if (item) closeSpeed();
+    };
+    speedPanel?.addEventListener("click", onSpeedPick);
     const syncSpeed = () => {
       const rate = player.video.playbackRate;
       speedText.textContent = rate === 1 ? t("player.speed") : `${rate}x`;
@@ -243,6 +260,134 @@ export function MediaPlayer({
     };
     player.video.addEventListener("ratechange", syncSpeed);
     syncSpeed();
+
+    const volumeEl = volume instanceof HTMLElement ? volume : null;
+    const volumePopup = document.createElement("div");
+    volumePopup.className = "media-player-volume-popup";
+    const volumeValue = document.createElement("div");
+    volumeValue.className = "media-player-volume-value";
+    const volumeTrack = document.createElement("div");
+    volumeTrack.className = "media-player-volume-track";
+    volumeTrack.tabIndex = 0;
+    volumeTrack.setAttribute("role", "slider");
+    volumeTrack.setAttribute("aria-label", t("player.volume"));
+    volumeTrack.setAttribute("aria-valuemin", "0");
+    volumeTrack.setAttribute("aria-valuemax", "100");
+    const volumeFill = document.createElement("div");
+    volumeFill.className = "media-player-volume-fill";
+    const volumeThumb = document.createElement("div");
+    volumeThumb.className = "media-player-volume-thumb";
+    volumeTrack.append(volumeFill, volumeThumb);
+    volumePopup.append(volumeValue, volumeTrack);
+    volumeEl?.classList.add("media-player-volume");
+    volumeEl?.append(volumePopup);
+    const volumeOf = () => (player.video.muted ? 0 : player.video.volume);
+    const setVolume = (ratio: number) => {
+      const next = Math.max(0, Math.min(1, ratio));
+      player.video.muted = next === 0;
+      player.video.volume = next;
+    };
+    const syncVolume = () => {
+      const pct = Math.round(volumeOf() * 100);
+      volumeValue.textContent = String(pct);
+      volumeTrack.style.setProperty("--vol", String(pct));
+      volumeFill.style.height = `${pct}%`;
+      volumeTrack.setAttribute("aria-valuenow", String(pct));
+      volumeTrack.setAttribute("aria-valuetext", `${pct}%`);
+    };
+    const volumeFromPointer = (event: PointerEvent) => {
+      const rect = volumeTrack.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      setVolume(1 - (event.clientY - rect.top) / rect.height);
+    };
+    let volumeDragging = false;
+    const onVolumePointerDown = (event: PointerEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      volumeDragging = true;
+      volumeTrack.setPointerCapture(event.pointerId);
+      volumeFromPointer(event);
+    };
+    const onVolumePointerMove = (event: PointerEvent) => {
+      if (!volumeDragging) return;
+      volumeFromPointer(event);
+    };
+    const onVolumePointerUp = () => {
+      volumeDragging = false;
+    };
+    const onVolumeKey = (event: KeyboardEvent) => {
+      const step = event.key === "PageUp" || event.key === "PageDown" ? 0.1 : 0.05;
+      if (event.key === "ArrowUp" || event.key === "PageUp") {
+        event.preventDefault();
+        setVolume(volumeOf() + step);
+      } else if (event.key === "ArrowDown" || event.key === "PageDown") {
+        event.preventDefault();
+        setVolume(volumeOf() - step);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        setVolume(1);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        setVolume(0);
+      }
+    };
+    const onVolumeWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      setVolume(volumeOf() + (event.deltaY < 0 ? 0.05 : -0.05));
+    };
+    const volumeIcon = volumeEl?.querySelector(".dplayer-volume-icon, .dplayer-icon");
+    const onVolumeToggle = (event: Event) => {
+      if (!window.matchMedia("(pointer: coarse)").matches) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      const open = !volumeEl?.classList.contains("is-open");
+      volumeEl?.classList.toggle("is-open", open);
+      if (open) closeSpeed();
+    };
+    volumeTrack.addEventListener("pointerdown", onVolumePointerDown);
+    volumeTrack.addEventListener("pointermove", onVolumePointerMove);
+    volumeTrack.addEventListener("pointerup", onVolumePointerUp);
+    volumeTrack.addEventListener("keydown", onVolumeKey);
+    volumeEl?.addEventListener("wheel", onVolumeWheel, { passive: false });
+    volumeIcon?.addEventListener("click", onVolumeToggle, true);
+    player.video.addEventListener("volumechange", syncVolume);
+    syncVolume();
+
+    const settingIcon = host.querySelector(".dplayer-setting-icon");
+    settingIcon?.setAttribute("aria-label", t("player.settings"));
+    settingIcon?.setAttribute("title", t("player.settings"));
+    const onSettingClick = (event: Event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closeSpeed();
+      volumeEl?.classList.remove("is-open");
+      setSettingsOpen((open) => !open);
+      setSettingsPage("main");
+    };
+    settingIcon?.addEventListener("click", onSettingClick, true);
+
+    const onDocPointer = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (speedWrap.contains(target) || volumeEl?.contains(target) || setting?.contains(target)) {
+        return;
+      }
+      closeSpeed();
+      volumeEl?.classList.remove("is-open");
+    };
+    window.addEventListener("pointerdown", onDocPointer);
+
+    const chrome = loadPlayerChrome();
+    applyPlayerChrome(player.video, host, root, chrome);
+    if (chrome.autoplay) {
+      const kick = () => {
+        void player.video.play();
+      };
+      if (player.video.readyState >= 2) kick();
+      else player.video.addEventListener("canplay", kick, { once: true });
+    }
 
     const overlay = root?.closest(
       ".attachment-preview-overlay, .attachment-preview-pane",
@@ -277,23 +422,12 @@ export function MediaPlayer({
 
     const wrap = host.querySelector(".dplayer-video-wrap");
     const onWrapClick = (event: Event) => {
-      if (lockedRef.current) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        setShowUnlock(true);
-        return;
-      }
       if (!gate) return;
       event.stopImmediatePropagation();
       event.preventDefault();
       gate.handleClick(event instanceof MouseEvent ? event.detail : 1);
     };
     const onWrapDblClick = (event: Event) => {
-      if (lockedRef.current) {
-        event.stopImmediatePropagation();
-        event.preventDefault();
-        return;
-      }
       if (!gate) return;
       event.stopImmediatePropagation();
       event.preventDefault();
@@ -346,15 +480,28 @@ export function MediaPlayer({
       player.video.removeEventListener("durationchange", syncClock);
       player.video.removeEventListener("progress", syncClock);
       player.video.removeEventListener("ratechange", syncSpeed);
+      player.video.removeEventListener("volumechange", syncVolume);
       speedBtn.removeEventListener("click", onSpeedOpen);
-      speedBack?.removeEventListener("click", onSpeedBack);
+      speedPanel?.removeEventListener("click", onSpeedPick);
+      volumeTrack.removeEventListener("pointerdown", onVolumePointerDown);
+      volumeTrack.removeEventListener("pointermove", onVolumePointerMove);
+      volumeTrack.removeEventListener("pointerup", onVolumePointerUp);
+      volumeTrack.removeEventListener("keydown", onVolumeKey);
+      volumeEl?.removeEventListener("wheel", onVolumeWheel);
+      volumeIcon?.removeEventListener("click", onVolumeToggle, true);
+      settingIcon?.removeEventListener("click", onSettingClick, true);
+      window.removeEventListener("pointerdown", onDocPointer);
       gate?.dispose();
       void fullscreen?.dispose();
       applyFsClass(false);
+      root?.classList.remove("is-lights-off");
+      overlay?.classList.remove("is-player-lights-off");
       gateRef.current = null;
       fullscreenRef.current = null;
       playerRef.current = null;
       setCueDock(null);
+      setSettingDock(null);
+      setSettingsOpen(false);
       dock.remove();
       player.destroy();
       host.replaceChildren();
@@ -362,15 +509,41 @@ export function MediaPlayer({
   }, [locale, onSrcError, path, src, t]);
 
   useEffect(() => {
-    if (!locked || !showUnlock) return;
-    const timer = window.setTimeout(() => setShowUnlock(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [locked, showUnlock]);
+    setSettingsOpen(false);
+    setSettingsPage("main");
+    setPipActive(false);
+  }, [path, src]);
 
   useEffect(() => {
-    setLocked(false);
-    setShowUnlock(false);
-  }, [path, src]);
+    const player = playerRef.current;
+    const host = hostRef.current;
+    if (!player || !host) return;
+    applyPlayerChrome(player.video, host, rootRef.current, settings);
+  }, [settings]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const close = () => {
+      setSettingsOpen(false);
+      setSettingsPage("main");
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [settingsOpen]);
+
+  useEffect(() => {
+    const video = playerRef.current?.video;
+    if (!video) return;
+    const onEnter = () => setPipActive(true);
+    const onLeave = () => setPipActive(false);
+    video.addEventListener("enterpictureinpicture", onEnter);
+    video.addEventListener("leavepictureinpicture", onLeave);
+    setPipActive(document.pictureInPictureElement === video);
+    return () => {
+      video.removeEventListener("enterpictureinpicture", onEnter);
+      video.removeEventListener("leavepictureinpicture", onLeave);
+    };
+  }, [path, src, settingDock]);
 
   const onBezelClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const gate = gateRef.current;
@@ -391,7 +564,7 @@ export function MediaPlayer({
   return (
     <div
       ref={rootRef}
-      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${cueOpen ? " is-cue-menu-open" : ""}${locked ? " is-locked" : ""}`}
+      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${cueOpen ? " is-cue-menu-open" : ""}${settingsOpen ? " is-settings-open" : ""}`}
       data-kind="video"
     >
       <div className="media-player-top">
@@ -436,7 +609,7 @@ export function MediaPlayer({
           </button>
         ) : null}
       </div>
-      {paused && !locked ? (
+      {paused ? (
         <button
           type="button"
           className="media-player-bezel"
@@ -445,29 +618,6 @@ export function MediaPlayer({
           onDoubleClick={onBezelDblClick}
         >
           <Play size={22} fill="currentColor" aria-hidden="true" />
-        </button>
-      ) : null}
-      {!locked || showUnlock ? (
-        <button
-          type="button"
-          className={`media-player-lock${locked ? " is-unlock" : ""}`}
-          aria-label={locked ? t("player.unlock") : t("player.lock")}
-          title={locked ? t("player.unlock") : t("player.lock")}
-          onClick={() => {
-            if (locked) {
-              setLocked(false);
-              setShowUnlock(false);
-              return;
-            }
-            setLocked(true);
-            setShowUnlock(false);
-          }}
-        >
-          {locked ? (
-            <LockOpen size={16} strokeWidth={1.9} aria-hidden="true" />
-          ) : (
-            <Lock size={16} strokeWidth={1.9} aria-hidden="true" />
-          )}
         </button>
       ) : null}
       {caption ? (
@@ -481,6 +631,33 @@ export function MediaPlayer({
         paused={paused}
         enabled={cues.danmakuOn}
       />
+      {settingsOpen && rootRef.current
+        ? createPortal(
+            <PlayerSettingsPanel
+              settings={settings}
+              page={settingsPage}
+              pipActive={pipActive}
+              pipSupported={pictureInPictureSupported()}
+              onPage={setSettingsPage}
+              onChange={(patch) => {
+                setSettings((prev) => {
+                  const next = { ...prev, ...patch };
+                  savePlayerChrome(next);
+                  return next;
+                });
+              }}
+              onPip={(on) => {
+                const video = playerRef.current?.video;
+                if (!video || !pictureInPictureSupported()) return;
+                if (on) void video.requestPictureInPicture().catch(() => {});
+                else if (document.pictureInPictureElement === video) {
+                  void document.exitPictureInPicture().catch(() => {});
+                }
+              }}
+            />,
+            rootRef.current,
+          )
+        : null}
       {danmakuBox.open ? (
         <DanmakuSearchPanel
           query={danmakuBox.query}

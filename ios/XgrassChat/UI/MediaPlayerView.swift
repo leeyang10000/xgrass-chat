@@ -5,17 +5,20 @@ import UIKit
 
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    var gravity: AVLayerVideoGravity = .resizeAspect
+    var mirrored: Bool = false
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspect
+        view.apply(gravity: gravity, mirrored: mirrored)
         view.backgroundColor = .black
         return view
     }
 
     func updateUIView(_ view: PlayerUIView, context: Context) {
         view.playerLayer.player = player
+        view.apply(gravity: gravity, mirrored: mirrored)
     }
 }
 
@@ -25,6 +28,11 @@ final class PlayerUIView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer.frame = bounds
+    }
+
+    func apply(gravity: AVLayerVideoGravity, mirrored: Bool) {
+        playerLayer.videoGravity = gravity
+        playerLayer.setAffineTransform(mirrored ? CGAffineTransform(scaleX: -1, y: 1) : .identity)
     }
 }
 
@@ -51,6 +59,18 @@ struct MediaPlayerView: View {
     @State private var restoreLandscape = false
     @State private var speed: Float = 1
     @State private var volume: Float = 1
+    @State private var speedOpen = false
+    @State private var settingsOpen = false
+    @State private var settingsMore = false
+    @State private var cueOpen = false
+    @AppStorage("xgrass.player.mirror") private var mirror = false
+    @AppStorage("xgrass.player.loop") private var loop = false
+    @AppStorage("xgrass.player.autoplay") private var autoplay = false
+    @AppStorage("xgrass.player.ratio") private var ratio = "auto"
+    @AppStorage("xgrass.player.hideBars") private var hideBars = false
+    @AppStorage("xgrass.player.lightsOff") private var lightsOff = false
+    @AppStorage("xgrass.player.playbackMode") private var playbackMode = "pause"
+    @AppStorage("xgrass.player.captionLarge") private var captionLarge = false
     @State private var hud: String? = nil
     @State private var savedBrightness: CGFloat?
     @State private var timeObserver: Any? = nil
@@ -89,9 +109,9 @@ struct MediaPlayerView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                c.bg
+                lightsOff && !isAudio ? Color.black : c.bg
                 if let player, !isAudio {
-                    PlayerLayerView(player: player)
+                    videoLayer(player: player)
                     DanmakuOverlay(
                         items: danmakuItems,
                         time: current,
@@ -101,7 +121,7 @@ struct MediaPlayerView: View {
                     )
                     if !lyrics.current.isEmpty {
                         Text(lyrics.current)
-                            .font(.system(size: 15 * scale, weight: .semibold))
+                            .font(.system(size: (captionLarge ? 20 : 15) * scale, weight: .semibold))
                             .foregroundStyle(c.text)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -140,11 +160,23 @@ struct MediaPlayerView: View {
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                if chromeVisible {
+                if chromeVisible && !(overlayOpen && fullscreen) {
                     chrome(safeBottom: geo.safeAreaInsets.bottom)
                 }
                 if !isAudio {
-                    lockChip(safeTrailing: geo.safeAreaInsets.trailing)
+                    if !(overlayOpen && fullscreen) {
+                        lockChips(
+                            landscape: fullscreen,
+                            safeLeading: geo.safeAreaInsets.leading,
+                            safeTrailing: geo.safeAreaInsets.trailing
+                        )
+                    }
+                    playerOverlays(
+                        landscape: fullscreen,
+                        size: geo.size,
+                        safeTrailing: geo.safeAreaInsets.trailing,
+                        safeBottom: geo.safeAreaInsets.bottom
+                    )
                 }
             }
             .statusBarHidden(fullscreen && !isAudio)
@@ -156,10 +188,10 @@ struct MediaPlayerView: View {
         .onChange(of: fullscreen) { _, on in
             applyInterfaceOrientation(landscape: on && !isAudio ? true : restoreLandscape && !isAudio)
         }
-        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)-\(danmakuSearchOpen)") {
-            guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen else { return }
+        .task(id: "\(showControls)-\(playing)-\(locked)-\(isAudio)-\(danmakuSearchOpen)-\(speedOpen)-\(settingsOpen)-\(cueOpen)") {
+            guard showControls, playing, !isAudio, !locked, !danmakuSearchOpen, !speedOpen, !settingsOpen, !cueOpen else { return }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if playing && !locked && !danmakuSearchOpen { showControls = false }
+            if playing && !locked && !danmakuSearchOpen && !speedOpen && !settingsOpen && !cueOpen { showControls = false }
         }
         .task(id: "\(showUnlock)-\(locked)") {
             guard locked, showUnlock else { return }
@@ -235,30 +267,106 @@ struct MediaPlayerView: View {
     }
 
     @ViewBuilder
-    private func lockChip(safeTrailing: CGFloat) -> some View {
+    private func videoLayer(player: AVPlayer) -> some View {
+        let layer = PlayerLayerView(
+            player: player,
+            gravity: hideBars ? .resizeAspectFill : .resizeAspect,
+            mirrored: mirror
+        )
+        if ratio == "4:3" {
+            layer.aspectRatio(4 / 3, contentMode: .fit)
+        } else if ratio == "16:9" {
+            layer.aspectRatio(16 / 9, contentMode: .fit)
+        } else {
+            layer
+        }
+    }
+
+    private var overlayOpen: Bool { speedOpen || settingsOpen || cueOpen }
+
+    private func closeOverlays() {
+        speedOpen = false
+        settingsOpen = false
+        settingsMore = false
+        cueOpen = false
+    }
+
+    private func toggleLock() {
+        if locked {
+            locked = false
+            showUnlock = false
+            showControls = true
+        } else {
+            locked = true
+            showUnlock = false
+            showControls = false
+            closeOverlays()
+        }
+    }
+
+    @ViewBuilder
+    private func lockChips(landscape: Bool, safeLeading: CGFloat, safeTrailing: CGFloat) -> some View {
         let unlocking = locked
-        if (locked && showUnlock) || (!locked && chromeVisible) {
-            Button {
-                if unlocking {
-                    locked = false
-                    showUnlock = false
-                    showControls = true
-                } else {
-                    locked = true
-                    showUnlock = false
-                    showControls = false
+        let show = landscape && ((locked && showUnlock) || (!locked && chromeVisible))
+        if show {
+            VStack {
+                Spacer(minLength: 0)
+                HStack {
+                    lockButton(unlocking: unlocking)
+                        .padding(.leading, max(12, safeLeading))
+                    Spacer(minLength: 0)
+                    if unlocking {
+                        lockButton(unlocking: unlocking)
+                            .padding(.trailing, max(12, safeTrailing))
+                    }
                 }
-            } label: {
-                Image(systemName: unlocking ? "lock.open.fill" : "lock.fill")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 44, height: 44)
-                    .background(Color.black.opacity(0.45), in: Circle())
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(unlocking ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定"))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-            .padding(.trailing, max(12, safeTrailing))
+        }
+    }
+
+    private func lockButton(unlocking: Bool) -> some View {
+        Button(action: toggleLock) {
+            Image(systemName: unlocking ? "lock.open.fill" : "lock.fill")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color.white)
+                .frame(width: 44, height: 44)
+                .background(Color.black.opacity(0.45), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(unlocking ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定"))
+    }
+
+    @ViewBuilder
+    private func playerOverlays(landscape: Bool, size: CGSize, safeTrailing: CGFloat, safeBottom: CGFloat) -> some View {
+        let panelWidth = min(360, max(280, size.width * 0.44))
+        Group {
+            if overlayOpen {
+                Color.black.opacity(0.18)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { closeOverlays() }
+            }
+            if speedOpen && landscape {
+                speedPanel
+                    .padding(.trailing, max(10, safeTrailing))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            }
+            if cueOpen && landscape {
+                captionsPanel
+                    .frame(width: panelWidth)
+                    .padding(.trailing, max(10, safeTrailing))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            }
+            if settingsOpen {
+                settingsPanel(width: panelWidth, landscape: landscape, safeBottom: safeBottom)
+                    .padding(.trailing, landscape ? max(10, safeTrailing) : 0)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: landscape ? .trailing : .bottom
+                    )
+            }
         }
     }
 
@@ -428,7 +536,7 @@ struct MediaPlayerView: View {
     private func chrome(safeBottom: CGFloat) -> some View {
         VStack(spacing: 0) {
             if !locked {
-                topBar(showTitle: !isAudio)
+                topBar(showTitle: !isAudio, onVideo: !isAudio)
             }
             Spacer(minLength: 0)
             if !isAudio { videoDock(safeBottom: safeBottom) }
@@ -436,9 +544,10 @@ struct MediaPlayerView: View {
         .allowsHitTesting(true)
     }
 
-    private func topBar(showTitle: Bool) -> some View {
-        HStack(spacing: 4) {
-            XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回") {
+    private func topBar(showTitle: Bool, onVideo: Bool = false) -> some View {
+        let tint = onVideo ? Color.white : c.text
+        return HStack(spacing: 4) {
+            XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回", tint: tint) {
                 if fullscreen {
                     fullscreen = false
                 } else {
@@ -446,7 +555,7 @@ struct MediaPlayerView: View {
                 }
             }
             if showTitle {
-                Text(name).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(c.text)
+                Text(name).font(.system(size: 14 * scale, weight: .semibold)).foregroundStyle(tint)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
@@ -454,15 +563,28 @@ struct MediaPlayerView: View {
                 ShareLink(item: shareURL) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(c.text)
+                        .foregroundStyle(tint)
                         .frame(width: 44, height: 44)
+                }
+            }
+            if onVideo {
+                XIconButton(systemName: "ellipsis", label: en ? "More" : "更多", size: 44, tint: tint) {
+                    settingsOpen.toggle()
+                    settingsMore = false
+                    speedOpen = false
+                    cueOpen = false
+                    showControls = true
                 }
             }
         }
         .padding(.horizontal, 8)
         .padding(.top, 8)
         .background(
-            LinearGradient(colors: [c.bg.opacity(0.72), c.bg.opacity(0)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(
+                colors: [onVideo ? Color.black.opacity(0.55) : c.bg.opacity(0.72), Color.clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         )
     }
 
@@ -471,7 +593,7 @@ struct MediaPlayerView: View {
             Image(systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"))
                 .font(.system(size: filled ? 18 : 16, weight: .semibold))
                 .foregroundStyle(filled ? c.primaryForeground : Color.white)
-                .frame(width: filled ? 56 : 40, height: filled ? 56 : 40)
+                .frame(width: filled ? 56 : 44, height: filled ? 56 : 44)
                 .background(filled ? c.primary : Color.clear, in: Circle())
         }
         .buttonStyle(.plain)
@@ -479,17 +601,18 @@ struct MediaPlayerView: View {
     }
 
     @ViewBuilder
-    private func timelineSlider(mono: Bool, showTimes: Bool = true) -> some View {
+    private func timelineSlider(mono: Bool, showTimes: Bool = true, onVideo: Bool = false) -> some View {
+        let color = onVideo ? Color.white : (mono ? c.tertiary : c.text)
         if showTimes {
             HStack(spacing: 8) {
                 Text(formatClock(current))
                     .font(.system(size: 12 * scale, design: .monospaced))
-                    .foregroundStyle(mono ? c.tertiary : c.text)
+                    .foregroundStyle(color)
                     .frame(minWidth: 40, alignment: .leading)
                 seekSlider
                 Text(formatClock(duration))
                     .font(.system(size: 12 * scale, design: .monospaced))
-                    .foregroundStyle(mono ? c.tertiary : c.text)
+                    .foregroundStyle(color)
                     .frame(minWidth: 40, alignment: .trailing)
             }
             .accessibilityElement(children: .contain)
@@ -510,79 +633,342 @@ struct MediaPlayerView: View {
     }
 
     private func videoDock(safeBottom: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            timelineSlider(mono: false, showTimes: false)
+        let landscape = fullscreen
+        return VStack(spacing: 4) {
+            if landscape {
+                timelineSlider(mono: false, showTimes: true, onVideo: true)
+            } else {
+                timelineSlider(mono: false, showTimes: false, onVideo: true)
+            }
             if !locked {
-                HStack(spacing: 0) {
+                HStack(spacing: 4) {
                     playButton(filled: false)
-                    Text("\(formatClock(current)) / \(formatClock(duration))")
-                        .font(.system(size: 12 * scale, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white)
-                    Spacer(minLength: 8)
-                    speedMenu(light: true)
-                    if sourcePath != nil || !captionTracks.isEmpty || !danmakuTracks.isEmpty {
-                        Button {
-                            guard !danmakuTracks.isEmpty else { return }
-                            danmakuOn.toggle()
-                        } label: {
-                            DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
-                                .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
-                                .frame(width: 40, height: 40)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(danmakuTracks.isEmpty)
-                        .accessibilityLabel(danmakuOn ? (en ? "Hide danmaku" : "关闭弹幕") : (en ? "Show danmaku" : "开启弹幕"))
-                        .accessibilityAddTraits(danmakuOn && !danmakuTracks.isEmpty ? .isSelected : [])
-                        if sourcePath != nil {
-                            Button {
-                                showControls = true
-                                danmakuSearchOpen = true
-                            } label: {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
-                                    .frame(width: 40, height: 40)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
-                        }
-                        cueMenu(lyrics: false, light: true)
+                    danmakuToggle
+                    if landscape, sourcePath != nil {
+                        danmakuSearchButton
                     }
-                    XIconButton(
-                        systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏"),
-                        size: 40,
-                        tint: .white
-                    ) {
-                        toggleFullscreen()
+                    Spacer(minLength: 8)
+                    if landscape {
+                        if !captionTracks.isEmpty {
+                            dockTextButton(en ? "Captions" : "字幕", on: cueOpen || trackId != "off") {
+                                cueOpen.toggle()
+                                speedOpen = false
+                                settingsOpen = false
+                                showControls = true
+                            }
+                        }
+                        dockTextButton(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed), on: speedOpen) {
+                            speedOpen.toggle()
+                            cueOpen = false
+                            settingsOpen = false
+                            showControls = true
+                        }
+                    } else {
+                        Text("\(formatClock(current)) / \(formatClock(duration))")
+                            .font(.system(size: 12 * scale, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.white)
+                        XIconButton(
+                            systemName: "arrow.up.left.and.arrow.down.right",
+                            label: en ? "Full screen" : "全屏",
+                            size: 40,
+                            tint: .white
+                        ) {
+                            toggleFullscreen()
+                        }
                     }
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 2)
-        .padding(.bottom, max(6, safeBottom))
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, max(8, safeBottom))
         .background(
             LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.78)], startPoint: .top, endPoint: .bottom)
         )
     }
 
-    private func speedMenu(light: Bool = false) -> some View {
-        Menu {
-            ForEach(rates, id: \.self) { rate in
-                Button(rate == 1 ? (en ? "Normal" : "正常") : String(format: "%gx", rate)) {
-                    applySpeed(rate)
-                }
-            }
+    private var danmakuToggle: some View {
+        Button {
+            guard !danmakuTracks.isEmpty else { return }
+            danmakuOn.toggle()
         } label: {
-            Text(speed == 1 ? (en ? "Speed" : "倍速") : String(format: "%gx", speed))
+            DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
+                .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(danmakuTracks.isEmpty)
+        .accessibilityLabel(danmakuOn ? (en ? "Hide danmaku" : "关闭弹幕") : (en ? "Show danmaku" : "开启弹幕"))
+        .accessibilityAddTraits(danmakuOn && !danmakuTracks.isEmpty ? .isSelected : [])
+    }
+
+    private var danmakuSearchButton: some View {
+        Button {
+            showControls = true
+            danmakuSearchOpen = true
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
+    }
+
+    private func dockTextButton(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13 * scale, weight: .semibold))
+                .foregroundStyle(on ? c.blue : Color.white)
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    private func speedMenu(light: Bool = false) -> some View {
+        Button {
+            speedOpen.toggle()
+            settingsOpen = false
+            cueOpen = false
+            showControls = true
+        } label: {
+            Text(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed))
                 .font(.system(size: 13 * scale, weight: .semibold))
                 .foregroundStyle(light ? Color.white : c.blue)
                 .frame(minWidth: 40, minHeight: 40)
         }
+        .buttonStyle(.plain)
         .accessibilityLabel(en ? "Speed" : "倍速")
+        .overlay(alignment: .bottom) {
+            if speedOpen {
+                speedPanel.fixedSize().offset(y: -8)
+            }
+        }
+        .zIndex(speedOpen ? 2 : 0)
+    }
+
+    private var speedPanel: some View {
+        VStack(spacing: 0) {
+            ForEach(rates.reversed(), id: \.self) { rate in
+                Button {
+                    applySpeed(rate)
+                    speedOpen = false
+                } label: {
+                    Text(speedLabel(rate))
+                        .font(.system(size: 15 * scale, weight: speed == rate ? .semibold : .regular))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .foregroundStyle(speed == rate ? c.blue : Color.white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 8)
+        .frame(width: 128)
+        .contentShape(Rectangle())
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var captionsPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(en ? "Captions" : "字幕")
+                .font(.system(size: 13 * scale))
+                .foregroundStyle(Color.white.opacity(0.55))
+            VStack(spacing: 0) {
+                captionRow(en ? "Off" : "关闭", selected: trackId == "off") { trackId = "off" }
+                ForEach(captionTracks) { track in
+                    captionRow(track.label, selected: trackId == track.id) { trackId = track.id }
+                }
+            }
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            overlayToggleRow(icon: nil, title: en ? "Large captions" : "字幕大字号", on: captionLarge) {
+                captionLarge.toggle()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func captionRow(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 15 * scale, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? c.blue : Color.white)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .frame(height: 48)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingsPanel(width: CGFloat, landscape: Bool, safeBottom: CGFloat = 0) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if settingsMore {
+                Button { settingsMore = false } label: {
+                    overlayRow(icon: "chevron.left", title: en ? "Back" : "返回") {
+                        EmptyView()
+                    }
+                }
+                .buttonStyle(.plain)
+                settingsSection(en ? "Playback" : "播放方式") {
+                    HStack(spacing: 16) {
+                        textChoice(en ? "Play next" : "自动切集", on: playbackMode == "continue") { playbackMode = "continue" }
+                        textChoice(en ? "Pause when finished" : "播完暂停", on: playbackMode == "pause") { playbackMode = "pause" }
+                    }
+                }
+                settingsSection(en ? "Aspect ratio" : "视频比例") {
+                    HStack(spacing: 16) {
+                        textChoice(en ? "Auto" : "自动", on: ratio == "auto") { ratio = "auto" }
+                        textChoice("4:3", on: ratio == "4:3") { ratio = "4:3" }
+                        textChoice("16:9", on: ratio == "16:9") { ratio = "16:9" }
+                    }
+                }
+                settingsSection(en ? "Other" : "其他设置") {
+                    VStack(alignment: .leading, spacing: 0) {
+                        overlayCheckRow(en ? "Crop black bars" : "隐藏黑边", hideBars) { hideBars.toggle() }
+                        overlayCheckRow(en ? "Lights off" : "关灯模式", lightsOff) { lightsOff.toggle() }
+                        overlayToggleRow(icon: "play.square", title: en ? "Autoplay" : "自动开播", on: autoplay) { autoplay.toggle() }
+                    }
+                }
+            } else {
+                if !landscape {
+                    overlayRow(icon: "gauge.with.dots.needle.67percent", title: en ? "Speed" : "倍速") {
+                        HStack(spacing: 16) {
+                            ForEach(rates.filter { $0 >= 1 }, id: \.self) { rate in
+                                textChoice(speedLabel(rate), on: speed == rate) { applySpeed(rate) }
+                            }
+                        }
+                    }
+                }
+                overlayToggleRow(
+                    icon: "forward.end",
+                    title: en ? "Play next" : "自动连播",
+                    on: playbackMode == "continue"
+                ) {
+                    playbackMode = playbackMode == "continue" ? "pause" : "continue"
+                }
+                overlayRow(icon: "repeat", title: en ? "Loop" : "循环播放") {
+                    HStack(spacing: 16) {
+                        textChoice(en ? "This video" : "单集循环", on: loop) { loop = true }
+                        textChoice(en ? "Off" : "不循环", on: !loop) { loop = false }
+                    }
+                }
+                if !captionTracks.isEmpty && !landscape {
+                    overlayToggleRow(icon: "captions.bubble", title: en ? "Captions" : "字幕", on: trackId != "off") {
+                        trackId = trackId == "off" ? (captionTracks.first?.id ?? "off") : "off"
+                    }
+                }
+                if sourcePath != nil {
+                    overlayChevronRow(icon: "text.bubble", title: en ? "Danmaku settings" : "弹幕设置") {
+                        settingsOpen = false
+                        danmakuSearchOpen = true
+                    }
+                }
+                overlayToggleRow(icon: "arrow.left.and.right", title: en ? "Mirror" : "镜像翻转", on: mirror) {
+                    mirror.toggle()
+                }
+                overlayChevronRow(icon: "slider.horizontal.3", title: en ? "More playback settings" : "更多播放设置") {
+                    settingsMore = true
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, landscape ? 10 : 8)
+        .padding(.bottom, landscape ? 10 : max(10, safeBottom + 4))
+        .frame(width: landscape ? width : nil, alignment: .leading)
+        .frame(maxWidth: landscape ? width : .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(
+            Color.black.opacity(0.82),
+            in: UnevenRoundedRectangle(
+                topLeadingRadius: landscape ? 12 : 16,
+                bottomLeadingRadius: landscape ? 12 : 0,
+                bottomTrailingRadius: landscape ? 12 : 0,
+                topTrailingRadius: landscape ? 12 : 16,
+                style: .continuous
+            )
+        )
+    }
+
+    private func overlayRow<Trailing: View>(icon: String?, title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 10) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .frame(width: 22)
+            }
+            Text(title)
+                .font(.system(size: 15 * scale))
+                .foregroundStyle(Color.white)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .frame(minHeight: 50)
+        .contentShape(Rectangle())
+    }
+
+    private func overlayToggleRow(icon: String?, title: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            overlayRow(icon: icon, title: title) {
+                Capsule()
+                    .fill(on ? c.blue : Color.white.opacity(0.28))
+                    .frame(width: 40, height: 24)
+                    .overlay(alignment: on ? .trailing : .leading) {
+                        Circle().fill(Color.white).frame(width: 20, height: 20).padding(2)
+                    }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func overlayChevronRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            overlayRow(icon: icon, title: title) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.45))
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func overlayCheckRow(_ label: String, _ on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            overlayRow(icon: on ? "checkmark.square.fill" : "square", title: label) {
+                EmptyView()
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func textChoice(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 14 * scale, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? c.blue : Color.white.opacity(0.78))
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.white.opacity(0.55))
+            content()
+        }
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder
@@ -623,6 +1009,10 @@ struct MediaPlayerView: View {
         let tap = TapGesture().onEnded {
             if locked {
                 showUnlock.toggle()
+                return
+            }
+            if overlayOpen {
+                closeOverlays()
                 return
             }
             togglePlay()
@@ -804,6 +1194,10 @@ struct MediaPlayerView: View {
         let next = AVPlayer(playerItem: item)
         next.actionAtItemEnd = .pause
         next.volume = volume
+        if autoplay {
+            next.play()
+            playing = true
+        }
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = next.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
             let now = numericSeconds(time) ?? time.seconds
@@ -816,6 +1210,13 @@ struct MediaPlayerView: View {
             object: item,
             queue: .main
         ) { _ in
+            if UserDefaults.standard.bool(forKey: "xgrass.player.loop") {
+                next.seek(to: .zero)
+                next.play()
+                playing = true
+                ended = false
+                return
+            }
             playing = false
             ended = true
         }
@@ -889,6 +1290,12 @@ struct MediaPlayerView: View {
             return en ? "Could not play this HLS stream" : "无法播放此 HLS 流"
         }
         return raw
+    }
+
+    private func speedLabel(_ rate: Float) -> String {
+        rate.truncatingRemainder(dividingBy: 1) == 0
+            ? String(format: "%.1fx", rate)
+            : String(format: "%gx", rate)
     }
 
     private func formatClock(_ seconds: Double) -> String {

@@ -1,6 +1,7 @@
 package com.xgrass.chat.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Color as AndroidColor
 import android.provider.Settings
@@ -17,9 +18,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,15 +33,27 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.CheckBox
+import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ClosedCaption
 import androidx.compose.material.icons.outlined.Fullscreen
-import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.MusicNote
-import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -45,6 +61,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,8 +80,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
@@ -71,9 +91,12 @@ import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -85,6 +108,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.data.HlsPlaylist
@@ -131,6 +155,29 @@ internal fun MediaPreview(
     var speed by remember(prepared) { mutableFloatStateOf(1f) }
     var volume by remember(prepared) { mutableFloatStateOf(1f) }
     var speedMenu by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var settingsMore by remember { mutableStateOf(false) }
+    val playerPrefs = remember { context.getSharedPreferences("xgrass.player", Context.MODE_PRIVATE) }
+    var mirror by remember { mutableStateOf(playerPrefs.getBoolean("mirror", false)) }
+    var loop by remember { mutableStateOf(playerPrefs.getBoolean("loop", false)) }
+    var autoplay by remember { mutableStateOf(playerPrefs.getBoolean("autoplay", false)) }
+    var playbackMode by remember { mutableStateOf(playerPrefs.getString("playbackMode", "pause") ?: "pause") }
+    var ratio by remember { mutableStateOf(playerPrefs.getString("ratio", "auto") ?: "auto") }
+    var hideBars by remember { mutableStateOf(playerPrefs.getBoolean("hideBars", false)) }
+    var lightsOff by remember { mutableStateOf(playerPrefs.getBoolean("lightsOff", false)) }
+    var captionLarge by remember { mutableStateOf(playerPrefs.getBoolean("captionLarge", false)) }
+    fun persistChrome() {
+        playerPrefs.edit()
+            .putBoolean("mirror", mirror)
+            .putBoolean("loop", loop)
+            .putBoolean("autoplay", autoplay)
+            .putString("playbackMode", playbackMode)
+            .putString("ratio", ratio)
+            .putBoolean("hideBars", hideBars)
+            .putBoolean("lightsOff", lightsOff)
+            .putBoolean("captionLarge", captionLarge)
+            .apply()
+    }
     var cueMenu by remember { mutableStateOf(false) }
     var coverExpanded by remember(prepared) { mutableStateOf(true) }
     var hud by remember { mutableStateOf<String?>(null) }
@@ -178,8 +225,9 @@ internal fun MediaPreview(
             }
             player.setMediaSource(mediaSource)
             player.prepare()
-            player.playWhenReady = false
+            player.playWhenReady = autoplay
             player.volume = volume
+            player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         }.onFailure { errorText = it.message ?: "无法准备播放器" }
     }
     DisposableEffect(player) {
@@ -227,8 +275,16 @@ internal fun MediaPreview(
             }
         },
     )
-    LaunchedEffect(showControls, playing, locked, isVideo, cueMenu, speedMenu, danmakuSearch.open) {
-        if (!isVideo || !showControls || !playing || locked || cueMenu || speedMenu || danmakuSearch.open) return@LaunchedEffect
+    LaunchedEffect(loop) {
+        player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+    LaunchedEffect(mirror, loop, autoplay, playbackMode, ratio, hideBars, lightsOff, captionLarge) {
+        persistChrome()
+    }
+    LaunchedEffect(showControls, playing, locked, isVideo, cueMenu, speedMenu, settingsOpen, danmakuSearch.open) {
+        if (!isVideo || !showControls || !playing || locked || cueMenu || speedMenu || settingsOpen || danmakuSearch.open) {
+            return@LaunchedEffect
+        }
         delay(3_000)
         showControls = false
     }
@@ -336,7 +392,7 @@ internal fun MediaPreview(
     )
     val chromeVisible = !isVideo || (!locked && (showControls || !playing))
 
-    Box(Modifier.fillMaxSize().background(c.bg)) {
+    Box(Modifier.fillMaxSize().background(if (isVideo && lightsOff) Color.Black else c.bg)) {
         if (isVideo) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -348,7 +404,15 @@ internal fun MediaPreview(
                         this.player = player
                     }
                 },
-                update = { it.player = player },
+                update = { view ->
+                    view.player = player
+                    view.resizeMode = when {
+                        hideBars -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        ratio != "auto" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    }
+                    view.scaleX = if (mirror) -1f else 1f
+                },
             )
             DanmakuOverlay(
                 items = danmakuItems,
@@ -362,7 +426,7 @@ internal fun MediaPreview(
                     lyrics.current,
                     color = c.text,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 15.sp,
+                    fontSize = if (captionLarge) 20.sp else 15.sp,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -380,7 +444,16 @@ internal fun MediaPreview(
                     .pointerInput(locked, speed, fullscreen) {
                         detectTapGestures(
                             onTap = {
-                                if (locked) showUnlock = !showUnlock else togglePlay()
+                                when {
+                                    locked -> showUnlock = !showUnlock
+                                    speedMenu || settingsOpen || cueMenu -> {
+                                        speedMenu = false
+                                        settingsOpen = false
+                                        settingsMore = false
+                                        cueMenu = false
+                                    }
+                                    else -> togglePlay()
+                                }
                             },
                             onDoubleTap = { if (!locked) toggleFullscreen() },
                             onPress = {
@@ -551,12 +624,20 @@ internal fun MediaPreview(
             )
         }
 
-        if (isVideo && chromeVisible) {
+        val overlayOpen = speedMenu || settingsOpen || cueMenu
+        if (isVideo && chromeVisible && !(overlayOpen && fullscreen)) {
             MediaTopBar(
                 title = prepared.displayName,
                 en = en,
                 onBack = { if (fullscreen) setFullscreen(false) else onBack() },
                 onShare = onShare,
+                onMore = {
+                    settingsOpen = !settingsOpen
+                    settingsMore = false
+                    speedMenu = false
+                    cueMenu = false
+                    showControls = true
+                },
                 modifier = Modifier.align(Alignment.TopStart),
             )
             VideoDock(
@@ -564,21 +645,28 @@ internal fun MediaPreview(
                     duration = duration,
                     playing = playing,
                     ended = ended,
-                    fullscreen = fullscreen,
+                    landscape = fullscreen,
                     speed = speed,
                     speedMenu = speedMenu,
                     setSpeedMenu = {
                         speedMenu = it
+                        if (it) {
+                            settingsOpen = false
+                            cueMenu = false
+                        }
                         showControls = true
                     },
                     cueMenu = cueMenu,
                     setCueMenu = {
                         cueMenu = it
+                        if (it) {
+                            speedMenu = false
+                            settingsOpen = false
+                        }
                         showControls = true
                     },
                     tracks = captionTracks,
                     trackId = trackId,
-                    onTrack = { trackId = it },
                     danmakuOn = danmakuOn,
                     hasDanmaku = danmakuTracks.isNotEmpty(),
                     onDanmaku = { danmakuOn = it },
@@ -592,16 +680,16 @@ internal fun MediaPreview(
                     en = en,
                     onSeek = { seekToMs(it) },
                     onTogglePlay = { togglePlay() },
-                    onSeekBy = { seekBy(it) },
-                    onSpeed = { applySpeed(it) },
                     onFullscreen = { toggleFullscreen() },
                     errorText = errorText,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
         }
 
-        if (isVideo && (chromeVisible || (locked && showUnlock))) {
-            IconButton(
+        if (isVideo && fullscreen && !(overlayOpen && fullscreen) && (chromeVisible || (locked && showUnlock))) {
+            PlayerLockButton(
+                locked = locked,
+                en = en,
                 onClick = {
                     if (locked) {
                         locked = false
@@ -611,21 +699,76 @@ internal fun MediaPreview(
                         locked = true
                         showUnlock = false
                         showControls = false
+                        speedMenu = false
+                        settingsOpen = false
+                        settingsMore = false
+                        cueMenu = false
                     }
                 },
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
+                    .align(Alignment.CenterStart)
                     .safeDrawingPadding()
-                    .padding(end = 12.dp)
-                    .size(44.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), CircleShape),
-            ) {
-                Icon(
-                    if (locked) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
-                    if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
-                    tint = Color.White,
+                    .padding(start = 12.dp),
+            )
+            if (locked && showUnlock) {
+                PlayerLockButton(
+                    locked = true,
+                    en = en,
+                    onClick = {
+                        locked = false
+                        showUnlock = false
+                        showControls = true
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .safeDrawingPadding()
+                        .padding(end = 12.dp),
                 )
             }
+        }
+
+        if (isVideo) {
+            PlayerOverlays(
+                landscape = fullscreen,
+                speed = speed,
+                speedOpen = speedMenu,
+                onSpeed = { applySpeed(it) },
+                cueOpen = cueMenu,
+                tracks = captionTracks,
+                trackId = trackId,
+                onTrack = { trackId = it },
+                settingsOpen = settingsOpen,
+                settingsMore = settingsMore,
+                setSettingsMore = { settingsMore = it },
+                mirror = mirror,
+                loop = loop,
+                playbackMode = playbackMode,
+                ratio = ratio,
+                hideBars = hideBars,
+                lightsOff = lightsOff,
+                autoplay = autoplay,
+                onMirror = { mirror = it },
+                onLoop = { loop = it },
+                onAutoplay = { autoplay = it },
+                onPlaybackMode = { playbackMode = it },
+                onRatio = { ratio = it },
+                onHideBars = { hideBars = it },
+                onLightsOff = { lightsOff = it },
+                captionLarge = captionLarge,
+                onCaptionLarge = { captionLarge = it },
+                canSearchDanmaku = cuePath != null,
+                onDanmakuSettings = {
+                    settingsOpen = false
+                    danmakuSearch.openSearch()
+                },
+                en = en,
+                onDismiss = {
+                    speedMenu = false
+                    settingsOpen = false
+                    settingsMore = false
+                    cueMenu = false
+                },
+            )
         }
         DanmakuSearchDialog(state = danmakuSearch, en = en)
     }
@@ -649,27 +792,32 @@ private fun MediaTopBar(
     en: Boolean,
     onBack: () -> Unit,
     onShare: () -> Unit,
+    onMore: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalXColors.current
+    val tint = if (onMore != null) Color.White else c.text
     Row(
         modifier
             .fillMaxWidth()
             .safeDrawingPadding()
             .background(
                 androidx.compose.ui.graphics.Brush.verticalGradient(
-                    listOf(c.bg.copy(alpha = 0.72f), androidx.compose.ui.graphics.Color.Transparent),
+                    listOf(
+                        if (onMore != null) Color.Black.copy(alpha = 0.55f) else c.bg.copy(alpha = 0.72f),
+                        androidx.compose.ui.graphics.Color.Transparent,
+                    ),
                 ),
             )
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Outlined.ChevronLeft, if (en) "Back" else "返回", tint = c.text)
+            Icon(Icons.Outlined.ChevronLeft, if (en) "Back" else "返回", tint = tint)
         }
         Text(
             title.orEmpty(),
-            color = c.text,
+            color = tint,
             fontWeight = FontWeight.SemiBold,
             fontSize = 14.sp,
             maxLines = 1,
@@ -677,7 +825,12 @@ private fun MediaTopBar(
             modifier = Modifier.weight(1f),
         )
         IconButton(onClick = onShare, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = c.text)
+            Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = tint)
+        }
+        if (onMore != null) {
+            IconButton(onClick = onMore, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Outlined.MoreVert, if (en) "More" else "更多", tint = tint)
+            }
         }
     }
 }
@@ -853,7 +1006,7 @@ private fun VideoDock(
     duration: Long,
     playing: Boolean,
     ended: Boolean,
-    fullscreen: Boolean,
+    landscape: Boolean,
     speed: Float,
     speedMenu: Boolean,
     setSpeedMenu: (Boolean) -> Unit,
@@ -861,7 +1014,6 @@ private fun VideoDock(
     setCueMenu: (Boolean) -> Unit,
     tracks: List<CueTrack>,
     trackId: String,
-    onTrack: (String) -> Unit,
     danmakuOn: Boolean,
     hasDanmaku: Boolean,
     onDanmaku: (Boolean) -> Unit,
@@ -872,8 +1024,6 @@ private fun VideoDock(
     en: Boolean,
     onSeek: (Long) -> Unit,
     onTogglePlay: () -> Unit,
-    onSeekBy: (Long) -> Unit,
-    onSpeed: (Float) -> Unit,
     onFullscreen: () -> Unit,
     errorText: String?,
     modifier: Modifier = Modifier,
@@ -888,14 +1038,14 @@ private fun VideoDock(
                     listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
                 ),
             )
-            .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
     ) {
-        PlayerTimeline(position, duration, sliderColors, onSeek, muted = false, showTimes = false)
+        PlayerTimeline(position, duration, sliderColors, onSeek, muted = false, showTimes = landscape, onVideo = true)
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = onTogglePlay, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onTogglePlay, modifier = Modifier.size(48.dp)) {
                 Icon(
                     if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
                     if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
@@ -903,55 +1053,81 @@ private fun VideoDock(
                     modifier = Modifier.size(18.dp),
                 )
             }
-            Text(
-                "${formatPlayerTime(position)} / ${formatPlayerTime(duration)}",
-                color = onVideo,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            )
-            Spacer(Modifier.weight(1f))
-            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed, overlay = true)
-            if (canSearch || tracks.isNotEmpty() || hasDanmaku) {
+            IconButton(
+                onClick = { onDanmaku(!danmakuOn) },
+                enabled = hasDanmaku,
+                modifier = Modifier.size(48.dp).semantics {
+                    contentDescription = if (danmakuOn) {
+                        if (en) "Hide danmaku" else "关闭弹幕"
+                    } else {
+                        if (en) "Show danmaku" else "开启弹幕"
+                    }
+                    toggleableState = if (hasDanmaku && danmakuOn) ToggleableState.On else ToggleableState.Off
+                },
+            ) {
+                DanmakuToggleIcon(
+                    on = hasDanmaku && danmakuOn,
+                    tint = if (hasDanmaku && danmakuOn) c.blue else onVideo.copy(alpha = if (hasDanmaku) 1f else 0.45f),
+                )
+            }
+            if (landscape && canSearch) {
                 IconButton(
-                    onClick = { onDanmaku(!danmakuOn) },
-                    enabled = hasDanmaku,
-                    modifier = Modifier.size(40.dp).semantics {
-                        contentDescription = if (danmakuOn) {
-                            if (en) "Hide danmaku" else "关闭弹幕"
-                        } else {
-                            if (en) "Show danmaku" else "开启弹幕"
-                        }
-                        toggleableState = if (hasDanmaku && danmakuOn) ToggleableState.On else ToggleableState.Off
+                    onClick = onSearch,
+                    modifier = Modifier.size(48.dp).semantics {
+                        contentDescription = if (en) "Search danmaku" else "搜索弹幕"
                     },
                 ) {
-                    DanmakuToggleIcon(
-                        on = hasDanmaku && danmakuOn,
-                        tint = if (hasDanmaku && danmakuOn) c.blue else onVideo.copy(alpha = if (hasDanmaku) 1f else 0.45f),
+                    Icon(
+                        Icons.Outlined.Search,
+                        contentDescription = null,
+                        tint = if (searchOpen) c.blue else onVideo,
                     )
                 }
-                if (canSearch) {
-                    IconButton(
-                        onClick = onSearch,
-                        modifier = Modifier.size(40.dp).semantics {
-                            contentDescription = if (en) "Search danmaku" else "搜索弹幕"
+            }
+            Spacer(Modifier.weight(1f))
+            if (landscape) {
+                if (tracks.isNotEmpty()) {
+                    TextButton(
+                        onClick = { setCueMenu(!cueMenu) },
+                        modifier = Modifier.height(48.dp).semantics {
+                            contentDescription = if (en) "Captions" else "字幕"
                         },
                     ) {
-                        Icon(
-                            Icons.Outlined.Search,
-                            contentDescription = null,
-                            tint = if (searchOpen) c.blue else onVideo,
+                        Text(
+                            if (en) "Captions" else "字幕",
+                            color = if (cueMenu || trackId != "off") c.blue else onVideo,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
                         )
                     }
                 }
-                CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en, overlay = true)
-            }
-            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-            IconButton(onClick = onFullscreen, modifier = Modifier.size(40.dp)) {
-                Icon(
-                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                    label,
-                    tint = onVideo,
+                TextButton(
+                    onClick = { setSpeedMenu(!speedMenu) },
+                    modifier = Modifier.height(48.dp).semantics {
+                        contentDescription = if (en) "Speed" else "倍速"
+                    },
+                ) {
+                    Text(
+                        if (speed == 1f) (if (en) "Speed" else "倍速") else speedLabel(speed),
+                        color = if (speedMenu) c.blue else onVideo,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                    )
+                }
+            } else {
+                Text(
+                    "${formatPlayerTime(position)} / ${formatPlayerTime(duration)}",
+                    color = onVideo,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
                 )
+                IconButton(onClick = onFullscreen, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        Icons.Outlined.Fullscreen,
+                        if (en) "Full screen" else "全屏",
+                        tint = onVideo,
+                    )
+                }
             }
         }
         if (errorText != null) {
@@ -984,27 +1160,462 @@ private fun SpeedMenu(
     setOpen: (Boolean) -> Unit,
     en: Boolean,
     onSpeed: (Float) -> Unit,
-    overlay: Boolean = false,
 ) {
     val c = LocalXColors.current
     Box {
-        TextButton(onClick = { setOpen(true) }, modifier = Modifier.height(40.dp)) {
+        TextButton(onClick = { setOpen(!open) }, modifier = Modifier.height(40.dp)) {
             Text(
-                if (speed == 1f) (if (en) "Speed" else "倍速") else "${speed}x",
-                color = if (overlay) Color.White else c.blue,
+                if (speed == 1f) (if (en) "Speed" else "倍速") else speedLabel(speed),
+                color = c.blue,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.sp,
             )
         }
-        DropdownMenu(expanded = open, onDismissRequest = { setOpen(false) }) {
-            PLAYBACK_RATES.forEach { rate ->
-                DropdownMenuItem(
-                    text = { Text(if (rate == 1f) (if (en) "Normal" else "正常") else "${rate}x") },
-                    onClick = { onSpeed(rate) },
+        if (open) {
+            val density = LocalDensity.current
+            Popup(
+                alignment = Alignment.BottomCenter,
+                offset = IntOffset(0, with(density) { (-48).dp.roundToPx() }),
+                onDismissRequest = { setOpen(false) },
+                properties = PopupProperties(focusable = true),
+            ) {
+                PlayerSpeedColumn(speed, en, onSpeed)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerLockButton(
+    locked: Boolean,
+    en: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = modifier
+            .size(48.dp)
+            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+    ) {
+        Icon(
+            if (locked) Icons.Outlined.LockOpen else Icons.Outlined.Lock,
+            if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
+            tint = Color.White,
+        )
+    }
+}
+
+@Composable
+private fun PlayerOverlays(
+    landscape: Boolean,
+    speed: Float,
+    speedOpen: Boolean,
+    onSpeed: (Float) -> Unit,
+    cueOpen: Boolean,
+    tracks: List<CueTrack>,
+    trackId: String,
+    onTrack: (String) -> Unit,
+    settingsOpen: Boolean,
+    settingsMore: Boolean,
+    setSettingsMore: (Boolean) -> Unit,
+    mirror: Boolean,
+    loop: Boolean,
+    playbackMode: String,
+    ratio: String,
+    hideBars: Boolean,
+    lightsOff: Boolean,
+    autoplay: Boolean,
+    onMirror: (Boolean) -> Unit,
+    onLoop: (Boolean) -> Unit,
+    onAutoplay: (Boolean) -> Unit,
+    onPlaybackMode: (String) -> Unit,
+    onRatio: (String) -> Unit,
+    onHideBars: (Boolean) -> Unit,
+    onLightsOff: (Boolean) -> Unit,
+    captionLarge: Boolean,
+    onCaptionLarge: (Boolean) -> Unit,
+    canSearchDanmaku: Boolean,
+    onDanmakuSettings: () -> Unit,
+    en: Boolean,
+    onDismiss: () -> Unit,
+) {
+    val open = speedOpen || cueOpen || settingsOpen
+    if (!open) return
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val panelWidth = (maxWidth * 0.44f).coerceIn(280.dp, 360.dp)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.18f))
+                .clickable(onClick = onDismiss),
+        )
+        if (speedOpen && landscape) {
+            PlayerSpeedColumn(
+                speed = speed,
+                en = en,
+                onSpeed = onSpeed,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 10.dp)
+                    .clickable {},
+            )
+        }
+        if (cueOpen && landscape) {
+            PlayerCaptionsPanel(
+                tracks = tracks,
+                trackId = trackId,
+                onTrack = onTrack,
+                captionLarge = captionLarge,
+                onCaptionLarge = onCaptionLarge,
+                en = en,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 10.dp)
+                    .width(panelWidth)
+                    .clickable {},
+            )
+        }
+        if (settingsOpen) {
+            PlayerSettingsPanel(
+                landscape = landscape,
+                more = settingsMore,
+                setMore = setSettingsMore,
+                speed = speed,
+                onSpeed = onSpeed,
+                tracks = tracks,
+                trackId = trackId,
+                onTrack = onTrack,
+                mirror = mirror,
+                loop = loop,
+                playbackMode = playbackMode,
+                ratio = ratio,
+                hideBars = hideBars,
+                lightsOff = lightsOff,
+                autoplay = autoplay,
+                onMirror = onMirror,
+                onLoop = onLoop,
+                onAutoplay = onAutoplay,
+                onPlaybackMode = onPlaybackMode,
+                onRatio = onRatio,
+                onHideBars = onHideBars,
+                onLightsOff = onLightsOff,
+                canSearchDanmaku = canSearchDanmaku,
+                onDanmakuSettings = onDanmakuSettings,
+                en = en,
+                modifier = if (landscape) {
+                    Modifier.align(Alignment.CenterEnd).padding(end = 10.dp).width(panelWidth)
+                } else {
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerSpeedColumn(
+    speed: Float,
+    en: Boolean,
+    onSpeed: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalXColors.current
+    Column(
+        modifier
+            .width(128.dp)
+            .background(Color.Black.copy(alpha = 0.82f), RoundedCornerShape(12.dp))
+            .padding(vertical = 8.dp),
+    ) {
+        PLAYBACK_RATES.reversed().forEach { rate ->
+            TextButton(
+                onClick = { onSpeed(rate) },
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) {
+                Text(
+                    speedLabel(rate),
+                    color = if (speed == rate) c.blue else Color.White,
+                    fontWeight = if (speed == rate) FontWeight.SemiBold else FontWeight.Normal,
+                    fontSize = 15.sp,
                 )
             }
         }
     }
+}
+
+@Composable
+private fun PlayerCaptionsPanel(
+    tracks: List<CueTrack>,
+    trackId: String,
+    onTrack: (String) -> Unit,
+    captionLarge: Boolean,
+    onCaptionLarge: (Boolean) -> Unit,
+    en: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalXColors.current
+    val switchColors = overlaySwitchColors(c.blue)
+    Column(
+        modifier
+            .background(Color.Black.copy(alpha = 0.82f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            if (en) "Captions" else "字幕",
+            color = Color.White.copy(alpha = 0.55f),
+            fontSize = 13.sp,
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(10.dp)),
+        ) {
+            CaptionRow(if (en) "Off" else "关闭", trackId == "off", c.blue) { onTrack("off") }
+            tracks.forEach { track ->
+                CaptionRow(track.label, trackId == track.id, c.blue) { onTrack(track.id) }
+            }
+        }
+        OverlayToggleRow(
+            icon = null,
+            title = if (en) "Large captions" else "字幕大字号",
+            on = captionLarge,
+            colors = switchColors,
+            onClick = { onCaptionLarge(!captionLarge) },
+        )
+    }
+}
+
+@Composable
+private fun CaptionRow(title: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+        Text(
+            title,
+            color = if (selected) accent else Color.White,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontSize = 15.sp,
+            modifier = Modifier.fillMaxWidth(),
+            textAlign = TextAlign.Start,
+        )
+    }
+}
+
+@Composable
+private fun PlayerSettingsPanel(
+    landscape: Boolean,
+    more: Boolean,
+    setMore: (Boolean) -> Unit,
+    speed: Float,
+    onSpeed: (Float) -> Unit,
+    tracks: List<CueTrack>,
+    trackId: String,
+    onTrack: (String) -> Unit,
+    mirror: Boolean,
+    loop: Boolean,
+    playbackMode: String,
+    ratio: String,
+    hideBars: Boolean,
+    lightsOff: Boolean,
+    autoplay: Boolean,
+    onMirror: (Boolean) -> Unit,
+    onLoop: (Boolean) -> Unit,
+    onAutoplay: (Boolean) -> Unit,
+    onPlaybackMode: (String) -> Unit,
+    onRatio: (String) -> Unit,
+    onHideBars: (Boolean) -> Unit,
+    onLightsOff: (Boolean) -> Unit,
+    canSearchDanmaku: Boolean,
+    onDanmakuSettings: () -> Unit,
+    en: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val c = LocalXColors.current
+    val switchColors = overlaySwitchColors(c.blue)
+    val shape = if (landscape) {
+        RoundedCornerShape(12.dp)
+    } else {
+        RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+    }
+    Column(
+        modifier
+            .background(Color.Black.copy(alpha = 0.82f), shape)
+            .padding(horizontal = 16.dp, vertical = if (landscape) 10.dp else 8.dp)
+            .clickable {},
+    ) {
+        if (more) {
+            OverlayRow(
+                icon = Icons.Outlined.ChevronLeft,
+                title = if (en) "Back" else "返回",
+                onClick = { setMore(false) },
+            )
+            OverlaySection(if (en) "Playback" else "播放方式") {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    TextChoice(if (en) "Play next" else "自动切集", playbackMode == "continue", c.blue) { onPlaybackMode("continue") }
+                    TextChoice(if (en) "Pause when finished" else "播完暂停", playbackMode == "pause", c.blue) { onPlaybackMode("pause") }
+                }
+            }
+            OverlaySection(if (en) "Aspect ratio" else "视频比例") {
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    TextChoice(if (en) "Auto" else "自动", ratio == "auto", c.blue) { onRatio("auto") }
+                    TextChoice("4:3", ratio == "4:3", c.blue) { onRatio("4:3") }
+                    TextChoice("16:9", ratio == "16:9", c.blue) { onRatio("16:9") }
+                }
+            }
+            OverlaySection(if (en) "Other" else "其他设置") {
+                OverlayCheckRow(if (en) "Crop black bars" else "隐藏黑边", hideBars, onHideBars)
+                OverlayCheckRow(if (en) "Lights off" else "关灯模式", lightsOff, onLightsOff)
+                OverlayToggleRow(
+                    icon = Icons.Outlined.SkipNext,
+                    title = if (en) "Autoplay" else "自动开播",
+                    on = autoplay,
+                    colors = switchColors,
+                    onClick = { onAutoplay(!autoplay) },
+                )
+            }
+        } else {
+            if (!landscape) {
+                OverlayRow(
+                    icon = Icons.Outlined.Speed,
+                    title = if (en) "Speed" else "倍速",
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            PLAYBACK_RATES.filter { it >= 1f }.forEach { rate ->
+                                TextChoice(speedLabel(rate), speed == rate, c.blue) { onSpeed(rate) }
+                            }
+                        }
+                    },
+                )
+            }
+            OverlayToggleRow(
+                icon = Icons.Outlined.SkipNext,
+                title = if (en) "Play next" else "自动连播",
+                on = playbackMode == "continue",
+                colors = switchColors,
+                onClick = { onPlaybackMode(if (playbackMode == "continue") "pause" else "continue") },
+            )
+            OverlayRow(
+                icon = Icons.Outlined.Repeat,
+                title = if (en) "Loop" else "循环播放",
+                trailing = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        TextChoice(if (en) "This video" else "单集循环", loop, c.blue) { onLoop(true) }
+                        TextChoice(if (en) "Off" else "不循环", !loop, c.blue) { onLoop(false) }
+                    }
+                },
+            )
+            if (!landscape && tracks.isNotEmpty()) {
+                OverlayToggleRow(
+                    icon = Icons.Outlined.ClosedCaption,
+                    title = if (en) "Captions" else "字幕",
+                    on = trackId != "off",
+                    colors = switchColors,
+                    onClick = { onTrack(if (trackId == "off") tracks.first().id else "off") },
+                )
+            }
+            if (canSearchDanmaku) {
+                OverlayChevronRow(
+                    icon = Icons.Outlined.ChatBubbleOutline,
+                    title = if (en) "Danmaku settings" else "弹幕设置",
+                    onClick = onDanmakuSettings,
+                )
+            }
+            OverlayToggleRow(
+                icon = Icons.Outlined.SwapHoriz,
+                title = if (en) "Mirror" else "镜像翻转",
+                on = mirror,
+                colors = switchColors,
+                onClick = { onMirror(!mirror) },
+            )
+            OverlayChevronRow(
+                icon = Icons.Outlined.Tune,
+                title = if (en) "More playback settings" else "更多播放设置",
+                onClick = { setMore(true) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun overlaySwitchColors(blue: Color) = SwitchDefaults.colors(
+    checkedTrackColor = blue,
+    checkedThumbColor = Color.White,
+    uncheckedTrackColor = Color.White.copy(alpha = 0.28f),
+    uncheckedThumbColor = Color.White,
+    uncheckedBorderColor = Color.Transparent,
+)
+
+@Composable
+private fun OverlaySection(title: String, content: @Composable () -> Unit) {
+    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        content()
+    }
+}
+
+@Composable
+private fun OverlayRow(
+    icon: ImageVector?,
+    title: String,
+    onClick: (() -> Unit)? = null,
+    trailing: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(22.dp))
+        }
+        Text(title, color = Color.White, fontSize = 15.sp, maxLines = 1)
+        Spacer(Modifier.weight(1f))
+        trailing()
+    }
+}
+
+@Composable
+private fun OverlayToggleRow(
+    icon: ImageVector?,
+    title: String,
+    on: Boolean,
+    colors: androidx.compose.material3.SwitchColors,
+    onClick: () -> Unit,
+) {
+    OverlayRow(icon = icon, title = title, onClick = onClick) {
+        Switch(checked = on, onCheckedChange = { onClick() }, colors = colors)
+    }
+}
+
+@Composable
+private fun OverlayChevronRow(icon: ImageVector, title: String, onClick: () -> Unit) {
+    OverlayRow(icon = icon, title = title, onClick = onClick) {
+        Icon(Icons.Outlined.ChevronRight, contentDescription = null, tint = Color.White.copy(alpha = 0.45f), modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
+private fun OverlayCheckRow(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
+    OverlayRow(
+        icon = if (on) Icons.Outlined.CheckBox else Icons.Outlined.CheckBoxOutlineBlank,
+        title = label,
+        onClick = { onChange(!on) },
+    )
+}
+
+@Composable
+private fun TextChoice(label: String, on: Boolean, accent: Color, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (on) accent else Color.White.copy(alpha = 0.78f),
+        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        fontSize = 14.sp,
+        maxLines = 1,
+        modifier = Modifier.clickable(onClick = onClick),
+    )
 }
 
 @Composable
@@ -1060,9 +1671,10 @@ private fun PlayerTimeline(
     onSeek: (Long) -> Unit,
     muted: Boolean,
     showTimes: Boolean = true,
+    onVideo: Boolean = false,
 ) {
     val c = LocalXColors.current
-    val color = if (muted) c.tertiary else c.text
+    val color = if (onVideo) Color.White else if (muted) c.tertiary else c.text
     val bar = Modifier.then(if (showTimes) Modifier.weight(1f).padding(horizontal = 8.dp) else Modifier.fillMaxWidth())
     if (!showTimes) {
         Slider(
@@ -1104,6 +1716,10 @@ private fun resolvedDurationMs(player: Player, position: Long): Long {
     val playerDuration = player.duration
     val fromPlayer = if (playerDuration != C.TIME_UNSET && playerDuration > 0) playerDuration else 0L
     return maxOf(fromPlayer, HlsPlaylist.lastDurationMs, position.coerceAtLeast(0))
+}
+
+private fun speedLabel(rate: Float): String {
+    return if (rate % 1f == 0f) "${rate.toInt()}.0x" else "${rate}x"
 }
 
 private fun formatPlayerTime(ms: Long): String {

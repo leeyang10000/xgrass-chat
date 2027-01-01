@@ -15,3 +15,10 @@ export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export function formatPlaybackRate(rate: number): string {
   return rate === 1 ? "1x" : `${rate}x`;
 }
+
+/** Menu labels match common player chrome: 2.0x / 1.0x / 0.75x. */
+export function formatSpeedLabel(rate: number): string {
+  if (!Number.isFinite(rate)) return "1.0x";
+  const body = Number.isInteger(rate) ? `${rate}.0` : String(rate);
+  return `${body}x`;
+}

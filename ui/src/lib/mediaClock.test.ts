@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatMediaClock, formatPlaybackRate } from "./mediaClock.ts";
+import { formatMediaClock, formatPlaybackRate, formatSpeedLabel } from "./mediaClock.ts";
 import { playlistDurationSeconds, resolveMediaDuration } from "./mediaDuration.ts";
 
 test("media clock pads minutes and drops hours under 60 minutes", () => {
@@ -14,6 +14,13 @@ test("media clock pads minutes and drops hours under 60 minutes", () => {
 test("playback rate label keeps a trailing x", () => {
   assert.equal(formatPlaybackRate(1), "1x");
   assert.equal(formatPlaybackRate(1.5), "1.5x");
+});
+
+test("speed menu labels keep one decimal on whole rates", () => {
+  assert.equal(formatSpeedLabel(2), "2.0x");
+  assert.equal(formatSpeedLabel(1), "1.0x");
+  assert.equal(formatSpeedLabel(1.25), "1.25x");
+  assert.equal(formatSpeedLabel(0.5), "0.5x");
 });
 
 test("playlist duration prefers the xgrass tag then EXTINF sum", () => {

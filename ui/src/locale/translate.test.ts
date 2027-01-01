@@ -42,6 +42,11 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "attachment.openTab"), "Open in new tab");
   assert.equal(translate("zh", "attachment.hlsStreaming"), "HLS 分片预览，不会下载完整文件");
   assert.equal(translate("zh", "player.speed"), "倍速");
+  assert.equal(translate("zh", "player.speedNormal"), "正常");
+  assert.equal(translate("zh", "player.mirror"), "镜像画面");
+  assert.equal(translate("en", "player.moreSettings"), "More playback settings");
+  assert.equal(translate("zh", "player.playbackPause"), "播完暂停");
+  assert.equal(translate("en", "player.nativePip"), "Picture in picture");
   assert.equal(translate("en", "player.expandCover"), "Enlarge cover");
   assert.equal(translate("zh", "player.collapseCover"), "收起封面");
   assert.equal(translate("zh", "player.lyrics"), "歌词");
