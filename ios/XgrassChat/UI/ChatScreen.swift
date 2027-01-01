@@ -93,7 +93,8 @@ struct ChatScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transaction { $0.animation = nil }
             .overlay(alignment: .top) {
-                ChatHeader(nodeName: session.label, source: session.source, streamStatus: chat.state.streamStatus,
+                ChatHeader(accountEmail: connections.account?.user.email,
+                           source: session.source, streamStatus: chat.state.streamStatus,
                            stats: chat.state.stats, onOpenDrawer: { setDrawer(true) })
                     .id(session.generation)
                     .padding(.top, topInset)
@@ -402,6 +403,31 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     }
 }
 
+struct ConnectionChromeIdentity: Equatable {
+    let primary: String
+    let secondary: String
+    let secondaryIsStatus: Bool
+}
+
+func connectionChromeIdentity(email: String?, deviceLabel: String, route: String, connected: Bool) -> ConnectionChromeIdentity {
+    let mail = email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let device = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !mail.isEmpty {
+        if !device.isEmpty {
+            return ConnectionChromeIdentity(
+                primary: mail,
+                secondary: connected ? device : route,
+                secondaryIsStatus: !connected
+            )
+        }
+        return ConnectionChromeIdentity(primary: mail, secondary: route, secondaryIsStatus: true)
+    }
+    if !device.isEmpty {
+        return ConnectionChromeIdentity(primary: device, secondary: route, secondaryIsStatus: true)
+    }
+    return ConnectionChromeIdentity(primary: route, secondary: "", secondaryIsStatus: true)
+}
+
 func connectionRouteLabel(streamStatus: String, source: String, locale: String) -> String {
     let en = locale == "en"
     switch streamStatus {
@@ -416,7 +442,7 @@ func connectionRouteLabel(streamStatus: String, source: String, locale: String) 
 }
 
 private struct ChatHeader: View {
-    let nodeName: String
+    var accountEmail: String? = nil
     let source: String
     let streamStatus: String
     let stats: SessionStats
@@ -430,10 +456,17 @@ private struct ChatHeader: View {
     @ScaledMetric(relativeTo: .caption) private var detailSize: CGFloat = 12
 
     private var en: Bool { locale == "en" }
-    private var title: String { nodeName.isEmpty ? "Xgrass" : nodeName }
     private var route: String { connectionRouteLabel(streamStatus: streamStatus, source: source, locale: locale) }
-    private var disconnected: Bool {
-        streamStatus != "open" && streamStatus != "connecting" && streamStatus != "reconnecting"
+    private var connected: Bool {
+        streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
+    }
+    private var identity: ConnectionChromeIdentity {
+        connectionChromeIdentity(
+            email: accountEmail,
+            deviceLabel: "",
+            route: route,
+            connected: connected
+        )
     }
 
     var body: some View {
@@ -451,25 +484,35 @@ private struct ChatHeader: View {
             .frame(width: sideWidth, alignment: .leading)
 
             VStack(spacing: 3) {
-                Text(title)
+                Text(identity.primary)
                     .font(.system(size: min(titleSize * scale, 28), weight: .medium))
                     .foregroundStyle(c.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(route)
-                    .font(.system(size: min(11 * scale, 16), weight: .medium))
-                    .foregroundStyle(disconnected ? c.caption : c.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(c.bgSoft, in: Capsule())
-                    .overlay(Capsule().stroke(c.border, lineWidth: 0.5))
-                    .fixedSize()
+                if !identity.secondary.isEmpty {
+                    Text(identity.secondary)
+                        .font(.system(size: min(11 * scale, 16), weight: identity.secondaryIsStatus ? .medium : .regular))
+                        .foregroundStyle(identity.secondaryIsStatus ? (connected ? c.secondary : c.caption) : c.tertiary)
+                        .lineLimit(1)
+                        .padding(.horizontal, identity.secondaryIsStatus ? 7 : 0)
+                        .padding(.vertical, identity.secondaryIsStatus ? 2 : 0)
+                        .background {
+                            if identity.secondaryIsStatus {
+                                Capsule().fill(c.bgSoft)
+                            }
+                        }
+                        .overlay {
+                            if identity.secondaryIsStatus {
+                                Capsule().stroke(c.border, lineWidth: 0.5)
+                            }
+                        }
+                        .fixedSize()
+                }
             }
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
-            .accessibilityValue(route)
+            .accessibilityLabel(identity.primary)
+            .accessibilityValue(identity.secondary)
             .accessibilityAddTraits(.isHeader)
 
             ZStack {
@@ -780,7 +823,7 @@ struct DrawerView: View {
                 Button(action: onOpenConnection) {
                     HStack(spacing: 8) {
                         drawerAvatar
-                        Text(connections.account?.user.email ?? session.label)
+                        Text(connections.account?.user.email ?? (en ? "Sign in" : "登录账号"))
                             .font(.system(size: 13 * scale, weight: .medium))
                             .foregroundStyle(c.text)
                             .lineLimit(1)
@@ -791,7 +834,7 @@ struct DrawerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(en ? "Account and node" : "账号与节点")
+                .accessibilityLabel(en ? "Account and device" : "账号与设备")
 
                 drawerIconButton("gearshape", en ? "Settings" : "设置", onOpenSettings)
             }

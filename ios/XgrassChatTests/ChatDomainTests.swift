@@ -465,6 +465,22 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertEqual(connectionRouteLabel(streamStatus: "forbidden", source: "relay", locale: "zh"), "已断开")
     }
 
+    func testConnectionChromeShowsAccountThenHarnessDevice() {
+        let signedIn = connectionChromeIdentity(
+            email: "you@example.com", deviceLabel: "macos", route: "局域网", connected: true)
+        XCTAssertEqual(signedIn.primary, "you@example.com")
+        XCTAssertEqual(signedIn.secondary, "macos")
+        XCTAssertFalse(signedIn.secondaryIsStatus)
+        let offline = connectionChromeIdentity(
+            email: "you@example.com", deviceLabel: "macos", route: "已断开", connected: false)
+        XCTAssertEqual(offline.secondary, "已断开")
+        XCTAssertTrue(offline.secondaryIsStatus)
+        let guest = connectionChromeIdentity(
+            email: nil, deviceLabel: "macos", route: "本机", connected: true)
+        XCTAssertEqual(guest.primary, "macos")
+        XCTAssertEqual(guest.secondary, "本机")
+    }
+
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: true).awaitingSessionData)
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: false).awaitingSessionData)

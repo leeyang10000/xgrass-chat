@@ -6,6 +6,7 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { AppOpenRecord } from "./types";
 import { invoke } from "@tauri-apps/api/core";
@@ -30,6 +31,7 @@ import {
 import {
   addGenerationListener,
   connectionAllowsChat,
+  connectionChromeIdentity,
   connectionIdentityEqual,
   connectionSourceCopy,
   type NodeConnection,
@@ -380,6 +382,10 @@ export default function App() {
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [desktopSession] = useState(() => new DesktopSessionController());
+  const sessionState = useSyncExternalStore(
+    desktopSession.subscribe,
+    desktopSession.getSnapshot,
+  );
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [lanReauth, setLanReauth] = useState<LanReauthRequest | null>(null);
   const [sseStatus, setSseStatus] = useState<
@@ -3033,14 +3039,21 @@ export default function App() {
       : sourceCopy.zh
     : null;
   const disconnectedLabel = locale === "en" ? "Disconnected" : "未连接";
-  const triggerLabel = connection
-    ? sourceText
-      ? `${connection.label} · ${sourceText}`
-      : connection.label
-    : disconnectedLabel;
-  const triggerTitle = connection
-    ? [connection.label, sourceText, connection.origin].filter(Boolean).join(" · ")
-    : disconnectedLabel;
+  const connected =
+    sseStatus === "open" || sseStatus === "reconnecting";
+  const triggerIdentity = connectionChromeIdentity({
+    email: sessionState.user?.email,
+    sourceText,
+    disconnectedLabel,
+    connected: Boolean(connection) && connected,
+  });
+  const triggerTitle = [
+    triggerIdentity.primary,
+    triggerIdentity.secondary,
+    connection?.origin,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const previewTabsOpen =
     transport.isTauri && previewMode === "tab" && previewPane.tabs.length > 0;
@@ -3051,13 +3064,26 @@ export default function App() {
         type="button"
         className="connection-trigger"
         title={triggerTitle}
-        aria-label={locale === "en" ? "Node and account" : "连接节点与账号"}
+        aria-label={locale === "en" ? "Account and device" : "账号与设备"}
         aria-haspopup="dialog"
         aria-expanded={connectionsOpen}
         onClick={() => setConnectionsOpen(true)}
       >
         <span className="connection-dot" data-status={sseStatus} aria-hidden="true" />
-        <span className="connection-trigger-label">{triggerLabel}</span>
+        <span className="connection-trigger-copy">
+          <span className="connection-trigger-label">{triggerIdentity.primary}</span>
+          {triggerIdentity.secondary ? (
+            <span
+              className={
+                triggerIdentity.secondaryIsStatus
+                  ? "connection-trigger-status"
+                  : "connection-trigger-device"
+              }
+            >
+              {triggerIdentity.secondary}
+            </span>
+          ) : null}
+        </span>
       </button>
       {capabilities.apps && capabilities.remoteApps !== false ? (
         <button

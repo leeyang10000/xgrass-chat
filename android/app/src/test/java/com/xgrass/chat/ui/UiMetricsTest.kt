@@ -1,6 +1,7 @@
 package com.xgrass.chat.ui
 
 import com.xgrass.chat.ui.components.ChatFollowPolicy
+import com.xgrass.chat.ui.components.connectionChromeIdentity
 import com.xgrass.chat.ui.components.connectionRouteLabel
 import com.xgrass.chat.ui.components.ChatFollowState
 import com.xgrass.chat.ui.components.chatAlignOvershoot
@@ -341,6 +342,20 @@ class UiMetricsTest {
         assertEquals("中继", connectionRouteLabel("open", "claimed-relay", false))
         assertEquals("Disconnected", connectionRouteLabel("idle", "lan", true))
         assertEquals("已断开", connectionRouteLabel("forbidden", "relay", false))
+    }
+
+    @Test
+    fun connectionChromeShowsAccountThenHarnessDevice() {
+        val signedIn = connectionChromeIdentity("you@example.com", "macos", "局域网", true)
+        assertEquals("you@example.com", signedIn.primary)
+        assertEquals("macos", signedIn.secondary)
+        assertFalse(signedIn.secondaryIsStatus)
+        val offline = connectionChromeIdentity("you@example.com", "macos", "已断开", false)
+        assertEquals("已断开", offline.secondary)
+        assertTrue(offline.secondaryIsStatus)
+        val guest = connectionChromeIdentity(null, "macos", "本机", true)
+        assertEquals("macos", guest.primary)
+        assertEquals("本机", guest.secondary)
     }
 
     @Test

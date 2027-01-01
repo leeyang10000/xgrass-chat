@@ -6,6 +6,7 @@ import {
   claimedKeyIsRelayReady,
   claimedKeyStatusCopy,
   connectionAllowsChat,
+  connectionChromeIdentity,
   connectionSourceCopy,
   connectionIdentityEqual,
   dedupeAccountKeys,
@@ -145,6 +146,36 @@ test("claimed key relay states stay honest without server status", () => {
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /允许远程访问/);
   assert.match(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /服务器未授权/);
   assert.doesNotMatch(deviceConnectErrorCopy("暂无可用地址", false)?.zh ?? "", /本机标记/);
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: "you@example.com",
+      deviceLabel: "macos",
+      sourceText: "本机",
+      disconnectedLabel: "未连接",
+      connected: true,
+    }),
+    { primary: "you@example.com", secondary: "macos", secondaryIsStatus: false },
+  );
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: "you@example.com",
+      deviceLabel: "macos",
+      sourceText: "本机",
+      disconnectedLabel: "未连接",
+      connected: false,
+    }),
+    { primary: "you@example.com", secondary: "未连接", secondaryIsStatus: true },
+  );
+  assert.deepEqual(
+    connectionChromeIdentity({
+      email: null,
+      deviceLabel: "macos",
+      sourceText: "本机",
+      disconnectedLabel: "未连接",
+      connected: true,
+    }),
+    { primary: "macos", secondary: "本机", secondaryIsStatus: true },
+  );
   assert.equal(connectionSourceCopy(null), null);
   assert.deepEqual(connectionSourceCopy({ source: "sidecar", local: true }), {
     zh: "本机",

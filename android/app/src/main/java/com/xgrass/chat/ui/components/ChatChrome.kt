@@ -114,6 +114,31 @@ import com.xgrass.chat.ui.XType
 
 enum class StatusTone { Ok, Progress, Warn, Danger, Idle }
 
+internal data class ConnectionChromeIdentity(
+    val primary: String,
+    val secondary: String,
+    val secondaryIsStatus: Boolean,
+)
+
+internal fun connectionChromeIdentity(
+    email: String?,
+    deviceLabel: String?,
+    route: String,
+    connected: Boolean,
+): ConnectionChromeIdentity {
+    val mail = email?.trim()?.takeIf { it.isNotEmpty() }
+    val device = deviceLabel?.trim()?.takeIf { it.isNotEmpty() }
+    if (mail != null) {
+        return if (device != null) {
+            ConnectionChromeIdentity(mail, if (connected) device else route, !connected)
+        } else {
+            ConnectionChromeIdentity(mail, route, true)
+        }
+    }
+    if (device != null) return ConnectionChromeIdentity(device, route, true)
+    return ConnectionChromeIdentity(route, "", true)
+}
+
 internal fun connectionRouteLabel(streamStatus: String, source: String?, en: Boolean): String {
     val connected = streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
     if (!connected) return if (en) "Disconnected" else "已断开"
@@ -137,13 +162,18 @@ fun StatusDot(tone: StatusTone, size: Int = 6) {
 }
 
 @Composable
-fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit) {
+fun ChatTopBar(
+    session: SessionInfo?,
+    chat: ChatState,
+    onOpenDrawer: () -> Unit,
+    accountEmail: String? = null,
+) {
     val c = LocalXColors.current
     val scale = LocalXFontScale.current
     val en = LocalAppLocale.current == "en"
-    val title = session?.label?.takeIf { it.isNotBlank() } ?: "Xgrass"
     val status = connectionRouteLabel(chat.streamStatus, session?.source, en)
-    val disconnected = chat.streamStatus !in setOf("open", "connecting", "reconnecting")
+    val connected = chat.streamStatus in setOf("open", "connecting", "reconnecting")
+    val identity = connectionChromeIdentity(accountEmail, null, status, connected)
     val stats = chat.stats
     var showUsage by rememberSaveable(session?.generation) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().statusBarsPadding()) {
@@ -157,27 +187,36 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
                     visualSize = 44.dp, iconSize = 20.dp, tint = c.text, touchSize = 48.dp)
             }
             Column(
-                Modifier.weight(1f).clearAndSetSemantics { heading(); contentDescription = "$title, $status" },
+                Modifier.weight(1f).clearAndSetSemantics {
+                    heading()
+                    contentDescription = listOf(identity.primary, identity.secondary).filter { it.isNotEmpty() }.joinToString(", ")
+                },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
                 Text(
-                    title,
+                    identity.primary,
                     color = c.text,
                     style = XType.base(minOf(17 * scale, 28f), 1f, FontWeight.Medium),
                     maxLines = 1,
                     overflow = TextOverflow.MiddleEllipsis,
                 )
-                Text(
-                    status,
-                    color = if (disconnected) c.caption else c.secondary,
-                    style = XType.base(minOf(11 * scale, 16f), 1f, FontWeight.Medium),
-                    maxLines = 1,
-                    modifier = Modifier
-                        .background(c.bgSoft, RoundedCornerShape(UiRadius.pill))
-                        .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
-                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                )
+                if (identity.secondary.isNotEmpty()) {
+                    Text(
+                        identity.secondary,
+                        color = if (identity.secondaryIsStatus) {
+                            if (connected) c.secondary else c.caption
+                        } else c.tertiary,
+                        style = XType.base(minOf(11 * scale, 16f), 1f, if (identity.secondaryIsStatus) FontWeight.Medium else FontWeight.Normal),
+                        maxLines = 1,
+                        modifier = if (identity.secondaryIsStatus) {
+                            Modifier
+                                .background(c.bgSoft, RoundedCornerShape(UiRadius.pill))
+                                .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        } else Modifier,
+                    )
+                }
             }
             Box(Modifier.width(64.dp), contentAlignment = Alignment.CenterEnd) {
                 if (stats.hasData) {
@@ -491,8 +530,14 @@ fun ChatDrawer(
                             else Text(email.take(1).uppercase(), color = c.blue, style = XType.base(13f, 1.3f, FontWeight.SemiBold))
                         }
                         Spacer(Modifier.width(8.dp))
-                        Text(email ?: session?.label.orEmpty(), color = c.text, style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            email ?: if (en) "Sign in" else "登录账号",
+                            color = c.text,
+                            style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                     XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.text, iconSize = 20.dp)
                 }

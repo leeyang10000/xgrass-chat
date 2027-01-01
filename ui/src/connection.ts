@@ -480,6 +480,41 @@ export function deviceConnectErrorCopy(
       };
 }
 
+/** Account + current harness for chrome that used to show only the node label. */
+export function connectionChromeIdentity(input: {
+  email?: string | null;
+  deviceLabel?: string | null;
+  sourceText?: string | null;
+  disconnectedLabel: string;
+  connected: boolean;
+}): { primary: string; secondary: string | null; secondaryIsStatus: boolean } {
+  const email = input.email?.trim() || null;
+  const device = input.deviceLabel?.trim() || null;
+  const source = input.sourceText?.trim() || null;
+  if (email) {
+    if (device) {
+      return {
+        primary: email,
+        secondary: input.connected ? device : input.disconnectedLabel,
+        secondaryIsStatus: !input.connected,
+      };
+    }
+    return {
+      primary: email,
+      secondary: input.connected ? source : input.disconnectedLabel,
+      secondaryIsStatus: true,
+    };
+  }
+  if (device) {
+    return {
+      primary: device,
+      secondary: input.connected ? source : input.disconnectedLabel,
+      secondaryIsStatus: true,
+    };
+  }
+  return { primary: input.disconnectedLabel, secondary: null, secondaryIsStatus: true };
+}
+
 /** Short label for how the current node session is actually connected. */
 export function connectionSourceCopy(
   connection: Pick<NodeConnection, "source" | "local"> | null | undefined,

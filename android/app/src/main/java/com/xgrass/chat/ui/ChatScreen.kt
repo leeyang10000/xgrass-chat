@@ -123,6 +123,7 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val session by container.nodeManager.info.collectAsState()
     val chat by container.chatController.stateFlow.collectAsState()
+    val account by container.connections.account.collectAsState()
     // Render cache covers the previous, current and next message viewport (three screens).
     val listState = androidx.compose.runtime.key(chat.streamGeneration) {
         rememberLazyListState(cacheWindow = LazyLayoutCacheWindow(aheadFraction = 1f, behindFraction = 1f))
@@ -449,7 +450,7 @@ fun ChatScreen(
                         .onSizeChanged { headerOverlayHeightPx = it.height }
                         .chatSurface(ChatSurface.Header),
                 ) {
-                    ChatTopBar(session, chat, onOpenDrawer)
+                    ChatTopBar(session, chat, onOpenDrawer, account.user?.email)
                 }
                 if (follow.showBackToBottom && chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
                     BackToBottomButton(

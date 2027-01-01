@@ -14664,8 +14664,9 @@ html.tauri .attachment-preview-pane.is-player-fullscreen {
   gap: 6px;
   width: auto;
   max-width: 280px;
-  height: 32px;
-  padding: 0 8px;
+  min-height: 32px;
+  height: auto;
+  padding: 2px 8px;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -14689,12 +14690,42 @@ html.tauri .attachment-preview-pane.is-player-fullscreen {
   outline-offset: 3px;
 }
 
-.connection-trigger-label {
+.connection-trigger-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
   min-width: 0;
-  font-size: 12px;
+  line-height: 1.2;
+}
+
+.connection-trigger-label,
+.connection-trigger-device,
+.connection-trigger-status {
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.connection-trigger-label {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.connection-trigger-device,
+.connection-trigger-status {
+  font-size: 10px;
+  color: var(--tertiary);
+}
+
+.connection-trigger-status {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--secondary);
+  border: 0.5px solid var(--border);
 }
 
 .connection-dot {
