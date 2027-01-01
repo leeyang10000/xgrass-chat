@@ -17,6 +17,8 @@ struct TaskDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var composerOverlayHeight: CGFloat = 0
     @State private var headerOverlayHeight: CGFloat = 0
+    @State private var showBackToBottom = false
+    @State private var jumpEpoch = 0
 
     init(repository: TaskRepository, chat: ChatController, nodeManager: NodeSessionManager,
          store: SecureStore, settings: SettingsRepository, appearance: AppearanceController,
@@ -105,7 +107,8 @@ struct TaskDetailScreen: View {
                         try await controller.loadKbPage(docId: docId, pageNo: pageNo)
                     },
                     topReserve: headerOverlayHeight,
-                    bottomReserve: composerOverlayHeight
+                    bottomReserve: composerOverlayHeight,
+                    jumpEpoch: jumpEpoch
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transaction { $0.animation = nil }
@@ -119,6 +122,7 @@ struct TaskDetailScreen: View {
                                 Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
                             }
                         }
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .overlay(alignment: .bottom) {
                     ZStack(alignment: .bottom) {
@@ -174,10 +178,19 @@ struct TaskDetailScreen: View {
                             }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if showBackToBottom {
+                        BackToBottomButton { jumpEpoch += 1 }
+                            .padding(.trailing, UiMetrics.readingGutter)
+                            .padding(.bottom, composerOverlayHeight + UiMetrics.transcriptBottomGap)
+                    }
                 }
             }
             .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
             .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
+            .onPreferenceChange(ShowBackToBottomKey.self) { showBackToBottom = $0 }
         }
         .ignoresSafeArea(.container, edges: .vertical)
     }

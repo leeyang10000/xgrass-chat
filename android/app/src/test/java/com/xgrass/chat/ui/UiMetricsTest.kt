@@ -1,6 +1,7 @@
 package com.xgrass.chat.ui
 
 import com.xgrass.chat.ui.components.ChatFollowPolicy
+import com.xgrass.chat.ui.components.connectionRouteLabel
 import com.xgrass.chat.ui.components.ChatFollowState
 import com.xgrass.chat.ui.components.chatAlignOvershoot
 import com.xgrass.chat.ui.components.deriveDrawerTaskSummary
@@ -324,6 +325,16 @@ class UiMetricsTest {
         assertEquals(24f, UiMetrics.processLead)
         assertEquals(8f, UiMetrics.processGap)
         assertEquals(32f, UiMetrics.processIndent)
+    }
+
+    @Test
+    fun connectionRouteLabelUsesLanRelayOrDisconnected() {
+        assertEquals("LAN", connectionRouteLabel("open", "lan", true))
+        assertEquals("局域网", connectionRouteLabel("connecting", "account-lan", false))
+        assertEquals("Relay", connectionRouteLabel("reconnecting", "relay", true))
+        assertEquals("中继", connectionRouteLabel("open", "claimed-relay", false))
+        assertEquals("Disconnected", connectionRouteLabel("idle", "lan", true))
+        assertEquals("已断开", connectionRouteLabel("forbidden", "relay", false))
     }
 
     @Test

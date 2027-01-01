@@ -23,6 +23,8 @@ struct ChatScreen: View {
     @Environment(\.xFontScale) private var scale
     @State private var composerOverlayHeight: CGFloat = 0
     @State private var headerOverlayHeight: CGFloat = 0
+    @State private var showBackToBottom = false
+    @State private var jumpEpoch = 0
     @State private var selectingMessage = false
 
     var body: some View {
@@ -85,12 +87,13 @@ struct ChatScreen: View {
                              try await taskRepository.loadKbPage(docId: docId, pageNo: pageNo)
                          },
                          topReserve: headerOverlayHeight,
-                         bottomReserve: composerOverlayHeight)
+                         bottomReserve: composerOverlayHeight,
+                         jumpEpoch: jumpEpoch)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transaction { $0.animation = nil }
             .overlay(alignment: .top) {
-                ChatHeader(nodeName: session.label, streamStatus: chat.state.streamStatus, stats: chat.state.stats,
-                           onOpenDrawer: { setDrawer(true) })
+                ChatHeader(nodeName: session.label, source: session.source, streamStatus: chat.state.streamStatus,
+                           stats: chat.state.stats, onOpenDrawer: { setDrawer(true) })
                     .id(session.generation)
                     .padding(.top, topInset)
                     .frame(maxWidth: .infinity)
@@ -100,6 +103,7 @@ struct ChatScreen: View {
                             Color.clear.preference(key: HeaderOverlayHeightKey.self, value: geo.size.height)
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .overlay(alignment: .bottom) {
                 ZStack(alignment: .bottom) {
@@ -128,9 +132,18 @@ struct ChatScreen: View {
                         }
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showBackToBottom {
+                    BackToBottomButton { jumpEpoch += 1 }
+                        .padding(.trailing, UiMetrics.readingGutter)
+                        .padding(.bottom, composerOverlayHeight + UiMetrics.transcriptBottomGap)
+                }
             }
             .onPreferenceChange(HeaderOverlayHeightKey.self) { headerOverlayHeight = $0 }
             .onPreferenceChange(ComposerOverlayHeightKey.self) { composerOverlayHeight = $0 }
+            .onPreferenceChange(ShowBackToBottomKey.self) { showBackToBottom = $0 }
             .padding(.leading, leadingInset)
             .padding(.trailing, trailingInset)
     }
@@ -378,8 +391,22 @@ private struct DrawerStage<DrawerContent: View & Equatable, ChatContent: View>: 
     }
 }
 
+func connectionRouteLabel(streamStatus: String, source: String, locale: String) -> String {
+    let en = locale == "en"
+    switch streamStatus {
+    case "open", "connecting", "reconnecting":
+        switch source {
+        case "relay", "claimed-relay": return en ? "Relay" : "中继"
+        default: return en ? "LAN" : "局域网"
+        }
+    default:
+        return en ? "Disconnected" : "已断开"
+    }
+}
+
 private struct ChatHeader: View {
     let nodeName: String
+    let source: String
     let streamStatus: String
     let stats: SessionStats
     @State private var showUsage = false
@@ -393,15 +420,9 @@ private struct ChatHeader: View {
 
     private var en: Bool { locale == "en" }
     private var title: String { nodeName.isEmpty ? "Xgrass" : nodeName }
-    private var status: (symbol: String, color: Color, label: String) {
-        switch streamStatus {
-        case "open": return ("link", c.green, en ? "Connected" : "已连接")
-        case "connecting": return ("ellipsis.circle", c.amber, en ? "Connecting" : "连接中")
-        case "reconnecting": return ("arrow.triangle.2.circlepath", c.amber, en ? "Reconnecting" : "重连中")
-        case "unauthorized": return ("lock", c.red, en ? "Auth expired" : "鉴权失效")
-        case "forbidden": return ("nosign", c.red, en ? "Access denied" : "权限不足")
-        default: return ("wifi.slash", c.secondary, en ? "Disconnected" : "已断开")
-        }
+    private var route: String { connectionRouteLabel(streamStatus: streamStatus, source: source, locale: locale) }
+    private var disconnected: Bool {
+        streamStatus != "open" && streamStatus != "connecting" && streamStatus != "reconnecting"
     }
 
     var body: some View {
@@ -418,21 +439,26 @@ private struct ChatHeader: View {
             .accessibilityLabel(en ? "Menu" : "菜单")
             .frame(width: sideWidth, alignment: .leading)
 
-            HStack(spacing: UiSpace.sm) {
-                Image(systemName: status.symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(status.color)
-                    .frame(width: 21)
+            VStack(spacing: 3) {
                 Text(title)
                     .font(.system(size: min(titleSize * scale, 28), weight: .medium))
                     .foregroundStyle(c.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                Text(route)
+                    .font(.system(size: min(11 * scale, 16), weight: .medium))
+                    .foregroundStyle(disconnected ? c.caption : c.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(c.bgSoft, in: Capsule())
+                    .overlay(Capsule().stroke(c.border, lineWidth: 0.5))
+                    .fixedSize()
             }
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(status.label)
+            .accessibilityValue(route)
             .accessibilityAddTraits(.isHeader)
 
             ZStack {
@@ -712,7 +738,6 @@ struct DrawerView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
-                DrawerNavRow(systemName: "wifi", title: en ? "Connection" : "连接与设备", action: onOpenConnection)
                 DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
             }
             .padding(.horizontal, 10)
@@ -756,7 +781,6 @@ struct DrawerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(en ? "Account and node" : "账号与节点")
 
-                drawerIconButton("square.grid.2x2", en ? "Apps" : "应用中心", onOpenApps)
                 drawerIconButton("gearshape", en ? "Settings" : "设置", onOpenSettings)
             }
             .padding(.horizontal, 10)

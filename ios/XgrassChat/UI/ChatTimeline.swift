@@ -733,6 +733,7 @@ struct ChatTimelineView: View {
     var loadKbPage: ((String, Int) async throws -> KbPage)? = nil
     var topReserve: CGFloat = 0
     var bottomReserve: CGFloat = 0
+    var jumpEpoch: Int = 0
 
     @StateObject private var coordinator = TimelineCoordinator()
     @State private var metrics: [String: AssistantMetrics] = [:]
@@ -785,6 +786,10 @@ struct ChatTimelineView: View {
                     }
                     .onChange(of: EdgeInsets(top: topReserve, leading: 0, bottom: bottomReserve, trailing: 0), initial: true) { _, insets in
                         coordinator.updateOverlays(insets)
+                    }
+                    .onChange(of: jumpEpoch) { _, epoch in
+                        guard epoch > 0 else { return }
+                        coordinator.requestExplicitBackToBottom()
                     }
                     .onAppear {
                         configureOnAppear(reader: reader, snapshot: snapshot)
@@ -863,8 +868,7 @@ struct ChatTimelineView: View {
     private func timelineStack(snapshot: TimelineSnapshot, outer: GeometryProxy,
                               reader: ScrollViewProxy) -> some View {
         let reserve = bottomReserve + UiMetrics.transcriptBottomGap
-        return ZStack(alignment: .bottom) {
-            ScrollView {
+        return ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let error = state.historyError {
                         XBanner(text: error, kind: .error)
@@ -900,32 +904,9 @@ struct ChatTimelineView: View {
             }
             .coordinateSpace(name: "timeline")
             .scrollDismissesKeyboard(.never)
-            Group {
-                if coordinator.showBackToBottom && !state.entries.isEmpty {
-                    Button {
-                        coordinator.requestExplicitBackToBottom()
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(c.secondary)
-                            .frame(width: 44, height: 44)
-                            .background(c.surfaceStrong)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(c.border, lineWidth: 0.5))
-                            .shadow(color: .black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)), radius: UiMetrics.composerShadow, y: 1)
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Circle())
-                    .accessibilityLabel("回到底部")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.trailing, UiMetrics.readingGutter)
-            .padding(.bottom, reserve)
-            .zIndex(20)
-        }
-        .frame(width: outer.size.width, height: outer.size.height)
+            .frame(width: outer.size.width, height: outer.size.height)
         .preference(key: MessageSelectionActive.self, value: selection != nil)
+        .preference(key: ShowBackToBottomKey.self, value: coordinator.showBackToBottom && !state.entries.isEmpty)
         .overlayPreferenceValue(Text.LayoutKey.self) { layouts in
             if let selection {
                 GeometryReader { proxy in

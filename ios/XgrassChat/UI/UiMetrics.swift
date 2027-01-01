@@ -477,6 +477,13 @@ enum HeaderOverlayHeightKey: PreferenceKey {
     }
 }
 
+enum ShowBackToBottomKey: PreferenceKey {
+    static var defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 @MainActor
 struct ChatSafeArea {
     let insets: EdgeInsets
@@ -600,8 +607,31 @@ struct ChatOverlayVeil: View {
                 )
             }
             .frame(maxHeight: footer ? UiMetrics.footerVeilHeight : .infinity)
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .frame(maxWidth: .infinity)
             .allowsHitTesting(false)
+    }
+}
+
+struct BackToBottomButton: View {
+    var action: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(c.secondary)
+                .frame(width: 44, height: 44)
+                .background(c.surfaceStrong)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(c.border, lineWidth: 0.5))
+                .shadow(color: .black.opacity(UiMetrics.composerShadowAlpha(dark: c.dark)),
+                        radius: UiMetrics.composerShadow, y: 1)
+        }
+        .buttonStyle(.plain)
+        .contentShape(Circle())
+        .accessibilityLabel(locale == "en" ? "Back to bottom" : "回到底部")
     }
 }
 

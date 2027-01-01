@@ -4,7 +4,6 @@ package com.xgrass.chat.ui.tasks
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,18 +21,14 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.StopCircle
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,7 +42,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -66,6 +60,7 @@ import com.xgrass.chat.ui.LocalXColors
 import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.TopBar
 import com.xgrass.chat.ui.UiMetrics
+import com.xgrass.chat.ui.components.BackToBottomButton
 import com.xgrass.chat.ui.components.ChatSurface
 import com.xgrass.chat.ui.components.ChatViewport
 import com.xgrass.chat.ui.components.chatSurface
@@ -230,30 +225,6 @@ private fun TaskChatPane(
                         topReserve = headerOverlayDp,
                         bottomReserve = reserve,
                     )
-                    if (follow.showBackToBottom) {
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(
-                                    end = UiMetrics.readingGutter.dp,
-                                    bottom = reserve + UiMetrics.transcriptBottomGap.dp,
-                                )
-                                .zIndex(1f)
-                                .size(44.dp)
-                                .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surfaceStrong, CircleShape)
-                                .border(UiRadius.hairline, c.border, CircleShape)
-                                .clickable { follow.requestBackToBottom() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Outlined.ArrowDownward,
-                                contentDescription = if (en) "Back to bottom" else "回到底部",
-                                tint = c.secondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
                 }
             }
             chat.historyError?.let { message ->
@@ -337,6 +308,18 @@ private fun TaskChatPane(
                         }
                     }
                 }
+            }
+            if (follow.showBackToBottom && chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
+                BackToBottomButton(
+                    onClick = { follow.requestBackToBottom() },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(
+                            end = UiMetrics.readingGutter.dp,
+                            bottom = reserve + UiMetrics.transcriptBottomGap.dp,
+                        )
+                        .zIndex(8f),
+                )
             }
         }
     }

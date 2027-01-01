@@ -456,6 +456,15 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertFalse(state.busy)
     }
 
+    func testConnectionRouteLabelUsesLanRelayOrDisconnected() {
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "lan", locale: "en"), "LAN")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "account-lan", locale: "zh"), "局域网")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "reconnecting", source: "relay", locale: "en"), "Relay")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "claimed-relay", locale: "zh"), "中继")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "idle", source: "lan", locale: "en"), "Disconnected")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "forbidden", source: "relay", locale: "zh"), "已断开")
+    }
+
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: true).awaitingSessionData)
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: false).awaitingSessionData)
@@ -758,6 +767,7 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertEqual(UiMetrics.headerHeight, 72)
         XCTAssertEqual(UiMetrics.footerVeilHeight, 80)
         XCTAssertEqual(HeaderOverlayHeightKey.defaultValue, 0, accuracy: 0.001)
+        XCTAssertFalse(ShowBackToBottomKey.defaultValue)
         XCTAssertEqual(UiMetrics.transcriptTopGap, 18)
         XCTAssertEqual(UiMetrics.transcriptBottomGap, 16)
         XCTAssertEqual(UiMetrics.composerMaxWidth - 2 * UiMetrics.composerInset, UiMetrics.readingMaxWidth)

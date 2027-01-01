@@ -39,18 +39,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.BarChart
-import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.VerticalSplit
-import androidx.compose.material.icons.outlined.Wifi
-import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -72,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
@@ -117,6 +112,15 @@ import com.xgrass.chat.ui.XType
 
 enum class StatusTone { Ok, Progress, Warn, Danger, Idle }
 
+internal fun connectionRouteLabel(streamStatus: String, source: String?, en: Boolean): String {
+    val connected = streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
+    if (!connected) return if (en) "Disconnected" else "已断开"
+    return when (source) {
+        "relay", "claimed-relay" -> if (en) "Relay" else "中继"
+        else -> if (en) "LAN" else "局域网"
+    }
+}
+
 @Composable
 fun StatusDot(tone: StatusTone, size: Int = 6) {
     val c = LocalXColors.current
@@ -136,14 +140,8 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
     val scale = LocalXFontScale.current
     val en = LocalAppLocale.current == "en"
     val title = session?.label?.takeIf { it.isNotBlank() } ?: "Xgrass"
-    val (icon, color, status) = when (chat.streamStatus) {
-        "open" -> Triple(Icons.Outlined.Link, c.green, if (en) "Connected" else "已连接")
-        "connecting" -> Triple(Icons.Outlined.MoreHoriz, c.amber, if (en) "Connecting" else "连接中")
-        "reconnecting" -> Triple(Icons.Outlined.Sync, c.amber, if (en) "Reconnecting" else "重连中")
-        "unauthorized" -> Triple(Icons.Outlined.Lock, c.red, if (en) "Auth expired" else "鉴权失效")
-        "forbidden" -> Triple(Icons.Outlined.Block, c.red, if (en) "Access denied" else "权限不足")
-        else -> Triple(Icons.Outlined.WifiOff, c.secondary, if (en) "Disconnected" else "已断开")
-    }
+    val status = connectionRouteLabel(chat.streamStatus, session?.source, en)
+    val disconnected = chat.streamStatus !in setOf("open", "connecting", "reconnecting")
     val stats = chat.stats
     var showUsage by rememberSaveable(session?.generation) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().statusBarsPadding()) {
@@ -156,15 +154,28 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
                 XInlineIconButton(Icons.Outlined.VerticalSplit, if (en) "Menu" else "菜单", onOpenDrawer,
                     visualSize = 44.dp, iconSize = 20.dp, tint = c.text, touchSize = 48.dp)
             }
-            Row(
+            Column(
                 Modifier.weight(1f).clearAndSetSemantics { heading(); contentDescription = "$title, $status" },
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
-                Icon(icon, null, tint = color, modifier = Modifier.size(21.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(title, color = c.text, style = XType.base(minOf(17 * scale, 28f), 1.3f, FontWeight.Medium),
-                    maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                Text(
+                    title,
+                    color = c.text,
+                    style = XType.base(minOf(17 * scale, 28f), 1f, FontWeight.Medium),
+                    maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis,
+                )
+                Text(
+                    status,
+                    color = if (disconnected) c.caption else c.secondary,
+                    style = XType.base(minOf(11 * scale, 16f), 1f, FontWeight.Medium),
+                    maxLines = 1,
+                    modifier = Modifier
+                        .background(c.bgSoft, RoundedCornerShape(UiRadius.pill))
+                        .border(UiRadius.hairline, c.border, RoundedCornerShape(UiRadius.pill))
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                )
             }
             Box(Modifier.width(64.dp), contentAlignment = Alignment.CenterEnd) {
                 if (stats.hasData) {
@@ -194,6 +205,28 @@ fun ChatTopBar(session: SessionInfo?, chat: ChatState, onOpenDrawer: () -> Unit)
         Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
     }
     if (showUsage && stats.hasData) UsageSheet(stats.metrics, stats) { showUsage = false }
+}
+
+@Composable
+fun BackToBottomButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val c = LocalXColors.current
+    val en = LocalAppLocale.current == "en"
+    Box(
+        modifier
+            .size(44.dp)
+            .shadow(3.dp, CircleShape, clip = false)
+            .background(c.surfaceStrong, CircleShape)
+            .border(UiRadius.hairline, c.border, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Outlined.ArrowDownward,
+            contentDescription = if (en) "Back to bottom" else "回到底部",
+            tint = c.secondary,
+            modifier = Modifier.size(20.dp),
+        )
+    }
 }
 
 @Composable
@@ -382,7 +415,6 @@ fun ChatDrawer(
                 else "运行中 ${summary.running} · 共 ${summary.total}"
                 Column(Modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss)
-                    DrawerEntry(Icons.Outlined.Wifi, if (en) "Connection" else "连接与设备", onOpenConnection)
                     DrawerEntry(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps)
                 }
                 Row(
@@ -435,7 +467,6 @@ fun ChatDrawer(
                         Text(email ?: session?.label.orEmpty(), color = c.text, style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    XInlineIconButton(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps, tint = c.text, iconSize = 20.dp)
                     XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.text, iconSize = 20.dp)
                 }
             }

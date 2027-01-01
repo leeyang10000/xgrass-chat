@@ -17,7 +17,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import java.io.File
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,17 +33,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.shadow
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -87,6 +81,7 @@ import com.xgrass.chat.ui.components.ChatTimeline
 import com.xgrass.chat.ui.components.CitationBottomSheet
 import com.xgrass.chat.ui.components.LocalChatCodeBlockState
 import com.xgrass.chat.ui.components.MarkdownRenderCache
+import com.xgrass.chat.ui.components.BackToBottomButton
 import com.xgrass.chat.ui.components.ChatTopBar
 import com.xgrass.chat.ui.components.ChatSurface
 import com.xgrass.chat.ui.components.ChatViewport
@@ -333,30 +328,6 @@ fun ChatScreen(
                             bottomReserve = reserve,
                         )
                     }
-                    if (follow.showBackToBottom) {
-                        Box(
-                            Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(
-                                    end = UiMetrics.readingGutter.dp,
-                                    bottom = reserve + UiMetrics.transcriptBottomGap.dp,
-                                )
-                                .zIndex(1f)
-                                .size(44.dp)
-                                .shadow(3.dp, CircleShape, clip = false)
-                                .background(c.surfaceStrong, CircleShape)
-                                .border(UiRadius.hairline, c.border, CircleShape)
-                                .clickable { follow.requestBackToBottom() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Outlined.ArrowDownward,
-                                contentDescription = L("回到底部", "Back to bottom"),
-                                tint = c.secondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
                 }
                 if (historyError != null) {
                     Row(
@@ -479,6 +450,18 @@ fun ChatScreen(
                         .chatSurface(ChatSurface.Header),
                 ) {
                     ChatTopBar(session, chat, onOpenDrawer)
+                }
+                if (follow.showBackToBottom && chat.entries.isNotEmpty() && !chat.awaitingSessionData) {
+                    BackToBottomButton(
+                        onClick = { follow.requestBackToBottom() },
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(
+                                end = UiMetrics.readingGutter.dp,
+                                bottom = reserve + UiMetrics.transcriptBottomGap.dp,
+                            )
+                            .zIndex(8f),
+                    )
                 }
             }
         }

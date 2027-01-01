@@ -32,7 +32,7 @@ class ChatHeaderUiTest {
         compose.setContent {
             XgrassTheme(AppearanceState(locale = "en")) { ChatTopBar(node, state.value) { opened++ } }
         }
-        compose.onNodeWithContentDescription("Desk, Connecting").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Desk, LAN").assertIsDisplayed()
         compose.onNodeWithContentDescription("Session usage", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription("Menu").performClick()
         compose.runOnIdle {
@@ -40,7 +40,7 @@ class ChatHeaderUiTest {
             state.value = ChatState(streamStatus = "open", stats = SessionStats(steps = 1, turns = 1,
                 metrics = AssistantMetrics(inputTokens = 80, outputTokens = 10), pressureTokens = 90, contextWindow = 100))
         }
-        compose.onNodeWithContentDescription("Desk, Connected").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Desk, LAN").assertIsDisplayed()
         compose.onNodeWithContentDescription("Session usage, 90%").assertHasClickAction().performClick()
         compose.onNodeWithText("Session usage").assertIsDisplayed()
         compose.onNodeWithText("Context used").performScrollTo().assertIsDisplayed()
@@ -56,7 +56,7 @@ class ChatHeaderUiTest {
         compose.setContent {
             XgrassTheme(AppearanceState(locale = "zh", theme = "dark")) { ChatTopBar(session.value, state) {} }
         }
-        compose.onNodeWithContentDescription("Desk, 权限不足").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Desk, 已断开").assertIsDisplayed()
         compose.onNodeWithContentDescription("会话用量").performClick()
         compose.onNodeWithText("上下文已用").assertDoesNotExist()
         compose.onNodeWithText("Token 用量").assertIsDisplayed()
