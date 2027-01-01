@@ -5897,15 +5897,19 @@ button.action-time:hover {
   box-shadow: var(--focus-ring);
 }
 
-.media-player:has(.dplayer-hide-controller) .media-player-top,
-.media-player:has(.dplayer-hide-controller) .media-player-cue-dock {
+.media-player:has(.dplayer-hide-controller) .media-player-top {
   opacity: 0;
   pointer-events: none;
 }
 
+.media-player.is-cue-menu-open .dplayer.dplayer-hide-controller .dplayer-controller,
+.media-player.is-cue-menu-open .dplayer.dplayer-hide-controller .dplayer-controller-mask {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .media-player-top,
-  .media-player-cue-dock,
   .media-player-host .dplayer-controller {
     transition: none;
   }
@@ -6010,6 +6014,7 @@ button.action-time:hover {
   right: 0;
   width: auto;
   justify-content: flex-end;
+  overflow: visible;
 }
 
 .media-player-host .dplayer-controller .dplayer-ptime,
@@ -6025,9 +6030,11 @@ button.action-time:hover {
 .media-player-host .dplayer-comment,
 .media-player-host .dplayer-danmaku,
 .media-player-host .dplayer-subtitle,
+.media-player-host .dplayer-subtitles,
 .media-player-host .dplayer-camera-icon,
 .media-player-host .dplayer-loop-icon,
 .media-player-host .dplayer-pip-icon,
+.media-player-host .dplayer-full-in-icon,
 .media-player-host .dplayer-setting-loop,
 .media-player-host .dplayer-setting-showdan,
 .media-player-host .dplayer-setting-danunlimit,
@@ -6248,30 +6255,47 @@ button.action-time:hover {
   transform: translateX(-50%);
 }
 
-.media-player-cue-dock {
-  position: absolute;
-  right: 84px;
-  bottom: 4px;
-  z-index: 5;
+.media-player-host .dplayer-controller .media-player-cue-dock {
   display: flex;
   align-items: center;
-  gap: 4px;
-  pointer-events: none;
-  transition: opacity 150ms ease;
+  height: 40px;
 }
 
-.media-player-cue-dock .player-cue-btn,
-.media-player-cue-dock .player-cue-menu {
-  pointer-events: auto;
+.media-player-host .dplayer-controller .media-player-cue-dock .player-cue-list {
+  bottom: 44px;
 }
 
-.media-player-cue-dock .player-cue-btn[aria-pressed="true"] {
-  background: rgb(255 255 255 / 0.16);
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon {
+  padding: 8px;
+  color: rgb(255 255 255);
 }
 
-.media-player-cue-dock .player-cue-btn:disabled {
-  opacity: 0.45;
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon-content {
+  display: block;
+  height: 100%;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon:hover,
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon[aria-pressed="true"] {
+  background: transparent;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon:disabled {
   cursor: default;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon:disabled .dplayer-icon-content {
+  opacity: 0.35;
+}
+
+.media-player-host .dplayer-controller .dplayer-icons-right .media-player-cue-dock .dplayer-icon:disabled:hover .dplayer-icon-content {
+  opacity: 0.35;
 }
 
 .media-player-danmaku-overlay {

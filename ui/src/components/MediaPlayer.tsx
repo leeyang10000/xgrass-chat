@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import DPlayer from "dplayer";
 import Hls from "hls.js";
-import { Check, Copy, ExternalLink, Play, Search, X } from "lucide-react";
+import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
 import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
 import { PLAYBACK_RATES } from "../lib/mediaClock";
@@ -14,7 +15,7 @@ import { createPlayerClickGate, type PlayerClickGate } from "../lib/playerClick"
 import { useMediaCues } from "../lib/useMediaCues";
 import { CueTrackMenu } from "./CueTrackMenu";
 import { DanmakuSearchPanel } from "./DanmakuSearchPanel";
-import { DanmakuToggleIcon } from "./DanmakuToggleIcon";
+import { DanmakuSearchIcon, DanmakuToggleIcon } from "./DanmakuToggleIcon";
 import { useDanmakuBox } from "../lib/useDanmakuBox";
 
 /**
@@ -53,6 +54,7 @@ export function MediaPlayer({
   const [nativeFs, setNativeFs] = useState(false);
   const [current, setCurrent] = useState(0);
   const [cueOpen, setCueOpen] = useState(false);
+  const [cueDock, setCueDock] = useState<HTMLElement | null>(null);
   const cues = useMediaCues(path);
   const hasSidecar = cues.danmakuTracks.length > 0;
   const danmakuBox = useDanmakuBox(path, cues.tracksReady, hasSidecar, cues.reload);
@@ -118,6 +120,14 @@ export function MediaPlayer({
     });
     playerRef.current = player;
     setPaused(true);
+
+    const iconsRight = host.querySelector(".dplayer-icons-right");
+    const dock = document.createElement("div");
+    dock.className = "media-player-cue-dock";
+    if (iconsRight) {
+      iconsRight.insertBefore(dock, iconsRight.firstChild);
+      setCueDock(dock);
+    }
     const onPlay = () => setPaused(false);
     const onPause = () => setPaused(true);
     const onTime = () => setCurrent(player.video.currentTime);
@@ -251,6 +261,8 @@ export function MediaPlayer({
       gateRef.current = null;
       fullscreenRef.current = null;
       playerRef.current = null;
+      setCueDock(null);
+      dock.remove();
       player.destroy();
       host.replaceChildren();
     };
@@ -275,7 +287,7 @@ export function MediaPlayer({
   return (
     <div
       ref={rootRef}
-      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}`}
+      className={`media-player${nativeFs ? " is-native-fullscreen" : ""}${cueOpen ? " is-cue-menu-open" : ""}`}
       data-kind="video"
     >
       <div className="media-player-top">
@@ -355,42 +367,57 @@ export function MediaPlayer({
           onClose={danmakuBox.close}
         />
       ) : null}
-      <div className="media-player-cue-dock">
-        <button
-          type="button"
-          className="player-cue-btn is-icon"
-          aria-pressed={cues.danmakuOn}
-          aria-label={cues.danmakuOn ? t("player.danmakuHide") : t("player.danmakuShow")}
-          title={hasSidecar ? (cues.danmakuOn ? t("player.danmakuHide") : t("player.danmakuShow")) : t("player.danmakuMissing")}
-          disabled={!hasSidecar}
-          onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
-        >
-          <DanmakuToggleIcon on={cues.danmakuOn && hasSidecar} />
-        </button>
-        {path ? (
-          <button
-            type="button"
-            className="player-cue-btn is-icon"
-            aria-expanded={danmakuBox.open}
-            aria-label={t("player.danmakuSearch")}
-            title={t("player.danmakuSearch")}
-            onClick={() => danmakuBox.toggle()}
-          >
-            <Search size={15} strokeWidth={1.9} aria-hidden="true" />
-          </button>
-        ) : null}
-        <CueTrackMenu
-          kind="captions"
-          tracks={cues.tracks}
-          trackId={cues.trackId}
-          open={cueOpen}
-          onToggle={() => setCueOpen((open) => !open)}
-          onSelect={(id) => {
-            cues.setTrackId(id);
-            setCueOpen(false);
-          }}
-        />
-      </div>
+      {cueDock
+        ? createPortal(
+            <>
+              <button
+                type="button"
+                className="dplayer-icon"
+                aria-pressed={cues.danmakuOn}
+                aria-label={cues.danmakuOn ? t("player.danmakuHide") : t("player.danmakuShow")}
+                title={
+                  hasSidecar
+                    ? cues.danmakuOn
+                      ? t("player.danmakuHide")
+                      : t("player.danmakuShow")
+                    : t("player.danmakuMissing")
+                }
+                disabled={!hasSidecar}
+                onClick={() => cues.setDanmakuOn(!cues.danmakuOn)}
+              >
+                <span className="dplayer-icon-content">
+                  <DanmakuToggleIcon on={cues.danmakuOn && hasSidecar} />
+                </span>
+              </button>
+              {path ? (
+                <button
+                  type="button"
+                  className="dplayer-icon"
+                  aria-expanded={danmakuBox.open}
+                  aria-label={t("player.danmakuSearch")}
+                  title={t("player.danmakuSearch")}
+                  onClick={() => danmakuBox.toggle()}
+                >
+                  <span className="dplayer-icon-content">
+                    <DanmakuSearchIcon />
+                  </span>
+                </button>
+              ) : null}
+              <CueTrackMenu
+                kind="captions"
+                tracks={cues.tracks}
+                trackId={cues.trackId}
+                open={cueOpen}
+                onToggle={() => setCueOpen((open) => !open)}
+                onSelect={(id) => {
+                  cues.setTrackId(id);
+                  setCueOpen(false);
+                }}
+              />
+            </>,
+            cueDock,
+          )
+        : null}
       <div ref={hostRef} className="media-player-host" />
     </div>
   );
