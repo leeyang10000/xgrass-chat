@@ -1149,20 +1149,23 @@ mod windows_dev_console {
         if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
             return BOOL(0);
         }
-        if EXIT_REQUESTED
+        let first = EXIT_REQUESTED
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+            .is_ok();
+        if first {
             if let Some(app) = APP.get() {
                 let app = app.clone();
                 let _ = std::thread::Builder::new()
                     .name("xgrass-windows-dev-exit".into())
                     .spawn(move || request_exit(&app));
             }
+            // First Ctrl+C: keep this process alive so `RunEvent::Exit` can
+            // stop the sidecar. Do not FreeConsole here — detaching inside
+            // the handler can swallow the interrupt for the Node launcher.
+            return BOOL(1);
         }
-        // Handled: keep the OS from terminating the process before `RunEvent::Exit`
-        // can shut down the sidecar and remove the tray icon.
-        BOOL(1)
+        // Second Ctrl+C: let Windows terminate us instead of ignoring it.
+        BOOL(0)
     }
 
     /// Attach to the launching terminal before the event loop and windows are
@@ -1194,6 +1197,11 @@ mod windows_dev_console {
     /// Bind the Tauri handle once it exists; deliver an interrupt that arrived
     /// before the handle was available.
     pub fn bind(app: &AppHandle) {
+        if EXIT_REQUESTED.load(Ordering::SeqCst) {
+            let _ = APP.set(app.clone());
+            request_exit(app);
+            return;
+        }
         if !ATTACHED.load(Ordering::SeqCst) && !attach() {
             return;
         }

@@ -467,22 +467,26 @@ export const AssistantView = memo(function AssistantView({
       data-history={history || undefined}
     >
       <TurnTaskHeaders tasks={headerTasks} />
-      {currentProcess}
-      {processBar}
+      <div className="turn-process-region">
+        {currentProcess}
+        {processBar}
 
-      {processOpen &&
-      (processLoading || entry.processPending) &&
-      lastProcessIndex === -1 ? (
-        <div className="attachment-preview-note">{t("task.loadingProcess")}</div>
-      ) : null}
+        {processOpen &&
+        (processLoading || entry.processPending) &&
+        lastProcessIndex === -1 ? (
+          <div className="attachment-preview-note">{t("task.loadingProcess")}</div>
+        ) : null}
+
+        {blocks.map((block, index) => {
+          if (block.kind !== "process") return null;
+          if (liveHeadFirst && index === lastProcessIndex) return null;
+          return renderProcess(block, index);
+        })}
+      </div>
 
       {blocks.map((block, index) => {
-        if (liveHeadFirst && index === lastProcessIndex && block.kind === "process") {
-          return null;
-        }
-        return block.kind === "process" ? (
-          renderProcess(block, index)
-        ) : processOwnedText.has(index) ||
+        if (block.kind === "process") return null;
+        return processOwnedText.has(index) ||
           (finalReplyOnly && index !== lastTextIndex) ? null : (
           <div key={block.id} className="assistant-content">
             <ReplyMarkdown

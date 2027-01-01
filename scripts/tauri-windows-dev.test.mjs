@@ -2,10 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   WINDOWS_DEV_CONSOLE_ENV,
+  launcherChildExit,
   planWindowsDevConsole,
+  shouldKillTreeOnInterrupt,
 } from "./tauri.mjs";
 
-test("windows desktop dev injects the console marker and keeps SIGINT for the CLI", () => {
+test("windows desktop dev injects the console marker and does not forward SIGINT", () => {
   const baseEnv = { PATH: "C:\\Windows", EXISTING: "keep" };
   for (const args of [
     ["dev", "--no-watch"],
@@ -50,4 +52,46 @@ test("non-windows dev does not inject the windows console marker", () => {
     assert.equal(planned.env[WINDOWS_DEV_CONSOLE_ENV], undefined);
     assert.equal(planned.forwardInterrupt, true);
   }
+});
+
+test("windows launcher exits instead of re-raising SIGINT", () => {
+  assert.deepEqual(
+    launcherChildExit({
+      platform: "win32",
+      code: 1,
+      signal: "SIGINT",
+      interrupted: true,
+    }),
+    { kind: "exit", code: 0 },
+  );
+  assert.deepEqual(
+    launcherChildExit({ platform: "win32", code: 0, signal: null }),
+    { kind: "exit", code: 0 },
+  );
+});
+
+test("windows desktop dev kills the CLI tree on Ctrl+C instead of waiting", () => {
+  assert.equal(
+    shouldKillTreeOnInterrupt({ platform: "win32", forwardInterrupt: false }),
+    true,
+  );
+  assert.equal(
+    shouldKillTreeOnInterrupt({ platform: "win32", forwardInterrupt: true }),
+    false,
+  );
+  assert.equal(
+    shouldKillTreeOnInterrupt({ platform: "linux", forwardInterrupt: false }),
+    false,
+  );
+});
+
+test("unix launcher re-raises SIGINT so the shell keeps the interrupt", () => {
+  assert.deepEqual(
+    launcherChildExit({ platform: "linux", code: null, signal: "SIGINT" }),
+    { kind: "resignal", signal: "SIGINT" },
+  );
+  assert.deepEqual(
+    launcherChildExit({ platform: "darwin", code: 1, signal: null }),
+    { kind: "exit", code: 1 },
+  );
 });

@@ -148,18 +148,20 @@ export function useFollowScroll(
     const scroll = scrollRef.current;
     const header = headerRef.current;
     const composer = composerRef.current;
-    if (!active || !scroll || !header || !composer) return;
+    if (!active || !scroll) return;
 
     const syncInsets = () => {
-      const top = header.offsetHeight;
-      const bottom = composer.offsetHeight;
-      scroll.style.setProperty("--chat-header-height", `${top}px`);
-      scroll.style.setProperty("--chat-composer-height", `${bottom}px`);
+      if (header) {
+        scroll.style.setProperty("--chat-header-height", `${header.offsetHeight}px`);
+      }
+      if (composer) {
+        scroll.style.setProperty("--chat-composer-height", `${composer.offsetHeight}px`);
+      }
     };
     syncInsets();
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncInsets) : null;
-    observer?.observe(header);
-    observer?.observe(composer);
+    if (header) observer?.observe(header);
+    if (composer) observer?.observe(composer);
     return () => {
       observer?.disconnect();
       scroll.style.removeProperty("--chat-header-height");

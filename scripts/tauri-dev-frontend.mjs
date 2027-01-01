@@ -87,6 +87,17 @@ async function main() {
   });
 
   const stop = (signal) => {
+    if (process.platform === "win32") {
+      for (const pid of [sidecar.pid, ui.pid]) {
+        if (!pid) continue;
+        try {
+          execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+        } catch {
+          // already gone
+        }
+      }
+      return;
+    }
     try {
       sidecar.kill(signal);
     } catch {
@@ -99,6 +110,7 @@ async function main() {
     }
   };
   process.on("SIGINT", () => stop("SIGINT"));
+  process.on("SIGBREAK", () => stop("SIGINT"));
   process.on("SIGTERM", () => stop("SIGTERM"));
 
   ui.on("exit", (code, signal) => {

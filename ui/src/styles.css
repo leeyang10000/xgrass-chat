@@ -2355,7 +2355,8 @@ html.dialog-open .topbar {
      `top: 0` flush under the topbar. Padding on this scroller would inset
      sticky and leave source lines in the gap above the bar. */
   --transcript-pad-top: 26px;
-  padding: 0 24px 16px;
+  --transcript-pad-inline: 24px;
+  padding: 0 var(--transcript-pad-inline) 16px;
   container-type: inline-size;
 }
 
@@ -2632,9 +2633,14 @@ html.dialog-open .topbar {
   --turn-process-sticky-offset: 0px;
 }
 
-/* Expanded process fold: pin the summary under the overlay header so a
-   long step list does not scroll the collapse control away. Nested sticky
-   tool/code banners sit below this bar (see --turn-process-sticky-offset). */
+/* Expanded process fold: pin the summary under the overlay header while
+   the process region is on screen. `.turn-process-region` is the sticky
+   containing block, so the bar releases once the reply scrolls up.
+   Nested sticky tool/code banners sit below this bar. */
+.turn-process-region {
+  min-width: 0;
+}
+
 .turn:has(.turn-process-sticky[data-open]) {
   --turn-process-sticky-offset: 36px;
 }
@@ -2670,22 +2676,31 @@ html.dialog-open .topbar {
   min-height: 36px;
   margin: 0 0 8px;
   padding: 8px 0;
-  background: var(--dsw-alias-bg-base);
+  background: transparent;
 }
 
-.turn-process-sticky[data-open]::after {
+/* Same overlay glass as `.chat-overlay-header`: blur on a sibling layer so
+   it cannot clip the fold control (Chromium treats backdrop-filter as
+   overflow: hidden for descendants). 100cqw spans the scrollport. */
+.turn-process-sticky[data-open]::before {
   content: "";
   position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 10px;
+  top: 0;
+  bottom: -16px;
+  left: 50%;
+  width: calc(100cqw + 2 * var(--transcript-pad-inline, 0px));
+  transform: translateX(-50%);
+  z-index: -1;
   pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    var(--dsw-alias-bg-base),
-    color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent)
-  );
+  background: color-mix(in srgb, var(--chat-canvas) 90%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  mask-image: linear-gradient(to bottom, var(--text) 70%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, var(--text) 70%, transparent);
+}
+
+html.tauri .turn-process-sticky[data-open]::before {
+  background: color-mix(in srgb, var(--chat-canvas) 48%, transparent);
 }
 
 .turn-process {
@@ -4034,15 +4049,20 @@ button.action-time:hover {
 }
 
 .task-preview-body {
+  display: block;
   flex: 1 1 auto;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 14px 20px 8px;
+  /* Block, not flex: a flex scrollport drops padding-bottom from
+     scrollHeight and pins sticky against the item. Top/bottom insets
+     live on `.task-preview-transcript` so sticky `top: header` is not
+     doubled and the last row can clear the overlay composer. */
+  --transcript-pad-inline: 20px;
+  padding: 0 var(--transcript-pad-inline);
   overflow-y: auto;
   overflow-anchor: none;
   overscroll-behavior: none;
   scrollbar-gutter: stable both-edges;
+  container-type: inline-size;
 }
 
 .chat-viewport:has(.turn-rail) .task-preview-body,
@@ -4058,6 +4078,11 @@ button.action-time:hover {
   max-width: var(--chat-column-max);
   min-width: 0;
   margin: 0 auto;
+  padding-top: calc(var(--top-inset, 0px) + 14px);
+  /* Inside the scroll content so it still works if a later rule forces
+     the scroller back to display:flex (padding on a flex scrollport is
+     not reachable). max() covers an unmeasured 0px variable. */
+  padding-bottom: calc(max(var(--chat-composer-height, 8rem), 8rem) + 16px);
 }
 
 .task-preview-note {
@@ -4084,6 +4109,11 @@ button.action-time:hover {
   min-width: 0;
   border-top: 0.5px solid var(--border);
   background: var(--surface);
+}
+
+.task-preview-composer.chat-overlay-footer {
+  border-top: 0;
+  background: transparent;
 }
 
 .task-preview-composer .composer-wrap {
@@ -12355,8 +12385,14 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   padding-bottom: 16px;
 }
 
+.attachment-preview-body.task-preview-body {
+  display: block;
+}
+
 .chat-viewport > .task-preview-body {
-  padding-block: calc(var(--top-inset) + 14px) 8px;
+  /* Bottom clearance lives on `.task-preview-transcript` so a flex
+     scrollport cannot swallow it. */
+  padding-block: 0;
 }
 
 .chat-overlay-header,
@@ -12382,7 +12418,17 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   z-index: -1;
   background: color-mix(in srgb, var(--chat-canvas) 90%, transparent);
   backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   mask-image: linear-gradient(to bottom, var(--text) 78%, transparent);
+}
+
+/* Expanded process fold continues the header glass; drop the header fade so
+   the two layers meet as one pane. */
+.chat-pane:has(.turn-process-sticky[data-open]) .chat-overlay-header::before,
+.task-preview-pane:has(.turn-process-sticky[data-open]) .chat-overlay-header::before,
+.task-preview-card:has(.turn-process-sticky[data-open]) .chat-overlay-header::before {
+  mask-image: none;
+  -webkit-mask-image: none;
 }
 
 .chat-overlay-footer::before {
@@ -12404,6 +12450,13 @@ html.tauri .chat-overlay-header::before {
   mask-image: linear-gradient(to bottom, var(--text) 45%, transparent);
 }
 
+html.tauri .chat-pane:has(.turn-process-sticky[data-open]) .chat-overlay-header::before,
+html.tauri .task-preview-pane:has(.turn-process-sticky[data-open]) .chat-overlay-header::before,
+html.tauri .task-preview-card:has(.turn-process-sticky[data-open]) .chat-overlay-header::before {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
 html.tauri .chat-overlay-footer::before {
   height: min(100%, 64px);
 }
@@ -12420,7 +12473,7 @@ html.tauri .chat-viewport > .transcript {
 }
 
 html.tauri .chat-viewport > .task-preview-body {
-  padding-block: calc(var(--top-inset) + 14px) calc(var(--bottom-inset) + 8px);
+  padding-block: 0;
 }
 
 .chat-overlay-header :is(button, [title]),
@@ -15404,7 +15457,9 @@ html[data-reduce-effects] .connection-panel,
 html[data-reduce-effects] .drop-overlay,
 html[data-reduce-effects] .attachment-preview-overlay::before,
 html[data-reduce-effects] .image-lightbox-stage,
-html[data-reduce-effects] .dialog-overlay {
+html[data-reduce-effects] .dialog-overlay,
+html[data-reduce-effects] .chat-overlay-header::before,
+html[data-reduce-effects] .turn-process-sticky[data-open]::before {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -15413,12 +15468,21 @@ html[data-reduce-effects] .connection-panel {
   background: var(--surface);
 }
 
+html[data-reduce-effects] .chat-overlay-header::before,
+html[data-reduce-effects] .turn-process-sticky[data-open]::before {
+  background: var(--chat-canvas);
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .topbar,
   .connection-panel,
   .drop-overlay,
   .attachment-preview-overlay::before,
-  .image-lightbox-stage {
+  .image-lightbox-stage,
+  .chat-overlay-header::before,
+  .turn-process-sticky[data-open]::before {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }

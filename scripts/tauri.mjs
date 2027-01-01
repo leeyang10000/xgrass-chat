@@ -5,7 +5,7 @@
 // app so it can attach to this console for Ctrl+C. Global Cargo config is never
 // modified.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -66,9 +66,9 @@ export function parseOptionValue(args, name) {
 /**
  * Pure planning helper for the Windows desktop dev console bridge.
  * The GUI-subsystem desktop app cannot receive console Ctrl+C events unless
- * it knows to attach to the launching terminal's console. On Windows dev only
- * we also let the Tauri CLI handle the console interrupt itself instead of
- * force-killing it, so it can clean up Vite and its child processes.
+ * it knows to attach to the launching terminal's console. On Windows desktop
+ * `dev`, the launcher kills the Tauri CLI process tree on Ctrl+C instead of
+ * forwarding SIGINT (which is a no-op to grandchildren on Windows).
  */
 export function planWindowsDevConsole({ platform, args, env = process.env }) {
   const nextEnv = { ...env };
@@ -77,6 +77,42 @@ export function planWindowsDevConsole({ platform, args, env = process.env }) {
   }
   nextEnv[WINDOWS_DEV_CONSOLE_ENV] = "1";
   return { env: nextEnv, enabled: true, forwardInterrupt: false };
+}
+
+/** Windows desktop `tauri dev`: Ctrl+C must kill the CLI tree immediately. */
+export function shouldKillTreeOnInterrupt({ platform, forwardInterrupt }) {
+  return platform === "win32" && !forwardInterrupt;
+}
+
+/**
+ * How the launcher should finish after the Tauri CLI exits.
+ * Re-raising SIGINT on Windows makes npm.cmd print `Terminate batch job (Y/N)?`
+ * and leave the terminal stuck; exit with a code instead.
+ */
+export function launcherChildExit({
+  platform,
+  code,
+  signal,
+  interrupted = false,
+}) {
+  if (platform === "win32") {
+    return { kind: "exit", code: interrupted ? 0 : (code ?? 0) };
+  }
+  if (signal) return { kind: "resignal", signal };
+  return { kind: "exit", code: code ?? 1 };
+}
+
+function killProcessTree(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    // already gone
+  }
 }
 
 export function runnerEnvName(triple) {
@@ -334,6 +370,8 @@ async function main() {
     env: plan.env,
   });
 
+  let interrupted = false;
+  let exiting = false;
   const forward = (signal) => {
     try {
       child.kill(signal);
@@ -341,12 +379,37 @@ async function main() {
       // child already gone
     }
   };
-  process.on("SIGINT", () => {
-    // On Windows desktop dev the CLI shares this console and receives the
-    // console interrupt itself; forwarding with child.kill would hard-kill it
-    // before it can clean up Vite. The desktop app exits via its Ctrl+C handler.
-    if (windowsPlan.forwardInterrupt) forward("SIGINT");
-  });
+  const finish = (code, signal) => {
+    if (exiting) return;
+    exiting = true;
+    cleanup();
+    const exitPlan = launcherChildExit({
+      platform: process.platform,
+      code,
+      signal,
+      interrupted,
+    });
+    if (exitPlan.kind === "resignal") {
+      process.removeAllListeners(exitPlan.signal);
+      process.kill(process.pid, exitPlan.signal);
+      return;
+    }
+    process.exit(exitPlan.code);
+  };
+  const onInterrupt = () => {
+    interrupted = true;
+    if (shouldKillTreeOnInterrupt({
+      platform: process.platform,
+      forwardInterrupt: windowsPlan.forwardInterrupt,
+    })) {
+      killProcessTree(child.pid);
+      finish(0, "SIGINT");
+      return;
+    }
+    forward("SIGINT");
+  };
+  process.on("SIGINT", onInterrupt);
+  process.on("SIGBREAK", onInterrupt);
   process.on("SIGTERM", () => forward("SIGTERM"));
   process.on("SIGHUP", () => forward("SIGHUP"));
 
@@ -356,13 +419,7 @@ async function main() {
     process.exit(1);
   });
   child.on("exit", (code, signal) => {
-    cleanup();
-    if (signal) {
-      process.removeAllListeners(signal);
-      process.kill(process.pid, signal);
-      return;
-    }
-    process.exit(code ?? 1);
+    finish(code, signal);
   });
 }
 
