@@ -677,7 +677,14 @@ private fun ProviderEditorPage(
     }
     BackHandler { requestBack() }
 
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .imePadding()
+            .navigationBarsPadding()
+            .dismissKeyboardOnTap(),
+    ) {
         TopBar(
             title = if (form.isNew) "添加提供商" else "编辑提供商",
             subtitle = "正在配置：${form.displayName.ifBlank { form.id ?: "新提供商" }}",
@@ -685,7 +692,7 @@ private fun ProviderEditorPage(
             actions = { Text("保存", color = if (form.saving) c.muted else c.blue, fontWeight = FontWeight.Medium, modifier = Modifier.clickable(enabled = !form.saving) { onSave(form) }.padding(12.dp)) },
         )
         DividerLine()
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Column(Modifier.fillMaxSize().dismissKeyboardOnTap().verticalScroll(rememberScrollState()).padding(16.dp)) {
             Text(
                 "这些设置保存在节点上；提供商标识：${form.id ?: "保存后自动生成"}（${when (form.source) { "builtin" -> "内置"; "catalog" -> "目录"; else -> "自定义" }}）",
                 color = c.muted, fontSize = 11.sp,

@@ -1054,7 +1054,14 @@ private fun McpEditorPage(
         if (dirty) confirmDiscard = true else onBack()
     }
     BackHandler { requestBack() }
-    Column(Modifier.fillMaxSize().background(c.bg).imePadding().navigationBarsPadding()) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .imePadding()
+            .navigationBarsPadding()
+            .dismissKeyboardOnTap(),
+    ) {
         TopBar(
             title = if (draft.originalName == null) "添加 MCP 服务器" else "编辑 MCP 服务器",
             subtitle = "正在配置：${draft.name.ifBlank { "新服务器" }}",
@@ -1064,7 +1071,7 @@ private fun McpEditorPage(
             },
         )
         DividerLine()
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Column(Modifier.fillMaxSize().dismissKeyboardOnTap().verticalScroll(rememberScrollState()).padding(16.dp)) {
             FieldLabel("名称")
             XTextField(
                 value = draft.name, onValueChange = { onChange(draft.copy(name = it, error = null)) },

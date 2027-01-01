@@ -7,7 +7,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,6 +41,7 @@ import com.xgrass.chat.ui.PreviewRequest
 import com.xgrass.chat.ui.PreviewScreen
 import com.xgrass.chat.ui.SettingsScreen
 import com.xgrass.chat.ui.KeyboardBackPolicy
+import com.xgrass.chat.ui.dismissKeyboardOnTap
 import com.xgrass.chat.ui.XgrassTheme
 import com.xgrass.chat.ui.apps.AppViewerScreen
 import com.xgrass.chat.ui.apps.AppsLaunchpadScreen
@@ -384,5 +384,5 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 private fun FullScreenOverlay(transparent: Boolean = false, content: @Composable () -> Unit) {
     val background = if (transparent) Modifier else Modifier.background(LocalXColors.current.bg)
     // Keep taps on empty areas of a modal page from hitting the chat behind it.
-    Box(Modifier.fillMaxSize().then(background).pointerInput(Unit) {}) { content() }
+    Box(Modifier.fillMaxSize().then(background).dismissKeyboardOnTap()) { content() }
 }

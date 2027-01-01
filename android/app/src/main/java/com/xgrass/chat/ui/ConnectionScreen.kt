@@ -266,7 +266,7 @@ internal fun ConnectionPanelHost(
     val c = LocalXColors.current
     val shape = RoundedCornerShape(16.dp)
     BoxWithConstraints(
-        Modifier.fillMaxSize().background(c.bg).drawBehind {
+        Modifier.fillMaxSize().dismissKeyboardOnTap().background(c.bg).drawBehind {
             val step = 28.dp.toPx()
             val line = c.text.copy(alpha = if (c.dark) .10f else .08f)
             for (i in 0..(size.width / step).toInt()) drawLine(line, Offset(i * step, 0f), Offset(i * step, size.height), 1.dp.toPx())

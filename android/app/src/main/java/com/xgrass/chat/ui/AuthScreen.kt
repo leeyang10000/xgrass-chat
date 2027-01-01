@@ -82,7 +82,7 @@ fun AuthContent(
     val session by container.nodeManager.info.collectAsState()
 
     val user = account.user
-    Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+    Column(modifier.fillMaxWidth().dismissKeyboardOnTap().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
         NoticeBanner("节点会保留一把初始化中继密钥（不可删除），只用于远程访问，不锁局域网。局域网未添加其他用户密钥前可免密连接。新 Key 只显示一次。")
         Spacer(Modifier.height(12.dp))

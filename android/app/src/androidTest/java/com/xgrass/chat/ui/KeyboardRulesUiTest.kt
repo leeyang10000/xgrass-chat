@@ -1,16 +1,22 @@
 package com.xgrass.chat.ui
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.xgrass.chat.data.AppearanceState
 import org.junit.Assert.assertEquals
@@ -82,6 +88,27 @@ class KeyboardRulesUiTest {
             assertTrue(focused)
             assertEquals(0, submitted)
         }
+    }
+
+    @Test
+    fun tappingOutsideFieldClearsFocus() {
+        var focused by mutableStateOf(false)
+        compose.setContent {
+            XgrassTheme(AppearanceState()) {
+                Column(Modifier.dismissKeyboardOnTap()) {
+                    XTextField(
+                        value = "hello",
+                        onValueChange = {},
+                        onFocusChanged = { focused = it },
+                    )
+                    Box(Modifier.size(80.dp).testTag("outside"))
+                }
+            }
+        }
+        compose.onNode(hasSetTextAction()).performClick()
+        compose.runOnIdle { assertTrue(focused) }
+        compose.onNodeWithTag("outside").performClick()
+        compose.runOnIdle { assertFalse(focused) }
     }
 
     @Test

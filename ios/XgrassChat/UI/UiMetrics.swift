@@ -654,6 +654,25 @@ func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
+/// Window taps dismiss the keyboard unless they landed in a text field.
+/// Do not treat first-responder *ancestors* as inputs: SwiftUI hosting views
+/// can be first responder while a settings form is focused, which would
+/// swallow every outside tap.
+enum KeyboardDismissPolicy {
+    static func shouldDismiss(from view: UIView?) -> Bool {
+        var current = view
+        while let node = current {
+            if isTextInput(node) { return false }
+            current = node.superview
+        }
+        return true
+    }
+
+    static func isTextInput(_ view: UIView) -> Bool {
+        view is UITextField || view is UITextView
+    }
+}
+
 /// Tracks IME visibility from keyboard notifications. `willHide` is ignored so
 /// a tap that resigns first-responder still sees the keyboard as present.
 enum KeyboardPresence {
@@ -915,9 +934,28 @@ final class DrawerSwipeInstaller: UIView, UIGestureRecognizerDelegate {
 final class KeyboardDismissInstaller: UIView, UIGestureRecognizerDelegate {
     private var tap: UITapGestureRecognizer?
 
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        backgroundColor = .clear
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard tap == nil, let window else { return }
+        attach()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        if newWindow == nil { detach() }
+        super.willMove(toWindow: newWindow)
+    }
+
+    private func attach() {
+        detach()
+        guard let window else { return }
         let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         recognizer.cancelsTouchesInView = false
         recognizer.delegate = self
@@ -925,26 +963,17 @@ final class KeyboardDismissInstaller: UIView, UIGestureRecognizerDelegate {
         tap = recognizer
     }
 
-    override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil {
-            if let tap {
-                tap.view?.removeGestureRecognizer(tap)
-                self.tap = nil
-            }
+    private func detach() {
+        if let tap {
+            tap.view?.removeGestureRecognizer(tap)
+            self.tap = nil
         }
-        super.willMove(toWindow: newWindow)
     }
 
     @objc private func handleTap() { dismissKeyboard() }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        var view: UIView? = touch.view
-        while let current = view {
-            if current is UITextField || current is UITextView { return false }
-            if current.isFirstResponder { return false }
-            view = current.superview
-        }
-        return true
+        KeyboardDismissPolicy.shouldDismiss(from: touch.view)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {

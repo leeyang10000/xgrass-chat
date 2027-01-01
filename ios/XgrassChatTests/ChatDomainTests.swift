@@ -499,6 +499,27 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertTrue(lanGuest.secondaryIsStatus)
     }
 
+    func testKeyboardDismissSkipsTextFieldsNotHostingAncestors() {
+        final class HostView: UIView {
+            override var canBecomeFirstResponder: Bool { true }
+        }
+        let field = UITextField()
+        let label = UILabel()
+        let button = UIButton()
+        let host = HostView()
+        host.addSubview(label)
+        XCTAssertFalse(KeyboardDismissPolicy.shouldDismiss(from: field))
+        XCTAssertFalse(KeyboardDismissPolicy.shouldDismiss(from: UITextView()))
+        XCTAssertTrue(KeyboardDismissPolicy.shouldDismiss(from: label))
+        XCTAssertTrue(KeyboardDismissPolicy.shouldDismiss(from: button))
+        XCTAssertTrue(host.becomeFirstResponder())
+        XCTAssertTrue(
+            KeyboardDismissPolicy.shouldDismiss(from: label),
+            "A first-responder SwiftUI host must not block taps on labels"
+        )
+        XCTAssertFalse(KeyboardDismissPolicy.shouldDismiss(from: field))
+    }
+
     func testEmptyChatAwaitsSessionDataUntilHistoryOrStreamReady() {
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: true).awaitingSessionData)
         XCTAssertTrue(ChatState(streamStatus: "connecting", loadingHistory: false).awaitingSessionData)

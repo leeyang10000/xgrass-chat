@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.activity.compose.BackHandler
@@ -54,6 +55,8 @@ import android.view.inputmethod.InputMethodManager
 import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -319,6 +322,28 @@ internal fun View.showIme() {
         }
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+    }
+}
+
+internal fun View.hideIme() {
+    context.findActivity()?.window?.let { window ->
+        WindowCompat.getInsetsController(window, this).hide(WindowInsetsCompat.Type.ime())
+    }
+    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    imm?.hideSoftInputFromWindow(windowToken, 0)
+}
+
+/** Tap empty chrome (labels, padding) to unfocus and close the IME. Clickable children still win. */
+internal fun Modifier.dismissKeyboardOnTap(): Modifier = composed {
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    pointerInput(Unit) {
+        detectTapGestures(onTap = {
+            focusManager.clearFocus()
+            keyboard?.hide()
+            view.hideIme()
+        })
     }
 }
 
@@ -603,9 +628,11 @@ fun KeyboardBackPolicy() {
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
     BackHandler(enabled = imeVisible) {
         focusManager.clearFocus()
         keyboard?.hide()
+        view.hideIme()
     }
 }
 

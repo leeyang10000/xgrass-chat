@@ -182,6 +182,7 @@ struct SettingsPageScroll<Content: View>: View {
     @Environment(\.xColors) private var c
     var body: some View {
         ScrollView { VStack(alignment: .leading, spacing: 14) { content }.padding(16).padding(.bottom, 30) }
+            .scrollDismissesKeyboard(.immediately)
             .background(c.bg)
     }
 }

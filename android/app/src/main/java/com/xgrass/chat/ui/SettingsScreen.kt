@@ -220,7 +220,12 @@ internal fun SettingsSubScaffold(
 @Composable
 internal fun SettingsPageScroll(content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).padding(bottom = 30.dp),
+        Modifier
+            .fillMaxSize()
+            .dismissKeyboardOnTap()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp)
+            .padding(bottom = 30.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp), content = content,
     )
 }
