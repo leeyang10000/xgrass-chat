@@ -212,6 +212,7 @@ pub fn api_route_methods(path: &str) -> Option<&'static [ApiMethod]> {
         | "/api/models/list"
         | "/api/env-status"
         | "/api/appearance"
+        | "/api/open-url"
         | "/api/browser-profile/clear"
         | "/api/cua/check"
         | "/api/cua/revoke"
@@ -703,6 +704,7 @@ mod tests {
             ("POST", "/api/models/list"),
             ("POST", "/api/env-status"),
             ("POST", "/api/appearance"),
+            ("POST", "/api/open-url"),
             ("POST", "/api/browser-profile/clear"),
             ("POST", "/api/cua/check"),
             ("POST", "/api/cua/revoke"),

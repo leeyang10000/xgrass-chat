@@ -191,6 +191,7 @@ impl Db {
                 "codeBlockCollapsed" => settings.code_block_collapsed = Some(value != "0"),
                 "allowUnlimitedThinking" => settings.allow_unlimited_thinking = Some(value != "0"),
                 "previewMode" => settings.preview_mode = Some(value),
+                "linkOpen" => settings.link_open = Some(value),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
                 "webSearchApiKey" => settings.web_search_api_key = Some(value),
@@ -280,6 +281,7 @@ impl Db {
             fields.push(("allowUnlimitedThinking", bool_field(value)));
         }
         push_field(&mut fields, "previewMode", &settings.preview_mode);
+        push_field(&mut fields, "linkOpen", &settings.link_open);
         push_field(
             &mut fields,
             "webSearchProvider",

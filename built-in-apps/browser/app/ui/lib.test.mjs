@@ -80,12 +80,12 @@ test("modifier bitmask matches CDP alt/ctrl/meta/shift bits", () => {
 
 test("quality presets map to jpeg quality and frame stride", () => {
   assert.deepEqual(Lib.qualityPreset("smooth"), { name: "smooth", jpeg: 50, everyNthFrame: 2 });
-  assert.deepEqual(Lib.qualityPreset("balanced"), { name: "balanced", jpeg: 80, everyNthFrame: 1 });
-  assert.deepEqual(Lib.qualityPreset("sharp"), { name: "sharp", jpeg: 92, everyNthFrame: 1 });
+  assert.deepEqual(Lib.qualityPreset("balanced"), { name: "balanced", jpeg: 88, everyNthFrame: 1 });
+  assert.deepEqual(Lib.qualityPreset("sharp"), { name: "sharp", jpeg: 96, everyNthFrame: 1 });
   assert.equal(Lib.normalizeQuality("sharp"), "sharp");
   assert.equal(Lib.normalizeQuality("bogus"), "balanced");
   assert.equal(Lib.normalizeQuality(null), "balanced");
-  assert.deepEqual(Lib.qualityPreset(undefined), { name: "balanced", jpeg: 80, everyNthFrame: 1 });
+  assert.deepEqual(Lib.qualityPreset(undefined), { name: "balanced", jpeg: 88, everyNthFrame: 1 });
 });
 
 test("pointer move throttle and double-click detection", () => {
@@ -117,7 +117,8 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
     "host API base is resolved from the nested UI path",
   );
   assert.ok(app.includes("apiBase + \"/stream\""), "websocket uses the host capability base");
-  assert.ok(app.includes("void createTab(normalized)"), "address bar creates a tab when none is open");
+  assert.ok(app.includes("createWebviewTab(normalized)"), "address bar opens a webview tab when none is open");
+  assert.ok(app.includes("openInBackground"), "the Local pill has an Open in background action");
   assert.ok(app.includes("clickCount"), "double-click sends clickCount");
   assert.ok(app.includes('msg.code === "BUSY"'), "BUSY overflow errors are ignored");
   assert.ok(app.includes("takeControl"), "agent tabs expose take-control");
@@ -136,6 +137,8 @@ test("browser static UI uses safe DOM APIs and dedicated auth", () => {
   assert.ok(html.includes("lib.js") && html.includes("app.js"));
   assert.ok(html.includes('id="quality"'), "toolbar has a quality selector");
   assert.ok(html.includes('id="control-overlay"'), "canvas has a control overlay");
+  assert.ok(html.includes('id="background-open"'), "omnibar has Open in background");
+  assert.ok(html.includes('id="page-frame-wrap"'), "stage hosts an in-app webview");
   assert.ok(!/https?:\/\//.test(html), "static UI must not embed external URLs");
 });
 
@@ -443,6 +446,12 @@ function createBrowserUiHarness(initialTabs, options = {}) {
       child.parentNode = this;
       return child;
     }
+    removeChild(child) {
+      const index = this.children.indexOf(child);
+      if (index !== -1) this.children.splice(index, 1);
+      if (child) child.parentNode = null;
+      return child;
+    }
     querySelector(selector) {
       if (selector === 'option[value="smooth"]') return this._options && this._options.smooth;
       if (selector === 'option[value="balanced"]') return this._options && this._options.balanced;
@@ -492,7 +501,8 @@ function createBrowserUiHarness(initialTabs, options = {}) {
   const directed = [
     "error-bar", "connection-status", "tab-list", "new-tab", "back-btn", "forward-btn",
     "reload-btn", "address-form", "address", "quality", "stage", "empty", "empty-text",
-    "empty-new", "canvas-wrap", "preview-video", "canvas", "ime", "control-overlay",
+    "empty-new", "canvas-wrap", "page-frame-wrap", "background-open", "background-open-label",
+    "preview-video", "canvas", "ime", "control-overlay",
     "control-overlay-text", "control-overlay-btn", "tab-hint", "sync-indicator", "toast",
   ];
   const elements = {};
@@ -507,6 +517,7 @@ function createBrowserUiHarness(initialTabs, options = {}) {
   };
   elements["preview-video"].hidden = true;
   elements["canvas-wrap"].hidden = true;
+  elements["page-frame-wrap"].hidden = true;
   elements.empty.hidden = true;
   elements.stage.clientWidth = 800;
   elements.stage.clientHeight = 600;
@@ -1404,15 +1415,16 @@ test("rapid creates show placeholders immediately and late results never steal f
 
   // Three clicks in one tick are all accepted; the tab bar repaints
   // synchronously with selectable, cancellable placeholders.
-  harness.elements["new-tab"].dispatch("click");
-  harness.elements["new-tab"].dispatch("click");
-  harness.elements["new-tab"].dispatch("click");
+  harness.elements["background-open"].dispatch("click");
+  harness.elements["background-open"].dispatch("click");
+  harness.elements["background-open"].dispatch("click");
   assert.equal(pendingPosts.length, 3, "three POST requests started concurrently");
   assert.equal(new Set(pendingPosts.map((post) => post.body.clientRequestId)).size, 3);
   let nodes = harness.elements["tab-list"].children;
   assert.equal(nodes.length, 4, "tab-a plus three placeholders");
   assert.equal(nodes[3].getAttribute("aria-selected"), "true", "latest placeholder selected immediately");
   assert.equal(harness.elements["new-tab"].disabled, false, "new-tab is not globally locked");
+  assert.equal(harness.elements["background-open"].disabled, false, "background-open stays enabled under the cap");
   // A slow 2 second response does not block the UI or the placeholder.
   harness.advance(2000);
   assert.equal(harness.elements["tab-list"].children.length, 4);
@@ -1465,7 +1477,7 @@ test("cancelling a placeholder returns to the previous tab and closes a late rea
       resolvePost = { body: JSON.parse(options.body), resolve: () => resolve(response) };
     });
   });
-  harness.elements["new-tab"].dispatch("click");
+  harness.elements["background-open"].dispatch("click");
   let nodes = harness.elements["tab-list"].children;
   assert.equal(nodes.length, 2);
   assert.equal(nodes[1].getAttribute("aria-selected"), "true");
@@ -1713,6 +1725,7 @@ test("stale tabs snapshots are ignored by revision and reconnect re-subscribes t
 test("pending create cap keeps the UI responsive without queuing extra POST requests", async () => {
   const harness = createBrowserUiHarness([]);
   await openAuthedSocket(harness);
+  harness.elements.address.value = "https://example.com";
   const pendingPosts = [];
   harness.setFetchInterceptor(({ method, options, defaultFetch }) => {
     if (method !== "POST") return undefined;
@@ -1721,14 +1734,15 @@ test("pending create cap keeps the UI responsive without queuing extra POST requ
       pendingPosts.push({ body: JSON.parse(options.body), resolve: () => resolve(response) });
     });
   });
-  for (let i = 0; i < 10; i += 1) harness.elements["new-tab"].dispatch("click");
+  for (let i = 0; i < 10; i += 1) harness.elements["background-open"].dispatch("click");
   assert.equal(pendingPosts.length, 8, "at most eight in-flight creates");
   assert.equal(harness.elements["tab-list"].children.length, 8);
-  assert.equal(harness.elements["new-tab"].disabled, true);
+  assert.equal(harness.elements["new-tab"].disabled, false, "webview new-tab stays available");
+  assert.equal(harness.elements["background-open"].disabled, true);
   pendingPosts.forEach((post) => post.resolve());
   await flushAsync();
   assert.equal(harness.elements["tab-list"].children.length, 8);
-  assert.equal(harness.elements["new-tab"].disabled, false);
+  assert.equal(harness.elements["background-open"].disabled, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -1746,6 +1760,15 @@ test("omnibox validation accepts only http(s) targets the URL parser accepts", (
   assert.equal(Lib.validateAddress("hello world").ok, false);
   assert.equal(Lib.validateAddress("hello world").reason, "invalid");
   assert.equal(Lib.validateAddress("https://").ok, false);
+});
+
+test("webview tab ids and titles stay local to the shell", () => {
+  assert.equal(Lib.isWebviewTabId("webview:1"), true);
+  assert.equal(Lib.isWebviewTabId("tab-a"), false);
+  assert.equal(Lib.isWebviewTab({ surface: "webview", id: "webview:1" }), true);
+  assert.equal(Lib.isWebviewTab({ owner: "user", id: "tab-a" }), false);
+  assert.equal(Lib.webviewTitleFromUrl("https://example.com/path"), "example.com");
+  assert.equal(Lib.webviewTitleFromUrl("about:blank"), "");
 });
 
 test("tab grouping keeps the person's tabs first and each Agent task together without mutating input", () => {
@@ -2013,13 +2036,38 @@ test("Ctrl+L, Ctrl+Tab, Ctrl+W and Ctrl+T drive the shell and are not forwarded 
 
   const created = pressShellKey(harness, { key: "t", ctrlKey: true });
   assert.equal(created.prevented, true);
-  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 1);
-  assert.equal(elements["tab-list"].children.length, 3, "a placeholder appears immediately");
+  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 0);
+  assert.equal(elements["tab-list"].children.length, 3, "a webview tab appears immediately");
+  assert.ok(String(elements["tab-list"].children[0].getAttribute("data-tab-id") || "").startsWith("webview:"));
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
 
   const closed = pressShellKey(harness, { key: "w", ctrlKey: true });
   assert.equal(closed.prevented, true);
   assert.equal(elements["tab-list"].children.length, 2, "the selected tab closes immediately");
+});
+
+test("Open in background starts an engine tab; plus and typed URLs stay webview", async () => {
+  const harness = await bootShellHarness([]);
+  const { elements } = harness;
+  elements.address.value = "example.com";
+  elements["background-open"].dispatch("click");
+  await flushAsync();
+  const enginePosts = () => harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs"));
+  assert.equal(enginePosts().length, 1, "background-open POSTs /tabs");
+  assert.equal(elements["page-frame-wrap"].hidden, true, "engine pending does not use the webview");
+
+  elements["new-tab"].dispatch("click");
+  assert.equal(enginePosts().length, 1, "plus does not POST /tabs");
+  const ids = elements["tab-list"].children.map((node) => node.getAttribute("data-tab-id") || "");
+  assert.ok(ids.some((id) => id.startsWith("webview:")), "plus adds a webview tab");
+
+  const webviewId = ids.find((id) => id.startsWith("webview:"));
+  elements["tab-list"].children.find((node) => node.getAttribute("data-tab-id") === webviewId).dispatch("click");
+  elements.address.value = "https://example.org/docs";
+  elements["address-form"].dispatch("submit");
+  assert.equal(enginePosts().length, 1, "address submit on a webview does not POST /tabs");
+  assert.equal(elements["page-frame-wrap"].hidden, false);
+  assert.equal(elements["canvas-wrap"].hidden, true);
 });
 
 test("empty state explains itself, keeps the address bar usable, and a typed URL opens a tab", async () => {
@@ -2029,16 +2077,18 @@ test("empty state explains itself, keeps the address bar usable, and a typed URL
   assert.equal(elements.empty.hidden, false);
   assert.equal(elements["canvas-wrap"].hidden, true);
   assert.equal(elements["empty-title"].textContent, "No tabs open");
-  assert.ok(elements["empty-text"].textContent.includes("blank"));
+  assert.ok(elements["empty-text"].textContent.includes("webview"));
   assert.equal(elements["empty-new"].hidden, false);
   assert.equal(elements.address.disabled, false, "you can type an address with no tab open");
   assert.equal(elements["control-overlay"].hidden, true);
 
   elements.address.value = "example.com";
   elements["address-form"].dispatch("submit");
-  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 1);
-  assert.equal(elements["empty-title"].textContent, "Creating tab…");
-  assert.equal(elements["empty-new"].hidden, true);
+  assert.equal(harness.fetchCalls.filter((call) => call.method === "POST" && call.url.includes("/tabs")).length, 0);
+  assert.equal(elements.empty.hidden, true);
+  assert.equal(elements["page-frame-wrap"].hidden, false);
+  assert.equal(elements["canvas-wrap"].hidden, true);
+  assert.equal(elements["tab-list"].children.length, 1);
 });
 
 test("a quality stored on the host is applied once the host state is ready (no reload)", async () => {

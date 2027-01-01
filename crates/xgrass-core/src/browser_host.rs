@@ -1625,6 +1625,61 @@ struct RegistrationSpec {
     client_request_id: Option<String>,
 }
 
+/// Convert http(s) clicks on user tabs into `window.open(..., '_blank')` so
+/// they become new tabs when Settings → General → link open is `app`.
+const USER_LINK_NEW_TAB_SCRIPT: &str = r#"(function(){
+  if (window.__xgrassLinkNewTab) return;
+  window.__xgrassLinkNewTab = true;
+  document.addEventListener('click', function(event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var node = event.target;
+    var a = node && node.closest ? node.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#') return;
+    var url;
+    try { url = new URL(a.href, location.href); } catch (error) { return; }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+    if (url.origin === location.origin && url.pathname === location.pathname && url.search === location.search) return;
+    event.preventDefault();
+    event.stopPropagation();
+    window.open(url.href, '_blank', 'noopener');
+  }, true);
+})();"#;
+
+async fn inject_user_link_new_tab(
+    inner: &Arc<HostInner>,
+    instance: &Arc<Instance>,
+    session_id: &str,
+) {
+    if inner
+        .settings
+        .read()
+        .expect("settings lock")
+        .link_open_name()
+        != "app"
+    {
+        return;
+    }
+    let source = json!({ "source": USER_LINK_NEW_TAB_SCRIPT });
+    let _ = instance
+        .cdp
+        .call(
+            Some(session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            source.clone(),
+        )
+        .await;
+    let _ = instance
+        .cdp
+        .call(
+            Some(session_id),
+            "Runtime.evaluate",
+            json!({ "expression": USER_LINK_NEW_TAB_SCRIPT }),
+        )
+        .await;
+}
+
 /// Shared target registration: attach (flattened), enable Page, refresh the
 /// current URL/title, verify the target still exists, then write `TabRecord`
 /// and notify listeners. The caller must already hold the target claim.
@@ -1679,6 +1734,9 @@ async fn finish_target_registration(
     );
     let (page_enable_result, target_info_result) = tokio::join!(page_enable, target_info_call);
     let _ = page_enable_result;
+    if matches!(spec.owner, TabOwner::User) {
+        inject_user_link_new_tab(inner, instance, &session_id).await;
+    }
     let info = target_info_result.ok();
     let target_info = info.as_ref().and_then(|value| value.get("targetInfo"));
     let confirmed_target = target_info
@@ -3266,8 +3324,8 @@ impl QualityPreset {
     fn jpeg_quality(self) -> u32 {
         match self {
             Self::Smooth => 50,
-            Self::Balanced => 80,
-            Self::Sharp => 92,
+            Self::Balanced => 88,
+            Self::Sharp => 96,
         }
     }
 
@@ -3297,6 +3355,10 @@ const RELAY_WINDOW: Duration = Duration::from_secs(5);
 const RELAY_WINDOW_MAX_BYTES: usize = 1_250_000;
 const DEFAULT_CAPTURE_MAX_WIDTH: u32 = 1280;
 const DEFAULT_CAPTURE_MAX_HEIGHT: u32 = 720;
+const BALANCED_CAPTURE_MAX_WIDTH: u32 = 1920;
+const BALANCED_CAPTURE_MAX_HEIGHT: u32 = 1080;
+const SHARP_CAPTURE_MAX_WIDTH: u32 = 2560;
+const SHARP_CAPTURE_MAX_HEIGHT: u32 = 1440;
 
 /// Versioned binary JPEG envelope: `[version=1][header_len: u32 BE][JSON header][JPEG]`.
 pub(crate) fn encode_binary_frame(header: &Value, jpeg: &[u8]) -> Option<Vec<u8>> {
@@ -3427,7 +3489,29 @@ fn browser_launch_error_for_stderr(
     None
 }
 
+fn screencast_capture_max(quality: QualityPreset, profile: CaptureProfile) -> (u32, u32) {
+    let (base_width, base_height) = match quality {
+        QualityPreset::Sharp => (SHARP_CAPTURE_MAX_WIDTH, SHARP_CAPTURE_MAX_HEIGHT),
+        QualityPreset::Balanced => (BALANCED_CAPTURE_MAX_WIDTH, BALANCED_CAPTURE_MAX_HEIGHT),
+        QualityPreset::Smooth => (DEFAULT_CAPTURE_MAX_WIDTH, DEFAULT_CAPTURE_MAX_HEIGHT),
+    };
+    // 清晰 keeps full capture size. Other presets scale with the adaptive
+    // ladder, which is defined against 1280×720.
+    if quality == QualityPreset::Sharp {
+        return (base_width, base_height);
+    }
+    let scale_w = profile.max_width as f64 / f64::from(DEFAULT_CAPTURE_MAX_WIDTH);
+    let scale_h = profile.max_height as f64 / f64::from(DEFAULT_CAPTURE_MAX_HEIGHT);
+    (
+        ((base_width as f64) * scale_w).round().max(1.0) as u32,
+        ((base_height as f64) * scale_h).round().max(1.0) as u32,
+    )
+}
+
 fn effective_jpeg_quality(quality: QualityPreset, profile: CaptureProfile) -> u32 {
+    if quality == QualityPreset::Sharp {
+        return quality.jpeg_quality();
+    }
     let base = quality.jpeg_quality() as i32;
     (base + profile.jpeg_delta).clamp(30, 92) as u32
 }
@@ -4079,8 +4163,8 @@ async fn start_screencast_with_stop(
             }),
         )
         .await;
-    let (max_width, max_height) =
-        capture_dimensions(width, height, dpr, profile.max_width, profile.max_height);
+    let (cap_width, cap_height) = screencast_capture_max(quality, profile);
+    let (max_width, max_height) = capture_dimensions(width, height, dpr, cap_width, cap_height);
     instance
         .cdp
         .call(
@@ -7216,7 +7300,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
 
         let quality = parse_quality(&json!({}));
         assert_eq!(quality, QualityPreset::Balanced);
-        assert_eq!((quality.jpeg_quality(), quality.every_nth_frame()), (80, 1));
+        assert_eq!((quality.jpeg_quality(), quality.every_nth_frame()), (88, 1));
         assert_eq!(
             parse_quality(&json!({ "quality": "smooth" })),
             QualityPreset::Smooth
@@ -7224,7 +7308,7 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         assert_eq!(QualityPreset::Smooth.every_nth_frame(), 2);
         assert_eq!(
             parse_quality(&json!({ "quality": "sharp" })).jpeg_quality(),
-            92
+            96
         );
         assert_eq!(
             parse_quality(&json!({ "quality": "bogus" })),
@@ -7788,6 +7872,35 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
         assert_eq!(
             capture_dimensions(1600.0, 900.0, 1.0, 1280, 720),
             (1280, 720)
+        );
+        // 清晰 keeps device pixels; 均衡 sits between 1080p and the old 720p cap.
+        assert_eq!(
+            screencast_capture_max(QualityPreset::Sharp, CAPTURE_PROFILES[3]),
+            (2560, 1440)
+        );
+        assert_eq!(
+            screencast_capture_max(QualityPreset::Balanced, CAPTURE_PROFILES[0]),
+            (1920, 1080)
+        );
+        assert_eq!(
+            screencast_capture_max(QualityPreset::Balanced, CAPTURE_PROFILES[3]),
+            (960, 540)
+        );
+        assert_eq!(
+            capture_dimensions(1600.0, 900.0, 1.5, 2560, 1440),
+            (2400, 1350)
+        );
+        assert_eq!(
+            capture_dimensions(1600.0, 900.0, 1.0, 1920, 1080),
+            (1600, 900)
+        );
+        assert_eq!(
+            effective_jpeg_quality(QualityPreset::Sharp, CAPTURE_PROFILES[3]),
+            96
+        );
+        assert_eq!(
+            effective_jpeg_quality(QualityPreset::Balanced, CAPTURE_PROFILES[3]),
+            64
         );
     }
 

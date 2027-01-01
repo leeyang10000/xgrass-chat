@@ -309,6 +309,10 @@ pub struct Settings {
     /// Desktop file preview: `tab` (right-pane tab, default) or `dialog`.
     /// Mobile clients ignore this field.
     pub preview_mode: Option<String>,
+    /// Where http(s) links open: `app` (a new tab in the built-in Browser,
+    /// default) or `external` (system browser). In-app page clicks also open
+    /// a new tab when this is `app`.
+    pub link_open: Option<String>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
 }
@@ -414,6 +418,11 @@ impl Settings {
         if let Some(value) = nonempty(&patch.preview_mode) {
             if matches!(value.as_str(), "tab" | "dialog") {
                 self.preview_mode = Some(value);
+            }
+        }
+        if let Some(value) = nonempty(&patch.link_open) {
+            if matches!(value.as_str(), "external" | "app") {
+                self.link_open = Some(value);
             }
         }
         if let Some(ratio) = patch.app_split_ratio {
@@ -716,6 +725,14 @@ impl Settings {
         match self.preview_mode.as_deref() {
             Some("dialog") => "dialog",
             _ => "tab",
+        }
+    }
+
+    /// Where http(s) links open: `app` (default) or `external`.
+    pub fn link_open_name(&self) -> &'static str {
+        match self.link_open.as_deref() {
+            Some("external") => "external",
+            _ => "app",
         }
     }
 
@@ -1896,6 +1913,42 @@ mod tests {
             ..Settings::default()
         });
         assert_eq!(loaded.preview_mode_name(), "tab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_open_round_trips_and_defaults_to_app() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("xgrass.db")).unwrap();
+
+        let mut settings = Settings::default();
+        assert_eq!(settings.link_open_name(), "app");
+        Settings::save(&db, &settings).unwrap();
+        assert_eq!(Settings::load(&db).unwrap().link_open_name(), "app");
+
+        settings.merge(Settings {
+            link_open: Some("external".into()),
+            ..Settings::default()
+        });
+        assert_eq!(settings.link_open_name(), "external");
+        Settings::save(&db, &settings).unwrap();
+        let mut loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.link_open.as_deref(), Some("external"));
+        assert_eq!(loaded.link_open_name(), "external");
+
+        loaded.merge(Settings::default());
+        assert_eq!(loaded.link_open_name(), "external");
+        loaded.merge(Settings {
+            link_open: Some("app".into()),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.link_open_name(), "app");
+        loaded.merge(Settings {
+            link_open: Some("popup".into()),
+            ..Settings::default()
+        });
+        assert_eq!(loaded.link_open_name(), "app");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

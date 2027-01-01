@@ -20,7 +20,7 @@ import {
   PanelRightClose,
   Settings,
 } from "lucide-react";
-import { transport } from "./transport";
+import { setOpenAppHandler, transport } from "./transport";
 import * as desktop from "./desktopBridge";
 import { connectionsOpenAfterReadyChange } from "./connectionLayer";
 import {
@@ -1175,6 +1175,11 @@ export default function App() {
     },
     [requestAppTicket],
   );
+
+  useEffect(() => {
+    setOpenAppHandler(openApp);
+    return () => setOpenAppHandler(null);
+  }, [openApp]);
 
   const handleOpenKnowledgeImport = useCallback(
     (artifactId: string) => {

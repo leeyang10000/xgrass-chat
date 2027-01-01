@@ -1090,6 +1090,7 @@ impl ChatService {
             "codeBlockCollapsed": stored.code_block_collapsed(),
             "allowUnlimitedThinking": stored.allow_unlimited_thinking(),
             "previewMode": stored.preview_mode_name(),
+            "linkOpen": stored.link_open_name(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1170,6 +1171,7 @@ impl ChatService {
         code_block_collapsed: Option<bool>,
         allow_unlimited_thinking: Option<bool>,
         preview_mode: Option<String>,
+        link_open: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
         settings.merge(Settings {
@@ -1191,6 +1193,7 @@ impl ChatService {
             code_block_collapsed,
             allow_unlimited_thinking,
             preview_mode,
+            link_open,
             ..Settings::default()
         });
         Settings::save(&self.inner.db, &settings)?;
@@ -4390,6 +4393,36 @@ impl ChatService {
             .open_app(&key, None)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Open an http(s) URL according to the `linkOpen` setting.
+    /// `external` leaves the actual OS/browser handoff to the client.
+    /// `app` starts the built-in Browser and focuses a new in-app webview tab.
+    pub async fn open_link(&self, url: &str) -> Result<Value, String> {
+        let parsed = parse_http_url(url)?;
+        let href = parsed.as_str().to_string();
+        let mode = self
+            .inner
+            .settings
+            .read()
+            .expect("settings lock")
+            .link_open_name();
+        if mode != "app" {
+            return Ok(json!({ "mode": "external", "url": href }));
+        }
+        let key = AppKey::parse("release:browser").map_err(|error| error.to_string())?;
+        self.inner
+            .apps
+            .open_app(&key, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.inner.apps.manager.publish_focus(&key, "url", &href);
+        Ok(json!({
+            "mode": "app",
+            "url": href,
+            "appKey": "release:browser",
+            "surface": "webview",
+        }))
     }
 
     /// Closing the right pane only forgets UI state; it never stops the app.
@@ -9489,8 +9522,7 @@ mod tests {
 
         let mut receiver = service.inner.apps.manager.subscribe_host_settings();
         let saved = service
-            .save_appearance(
-                Some("dark".into()),
+            .save_appearance(Some("dark".into()),
                 Some("forest".into()),
                 Some("en".into()),
                 None,
@@ -9498,6 +9530,7 @@ mod tests {
                 None,
                 None,
                 Some(16),
+                None,
                 None,
                 None,
                 None,
@@ -9558,8 +9591,8 @@ mod tests {
 
         // System theme resolves colorScheme while preserving the preference.
         service
-            .save_appearance(
-                Some("system".into()),
+            .save_appearance(Some("system".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12469,8 +12502,7 @@ mod tests {
         assert!(service.inner.interrupt_stop.load(Ordering::SeqCst));
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12488,17 +12520,18 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["onCrashTasks"], "continue");
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 Some("wait".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12518,12 +12551,12 @@ mod tests {
         assert!(service.inner.after_dispatch_wait.load(Ordering::SeqCst));
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12544,14 +12577,14 @@ mod tests {
 
         // The interrupt setting flips the flag the live runtime reads.
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12576,8 +12609,7 @@ mod tests {
         assert_eq!(service.settings()["imageRead"], "tool");
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12595,13 +12627,13 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["imageRead"], "direct");
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12613,6 +12645,7 @@ mod tests {
                 None,
                 None,
                 Some("tool".into()),
+                None,
                 None,
                 None,
                 None,
@@ -12631,8 +12664,7 @@ mod tests {
         assert_eq!(service.settings()["codeBlockCollapsed"], true);
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12650,22 +12682,38 @@ mod tests {
                 Some(false),
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
         // A patch without the field keeps the stored choice.
         let saved = service
-            .save_appearance(
-                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None,
+            .save_appearance(None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["codeBlockCollapsed"], false);
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12681,6 +12729,7 @@ mod tests {
                 None,
                 None,
                 Some(true),
+                None,
                 None,
                 None,
             )
@@ -12695,8 +12744,7 @@ mod tests {
         assert_eq!(service.settings()["allowUnlimitedThinking"], true);
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12714,21 +12762,37 @@ mod tests {
                 None,
                 Some(false),
                 None,
-            )
-            .unwrap();
-        assert_eq!(saved["allowUnlimitedThinking"], false);
-
-        let saved = service
-            .save_appearance(
-                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None,
-            )
-            .unwrap();
-        assert_eq!(saved["allowUnlimitedThinking"], false);
-
-        let saved = service
-            .save_appearance(
                 None,
+            )
+            .unwrap();
+        assert_eq!(saved["allowUnlimitedThinking"], false);
+
+        let saved = service
+            .save_appearance(None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["allowUnlimitedThinking"], false);
+
+        let saved = service
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12746,6 +12810,7 @@ mod tests {
                 None,
                 Some(true),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["allowUnlimitedThinking"], true);
@@ -12758,8 +12823,7 @@ mod tests {
         assert_eq!(service.settings()["previewMode"], "tab");
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12777,21 +12841,37 @@ mod tests {
                 None,
                 None,
                 Some("dialog".into()),
-            )
-            .unwrap();
-        assert_eq!(saved["previewMode"], "dialog");
-
-        let saved = service
-            .save_appearance(
-                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None,
-            )
-            .unwrap();
-        assert_eq!(saved["previewMode"], "dialog");
-
-        let saved = service
-            .save_appearance(
                 None,
+            )
+            .unwrap();
+        assert_eq!(saved["previewMode"], "dialog");
+
+        let saved = service
+            .save_appearance(None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved["previewMode"], "dialog");
+
+        let saved = service
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12809,9 +12889,83 @@ mod tests {
                 None,
                 None,
                 Some("tab".into()),
+                None,
             )
             .unwrap();
         assert_eq!(saved["previewMode"], "tab");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn saving_link_open_defaults_app_and_keeps_none_patch() {
+        let (service, root) = test_service("link-open").await;
+        assert_eq!(service.settings()["linkOpen"], "app");
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("external".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["linkOpen"], "external");
+
+        let saved = service
+            .save_appearance(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None,
+            )
+            .unwrap();
+        assert_eq!(saved["linkOpen"], "external");
+        let opened = service
+            .open_link("https://example.com/docs")
+            .await
+            .unwrap();
+        assert_eq!(opened["mode"], "external");
+        assert_eq!(opened["url"], "https://example.com/docs");
+        assert!(service.open_link("javascript:alert(1)").await.is_err());
+        assert!(service.open_link("ftp://example.com").await.is_err());
+
+        let saved = service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("app".into()),
+            )
+            .unwrap();
+        assert_eq!(saved["linkOpen"], "app");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12824,8 +12978,7 @@ mod tests {
         );
 
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12843,14 +12996,14 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(saved["screenshotShortcut"], "Control+Shift+S");
 
         // A blank patch keeps the stored combination.
         let saved = service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
@@ -12863,6 +13016,7 @@ mod tests {
                 None,
                 None,
                 Some("  ".into()),
+                None,
                 None,
                 None,
                 None,
@@ -13039,14 +13193,14 @@ mod tests {
             .set_sub_agent_status(sub.id, "working")
             .unwrap();
         service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -14351,14 +14505,14 @@ mod tests {
     async fn deleting_an_agent_cancels_even_when_interrupt_is_message() {
         let (service, root) = test_service("delete-stop").await;
         service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 None,
                 None,
                 Some("message".into()),
+                None,
                 None,
                 None,
                 None,
@@ -14491,13 +14645,13 @@ mod tests {
 
         let (service, root) = test_service("reclaim-continue").await;
         service
-            .save_appearance(
-                None,
+            .save_appearance(None,
                 None,
                 None,
                 None,
                 None,
                 Some("continue".into()),
+                None,
                 None,
                 None,
                 None,

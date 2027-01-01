@@ -311,6 +311,11 @@ export const zh = {
   "settings.previewMode.description": "打开文件和图片时使用弹窗，或在右侧面板以标签页打开",
   "settings.previewMode.dialog": "弹窗",
   "settings.previewMode.tab": "标签页",
+  "settings.linkOpen.title": "打开链接",
+  "settings.linkOpen.description":
+    "聊天里的网页链接在系统浏览器打开，或在应用内浏览器新开标签。应用内网页上的跳转链接也会新开标签，不会覆盖当前页。",
+  "settings.linkOpen.external": "系统浏览器",
+  "settings.linkOpen.app": "应用内新标签",
   "settings.allowUnlimitedThinking.title": "允许无限思考",
   "settings.allowUnlimitedThinking.description":
     "放开思考时长上限，由模型自行安排超长推理；不会因过长而中断本轮另开一轮。明显的重复循环仍会中断",

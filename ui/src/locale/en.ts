@@ -315,6 +315,11 @@ export const en: Record<LocaleKey, string> = {
   "settings.previewMode.description": "Open files and images in a dialog, or as a tab in the side pane",
   "settings.previewMode.dialog": "Dialog",
   "settings.previewMode.tab": "Tab",
+  "settings.linkOpen.title": "Open links",
+  "settings.linkOpen.description":
+    "Open web links from chat in the system browser, or as a new tab in the in-app Browser. Links clicked inside an open page also open a new tab instead of replacing it.",
+  "settings.linkOpen.external": "System browser",
+  "settings.linkOpen.app": "In-app tab",
   "settings.allowUnlimitedThinking.title": "Allow unlimited thinking",
   "settings.allowUnlimitedThinking.description":
     "Let the model take as long as it needs on a thought. A long think is not cut off to start a shorter round. Obvious repetition loops are still stopped.",

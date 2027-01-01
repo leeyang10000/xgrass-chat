@@ -4,8 +4,8 @@
  * The remote page (canvas / video) is the page itself and is left unthemed.
  *
  * Layout, top to bottom:
- *   tab strip (grouped by owner) -> omnibar (nav, address, connection)
- *   -> driver bar (Agent tabs only) -> stage (canvas, status rail, empty state)
+ *   tab strip (grouped by owner) -> omnibar (nav, address, background, connection)
+ *   -> driver bar (Agent tabs only) -> stage (webview / canvas, status rail, empty state)
  */
 .shell {
   --ctl: 28px;
@@ -298,6 +298,12 @@ kbd {
   color: var(--red);
 }
 .addr-hint span { color: var(--text); overflow-wrap: anywhere; }
+#background-open {
+  flex: none;
+  border-radius: 9px;
+  color: var(--secondary);
+}
+#background-open:hover:not(:disabled) { color: var(--text); }
 .conn-btn {
   display: inline-flex;
   align-items: center;
@@ -413,6 +419,21 @@ kbd {
   overflow: hidden;
   background: var(--surface-strong);
 }
+.page-frame-wrap {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+}
+.page-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--surface);
+}
+.page-frame[hidden] { display: none; }
 .browser-canvas-wrap {
   position: absolute;
   inset: 0;
@@ -559,6 +580,7 @@ kbd {
   .tab-close-current { display: inline-flex; }
   .conn-text { display: none; }
   .conn-btn { padding: 0 8px; }
+  #background-open-label { display: none; }
 }
 @media (max-width: 640px), (pointer: coarse) {
   .shell { --ctl: 44px; }

@@ -183,6 +183,7 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/models/list", post(list_remote_models))
         .route("/api/env-status", post(env_status))
         .route("/api/appearance", post(apply_appearance))
+        .route("/api/open-url", post(open_url))
         .route("/api/browser-profile/clear", post(clear_browser_profile))
         .route("/api/cua/check", post(check_cua))
         .route("/api/cua/revoke", post(revoke_cua))
@@ -525,6 +526,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/env-status", post(env_status))
         .route("/api/models/list", post(list_remote_models))
         .route("/api/appearance", post(apply_appearance))
+        .route("/api/open-url", post(open_url))
         .route("/api/apps", get(apps_list))
         .route("/api/apps/logo", get(apps_logo))
         .route("/api/apps/get", post(apps_get))
@@ -1040,6 +1042,7 @@ struct AppearanceRequest {
     code_block_collapsed: Option<bool>,
     allow_unlimited_thinking: Option<bool>,
     preview_mode: Option<String>,
+    link_open: Option<String>,
 }
 
 async fn apply_appearance(
@@ -1065,7 +1068,23 @@ async fn apply_appearance(
         request.code_block_collapsed,
         request.allow_unlimited_thinking,
         request.preview_mode,
+        request.link_open,
     ) {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenUrlRequest {
+    url: String,
+}
+
+async fn open_url(
+    State(state): State<HostState>,
+    Json(request): Json<OpenUrlRequest>,
+) -> impl IntoResponse {
+    match state.service.open_link(&request.url).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

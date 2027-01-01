@@ -83,8 +83,8 @@
   // Stream quality presets shared with the host's `parse_quality`.
   var QUALITY_PRESETS = {
     smooth: { jpeg: 50, everyNthFrame: 2 },
-    balanced: { jpeg: 80, everyNthFrame: 1 },
-    sharp: { jpeg: 92, everyNthFrame: 1 },
+    balanced: { jpeg: 88, everyNthFrame: 1 },
+    sharp: { jpeg: 96, everyNthFrame: 1 },
   };
 
   function normalizeQuality(value) {
@@ -502,6 +502,24 @@
     return tab && tab.owner === "worker" ? "agent" : "user";
   }
 
+  function isWebviewTabId(id) {
+    return String(id || "").indexOf("webview:") === 0;
+  }
+
+  function isWebviewTab(tab) {
+    return Boolean(tab) && (tab.surface === "webview" || isWebviewTabId(tab.id));
+  }
+
+  function webviewTitleFromUrl(url) {
+    var raw = String(url || "").trim();
+    if (!raw || raw === "about:blank") return "";
+    try {
+      return new URL(raw).hostname || raw;
+    } catch (error) {
+      return raw;
+    }
+  }
+
   /**
    * Stable grouping for the tab strip: the person's tabs (and pending
    * placeholders) first, then each Agent task's tabs in first-seen order.
@@ -597,6 +615,9 @@
     createFrameScheduler: createFrameScheduler,
     hasWebRtcCapability: hasWebRtcCapability,
     validateAddress: validateAddress,
+    isWebviewTabId: isWebviewTabId,
+    isWebviewTab: isWebviewTab,
+    webviewTitleFromUrl: webviewTitleFromUrl,
     tabGroup: tabGroup,
     orderTabEntries: orderTabEntries,
     cycleTabId: cycleTabId,

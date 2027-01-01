@@ -1,12 +1,12 @@
 {
   "id": "browser",
   "name": "Browser",
-  "version": "0.6.9",
-  "description": "Built-in Browser driven by a local Microsoft Edge or Google Chrome engine over loopback CDP, with a co-driving shell: tabs grouped by owner, one omnibox, a Connection popover for route and quality, and a driver bar to take or return control of an Agent tab. User tabs are private; Agent tabs are visible and shared with their task.",
+  "version": "0.6.13",
+  "description": "Built-in Browser: typing an address or opening a chat link uses an in-app webview. Agent automation still uses the local Edge/Chrome engine. Open in background next to the Local pill starts that engine tab. User tabs are private; Agent tabs are visible and shared with their task.",
   "i18n": {
     "zh": {
       "name": "浏览器",
-      "description": "内置浏览器：用本机已安装的 Edge 或 Chrome，人与 Agent 共驾。标签按归属分组，统一地址栏，连接状态与画质收进“连接”弹层，Agent 标签上方的驾驶条用于获取或交还控制。用户标签私有；Agent 标签对你可见，并与对应任务共享。"
+      "description": "内置浏览器：地址栏和聊天链接默认用应用内网页视图打开。Agent 自动化仍走本机 Edge/Chrome 引擎。连接状态旁的“后台打开”会用该引擎新开标签。用户标签私有；Agent 标签对你可见，并与对应任务共享。"
     }
   },
   "channel": "release",

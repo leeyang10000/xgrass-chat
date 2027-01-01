@@ -78,6 +78,7 @@ import {
   openPlaceholderTab,
   type TabFileSource,
 } from "./lib/openInTab.ts";
+import { normalizeLinkOpen } from "./lib/linkOpen.ts";
 import * as desktop from "./desktopBridge.ts";
 import type {
   NodeKeyCreateResponse,
@@ -93,6 +94,16 @@ import type {
 } from "./serverClient.ts";
 
 const isTauri = desktop.isTauri;
+
+const BROWSER_APP_KEY = "release:browser";
+
+type OpenAppHandler = (key: string) => Promise<void> | void;
+let openAppHandler: OpenAppHandler | null = null;
+
+/** Host UI registers this so in-app link opens can surface the Browser pane. */
+export function setOpenAppHandler(handler: OpenAppHandler | null): void {
+  openAppHandler = handler;
+}
 
 // Connection attempts carry a version. Switching mode, retrying, changing
 // account/URL or logging out invalidates every older in-flight probe, so a
@@ -909,8 +920,8 @@ export const transport = {
   },
 
   /**
-   * Open an `http(s)` link in the system browser. The web shell keeps the
-   * in-browser tab because there is no external browser to hand off to.
+   * Open an `http(s)` link. Default `linkOpen=app` creates a new Browser tab;
+   * `external` uses the OS browser (desktop) or a new window (web).
    */
   async openUrl(url: string): Promise<void> {
     let parsed: URL;
@@ -922,11 +933,30 @@ export const transport = {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("只支持 http 和 https 链接");
     }
-    if (isTauri) {
-      await desktop.openExternalUrl(parsed.href);
+    let opened: { mode?: string; url?: string; appKey?: string } | null = null;
+    try {
+      opened = await requestJson<{
+        mode?: string;
+        url?: string;
+        appKey?: string;
+      }>("/api/open-url", {
+        method: "POST",
+        body: { url: parsed.href },
+      });
+    } catch {
+      opened = null;
+    }
+    if (opened && normalizeLinkOpen(opened.mode) === "app") {
+      const key = opened.appKey?.trim() || BROWSER_APP_KEY;
+      if (openAppHandler) await openAppHandler(key);
       return;
     }
-    window.open(parsed.href, "_blank", "noopener,noreferrer");
+    const href = opened?.url || parsed.href;
+    if (isTauri) {
+      await desktop.openExternalUrl(href);
+      return;
+    }
+    window.open(href, "_blank", "noopener,noreferrer");
   },
 
   /** Open a local workspace/uploads file with the OS default handler. */

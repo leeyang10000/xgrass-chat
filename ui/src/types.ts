@@ -238,6 +238,8 @@ export interface SettingsView {
   codeBlockCollapsed?: boolean;
   /** Desktop file preview: `tab` (default) or `dialog`. Mobile ignores this. */
   previewMode?: string | null;
+  /** Where http(s) links open: `app` (Browser tab, default) or `external` (system browser). */
+  linkOpen?: string | null;
   /** Lift local thinking length/time caps; absent means true. Repetition still stops. */
   allowUnlimitedThinking?: boolean;
   /** Chat-model context ceiling in K tokens; the effective window is the smaller of this and the model's. */
@@ -445,6 +447,7 @@ export interface AppearanceInput {
   codeBlockCollapsed?: boolean;
   allowUnlimitedThinking?: boolean;
   previewMode?: string;
+  linkOpen?: string;
   appSplitRatio?: number;
 }
 

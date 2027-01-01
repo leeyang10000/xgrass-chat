@@ -79,6 +79,10 @@
           <svg class="ico omnibox-ico" aria-hidden="true" focusable="false"><use href="#i-globe" /></svg>
           <input id="address" class="omnibox-input" type="text" inputmode="url" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="address-hint" aria-invalid="false" />
         </form>
+        <button id="background-open" class="btn" type="button">
+          <svg class="ico" aria-hidden="true" focusable="false"><use href="#i-window" /></svg>
+          <span id="background-open-label"></span>
+        </button>
         <div class="pop-anchor">
           <button id="connection-btn" class="conn-btn" type="button" data-state="idle" aria-haspopup="dialog" aria-expanded="false" aria-controls="connection-pop">
             <svg class="ico" aria-hidden="true" focusable="false"><use id="connection-use" href="#i-signal" /></svg>
@@ -135,6 +139,7 @@
             <kbd class="kbd-on-accent">Ctrl T</kbd>
           </button>
         </div>
+        <div id="page-frame-wrap" class="page-frame-wrap" hidden></div>
         <div id="canvas-wrap" class="browser-canvas-wrap" hidden>
           <video id="preview-video" class="browser-video" muted playsinline autoplay disablepictureinpicture hidden></video>
           <canvas id="canvas" class="browser-canvas" tabindex="0"></canvas>

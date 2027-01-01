@@ -22,6 +22,11 @@ import type {
   TranscriptViewMode,
 } from "../lib/presentation";
 import {
+  DEFAULT_LINK_OPEN,
+  normalizeLinkOpen,
+  type LinkOpenMode,
+} from "../lib/linkOpen";
+import {
   DEFAULT_PREVIEW_MODE,
   normalizePreviewMode,
   type PreviewMode,
@@ -98,6 +103,9 @@ export function GeneralSection({
   const [previewMode, setPreviewMode] = useState<PreviewMode>(
     normalizePreviewMode(settings.previewMode),
   );
+  const [linkOpen, setLinkOpen] = useState<LinkOpenMode>(
+    normalizeLinkOpen(settings.linkOpen),
+  );
   const [allowUnlimitedThinking, setAllowUnlimitedThinking] = useState(
     settings.allowUnlimitedThinking !== false,
   );
@@ -113,6 +121,7 @@ export function GeneralSection({
   const [transcriptSaving, setTranscriptSaving] = useState(false);
   const [codeBlockCollapsedSaving, setCodeBlockCollapsedSaving] = useState(false);
   const [previewModeSaving, setPreviewModeSaving] = useState(false);
+  const [linkOpenSaving, setLinkOpenSaving] = useState(false);
   const [allowUnlimitedThinkingSaving, setAllowUnlimitedThinkingSaving] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [autostartSaving, setAutostartSaving] = useState(false);
@@ -168,6 +177,10 @@ export function GeneralSection({
   useEffect(() => {
     setPreviewMode(normalizePreviewMode(settings.previewMode));
   }, [settings.previewMode]);
+
+  useEffect(() => {
+    setLinkOpen(normalizeLinkOpen(settings.linkOpen));
+  }, [settings.linkOpen]);
 
   useEffect(() => {
     setAllowUnlimitedThinking(settings.allowUnlimitedThinking !== false);
@@ -420,6 +433,24 @@ export function GeneralSection({
       toast.error(errorText(saveError));
     } finally {
       setPreviewModeSaving(false);
+    }
+  };
+
+  const saveLinkOpen = async (next: LinkOpenMode) => {
+    if (linkOpenSaving || next === linkOpen) return;
+    const previous = linkOpen;
+    setLinkOpen(next);
+    setLinkOpenSaving(true);
+    try {
+      const saved = await transport.saveAppearance({ linkOpen: next });
+      const value = normalizeLinkOpen(saved.linkOpen);
+      setLinkOpen(value);
+      onSaved({ ...settings, linkOpen: value });
+    } catch (saveError) {
+      setLinkOpen(previous);
+      toast.error(errorText(saveError));
+    } finally {
+      setLinkOpenSaving(false);
     }
   };
 
@@ -746,8 +777,28 @@ export function GeneralSection({
         </div>
       </section>
 
-      {transport.isTauri ? (
-        <section className="settings-section">
+      <section className="settings-section">
+        <div className="settings-row">
+          <div className="settings-row-text">
+            <h3 className="settings-row-title">{t("settings.linkOpen.title")}</h3>
+            <p className="settings-hint">{t("settings.linkOpen.description")}</p>
+          </div>
+          <select
+            className="settings-select"
+            aria-label={t("settings.linkOpen.title")}
+            value={linkOpen}
+            disabled={linkOpenSaving}
+            onChange={(event) =>
+              void saveLinkOpen(
+                event.target.value === "external" ? "external" : DEFAULT_LINK_OPEN,
+              )
+            }
+          >
+            <option value="app">{t("settings.linkOpen.app")}</option>
+            <option value="external">{t("settings.linkOpen.external")}</option>
+          </select>
+        </div>
+        {transport.isTauri ? (
           <div className="settings-row">
             <div className="settings-row-text">
               <h3 className="settings-row-title">{t("settings.previewMode.title")}</h3>
@@ -768,8 +819,8 @@ export function GeneralSection({
               <option value="dialog">{t("settings.previewMode.dialog")}</option>
             </select>
           </div>
-        </section>
-      ) : null}
+        ) : null}
+      </section>
 
       {transport.capabilities().autostart ||
       transport.capabilities().screenshotHotkey ? (

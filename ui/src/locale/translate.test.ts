@@ -107,6 +107,9 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "settings.previewMode.title"), "预览方式");
   assert.equal(translate("en", "settings.previewMode.dialog"), "Dialog");
   assert.equal(translate("zh", "settings.previewMode.tab"), "标签页");
+  assert.equal(translate("zh", "settings.linkOpen.title"), "打开链接");
+  assert.equal(translate("en", "settings.linkOpen.external"), "System browser");
+  assert.equal(translate("zh", "settings.linkOpen.app"), "应用内新标签");
   assert.equal(translate("zh", "settings.allowUnlimitedThinking.title"), "允许无限思考");
   assert.equal(translate("zh", "settings.allowUnlimitedThinking.on"), "允许");
   assert.equal(translate("en", "settings.allowUnlimitedThinking.off"), "Not allowed");

@@ -9,7 +9,7 @@
       title: "浏览器",
       newTab: "新建标签",
       emptyTitle: "还没有打开的标签",
-      empty: "新建标签只会打开空白页，不会访问外站。也可以直接在地址栏输入网址。",
+      empty: "新建标签打开空白网页视图。在地址栏输入网址即可访问。Agent 自动化请用“后台打开”。",
       newTabBtn: "新建标签",
       user: "你的",
       agent: "Agent",
@@ -37,6 +37,9 @@
       webrtcDirect: "直连",
       relayPreview: "中继",
       localPreview: "本地",
+      backgroundOpen: "后台打开",
+      backgroundOpenHint: "用本机浏览器引擎在后台打开当前网址，供 Agent 自动化使用。",
+      webviewFrame: "网页视图",
       noAccessTitle: "无法连接浏览器",
       noAccess: "缺少 Browser 访问凭据，请从启动台重新打开 Browser。",
       appStopped: "Browser 应用已停止或重启；旧连接和工具已失效，请重新从启动台打开。",
@@ -81,7 +84,7 @@
       title: "Browser",
       newTab: "New tab",
       emptyTitle: "No tabs open",
-      empty: "A new tab starts on a blank internal page and does not visit the web. You can also type an address above.",
+      empty: "A new tab opens a blank webview. Type an address above to visit a site. Use Open in background for Agent automation.",
       newTabBtn: "New tab",
       user: "You",
       agent: "Agent",
@@ -109,6 +112,9 @@
       webrtcDirect: "Direct",
       relayPreview: "Relay",
       localPreview: "Local",
+      backgroundOpen: "Open in background",
+      backgroundOpenHint: "Open the current address with the local browser engine so an Agent can automate it.",
+      webviewFrame: "Webview",
       noAccessTitle: "Can't reach the browser",
       noAccess: "Missing Browser access capability. Reopen Browser from the Launchpad.",
       appStopped: "The Browser app stopped or restarted; old connections and tools are invalid. Reopen it from the Launchpad.",
@@ -261,6 +267,9 @@
     perf: {},
     emptyKind: "none",
     openPopover: "",
+    webviewTabs: [],
+    webviewFrames: {},
+    webviewCounter: 0,
   };
   var MAX_PENDING_CREATES = 8;
   var MAX_TRACKED_IDS = 128;
@@ -447,6 +456,7 @@
         syncState = "error";
       } else if (
         state.activeTabId &&
+        !isWebviewActive() &&
         (state.subPending ||
           (connectionReady() &&
             (!state.confirmed ||
@@ -475,16 +485,28 @@
       if (syncUse) syncUse.setAttribute("href", syncState === "error" ? "#i-alert" : "#i-sync");
     }
     var locked = isControlLocked();
+    var webview = isWebviewActive();
     var ready = canSendInput(false, false);
-    ["back-btn", "forward-btn", "reload-btn"].forEach(function (id) {
-      var node = byId(id);
-      if (node) node.disabled = locked || !ready;
-    });
-    // With no tab open the address bar stays usable: submitting opens a new tab.
+    var back = byId("back-btn");
+    var forward = byId("forward-btn");
+    var reload = byId("reload-btn");
+    if (webview) {
+      var historyTab = activeTab();
+      var index = historyTab ? historyTab.historyIndex : -1;
+      var history = historyTab && Array.isArray(historyTab.history) ? historyTab.history : [];
+      if (back) back.disabled = locked || index <= 0;
+      if (forward) forward.disabled = locked || index < 0 || index >= history.length - 1;
+      if (reload) reload.disabled = locked || !(historyTab && historyTab.url);
+    } else {
+      if (back) back.disabled = locked || !ready;
+      if (forward) forward.disabled = locked || !ready;
+      if (reload) reload.disabled = locked || !ready;
+    }
+    // With no tab open the address bar stays usable: submitting opens a new webview tab.
     var address = byId("address");
     if (address) {
-      var emptyAndOpen = !state.activeTabId && !state.activePendingId && Boolean(access) && !state.closedByApp;
-      address.disabled = locked || !(ready || emptyAndOpen);
+      var emptyAndOpen = !state.activeTabId && !state.activePendingId && !state.closedByApp;
+      address.disabled = locked || !(ready || emptyAndOpen || webview);
     }
     var reconnect = byId("reconnect-btn");
     if (reconnect) reconnect.disabled = state.closedByApp || !access;
@@ -624,6 +646,10 @@
     setLabel("quality-sharp-label", "qualitySharp");
     setLabel("reconnect-label", "reconnect");
     setLabel("empty-new-label", "newTabBtn");
+    setLabel("background-open-label", "backgroundOpen");
+    setNamed("background-open", "backgroundOpen");
+    var background = byId("background-open");
+    if (background) background.title = t("backgroundOpenHint");
     setLabel("help-title", "help");
     HELP_ROWS.forEach(function (row) { setLabel(row[0], row[1]); });
     syncQualityRadios();
@@ -632,8 +658,24 @@
 
   // -------------------------------------------------------------- Tabs UI
 
+  function findTab(id) {
+    if (!id) return null;
+    var i;
+    for (i = 0; i < state.webviewTabs.length; i += 1) {
+      if (state.webviewTabs[i].id === id) return state.webviewTabs[i];
+    }
+    for (i = 0; i < state.tabs.length; i += 1) {
+      if (state.tabs[i].id === id) return state.tabs[i];
+    }
+    return null;
+  }
+
   function activeTab() {
-    return state.tabs.find(function (tab) { return tab.id === state.activeTabId; }) || null;
+    return findTab(state.activeTabId);
+  }
+
+  function isWebviewActive() {
+    return Lib.isWebviewTab(activeTab());
   }
 
   function activePendingCreate() {
@@ -650,7 +692,7 @@
   }
 
   function displayTabs() {
-    var list = state.tabs.map(function (tab) {
+    var list = state.webviewTabs.concat(state.tabs).map(function (tab) {
       return { id: tab.id, pending: false, tab: tab };
     });
     visiblePendingRecords().forEach(function (record) {
@@ -905,8 +947,10 @@
     byId("tab-close-current").disabled = !currentId;
 
     var atCreateCap = visiblePendingRecords().length >= MAX_PENDING_CREATES;
-    byId("new-tab").disabled = atCreateCap;
-    byId("empty-new").disabled = atCreateCap;
+    var background = byId("background-open");
+    if (background) background.disabled = atCreateCap || state.closedByApp || !access;
+    byId("new-tab").disabled = false;
+    byId("empty-new").disabled = false;
     renderControlOverlay();
   }
 
@@ -961,8 +1005,16 @@
     var pending = activePendingCreate();
     var empty = byId("empty");
     var canvasWrap = byId("canvas-wrap");
-    if (current) {
+    var pageWrap = byId("page-frame-wrap");
+    if (current && Lib.isWebviewTab(current)) {
       empty.hidden = true;
+      if (canvasWrap) canvasWrap.hidden = true;
+      if (pageWrap) pageWrap.hidden = false;
+      showWebviewFrame(current);
+    } else if (current) {
+      empty.hidden = true;
+      if (pageWrap) pageWrap.hidden = true;
+      hideWebviewFrames();
       canvasWrap.hidden = false;
       layoutCanvas();
     } else if (pending) {
@@ -970,11 +1022,15 @@
       renderEmpty();
       empty.hidden = false;
       canvasWrap.hidden = true;
+      if (pageWrap) pageWrap.hidden = true;
+      hideWebviewFrames();
     } else {
       state.emptyKind = access ? "none" : "noaccess";
       renderEmpty();
       empty.hidden = false;
       canvasWrap.hidden = true;
+      if (pageWrap) pageWrap.hidden = true;
+      hideWebviewFrames();
     }
   }
 
@@ -1140,7 +1196,7 @@
       var fallback = record.previousSelectedId;
       var exists = Boolean(fallback) && (isPendingId(fallback)
         ? visiblePendingRecords().some(function (item) { return item.clientId === fallback; })
-        : state.tabs.some(function (tab) { return tab.id === fallback; }));
+        : Boolean(findTab(fallback)));
       if (exists) {
         if (isPendingId(fallback)) selectPendingTab(fallback);
         else selectTab(fallback);
@@ -1218,7 +1274,172 @@
     return Promise.resolve(tab);
   }
 
-  function createTab(url) {
+  function pageFrameFor(tab) {
+    var existing = state.webviewFrames[tab.id];
+    if (existing) return existing;
+    var wrap = byId("page-frame-wrap");
+    if (!wrap) return null;
+    var frame = el("iframe", {
+      className: "page-frame",
+      title: t("webviewFrame"),
+      referrerpolicy: "no-referrer-when-downgrade",
+    });
+    frame.setAttribute("allow", "fullscreen");
+    wrap.appendChild(frame);
+    state.webviewFrames[tab.id] = frame;
+    return frame;
+  }
+
+  function hideWebviewFrames() {
+    Object.keys(state.webviewFrames).forEach(function (id) {
+      var frame = state.webviewFrames[id];
+      if (frame) frame.hidden = true;
+    });
+  }
+
+  function showWebviewFrame(tab) {
+    hideWebviewFrames();
+    var frame = pageFrameFor(tab);
+    if (!frame) return;
+    var src = tab.url && tab.url !== "about:blank" ? tab.url : "about:blank";
+    if (frame.src !== src) frame.src = src;
+    frame.hidden = false;
+  }
+
+  function removeWebviewFrame(tabId) {
+    var frame = state.webviewFrames[tabId];
+    delete state.webviewFrames[tabId];
+    if (!frame) return;
+    try { frame.src = "about:blank"; } catch (error) { /* ignore */ }
+    if (frame.parentNode && typeof frame.parentNode.removeChild === "function") {
+      try { frame.parentNode.removeChild(frame); } catch (error) { /* ignore */ }
+    } else {
+      frame.hidden = true;
+    }
+  }
+
+  function createWebviewTab(url) {
+    if (state.closedByApp) return null;
+    showError("");
+    var href = url || "";
+    var tab = {
+      id: "webview:" + String(++state.webviewCounter),
+      owner: "user",
+      controller: "user",
+      surface: "webview",
+      url: href,
+      title: Lib.webviewTitleFromUrl(href),
+      history: href ? [href] : [],
+      historyIndex: href ? 0 : -1,
+      taskId: null,
+    };
+    state.webviewTabs.push(tab);
+    selectTab(tab.id);
+    return tab;
+  }
+
+  function navigateWebview(url) {
+    var tab = activeTab();
+    if (!Lib.isWebviewTab(tab)) return;
+    var history = Array.isArray(tab.history) ? tab.history.slice() : [];
+    var index = typeof tab.historyIndex === "number" ? tab.historyIndex : -1;
+    if (index >= 0 && index < history.length - 1) history = history.slice(0, index + 1);
+    if (history[history.length - 1] !== url) {
+      history.push(url);
+      index = history.length - 1;
+    } else {
+      index = history.length - 1;
+    }
+    tab.history = history;
+    tab.historyIndex = index;
+    tab.url = url;
+    tab.title = Lib.webviewTitleFromUrl(url);
+    showWebviewFrame(tab);
+    renderTabs();
+    updateAddress();
+    updateReadinessUI();
+  }
+
+  function webviewGo(delta) {
+    var tab = activeTab();
+    if (!Lib.isWebviewTab(tab)) return;
+    var history = Array.isArray(tab.history) ? tab.history : [];
+    var next = (typeof tab.historyIndex === "number" ? tab.historyIndex : -1) + delta;
+    if (next < 0 || next >= history.length) return;
+    tab.historyIndex = next;
+    tab.url = history[next] || "";
+    tab.title = Lib.webviewTitleFromUrl(tab.url);
+    showWebviewFrame(tab);
+    renderTabs();
+    updateAddress();
+    updateReadinessUI();
+  }
+
+  function reloadWebview() {
+    var tab = activeTab();
+    if (!Lib.isWebviewTab(tab)) return;
+    var frame = pageFrameFor(tab);
+    if (!frame) return;
+    var src = tab.url && tab.url !== "about:blank" ? tab.url : "about:blank";
+    frame.src = src;
+  }
+
+  function closeWebviewTab(tabId) {
+    var index = state.webviewTabs.findIndex(function (tab) { return tab.id === tabId; });
+    if (index < 0) return;
+    var previousOrder = displayTabs().map(function (entry) { return entry.id; });
+    var wasActive = state.activeTabId === tabId;
+    state.webviewTabs = state.webviewTabs.filter(function (tab) { return tab.id !== tabId; });
+    removeWebviewFrame(tabId);
+    if (wasActive) {
+      state.selectionEpoch += 1;
+      var fallback = fallbackAfterRemoval(tabId, previousOrder);
+      if (fallback && isPendingId(fallback)) {
+        selectPendingTab(fallback);
+      } else if (fallback) {
+        selectTab(fallback);
+      } else {
+        clearActiveTabState();
+      }
+    } else {
+      renderTabs();
+      updateAddress();
+      showStage();
+      updateReadinessUI();
+    }
+  }
+
+  function currentAddressUrl() {
+    var input = byId("address");
+    var typed = input && input.value ? input.value.trim() : "";
+    if (typed) {
+      var checked = Lib.validateAddress(typed);
+      if (checked.ok) return checked.url;
+    }
+    var tab = activeTab();
+    if (tab && tab.url && tab.url !== "about:blank") {
+      var fromTab = Lib.validateAddress(tab.url);
+      if (fromTab.ok) return fromTab.url;
+    }
+    return "";
+  }
+
+  function openInBackground() {
+    if (isControlLocked()) return;
+    if (!access) {
+      showError(t("noAccess"));
+      return;
+    }
+    var url = currentAddressUrl();
+    if (!url) {
+      setAddressHint(t("unsupportedUrl"));
+      return;
+    }
+    setAddressHint("");
+    void createEngineTab(url);
+  }
+
+  function createEngineTab(url) {
     if (state.closedByApp) return Promise.resolve(null);
     if (visiblePendingRecords().length >= MAX_PENDING_CREATES) return Promise.resolve(null);
     showError("");
@@ -1268,7 +1489,7 @@
       var fallback = record.previousSelectedId;
       var exists = Boolean(fallback) && (isPendingId(fallback)
         ? visiblePendingRecords().some(function (item) { return item.clientId === fallback; })
-        : state.tabs.some(function (tab) { return tab.id === fallback; }));
+        : Boolean(findTab(fallback)));
       if (exists) {
         if (isPendingId(fallback)) selectPendingTab(fallback);
         else selectTab(fallback);
@@ -1377,6 +1598,10 @@
   function closeTab(tabId) {
     if (isPendingId(tabId)) {
       cancelPendingCreate(tabId);
+      return Promise.resolve();
+    }
+    if (Lib.isWebviewTabId(tabId)) {
+      closeWebviewTab(tabId);
       return Promise.resolve();
     }
     if (state.closingTabs[tabId]) {
@@ -1890,7 +2115,7 @@
   }
 
   function updateSubscriptionTarget() {
-    if (!state.activeTabId) {
+    if (!state.activeTabId || isWebviewActive()) {
       state.subTarget = null;
       updateReadinessUI();
       return;
@@ -2280,8 +2505,10 @@
     };
   }
 
-  function isCrispScale(scale) {
-    return Math.abs((Number(scale) || 0) - 1) < 0.02;
+  function bitmapMatchesBox(canvas, box) {
+    var dpr = window.devicePixelRatio || 1;
+    if (!canvas || !box || !box.width) return false;
+    return Math.abs((Number(canvas.width) || 0) / box.width - dpr) < 0.08;
   }
 
   function layoutCanvas() {
@@ -2292,7 +2519,7 @@
     var box = Lib.fitCanvasBox(stage.clientWidth || 800, stage.clientHeight || 600, meta.viewportWidth, meta.viewportHeight);
     canvas.style.width = box.width + "px";
     canvas.style.height = box.height + "px";
-    canvas.style.imageRendering = isCrispScale(box.scale) ? "crisp-edges" : "auto";
+    canvas.style.imageRendering = bitmapMatchesBox(canvas, box) ? "crisp-edges" : "auto";
     if (video) {
       video.style.width = box.width + "px";
       video.style.height = box.height + "px";
@@ -2772,7 +2999,7 @@
         state.displayMeta.viewportWidth,
         state.displayMeta.viewportHeight
       );
-      ctx.imageSmoothingEnabled = !isCrispScale(box.scale);
+      ctx.imageSmoothingEnabled = !bitmapMatchesBox(canvas, box);
       decoded.draw(ctx);
       state.drawing = true;
       state.shownFrameId = frame.frameId;
@@ -3192,15 +3419,16 @@
         var intent = data && data.intent;
         if (intent && typeof intent.seq === "number" && intent.seq > state.focusSeq) {
           state.focusSeq = intent.seq;
-          if (intent.kind === "tab" && intent.id) {
-            var exists = state.tabs.some(function (tab) { return tab.id === intent.id; });
+          if (intent.kind === "url" && intent.id) {
+            var checked = Lib.validateAddress(intent.id);
+            if (checked.ok) createWebviewTab(checked.url);
+          } else if (intent.kind === "tab" && intent.id) {
+            var exists = Boolean(findTab(intent.id));
             if (exists) {
               selectTab(intent.id);
             } else {
               void refreshTabs().then(function () {
-                if (state.tabs.some(function (tab) { return tab.id === intent.id; })) {
-                  selectTab(intent.id);
-                }
+                if (findTab(intent.id)) selectTab(intent.id);
               });
             }
           }
@@ -3216,10 +3444,6 @@
 
   function navigateFromAddress() {
     if (isControlLocked()) return;
-    if (!access) {
-      showError(t("noAccess"));
-      return;
-    }
     var input = byId("address");
     var raw = input.value.trim();
     if (!raw) {
@@ -3234,9 +3458,14 @@
     setAddressHint("");
     var normalized = checked.url;
     showError("");
-    if (!state.activeTabId) {
+    if (!state.activeTabId || isWebviewActive()) {
       input.blur();
-      void createTab(normalized);
+      if (state.activeTabId) navigateWebview(normalized);
+      else createWebviewTab(normalized);
+      return;
+    }
+    if (!access) {
+      showError(t("noAccess"));
       return;
     }
     if (!canSendInput(true, false)) {
@@ -3331,7 +3560,7 @@
 
   function runShortcut(action) {
     if (action === "newTab") {
-      void createTab(null);
+      createWebviewTab(null);
     } else if (action === "closeTab") {
       var id = state.activePendingId || state.activeTabId;
       if (id) void closeTab(id);
@@ -3465,17 +3694,30 @@
       deliver: presentFrame,
     });
     state.panelVisible = true;
-    byId("new-tab").addEventListener("click", function () { void createTab(null); });
-    byId("empty-new").addEventListener("click", function () { void createTab(null); });
+    byId("new-tab").addEventListener("click", function () { createWebviewTab(null); });
+    byId("empty-new").addEventListener("click", function () { createWebviewTab(null); });
+    byId("background-open").addEventListener("click", function () { openInBackground(); });
     byId("back-btn").addEventListener("click", function () {
+      if (isWebviewActive()) {
+        webviewGo(-1);
+        return;
+      }
       if (!canSendInput(true, false)) return;
       wsSend({ type: "back", seq: state.subSeq, tabId: state.activeTabId });
     });
     byId("forward-btn").addEventListener("click", function () {
+      if (isWebviewActive()) {
+        webviewGo(1);
+        return;
+      }
       if (!canSendInput(true, false)) return;
       wsSend({ type: "forward", seq: state.subSeq, tabId: state.activeTabId });
     });
     byId("reload-btn").addEventListener("click", function () {
+      if (isWebviewActive()) {
+        reloadWebview();
+        return;
+      }
       if (!canSendInput(true, false)) return;
       wsSend({ type: "reload", seq: state.subSeq, tabId: state.activeTabId });
     });
