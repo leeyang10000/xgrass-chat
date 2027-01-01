@@ -152,7 +152,9 @@ fn insert_default_key_tx(
     master_key: &[u8; MASTER_KEY_BYTES],
     configured: Option<&str>,
 ) -> Result<(), String> {
-    // 0 = ordinary, 1 = generated (--ensure-key), 2 = configured. Both defaults are protected.
+    // 0 = ordinary (LAN lock + user-created), 1 = generated relay default,
+    // 2 = configured relay default. Both non-zero kinds are protected and
+    // never lock LAN/loopback access.
     let (kind, name, token) = match configured {
         None => (1, "Default", random_token("xg_")),
         Some(token) => (2, "Configured Default", token.to_owned()),
@@ -785,6 +787,21 @@ impl HarnessStore {
             )
             .map_err(|error| format!("count active node keys: {error}"))?;
         Ok(count > 0)
+    }
+
+    /// User-created keys only. The protected relay default (`is_default != 0`)
+    /// is ignored so LAN/loopback stay open until someone adds an ordinary key.
+    pub fn ordinary_key_exists(&self) -> Result<bool, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "node database lock poisoned")?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM node_api_keys WHERE is_default = 0 AND revoked_at IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count ordinary node keys: {error}"))
     }
 
     /// Full snapshot for server sync: every key row including tombstones.
@@ -1511,6 +1528,19 @@ mod tests {
         assert_eq!(store.revision().unwrap(), revision);
         let (id, _) = store.authenticate_api_token(&token).unwrap().unwrap();
         assert_eq!(id, first.meta.id);
+    }
+
+    #[test]
+    fn ordinary_key_exists_ignores_the_protected_relay_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStore::open(dir.path()).unwrap();
+        assert!(store.active_key_exists().unwrap());
+        assert!(!store.ordinary_key_exists().unwrap());
+        let created = store.create_key("Phone", None).unwrap();
+        assert!(store.ordinary_key_exists().unwrap());
+        store.revoke_key(&created.meta.id).unwrap();
+        assert!(!store.ordinary_key_exists().unwrap());
+        assert!(store.active_key_exists().unwrap());
     }
 
     #[test]

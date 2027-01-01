@@ -162,7 +162,7 @@ class HarnessApi(
                     request.url.host == httpUrl.host && request.url.port == httpUrl.port
                 val isApi = request.url.encodedPath.startsWith(apiPathPrefix)
                 var next = request
-                if (token != null && sameOrigin && isApi && next.header("Authorization") == null) {
+                if (!token.isNullOrBlank() && sameOrigin && isApi && next.header("Authorization") == null) {
                     next = next.newBuilder().header("Authorization", "Bearer $token").build()
                 }
                 val rest = request.url.encodedPath.removePrefix(apiPathPrefix)

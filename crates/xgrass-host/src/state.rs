@@ -27,7 +27,15 @@ pub enum Credential {
     Bootstrap,
     /// Local launcher management token supplied through `XGRASS_MANAGE_TOKEN`.
     Manage,
+    /// Direct (loopback / LAN) access while no user-created keys exist. The
+    /// protected relay default key does not lock this path. Chat and
+    /// `POST /api/keys` only; never node management.
+    Open,
 }
+
+/// Synthetic key id for app tickets issued while LAN is open.
+/// Dropped as soon as an ordinary user key exists.
+pub const OPEN_LAN_KEY_ID: &str = "open";
 
 impl Credential {
     pub fn can_manage(&self) -> bool {

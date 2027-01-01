@@ -9542,15 +9542,42 @@ button.attachment-preview-pdf-outline-item:focus-visible {
   text-align: center;
 }
 
+.auth-key-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.auth-key-name-row .connection-key-name {
+  min-width: 0;
+}
+
 .auth-key-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
   font-style: normal;
-  font-size: 11px;
-  color: var(--tertiary);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.4;
   white-space: nowrap;
+}
+
+.auth-key-badge.relay {
+  color: var(--blue);
+  background: var(--blue-soft);
+  border: 0.5px solid var(--blue-border);
 }
 
 .auth-key-badge.revoked {
   color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--red) 28%, transparent);
 }
 
 .auth-account-line {

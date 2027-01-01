@@ -891,6 +891,7 @@ test("only verified API credentials allow chat; bootstrap is management-only", (
   assert.equal(connectionAllowsChat(base), false);
   assert.equal(connectionAllowsChat({ ...base, token: null }), false);
   assert.equal(connectionAllowsChat({ ...base, tokenKind: "api", token: "xg_key" }), true);
+  assert.equal(connectionAllowsChat({ ...base, tokenKind: "open", token: null }), true);
   assert.equal(connectionAllowsChat(null), false);
 });
 

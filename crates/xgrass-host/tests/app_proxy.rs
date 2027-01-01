@@ -96,6 +96,16 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
     let base = format!("http://127.0.0.1:{}", ready.port);
     let http = client();
 
+    // Opening an app on an open LAN does not require a node key; the relay
+    // default does not lock it.
+    let response = http
+        .post(format!("{base}/api/apps/open"))
+        .json(&json!({"key": "release:terminal"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+
     let created: Value = http
         .post(format!("{base}/api/node/keys"))
         .bearer_auth(manage_token)
@@ -132,7 +142,7 @@ async fn app_open_ticket_cookie_isolation_streaming_and_revocation() {
     assert!(launch_script.contains("credentials: \"same-origin\""));
     assert!(launch_script.contains("prefix + \"/apps/__launch/exchange\""));
 
-    // Opening an app requires a node key and rejects disallowed parents.
+    // After a user key exists, opening an app requires a node key.
     let response = http
         .post(format!("{base}/api/apps/open"))
         .json(&json!({"key": "release:terminal"}))

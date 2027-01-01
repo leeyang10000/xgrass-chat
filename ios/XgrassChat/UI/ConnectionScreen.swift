@@ -856,15 +856,15 @@ private struct LanKeyDialog: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("\(prompt.candidate.host):\(prompt.candidate.port)").font(.system(size: 12 * scale)).foregroundStyle(c.tertiary)
                 if let error = prompt.error { XBanner(text: error, kind: .error) }
-                Text("API Key").font(.system(size: 12 * scale)).foregroundStyle(c.muted)
-                XTextField(placeholder: "节点 API Key", text: $key, secure: true)
+                Text("API Key（未设用户密钥时可留空）").font(.system(size: 12 * scale)).foregroundStyle(c.muted)
+                XTextField(placeholder: "可选", text: $key, secure: true)
                 Toggle(isOn: $remember) {
                     Text("记住此设备").font(.system(size: 13 * scale, weight: .medium)).foregroundStyle(c.text)
                 }.tint(c.primary)
             }
         } actions: {
             XButton(text: prompt.busy ? "取消验证" : "取消", kind: .secondary, enabled: true) { connections.dismissLanPrompt() }
-            XButton(text: prompt.busy ? "验证中…" : "连接", kind: .primary, enabled: !prompt.busy && !key.trimmingCharacters(in: .whitespaces).isEmpty) {
+            XButton(text: prompt.busy ? "验证中…" : "连接", kind: .primary, enabled: !prompt.busy) {
                 let value = key
                 Task {
                     await connections.submitLanKey(candidate: prompt.candidate, certPEM: prompt.certPEM,
@@ -903,8 +903,8 @@ private struct ManualNodeForm: View {
                     XTextField(placeholder: "书房电脑", text: $name)
                     field("节点地址")
                     XTextField(placeholder: "https://node.example.com", text: $origin, keyboard: .URL)
-                    field("节点 Key")
-                    XTextField(placeholder: "节点 API Key", text: $token, secure: true)
+                    field("节点 Key（局域网未设用户密钥时可留空）")
+                    XTextField(placeholder: "可选", text: $token, secure: true)
                     Text("仅连接你信任的节点。").font(.system(size: 12 * scale)).foregroundStyle(c.muted)
                     XButton(text: busy ? "验证中…" : "验证并连接", kind: .primary, enabled: !busy, fullWidth: true) {
                         busy = true

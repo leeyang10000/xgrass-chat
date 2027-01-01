@@ -515,7 +515,6 @@ final class ConnectionController: ObservableObject {
         connectionAttempt += 1
         restoring = false
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return "请输入节点 API Key" }
         connectingText = "正在校验节点地址…"
         lastError = nil
         defer { connectingText = nil }
@@ -843,7 +842,7 @@ final class ConnectionController: ObservableObject {
                     pin = info.pem
                 }
             }
-            if let binding, let token = binding.token,
+            if let binding, let token = binding.token, !token.isEmpty,
                binding.shouldReuseKey(on: candidate.host, certPEM: info.pem, trustedThisSession: didPromptTrust) {
                 connectingText = "正在验证已记住的设备…"
                 do {
@@ -878,9 +877,31 @@ final class ConnectionController: ObservableObject {
                     return
                 }
             }
-            lanPrompt = LanKeyPrompt(candidate: candidate, certPEM: info.pem, systemTrusted: info.systemTrusted,
-                                     existing: binding?.needsReentry == true,
-                                     error: binding?.needsReentry == true ? "需要重新输入 API Key" : nil)
+            connectingText = "正在连接局域网节点…"
+            do {
+                let meta = try await verifyNode(origin: candidate.origin, token: "", pinnedPEM: pin,
+                                                expectedHarnessId: candidate.harnessId)
+                var openBinding = store.lanBinding(candidate.harnessId) ?? LanBinding(
+                    harnessId: candidate.harnessId, name: candidate.name, host: candidate.host,
+                    port: candidate.port, scheme: "https")
+                if openBinding.name.isEmpty { openBinding.name = candidate.name }
+                openBinding.host = candidate.host
+                openBinding.port = candidate.port
+                openBinding.scheme = "https"
+                openBinding.certPEM = info.pem
+                openBinding.certHost = candidate.host
+                openBinding.needsReentry = false
+                store.saveLanBinding(openBinding)
+                nodeManager.switchTo(harnessId: meta.harnessId, label: openBinding.name, origin: candidate.origin,
+                                     token: "", source: "lan", meta: meta, trustedCertPEM: pin,
+                                     bindingHarnessId: candidate.harnessId)
+                rememberLastDevice(meta.harnessId, source: "lan")
+                return
+            } catch let error as XgrassError where error.status == 401 {
+                lanPrompt = LanKeyPrompt(candidate: candidate, certPEM: info.pem, systemTrusted: info.systemTrusted,
+                                         existing: binding?.needsReentry == true,
+                                         error: binding?.needsReentry == true ? "需要重新输入 API Key" : nil)
+            }
         } catch let error as XgrassError {
             if error.code == "certificate_cancelled" { return }
             if !didPromptTrust, error.certificate,
@@ -901,10 +922,6 @@ final class ConnectionController: ObservableObject {
 
     func submitLanKey(candidate: LanCandidate, certPEM: String, systemTrusted: Bool = false, rawKey: String, remember: Bool) async {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            lanPrompt?.error = "请输入节点 API Key"
-            return
-        }
         guard var prompt = lanPrompt, prompt.candidate.id == candidate.id else { return }
         prompt.busy = true
         prompt.error = nil

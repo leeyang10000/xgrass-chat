@@ -1439,7 +1439,6 @@ class ConnectionController(
         if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
         NodeDiag.logConnect(attempt, epoch, null, "manual", expectedBinding?.harnessId, "begin", if (persist) "persist" else "once")
         val tokenTrim = token.trim()
-        if (tokenTrim.isEmpty()) return ConnectOutcome.Error("需要节点 API Key")
         val origin = try {
             HarnessApi.normalizeOrigin(originRaw, allowLoopbackHttp = BuildConfig.DEBUG && isLoopback(originRaw))
                 .toString().trimEnd('/')
@@ -1766,7 +1765,7 @@ class ConnectionController(
         val attempt = beginConnectionAttempt()
         val key = apiKey.trim()
         NodeDiag.logConnect(attempt, epoch, null, "lan", target.harnessId, "begin", if (target.isChange) "change_key" else "key")
-        if (key.isEmpty()) return@withContext ConnectOutcome.Error("请输入 API Key")
+        // Empty key probes open LAN; 401 then asks the user for a key.
         val existing = store.lanBinding(target.harnessId)
         performLanConnect(
             target, key, remember, saveBinding = remember, existingBinding = existing,
@@ -1873,6 +1872,9 @@ class ConnectionController(
             } catch (e: HarnessError) {
                 if (!isAttemptCurrent(attempt, epoch)) return ConnectOutcome.Cancelled
                 if (e.isNodeAuthRejected) {
+                    if (key.isEmpty()) {
+                        return ConnectOutcome.NeedKey("该节点已启用密钥，请输入 API Key")
+                    }
                     if (autoReuseSavedKey && bindingAtStart != null && bindingAtStart.token == key) {
                         // Saved credential explicitly rejected: stop auto-retries via
                         // needsReentry while keeping encrypted record, device and routes.

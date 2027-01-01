@@ -436,7 +436,7 @@ export function AuthPanel({
   const commitRename = async (key: NodeKeyMeta) => {
     if (!context || keyBusy) return;
     if (key.default) {
-      setDialogError(L("默认 Key 不能改名", "The default key cannot be renamed"));
+      setDialogError(L("中继默认密钥不能改名", "The relay default key cannot be renamed"));
       return;
     }
     const next = renameValue.trim();
@@ -1008,6 +1008,12 @@ export function AuthPanel({
               </button>
             ) : null}
           </div>
+          <p className="settings-hint">
+            {L(
+              "节点会保留一把初始化中继密钥（不可删除），只用于远程访问，不锁局域网。局域网在未添加其他用户密钥前可免密连接。",
+              "Each node keeps an initialization relay key that cannot be deleted. It is for remote access only and does not lock LAN. LAN stays open until you add another user key.",
+            )}
+          </p>
           {!isTauri ? (
             <p className="settings-hint">
               {L("本机 API Key 仅桌面可用。", "Local API keys are desktop-only.")}
@@ -1036,15 +1042,32 @@ export function AuthPanel({
                     return (
                       <tr key={key.id} data-revoked={revoked ? "true" : undefined}>
                         <td>
-                          <span className="connection-key-name">{key.name}</span>
+                          <div className="auth-key-name-row">
+                            <span className="connection-key-name">{key.name}</span>
+                            {key.default && !revoked ? (
+                              <span
+                                className="auth-key-badge relay"
+                                title={L(
+                                  "初始化中继密钥，不可删除，不影响局域网",
+                                  "Initialization relay key; cannot be deleted; does not lock LAN",
+                                )}
+                              >
+                                {L("中继默认", "Relay default")}
+                              </span>
+                            ) : null}
+                            {revoked ? (
+                              <span className="auth-key-badge revoked">
+                                {L("已撤销", "revoked")}
+                              </span>
+                            ) : null}
+                          </div>
                           {key.default && !revoked ? (
-                            <em className="auth-key-badge">
-                              {" "}
-                              {L("默认 · 只读", "Default · read-only")}
-                            </em>
-                          ) : null}
-                          {revoked ? (
-                            <em className="auth-key-badge revoked"> {L("已撤销", "revoked")}</em>
+                            <div className="connection-key-meta">
+                              {L(
+                                "仅用于远程访问，不影响局域网",
+                                "Remote access only; does not lock LAN",
+                              )}
+                            </div>
                           ) : null}
                         </td>
                         <td title={key.created_at}>

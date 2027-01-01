@@ -78,6 +78,9 @@ fn preflight_response(origin: &str) -> Response {
 /// Unified API guard: exact-origin CORS preflight, then Bearer authentication,
 /// then a coarse permission check (business keys cannot manage node keys and
 /// bootstrap/manage credentials cannot chat).
+///
+/// Direct listeners (loopback and LAN) stay open while only the protected
+/// relay default key exists. Relay always requires a valid node API key.
 pub async fn api_middleware(
     State(state): State<HostState>,
     request: Request,
@@ -125,96 +128,103 @@ pub async fn api_middleware(
         return preflight_response(origin_value);
     }
 
-    let Some(token) = bearer(request.headers()) else {
-        tracing::info!(
-            request_id = %request_id,
-            outcome = "missing_credential",
-            status = 401,
-            path = %path_tmpl,
-            "node auth"
-        );
-        let mut response = json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid node API key",
-        );
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
-        );
-        apply_cors(&mut response, origin.as_deref());
-        return response;
-    };
-
-    let credential = if state
-        .bootstrap_token
-        .as_deref()
-        .is_some_and(|expected| constant_time_eq(expected, &token))
-    {
-        Some(Credential::Bootstrap)
-    } else if state
-        .manage_token
-        .as_deref()
-        .is_some_and(|expected| constant_time_eq(expected, &token))
-    {
-        Some(Credential::Manage)
-    } else {
-        match state.store.authenticate_api_token(&token) {
-            Ok(Some((key_id, _default))) => {
-                state.store.touch_key(&key_id);
-                Some(Credential::Api { key_id })
-            }
-            // Unknown or revoked key: credential rejected.
-            Ok(None) => None,
-            Err(error) => {
-                // Storage/query failure is not proof that the key is invalid:
-                // refuse access without blaming the credential so clients keep
-                // it and can retry once storage recovers.
-                tracing::error!(
-                    request_id = %request_id,
-                    outcome = "lookup_failed",
-                    error = %error,
-                    path = %path_tmpl,
-                    "node key authentication lookup failed"
-                );
-                let mut response = json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "auth_unavailable",
-                    "node authentication is temporarily unavailable",
-                );
-                apply_cors(&mut response, origin.as_deref());
-                return response;
-            }
+    let path = request.uri().path().to_string();
+    let is_management = path.starts_with("/api/node/") || path == "/api/node";
+    let lan_open = match state.store.ordinary_key_exists() {
+        Ok(exists) => !exists,
+        Err(error) => {
+            tracing::error!(
+                request_id = %request_id,
+                outcome = "lookup_failed",
+                error = %error,
+                path = %path_tmpl,
+                "node key authentication lookup failed"
+            );
+            let mut response = json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                "node authentication is temporarily unavailable",
+            );
+            apply_cors(&mut response, origin.as_deref());
+            return response;
         }
     };
 
-    let Some(credential) = credential else {
-        tracing::info!(
-            request_id = %request_id,
-            outcome = "unmatched_or_revoked",
-            status = 401,
-            path = %path_tmpl,
-            "node auth"
-        );
-        let mut response = json_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid node API key",
-        );
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
-        );
-        apply_cors(&mut response, origin.as_deref());
-        return response;
+    let matched = if let Some(token) = bearer(request.headers()) {
+        if state
+            .bootstrap_token
+            .as_deref()
+            .is_some_and(|expected| constant_time_eq(expected, &token))
+        {
+            Some(Credential::Bootstrap)
+        } else if state
+            .manage_token
+            .as_deref()
+            .is_some_and(|expected| constant_time_eq(expected, &token))
+        {
+            Some(Credential::Manage)
+        } else {
+            match state.store.authenticate_api_token(&token) {
+                Ok(Some((key_id, _default))) => {
+                    state.store.touch_key(&key_id);
+                    Some(Credential::Api { key_id })
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(
+                        request_id = %request_id,
+                        outcome = "lookup_failed",
+                        error = %error,
+                        path = %path_tmpl,
+                        "node key authentication lookup failed"
+                    );
+                    let mut response = json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "auth_unavailable",
+                        "node authentication is temporarily unavailable",
+                    );
+                    apply_cors(&mut response, origin.as_deref());
+                    return response;
+                }
+            }
+        }
+    } else {
+        None
     };
 
-    let path = request.uri().path().to_string();
-    let is_management = path.starts_with("/api/node/") || path == "/api/node";
+    let credential = match matched {
+        Some(credential) => credential,
+        None if lan_open && !is_management => Credential::Open,
+        None => {
+            tracing::info!(
+                request_id = %request_id,
+                outcome = if bearer(request.headers()).is_some() {
+                    "unmatched_or_revoked"
+                } else {
+                    "missing_credential"
+                },
+                status = 401,
+                path = %path_tmpl,
+                "node auth"
+            );
+            let mut response = json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid node API key",
+            );
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"xgrass-harness\""),
+            );
+            apply_cors(&mut response, origin.as_deref());
+            return response;
+        }
+    };
+
     let allowed = if is_management {
         credential.can_manage()
     } else {
-        matches!(credential, Credential::Api { .. })
+        matches!(credential, Credential::Api { .. } | Credential::Open)
     };
     if !allowed {
         let message = if is_management {

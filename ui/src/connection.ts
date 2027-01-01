@@ -7,7 +7,7 @@
  */
 
 export type ShellKind = "tauri" | "web";
-export type NodeCredentialKind = "api" | "bootstrap";
+export type NodeCredentialKind = "api" | "bootstrap" | "open";
 
 export interface NodeConnection {
   /** Stable node identity (harness_id when known, otherwise normalized origin). */
@@ -180,11 +180,13 @@ export function nodeHasUsableApiKey(): boolean {
   return Boolean(activeConnection?.token && activeConnection.tokenKind === "api");
 }
 
-/** Only a verified API-key connection may open chat; bootstrap is management-only. */
+/** Chat is allowed with a verified API key or an open LAN (no user keys yet). */
 export function connectionAllowsChat(
   connection: NodeConnection | null | undefined,
 ): boolean {
-  return Boolean(connection && connection.tokenKind === "api" && connection.token);
+  if (!connection || connection.tokenKind === "bootstrap") return false;
+  if (connection.tokenKind === "open") return true;
+  return Boolean(connection.tokenKind === "api" && connection.token);
 }
 
 export interface AccountSelectionInput {

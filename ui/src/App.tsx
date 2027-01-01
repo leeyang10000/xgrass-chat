@@ -681,7 +681,7 @@ export default function App() {
     const maybeDismiss = () => {
       if (
         desktopSession.getSnapshot().initialized ||
-        transport.getConnection()?.tokenKind === "api"
+        connectionAllowsChat(transport.getConnection())
       ) {
         dismissSplash();
       }
@@ -769,7 +769,7 @@ export default function App() {
 
   const loadComposerMeta = useCallback(async () => {
     const current = transport.getConnection();
-    if (!current || current.tokenKind !== "api") return;
+    if (!connectionAllowsChat(current)) return;
     const generation = transport.getConnectionGeneration();
     composerMetaAbortRef.current?.abort();
     const abort = new AbortController();
@@ -777,7 +777,7 @@ export default function App() {
     const signal = abort.signal;
     const isCurrent = () =>
       !signal.aborted &&
-      transport.getConnection()?.tokenKind === "api" &&
+      connectionAllowsChat(transport.getConnection()) &&
       transport.getConnectionGeneration() === generation;
     try {
       const [settingsResult, providersResult, metaResult] = await Promise.allSettled([

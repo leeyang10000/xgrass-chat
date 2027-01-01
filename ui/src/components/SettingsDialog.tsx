@@ -47,7 +47,7 @@ import { McpSection } from "./McpSection";
 import { ProxySection } from "./ProxySection";
 import { AuthPanel } from "./AuthPanel";
 import type { DesktopSessionController } from "../desktopSession";
-import type { NodeConnection } from "../connection";
+import { connectionAllowsChat, type NodeConnection } from "../connection";
 
 const THEME_OPTIONS: Array<{
   id: ThemePreference;
@@ -99,7 +99,7 @@ export function SettingsDialog({
   const loadGen = useRef(0);
 
   const close = useCallback(() => onOpenChange(false), [onOpenChange]);
-  const hasChatConnection = Boolean(connection && connection.tokenKind === "api");
+  const hasChatConnection = connectionAllowsChat(connection);
 
   useEffect(() => transport.subscribeConnection(setConnection), []);
 

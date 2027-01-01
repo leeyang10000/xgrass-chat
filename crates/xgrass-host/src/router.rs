@@ -286,6 +286,8 @@ async fn relay_api_middleware(
         };
         return relay_preflight_response(origin_value);
     }
+    // Relay never uses LAN-open. The protected default key is required here
+    // and does not unlock missing/invalid Bearer, even when LAN is open.
     // Native Android requests omit Origin; they still require a valid node key.
     let token = request
         .headers()
@@ -561,6 +563,7 @@ fn create_key_response(state: &HostState, request: CreateKeyRequest) -> Response
         .create_key(&request.name, request.token.as_deref())
     {
         Ok(created) => {
+            state.apps.revoke_key(crate::state::OPEN_LAN_KEY_ID);
             state.notify_key_change();
             let mut response = (
                 StatusCode::OK,
@@ -587,13 +590,14 @@ async fn node_key_create(
 }
 
 /// Business-key entry point (`POST /api/keys`) for creating an ordinary node
-/// key, reachable through the relay.
+/// key, reachable through the relay and on open LAN.
 ///
-/// Permission boundary: any client holding one valid node API key may mint
-/// another ordinary key. It cannot touch the default key or list/rename/revoke
-/// keys; those stay behind management credentials on `/api/node/*`. This is
-/// the smallest privilege Android needs to create a key without receiving the
-/// management token.
+/// Permission boundary: any client holding one valid node API key — or an
+/// open LAN session before user keys exist — may mint another ordinary key.
+/// It cannot touch the relay default key or list/rename/revoke keys; those
+/// stay behind management credentials on `/api/node/*`. This is the smallest
+/// privilege Android needs to create a key without receiving the management
+/// token.
 async fn api_key_create(
     State(state): State<HostState>,
     Json(request): Json<CreateKeyRequest>,
@@ -1181,12 +1185,16 @@ async fn apps_open(
     uri: Uri,
     Json(request): Json<AppKeyRequest>,
 ) -> Response {
-    let Some(key_id) = credential.key_id().map(str::to_string) else {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "app open requires a node API key",
-        );
+    let key_id = match &credential {
+        Credential::Api { key_id } => key_id.clone(),
+        Credential::Open => crate::state::OPEN_LAN_KEY_ID.to_string(),
+        _ => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "app open requires a node API key",
+            );
+        }
     };
     let relay = relay_ctx.is_some();
     let (parent_origin, candidate_origin) = match ticket_origin_bindings(

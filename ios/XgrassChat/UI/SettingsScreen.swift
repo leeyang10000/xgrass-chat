@@ -229,13 +229,11 @@ struct AuthSettingsPage: View {
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
-    private var apiToken: String? { connections.nodeManager.current?.token }
-
     var body: some View {
         SettingsPageScroll {
             if let notice { XBanner(text: notice, kind: .success) }
             if let error { XBanner(text: error, kind: .error) }
-            XBanner(text: "节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。", kind: .info)
+            XBanner(text: "节点会保留一把初始化中继密钥（不可删除），只用于远程访问，不锁局域网。局域网未添加其他用户密钥前可免密连接。新 Key 只显示一次。", kind: .info)
             XGroupTitle(text: "账号")
             SettingsGroup {
                 if let account = connections.account {
@@ -257,7 +255,7 @@ struct AuthSettingsPage: View {
                         .padding(.horizontal, 14).padding(.vertical, 10)
                 }
             }
-            if session == nil || apiToken == nil {
+            if session == nil {
                 XBanner(text: "连接节点后可查看与管理节点 API Key。", kind: .warn)
             } else {
                 XGroupTitle(text: "创建节点 API Key")
@@ -307,9 +305,21 @@ struct AuthSettingsPage: View {
                             if index > 0 { XDivider() }
                             let name = key.str("name", key.str("id"))
                             let revoked = key.strOrNull("revoked_at") != nil
-                            XSettingRow(title: name, subtitle: "\(key.str("id"))\(key.bool("default") ? " · 默认" : "")\(revoked ? " · 已撤销" : "")") {
-                                HStack(spacing: 4) {
-                                    if !revoked {
+                            let isRelayDefault = key.bool("default") && !revoked
+                            let subtitle: String = {
+                                var parts = [key.str("id")]
+                                if isRelayDefault { parts.append("仅用于远程访问，不影响局域网") }
+                                if revoked { parts.append("已撤销") }
+                                return parts.joined(separator: " · ")
+                            }()
+                            XSettingRow(title: name, subtitle: subtitle) {
+                                HStack(spacing: 6) {
+                                    if isRelayDefault {
+                                        AuthKeyKindBadge(text: "中继默认", tone: .relay)
+                                    } else if revoked {
+                                        AuthKeyKindBadge(text: "已撤销", tone: .revoked)
+                                    }
+                                    if !revoked && !key.bool("default") {
                                         Button("重命名") {
                                             renameTarget = key
                                             renameDraft = name
@@ -439,6 +449,50 @@ struct AuthSettingsPage: View {
             notice = "已撤销节点 Key"
             await loadKeys()
         } catch { self.error = friendlyError(error) }
+    }
+}
+
+private enum AuthKeyBadgeTone {
+    case relay, revoked
+}
+
+private struct AuthKeyKindBadge: View {
+    let text: String
+    let tone: AuthKeyBadgeTone
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10 * scale, weight: .medium))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(background, in: Capsule())
+            .overlay(Capsule().stroke(border, lineWidth: 0.5))
+            .accessibilityLabel(text)
+    }
+
+    private var foreground: Color {
+        switch tone {
+        case .relay: return c.blue
+        case .revoked: return c.red
+        }
+    }
+
+    private var background: Color {
+        switch tone {
+        case .relay: return c.blueSoft
+        case .revoked: return c.red.opacity(0.12)
+        }
+    }
+
+    private var border: Color {
+        switch tone {
+        case .relay: return c.blueBorder
+        case .revoked: return c.red.opacity(0.28)
+        }
     }
 }
 

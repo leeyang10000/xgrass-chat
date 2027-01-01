@@ -797,7 +797,12 @@ impl AppSessions {
             if !prefix_match {
                 continue;
             }
-            if !state.store.key_is_active(&session.key_id) {
+            let key_still_valid = if session.key_id == crate::state::OPEN_LAN_KEY_ID {
+                matches!(state.store.ordinary_key_exists(), Ok(false))
+            } else {
+                state.store.key_is_active(&session.key_id)
+            };
+            if !key_still_valid {
                 if let Some(removed) = guard.sessions.remove(&digest) {
                     removed.cancel.cancel();
                 }

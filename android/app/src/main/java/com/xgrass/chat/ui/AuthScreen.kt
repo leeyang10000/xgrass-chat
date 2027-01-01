@@ -1,6 +1,8 @@
 package com.xgrass.chat.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
@@ -42,6 +44,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -81,7 +84,7 @@ fun AuthContent(
     val user = account.user
     Column(modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(8.dp))
-        NoticeBanner("节点 API Key 只显示一次；创建新 Key 不会展示或覆盖已有密钥。")
+        NoticeBanner("节点会保留一把初始化中继密钥（不可删除），只用于远程访问，不锁局域网。局域网未添加其他用户密钥前可免密连接。新 Key 只显示一次。")
         Spacer(Modifier.height(12.dp))
         XGroupTitle("账号")
         SettingsGroup {
@@ -295,12 +298,14 @@ private fun NodeKeysSection(container: AppContainer) {
                     title = key.name,
                     subtitle = buildString {
                         append(key.id)
-                        if (key.default) append(" · 默认")
+                        if (key.default && !key.revoked) append(" · 仅用于远程访问，不影响局域网")
                         if (key.revoked) append(" · 已撤销")
                     },
-                    trailing = if (key.revoked) null else {
-                        {
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    trailing = {
+                        when {
+                            key.default && !key.revoked -> AuthKeyKindBadge("中继默认", AuthKeyBadgeTone.Relay)
+                            key.revoked -> AuthKeyKindBadge("已撤销", AuthKeyBadgeTone.Revoked)
+                            else -> Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
                                     "重命名",
                                     color = c.blue,
@@ -434,4 +439,28 @@ fun AuthScreen(container: AppContainer, onBack: () -> Unit, onRequireLogin: (() 
             ErrorBanner(error, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
+}
+
+private enum class AuthKeyBadgeTone { Relay, Revoked }
+
+@Composable
+private fun AuthKeyKindBadge(text: String, tone: AuthKeyBadgeTone) {
+    val c = LocalXColors.current
+    val foreground = if (tone == AuthKeyBadgeTone.Relay) c.blue else c.red
+    val background = if (tone == AuthKeyBadgeTone.Relay) c.blueSoft else c.red.copy(alpha = 0.12f)
+    val border = if (tone == AuthKeyBadgeTone.Relay) c.blueBorder else c.red.copy(alpha = 0.28f)
+    val shape = RoundedCornerShape(UiRadius.pill)
+    Text(
+        text,
+        color = foreground,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Clip,
+        modifier = Modifier
+            .clip(shape)
+            .background(background)
+            .border(UiRadius.hairline, border, shape)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    )
 }

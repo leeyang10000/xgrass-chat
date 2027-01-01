@@ -133,19 +133,28 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     let base = format!("http://127.0.0.1:{}", ready.port);
     let http = client();
 
-    // Unauthenticated and wrong credentials are 401 JSON, never network errors.
+    // Direct/LAN is open while only the protected relay default exists.
     let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
-    assert_eq!(response.status(), 401);
-    assert_eq!(json_body(response).await["code"], "unauthorized");
+    assert_eq!(response.status(), 200);
+    assert_eq!(json_body(response).await["harness_id"], ready.harness_id);
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth("xg_wrong")
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 200);
 
-    // Valid key reaches meta with protocol additions.
+    // Management still requires a real credential; the relay default cannot manage.
+    let response = http
+        .get(format!("{base}/api/node/keys"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(json_body(response).await["code"], "unauthorized");
+
+    // Valid relay default key reaches meta with protocol additions.
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth(&ready.token)
@@ -312,6 +321,7 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert!(base_revision >= 1);
     assert_eq!(keys_list["keys"].as_array().unwrap().len(), 1);
     assert!(keys_list["keys"][0].get("token").is_none());
+    assert_eq!(keys_list["keys"][0]["default"], true);
     let default_id = keys_list["keys"][0]["id"].as_str().unwrap().to_string();
     let default_name = keys_list["keys"][0]["name"].as_str().unwrap().to_string();
 
@@ -363,6 +373,9 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    // An ordinary key locks LAN/loopback until every user key is revoked.
+    let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
 
     // Rename and idempotent revoke.
     let response = http
@@ -396,14 +409,14 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(response.status(), 200);
     assert_eq!(json_body(response).await["revision"], base_revision + 3);
 
-    // Revoked key is rejected immediately for new requests.
+    // With only the relay default left, LAN is open again; a revoked token is ignored.
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth(&laptop_token)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 200);
 
     // Management create still defaults to a generated token when omitted.
     let response = http
@@ -418,6 +431,13 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
     assert_eq!(office["token_once"], true);
     assert!(office["token"].as_str().unwrap().starts_with("xg_"));
     let office_id = office["key"]["id"].as_str().unwrap().to_string();
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth(&laptop_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
 
     // Optional custom token: echoed once, stored, and usable for business APIs.
     let custom_token = format!("xg_{}OfficeKey_-", "Q".repeat(32));
@@ -624,6 +644,9 @@ async fn harness_binary_enforces_auth_keys_revocation_and_restart() {
         .unwrap();
     assert_eq!(response.status(), 409);
     assert_eq!(json_body(response).await["code"], "default_key_protected");
+    // Relay default remains, but it does not lock LAN/loopback.
+    let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
+    assert_eq!(response.status(), 200);
     let revision_before_restart = json_body(
         http.get(format!("{base}/api/node/keys"))
             .bearer_auth(manage_token)
@@ -1140,7 +1163,7 @@ async fn lan_toggle_starts_https_side_listener_persists_and_restores() {
     assert_eq!(response.status(), 200);
     assert_eq!(json_body(response).await["capabilities"]["lan"], true);
 
-    // LAN HTTPS endpoint requires auth (401) and serves meta with a valid key.
+    // LAN HTTPS is open while only the relay default exists.
     let tls_http = reqwest::Client::builder()
         .no_proxy()
         .danger_accept_invalid_certs(true)
@@ -1153,7 +1176,7 @@ async fn lan_toggle_starts_https_side_listener_persists_and_restores() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 200);
     let response = tls_http
         .get(format!("{lan_base}/api/meta"))
         .bearer_auth(&ready.token)
@@ -1343,9 +1366,11 @@ async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
             .unwrap_or("")
             .contains("node_api_keys"));
     }
-    // Missing credentials are still 401 and must not touch the database.
+    // Missing credentials still consult key storage to decide LAN-open vs lock;
+    // a lookup failure is 503, not a misleading 401.
     let response = http.get(format!("{base}/api/meta")).send().await.unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 503);
+    assert_eq!(json_body(response).await["code"], "auth_unavailable");
     // Unknown tokens during storage failure are also unverifiable -> 503.
     let response = http
         .get(format!("{base}/api/meta"))
@@ -1367,14 +1392,22 @@ async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
     assert_eq!(response.status(), 200);
     assert_eq!(json_body(response).await["harness_id"], ready.harness_id);
 
-    // Still distinguish genuinely invalid / revoked keys from storage failures.
+    // Invalid tokens are ignored on open LAN (relay default does not lock it).
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth("xg_invalid_token_0123456789abcdefghijklmnopqrstuvwxyz")
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 200);
+    let response = http
+        .post(format!("{base}/api/node/keys"))
+        .bearer_auth(manage_token)
+        .json(&json!({"name": "Lock"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
     let response = http
         .post(format!("{base}/api/node/keys"))
         .bearer_auth(manage_token)
@@ -1396,6 +1429,13 @@ async fn key_lookup_storage_failure_is_503_and_recovers_with_same_key() {
     let response = http
         .get(format!("{base}/api/meta"))
         .bearer_auth(&revoked_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    let response = http
+        .get(format!("{base}/api/meta"))
+        .bearer_auth("xg_invalid_token_0123456789abcdefghijklmnopqrstuvwxyz")
         .send()
         .await
         .unwrap();

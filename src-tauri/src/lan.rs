@@ -762,15 +762,6 @@ pub async fn lan_probe(origin: String, token: String, ca_pem: Option<String>) ->
             }
         }
     };
-    if token.trim().is_empty() {
-        return LanProbeResult {
-            ok: false,
-            status: 0,
-            body: String::new(),
-            kind: "invalid".into(),
-            message: "需要节点 key 才能连接".into(),
-        };
-    }
     let client = match build_client(
         ca_pem.as_deref(),
         Some(Duration::from_secs(5)),
@@ -787,12 +778,14 @@ pub async fn lan_probe(origin: String, token: String, ca_pem: Option<String>) ->
             }
         }
     };
-    match client
+    let mut request = client
         .get(format!("{trimmed}/api/meta"))
-        .bearer_auth(token.trim())
-        .header("Accept", "application/json")
-        .send()
-        .await
+        .header("Accept", "application/json");
+    let token = token.trim();
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    match request.send().await
     {
         Ok(response) => {
             let status = response.status().as_u16();

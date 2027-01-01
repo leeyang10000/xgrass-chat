@@ -189,6 +189,19 @@ async fn logo_endpoint_serves_png_with_cache_semantics_errors_and_shared_auth() 
     let base = format!("http://127.0.0.1:{}", ready.port);
     let http = client();
 
+    // The protected relay default does not lock LAN.
+    for path in ["/api/apps", "/api/apps/logo?key=release%3Alogoapp"] {
+        let none = http.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(none.status(), 200, "open LAN {path}");
+        let wrong = http
+            .get(format!("{base}{path}"))
+            .bearer_auth("xgk_not_a_real_key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 200, "open LAN ignores unknown key {path}");
+    }
+
     let created: Value = http
         .post(format!("{base}/api/node/keys"))
         .bearer_auth(manage_token)
@@ -408,18 +421,17 @@ async fn logo_endpoint_serves_png_with_cache_semantics_errors_and_shared_auth() 
         .unwrap();
     assert_eq!(response.status(), 400);
 
-    // --- auth: identical to GET /api/apps --------------------------------------
+    // --- auth: identical to GET /api/apps once a user key exists ---------------
     for path in ["/api/apps", "/api/apps/logo?key=release%3Alogoapp"] {
         let none = http.get(format!("{base}{path}")).send().await.unwrap();
-        assert_eq!(none.status(), 401, "no credential {path}");
-        assert_eq!(error_body(none).await["code"], "unauthorized");
+        assert_eq!(none.status(), 401, "locked LAN {path}");
         let wrong = http
             .get(format!("{base}{path}"))
             .bearer_auth("xgk_not_a_real_key")
             .send()
             .await
             .unwrap();
-        assert_eq!(wrong.status(), 401, "wrong credential {path}");
+        assert_eq!(wrong.status(), 401, "locked LAN rejects unknown key {path}");
         let manage = http
             .get(format!("{base}{path}"))
             .bearer_auth(manage_token)

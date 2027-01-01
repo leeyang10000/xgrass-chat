@@ -204,7 +204,7 @@ function downloadBase64Zip(fileName: string, data: string): void {
 export interface ConfigureNodeInput {
   origin: string;
   token: string;
-  tokenKind?: "api" | "bootstrap";
+  tokenKind?: "api" | "bootstrap" | "open";
   harnessId?: string;
   protocolVersion?: number;
   capabilities?: Record<string, boolean>;
@@ -738,10 +738,10 @@ export const transport = {
       origin = normalizeNodeOrigin(input.origin);
     }
     const token = input.token.trim();
-    if (!token) {
+    const tokenKind = input.tokenKind ?? (token ? "api" : "open");
+    if (!token && tokenKind !== "open" && tokenKind !== "bootstrap") {
       throw new HarnessError("需要节点 key 才能连接", { code: "missing_key" });
     }
-    const tokenKind = input.tokenKind ?? "api";
     const relayBinding: RelayAccessBinding | null =
       input.source === "relay"
         ? {
@@ -776,7 +776,7 @@ export const transport = {
     }
     try {
       let meta: NodeMetaResult | null = null;
-      if (!input.skipMetaVerify && tokenKind === "api") {
+      if (!input.skipMetaVerify && tokenKind !== "bootstrap") {
         const probed = await probeNodeMeta(
           origin,
           token,

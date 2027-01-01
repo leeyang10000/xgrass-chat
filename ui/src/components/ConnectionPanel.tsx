@@ -269,7 +269,8 @@ export function ConnectionPanel({
     Boolean(sidecarState.error?.includes("already_running"));
   const localActive =
     Boolean(connection?.local && connection.source === "sidecar");
-  const localChatReady = localActive && connection?.tokenKind === "api";
+  const localChatReady =
+    localActive && (connection?.tokenKind === "api" || connection?.tokenKind === "open");
   const localBootstrapActive = localActive && connection?.tokenKind === "bootstrap";
 
   useEffect(() => {
@@ -646,8 +647,7 @@ export function ConnectionPanel({
         throw new Error(L("请输入本机回环地址（127.0.0.1 / localhost）", "Enter a loopback address (127.0.0.1 / localhost)"));
       }
       const token = localAddKey.trim();
-      if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
-      const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
+      const tokenKind = !token ? "open" : token.startsWith("xgb_") ? "bootstrap" : "api";
       const connectionNext = await transport.configureNode({
         origin,
         token,
@@ -697,8 +697,7 @@ export function ConnectionPanel({
     try {
       const origin = normalizeNodeOrigin(node.origin);
       const token = node.token.trim();
-      if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
-      const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
+      const tokenKind = !token ? "open" : token.startsWith("xgb_") ? "bootstrap" : "api";
       const local = isLoopbackOrigin(origin);
       await transport.configureNode({
         origin,
@@ -728,9 +727,8 @@ export function ConnectionPanel({
     try {
       const origin = normalizeNodeOrigin(manualDraft.origin);
       const token = manualDraft.token.trim();
-      if (!token) throw new Error(L("请输入节点 key", "Enter a node key"));
       const name = manualDraft.name.trim() || origin;
-      const tokenKind = token.startsWith("xgb_") ? "bootstrap" : "api";
+      const tokenKind = !token ? "open" : token.startsWith("xgb_") ? "bootstrap" : "api";
       const local = isLoopbackOrigin(origin);
       const nextConnection = await transport.configureNode({
         origin,
@@ -853,7 +851,7 @@ export function ConnectionPanel({
       await transport.configureNode({
         origin,
         token,
-        tokenKind: "api",
+        tokenKind: token ? "api" : "open",
         harnessId: target.harnessId,
         label: target.name || saved.name || origin,
         local: false,
@@ -891,7 +889,41 @@ export function ConnectionPanel({
       await selectSavedLan(target, saved);
       return;
     }
-    openLanKeyDialog(target);
+    if (connectingRow !== null) return;
+    setConnectingRow(`lan:${target.harnessId}`);
+    session.cancelPendingForDirect();
+    try {
+      const origin = normalizeNodeOrigin(target.origin);
+      const caPem = lanTrustedRef.current[origin] ?? null;
+      await transport.configureNode({
+        origin,
+        token: "",
+        tokenKind: "open",
+        harnessId: target.harnessId,
+        label: target.name || compactOrigin(origin),
+        local: false,
+        source: "lan",
+        trustedCa: caPem,
+      });
+      await rememberSavedLan({
+        harnessId: target.harnessId,
+        name: target.name || compactOrigin(origin),
+        origin,
+        token: "",
+      });
+      session.noteDirectConnection();
+      setDialog(null);
+      closeAfterConnect();
+    } catch (error) {
+      session.noteDirectFailure();
+      if (error instanceof HarnessError && error.status === 401) {
+        openLanKeyDialog(target);
+      } else {
+        setActionError(describeConnectError(error));
+      }
+    } finally {
+      setConnectingRow((current) => (current === `lan:${target.harnessId}` ? null : current));
+    }
   };
 
   const showLanCertificateIssue = (target: LanDialogTarget, verdict: LanVerifyResult) => {
@@ -932,10 +964,6 @@ export function ConnectionPanel({
     session.cancelPendingForDirect();
     try {
       const token = lanKeyInput.trim();
-      if (!token) {
-        setLanKeyError(L("请输入节点 key", "Enter a node key"));
-        return;
-      }
       const target = lanKeyTargetRef.current ?? lanKeyTarget;
       const verdict = await verifyLanOrigin(target.origin);
       if (!verdict.ok) {
@@ -955,7 +983,7 @@ export function ConnectionPanel({
       await transport.configureNode({
         origin,
         token,
-        tokenKind: "api",
+        tokenKind: token ? "api" : "open",
         harnessId: target.harnessId,
         label: target.name || compactOrigin(origin),
         local: false,
@@ -1153,7 +1181,7 @@ export function ConnectionPanel({
                   type={showManualKey ? "text" : "password"}
                   value={localAddKey}
                   onChange={(event) => setLocalAddKey(event.target.value)}
-                  placeholder={L("节点 API Key", "Node API key")}
+                  placeholder={L("可选，未设用户密钥时可留空", "Optional until a user key exists")}
                   autoComplete="off"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void submitLocalAdd();
@@ -1251,7 +1279,7 @@ export function ConnectionPanel({
                   onChange={(event) =>
                     setManualDraft((current) => ({ ...current, token: event.target.value }))
                   }
-                  placeholder={L("节点 API Key", "Node API key")}
+                  placeholder={L("可选，未设用户密钥时可留空", "Optional until a user key exists")}
                   autoComplete="off"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") void submitManualAdd();
@@ -1294,7 +1322,7 @@ export function ConnectionPanel({
   const lanKeyDialog =
     dialog === "lanKey" && lanKeyTarget
       ? renderDialog(
-          L("局域网 key", "LAN key"),
+          L("连接局域网节点", "Connect LAN node"),
           <>
             <div className="connection-field">
               <span>{L("节点", "Node")}</span>
@@ -1322,7 +1350,7 @@ export function ConnectionPanel({
                   type={showLanKey ? "text" : "password"}
                   value={lanKeyInput}
                   onChange={(event) => setLanKeyInput(event.target.value)}
-                  placeholder={L("节点 API Key", "Node API key")}
+                  placeholder={L("可选，未设用户密钥时可留空", "Optional until a user key exists")}
                   autoComplete="off"
                   autoFocus
                   onKeyDown={(event) => {
@@ -1559,8 +1587,8 @@ export function ConnectionPanel({
               <div className="connection-group-actions">
                 <InfoTip
                   text={L(
-                    "自动发现同一局域网内的节点；首次连接填写该节点的 API Key，之后按节点记住。",
-                    "Automatically discovers nodes on this LAN; enter a node's API key once and it is remembered per node.",
+                    "自动发现同一局域网内的节点。未添加用户密钥时可直接连接；添加后才需要填写 API Key，之后按节点记住。",
+                    "Discovers nodes on this LAN. Connect without a key until someone adds a user key; after that the key is remembered per node.",
                   )}
                 />
                 <button

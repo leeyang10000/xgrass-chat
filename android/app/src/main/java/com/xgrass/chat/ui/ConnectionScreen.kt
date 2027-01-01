@@ -1040,10 +1040,6 @@ private fun OtherConnectionsScreen(
         val dialog = lanDialog ?: return
         if (dialog.busy) return
         val key = dialog.apiKey.trim()
-        if (key.isEmpty()) {
-            lanDialog = dialog.copy(error = "请输入 API Key")
-            return
-        }
         val updated = dialog.copy(busy = true, error = null)
         lanDialog = updated
         actionError = null
@@ -1071,14 +1067,40 @@ private fun OtherConnectionsScreen(
             scheme = view.scheme, skipIdentityCheck = view.skipIdentityCheck,
         )
         when {
-            binding == null || binding.token.isNullOrBlank() || binding.needsReentry -> {
-                val hint = if (binding?.needsReentry == true) "API Key 需要重新输入；已保留设备与路由" else null
+            binding?.needsReentry == true -> {
                 lanDialog = LanDialogState(
-                    target = target.copy(isChange = binding != null && !binding.needsReentry && view.mismatch),
+                    target = target.copy(isChange = false),
                     remember = true,
-                    hint = hint,
-                    error = if (binding?.needsReentry == true) "API Key 需要重新输入" else null,
+                    hint = "API Key 需要重新输入；已保留设备与路由",
+                    error = "API Key 需要重新输入",
                 )
+            }
+            binding == null || binding.token.isNullOrBlank() -> {
+                actionError = null
+                scope.launch {
+                    val outcome = container.connections.connectLanWithKey(target, "", true)
+                    when (outcome) {
+                        is ConnectOutcome.Success -> {
+                            actionNotice = outcome.notice
+                            actionError = null
+                        }
+                        is ConnectOutcome.NeedKey -> {
+                            lanDialog = LanDialogState(
+                                target = target,
+                                remember = true,
+                                hint = outcome.message,
+                                error = outcome.message,
+                            )
+                        }
+                        is ConnectOutcome.Error -> {
+                            actionError = outcome.message
+                            if (outcome.certificatePem != null) {
+                                certTrust = CertTrustState(view.origin, outcome.certificatePem, target = target)
+                            }
+                        }
+                        ConnectOutcome.Cancelled -> actionError = null
+                    }
+                }
             }
             view.mismatch || !binding.hasTrustedIdentityFor(view.host) -> {
                 lanDialog = LanDialogState(
@@ -1418,10 +1440,7 @@ private fun OtherConnectionsScreen(
                     manualDialog = current.copy(error = "请输入节点地址")
                     return@ManualNodeDialog
                 }
-                if (current.token.trim().isEmpty()) {
-                    manualDialog = current.copy(error = "请输入节点 API Key")
-                    return@ManualNodeDialog
-                }
+                // LAN/manual key is optional until the node has user-created keys.
                 val busy = current.copy(busy = true, error = null)
                 manualDialog = busy
                 manualJob = scope.launch {
@@ -1648,19 +1667,19 @@ private fun LanKeyDialog(
             Text(dialog.hint, color = if (dialog.error != null) c.warn else c.muted, style = MaterialTheme.typography.bodySmall)
             Spacer(Modifier.height(8.dp))
         }
-        Text("API Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
+        Text("API Key（未设用户密钥时可留空）", style = MaterialTheme.typography.bodySmall, color = c.muted)
         Spacer(Modifier.height(4.dp))
         XTextField(
             value = dialog.apiKey,
             onValueChange = { if (!dialog.busy) onChangeKey(it) },
-            placeholder = "节点 API Key",
+            placeholder = "可选",
             password = true,
             showPassword = dialog.showKey,
             enabled = !dialog.busy,
             modifier = Modifier.fillMaxWidth(),
             imeAction = ImeAction.Go,
             onImeAction = {
-                if (!dialog.busy && available && dialog.apiKey.isNotBlank()) onSubmit()
+                if (!dialog.busy && available) onSubmit()
             },
             focusRequester = keyFocus,
             trailing = {
@@ -1740,11 +1759,11 @@ private fun ManualNodeDialog(
                 focusRequester = originFocus,
             )
             Spacer(Modifier.height(10.dp))
-            Text("节点 Key", style = MaterialTheme.typography.bodySmall, color = c.muted)
+            Text("节点 Key（局域网未设用户密钥时可留空）", style = MaterialTheme.typography.bodySmall, color = c.muted)
             Spacer(Modifier.height(4.dp))
             XTextField(
                 value = dialog.token, onValueChange = { onChange(dialog.copy(token = it, error = null)) },
-                placeholder = "节点 API Key", password = true, showPassword = dialog.showKey,
+                placeholder = "可选", password = true, showPassword = dialog.showKey,
                 enabled = !dialog.busy, modifier = Modifier.fillMaxWidth(),
                 imeAction = ImeAction.Go,
                 onImeAction = { if (!dialog.busy) onSubmit() },
