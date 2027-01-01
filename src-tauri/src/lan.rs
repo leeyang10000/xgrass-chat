@@ -572,7 +572,79 @@ fn pinned_ca_for(app: &tauri::AppHandle, origin: &str) -> Option<String> {
         .filter(|pem| !pem.is_empty())
 }
 
-fn relay_error(status: u16, message: &str) -> axum::response::Response {
+fn webview_origin_allowed(origin: &str) -> bool {
+    matches!(
+        origin,
+        "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "tauri://localhost"
+            | "http://127.0.0.1:1420"
+            | "http://localhost:1420"
+    )
+}
+
+fn request_webview_origin(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && webview_origin_allowed(value))
+        .map(str::to_string)
+}
+
+fn apply_lan_proxy_cors(headers: &mut axum::http::HeaderMap, webview_origin: Option<&str>) {
+    let Some(origin) = webview_origin else {
+        return;
+    };
+    let Ok(value) = axum::http::HeaderValue::from_str(origin) else {
+        return;
+    };
+    headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    headers.insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static(
+            "content-range, content-length, content-disposition, accept-ranges",
+        ),
+    );
+}
+
+fn lan_proxy_preflight(origin: &str) -> axum::response::Response {
+    let mut response = axum::response::Response::new(axum::body::Body::empty());
+    *response.status_mut() = axum::http::StatusCode::NO_CONTENT;
+    let headers = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(origin) {
+        headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Origin"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static(
+            "authorization, content-type, accept, cache-control, last-event-id",
+        ),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_MAX_AGE,
+        axum::http::HeaderValue::from_static("600"),
+    );
+    response
+}
+
+fn relay_error(
+    status: u16,
+    message: &str,
+    webview_origin: Option<&str>,
+) -> axum::response::Response {
     let code = if status == 403 {
         if message.contains("not pinned") {
             "lan_unpinned"
@@ -590,6 +662,7 @@ fn relay_error(status: u16, message: &str) -> axum::response::Response {
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
     );
+    apply_lan_proxy_cors(response.headers_mut(), webview_origin);
     response
 }
 
@@ -597,6 +670,17 @@ async fn relay_handler(
     axum::extract::State(app): axum::extract::State<tauri::AppHandle>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
+    let webview_origin = request_webview_origin(request.headers());
+    let is_preflight = request.method() == axum::http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD);
+    if is_preflight {
+        return match webview_origin.as_deref() {
+            Some(origin) => lan_proxy_preflight(origin),
+            None => relay_error(403, "CORS preflight requires a configured Origin", None),
+        };
+    }
     let query = request.uri().query().unwrap_or("").to_string();
     let mut origin = String::new();
     let mut path = String::new();
@@ -616,27 +700,27 @@ async fn relay_handler(
         {
             parsed
         }
-        _ => return relay_error(400, "invalid LAN origin"),
+        _ => return relay_error(400, "invalid LAN origin", webview_origin.as_deref()),
     };
     if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
-        return relay_error(400, "invalid LAN path");
+        return relay_error(400, "invalid LAN path", webview_origin.as_deref());
     }
     let Some(ca_pem) = pinned_ca_for(&app, &origin) else {
-        return relay_error(403, "LAN origin is not pinned");
+        return relay_error(403, "LAN origin is not pinned", webview_origin.as_deref());
     };
     let target = match url::Url::parse(&format!("{origin}{path}")) {
         Ok(target) if target.origin() == parsed.origin() => target,
-        _ => return relay_error(400, "invalid LAN target"),
+        _ => return relay_error(400, "invalid LAN target", webview_origin.as_deref()),
     };
     let client = match build_client(Some(&ca_pem), None, Duration::from_secs(3)) {
         Ok(client) => client,
-        Err(error) => return relay_error(502, &error),
+        Err(error) => return relay_error(502, &error, webview_origin.as_deref()),
     };
 
     let (parts, body) = request.into_parts();
     let body_bytes = match axum::body::to_bytes(body, 128 * 1024 * 1024).await {
         Ok(bytes) => bytes,
-        Err(_) => return relay_error(413, "request body too large"),
+        Err(_) => return relay_error(413, "request body too large", webview_origin.as_deref()),
     };
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
@@ -675,7 +759,7 @@ async fn relay_handler(
             } else {
                 502
             };
-            return relay_error(status, &message);
+            return relay_error(status, &message, webview_origin.as_deref());
         }
     };
 
@@ -694,6 +778,11 @@ async fn relay_handler(
                 | "te"
                 | "trailer"
                 | "content-length"
+                | "access-control-allow-origin"
+                | "access-control-allow-methods"
+                | "access-control-allow-headers"
+                | "access-control-expose-headers"
+                | "access-control-max-age"
         ) {
             continue;
         }
@@ -709,6 +798,7 @@ async fn relay_handler(
         .map(|item| item.map_err(std::io::Error::other));
     let mut output = axum::response::Response::new(axum::body::Body::from_stream(stream));
     *output.status_mut() = status;
+    apply_lan_proxy_cors(&mut headers, webview_origin.as_deref());
     *output.headers_mut() = headers;
     output
 }
@@ -884,6 +974,34 @@ mod tests {
     #[test]
     fn lan_tls_alpn_is_http1_only() {
         assert_eq!(http1_alpn(), vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn webview_origin_allows_tauri_and_vite_only() {
+        assert!(webview_origin_allowed("http://tauri.localhost"));
+        assert!(webview_origin_allowed("http://127.0.0.1:1420"));
+        assert!(!webview_origin_allowed("https://evil.example"));
+        assert!(!webview_origin_allowed("http://192.168.1.3:3443"));
+    }
+
+    #[test]
+    fn lan_proxy_error_includes_cors_for_webview_origin() {
+        let response = relay_error(403, "LAN origin is not pinned", Some("http://tauri.localhost"));
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
     }
 
     #[test]
