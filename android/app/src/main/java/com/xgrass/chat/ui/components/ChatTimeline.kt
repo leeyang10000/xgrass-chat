@@ -772,49 +772,59 @@ private fun AppMessageCardView(message: AppMessageView, messageKey: String) {
 }
 
 @Composable
-fun LoadingChatState() {
+fun LoadingChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val title = if (en) "Loading conversation" else "正在加载对话"
-    Column(
-        Modifier
-            .fillMaxSize()
-            .semantics {
-                liveRegion = LiveRegionMode.Polite
-                contentDescription = title
-            }
-            .padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        CircularProgressIndicator(Modifier.size(28.dp), color = c.blue, strokeWidth = 2.dp)
-        Spacer(Modifier.size(16.dp))
-        Text(title, style = XType.title16(chatFontScale()), color = c.text)
-        Text(
-            if (en) "Fetching data from the node…" else "正在从节点获取数据…",
-            color = c.tertiary,
-            style = MaterialTheme.typography.bodySmall,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(top = 8.dp),
-        )
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topReserve, bottom = bottomReserve)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .semantics {
+                    liveRegion = LiveRegionMode.Polite
+                    contentDescription = title
+                }
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            CircularProgressIndicator(Modifier.size(28.dp), color = c.blue, strokeWidth = 2.dp)
+            Spacer(Modifier.size(16.dp))
+            Text(title, style = XType.title16(chatFontScale()), color = c.text)
+            Text(
+                if (en) "Fetching data from the node…" else "正在从节点获取数据…",
+                color = c.tertiary,
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
     }
 }
 
 @Composable
-fun EmptyChatState() {
+fun EmptyChatState(topReserve: Dp = 0.dp, bottomReserve: Dp = 0.dp) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(top = 56.dp, bottom = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        BrandMark(40.dp)
-        Text(if (en) "Start a conversation" else "开始一段对话", style = XType.title16(chatFontScale()), color = c.text)
-        Text(
-            if (en) "For example: Explore the workspace / Summarize this week's progress / Check whether project tests pass"
-            else "例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过",
-            color = c.tertiary, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
-        )
+    BoxWithConstraints(Modifier.fillMaxSize().padding(top = topReserve, bottom = bottomReserve)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        ) {
+            BrandMark(40.dp)
+            Text(if (en) "Start a conversation" else "开始一段对话", style = XType.title16(chatFontScale()), color = c.text)
+            Text(
+                if (en) "For example: Explore the workspace / Summarize this week's progress / Check whether project tests pass"
+                else "例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过",
+                color = c.tertiary, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center,
+            )
+        }
     }
 }

@@ -335,9 +335,13 @@ class UiMetricsTest {
     }
 
     @Test
-    fun connectionRouteLabelUsesLanRelayOrDisconnected() {
+    fun connectionRouteLabelUsesLanRelayLocalOrDisconnected() {
         assertEquals("LAN", connectionRouteLabel("open", "lan", true))
         assertEquals("局域网", connectionRouteLabel("connecting", "account-lan", false))
+        assertEquals("Local", connectionRouteLabel("open", "embedded", true))
+        assertEquals("本机", connectionRouteLabel("connecting", "embedded", false))
+        assertEquals("Direct", connectionRouteLabel("open", "manual", true))
+        assertEquals("手填", connectionRouteLabel("reconnecting", "account-manual", false))
         assertEquals("Relay", connectionRouteLabel("reconnecting", "relay", true))
         assertEquals("中继", connectionRouteLabel("open", "claimed-relay", false))
         assertEquals("Disconnected", connectionRouteLabel("idle", "lan", true))

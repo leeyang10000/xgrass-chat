@@ -433,7 +433,9 @@ func connectionRouteLabel(streamStatus: String, source: String, locale: String) 
     switch streamStatus {
     case "open", "connecting", "reconnecting":
         switch source {
+        case "embedded", "sidecar": return en ? "Local" : "本机"
         case "relay", "claimed-relay": return en ? "Relay" : "中继"
+        case "manual", "account-manual": return en ? "Direct" : "手填"
         default: return en ? "LAN" : "局域网"
         }
     default:

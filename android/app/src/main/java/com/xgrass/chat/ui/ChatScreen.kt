@@ -310,9 +310,9 @@ fun ChatScreen(
                 val headerOverlayDp = with(density) { headerOverlayHeightPx.toDp() }
                 val historyError = chat.historyError
                 if (chat.awaitingSessionData) {
-                    LoadingChatState()
+                    LoadingChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
                 } else if (chat.entries.isEmpty()) {
-                    EmptyChatState()
+                    EmptyChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
                 } else {
                     CompositionLocalProvider(LocalChatCodeBlockState provides codeBlockState) {
                         ChatTimeline(

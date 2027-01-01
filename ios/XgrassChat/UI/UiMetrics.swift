@@ -92,6 +92,15 @@ enum UiMetrics {
     static let composerFocusGlowAlpha: CGFloat = 0.18
     static let composerFocusGlowRadius: CGFloat = 10
 
+    static func overlaySafeMinHeight(
+        outerHeight: CGFloat,
+        topReserve: CGFloat,
+        bottomReserve: CGFloat,
+        floor: CGFloat = 180
+    ) -> CGFloat {
+        max(floor, outerHeight - topReserve - bottomReserve - transcriptTopGap - transcriptBottomGap)
+    }
+
     static func composerShadowAlpha(dark: Bool) -> CGFloat {
         dark ? composerShadowAlphaDark : composerShadowAlphaLight
     }

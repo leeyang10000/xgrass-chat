@@ -456,9 +456,13 @@ final class ChatDomainTests: XCTestCase {
         XCTAssertFalse(state.busy)
     }
 
-    func testConnectionRouteLabelUsesLanRelayOrDisconnected() {
+    func testConnectionRouteLabelUsesLanRelayLocalOrDisconnected() {
         XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "lan", locale: "en"), "LAN")
         XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "account-lan", locale: "zh"), "局域网")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "embedded", locale: "en"), "Local")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "connecting", source: "sidecar", locale: "zh"), "本机")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "manual", locale: "en"), "Direct")
+        XCTAssertEqual(connectionRouteLabel(streamStatus: "reconnecting", source: "account-manual", locale: "zh"), "手填")
         XCTAssertEqual(connectionRouteLabel(streamStatus: "reconnecting", source: "relay", locale: "en"), "Relay")
         XCTAssertEqual(connectionRouteLabel(streamStatus: "open", source: "claimed-relay", locale: "zh"), "中继")
         XCTAssertEqual(connectionRouteLabel(streamStatus: "idle", source: "lan", locale: "en"), "Disconnected")
@@ -786,6 +790,14 @@ final class UiMetricsAndThemeTests: XCTestCase {
         XCTAssertFalse(ShowBackToBottomKey.defaultValue)
         XCTAssertEqual(UiMetrics.transcriptTopGap, 18)
         XCTAssertEqual(UiMetrics.transcriptBottomGap, 16)
+        XCTAssertEqual(
+            UiMetrics.overlaySafeMinHeight(outerHeight: 800, topReserve: 100, bottomReserve: 120),
+            800 - 100 - 120 - 18 - 16
+        )
+        XCTAssertEqual(
+            UiMetrics.overlaySafeMinHeight(outerHeight: 200, topReserve: 80, bottomReserve: 80),
+            180
+        )
         XCTAssertEqual(UiMetrics.composerMaxWidth - 2 * UiMetrics.composerInset, UiMetrics.readingMaxWidth)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 400, lineHeight: 22), 6)
         XCTAssertEqual(UiMetrics.composerMaxLines(availableHeight: 100, lineHeight: 22), 2)

@@ -119,8 +119,8 @@ class NodeHostService : Service() {
             }
             ACTION_START -> {
                 ensureForeground()
-                observe()
                 container.nodeHost.start()
+                observe()
                 return START_NOT_STICKY
             }
             else -> {
@@ -149,8 +149,10 @@ class NodeHostService : Service() {
     private fun observe() {
         if (observeJob?.isActive == true) return
         observeJob = scope.launch {
+            var seenLive = isLiveNodeHostPhase(container.nodeHost.state.value.phase)
             container.nodeHost.state.collectLatest { state ->
-                if (state.phase == NodePhase.STOPPED || state.phase == NodePhase.FAILED) {
+                if (isLiveNodeHostPhase(state.phase)) seenLive = true
+                if (shouldStopNodeHostService(state.phase, seenLive)) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return@collectLatest
@@ -326,6 +328,11 @@ class NodeHostService : Service() {
         const val ACTION_RESUME_CONTROL = "com.xgrass.chat.node.RESUME_CONTROL"
 
         fun start(context: Context) {
+            val app = context.applicationContext
+            if (app is XgrassApplication) {
+                app.container.nodeHost.retainForRetry()
+                app.container.nodeHost.start()
+            }
             runCatching {
                 val intent = Intent(context, NodeHostService::class.java).setAction(ACTION_START)
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)

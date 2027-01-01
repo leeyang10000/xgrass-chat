@@ -881,9 +881,24 @@ struct ChatTimelineView: View {
                     }
                     if state.awaitingSessionData {
                         loadingState
-                            .frame(minHeight: max(180, outer.size.height - 24))
+                            .frame(
+                                minHeight: UiMetrics.overlaySafeMinHeight(
+                                    outerHeight: outer.size.height,
+                                    topReserve: topReserve,
+                                    bottomReserve: bottomReserve
+                                ),
+                                alignment: .center
+                            )
                     } else if state.entries.isEmpty && !state.loadingHistory {
                         emptyState
+                            .frame(
+                                minHeight: UiMetrics.overlaySafeMinHeight(
+                                    outerHeight: outer.size.height,
+                                    topReserve: topReserve,
+                                    bottomReserve: bottomReserve
+                                ),
+                                alignment: .center
+                            )
                     }
                     ForEach(snapshot.entries, id: \.id) { entry in
                         let index = snapshot.indexById[entry.id] ?? 0
@@ -1013,14 +1028,20 @@ struct ChatTimelineView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 8) {
+        let en = locale == "en"
+        return VStack(spacing: 8) {
             BrandMark(size: 40)
-            Text("开始一段对话").font(.system(size: 16 * scale, weight: .semibold)).foregroundStyle(c.text)
-            Text("例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过")
-                .font(.system(size: 12 * scale)).foregroundStyle(c.tertiary).multilineTextAlignment(.center)
+            Text(en ? "Start a conversation" : "开始一段对话")
+                .font(.system(size: 16 * scale, weight: .semibold))
+                .foregroundStyle(c.text)
+            Text(en
+                 ? "For example: Explore the workspace / Summarize this week's progress / Check whether project tests pass"
+                 : "例如：看看工作区里有什么 / 帮我整理本周进展 / 检查项目测试是否通过")
+                .font(.system(size: 12 * scale))
+                .foregroundStyle(c.tertiary)
+                .multilineTextAlignment(.center)
                 .padding(.horizontal, 24)
         }
-        .padding(.top, 48).padding(.bottom, 24)
         .frame(maxWidth: .infinity)
     }
 

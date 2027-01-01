@@ -143,7 +143,9 @@ internal fun connectionRouteLabel(streamStatus: String, source: String?, en: Boo
     val connected = streamStatus == "open" || streamStatus == "connecting" || streamStatus == "reconnecting"
     if (!connected) return if (en) "Disconnected" else "已断开"
     return when (source) {
+        "embedded" -> if (en) "Local" else "本机"
         "relay", "claimed-relay" -> if (en) "Relay" else "中继"
+        "manual", "account-manual" -> if (en) "Direct" else "手填"
         else -> if (en) "LAN" else "局域网"
     }
 }

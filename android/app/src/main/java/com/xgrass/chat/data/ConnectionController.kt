@@ -1435,15 +1435,17 @@ class ConnectionController(
         }
         val readyState = try {
             withTimeout(timeoutMs) {
-                // Do not treat a leftover FAILED as success/failure until start() has
-                // moved the host to STARTING (UI calls retainForRetry + start first).
+                var leftIdle = host.state.value.phase == NodePhase.STARTING ||
+                    host.state.value.phase == NodePhase.RUNNING
                 host.state.first { state ->
-                    state.phase == NodePhase.STARTING ||
-                        state.phase == NodePhase.RUNNING ||
-                        state.phase == NodePhase.FAILED
-                }
-                host.state.first { state ->
-                    state.phase == NodePhase.RUNNING || state.phase == NodePhase.FAILED
+                    when (state.phase) {
+                        NodePhase.RUNNING, NodePhase.FAILED -> true
+                        NodePhase.STARTING, NodePhase.STOPPING -> {
+                            leftIdle = true
+                            false
+                        }
+                        NodePhase.STOPPED -> leftIdle
+                    }
                 }
             }
         } catch (_: TimeoutCancellationException) {
@@ -1453,12 +1455,18 @@ class ConnectionController(
             updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
             throw e
         }
-        if (readyState.phase != NodePhase.RUNNING) {
-            val message = readyState.error ?: "本机节点启动失败"
-            updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = message) }
-            return ConnectOutcome.Error(message)
+        return when (readyState.phase) {
+            NodePhase.RUNNING -> connectEmbedded()
+            NodePhase.FAILED -> {
+                val message = readyState.error ?: "本机节点启动失败"
+                updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = message) }
+                ConnectOutcome.Error(message)
+            }
+            NodePhase.STOPPED, NodePhase.STOPPING, NodePhase.STARTING -> {
+                updateConnection { it.copy(connectingKey = null, connectingLabel = null, error = "本机节点在启动完成前被停止") }
+                ConnectOutcome.Error("本机节点在启动完成前被停止")
+            }
         }
-        return connectEmbedded()
     }
 
     /**

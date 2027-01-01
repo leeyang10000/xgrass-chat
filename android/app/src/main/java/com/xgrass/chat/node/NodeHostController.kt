@@ -31,6 +31,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 enum class NodePhase { STOPPED, STARTING, RUNNING, STOPPING, FAILED }
 
+/**
+ * The foreground service must not [android.app.Service.stopSelf] on the
+ * initial STOPPED emission: that races ACTION_START, destroys the service,
+ * and [NodeHostController.requestStopNow] aborts the in-flight native start
+ * so the UI waits until “本机节点启动超时”.
+ */
+fun shouldStopNodeHostService(phase: NodePhase, seenLive: Boolean): Boolean =
+    phase == NodePhase.FAILED || (phase == NodePhase.STOPPED && seenLive)
+
+fun isLiveNodeHostPhase(phase: NodePhase): Boolean =
+    phase == NodePhase.STARTING || phase == NodePhase.RUNNING || phase == NodePhase.STOPPING
+
 data class NodeHostState(
     val phase: NodePhase = NodePhase.STOPPED,
     val error: String? = null,

@@ -209,8 +209,8 @@ private fun TaskChatPane(
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
-                chat.awaitingSessionData -> LoadingChatState()
-                chat.entries.isEmpty() -> EmptyChatState()
+                chat.awaitingSessionData -> LoadingChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
+                chat.entries.isEmpty() -> EmptyChatState(topReserve = headerOverlayDp, bottomReserve = reserve)
                 else -> {
                     ChatTimeline(
                         entries = chat.entries,
