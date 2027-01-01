@@ -633,7 +633,6 @@ internal fun MediaPreview(
                         duration = duration,
                         playing = playing,
                         ended = ended,
-                        volume = volume,
                         speed = speed,
                         speedMenu = speedMenu,
                         setSpeedMenu = { speedMenu = it },
@@ -647,10 +646,6 @@ internal fun MediaPreview(
                         onSeek = { seekToMs(it) },
                         onTogglePlay = { togglePlay() },
                         onSeekBy = { seekBy(it) },
-                        onVolume = {
-                            volume = it
-                            player.volume = it
-                        },
                         onSpeed = { applySpeed(it) },
                         errorText = errorText,
                     )
@@ -1369,7 +1364,6 @@ private fun AudioDock(
     duration: Long,
     playing: Boolean,
     ended: Boolean,
-    volume: Float,
     speed: Float,
     speedMenu: Boolean,
     setSpeedMenu: (Boolean) -> Unit,
@@ -1383,49 +1377,43 @@ private fun AudioDock(
     onSeek: (Long) -> Unit,
     onTogglePlay: () -> Unit,
     onSeekBy: (Long) -> Unit,
-    onVolume: (Float) -> Unit,
     onSpeed: (Float) -> Unit,
     errorText: String?,
 ) {
     val c = LocalXColors.current
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
         PlayerTimeline(position, duration, sliderColors, onSeek, muted = true)
-        Row(
-            Modifier.fillMaxWidth().padding(top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        Box(
+            Modifier.fillMaxWidth().padding(top = 8.dp).heightIn(min = 56.dp),
         ) {
-            SkipButton(-15, en)
-            { onSeekBy(-15_000L) }
-            IconButton(
-                onClick = onTogglePlay,
-                modifier = Modifier
-                    .padding(horizontal = 12.dp)
-                    .size(56.dp)
-                    .background(c.primary, CircleShape),
+            Row(
+                Modifier.align(Alignment.Center),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                Icon(
-                    if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
-                    if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
-                    tint = c.primaryForeground,
-                )
+                SkipButton(-15, en) { onSeekBy(-15_000L) }
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .size(56.dp)
+                        .background(c.primary, CircleShape),
+                ) {
+                    Icon(
+                        if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
+                        if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
+                        tint = c.primaryForeground,
+                    )
+                }
+                SkipButton(15, en) { onSeekBy(15_000L) }
             }
-            SkipButton(15, en)
-            { onSeekBy(15_000L) }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(top = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.AutoMirrored.Outlined.VolumeUp, if (en) "Volume" else "音量", tint = c.tertiary, modifier = Modifier.size(18.dp))
-            Slider(
-                value = volume,
-                onValueChange = onVolume,
-                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                colors = sliderColors,
-            )
-            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
-            CueMenu(kindLyrics = true, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
+            Row(
+                Modifier.align(Alignment.CenterEnd),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CueMenu(kindLyrics = true, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
+                SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
+            }
         }
         if (errorText != null) {
             Spacer(Modifier.height(6.dp))
@@ -1672,7 +1660,7 @@ private fun SpeedMenu(
 ) {
     val c = LocalXColors.current
     Box {
-        TextButton(onClick = { setOpen(!open) }, modifier = Modifier.height(40.dp)) {
+        TextButton(onClick = { setOpen(!open) }, modifier = Modifier.heightIn(min = 48.dp)) {
             Text(
                 if (speed == 1f) (if (en) "Speed" else "倍速") else speedLabel(speed),
                 color = c.blue,
@@ -1683,7 +1671,7 @@ private fun SpeedMenu(
         if (open) {
             val density = LocalDensity.current
             Popup(
-                alignment = Alignment.BottomCenter,
+                alignment = Alignment.BottomEnd,
                 offset = IntOffset(0, with(density) { (-48).dp.roundToPx() }),
                 onDismissRequest = { setOpen(false) },
                 properties = PopupProperties(focusable = true),
@@ -2636,7 +2624,7 @@ private fun CueMenu(
     Box {
         TextButton(
             onClick = { setOpen(!open) },
-            modifier = Modifier.height(40.dp).semantics { contentDescription = label },
+            modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = label },
         ) {
             Text(label, color = if (overlay) Color.White else c.blue, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         }

@@ -1257,25 +1257,12 @@ struct MediaPlayerView: View {
                 skipButton(15, "goforward.15", en ? "Skip forward 15 seconds" : "快进 15 秒")
                 Spacer(minLength: 0)
             }
-            HStack(spacing: 10) {
-                Image(systemName: "speaker.wave.2")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(c.tertiary)
-                    .accessibilityHidden(true)
-                Slider(
-                    value: Binding(
-                        get: { Double(volume) },
-                        set: {
-                            volume = Float($0)
-                            player?.volume = volume
-                        }
-                    ),
-                    in: 0...1
-                )
-                .tint(c.blue)
-                .accessibilityLabel(en ? "Volume" : "音量")
-                speedMenu()
-                cueMenu(lyrics: true)
+            .overlay(alignment: .trailing) {
+                HStack(spacing: 8) {
+                    cueMenu(lyrics: true)
+                    speedMenu()
+                }
+                .zIndex(3)
             }
         }
         .padding(.horizontal, 20)
@@ -1572,11 +1559,11 @@ struct MediaPlayerView: View {
             Text(speed == 1 ? (en ? "Speed" : "倍速") : speedLabel(speed))
                 .font(.system(size: 13 * scale, weight: .semibold))
                 .foregroundStyle(light ? Color.white : c.blue)
-                .frame(minWidth: 40, minHeight: 40)
+                .frame(minWidth: 44, minHeight: 44)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(en ? "Speed" : "倍速")
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: .bottomTrailing) {
             if speedOpen {
                 speedPanel.fixedSize().offset(y: -8)
             }
@@ -1630,7 +1617,7 @@ struct MediaPlayerView: View {
                 Text(lyrics ? (en ? "Lyrics" : "歌词") : (en ? "Captions" : "字幕"))
                     .font(.system(size: 13 * scale, weight: .semibold))
                     .foregroundStyle(light ? Color.white : c.blue)
-                    .frame(minWidth: 40, minHeight: 40)
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .accessibilityLabel(lyrics ? (en ? "Lyrics" : "歌词") : (en ? "Captions" : "字幕"))
         }
