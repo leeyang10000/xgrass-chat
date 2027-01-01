@@ -41,4 +41,19 @@ class HlsPlaylistTest {
         val raw = "#EXTM3U\n\n#EXT-X-ENDLIST\n"
         assertEquals(raw, HlsPlaylist.absolutize(raw, "https://node.example/n/a"))
     }
+
+    @Test
+    fun playlistDurationUsesTagThenExtinfSum() {
+        assertEquals(
+            3.5,
+            HlsPlaylist.durationSeconds("#EXTM3U\n#EXTINF:2.0,\nseg.ts\n#EXTINF:1.5,\nseg2.ts\n"),
+            0.001,
+        )
+        assertEquals(
+            12.25,
+            HlsPlaylist.durationSeconds("#EXTM3U\n#EXT-X-XGRASS-DURATION:12.25\n#EXTINF:2.0,\nseg.ts\n"),
+            0.001,
+        )
+        assertEquals(0.0, HlsPlaylist.durationSeconds("#EXTM3U\n"), 0.0)
+    }
 }

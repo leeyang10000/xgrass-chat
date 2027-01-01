@@ -11,6 +11,14 @@ final class NodeMediaProxy {
     private let queue = DispatchQueue(label: "xgrass.media-proxy")
     private let listener: NWListener
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private let durationLock = NSLock()
+    private var packedDuration: Double = 0
+
+    var playlistDuration: Double {
+        durationLock.lock()
+        defer { durationLock.unlock() }
+        return packedDuration
+    }
 
     init(api: HarnessAPI, path: String, configuration: URLSessionConfiguration? = nil) throws {
         self.api = api
@@ -105,6 +113,12 @@ final class NodeMediaProxy {
                 return
             }
             let body = playlist ? try HlsPlaylist.localize(response.body) : response.body
+            if playlist {
+                let seconds = HlsPlaylist.durationSeconds(from: body)
+                durationLock.lock()
+                packedDuration = max(packedDuration, seconds)
+                durationLock.unlock()
+            }
             reply(connection, status: 200, type: playlist ? "application/vnd.apple.mpegurl" : "video/mp2t",
                   body: body, head: head)
         } catch {

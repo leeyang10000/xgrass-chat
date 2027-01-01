@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,9 +66,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.toggleableState
@@ -80,6 +79,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -89,6 +89,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import com.xgrass.chat.AppContainer
+import com.xgrass.chat.data.HlsPlaylist
 import com.xgrass.chat.data.PreparedPreview
 import com.xgrass.chat.data.PreviewSource
 import com.xgrass.chat.domain.CueTrack
@@ -194,7 +195,7 @@ internal fun MediaPreview(
                 if (state == Player.STATE_READY) {
                     errorText = null
                     buffering = false
-                    duration = player.duration.coerceAtLeast(0)
+                    duration = resolvedDurationMs(player, position)
                 }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -207,8 +208,7 @@ internal fun MediaPreview(
     LaunchedEffect(player) {
         while (isActive) {
             position = player.currentPosition.coerceAtLeast(0)
-            val d = player.duration
-            if (d > 0) duration = d
+            duration = resolvedDurationMs(player, position)
             delay(250)
         }
     }
@@ -372,7 +372,7 @@ internal fun MediaPreview(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
-                        .padding(bottom = if (chromeVisible && !locked) 96.dp else 28.dp)
+                        .padding(bottom = if (chromeVisible && !locked) 132.dp else 28.dp)
                         .background(c.bg.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                 )
@@ -558,50 +558,14 @@ internal fun MediaPreview(
                     en = en,
                     onBack = { if (fullscreen) setFullscreen(false) else onBack() },
                     onShare = onShare,
-                    modifier = Modifier.align(Alignment.TopStart),
-                )
-            }
-            if (landscape || fullscreen) {
-                IconButton(
-                    onClick = {
+                    showLock = landscape || fullscreen,
+                    locked = locked,
+                    onLock = {
                         locked = !locked
                         showControls = true
                     },
-                    modifier = Modifier.align(Alignment.CenterEnd).padding(end = 12.dp)
-                        .background(c.surface.copy(alpha = 0.72f), CircleShape),
-                ) {
-                    Icon(
-                        if (locked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                        if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
-                        tint = c.text,
-                    )
-                }
-            }
-            if (!locked && !playing) {
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .size(64.dp)
-                        .background(c.surface.copy(alpha = 0.82f), CircleShape)
-                        .semantics {
-                            role = Role.Button
-                            contentDescription = if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放")
-                        }
-                        .pointerInput(fullscreen) {
-                            detectTapGestures(
-                                onTap = { togglePlay() },
-                                onDoubleTap = { toggleFullscreen() },
-                            )
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
-                        null,
-                        tint = c.text,
-                        modifier = Modifier.size(36.dp),
-                    )
-                }
+                    modifier = Modifier.align(Alignment.TopStart),
+                )
             }
             if (!locked) {
                 VideoDock(
@@ -679,6 +643,9 @@ private fun MediaTopBar(
     onBack: () -> Unit,
     onShare: () -> Unit,
     modifier: Modifier = Modifier,
+    showLock: Boolean = false,
+    locked: Boolean = false,
+    onLock: (() -> Unit)? = null,
 ) {
     val c = LocalXColors.current
     Row(
@@ -705,6 +672,15 @@ private fun MediaTopBar(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (showLock && onLock != null) {
+            IconButton(onClick = onLock, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    if (locked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                    if (locked) (if (en) "Unlock" else "解锁") else (if (en) "Lock" else "锁定"),
+                    tint = c.text,
+                )
+            }
+        }
         IconButton(onClick = onShare, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Outlined.Share, if (en) "Share" else "分享", tint = c.text)
         }
@@ -830,21 +806,10 @@ private fun AudioDock(
     errorText: String?,
 ) {
     val c = LocalXColors.current
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Slider(
-            value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
-            onValueChange = { onSeek(it.toLong()) },
-            valueRange = 0f..max(1L, duration).toFloat(),
-            enabled = duration > 0,
-            colors = sliderColors,
-        )
-        Row(Modifier.fillMaxWidth()) {
-            Text(formatPlayerTime(position), color = c.tertiary, fontSize = 12.sp)
-            Spacer(Modifier.weight(1f))
-            Text(formatPlayerTime(duration), color = c.tertiary, fontSize = 12.sp)
-        }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
+        PlayerTimeline(position, duration, sliderColors, onSeek, muted = true)
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) {
@@ -927,42 +892,46 @@ private fun VideoDock(
                     listOf(androidx.compose.ui.graphics.Color.Transparent, c.bg.copy(alpha = 0.82f)),
                 ),
             )
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
-        Row(Modifier.fillMaxWidth()) {
-            Text(formatPlayerTime(position), color = c.text, fontSize = 12.sp)
-            Spacer(Modifier.weight(1f))
-            Text(formatPlayerTime(duration), color = c.text, fontSize = 12.sp)
-        }
-        Slider(
-            value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
-            onValueChange = { onSeek(it.toLong()) },
-            valueRange = 0f..max(1L, duration).toFloat(),
-            enabled = duration > 0,
-            colors = sliderColors,
-        )
+        PlayerTimeline(position, duration, sliderColors, onSeek, muted = false)
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.fillMaxWidth().padding(top = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
+            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
+            Spacer(Modifier.weight(1f))
             SkipButton(-10, en) { onSeekBy(-10_000L) }
-            IconButton(onClick = onTogglePlay, modifier = Modifier.size(48.dp)) {
+            IconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier
+                    .padding(horizontal = 8.dp)
+                    .size(56.dp)
+                    .background(c.primary, CircleShape),
+            ) {
                 Icon(
                     if (playing) Icons.Filled.Pause else if (ended) Icons.Filled.Replay else Icons.Filled.PlayArrow,
                     if (playing) (if (en) "Pause" else "暂停") else if (ended) (if (en) "Replay" else "重播") else (if (en) "Play" else "播放"),
-                    tint = c.text,
+                    tint = c.primaryForeground,
                 )
             }
             SkipButton(10, en) { onSeekBy(10_000L) }
+            Spacer(Modifier.weight(1f))
+            val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                    label,
+                    tint = c.text,
+                )
+            }
         }
+        if (canSearch || tracks.isNotEmpty() || hasDanmaku) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.End,
         ) {
-            SpeedMenu(speed, speedMenu, setSpeedMenu, en, onSpeed)
-            Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
                     onClick = { onDanmaku(!danmakuOn) },
                     enabled = hasDanmaku,
@@ -995,14 +964,6 @@ private fun VideoDock(
                     }
                 }
                 CueMenu(kindLyrics = false, tracks, trackId, cueMenu, setCueMenu, onTrack, en)
-                val label = if (fullscreen) (if (en) "Exit full screen" else "退出全屏") else (if (en) "Full screen" else "全屏")
-                IconButton(onClick = onFullscreen, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
-                        label,
-                        tint = c.text,
-                    )
-                }
             }
         }
         if (errorText != null) {
@@ -1097,6 +1058,47 @@ private fun CueMenu(
             }
         }
     }
+}
+
+@Composable
+private fun PlayerTimeline(
+    position: Long,
+    duration: Long,
+    sliderColors: androidx.compose.material3.SliderColors,
+    onSeek: (Long) -> Unit,
+    muted: Boolean,
+) {
+    val c = LocalXColors.current
+    val color = if (muted) c.tertiary else c.text
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            formatPlayerTime(position),
+            color = color,
+            fontSize = 12.sp,
+            modifier = Modifier.widthIn(min = 40.dp),
+        )
+        Slider(
+            value = if (duration > 0) position.coerceIn(0, duration).toFloat() else 0f,
+            onValueChange = { onSeek(it.toLong()) },
+            valueRange = 0f..max(1L, duration).toFloat(),
+            enabled = duration > 0,
+            colors = sliderColors,
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        )
+        Text(
+            formatPlayerTime(duration),
+            color = color,
+            fontSize = 12.sp,
+            modifier = Modifier.widthIn(min = 40.dp),
+            textAlign = TextAlign.End,
+        )
+    }
+}
+
+private fun resolvedDurationMs(player: Player, position: Long): Long {
+    val playerDuration = player.duration
+    val fromPlayer = if (playerDuration != C.TIME_UNSET && playerDuration > 0) playerDuration else 0L
+    return maxOf(fromPlayer, HlsPlaylist.lastDurationMs, position.coerceAtLeast(0))
 }
 
 private fun formatPlayerTime(ms: Long): String {

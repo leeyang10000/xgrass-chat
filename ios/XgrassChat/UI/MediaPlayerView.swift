@@ -109,12 +109,12 @@ struct MediaPlayerView: View {
                             .padding(.vertical, 6)
                             .background(c.bg.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .padding(.horizontal, 16)
-                            .padding(.bottom, chromeVisible && !locked ? 96 : 28)
+                            .padding(.bottom, chromeVisible && !locked ? 132 : 28)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                             .allowsHitTesting(false)
                     }
                 } else {
-                    audioStage(size: geo.size)
+                    audioStage(size: geo.size, safeBottom: geo.safeAreaInsets.bottom)
                 }
                 if !isAudio {
                     Color.clear
@@ -141,7 +141,7 @@ struct MediaPlayerView: View {
                         .background(c.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 if chromeVisible {
-                    chrome(landscape: landscape)
+                    chrome(landscape: landscape, safeBottom: geo.safeAreaInsets.bottom)
                 } else if !isAudio {
                     revealChip
                 }
@@ -249,7 +249,7 @@ struct MediaPlayerView: View {
         }
     }
 
-    private func audioStage(size: CGSize) -> some View {
+    private func audioStage(size: CGSize, safeBottom: CGFloat) -> some View {
         VStack(spacing: 0) {
             topBar(showTitle: false)
             Spacer(minLength: 8)
@@ -299,7 +299,7 @@ struct MediaPlayerView: View {
                     .padding(.top, 8)
             }
             Spacer(minLength: 8)
-            audioDock
+            audioDock(safeBottom: safeBottom)
         }
     }
 
@@ -375,30 +375,21 @@ struct MediaPlayerView: View {
         }
     }
 
-    private var audioDock: some View {
-        VStack(spacing: 6) {
-            Slider(
-                value: Binding(get: { current }, set: { current = $0 }),
-                in: 0...max(duration, 0.001),
-                onEditingChanged: seekEnded
-            )
-            .tint(c.blue)
-            .disabled(duration <= 0)
-            HStack {
-                Text(formatClock(current)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
-                Spacer()
-                Text(formatClock(duration)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.tertiary)
-            }
-            HStack {
+    private func audioDock(safeBottom: CGFloat) -> some View {
+        VStack(spacing: 12) {
+            timelineSlider(mono: true)
+            HStack(spacing: 20) {
+                Spacer(minLength: 0)
                 skipButton(-15, "gobackward.15", en ? "Skip back 15 seconds" : "快退 15 秒")
                 playButton(filled: true)
                 skipButton(15, "goforward.15", en ? "Skip forward 15 seconds" : "快进 15 秒")
+                Spacer(minLength: 0)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "speaker.wave.2")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(c.tertiary)
-                    .accessibilityLabel(en ? "Volume" : "音量")
+                    .accessibilityHidden(true)
                 Slider(
                     value: Binding(
                         get: { Double(volume) },
@@ -410,46 +401,29 @@ struct MediaPlayerView: View {
                     in: 0...1
                 )
                 .tint(c.blue)
+                .accessibilityLabel(en ? "Volume" : "音量")
                 speedMenu
                 cueMenu(lyrics: true)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .padding(.bottom, max(16, safeBottom + 8))
     }
 
     @ViewBuilder
-    private func chrome(landscape: Bool) -> some View {
-        ZStack {
-            VStack(spacing: 0) {
-                if !locked {
-                    topBar(showTitle: !isAudio)
-                }
-                Spacer(minLength: 0)
-                if !isAudio && !locked && !playing {
-                    playBezel
-                }
-                Spacer(minLength: 0)
-                if !isAudio { videoDock }
+    private func chrome(landscape: Bool, safeBottom: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if !locked {
+                topBar(showTitle: !isAudio, showLock: !isAudio && (landscape || fullscreen))
             }
-            if !isAudio && (landscape || fullscreen) {
-                HStack {
-                    Spacer()
-                    XIconButton(
-                        systemName: locked ? "lock.fill" : "lock.open",
-                        label: locked ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定")
-                    ) {
-                        locked.toggle()
-                        showControls = true
-                    }
-                }
-                .padding(.trailing, 12)
-            }
+            Spacer(minLength: 0)
+            if !isAudio { videoDock(safeBottom: safeBottom) }
         }
         .allowsHitTesting(true)
     }
 
-    private func topBar(showTitle: Bool) -> some View {
+    private func topBar(showTitle: Bool, showLock: Bool = false) -> some View {
         HStack(spacing: 4) {
             XIconButton(systemName: "chevron.left", label: en ? "Back" : "返回") {
                 if fullscreen {
@@ -463,6 +437,15 @@ struct MediaPlayerView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
+            if showLock {
+                XIconButton(
+                    systemName: locked ? "lock.fill" : "lock.open",
+                    label: locked ? (en ? "Unlock" : "解锁") : (en ? "Lock" : "锁定")
+                ) {
+                    locked.toggle()
+                    showControls = true
+                }
+            }
             if let shareURL {
                 ShareLink(item: shareURL) {
                     Image(systemName: "square.and.arrow.up")
@@ -479,18 +462,6 @@ struct MediaPlayerView: View {
         )
     }
 
-    private var playBezel: some View {
-        Image(systemName: ended ? "arrow.counterclockwise" : "play.fill")
-            .font(.system(size: 28, weight: .semibold))
-            .foregroundStyle(c.text)
-            .frame(width: 64, height: 64)
-            .background(c.surface.opacity(0.82), in: Circle())
-            .contentShape(Circle())
-            .gesture(bezelGestures)
-            .accessibilityLabel(ended ? (en ? "Replay" : "重播") : (en ? "Play" : "播放"))
-            .accessibilityAddTraits(.isButton)
-    }
-
     private func playButton(filled: Bool) -> some View {
         Button(action: togglePlay) {
             Image(systemName: playing ? "pause.fill" : (ended ? "arrow.counterclockwise" : "play.fill"))
@@ -503,13 +474,12 @@ struct MediaPlayerView: View {
         .accessibilityLabel(playing ? (en ? "Pause" : "暂停") : (ended ? (en ? "Replay" : "重播") : (en ? "Play" : "播放")))
     }
 
-    private var videoDock: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Text(formatClock(current)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.text)
-                Spacer()
-                Text(formatClock(duration)).font(.system(size: 12 * scale, design: .monospaced)).foregroundStyle(c.text)
-            }
+    private func timelineSlider(mono: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(formatClock(current))
+                .font(.system(size: 12 * scale, design: .monospaced))
+                .foregroundStyle(mono ? c.tertiary : c.text)
+                .frame(minWidth: 40, alignment: .leading)
             Slider(
                 value: Binding(get: { current }, set: { current = $0 }),
                 in: 0...max(duration, 0.001),
@@ -517,43 +487,25 @@ struct MediaPlayerView: View {
             )
             .tint(c.blue)
             .disabled(duration <= 0)
+            Text(formatClock(duration))
+                .font(.system(size: 12 * scale, design: .monospaced))
+                .foregroundStyle(mono ? c.tertiary : c.text)
+                .frame(minWidth: 40, alignment: .trailing)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func videoDock(safeBottom: CGFloat) -> some View {
+        VStack(spacing: 10) {
+            timelineSlider(mono: false)
             if !locked {
-                HStack {
-                    skipButton(-10, "gobackward.10", en ? "Skip back 10 seconds" : "快退 10 秒")
-                    playButton(filled: false)
-                    skipButton(10, "goforward.10", en ? "Skip forward 10 seconds" : "快进 10 秒")
-                }
-                HStack {
+                HStack(spacing: 8) {
                     speedMenu
                     Spacer(minLength: 0)
-                    Button {
-                        guard !danmakuTracks.isEmpty else { return }
-                        danmakuOn.toggle()
-                    } label: {
-                        DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
-                            .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(danmakuTracks.isEmpty)
-                    .accessibilityLabel(danmakuOn ? (en ? "Hide danmaku" : "关闭弹幕") : (en ? "Show danmaku" : "开启弹幕"))
-                    .accessibilityAddTraits(danmakuOn && !danmakuTracks.isEmpty ? .isSelected : [])
-                    if sourcePath != nil {
-                        Button {
-                            showControls = true
-                            danmakuSearchOpen = true
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
-                    }
-                    cueMenu(lyrics: false)
+                    skipButton(-10, "gobackward.10", en ? "Skip back 10 seconds" : "快退 10 秒")
+                    playButton(filled: true)
+                    skipButton(10, "goforward.10", en ? "Skip forward 10 seconds" : "快进 10 秒")
+                    Spacer(minLength: 0)
                     XIconButton(
                         systemName: fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                         label: fullscreen ? (en ? "Exit full screen" : "退出全屏") : (en ? "Full screen" : "全屏")
@@ -561,12 +513,46 @@ struct MediaPlayerView: View {
                         toggleFullscreen()
                     }
                 }
+                if sourcePath != nil || !captionTracks.isEmpty || !danmakuTracks.isEmpty {
+                    HStack(spacing: 4) {
+                        Spacer(minLength: 0)
+                        Button {
+                            guard !danmakuTracks.isEmpty else { return }
+                            danmakuOn.toggle()
+                        } label: {
+                            DanmakuToggleIcon(on: danmakuOn && !danmakuTracks.isEmpty)
+                                .foregroundStyle(danmakuOn && !danmakuTracks.isEmpty ? c.blue : Color.white.opacity(danmakuTracks.isEmpty ? 0.45 : 1))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(danmakuTracks.isEmpty)
+                        .accessibilityLabel(danmakuOn ? (en ? "Hide danmaku" : "关闭弹幕") : (en ? "Show danmaku" : "开启弹幕"))
+                        .accessibilityAddTraits(danmakuOn && !danmakuTracks.isEmpty ? .isSelected : [])
+                        if sourcePath != nil {
+                            Button {
+                                showControls = true
+                                danmakuSearchOpen = true
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(danmakuSearchOpen ? c.blue : Color.white)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(en ? "Search danmaku" : "搜索弹幕")
+                        }
+                        cueMenu(lyrics: false)
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 12)
+        .padding(.top, 8)
+        .padding(.bottom, max(12, safeBottom + 6))
         .background(
-            LinearGradient(colors: [c.bg.opacity(0), c.bg.opacity(0.82)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [c.bg.opacity(0), c.bg.opacity(0.86)], startPoint: .top, endPoint: .bottom)
         )
     }
 
@@ -618,12 +604,6 @@ struct MediaPlayerView: View {
 
     private func skipButton(_ seconds: Double, _ icon: String, _ label: String) -> some View {
         XIconButton(systemName: icon, label: label) { seek(by: seconds) }
-    }
-
-    private var bezelGestures: some Gesture {
-        let tap = TapGesture().onEnded { togglePlay() }
-        let doubleTap = TapGesture(count: 2).onEnded { toggleFullscreen() }
-        return doubleTap.exclusively(before: tap)
     }
 
     private func videoGestures(size: CGSize) -> some Gesture {
@@ -810,12 +790,10 @@ struct MediaPlayerView: View {
         next.volume = volume
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = next.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            if !scrubbing { current = time.seconds }
-            let itemDuration = next.currentItem?.duration
-            if let itemDuration, itemDuration.isNumeric, itemDuration.seconds > 0 {
-                duration = itemDuration.seconds
-                ready = true
-            }
+            let now = numericSeconds(time) ?? time.seconds
+            if !scrubbing { current = now.isFinite && now >= 0 ? now : 0 }
+            duration = resolvedDuration(now: current, item: next.currentItem)
+            if duration > 0 { ready = true }
         }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -831,10 +809,7 @@ struct MediaPlayerView: View {
                 switch item.status {
                 case .readyToPlay:
                     errorText = nil
-                    let loaded = item.duration
-                    if loaded.isNumeric, loaded.seconds > 0 {
-                        duration = loaded.seconds
-                    }
+                    duration = resolvedDuration(now: current, item: item)
                     ready = true
                 case .failed:
                     playing = false
@@ -908,6 +883,30 @@ struct MediaPlayerView: View {
         let s = total % 60
         if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
         return String(format: "%02d:%02d", m, s)
+    }
+
+    private func numericSeconds(_ time: CMTime?) -> Double? {
+        guard let time, time.isNumeric else { return nil }
+        let value = time.seconds
+        guard value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    private func seekableEnd(of item: AVPlayerItem?) -> Double {
+        guard let last = item?.seekableTimeRanges.last else { return 0 }
+        let range = last.timeRangeValue
+        let end = range.start.seconds + range.duration.seconds
+        return end.isFinite && end > 0 ? end : 0
+    }
+
+    private func resolvedDuration(now: Double, item: AVPlayerItem?) -> Double {
+        let values = [
+            numericSeconds(item?.duration) ?? 0,
+            seekableEnd(of: item),
+            mediaProxy?.playlistDuration ?? 0,
+            now.isFinite && now > 0 ? now : 0,
+        ]
+        return values.max() ?? 0
     }
 }
 

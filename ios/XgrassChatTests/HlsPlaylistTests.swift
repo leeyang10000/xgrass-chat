@@ -2,6 +2,20 @@ import XCTest
 @testable import XgrassChat
 
 final class HlsPlaylistTests: XCTestCase {
+    func testPlaylistDurationUsesTagThenExtinfSum() {
+        XCTAssertEqual(
+            HlsPlaylist.durationSeconds(from: Data("#EXTM3U\n#EXTINF:2.0,\nseg_00000.ts\n#EXTINF:1.5,\nseg_00001.ts\n".utf8)),
+            3.5,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            HlsPlaylist.durationSeconds(from: Data("#EXTM3U\n#EXT-X-XGRASS-DURATION:12.25\n#EXTINF:2.0,\nseg_00000.ts\n".utf8)),
+            12.25,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(HlsPlaylist.durationSeconds(from: Data("#EXTM3U\n".utf8)), 0)
+    }
+
     func testOnlyNodeTransportStreamSegmentsAreAccepted() throws {
         let raw = "#EXTM3U\r\n#EXTINF:2.0,\r\n/api/attachment/hls/seg?path=a&name=seg_00000.ts\r\n#EXT-X-ENDLIST\r\n"
         let data = try HlsPlaylist.localize(Data(raw.utf8))

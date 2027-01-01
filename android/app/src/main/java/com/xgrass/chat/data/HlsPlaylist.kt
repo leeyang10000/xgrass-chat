@@ -11,11 +11,35 @@ package com.xgrass.chat.data
  */
 object HlsPlaylist {
     private const val HLS_API = "/api/attachment/hls"
+    private const val DURATION_TAG = "#EXT-X-XGRASS-DURATION:"
+
+    @Volatile
+    var lastDurationMs: Long = 0
+        private set
 
     fun isPlaylistPath(encodedPath: String): Boolean =
         encodedPath.endsWith(HLS_API)
 
+    fun durationSeconds(raw: String): Double {
+        var tagged = 0.0
+        var extinf = 0.0
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith(DURATION_TAG)) {
+                val value = trimmed.removePrefix(DURATION_TAG).trim().toDoubleOrNull() ?: 0.0
+                if (value.isFinite() && value > 0) tagged = value
+                continue
+            }
+            if (!trimmed.startsWith("#EXTINF:")) continue
+            val value = trimmed.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+            if (value.isFinite() && value > 0) extinf += value
+        }
+        return maxOf(tagged, extinf)
+    }
+
     fun absolutize(raw: String, origin: String): String {
+        val seconds = durationSeconds(raw)
+        if (seconds > 0) lastDurationMs = (seconds * 1000.0).toLong()
         val prefix = origin.trimEnd('/')
         if (prefix.isEmpty()) return raw
         val builder = StringBuilder(raw.length + prefix.length)

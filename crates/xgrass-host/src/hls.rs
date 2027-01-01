@@ -489,13 +489,40 @@ pub fn encode_hls_path(path: &str) -> String {
     out
 }
 
+/// Sum `#EXTINF` (and `#EXT-X-XGRASS-DURATION` if present) so players can
+/// render a seek bar while ffmpeg's EVENT playlist still lacks ENDLIST.
+pub fn playlist_duration_secs(raw: &str) -> f64 {
+    let mut tagged = 0.0;
+    let mut extinf = 0.0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#EXT-X-XGRASS-DURATION:") {
+            if let Ok(value) = rest.trim().parse::<f64>() {
+                if value.is_finite() && value > 0.0 {
+                    tagged = value;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
+            let num = rest.split(',').next().unwrap_or("").trim();
+            if let Ok(value) = num.parse::<f64>() {
+                if value.is_finite() && value > 0.0 {
+                    extinf += value;
+                }
+            }
+        }
+    }
+    tagged.max(extinf)
+}
+
 /// Rewrite ffmpeg's relative `seg_XXXXX.ts` lines into authenticated API URLs.
 /// Unknown or traversal URIs are dropped so a hostile playlist cannot escape
 /// the cache directory.
 pub fn rewrite_playlist(raw: &str, encoded_path: &str, complete: bool) -> Result<String, String> {
-    let mut out = String::with_capacity(raw.len() + 64);
+    let duration = playlist_duration_secs(raw);
+    let mut out = String::with_capacity(raw.len() + 96);
     let mut saw_segment = false;
     let mut has_endlist = false;
+    let mut wrote_extm3u = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -503,6 +530,21 @@ pub fn rewrite_playlist(raw: &str, encoded_path: &str, complete: bool) -> Result
             continue;
         }
         if trimmed.starts_with('#') {
+            if trimmed == "#EXTM3U" && !wrote_extm3u {
+                wrote_extm3u = true;
+                out.push_str("#EXTM3U\n");
+                if duration > 0.0 {
+                    out.push_str(&format!("#EXT-X-XGRASS-DURATION:{duration:.3}\n"));
+                }
+                continue;
+            }
+            if trimmed.starts_with("#EXT-X-XGRASS-DURATION:") {
+                continue;
+            }
+            if complete && trimmed.starts_with("#EXT-X-PLAYLIST-TYPE:") {
+                out.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n");
+                continue;
+            }
             if trimmed == "#EXT-X-ENDLIST" {
                 has_endlist = true;
             }
@@ -570,7 +612,27 @@ mod tests {
         assert!(out.contains("/api/attachment/hls/seg?path=C%3A/work/clip.mp4&name=seg_00000.ts"));
         assert!(out.contains("name=seg_00001.ts"));
         assert!(out.contains("#EXT-X-ENDLIST"));
+        assert!(out.contains("#EXT-X-XGRASS-DURATION:4.000"));
         assert!(!out.lines().any(|line| line == "seg_00000.ts"));
+    }
+
+    #[test]
+    fn incomplete_event_playlist_still_exposes_packaged_duration() {
+        let raw = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:2.0,\nseg_00000.ts\n#EXTINF:1.5,\nseg_00001.ts\n";
+        let out = rewrite_playlist(raw, "clip.mp4", false).unwrap();
+        assert!(out.contains("#EXT-X-XGRASS-DURATION:3.500"));
+        assert!(out.contains("#EXT-X-PLAYLIST-TYPE:EVENT"));
+        assert!(!out.contains("#EXT-X-ENDLIST"));
+        assert_eq!(playlist_duration_secs(&out), 3.5);
+    }
+
+    #[test]
+    fn complete_event_playlist_becomes_vod() {
+        let raw = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:2.0,\nseg_00000.ts\n";
+        let out = rewrite_playlist(raw, "clip.mp4", true).unwrap();
+        assert!(out.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
+        assert!(!out.contains("#EXT-X-PLAYLIST-TYPE:EVENT"));
+        assert!(out.contains("#EXT-X-ENDLIST"));
     }
 
     #[test]

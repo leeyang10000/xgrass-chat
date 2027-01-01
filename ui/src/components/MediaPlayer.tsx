@@ -6,7 +6,12 @@ import Hls from "hls.js";
 import { Check, Copy, ExternalLink, Play, X } from "lucide-react";
 import { isTauri } from "../desktopBridge";
 import { useLocale } from "../lib/locale";
-import { PLAYBACK_RATES } from "../lib/mediaClock";
+import { formatMediaClock, PLAYBACK_RATES } from "../lib/mediaClock";
+import {
+  elementDurationSeconds,
+  mediaSeekableEnd,
+  resolveMediaDuration,
+} from "../lib/mediaDuration";
 import { lyricsWindow } from "../lib/mediaCues";
 import { DanmakuLayer } from "./DanmakuLayer";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
@@ -53,6 +58,7 @@ export function MediaPlayer({
   const [paused, setPaused] = useState(true);
   const [nativeFs, setNativeFs] = useState(false);
   const [current, setCurrent] = useState(0);
+  const playlistDurationRef = useRef(0);
   const [cueOpen, setCueOpen] = useState(false);
   const [cueDock, setCueDock] = useState<HTMLElement | null>(null);
   const cues = useMediaCues(path);
@@ -99,6 +105,12 @@ export function MediaPlayer({
                 const hls = createNodeHls();
                 hls.loadSource(video.src);
                 hls.attachMedia(video);
+                hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+                  playlistDurationRef.current = Math.max(
+                    playlistDurationRef.current,
+                    data.details?.totalduration ?? 0,
+                  );
+                });
                 hls.on(Hls.Events.ERROR, (_event, data) => {
                   if (!data.fatal) return;
                   if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -128,12 +140,36 @@ export function MediaPlayer({
       iconsRight.insertBefore(dock, iconsRight.firstChild);
       setCueDock(dock);
     }
+    playlistDurationRef.current = 0;
+    const timeline = document.createElement("div");
+    timeline.className = "media-player-timeline";
+    const ptime = host.querySelector(".dplayer-ptime");
+    const dtime = host.querySelector(".dplayer-dtime");
+    const barWrap = host.querySelector(".dplayer-bar-wrap");
+    if (ptime && dtime && barWrap?.parentElement) {
+      barWrap.parentElement.insertBefore(timeline, barWrap);
+      timeline.append(ptime, barWrap, dtime);
+    }
     const onPlay = () => setPaused(false);
     const onPause = () => setPaused(true);
-    const onTime = () => setCurrent(player.video.currentTime);
+    const syncClock = () => {
+      const video = player.video;
+      const now = video.currentTime;
+      setCurrent(now);
+      const duration = resolveMediaDuration({
+        mediaDuration: elementDurationSeconds(video),
+        seekableEnd: mediaSeekableEnd(video),
+        playlistDuration: playlistDurationRef.current,
+        current: now,
+      });
+      if (dtime) dtime.textContent = formatMediaClock(duration);
+      if (ptime) ptime.textContent = formatMediaClock(now);
+    };
     player.on("play", onPlay);
     player.on("pause", onPause);
-    player.video.addEventListener("timeupdate", onTime);
+    player.video.addEventListener("timeupdate", syncClock);
+    player.video.addEventListener("durationchange", syncClock);
+    player.video.addEventListener("progress", syncClock);
     player.on("error", () => {
       if (src) onSrcError?.();
       else player.notice(t("attachment.hlsFailed"), 4000, 0.9);
@@ -252,7 +288,9 @@ export function MediaPlayer({
       wrap?.removeEventListener("dblclick", onWrapDblClick, true);
       window.removeEventListener("keydown", onKey, true);
       stopResize?.();
-      player.video.removeEventListener("timeupdate", onTime);
+      player.video.removeEventListener("timeupdate", syncClock);
+      player.video.removeEventListener("durationchange", syncClock);
+      player.video.removeEventListener("progress", syncClock);
       player.video.removeEventListener("ratechange", syncSpeed);
       speedBack?.removeEventListener("click", onSpeedBack);
       gate?.dispose();
@@ -340,7 +378,7 @@ export function MediaPlayer({
           onClick={onBezelClick}
           onDoubleClick={onBezelDblClick}
         >
-          <Play size={28} fill="currentColor" aria-hidden="true" />
+          <Play size={22} fill="currentColor" aria-hidden="true" />
         </button>
       ) : null}
       {caption ? (

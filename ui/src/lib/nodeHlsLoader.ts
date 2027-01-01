@@ -100,6 +100,7 @@ export function createNodeHls(): Hls {
   return new Hls({
     enableWorker: true,
     lowLatencyMode: false,
+    liveDurationInfinity: false,
     maxBufferLength: 30,
     loader: NodeHlsLoader,
   });

@@ -7,6 +7,11 @@ import {
   formatPlaybackRate,
   PLAYBACK_RATES,
 } from "../lib/mediaClock";
+import {
+  elementDurationSeconds,
+  mediaSeekableEnd,
+  resolveMediaDuration,
+} from "../lib/mediaDuration";
 import { lyricsWindow } from "../lib/mediaCues";
 import { createNodeHls, nodeHlsPlaylist } from "../lib/nodeHlsLoader";
 import { useMediaCues } from "../lib/useMediaCues";
@@ -43,6 +48,7 @@ export function AudioPlayer({
   const [playing, setPlaying] = useState(false);
   const [current, setCurrent] = useState(0);
   const [duration, setDuration] = useState(0);
+  const playlistDurationRef = useRef(0);
   const [volume, setVolume] = useState(0.8);
   const [rate, setRate] = useState(1);
   const [error, setError] = useState(false);
@@ -58,6 +64,9 @@ export function AudioPlayer({
     if (!url) return;
     let hls: Hls | null = null;
     setError(false);
+    playlistDurationRef.current = 0;
+    setDuration(0);
+    setCurrent(0);
     if (path) {
       if (!Hls.isSupported()) {
         setError(true);
@@ -66,6 +75,22 @@ export function AudioPlayer({
       hls = createNodeHls();
       hls.loadSource(url);
       hls.attachMedia(audio);
+      hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        playlistDurationRef.current = Math.max(
+          playlistDurationRef.current,
+          data.details?.totalduration ?? 0,
+        );
+        const now = audio.currentTime;
+        setCurrent(now);
+        setDuration(
+          resolveMediaDuration({
+            mediaDuration: elementDurationSeconds(audio),
+            seekableEnd: mediaSeekableEnd(audio),
+            playlistDuration: playlistDurationRef.current,
+            current: now,
+          }),
+        );
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -119,15 +144,25 @@ export function AudioPlayer({
 
   const seekTo = (next: number) => {
     const audio = audioRef.current;
-    if (audio) audio.currentTime = next;
-    setCurrent(next);
+    const max = Math.max(duration, 0);
+    const clamped = max > 0 ? Math.min(Math.max(0, next), max) : Math.max(0, next);
+    if (audio) audio.currentTime = clamped;
+    setCurrent(clamped);
   };
 
-  const onTime = () => {
+  const syncClock = () => {
     const audio = audioRef.current;
     if (!audio) return;
-    setCurrent(audio.currentTime);
-    if (Number.isFinite(audio.duration)) setDuration(audio.duration);
+    const now = audio.currentTime;
+    setCurrent(now);
+    setDuration(
+      resolveMediaDuration({
+        mediaDuration: elementDurationSeconds(audio),
+        seekableEnd: mediaSeekableEnd(audio),
+        playlistDuration: playlistDurationRef.current,
+        current: now,
+      }),
+    );
   };
 
   return (
@@ -137,8 +172,10 @@ export function AudioPlayer({
         preload="metadata"
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
-        onTimeUpdate={onTime}
-        onLoadedMetadata={onTime}
+        onTimeUpdate={syncClock}
+        onLoadedMetadata={syncClock}
+        onDurationChange={syncClock}
+        onProgress={syncClock}
         onEnded={() => setPlaying(false)}
         onError={() => {
           setError(true);
@@ -226,20 +263,20 @@ export function AudioPlayer({
           </div>
         ) : null}
         <div className="audio-player-dock">
-          <input
-            type="range"
-            className="audio-player-seek"
-            min={0}
-            max={Math.max(duration, 0.001)}
-            step={0.1}
-            value={Math.min(current, duration || 0)}
-            disabled={duration <= 0}
-            aria-label={t("player.seek")}
-            onChange={(event) => seekTo(Number(event.currentTarget.value))}
-          />
-          <div className="audio-player-times">
-            <span>{formatMediaClock(current)}</span>
-            <span>{formatMediaClock(duration)}</span>
+          <div className="audio-player-timeline">
+            <span className="audio-player-time">{formatMediaClock(current)}</span>
+            <input
+              type="range"
+              className="audio-player-seek"
+              min={0}
+              max={Math.max(duration, 0.001)}
+              step={0.1}
+              value={Math.min(current, duration || 0)}
+              disabled={duration <= 0}
+              aria-label={t("player.seek")}
+              onChange={(event) => seekTo(Number(event.currentTarget.value))}
+            />
+            <span className="audio-player-time">{formatMediaClock(duration)}</span>
           </div>
           <div className="audio-player-row">
             <div className="audio-player-side">
