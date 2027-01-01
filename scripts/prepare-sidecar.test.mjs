@@ -81,6 +81,8 @@ test("harness sidecar verifies embedded dictionaries and ships license resources
   assert.ok(/cross target/.test(prepare), "cross builds must skip native self-check");
   assert.ok(prepare.includes("verifyEmbeddedSidecar(dest)"), "host builds must verify copied sidecar");
   const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));
+  assert.equal(tauri.bundle.resources["../LICENSE"], "LICENSE");
+  assert.equal(tauri.bundle.resources["../NOTICE"], "NOTICE");
   assert.equal(tauri.bundle.resources["../THIRD_PARTY_NOTICES.md"], "THIRD_PARTY_NOTICES.md");
   assert.equal(
     tauri.bundle.resources["../crates/xgrass-core/assets/synonyms/licenses"],

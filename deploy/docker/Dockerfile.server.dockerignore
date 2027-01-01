@@ -3,6 +3,8 @@
 *
 !Cargo.toml
 !Cargo.lock
+!LICENSE
+!NOTICE
 !THIRD_PARTY_NOTICES.md
 !.cargo/
 !.cargo/config.toml

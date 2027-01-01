@@ -2028,6 +2028,8 @@ struct AboutSettingsPage: View {
             SettingsGroup {
                 aboutInfo("应用版本", version)
                 XDivider()
+                aboutInfo("开源协议", "Apache License 2.0")
+                XDivider()
                 aboutInfo("应用包名", Bundle.main.bundleIdentifier ?? "com.xgrass.chat.ios")
                 XDivider()
                 aboutInfo("构建类型", AppConfig.isDebug ? "Debug" : "Release")

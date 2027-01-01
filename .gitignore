@@ -28,3 +28,4 @@ ios/XgrassChat/Resources/GoogleService-Info.plist
 xcuserdata/
 __pycache__/
 *.pyc
+/tmp/

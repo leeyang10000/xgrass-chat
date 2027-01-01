@@ -103,6 +103,8 @@ fn cli_licenses() -> ! {
         println!("{}", text.trim_end());
         println!();
     }
+    println!("Project license: LICENSE (Apache-2.0)");
+    println!("Copyright notices: NOTICE");
     println!("Full third-party notices: THIRD_PARTY_NOTICES.md");
     std::process::exit(0);
 }

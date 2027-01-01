@@ -818,6 +818,8 @@ export const en: Record<LocaleKey, string> = {
   "settings.nav.opensource": "Open source",
   "about.name": "Application",
   "about.version": "Version",
+  "about.license": "License",
+  "about.licenseName": "Apache License 2.0",
   "about.description": "Xgrass Chat is a local-first desktop chat client that keeps models, tools, and files on your computer.",
 
   "models.title": "Models",

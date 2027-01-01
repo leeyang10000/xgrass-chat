@@ -530,6 +530,10 @@ UI 顶栏网格按钮打开 Launchpad：纵向横排操作列表行（左侧 44p
 
 会话历史是 append-only JSONL：`$XGRASS_HOME/sessions/--<cwd>--/<session-id>/session.v4.jsonl.zstd`，旁边有 `session.lock` 租约。没有 `messages` 表，也没有旧 `transcript.json` 导入。上传的文件保留在 `<workdir>/.xgrass-chat/uploads/`。
 
+## 开源协议
+
+本仓库以 [Apache License 2.0](LICENSE) 发布。版权声明见 [NOTICE](NOTICE)。第三方组件与数据的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 常用命令
 
 ```bash

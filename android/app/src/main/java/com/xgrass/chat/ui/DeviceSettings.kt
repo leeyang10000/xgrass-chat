@@ -173,6 +173,8 @@ internal fun AboutPage(container: AppContainer, session: SessionInfo?, onBack: (
             SettingsGroup {
                 SettingsInfoLine("应用版本", "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                 XCardRowDivider(14.dp)
+                SettingsInfoLine("开源协议", "Apache License 2.0")
+                XCardRowDivider(14.dp)
                 SettingsInfoLine("应用包名", BuildConfig.APPLICATION_ID)
                 XCardRowDivider(14.dp)
                 SettingsInfoLine("构建类型", if (BuildConfig.DEBUG) "Debug" else "Release")

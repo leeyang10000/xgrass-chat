@@ -813,6 +813,8 @@ export const zh = {
   "settings.nav.opensource": "开源库声明",
   "about.name": "应用",
   "about.version": "版本",
+  "about.license": "开源协议",
+  "about.licenseName": "Apache License 2.0",
   "about.description": "Xgrass Chat 是一个本地优先的桌面聊天客户端，把模型、工具和文件留在你的电脑上。",
 
   "models.title": "模型",

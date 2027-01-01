@@ -4,6 +4,8 @@ import { normalizeLocale, translate } from "./translate.ts";
 
 test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("en", "settings.nav.about"), "About");
+  assert.equal(translate("zh", "about.license"), "开源协议");
+  assert.equal(translate("en", "about.licenseName"), "Apache License 2.0");
   assert.equal(translate("zh", "settings.nav.opensource"), "开源库声明");
   assert.equal(translate("en", "settings.nav.opensource"), "Open source");
   assert.equal(translate("en", "settings.nav.search"), "Search");

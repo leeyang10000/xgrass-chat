@@ -419,6 +419,9 @@ function AboutPane() {
         </div>
       </div>
       <p className="about-description">{t("about.description")}</p>
+      <p className="about-license">
+        {t("about.license")} {t("about.licenseName")}
+      </p>
     </div>
   );
 }

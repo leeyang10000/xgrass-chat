@@ -37,6 +37,8 @@
     "resources": {
       "../built-in-apps": "built-in-apps",
       "../built-in-skills": "built-in-skills",
+      "../LICENSE": "LICENSE",
+      "../NOTICE": "NOTICE",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../crates/xgrass-core/assets/synonyms/licenses": "licenses/synonyms"
     },

@@ -89,7 +89,7 @@ NODE
 
 say "verifying server image contains no FRP binaries or bundled SPA"
 docker run --rm --entrypoint sh "$SERVER_IMAGE" -c \
-  'test -x /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/frpc && test ! -e /usr/local/bin/frps && test ! -e /app/ui && test ! -e /app/admin && test ! -e /app/ui/index.html && test ! -e /app/admin/index.html && test -s /app/THIRD_PARTY_NOTICES.md'
+  'test -x /usr/local/bin/xgrass-server && test ! -e /usr/local/bin/frpc && test ! -e /usr/local/bin/frps && test ! -e /app/ui && test ! -e /app/admin && test ! -e /app/ui/index.html && test ! -e /app/admin/index.html && test -s /app/LICENSE && test -s /app/NOTICE && test -s /app/THIRD_PARTY_NOTICES.md'
 
 say "verifying static Web/Admin images contain built SPA and run non-root"
 for pair in "web:$WEB_IMAGE" "admin:$ADMIN_IMAGE"; do

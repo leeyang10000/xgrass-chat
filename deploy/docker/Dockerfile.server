@@ -31,7 +31,7 @@ ENV HOME=/data \
     XGRASS_SERVER_DATA_DIR=/data
 COPY --from=rust-builder /out/xgrass-server /usr/local/bin/xgrass-server
 RUN chmod 0755 /usr/local/bin/xgrass-server
-COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
+COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /app/
 USER 10001:10001
 WORKDIR /app
 EXPOSE 3100
