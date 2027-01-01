@@ -7,7 +7,9 @@
     "requestId": "req-success-1",
     "op": "get_window_state",
     "args": { "include_screenshot": false },
-    "timeoutMs": 5000
+    "timeoutMs": 5000,
+    "route": "main",
+    "surfaceEpoch": 0
   },
   "result": {
     "version": 1,

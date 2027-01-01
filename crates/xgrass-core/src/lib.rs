@@ -18,6 +18,7 @@ pub mod capability;
 pub mod chat;
 pub mod config;
 pub mod cua;
+pub mod cua_preview_bridge;
 pub mod db;
 pub mod events;
 pub mod handoff;

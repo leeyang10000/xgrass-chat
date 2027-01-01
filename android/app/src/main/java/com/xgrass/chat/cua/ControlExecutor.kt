@@ -30,6 +30,8 @@ data class WindowInfo(
     val windowId: Int,
     val root: WindowNode?,
     val truncated: Boolean = false,
+    /** Window bounds in screen pixels [left, top, right, bottom], when known. */
+    val bounds: List<Int> = emptyList(),
 )
 
 enum class LaunchOutcome { LAUNCHED, BLOCKED_BACKGROUND, FAILED }
@@ -48,8 +50,8 @@ interface ControlPlatform {
     fun launchPackage(packageName: String): LaunchOutcome
     fun launchableApps(): List<AppEntry>
     fun apiLevel(): Int
-    /** API 34+ takeScreenshotOfWindow; null when unavailable/refused. Never falls back to full screen. */
-    fun takeWindowScreenshot(windowId: Int): ByteArray?
+    /** API 34+ takeScreenshotOfWindow; null when unavailable/refused/cancelled. Never falls back to full screen. */
+    fun takeWindowFrame(windowId: Int, isCancelled: () -> Boolean = { false }): WindowFrame?
 }
 
 data class ControlResponse(
@@ -60,7 +62,7 @@ data class ControlResponse(
 
 /**
  * Pure execution engine for phone control actions. All requests are validated
- * against the authoritative [ControlSession] and the accessibility platform.
+ * against the authoritative [ControlSession] and the accessibility actionPlatform.
  * No request is dispatched and no window is read when authorization is absent.
  */
 class ControlExecutor(
@@ -68,19 +70,27 @@ class ControlExecutor(
     private val platform: ControlPlatform,
     private val hostEpochProvider: () -> String?,
     private val clock: () -> Long,
+    private val recognizer: WindowTextRecognizer = UnavailableWindowTextRecognizer,
+    private val backgroundPlatform: () -> ControlPlatform? = { null },
 ) {
     private val lock = Any()
+    private var actionPlatform: ControlPlatform = platform
     private var currentTaskId: Long? = null
     private var currentTaskGrantEpoch: Long = 0L
     private var snapshot: Snapshot? = null
     private var snapshotSeq = 0L
-    /// Tasks whose lease was terminated by revocation/expiry can never borrow a later grant.
     private val blockedTaskIds = LinkedHashSet<Long>()
+    private val cancelledRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val appLabels = HashMap<String, String>()
 
     private data class Snapshot(
         val id: String,
         val taskId: Long,
+        val hostEpoch: String,
         val grantEpoch: Long,
+        val route: String,
+        val surfaceEpoch: Long,
+        val actionEpoch: Long,
         val packageName: String,
         val windowId: Int,
         val elements: Map<String, WindowNode>,
@@ -101,6 +111,25 @@ class ControlExecutor(
         "back" to emptySet(),
     )
     private val directions = setOf("up", "down", "left", "right")
+
+    /** Pause drops the cached observation but keeps the task lease for the original task. */
+    fun pauseForGrant() {
+        synchronized(lock) { snapshot = null }
+    }
+
+    /** Cancel one queued or in-flight request by id; late results are ignored by Rust. */
+    fun cancelRequest(requestId: String) {
+        if (requestId.isBlank()) return
+        if (cancelledRequests.size > 512) cancelledRequests.clear()
+        cancelledRequests.add(requestId)
+    }
+
+    fun ownerTaskId(): Long? = synchronized(lock) { currentTaskId }
+
+    private fun cancellation(requestId: String): ControlResponse? =
+        if (requestId.isNotBlank() && cancelledRequests.contains(requestId)) {
+            failure(requestId, "CANCELLED", "request was cancelled")
+        } else null
 
     fun invalidateForGrantChange() {
         synchronized(lock) {
@@ -123,6 +152,26 @@ class ControlExecutor(
             }
             if (snapshot?.taskId == taskId) snapshot = null
         }
+        session.releaseTask(taskId, grantEpoch)
+    }
+
+    private fun labelFor(packageName: String): String {
+        appLabels[packageName]?.let { return it }
+        val label = runCatching {
+            actionPlatform.launchableApps().firstOrNull { it.packageName == packageName }?.label
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName.substringAfterLast('.').ifBlank { packageName }
+        appLabels[packageName] = label
+        return label
+    }
+
+    private fun reportActing(packageName: String) {
+        if (packageName.isBlank()) return
+        session.updateTaskProgress(packageName, labelFor(packageName), ControlTaskProgress.PHASE_ACTING)
+    }
+
+    private fun reportStep(packageName: String) {
+        if (packageName.isBlank()) return
+        session.recordTaskStep(packageName, labelFor(packageName))
     }
 
     /** Called on window/content changes; never reads or caches the tree itself. */
@@ -139,9 +188,12 @@ class ControlExecutor(
         }.getOrNull().orEmpty()
         return synchronized(lock) {
             try {
+                cancellation(requestId)?.let { return it }
                 process(expectedHostEpoch, requestId, requestJson)
             } catch (e: Throwable) {
                 failure(requestId, "TOOL_ERROR", "action failed: ${e.javaClass.simpleName}")
+            } finally {
+                if (requestId.isNotBlank()) cancelledRequests.remove(requestId)
             }
         }
     }
@@ -173,31 +225,69 @@ class ControlExecutor(
         }
 
         // 1) Authorization check happens before any platform read/action.
+        actionPlatform = platform
         val projection = session.tick()
-        if (!projection.accessibilityBound || !platform.accessibilityBound()) {
+        if (!projection.accessibilityBound || !actionPlatform.accessibilityBound()) {
             session.refreshAccessibility(false)
             session.revoke("accessibility_unbound")
             return failure(reqId, "ACCESSIBILITY_UNAVAILABLE", "无障碍服务不可用，请在系统设置中重新启用")
         }
         if (projection.state == ControlProjection.STATE_EXPIRED) {
-            return failure(reqId, "CONTROL_EXPIRED", "限时控制授权已过期，请手机持有人重新授权")
+            return failure(reqId, "CONTROL_EXPIRED", "Timed control grant expired")
+        }
+        if (projection.state == ControlProjection.STATE_PAUSED) {
+            return failure(reqId, "CONTROL_PAUSED", "Phone control is paused by the phone holder")
         }
         if (!projection.isActive) {
-            return failure(reqId, "CONTROL_NOT_GRANTED", "手机持有人尚未授权")
+            return failure(reqId, "CONTROL_NOT_GRANTED", "Phone holder has not granted control")
         }
         if (requestGrantEpoch != projection.grantEpoch) {
             return failure(reqId, "CONTROL_EXPIRED", "应用授权已变更，旧任务不能借用新授权")
         }
+        // 1b) Route/surface fields live outside model-controlled args. Old
+        // requests without them are accepted only for a main-screen grant.
+        val projectionRoute = projection.route.ifBlank { ControlProjection.ROUTE_MAIN }
+        val hasRoute = root.has("route")
+        val requestRoute = if (hasRoute) root.optString("route").trim().lowercase() else ControlProjection.ROUTE_MAIN
+        val hasSurface = root.has("surfaceEpoch")
+        val requestSurface = if (hasSurface) root.optLong("surfaceEpoch", -1L) else 0L
+        if (projectionRoute != ControlProjection.ROUTE_MAIN && (!hasRoute || requestRoute != projectionRoute)) {
+            return failure(reqId, "ROUTE_MISMATCH", "background grant requires an explicit matching route")
+        }
+        if (requestRoute != projectionRoute) {
+            return failure(reqId, "ROUTE_MISMATCH", "target screen route does not match the phone holder grant")
+        }
+        if ((projectionRoute == ControlProjection.ROUTE_BACKGROUND || hasSurface) &&
+            requestSurface != projection.surfaceEpoch
+        ) {
+            return failure(reqId, "SURFACE_CHANGED", "target screen instance changed; observe again")
+        }
+        val resolvedPlatform = if (projectionRoute == ControlProjection.ROUTE_BACKGROUND) {
+            val background = backgroundPlatform()
+            if (background == null || !background.accessibilityBound()) {
+                return failure(
+                    reqId,
+                    "ROUTE_UNAVAILABLE",
+                    "background screen channel is not ready; main screen is never used as fallback",
+                )
+            }
+            background
+        } else {
+            platform
+        }
+        actionPlatform = resolvedPlatform
+
         // 2) Single task lease (Rust holds one too; Kotlin re-verifies).
         val leasedTask = currentTaskId
         if (leasedTask != null && leasedTask != requestTaskId) {
-            return failure(reqId, "CONTROL_BUSY", "另一任务正在使用手机控制")
+            return failure(reqId, "CONTROL_BUSY", "another task is using phone control")
         }
         if (leasedTask == null) {
             currentTaskId = requestTaskId
             currentTaskGrantEpoch = projection.grantEpoch
+            session.bindOwnerTask(requestTaskId)
         } else if (currentTaskGrantEpoch != projection.grantEpoch) {
-            return failure(reqId, "CONTROL_EXPIRED", "应用授权已更新，旧任务不能继续")
+            return failure(reqId, "CONTROL_EXPIRED", "control grant changed; old task cannot continue")
         }
 
         val response = when (op) {
@@ -216,7 +306,7 @@ class ControlExecutor(
 
     private fun listApps(requestId: String, projection: ControlProjection): ControlResponse {
         val packages = projection.packages.toSet()
-        val apps = platform.launchableApps()
+        val apps = actionPlatform.launchableApps()
             .filter { it.packageName in packages && ControlPolicy.isEligiblePackage(it.packageName) }
             .sortedBy { it.label.lowercase() }
         val array = JsonArray()
@@ -236,17 +326,26 @@ class ControlExecutor(
             return failure(requestId, "APP_NOT_ALLOWED", "应用不在本次授权范围内")
         }
         // Authorization could change while deciding; recheck before action.
+        cancellation(requestId)?.let { return it }
         val latest = session.tick()
         if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
-            return failure(requestId, "CONTROL_EXPIRED", "授权已失效")
+            return failure(
+                requestId,
+                if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                "control grant changed",
+            )
         }
-        val outcome = platform.launchPackage(pkg)
+        reportActing(pkg)
+        val outcome = actionPlatform.launchPackage(pkg)
         snapshot = null
         return when (outcome) {
-            LaunchOutcome.LAUNCHED -> success(requestId, JsonObject().apply {
-                addProperty("package", pkg)
-                addProperty("launched", true)
-            })
+            LaunchOutcome.LAUNCHED -> {
+                reportStep(pkg)
+                success(requestId, JsonObject().apply {
+                    addProperty("package", pkg)
+                    addProperty("launched", true)
+                })
+            }
             LaunchOutcome.BLOCKED_BACKGROUND -> failure(
                 requestId,
                 "USER_ACTION_REQUIRED",
@@ -269,7 +368,7 @@ class ControlExecutor(
         requestId: String,
         projection: ControlProjection,
     ): WindowRead {
-        val identity = platform.foregroundIdentity()
+        val identity = actionPlatform.foregroundIdentity()
             ?: return WindowRead.Err(failure(requestId, "USER_ACTION_REQUIRED", "没有可读取的授权前台窗口"))
         val pkg = identity.packageName
         if (pkg in ControlPolicy.SYSTEM_BLOCKED_PACKAGES) {
@@ -282,19 +381,24 @@ class ControlExecutor(
         if (!ControlPolicy.isEligiblePackage(pkg) || pkg !in projection.packages) {
             return WindowRead.Err(failure(requestId, "APP_NOT_ALLOWED", "当前前台应用不在本次授权范围内"))
         }
-        val info = platform.readActiveWindow()
-            ?: return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察"))
+        val info = actionPlatform.readActiveWindow()
+            ?: return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "window changed; observe again"))
         if (info.packageName != pkg || info.windowId != identity.windowId) {
-            return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察"))
+            return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "window changed; observe again"))
         }
+        cancellation(requestId)?.let { return WindowRead.Err(it) }
         // Re-verify authorization and foreground identity after the async read.
         val latest = session.tick()
         if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
-            return WindowRead.Err(failure(requestId, "CONTROL_EXPIRED", "读取期间授权已失效"))
+            return WindowRead.Err(failure(
+                requestId,
+                if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                "control grant changed while reading",
+            ))
         }
-        val after = platform.foregroundIdentity()
+        val after = actionPlatform.foregroundIdentity()
         if (after != identity) {
-            return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "读取期间窗口已变化，请重新观察"))
+            return WindowRead.Err(failure(requestId, "WINDOW_CHANGED", "window changed while reading; observe again"))
         }
         return WindowRead.Ok(info, identity)
     }
@@ -312,10 +416,12 @@ class ControlExecutor(
         }
         val identity = read.identity
         val info = read.info
+        session.updateTaskProgress(identity.packageName, labelFor(identity.packageName), ControlTaskProgress.PHASE_READING)
         snapshotSeq += 1
         val snapshotId = "s$snapshotSeq"
         val tokens = LinkedHashMap<String, WindowNode>()
         val elements = JsonArray()
+        val accessibleTexts = ArrayList<Pair<String, List<Int>>>()
         var bytesBudget = 48_000
         var truncated = info.truncated
         var hasPassword = false
@@ -338,12 +444,14 @@ class ControlExecutor(
             val meaningful = text != null || actions.isNotEmpty() || node.password
             if (meaningful) {
                 val token = "$snapshotId:${tokens.size + 1}"
+                val bounds = node.bounds.take(4)
                 val element = JsonObject().apply {
                     addProperty("elementToken", token)
                     addProperty("role", if (node.password) "PasswordField" else node.role)
+                    addProperty("source", "accessibility")
                     if (text != null) addProperty("text", text)
                     add("actions", JsonArray().apply { actions.forEach { add(it) } })
-                    add("bounds", JsonArray().apply { node.bounds.take(4).forEach { add(it) } })
+                    add("bounds", JsonArray().apply { bounds.forEach { add(it) } })
                     if (!node.enabled) addProperty("enabled", false)
                 }
                 val lineBytes = element.toString().toByteArray().size
@@ -353,6 +461,7 @@ class ControlExecutor(
                 }
                 bytesBudget -= lineBytes
                 tokens[token] = node
+                if (text != null) accessibleTexts.add(text to bounds)
                 elements.add(element)
             }
             for (child in node.children) {
@@ -364,7 +473,154 @@ class ControlExecutor(
             }
         }
         info.root?.let { visit(it, 0) }
-        snapshot = Snapshot(snapshotId, taskId, projection.grantEpoch, identity.packageName, identity.windowId, tokens)
+
+        // Protected pages stop reading/operating and hand control back to the
+        // phone holder. Password-field snapshots remain filtered read-only for
+        // compatibility; OTP/payment pages pause the task immediately.
+        if (!hasPassword && WindowOcr.isSensitivePage(accessibleTexts.asSequence().map { it.first })) {
+            snapshot = null
+            if (session.state.value.isActive) session.pause("sensitive_ui")
+            return failure(requestId, "SENSITIVE_UI", "当前页面涉及验证码或支付，已停止读取和操作，请由手机持有人接管")
+        }
+
+        snapshot = Snapshot(
+            snapshotId,
+            taskId,
+            projection.hostEpoch,
+            projection.grantEpoch,
+            projection.route.ifBlank { ControlProjection.ROUTE_MAIN },
+            projection.surfaceEpoch,
+            session.actionEpoch(),
+            identity.packageName,
+            identity.windowId,
+            tokens,
+        )
+
+        // OCR only supplements a window whose accessibility tree exposes no
+        // text. It requires separate local-OCR consent, API 34+, and a safe
+        // non-password frame. One capture is shared with an explicitly allowed
+        // screenshot request below.
+        val treeHasText = accessibleTexts.isNotEmpty()
+        val ocrNeeded = projection.allowLocalOcr && !treeHasText && !hasPassword && actionPlatform.apiLevel() >= 34
+        val ocrJson = JsonObject()
+        val screenshotAllowed = includeScreenshot &&
+            projection.allowScreenshot && actionPlatform.apiLevel() >= 34 && !hasPassword
+        val needFrame = ocrNeeded || screenshotAllowed
+        var frame: WindowFrame? = null
+        if (needFrame) {
+            cancellation(requestId)?.let { return it }
+            val latest = session.tick()
+            if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
+                return failure(
+                    requestId,
+                    if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                    "control grant changed before capturing the window",
+                )
+            }
+            frame = runCatching {
+                actionPlatform.takeWindowFrame(identity.windowId) { cancellation(requestId) != null }
+            }.getOrNull()
+            cancellation(requestId)?.let { return it }
+            val afterCapture = session.tick()
+            if (!afterCapture.isActive || afterCapture.grantEpoch != projection.grantEpoch) {
+                snapshot = null
+                return failure(
+                    requestId,
+                    if (afterCapture.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                    "control grant changed while capturing the window",
+                )
+            }
+            if (actionPlatform.foregroundIdentity() != identity) {
+                snapshot = null
+                return failure(requestId, "WINDOW_CHANGED", "window changed while capturing; observe again")
+            }
+        }
+
+        if (ocrNeeded) {
+            if (frame == null) {
+                ocrJson.addProperty("used", false)
+                ocrJson.addProperty("reason", "capture_failed")
+            } else {
+                val startedAt = clock()
+                val recognition = runCatching {
+                    recognizer.recognize(frame, OCR_TIMEOUT_MS) { cancellation(requestId) != null }
+                }.getOrElse { WindowRecognition.Unavailable("failed") }
+                cancellation(requestId)?.let { return it }
+                val latest = session.tick()
+                if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
+                    snapshot = null
+                    return failure(
+                        requestId,
+                        if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                        "control grant changed while recognizing text",
+                    )
+                }
+                if (actionPlatform.foregroundIdentity() != identity) {
+                    snapshot = null
+                    return failure(requestId, "WINDOW_CHANGED", "window changed while recognizing; observe again")
+                }
+                val elapsed = (clock() - startedAt).coerceAtLeast(0L)
+                when {
+                    elapsed > OCR_TIMEOUT_MS -> {
+                        ocrJson.addProperty("used", false)
+                        ocrJson.addProperty("reason", "timeout")
+                    }
+                    recognition is WindowRecognition.Unavailable -> {
+                        ocrJson.addProperty("used", false)
+                        ocrJson.addProperty("reason", recognition.reason)
+                    }
+                    recognition is WindowRecognition.Text -> {
+                        if (WindowOcr.isSensitivePage(recognition.items.asSequence().map { it.text })) {
+                            snapshot = null
+                            if (session.state.value.isActive) session.pause("sensitive_ui")
+                            return failure(
+                                requestId,
+                                "SENSITIVE_UI",
+                                "识别到验证码或支付内容，已丢弃结果并停止，请由手机持有人接管",
+                            )
+                        }
+                        val windowBounds = frame.windowBounds.takeIf { it.size >= 4 } ?: info.bounds
+                        val merged = WindowOcr.merge(accessibleTexts, recognition.items, frame, windowBounds)
+                        for (item in merged) {
+                            if (elements.size() >= MAX_ELEMENTS) {
+                                truncated = true
+                                break
+                            }
+                            val element = JsonObject().apply {
+                                addProperty("role", "Text")
+                                addProperty("source", "ocr")
+                                addProperty("text", item.text)
+                                add("actions", JsonArray())
+                                add("bounds", JsonArray().apply { item.bounds.take(4).forEach { add(it) } })
+                                if (item.confidence > 0f) addProperty("confidence", item.confidence)
+                            }
+                            val lineBytes = element.toString().toByteArray().size
+                            if (lineBytes > bytesBudget) {
+                                truncated = true
+                                continue
+                            }
+                            bytesBudget -= lineBytes
+                            elements.add(element)
+                        }
+                        ocrJson.addProperty("used", true)
+                        ocrJson.addProperty("source", "on_device")
+                        ocrJson.addProperty("count", merged.size)
+                    }
+                }
+            }
+        } else {
+            ocrJson.addProperty("used", false)
+            ocrJson.addProperty(
+                "reason",
+                when {
+                    !projection.allowLocalOcr -> "not_allowed"
+                    hasPassword -> "sensitive"
+                    actionPlatform.apiLevel() < 34 -> "api_unsupported"
+                    treeHasText -> "accessibility_text_present"
+                    else -> "unavailable"
+                },
+            )
+        }
 
         val data = JsonObject().apply {
             addProperty("package", identity.packageName)
@@ -372,30 +628,23 @@ class ControlExecutor(
             addProperty("snapshotId", snapshotId)
             add("elements", elements)
             addProperty("truncated", truncated)
+            add("ocr", ocrJson)
         }
         var image: ByteArray? = null
         if (includeScreenshot) {
             val unavailable = when {
                 !projection.allowScreenshot -> "not_allowed"
-                platform.apiLevel() < 34 -> "api_unsupported"
+                actionPlatform.apiLevel() < 34 -> "api_unsupported"
                 hasPassword -> "sensitive"
+                frame == null -> "capture_failed"
+                frame.bytes.isEmpty() || frame.bytes.size > MAX_SCREENSHOT_BYTES -> "capture_failed"
                 else -> null
             }
             if (unavailable != null) {
                 data.addProperty("screenshotUnavailable", unavailable)
             } else {
-                // Recheck authorization before requesting image bytes.
-                val latest = session.tick()
-                if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
-                    return failure(requestId, "CONTROL_EXPIRED", "截图前授权已失效")
-                }
-                val bytes = runCatching { platform.takeWindowScreenshot(identity.windowId) }.getOrNull()
-                if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_SCREENSHOT_BYTES) {
-                    image = bytes
-                    data.addProperty("screenshot", true)
-                } else {
-                    data.addProperty("screenshotUnavailable", "capture_failed")
-                }
+                image = frame!!.bytes
+                data.addProperty("screenshot", true)
             }
         }
         return ControlResponse(requestId, successJson(requestId, data), image)
@@ -409,23 +658,36 @@ class ControlExecutor(
     ): Pair<WindowNode?, ControlResponse?> {
         val snap = snapshot
         if (snap == null) {
-            return null to failure(requestId, "STALE_ELEMENT", "没有有效快照，请先观察窗口")
+            return null to failure(requestId, "STALE_ELEMENT", "no fresh snapshot; observe the window first")
         }
-        if (snap.taskId != taskId || snap.grantEpoch != projection.grantEpoch) {
-            return null to failure(requestId, "STALE_ELEMENT", "快照不属于当前授权或任务")
+        val currentRoute = projection.route.ifBlank { ControlProjection.ROUTE_MAIN }
+        if (snap.taskId != taskId ||
+            snap.hostEpoch != projection.hostEpoch ||
+            snap.grantEpoch != projection.grantEpoch ||
+            snap.route != currentRoute ||
+            snap.surfaceEpoch != projection.surfaceEpoch ||
+            snap.actionEpoch != session.actionEpoch()
+        ) {
+            snapshot = null
+            return null to failure(requestId, "STALE_ELEMENT", "snapshot is not bound to the current grant, task, route or surface; observe again")
         }
         val node = if (token.startsWith("${snap.id}:")) snap.elements[token] else null
         if (node == null) {
-            return null to failure(requestId, "STALE_ELEMENT", "元素令牌已失效，请重新观察窗口")
+            return null to failure(requestId, "STALE_ELEMENT", "element token is stale; observe again")
         }
-        val identity = platform.foregroundIdentity()
+        val identity = actionPlatform.foregroundIdentity()
         if (identity == null || identity.packageName != snap.packageName || identity.windowId != snap.windowId) {
             snapshot = null
-            return null to failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察")
+            return null to failure(requestId, "WINDOW_CHANGED", "window changed; observe again")
         }
         val latest = session.tick()
         if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
-            return null to failure(requestId, "CONTROL_EXPIRED", "授权已失效")
+            snapshot = null
+            return null to failure(
+                requestId,
+                if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                "control grant changed",
+            )
         }
         return node to null
     }
@@ -444,10 +706,15 @@ class ControlExecutor(
         if (!node.enabled || !node.clickable) {
             return failure(requestId, "STALE_ELEMENT", "该元素当前不可点击，请重新观察")
         }
-        val ok = platform.click(node)
+        cancellation(requestId)?.let { return it }
+        val pkg = identityPackageForSnapshot().orEmpty()
+        reportActing(pkg)
+        val ok = actionPlatform.click(node)
         snapshot = null
-        return if (ok) success(requestId, JsonObject().apply { addProperty("clicked", true) })
-        else failure(requestId, "USER_ACTION_REQUIRED", "系统未接受点击，请重新观察或人工接管")
+        return if (ok) {
+            reportStep(pkg)
+            success(requestId, JsonObject().apply { addProperty("clicked", true) })
+        } else failure(requestId, "USER_ACTION_REQUIRED", "系统未接受点击，请重新观察或人工接管")
     }
 
     private fun typeText(
@@ -465,12 +732,18 @@ class ControlExecutor(
         if (error != null || node == null) return error!!
         if (node.password) return failure(requestId, "SENSITIVE_UI", "禁止自动填写密码控件")
         if (!node.editable) return failure(requestId, "STALE_ELEMENT", "目标不是可编辑控件，请重新观察")
-        val ok = platform.setText(node, text)
+        cancellation(requestId)?.let { return it }
+        val pkg = identityPackageForSnapshot().orEmpty()
+        reportActing(pkg)
+        val ok = actionPlatform.setText(node, text)
         snapshot = null
-        return if (ok) success(requestId, JsonObject().apply {
-            addProperty("replaced", true)
-            addProperty("length", text.length)
-        }) else failure(requestId, "USER_ACTION_REQUIRED", "系统未接受文本输入，请重新观察或人工接管")
+        return if (ok) {
+            reportStep(pkg)
+            success(requestId, JsonObject().apply {
+                addProperty("replaced", true)
+                addProperty("length", text.length)
+            })
+        } else failure(requestId, "USER_ACTION_REQUIRED", "系统未接受文本输入，请重新观察或人工接管")
     }
 
     private fun scroll(
@@ -481,7 +754,7 @@ class ControlExecutor(
     ): ControlResponse {
         val direction = args.get("direction")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
         if (direction !in directions) return failure(requestId, "TOOL_ERROR", "invalid direction")
-        val snap = snapshot ?: return failure(requestId, "STALE_ELEMENT", "请先观察窗口")
+        val snap = snapshot ?: return failure(requestId, "STALE_ELEMENT", "observe the window first")
         var node: WindowNode? = null
         val token = args.get("element_token")?.takeIf { it.isJsonPrimitive }?.asString
         if (!token.isNullOrBlank()) {
@@ -489,19 +762,32 @@ class ControlExecutor(
             if (result.second != null) return result.second!!
             node = result.first
         } else {
-            if (snap.taskId != taskId || snap.grantEpoch != projection.grantEpoch) {
-                return failure(requestId, "STALE_ELEMENT", "快照不属于当前授权或任务")
+            val currentRoute = projection.route.ifBlank { ControlProjection.ROUTE_MAIN }
+            if (snap.taskId != taskId ||
+                snap.hostEpoch != projection.hostEpoch ||
+                snap.grantEpoch != projection.grantEpoch ||
+                snap.route != currentRoute ||
+                snap.surfaceEpoch != projection.surfaceEpoch ||
+                snap.actionEpoch != session.actionEpoch()
+            ) {
+                snapshot = null
+                return failure(requestId, "STALE_ELEMENT", "snapshot is stale for current grant, route or surface; observe again")
             }
-            val identity = platform.foregroundIdentity()
+            val identity = actionPlatform.foregroundIdentity()
             if (identity == null || identity.packageName != snap.packageName || identity.windowId != snap.windowId) {
                 snapshot = null
-                return failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察")
+                return failure(requestId, "WINDOW_CHANGED", "window changed; observe again")
             }
         }
-        val ok = platform.scroll(node, direction)
+        cancellation(requestId)?.let { return it }
+        val pkg = identityPackageForSnapshot().orEmpty()
+        reportActing(pkg)
+        val ok = actionPlatform.scroll(node, direction)
         snapshot = null
-        return if (ok) success(requestId, JsonObject().apply { addProperty("scrolled", direction) })
-        else failure(requestId, "USER_ACTION_REQUIRED", "无法滚动目标窗口，请重新观察")
+        return if (ok) {
+            reportStep(pkg)
+            success(requestId, JsonObject().apply { addProperty("scrolled", direction) })
+        } else failure(requestId, "USER_ACTION_REQUIRED", "无法滚动目标窗口，请重新观察")
     }
 
     private fun swipe(
@@ -512,19 +798,36 @@ class ControlExecutor(
     ): ControlResponse {
         val direction = args.get("direction")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
         if (direction !in directions) return failure(requestId, "TOOL_ERROR", "invalid direction")
-        val snap = snapshot ?: return failure(requestId, "STALE_ELEMENT", "请先观察窗口")
-        if (snap.taskId != taskId || snap.grantEpoch != projection.grantEpoch) {
-            return failure(requestId, "STALE_ELEMENT", "快照不属于当前授权或任务")
+        val snap = snapshot ?: return failure(requestId, "STALE_ELEMENT", "observe the window first")
+        val currentRoute = projection.route.ifBlank { ControlProjection.ROUTE_MAIN }
+        if (snap.taskId != taskId ||
+            snap.hostEpoch != projection.hostEpoch ||
+            snap.grantEpoch != projection.grantEpoch ||
+            snap.route != currentRoute ||
+            snap.surfaceEpoch != projection.surfaceEpoch ||
+            snap.actionEpoch != session.actionEpoch()
+        ) {
+            snapshot = null
+            return failure(requestId, "STALE_ELEMENT", "snapshot is stale for current grant, route or surface; observe again")
         }
-        val identity = platform.foregroundIdentity()
+        val identity = actionPlatform.foregroundIdentity()
         if (identity == null || identity.packageName != snap.packageName || identity.windowId != snap.windowId) {
             snapshot = null
-            return failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察")
+            return failure(requestId, "WINDOW_CHANGED", "window changed; observe again")
         }
-        val ok = platform.swipe(direction)
+        cancellation(requestId)?.let { return it }
+        val pkg = identityPackageForSnapshot().orEmpty()
+        reportActing(pkg)
+        val ok = actionPlatform.swipe(direction)
         snapshot = null
-        return if (ok) success(requestId, JsonObject().apply { addProperty("swiped", direction) })
-        else failure(requestId, "USER_ACTION_REQUIRED", "无法在当前授权窗口内滑动")
+        return if (ok) {
+            reportStep(pkg)
+            success(requestId, JsonObject().apply { addProperty("swiped", direction) })
+        } else if (currentRoute == ControlProjection.ROUTE_BACKGROUND) {
+            failure(requestId, "ROUTE_UNAVAILABLE", "后台屏不能使用主屏全局滑动作为替代")
+        } else {
+            failure(requestId, "USER_ACTION_REQUIRED", "无法在当前授权窗口内滑动")
+        }
     }
 
     private fun back(
@@ -533,7 +836,7 @@ class ControlExecutor(
         taskId: Long,
     ): ControlResponse {
         val snap = snapshot
-        val identity = platform.foregroundIdentity()
+        val identity = actionPlatform.foregroundIdentity()
             ?: return failure(requestId, "USER_ACTION_REQUIRED", "没有授权前台窗口")
         if (identity.packageName in ControlPolicy.SYSTEM_BLOCKED_PACKAGES || identity.packageName !in projection.packages) {
             return failure(requestId, "APP_NOT_ALLOWED", "当前前台窗口不在授权范围内")
@@ -542,15 +845,29 @@ class ControlExecutor(
             snapshot = null
             return failure(requestId, "WINDOW_CHANGED", "窗口已变化，请重新观察")
         }
+        cancellation(requestId)?.let { return it }
         val latest = session.tick()
         if (!latest.isActive || latest.grantEpoch != projection.grantEpoch) {
-            return failure(requestId, "CONTROL_EXPIRED", "授权已失效")
+            return failure(
+                requestId,
+                if (latest.state == ControlProjection.STATE_PAUSED) "CONTROL_PAUSED" else "CONTROL_EXPIRED",
+                "control grant changed",
+            )
         }
-        val ok = platform.back()
+        reportActing(identity.packageName)
+        val ok = actionPlatform.back()
         snapshot = null
-        return if (ok) success(requestId, JsonObject().apply { addProperty("back", true) })
-        else failure(requestId, "USER_ACTION_REQUIRED", "系统未接受返回操作")
+        return if (ok) {
+            reportStep(identity.packageName)
+            success(requestId, JsonObject().apply { addProperty("back", true) })
+        } else if (projection.route == ControlProjection.ROUTE_BACKGROUND) {
+            failure(requestId, "ROUTE_UNAVAILABLE", "后台屏不能使用主屏全局返回作为替代")
+        } else {
+            failure(requestId, "USER_ACTION_REQUIRED", "系统未接受返回操作")
+        }
     }
+
+    private fun identityPackageForSnapshot(): String? = snapshot?.packageName
 
     private fun success(requestId: String, data: JsonObject): ControlResponse =
         ControlResponse(requestId, successJson(requestId, data))
@@ -592,5 +909,6 @@ class ControlExecutor(
         const val MAX_DEPTH = 12
         const val MAX_TEXT_CHARS = 300
         const val MAX_SCREENSHOT_BYTES = 1_500_000
+        const val OCR_TIMEOUT_MS = 4_000L
     }
 }

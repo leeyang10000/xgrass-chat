@@ -104,14 +104,16 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## Cua Driver (MIT)
+## DeepSeek Harness Computer Use (MIT)
 
-The desktop-control sidecar is an unmodified build of
-[trycua/cua](https://github.com/trycua/cua)'s `cua-driver-rs` release,
-pinned to `v0.73.7`. It is MIT licensed; the upstream `LICENSE` applies.
-
-Only the MIT-licensed driver is bundled. The separate `cua-perception`
-extension is **not** included: its OmniParser component is AGPL-3.0-only.
+Desktop control runs the pinned DeepSeek Harness `cua-mcp` profile and its
+platform providers (`@deepseek-ai/dsh-cua-mcp` and CUA dependencies,
+upstream commit `361c7c02f1cd`, version `0.4.1-alpha.2`). The upstream MIT
+license and third-party notices are shipped in
+`cua-runtime/licenses/deepseek-harness-LICENSE.txt` and
+`cua-runtime/licenses/THIRD_PARTY_NOTICES.md`, with sources under
+`vendor/deepseek-cua/`. The legacy desktop `cua-driver` binary and downloader
+are no longer bundled or fetched.
 
 ## Android client dependencies
 
@@ -119,6 +121,21 @@ extension is **not** included: its OmniParser component is AGPL-3.0-only.
 Markwon (Apache-2.0), AndroidSVG (Apache-2.0), AndroidX Media3 ExoPlayer
 and Media3 HLS (Apache-2.0) and PDFBox-Android (Apache-2.0). Their upstream licenses apply;
 no Google/Firebase private configuration or service-account key is bundled.
+
+On-device phone OCR uses the bundled Google ML Kit text-recognition Chinese
+model (`com.google.mlkit:text-recognition-chinese:16.0.1`, with its Google
+Play services tasks/vision transitive dependencies). ML Kit is proprietary
+and governed by the Google ML Kit Terms of Service
+(https://developers.google.com/ml-kit/terms), not an open-source license. It
+runs offline in the app, only after the phone holder separately enables
+on-device text recognition for a timed grant, and does not upload frames or
+call a Google service.
+
+Optional Android background-screen channels use the Apache-2.0 Shizuku API
+(`dev.rikka.shizuku:api` / `provider`) and, for local wireless debugging,
+Apache-2.0 `okhttp-tls` plus Apache-2.0 `spake2-boringssl` to run the AOSP
+TLS 1.3 + SPAKE2 pairing protocol and a TLS-wrapped ADB shell. Neither
+channel is required for main-screen phone control. Pairing codes stay in RAM.
 
 ## DeepSeek Harness (MIT)
 

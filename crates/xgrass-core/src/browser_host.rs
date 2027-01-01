@@ -3180,6 +3180,7 @@ pub(crate) async fn ensure_origin_consent(
         justification: format!("任务「{task_name}」请求访问 {origin}。"),
         command: None,
         rememberable: true,
+        task_id: Some(task_id),
     });
     let decision = {
         let wait = async {
@@ -7082,9 +7083,11 @@ document.getElementById('h').textContent = 'LS=' + (localStorage.getItem('k') ||
                 ChatEvent::ApprovalAsk {
                     request_id,
                     permissions,
+                    task_id,
                     ..
                 } => {
                     assert_eq!(permissions, "https://a.test");
+                    assert_eq!(task_id, Some(5));
                     break request_id;
                 }
                 _ => continue,

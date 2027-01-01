@@ -156,6 +156,9 @@ pub enum ChatEvent {
         /// Whether the UI may offer "Always allow" (desktop apps and browser
         /// origins). Sandbox escalations stay one-shot.
         rememberable: bool,
+        /// Worker task that owns this prompt; omitted for the lead chat.
+        #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
     },
     /// A pending approval was cancelled without a user answer (for example the
     /// task was interrupted). The composer drops the overlay for this request.
@@ -414,6 +417,8 @@ pub struct LiveApprovalAsk {
     pub command: Option<String>,
     #[serde(default)]
     pub rememberable: bool,
+    #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
 }
 
 /// Complete payload of a pending question overlay.
@@ -638,6 +643,7 @@ impl LiveMirrorState {
                 justification,
                 command,
                 rememberable,
+                task_id,
             } => {
                 let ask = LiveApprovalAsk {
                     request_id: request_id.clone(),
@@ -646,6 +652,7 @@ impl LiveMirrorState {
                     justification: justification.clone(),
                     command: command.clone(),
                     rememberable: *rememberable,
+                    task_id: *task_id,
                 };
                 if let Some(existing) = self
                     .approvals
@@ -1072,6 +1079,7 @@ mod tests {
             justification: "needs network".into(),
             command: Some("curl".into()),
             rememberable: true,
+            task_id: Some(7),
         })
         .unwrap();
         let snapshot = bus.snapshot();
@@ -1081,6 +1089,7 @@ mod tests {
         assert_eq!(snapshot.approvals[0].tool_name, "bash");
         assert_eq!(snapshot.approvals[0].command.as_deref(), Some("curl"));
         assert!(snapshot.approvals[0].rememberable);
+        assert_eq!(snapshot.approvals[0].task_id, Some(7));
 
         bus.send(ChatEvent::Done {
             duration_ms: None,

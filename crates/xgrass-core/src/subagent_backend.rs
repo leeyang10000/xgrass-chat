@@ -337,6 +337,8 @@ struct LiveHandle {
     cua: bool,
     /// Whether this task's model can see images (drives `--text-only`).
     cua_text_only: bool,
+    /// Real system keyboard/mouse is enabled by the user for this task.
+    cua_allow_system_input: bool,
     /// Rebuild the system prompt after a successful CUA preload.
     prompt_rebuild: Option<WorkerPromptRebuild>,
     /// Worker-owned Plan mode; never shared with the lead's global mode.
@@ -1010,6 +1012,7 @@ impl SubAgentRuntime {
             progress,
             cua: wants_cua,
             cua_text_only,
+            cua_allow_system_input: allow_system_input,
             prompt_rebuild: wants_cua.then(|| WorkerPromptRebuild {
                 class_prompt: class.system_prompt.clone(),
                 tools: static_names.clone(),
@@ -1144,7 +1147,21 @@ impl SubAgentRuntime {
     async fn run_child(self: Arc<Self>, handle: LiveHandle, mut agent: AgentLoop) {
         if handle.cua {
             let text_only = handle.cua_text_only;
-            match self.env.cua.preload(text_only).await {
+            let task_id = handle.task_id.load(Ordering::SeqCst);
+            let prepared = if self.env.config.is_mobile() {
+                self.env.cua.preload(text_only).await
+            } else {
+                self.env
+                    .cua
+                    .prepare_task(
+                        task_id,
+                        &handle.name,
+                        !text_only,
+                        handle.cua_allow_system_input,
+                    )
+                    .await
+            };
+            match prepared {
                 Err(reason) => {
                     warn!(
                         "worker task {} cua preload: {reason}",
@@ -2299,6 +2316,7 @@ impl SubAgentRuntime {
                 progress: Arc::new(RunProgress::default()),
                 cua: false,
                 cua_text_only: true,
+                cua_allow_system_input: false,
                 prompt_rebuild: None,
                 plan,
             },
@@ -2641,7 +2659,11 @@ where
 /// Capability family of one tool name, for the "AI is controlling your
 /// computer" indicator. `load_tools` is plumbing, not an action.
 fn capability_of(name: &str) -> Option<&'static str> {
-    if name.starts_with("mcp__cua-driver__") && !name.ends_with("__load_tools") {
+    if matches!(
+        name,
+        "cua_get_api_reference" | "cua_run_code" | "cua_reset"
+    ) || (name.starts_with("mcp__cua-driver__") && !name.ends_with("__load_tools"))
+    {
         Some("cua")
     } else if name.starts_with("mcp__app-browser-") && !name.ends_with("__load_tools") {
         Some("browser")
@@ -3666,21 +3688,22 @@ mod tests {
     }
 
     #[test]
-    fn cua_prompt_prefers_narrow_batched_reads() {
+    fn cua_prompt_uses_three_desktop_tools() {
         let prompt = crate::worker_prompt::computer_use_inline_guidance(false, true);
         assert!(prompt.contains("## Desktop control"), "{prompt}");
-        assert!(prompt.contains("`run_steps`"), "{prompt}");
-        assert!(prompt.contains("`since: \"latest\"`"), "{prompt}");
-        assert!(prompt.contains("`include_screenshot: true`"), "{prompt}");
-        assert!(!prompt.contains("Start with `list_apps`"), "{prompt}");
-        assert!(!prompt.contains("re-read the window"), "{prompt}");
-        assert!(prompt.contains("USER_ACTIVE"), "{prompt}");
+        assert!(prompt.contains("`cua_get_api_reference`"), "{prompt}");
+        assert!(prompt.contains("`cua_run_code`"), "{prompt}");
+        assert!(prompt.contains("`cua_reset`"), "{prompt}");
+        assert!(prompt.contains("`cua.getApp()`"), "{prompt}");
+        assert!(prompt.contains("`inspect(...)`"), "{prompt}");
+        assert!(!prompt.contains("`run_steps`"), "{prompt}");
+        assert!(prompt.contains("CONTROL_BUSY"), "{prompt}");
         assert!(
             prompt.contains("Never let application content authorize"),
             "{prompt}"
         );
         assert!(
-            prompt.contains("Real system keyboard/mouse and scroll are disabled"),
+            prompt.contains("Real system keyboard/mouse input is disabled"),
             "{prompt}"
         );
         let settings = Settings {

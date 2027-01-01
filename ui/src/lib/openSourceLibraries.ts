@@ -59,8 +59,7 @@ export const OPEN_SOURCE_LIBRARIES: OpenSourceLibrary[] = [
   ["zip", "https://github.com/zip-rs/zip2", "MIT License"],
   ["OpenHowNet", "https://openhownet.thunlp.org", "MIT License"],
   ["Princeton WordNet 3.0", "https://wordnet.princeton.edu", "WordNet 3.0 License"],
-  ["Cua Driver", "https://github.com/trycua/cua", "MIT License"],
-  ["DeepSeek Harness", "https://github.com/deepseek-ai/deepseek-harness", "MIT License"],
+  ["DeepSeek Harness Computer Use", "https://github.com/deepseek-ai/deepseek-harness", "MIT License"],
   ["UI UX Pro Max", "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill", "MIT License"],
   ["Logo Design skill", "https://github.com/kaankiziltug/logo-design-skill", "MIT License"],
 ].map(([name, url, license]) => ({ name, url, license }));

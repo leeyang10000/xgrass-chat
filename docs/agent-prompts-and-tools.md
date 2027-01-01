@@ -314,12 +314,13 @@ Browser：对应全局设置开启 **且** class 的 `tools` 包含伪工具 `br
 - （无显示环境且设为有头时追加）This machine has no display server; the browser is forced headless.
 ```
 
-**Desktop control（`cua` 伪工具，MCP server `cua-driver`）**
+**Desktop control（`cua` 伪工具，三工具 `cua_get_api_reference` / `cua_run_code` / `cua_reset`）**
 
-预加载成功后由 `computer_use_disclosure()` 决定形态（`crates/xgrass-core/src/worker_prompt.rs`）。可信性由受控路径 `host://computer-use` 判断，不以名字或描述代替。关闭、未授权或驱动失败时不提供桌面技能，也不把回退当成绕过驱动拒绝的手段。无关任务不调用。保留用户接管、禁用输入、操作后确认等现有边界。
+任务预加载校验 `cua-runtime` 与三工具后由 `computer_use_disclosure()` 决定形态（`crates/xgrass-core/src/worker_prompt.rs`）。可信性由受控路径 `host://computer-use` 判断，不以名字或描述代替。关闭、未授权或运行时失败时不提供桌面技能，也不把回退当成绕过限制的手段。无关任务不调用。保留用户接管、禁用输入、操作后确认等现有边界。
 
-- **可调用时**：把宿主生成的 `computer-use` 技能插入当前 Worker 目录（不覆盖已有同名 class/用户技能），系统段只给短入口与必要安全限制；首次实际操作前按需 `skill` 加载。本地能力仍是 `get_window_state` / `element_token` / `run_steps` / 增量观察 / 截图与系统输入限制，不复制上游其他驱动 API。
+- **可调用时**：把宿主生成的 `computer-use` 技能插入当前 Worker 目录（不覆盖已有同名 class/用户技能），系统段只给短入口与必要安全限制；首次实际操作前按需 `skill` 加载，并先调用 `cua_get_api_reference`。程序在持久 TypeScript 环境中通过 `cua.getApp()` 操作应用，`inspect(...)` 返回图文结果；`cua_reset` 清空变量并释放输入但保留任务授权。
 - **工具缺失、禁用模型调用、同名遮蔽或可信技能不可用**：回退到同一份可信内联指导（`computer_use_inline_guidance`），不内联冲突技能、不覆盖用户技能、不自动 `promote`。
+- **Android** 继续使用既有 `mcp__cua-driver__*` 工具名、限时授权与 JNI 路径。
 - 平台注意与 `cua::platform_note()` 合并为同一来源。
 
 ### 3.7 Worker 的 LLM 工具装配
@@ -418,7 +419,7 @@ list_mcp_resources, list_mcp_resource_templates, read_mcp_resource, app
 | Tasks host MCP（运行中 `release:tasks` 注入） | 仅 `mcp__app-tasks-tasks__focus` | 参数 `{taskId?: integer}`（正整数、`additionalProperties:false`）。无 id 只前置 Tasks；指定 id 必须存在，否则返回参数错误或 `NOT_FOUND` 且不打开窗口。先走 worker 打开路径（`app-open {source:"worker"}`），成功后发布 `kind:"task"` 意图定位宿主共享 `TaskPreview`；只返回请求是否成功，不返回任务正文、清单、历史、token、URL 或“已渲染”承诺。bridge 缺失或 app 已停不注入工具；Tasks 本身只读、无任务 CRUD |
 | Schedules host MCP（运行中 `release:schedule` 注入） | 仅 `mcp__app-schedule-schedule__focus` | 参数 `{scheduleId?: string}`（非空字符串、`additionalProperties:false`）。无 id 只前置 Schedules；指定 id 必须存在，否则返回参数错误或 `NOT_FOUND` 且不打开窗口。先走 worker 打开路径（`app-open {source:"worker"}`），成功后发布 `kind:"schedule"` 意图定位对应 id；只返回请求是否成功，不返回任务标题、指令、RRULE、投递记录、token、URL 或“已渲染”承诺。写入仍用 `schedule_create/list/view/edit` |
 | Browser（`browser` 伪工具，内置 Browser 应用 host MCP） | `mcp__app-browser-browser__create/list/navigate/snapshot/click/type/close/screenshot` | 本机 Edge/Chrome CDP；除 create/list 外必须显式 `tabId`；仅本任务 Agent 标签，用户/其他任务标签不可见（`TAB_NOT_FOUND`）；Agent 标签默认由智能体控制，用户可获取控制，用户控制期间 navigate/click/type 返回 `USER_CONTROLLING`（snapshot/screenshot 仍可用）；最多 2 个活动任务占槽；无任意 JS/原始 CDP/cookie/storage/录制/任意本地文件接口；每次调用校验设置、class 伪工具、运行代次与按 origin 的 `always/ask` 授权 |
-| Desktop control（`cua` 伪工具） | `list_apps`, `list_windows`, `get_window_state`, `click`, `type` 等（cua-driver MCP） | 过滤掉 driver 内部管理/录制/浏览器类工具；受 `CuaConsentGate` 约束，且需 CUA 运行时 ready |
+| Desktop control（`cua` 伪工具） | `cua_get_api_reference`, `cua_run_code`, `cua_reset`（内置 `cua-mcp` 连接） | 每任务独立连接、工作目录与租约；仅预加载校验成功后暴露三工具；应用与真实键鼠审批走结构化 MCP 表单；Android 保留 `mcp__cua-driver__*` |
 
 #### 3.7.4 Worker 工具相关 Gates
 
@@ -508,7 +509,7 @@ Lead 的固定提示词在 `crates/xgrass-core/src/chat.rs` 的 `Apps:` 段落�
 
 ### 3.10 运行时提醒（不进常驻 system prompt）
 
-**能力增量 `capability-delta`。** 上游对应 `systemUpdates` / `assembleSystemAdmission`：按模型已收到的宿主能力段计算变化，普通重试不重复写入。Xgrass 只迁移这一语义，不复制整套持久化协议。续跑时若 logged system head 已含 Desktop control 段、`computer-use` 或 `mcp__cua-driver__` 则跳过。
+**能力增量 `capability-delta`。** 上游对应 `systemUpdates` / `assembleSystemAdmission`：按模型已收到的宿主能力段计算变化，普通重试不重复写入。Xgrass 只迁移这一语义，不复制整套持久化协议。桌面续跑时只有 logged system head 已含 `cua_get_api_reference` / `cua_run_code` 才视为已披露，旧聊天里的 `mcp__cua-driver__*` 或旧 Desktop control 段不算；Android 仍按 Phone control / `mcp__cua-driver__` 去重。
 
 **连续重复调用 `repeat-tool-reminder`。** 上游 `packages/guard/repeat-tool-reminder`，在 `AgentLoop` 工具结果路径按实例计数（`crates/xgrass-harness/src/repeat_tool.rs`）。仅模型直接发起的调用在产生结果后推进一次，包括拒绝与失败；嵌套调用、尚未执行的流重放和取消不重复计数。不同 Worker 隔离。新的真实用户指令（`source.kind == "user"`）重置；系统提醒不是新用户输入。
 

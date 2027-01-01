@@ -104,6 +104,31 @@ impl JniControlBackend {
             .map_err(|error| format!("JNI {method}: {error}"))
     }
 
+    fn notify_cancel(&self, host_epoch: &str, request_id: &str) -> Result<(), String> {
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|error| format!("attach JNI thread: {error}"))?;
+        let host = env
+            .new_string(host_epoch)
+            .map_err(|error| format!("JNI string: {error}"))?;
+        let request = env
+            .new_string(request_id)
+            .map_err(|error| format!("JNI string: {error}"))?;
+        let result = env.call_method(
+            self.callbacks.as_obj(),
+            "onControlCancel",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[JValue::Object(&host), JValue::Object(&request)],
+        );
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        result
+            .map(|_| ())
+            .map_err(|error| format!("JNI onControlCancel: {error}"))
+    }
+
     fn notify_release(
         &self,
         host_epoch: &str,
@@ -211,7 +236,31 @@ impl MobileControlBackend for JniControlBackend {
         request: MobileActionRequest,
         cancel: Option<CancellationToken>,
     ) -> Result<MobileActionResponse, MobileControlError> {
+        struct PendingGuard<'a> {
+            backend: &'a JniControlBackend,
+            request_id: String,
+            armed: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Ok(mut pending) = self.backend.pending.lock() {
+                    pending.remove(&self.request_id);
+                }
+                let host_epoch = self
+                    .backend
+                    .host_epoch
+                    .lock()
+                    .map(|value| value.clone())
+                    .unwrap_or_default();
+                let _ = self.backend.notify_cancel(&host_epoch, &self.request_id);
+            }
+        }
+
         let request_id = request.request_id.clone();
+        let host_epoch = request.host_epoch.clone();
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self
@@ -220,7 +269,16 @@ impl MobileControlBackend for JniControlBackend {
                 .map_err(|_| MobileControlError::new("CONTROL_BUSY", "pending lock poisoned"))?;
             pending.insert(request_id.clone(), tx);
         }
+        let mut guard = PendingGuard {
+            backend: self,
+            request_id: request_id.clone(),
+            armed: true,
+        };
         if let Err(error) = self.dispatch(&request) {
+            guard.armed = false;
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&request_id);
+            }
             self.complete(
                 &request_id,
                 Err(MobileControlError::new("CONTROL_BUSY", error)),
@@ -232,15 +290,21 @@ impl MobileControlBackend for JniControlBackend {
                 None => std::future::pending::<()>().await,
             }
         };
+        let _ = &host_epoch;
         tokio::select! {
-            result = rx => match result {
-                Ok(outcome) => outcome,
-                Err(_) => Err(MobileControlError::new("CANCELLED", "phone action channel closed")),
-            },
-            _ = cancelled => {
+            result = rx => {
+                guard.armed = false;
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&request_id);
                 }
+                match result {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(MobileControlError::new("CANCELLED", "phone action channel closed")),
+                }
+            }
+            _ = cancelled => {
+                // Leaving `guard` armed removes the pending entry and tells
+                // Kotlin to settle this requestId as cancelled exactly once.
                 Err(MobileControlError::new("CANCELLED", "task cancelled before the phone answered"))
             }
         }
@@ -248,6 +312,13 @@ impl MobileControlBackend for JniControlBackend {
 
     fn release_task(&self, host_epoch: &str, grant_epoch: u64, task_id: i64) {
         let _ = self.notify_release(host_epoch, grant_epoch, task_id);
+    }
+
+    fn cancel_request(&self, host_epoch: &str, request_id: &str) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(request_id);
+        }
+        let _ = self.notify_cancel(host_epoch, request_id);
     }
 
     fn revoke(&self) {
@@ -420,6 +491,26 @@ pub extern "system" fn Java_com_xgrass_chat_node_NativeHostBridge_nativeUpdateLa
             .map(|value| value.into_raw())
             .unwrap_or(std::ptr::null_mut()),
         Err(error) => return_json(&mut env, json!(BridgeError::from(error))),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_xgrass_chat_node_NativeHostBridge_nativeCancelControlRequest(
+    mut env: JNIEnv,
+    _class: JClass,
+    host_epoch: JString,
+    request_id: JString,
+) {
+    let epoch: String = match env.get_string(&host_epoch) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+    let request: String = match env.get_string(&request_id) {
+        Ok(value) => value.into(),
+        Err(_) => return,
+    };
+    if let Some(backend) = current_backend() {
+        backend.cancel_request(&epoch, &request);
     }
 }
 

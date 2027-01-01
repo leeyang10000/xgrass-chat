@@ -16,5 +16,6 @@ object AccessibilityPlatform : ControlPlatform {
         service()?.launchPackage(packageName) ?: LaunchOutcome.FAILED
     override fun launchableApps(): List<AppEntry> = service()?.launchableApps().orEmpty()
     override fun apiLevel(): Int = service()?.apiLevel() ?: android.os.Build.VERSION.SDK_INT
-    override fun takeWindowScreenshot(windowId: Int): ByteArray? = service()?.takeWindowScreenshot(windowId)
+    override fun takeWindowFrame(windowId: Int, isCancelled: () -> Boolean): WindowFrame? =
+        service()?.takeWindowFrame(windowId, isCancelled)
 }

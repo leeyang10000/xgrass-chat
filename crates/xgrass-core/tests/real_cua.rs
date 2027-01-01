@@ -1,66 +1,129 @@
-//! Real Cua Driver smoke test. Ignored by default.
+//! Real DeepSeek CUA runtime smoke test. Ignored by default.
 //!
 //! ```text
-//! XGRASS_CUA_DRIVER=<...>/cua-driver cargo test -p xgrass-core \
-//!   --test real_cua -- --ignored --nocapture
+//! XGRASS_CUA_RUNTIME=<...>/cua-runtime XGRASS_CUA_NODE=<...>/node \
+//!   cargo test -p xgrass-core --test real_cua -- --ignored --nocapture
 //! ```
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use serde_json::json;
-use xgrass_harness::mcp::{McpManager, McpServerConfig, McpTransport};
+use serde_json::{json, Value};
+use xgrass_harness::cua_mcp::{
+    validate_cua_tools, CuaClient, CuaConsentHandler, CuaConsentOutcome,
+};
+
+fn runtime_dir() -> Option<PathBuf> {
+    let from_env = std::env::var_os("XGRASS_CUA_RUNTIME").map(PathBuf::from);
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("cua-runtime");
+    let candidates = from_env.into_iter().chain([workspace]);
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("manifest.json").is_file() && dir.join("launch.mjs").is_file())
+}
 
 #[tokio::test]
-#[ignore = "needs the pinned cua-driver binary and a desktop session"]
-async fn real_cua_driver_lists_and_reads_apps() {
-    let Some(binary) = std::env::var("XGRASS_CUA_DRIVER")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    else {
-        eprintln!("XGRASS_CUA_DRIVER is not set; skipping");
+#[ignore = "needs the prepared cua-runtime and a host Node binary"]
+async fn real_cua_runtime_exposes_three_tools_and_resets() {
+    let Some(runtime) = runtime_dir() else {
+        eprintln!("cua-runtime is not prepared; skipping");
         return;
     };
-    let mut envs = BTreeMap::new();
-    envs.insert(
-        "CUA_DRIVER_PERMISSION_MODE".to_string(),
-        "standard".to_string(),
+    let node = std::env::var("XGRASS_CUA_NODE").unwrap_or_else(|_| "node".to_string());
+    let root = std::env::temp_dir().join(format!(
+        "xgrass-real-cua-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let home = root.join("home");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let deny: CuaConsentHandler =
+        Arc::new(|_| Box::pin(async { CuaConsentOutcome::Cancel }));
+    let client = CuaClient::connect(
+        &node,
+        &runtime.join("launch.mjs"),
+        &home,
+        &workspace,
+        true,
+        false,
+        "zh",
+        deny,
+    )
+    .await
+    .expect("connect CUA runtime");
+    let tools = validate_cua_tools(&client.list_tools().await.expect("tools/list")).expect("three tools");
+    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["cua_get_api_reference", "cua_reset", "cua_run_code"]
     );
-    let config = McpServerConfig {
-        name: "cua-driver".into(),
-        transport: McpTransport::Stdio {
-            command: binary,
-            args: vec!["mcp".into(), "--direct".into()],
-            env: envs,
-            remove_env: Default::default(),
-            cwd: None,
-        },
-    };
-    let manager = McpManager::new(vec![config], std::sync::Arc::new(|_| {}))
-        .with_timeout(std::time::Duration::from_secs(60));
-    let names = manager.load_tools("cua-driver").await.expect("tools/list");
-    for wanted in [
-        "list_apps",
-        "list_windows",
-        "get_window_state",
-        "get_desktop_state",
-    ] {
-        assert!(
-            names.iter().any(|name| name.ends_with(wanted)),
-            "missing {wanted}: {names:?}"
-        );
-    }
-    // The manager is ready even if permissions are not granted; an error here
-    // must be a structured tool failure, not a protocol failure.
-    match manager
-        .call_tool("cua-driver", "list_apps", json!({}))
+    let reference = client.api_reference().await.expect("api reference");
+    assert!(reference.contains("cua.getApp"), "{}", &reference[..reference.len().min(200)]);
+    let _set = client
+        .call_tool(
+            "cua_run_code",
+            json!({
+                "description": "store a variable without calling cua.getApp",
+                "code": "globalThis.__realCua = 41; inspect('set')"
+            }),
+        )
         .await
-    {
-        Ok(text) => eprintln!("list_apps ok: {}", &text[..text.len().min(200)]),
-        Err(error) => eprintln!("list_apps failed (permissions?): {error}"),
-    }
-    let _ = manager
-        .call_tool("cua-driver", "end_session", json!({}))
-        .await;
-    manager.shutdown().await;
+        .expect("first program");
+    let read = client
+        .call_tool(
+            "cua_run_code",
+            json!({
+                "description": "read persisted variable",
+                "code": "inspect(globalThis.__realCua + 1)"
+            }),
+        )
+        .await
+        .expect("second program");
+    let text = read
+        .iter()
+        .filter_map(|block| match block {
+            xgrass_harness::llm::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("42"), "{text}");
+    client.reset().await.expect("reset");
+    let after = client
+        .call_tool(
+            "cua_run_code",
+            json!({
+                "description": "verify reset",
+                "code": "inspect(typeof globalThis.__realCua)"
+            }),
+        )
+        .await
+        .expect("after reset");
+    let after_text = after
+        .iter()
+        .filter_map(|block| match block {
+            xgrass_harness::llm::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(after_text.contains("undefined"), "{after_text}");
+    client.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Keep the server config type in the dependency graph for MCP regression
+    // tests without referencing the retired driver server name.
+    let _ = BTreeMap::<String, String>::new();
+    let _ = Value::Null;
 }

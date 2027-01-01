@@ -107,5 +107,133 @@ class ControlSessionTest {
         assertEquals("com.example.a", json.getAsJsonArray("packages")[0].asString)
         assertTrue(json.get("allowScreenshot").asBoolean)
         assertTrue(json.get("accessibilityBound").asBoolean)
+        assertEquals("main", json.get("route").asString)
+        assertEquals(0L, json.get("surfaceEpoch").asLong)
+        assertFalse(json.get("allowLocalOcr").asBoolean)
+    }
+
+    @Test
+    fun backgroundGrantProjectsRouteSurfaceEpochAndOcrPermission() {
+        val session = ControlSession(clock = { 0L })
+        session.setHostEpoch("h")
+        session.refreshAccessibility(true)
+        val bad = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            route = "mirror", allowLocalOcr = false,
+        )
+        assertEquals("INVALID_ROUTE", (bad as GrantResult.Rejected).code)
+        val blocked = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, allowLocalOcr = true,
+        )
+        assertEquals("ROUTE_UNAVAILABLE", (blocked as GrantResult.Rejected).code)
+        val first = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, allowLocalOcr = true,
+            backgroundReady = true,
+        )
+        assertTrue(first is GrantResult.Granted)
+        val p1 = session.state.value
+        assertEquals(ControlProjection.ROUTE_BACKGROUND, p1.route)
+        assertEquals(1L, p1.surfaceEpoch)
+        assertTrue(p1.allowLocalOcr)
+        assertFalse(p1.allowScreenshot)
+        val json = p1.toJson()
+        assertEquals("background", json.get("route").asString)
+        assertEquals(1L, json.get("surfaceEpoch").asLong)
+        assertTrue(json.get("allowLocalOcr").asBoolean)
+        // A new background authorization is a new surface epoch.
+        session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, allowLocalOcr = false,
+            backgroundReady = true,
+        )
+        assertEquals(2L, session.state.value.surfaceEpoch)
+        assertFalse(session.state.value.allowLocalOcr)
+        val unsupported = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, backgroundReady = true, backgroundSupported = false,
+        )
+        assertEquals("API_UNSUPPORTED", (unsupported as GrantResult.Rejected).code)
+    }
+
+    @Test
+    fun pauseRetainsOwnerAndResumeOnlyOriginalTaskWithoutExtendingDeadline() {
+        var now = 1_000L
+        val session = ControlSession(clock = { now })
+        session.setHostEpoch("h")
+        session.refreshAccessibility(true)
+        session.grant(listOf("com.example.a"), 10_000, false, true, true)
+        session.bindOwnerTask(42)
+        var invalidations = 0
+        var pauses = 0
+        session.setInvalidationListener { _, _ -> invalidations++ }
+        session.setPauseListener { _, _ -> pauses++ }
+        val epochBefore = session.actionEpoch()
+        session.pause("sensitive")
+        assertEquals(ControlProjection.STATE_PAUSED, session.state.value.state)
+        assertEquals(0, invalidations)
+        assertEquals(1, pauses)
+        assertTrue(session.actionEpoch() > epochBefore)
+        assertEquals(42L, session.ownerTaskId())
+
+        assertEquals("CONTROL_NOT_GRANTED", (session.resume(43) as GrantResult.Rejected).code)
+        assertTrue(session.resume(42) is GrantResult.Granted)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        // Resume does not extend the original monotonic deadline.
+        now = 10_999L
+        assertTrue(session.tick().isActive)
+        now = 11_000L
+        assertEquals(ControlProjection.STATE_EXPIRED, session.tick().state)
+        assertEquals(1, invalidations)
+    }
+
+    @Test
+    fun taskProgressTracksPhasesStepsAndClearsOnReleaseWithoutEndingGrant() {
+        var now = 2_000L
+        val session = ControlSession(clock = { now })
+        session.refreshAccessibility(true)
+        assertTrue(session.grant(listOf("com.example.a"), 60_000, false, true, true) is GrantResult.Granted)
+        // Starting a grant alone never shows task overlay/progress.
+        assertEquals(null, session.taskProgress.value)
+        session.updateTaskProgress("com.example.a", "App A", ControlTaskProgress.PHASE_READING)
+        assertEquals("App A", session.taskProgress.value?.appLabel)
+        assertEquals(0, session.taskProgress.value?.steps)
+        session.recordTaskStep("com.example.a", "App A")
+        assertEquals(1, session.taskProgress.value?.steps)
+        assertEquals(ControlTaskProgress.PHASE_READING, session.taskProgress.value?.phase)
+        session.bindOwnerTask(42)
+        session.pause("manual_pause")
+        assertEquals(ControlTaskProgress.PHASE_PAUSED, session.taskProgress.value?.phase)
+        assertEquals(1, session.taskProgress.value?.steps)
+        assertTrue(session.resume(42) is GrantResult.Granted)
+        assertEquals(ControlTaskProgress.PHASE_READING, session.taskProgress.value?.phase)
+        // Normal task completion clears overlay/progress but keeps the timed grant.
+        session.releaseTask(42, session.state.value.grantEpoch)
+        assertEquals(null, session.taskProgress.value)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        // Revocation clears any progress.
+        session.updateTaskProgress("com.example.a", "App A", ControlTaskProgress.PHASE_ACTING)
+        session.revoke("manual_stop")
+        assertEquals(null, session.taskProgress.value)
+    }
+
+    @Test
+    fun pauseCrossingDeadlineCannotResume() {
+        var now = 1_000L
+        val session = ControlSession(clock = { now })
+        session.refreshAccessibility(true)
+        session.grant(listOf("com.example.a"), 5_000, false, true, true)
+        session.bindOwnerTask(7)
+        session.pause("sensitive")
+        now = 6_000L
+        val expired = session.tick()
+        assertEquals(ControlProjection.STATE_EXPIRED, expired.state)
+        assertEquals("expired", expired.reason)
+        val resumed = session.resume(7)
+        assertEquals("CONTROL_EXPIRED", (resumed as GrantResult.Rejected).code)
+        // Reauthorization bumps epoch; old task owner is gone.
+        assertTrue(session.grant(listOf("com.example.a"), 5_000, false, true, true) is GrantResult.Granted)
+        assertEquals(null, session.ownerTaskId())
     }
 }

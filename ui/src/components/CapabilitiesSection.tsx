@@ -43,7 +43,14 @@ export function CapabilitiesSection({
   const [cuaAutoApprove, setCuaAutoApprove] = useState<"always" | "ask">(
     settings.cuaAutoApprove === "always" ? "always" : "ask",
   );
+  const [cuaShowPreview, setCuaShowPreview] = useState(
+    settings.cuaShowPreview ?? true,
+  );
+  const [cuaShowAnimations, setCuaShowAnimations] = useState(
+    settings.cuaShowAnimations ?? true,
+  );
   const [cuaStatus, setCuaStatus] = useState(settings.cuaStatus);
+  const cuaUnavailable = cuaStatus?.state === "unavailable";
   const [allowedApps, setAllowedApps] = useState(settings.cuaAllowedApps ?? []);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(settings.browserStatus);
@@ -71,6 +78,8 @@ export function CapabilitiesSection({
     setCuaEnabled(next.cuaEnabled ?? false);
     setCuaSystemInput(next.cuaAllowSystemInput ?? false);
     setCuaAutoApprove(next.cuaAutoApprove === "always" ? "always" : "ask");
+    setCuaShowPreview(next.cuaShowPreview ?? true);
+    setCuaShowAnimations(next.cuaShowAnimations ?? true);
     setCuaStatus(next.cuaStatus);
     setAllowedApps(next.cuaAllowedApps ?? []);
   };
@@ -89,6 +98,8 @@ export function CapabilitiesSection({
     settings.cuaEnabled,
     settings.cuaAllowSystemInput,
     settings.cuaAutoApprove,
+    settings.cuaShowPreview,
+    settings.cuaShowAnimations,
     settings.browserStatus,
     settings.cuaStatus,
     settings.cuaAllowedApps,
@@ -476,8 +487,8 @@ export function CapabilitiesSection({
               </p>
             </div>
             <SettingsSwitch
-              checked={cuaEnabled}
-              disabled={busy}
+              checked={cuaEnabled && !cuaUnavailable}
+              disabled={busy || cuaUnavailable}
               label={t("settings.capabilities.cua.title")}
               onChange={(next) => {
                 setCuaEnabled(next);
@@ -486,7 +497,7 @@ export function CapabilitiesSection({
             />
           </div>
 
-          {cuaEnabled ? (
+          {cuaEnabled && !cuaUnavailable ? (
             <>
               <div className="settings-row">
                 <div className="settings-row-text">
@@ -533,6 +544,44 @@ export function CapabilitiesSection({
                   onChange={(next) => {
                     setCuaSystemInput(next);
                     void persist({ cuaAllowSystemInput: next });
+                  }}
+                />
+              </div>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.showPreview")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.cua.showPreviewHint")}
+                  </p>
+                </div>
+                <SettingsSwitch
+                  checked={cuaShowPreview}
+                  disabled={busy}
+                  label={t("settings.capabilities.cua.showPreview")}
+                  onChange={(next) => {
+                    setCuaShowPreview(next);
+                    void persist({ cuaShowPreview: next });
+                  }}
+                />
+              </div>
+              <div className="settings-row">
+                <div className="settings-row-text">
+                  <h3 className="settings-row-title">
+                    {t("settings.capabilities.cua.showAnimations")}
+                  </h3>
+                  <p className="settings-hint">
+                    {t("settings.capabilities.cua.showAnimationsHint")}
+                  </p>
+                </div>
+                <SettingsSwitch
+                  checked={cuaShowAnimations}
+                  disabled={busy}
+                  label={t("settings.capabilities.cua.showAnimations")}
+                  onChange={(next) => {
+                    setCuaShowAnimations(next);
+                    void persist({ cuaShowAnimations: next });
                   }}
                 />
               </div>
@@ -588,6 +637,14 @@ export function CapabilitiesSection({
                       type="button"
                       className="settings-cancel"
                       onClick={() => {
+                        if (
+                          cuaAutoApprove === "always" &&
+                          !window.confirm(
+                            t("settings.capabilities.cua.revokeAutoConfirm"),
+                          )
+                        ) {
+                          return;
+                        }
                         void transport
                           .revokeCua()
                           .then(async (next) => {

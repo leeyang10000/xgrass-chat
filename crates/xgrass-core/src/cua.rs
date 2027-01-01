@@ -1,26 +1,27 @@
-//! Desktop control (Computer Use) through the upstream `cua-driver` sidecar.
-//!
-//! The driver is a Rust binary (MIT) that speaks MCP over stdio. E1 keeps it
-//! outside our address space: one process-wide MCP client, a desktop lease that
-//! admits one task at a time, and a consent gate that asks the user before a
-//! task touches a new application. The lead never sees any of these tools.
+//! Desktop control (Computer Use) through the pinned DeepSeek Harness
+//! `cua-mcp` runtime. One stateful MCP connection and workspace per task, a
+//! desktop lease that admits one task at a time, and structured consent
+//! through MCP form elicitation. The lead never sees any of these tools.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 use tracing::{info, warn};
-use xgrass_harness::mcp::{
-    McpDynamicOptions, McpEventSink, McpManager, McpServerConfig, McpToolFilter, McpTransport,
+use xgrass_harness::cua_mcp::{
+    CuaClient, CuaConsentHandler, CuaConsentOutcome, CuaConsentRequest, CUA_TOOL_NAMES,
+    CUA_TOOL_REFERENCE, CUA_TOOL_RESET, CUA_TOOL_RUN_CODE,
 };
-use xgrass_harness::tool::{ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
+use xgrass_harness::llm::{codes, ContentBlock, ToolSchema};
+use xgrass_harness::tool::{DynamicTools, Tool, ToolCallRequest, ToolContext, ToolGate, ToolOutcome};
 
 use crate::chat::{ApprovalDecision, ApprovalRegistry};
 use crate::db::Db;
@@ -31,95 +32,90 @@ use crate::mobile_control::{
 };
 use crate::settings::Settings;
 
-/// Pinned Cua Driver release.
-///
-/// Upgrade procedure:
-/// 1. Read the release notes and re-check `cua-driver mcp --help` plus the tool
-///    catalog (`tools/list`).
-/// 2. Recompute the platform asset hashes in [`CUA_ASSETS`].
-/// 3. Bump this constant and [`CUA_MARKER`]; the marker triggers a reinstall.
-/// 4. Re-check the deny list in [`cua_tool_filter`] for renamed management or
-///    history tools.
-/// 5. Run `cargo test -p xgrass-core cua` and the three-platform manual cases.
-pub const CUA_DRIVER_VERSION: &str = "0.73.7";
-
-const CUA_MARKER: &str = ".cua-driver-ready";
-const CUA_DIR: &str = "cua-driver";
 #[cfg(not(test))]
 const LEASE_WAIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const LEASE_WAIT: Duration = Duration::from_millis(200);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(60);
-/// Set when the Windows sidecar binary could not be stamped to the host
-/// integrity level. Desktop control then stays at Medium and UIPI blocks
-/// foreground/restore actions against a High host.
-#[cfg(windows)]
-static CUA_INTEGRITY_STAMP_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// One pinned release asset: (asset name, sha256).
-struct CuaAsset {
-    name: &'static str,
-    sha256: &'static str,
+fn runtime_manifest_ok(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file() && dir.join("launch.mjs").is_file()
 }
 
-fn cua_asset() -> Option<CuaAsset> {
-    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => CuaAsset {
-            name: "cua-driver-rs-0.73.7-windows-x86_64-binary.zip",
-            sha256: "6c631eabe1504c613d16567a2df245c441a7f37f11ca7818416e5085f9b2d8c3",
-        },
-        ("windows", "aarch64") => CuaAsset {
-            name: "cua-driver-rs-0.73.7-windows-arm64-binary.zip",
-            sha256: "61699be20963de8b535d60717da7c5205e416656da2d4e112dd13ccf46590190",
-        },
-        ("macos", "x86_64") | ("macos", "aarch64") => CuaAsset {
-            name: "cua-driver-rs-0.73.7-darwin-universal-binary.tar.gz",
-            sha256: "5a20e20d1decb87a411edbc9bacc5da3496761abd09033a50fba56fe5876c9b9",
-        },
-        ("linux", "x86_64") => CuaAsset {
-            name: "cua-driver-rs-0.73.7-linux-x86_64-binary.tar.gz",
-            sha256: "dd1fe766084961b7b13117b87321d7fc501ace870eb2d50330ef94921ba1081e",
-        },
-        ("linux", "aarch64") => CuaAsset {
-            name: "cua-driver-rs-0.73.7-linux-arm64-binary.tar.gz",
-            sha256: "78fb9aa5808d9957a5d2fa1f6d65bd490ca1a724806760a71d38c51afd26d680",
-        },
-        _ => return None,
-    };
-    Some(asset)
-}
-
-fn binary_name() -> &'static str {
-    if cfg!(windows) {
-        "cua-driver.exe"
-    } else {
-        "cua-driver"
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CuaLayout {
-    pub root: PathBuf,
-    pub install_dir: PathBuf,
-}
-
-impl CuaLayout {
-    pub fn for_data_dir(data_dir: &Path) -> Self {
-        let root = data_dir.join("runtime").join(CUA_DIR);
-        Self {
-            install_dir: root.join(CUA_DRIVER_VERSION),
-            root,
+/// Resolve the packaged offline CUA runtime. Packaged builds use the trusted
+/// resource directory passed by Tauri; development falls back to the workspace
+/// `cua-runtime/` generated by `scripts/prepare-cua.mjs`.
+pub(crate) fn resolve_cua_runtime(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("XGRASS_CUA_RUNTIME") {
+        let path = PathBuf::from(value);
+        if runtime_manifest_ok(&path) {
+            return Some(path);
         }
     }
-
-    fn marker(&self) -> PathBuf {
-        self.install_dir.join(CUA_MARKER)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("cua-runtime"),
+                dir.join("resources").join("cua-runtime"),
+            ] {
+                if runtime_manifest_ok(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
     }
-
-    fn binary(&self) -> PathBuf {
-        self.install_dir.join(binary_name())
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("cua-runtime");
+    if runtime_manifest_ok(&workspace) {
+        return Some(workspace);
     }
+    let cached = data_dir.join("runtime").join("cua-runtime");
+    runtime_manifest_ok(&cached).then_some(cached)
+}
+
+fn resolve_node_binary(data_dir: &Path) -> Option<PathBuf> {
+    for name in ["XGRASS_CUA_NODE", "XGRASS_NODE_BIN"] {
+        if let Some(value) = std::env::var_os(name) {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let node_dir = data_dir.join("runtime").join("node");
+    let names: &[&str] = if cfg!(windows) {
+        &["node.exe"]
+    } else {
+        &["node", "bin/node"]
+    };
+    for name in names {
+        let candidate = node_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let executable = if cfg!(windows) { "node.exe" } else { "node" };
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(executable);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn runtime_version(runtime_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(runtime_dir.join("manifest.json")).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value
+        .get("upstream")
+        .and_then(|upstream| upstream.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// Public readiness. `limited` means the driver works but some actions will be
@@ -153,25 +149,61 @@ impl CuaStatus {
 #[derive(Clone, Debug)]
 enum InstallState {
     Idle,
-    Installing,
     Ready,
     Failed(String),
 }
 
 /// Process-wide desktop state. One lease, one MCP client, one approval cache.
 pub struct CuaRuntime {
-    layout: CuaLayout,
+    data_dir: PathBuf,
     state: Mutex<InstallState>,
     installing: std::sync::atomic::AtomicBool,
-    telemetry_off: std::sync::atomic::AtomicBool,
-    manager: tokio::sync::Mutex<Option<(bool, Arc<McpManager>)>>,
-    /// Lock-free shadow of `manager` so the sync `DynamicTools::tools` path can
-    /// see tools after the async preload.
-    cached: std::sync::RwLock<Option<(bool, Arc<McpManager>)>>,
+    /// Per-task stateful `cua-mcp` connections. Each task owns one connection
+    /// and one isolated workspace; reset and cleanup never queue behind programs.
+    sessions: tokio::sync::Mutex<HashMap<i64, Arc<CuaTaskSlot>>>,
+    task_meta: Mutex<HashMap<i64, CuaTaskMeta>>,
+    validated_tools: std::sync::RwLock<Option<Vec<ToolSchema>>>,
+    api_reference_cache: tokio::sync::Mutex<HashMap<bool, String>>,
     pub(crate) shared: Arc<CuaShared>,
     /// Android accessibility backend injected by `xgrass-android`; when set
     /// no desktop driver is installed or launched.
     pub(crate) mobile: Option<Arc<dyn MobileControlBackend>>,
+}
+
+#[derive(Clone)]
+struct CuaTaskMeta {
+    task_name: String,
+    allow_system_input: bool,
+}
+
+struct CuaTaskSlot {
+    task_id: i64,
+    task_name: String,
+    allow_system_input: bool,
+    home: PathBuf,
+    workspace: PathBuf,
+    client: tokio::sync::Mutex<Option<Arc<CuaClient>>>,
+    preview_cancel: tokio_util::sync::CancellationToken,
+    /// Incremented at the start of each `cua_run_code` so a pending 10s
+    /// turn-end preview close is cancelled when a new program starts.
+    turn_epoch: AtomicU64,
+}
+
+impl CuaTaskSlot {
+    async fn client(&self) -> Option<Arc<CuaClient>> {
+        self.client.lock().await.clone()
+    }
+}
+
+struct TurnEndPreviewClose {
+    slot: Arc<CuaTaskSlot>,
+    turn: u64,
+}
+
+impl Drop for TurnEndPreviewClose {
+    fn drop(&mut self) {
+        CuaRuntime::schedule_turn_end_preview_close(self.slot.clone(), self.turn);
+    }
 }
 
 #[derive(Clone)]
@@ -192,6 +224,14 @@ pub struct CuaShared {
     apps: Mutex<HashMap<String, String>>,
     /// Global `cuaAutoApprove == always`: allow without prompting.
     auto_approve: AtomicBool,
+    /// Host preference for native window border/pointer animations.
+    show_animations: AtomicBool,
+    /// Host preference for live window previews.
+    show_preview: AtomicBool,
+    /// Locale key for animator hint copy.
+    locale: Mutex<String>,
+    /// Live runtime preference files for active task connections: path -> task_id.
+    pref_files: Mutex<HashMap<PathBuf, i64>>,
     /// Persistent stable application identities chosen with "Always allow".
     always_allow: Mutex<BTreeSet<String>>,
     /// Where "Always allow" updates are saved. Absent in unit probes.
@@ -218,6 +258,10 @@ impl CuaShared {
             pending: Mutex::new(HashMap::new()),
             apps: Mutex::new(HashMap::new()),
             auto_approve: AtomicBool::new(false),
+            show_animations: AtomicBool::new(false),
+            show_preview: AtomicBool::new(false),
+            locale: Mutex::new("zh".into()),
+            pref_files: Mutex::new(HashMap::new()),
             always_allow: Mutex::new(BTreeSet::new()),
             store: Mutex::new(None),
             lease: Mutex::new(None),
@@ -253,6 +297,24 @@ impl CuaShared {
             settings.cua_auto_approve_name() == "always",
             Ordering::SeqCst,
         );
+        self.show_animations
+            .store(settings.cua_show_animations(), Ordering::SeqCst);
+        let show_preview = settings.cua_show_preview();
+        let was_preview = self.show_preview.swap(show_preview, Ordering::SeqCst);
+        if was_preview && !show_preview {
+            crate::cua_preview_bridge::send_preview_event(
+                crate::cua_preview_bridge::preview_clear_event(None, "disabled"),
+            );
+        }
+        let locale = settings
+            .locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("zh")
+            .to_string();
+        *self.locale.lock().expect("cua locale lock") = locale.clone();
+        self.write_preferences();
         let mut allow = self.always_allow.lock().expect("cua allow lock");
         *allow = settings
             .cua_always_allow_apps
@@ -265,6 +327,65 @@ impl CuaShared {
 
     fn auto_approve(&self) -> bool {
         self.auto_approve.load(Ordering::SeqCst)
+    }
+
+    fn show_animations(&self) -> bool {
+        self.show_animations.load(Ordering::SeqCst)
+    }
+
+    fn show_preview(&self) -> bool {
+        self.show_preview.load(Ordering::SeqCst)
+    }
+
+    fn locale(&self) -> String {
+        self.locale.lock().expect("cua locale lock").clone()
+    }
+
+    fn preference_payload(&self, task_id: i64) -> String {
+        let paused = self
+            .pending
+            .lock()
+            .expect("cua pending lock")
+            .contains_key(&task_id);
+        serde_json::json!({
+            "reducedMotion": !self.show_animations(),
+            "locale": self.locale(),
+            "paused": paused,
+        })
+        .to_string()
+    }
+
+    fn write_preferences(&self) {
+        let files = self
+            .pref_files
+            .lock()
+            .expect("cua prefs files lock")
+            .clone();
+        for (path, task_id) in files {
+            let payload = self.preference_payload(task_id);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let temporary = path.with_extension("json.tmp");
+            if std::fs::write(&temporary, payload.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&temporary, &path);
+            }
+        }
+    }
+
+    fn register_prefs_file(&self, path: PathBuf, task_id: i64) {
+        self.pref_files
+            .lock()
+            .expect("cua prefs files lock")
+            .insert(path, task_id);
+        self.write_preferences();
+    }
+
+    fn unregister_prefs_file(&self, path: &Path) {
+        self.pref_files
+            .lock()
+            .expect("cua prefs files lock")
+            .remove(path);
     }
 
     fn is_always_allowed(&self, stable_identity: &str) -> bool {
@@ -394,13 +515,44 @@ impl CuaShared {
         self.allowed.lock().expect("cua consent lock").clear();
     }
 
+    /// Deny every pending CUA consent wait and dismiss its card. Used when the
+    /// main switch is turned off, grants are revoked, or a session is torn down.
+    pub fn fail_all_pending(&self) {
+        let pending: Vec<String> = {
+            let mut guard = self.pending.lock().expect("cua pending lock");
+            let drained = guard.drain().map(|(_, request_id)| request_id).collect();
+            drop(guard);
+            drained
+        };
+        self.write_preferences();
+        for request_id in pending {
+            if let Some(sender) = self
+                .approvals
+                .lock()
+                .expect("approvals lock")
+                .remove(&request_id)
+            {
+                let _ = sender.send(ApprovalDecision::Deny);
+            }
+            let _ = self.events.send(ChatEvent::ApprovalDismiss { request_id });
+        }
+    }
+
     fn clear_pending(&self, task_id: i64, request_id: &str) {
-        let mut pending = self.pending.lock().expect("cua pending lock");
-        if pending
-            .get(&task_id)
-            .is_some_and(|current| current == request_id)
-        {
-            pending.remove(&task_id);
+        let changed = {
+            let mut pending = self.pending.lock().expect("cua pending lock");
+            if pending
+                .get(&task_id)
+                .is_some_and(|current| current == request_id)
+            {
+                pending.remove(&task_id);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.write_preferences();
         }
     }
 
@@ -415,6 +567,7 @@ impl CuaShared {
         let Some(request_id) = request_id else {
             return;
         };
+        self.write_preferences();
         if let Some(sender) = self
             .approvals
             .lock()
@@ -555,6 +708,18 @@ impl CuaShared {
         identity: &str,
         system_input: bool,
     ) -> ApprovalDecision {
+        self.ask_user_custom(task_id, task_name, identity, system_input, true)
+            .await
+    }
+
+    async fn ask_user_custom(
+        &self,
+        task_id: i64,
+        task_name: &str,
+        identity: &str,
+        system_input: bool,
+        rememberable: bool,
+    ) -> ApprovalDecision {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.approvals
@@ -565,24 +730,32 @@ impl CuaShared {
             .lock()
             .expect("cua pending lock")
             .insert(task_id, request_id.clone());
+        self.write_preferences();
         let justification = if system_input {
             format!(
-                "任务「{task_name}」请求用真实键盘/鼠标操作 {identity}。这会直接影响你当前的桌面。"
+                "任务「{task_name}」需要在当前桌面移动指针或输入文字，可能切换焦点并影响你正在使用的桌面。"
             )
         } else {
-            format!("任务「{task_name}」请求操作应用 {identity}。")
+            format!(
+                "任务「{task_name}」请求访问应用「{identity}」。可读取和修改该应用窗口，不会同时授予真实键鼠权限。"
+            )
         };
         let _ = self.events.send(ChatEvent::ApprovalAsk {
             request_id: request_id.clone(),
-            tool_name: "电脑操作".into(),
+            tool_name: if system_input {
+                "需要真实键鼠".into()
+            } else {
+                "桌面审批".into()
+            },
             permissions: if system_input {
                 "desktop + system input".into()
             } else {
-                "desktop".into()
+                "desktop application".into()
             },
             justification,
             command: None,
-            rememberable: true,
+            rememberable: rememberable && !system_input,
+            task_id: Some(task_id),
         });
         let result = tokio::time::timeout(CONSENT_TIMEOUT, rx).await;
         self.clear_pending(task_id, &request_id);
@@ -594,6 +767,102 @@ impl CuaShared {
                     .expect("approvals lock")
                     .remove(&request_id);
                 ApprovalDecision::Deny
+            }
+        }
+    }
+
+    fn desktop_app_key(app_id: &str) -> String {
+        format!(
+            "cua-mcp:{}:{}",
+            if cfg!(windows) {
+                "windows"
+            } else if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "linux"
+            },
+            app_id
+        )
+    }
+
+    async fn decide_consent(
+        &self,
+        task_id: i64,
+        task_name: &str,
+        allow_system_input: bool,
+        request: CuaConsentRequest,
+    ) -> CuaConsentOutcome {
+        let meta = &request.metadata;
+        match meta.kind.as_str() {
+            "application" => {
+                let Some(app_id) = meta
+                    .app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    warn!(
+                        task_id,
+                        message = %request.message,
+                        "cua: application consent lacked a structured application id"
+                    );
+                    return CuaConsentOutcome::Cancel;
+                };
+                let key = Self::desktop_app_key(app_id);
+                let display = meta
+                    .display_name
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or(app_id);
+                if self.auto_approve() || self.is_always_allowed(&key) {
+                    return CuaConsentOutcome::AllowOnce;
+                }
+                match self.is_allowed(task_id, &key) {
+                    Some(true) => return CuaConsentOutcome::AllowOnce,
+                    Some(false) => return CuaConsentOutcome::Deny,
+                    None => {}
+                }
+                let decision = self
+                    .ask_user_custom(task_id, task_name, display, false, meta.rememberable)
+                    .await;
+                match decision {
+                    ApprovalDecision::Deny => {
+                        self.remember(task_id, &key, false);
+                        CuaConsentOutcome::Deny
+                    }
+                    ApprovalDecision::Allow => {
+                        self.remember(task_id, &key, true);
+                        CuaConsentOutcome::AllowOnce
+                    }
+                    ApprovalDecision::Always => {
+                        self.remember(task_id, &key, true);
+                        self.persist_always(&key);
+                        CuaConsentOutcome::AllowAlways
+                    }
+                }
+            }
+            "systemInput" => {
+                if !allow_system_input {
+                    return CuaConsentOutcome::Deny;
+                }
+                let decision = self
+                    .ask_user_custom(task_id, task_name, "系统键盘和鼠标", true, false)
+                    .await;
+                match decision {
+                    ApprovalDecision::Deny => CuaConsentOutcome::Deny,
+                    ApprovalDecision::Allow | ApprovalDecision::Always => {
+                        CuaConsentOutcome::AllowOnce
+                    }
+                }
+            }
+            _ => {
+                warn!(
+                    task_id,
+                    kind = %meta.kind,
+                    message = %request.message,
+                    "cua: consent request lacked structured request metadata"
+                );
+                CuaConsentOutcome::Cancel
             }
         }
     }
@@ -901,12 +1170,13 @@ impl CuaRuntime {
         mobile: Option<Arc<dyn MobileControlBackend>>,
     ) -> Self {
         Self {
-            layout: CuaLayout::for_data_dir(data_dir),
+            data_dir: data_dir.to_path_buf(),
             state: Mutex::new(InstallState::Idle),
             installing: std::sync::atomic::AtomicBool::new(false),
-            telemetry_off: std::sync::atomic::AtomicBool::new(false),
-            manager: tokio::sync::Mutex::new(None),
-            cached: std::sync::RwLock::new(None),
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            task_meta: Mutex::new(HashMap::new()),
+            validated_tools: std::sync::RwLock::new(None),
+            api_reference_cache: tokio::sync::Mutex::new(HashMap::new()),
             shared: Arc::new(CuaShared::new(approvals, events)),
             mobile,
         }
@@ -955,80 +1225,6 @@ impl CuaRuntime {
         }
     }
 
-    pub fn layout(&self) -> &CuaLayout {
-        &self.layout
-    }
-
-    fn installed_binary(&self) -> Option<PathBuf> {
-        let marker_ok = std::fs::read_to_string(self.layout.marker())
-            .map(|value| value.trim() == CUA_DRIVER_VERSION)
-            .unwrap_or(false);
-        if marker_ok && self.layout.binary().is_file() {
-            return Some(self.layout.binary());
-        }
-        // A release build can ship the sidecar under the executable directory.
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                for candidate in [
-                    dir.join(binary_name()),
-                    dir.join("binaries").join(binary_name()),
-                    dir.join("resources").join(binary_name()),
-                ] {
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-        std::env::var_os("XGRASS_CUA_DRIVER")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                // Debug builds read the sidecar fetched by
-                // `scripts/fetch-cua-driver.mjs` instead of re-downloading it.
-                #[cfg(debug_assertions)]
-                {
-                    let triple = match (std::env::consts::OS, std::env::consts::ARCH) {
-                        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
-                        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
-                        ("macos", "x86_64") => "x86_64-apple-darwin",
-                        ("macos", "aarch64") => "aarch64-apple-darwin",
-                        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-                        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-                        _ => return None,
-                    };
-                    let suffix = if cfg!(windows) { ".exe" } else { "" };
-                    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../src-tauri/binaries")
-                        .join(format!("cua-driver-{triple}{suffix}"));
-                    return path.is_file().then_some(path);
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    None
-                }
-            })
-    }
-
-    /// Match the sidecar binary's mandatory integrity label to this process so
-    /// a High host does not spawn a Medium driver (UIPI would then block
-    /// restore / Alt+Tab against the host itself).
-    #[cfg(windows)]
-    fn ensure_sidecar_integrity(&self) {
-        if let Some(binary) = self.installed_binary() {
-            match xgrass_sandbox::match_file_integrity_to_process(&binary) {
-                Ok(()) => CUA_INTEGRITY_STAMP_FAILED.store(false, Ordering::SeqCst),
-                Err(error) => {
-                    CUA_INTEGRITY_STAMP_FAILED.store(true, Ordering::SeqCst);
-                    warn!(
-                        path = %binary.display(),
-                        "cua: could not match cua-driver integrity to the host: {error}"
-                    );
-                }
-            }
-        }
-    }
-
     /// Cheap status: installed binary plus platform preconditions in the
     /// environment. Permission grants are reported as notes, not hard checks.
     pub fn status(&self) -> CuaStatus {
@@ -1056,42 +1252,101 @@ impl CuaRuntime {
             };
         }
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-        let state = self.state.lock().expect("cua state lock").clone();
-        if let InstallState::Installing = state {
+        if cfg!(target_os = "linux") {
             return CuaStatus {
-                state: "installing",
-                version: Some(CUA_DRIVER_VERSION.into()),
+                state: "unavailable",
+                version: None,
                 platform,
-                reason: None,
+                reason: Some(
+                    "Desktop control is unavailable on Linux in this build; connect to a remote node that supports CUA instead."
+                        .into(),
+                ),
                 notes: Vec::new(),
             };
         }
+        let state = self.state.lock().expect("cua state lock").clone();
         if let InstallState::Failed(reason) = state {
             return CuaStatus {
                 state: "failed",
-                version: Some(CUA_DRIVER_VERSION.into()),
+                version: None,
                 platform,
                 reason: Some(reason),
                 notes: Vec::new(),
             };
         }
-        if self.installed_binary().is_none() {
+        let Some(runtime_dir) = resolve_cua_runtime(&self.data_dir) else {
             return CuaStatus {
                 state: "not-installed",
-                version: Some(CUA_DRIVER_VERSION.into()),
+                version: None,
                 platform,
-                reason: None,
+                reason: Some(
+                    "The desktop CUA runtime is missing; rebuild or reinstall Xgrass Chat."
+                        .into(),
+                ),
+                notes: Vec::new(),
+            };
+        };
+        if resolve_node_binary(&self.data_dir).is_none() {
+            return CuaStatus {
+                state: "failed",
+                version: runtime_version(&runtime_dir),
+                platform,
+                reason: Some(
+                    "Node.js is unavailable for the desktop CUA runtime; wait for the managed runtime setup or set XGRASS_CUA_NODE."
+                        .into(),
+                ),
                 notes: Vec::new(),
             };
         }
-        // Stamp before notes/prompt are built so a High host does not claim
-        // matching IL while the sidecar is still Medium.
-        #[cfg(windows)]
-        self.ensure_sidecar_integrity();
-        let (state, reason, notes) = platform_preconditions();
+        let (state, reason, mut notes) = platform_preconditions();
+        // Display features degrade independently from control: report them as
+        // notes instead of marking the whole capability unavailable.
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            let preview_helper = runtime_dir
+                .join("native")
+                .join("xgrass-preview-helper.exe");
+            if !preview_helper.is_file() {
+                notes.push(
+                    "Live window preview is unavailable because the native preview helper is missing."
+                        .into(),
+                );
+            }
+        }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        {
+            notes.push(
+                "Live window preview is unavailable on this platform in this build; desktop control still works without it."
+                    .into(),
+            );
+        }
+        let animator = if cfg!(target_os = "windows") {
+            Some(
+                runtime_dir.join(
+                    "node_modules/@deepseek-ai/dsh-cua-animations/native/bin/win32-x64/dsh-cua-animator.exe",
+                ),
+            )
+        } else if cfg!(target_os = "macos") {
+            Some(
+                runtime_dir.join(format!(
+                    "node_modules/@deepseek-ai/dsh-cua-animations/native/bin/darwin-{}/dsh-cua-animator",
+                    std::env::consts::ARCH
+                )),
+            )
+        } else {
+            None
+        };
+        if let Some(animator) = animator {
+            if !animator.is_file() {
+                notes.push(
+                    "Operation animations are unavailable because the native animator is missing."
+                        .into(),
+                );
+            }
+        }
         CuaStatus {
             state,
-            version: Some(CUA_DRIVER_VERSION.into()),
+            version: runtime_version(&runtime_dir).or_else(|| Some("cua-mcp".into())),
             platform,
             reason,
             notes,
@@ -1110,6 +1365,10 @@ impl CuaRuntime {
             }
             return;
         }
+        if cfg!(target_os = "linux") {
+            *self.state.lock().expect("cua state lock") = InstallState::Ready;
+            return;
+        }
         if self
             .installing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1117,150 +1376,138 @@ impl CuaRuntime {
         {
             return;
         }
-        if self.installed_binary().is_some() {
-            self.installing.store(false, Ordering::SeqCst);
-            *self.state.lock().expect("cua state lock") = InstallState::Ready;
-            return;
+        let runtime = resolve_cua_runtime(&self.data_dir);
+        let node = resolve_node_binary(&self.data_dir);
+        let result = match (runtime, node) {
+            (Some(_), Some(_)) => Ok(()),
+            (None, _) => Err(
+                "desktop CUA runtime is missing; rebuild or reinstall Xgrass Chat".to_string(),
+            ),
+            (_, None) => Err(
+                "Node.js is unavailable for the desktop CUA runtime; wait for managed runtime setup"
+                    .to_string(),
+            ),
+        };
+        self.installing.store(false, Ordering::SeqCst);
+        match result {
+            Ok(()) => {
+                *self.state.lock().expect("cua state lock") = InstallState::Ready;
+                info!(version = runtime_version(&self.data_dir.join("runtime")).as_deref(), "cua-mcp runtime is ready");
+            }
+            Err(error) => {
+                warn!("cua-mcp runtime check failed: {error}");
+                *self.state.lock().expect("cua state lock") = InstallState::Failed(error.clone());
+                let _ = events.send(ChatEvent::Error {
+                    message: format!("Desktop control is unavailable: {error}"),
+                    log_path: None,
+                });
+            }
         }
-        *self.state.lock().expect("cua state lock") = InstallState::Installing;
+    }
+
+    fn consent_handler(
+        self: &Arc<Self>,
+        task_id: i64,
+        task_name: String,
+        allow_system_input: bool,
+    ) -> CuaConsentHandler {
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = runtime.install_blocking();
-            runtime.installing.store(false, Ordering::SeqCst);
-            match result {
-                Ok(()) => {
-                    *runtime.state.lock().expect("cua state lock") = InstallState::Ready;
-                    info!(version = CUA_DRIVER_VERSION, "cua-driver is ready");
-                }
-                Err(error) => {
-                    warn!("cua-driver install failed: {error}");
-                    *runtime.state.lock().expect("cua state lock") =
-                        InstallState::Failed(error.clone());
-                    let _ = events.send(ChatEvent::Error {
-                        message: format!("电脑操作组件安装失败：{error}"),
-                        log_path: None,
-                    });
-                }
-            }
+        Arc::new(move |request| {
+            let runtime = runtime.clone();
+            let task_name = task_name.clone();
+            Box::pin(async move {
+                runtime
+                    .shared
+                    .decide_consent(task_id, &task_name, allow_system_input, request)
+                    .await
+            })
+        })
+    }
+
+    async fn probe_runtime(
+        &self,
+        block_system_input: bool,
+    ) -> Result<(Vec<ToolSchema>, String), String> {
+        let runtime_dir = resolve_cua_runtime(&self.data_dir)
+            .ok_or_else(|| "desktop CUA runtime is missing".to_string())?;
+        let node = resolve_node_binary(&self.data_dir)
+            .ok_or_else(|| "Node.js is unavailable for the desktop CUA runtime".to_string())?;
+        let launcher = runtime_dir.join("launch.mjs");
+        let probe_root = self
+            .data_dir
+            .join(format!("cua-probe-{}", uuid::Uuid::new_v4()));
+        let home = probe_root.join("home");
+        let workspace = probe_root.join("workspace");
+        std::fs::create_dir_all(&home)
+            .and_then(|_| std::fs::create_dir_all(&workspace))
+            .map_err(|error| format!("create CUA probe directories: {error}"))?;
+        let deny: CuaConsentHandler = Arc::new(|_| {
+            Box::pin(async { CuaConsentOutcome::Cancel })
         });
+        let result = async {
+            let client = tokio::time::timeout(
+                PRELOAD_TIMEOUT,
+                CuaClient::connect(
+                    &node.to_string_lossy(),
+                    &launcher,
+                    &home,
+                    &workspace,
+                    block_system_input,
+                    false,
+                    "en",
+                    deny.clone(),
+                ),
+            )
+            .await
+            .map_err(|_| "CUA runtime did not start within 60s".to_string())??;
+            let tools = client.list_tools().await?;
+            let tools = xgrass_harness::cua_mcp::validate_cua_tools(&tools)?;
+            let reference = tokio::time::timeout(
+                Duration::from_secs(30),
+                client.api_reference(),
+            )
+            .await
+            .map_err(|_| "cua_get_api_reference timed out".to_string())??;
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.shutdown(Duration::from_secs(3))).await;
+            Ok::<_, String>((tools, reference))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&probe_root);
+        result
     }
 
-    pub fn install_blocking(&self) -> Result<(), String> {
-        let Some(asset) = cua_asset() else {
-            return Err(format!(
-                "cua-driver has no build for {}-{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ));
-        };
-        std::fs::create_dir_all(&self.layout.install_dir)
-            .map_err(|error| format!("create {}: {error}", self.layout.install_dir.display()))?;
-        let download = self.layout.root.join(asset.name);
-        let url = format!(
-            "https://github.com/trycua/cua/releases/download/cua-driver-rs-v{CUA_DRIVER_VERSION}/{}",
-            asset.name
-        );
-        download_file(&url, &download)?;
-        let actual = sha256_file(&download)?;
-        if actual != asset.sha256 {
-            let _ = std::fs::remove_file(&download);
-            return Err(format!(
-                "sha256 mismatch for {}: expected {}, got {actual}",
-                asset.name, asset.sha256
-            ));
-        }
-        extract_archive(&download, &self.layout.install_dir)?;
-        let _ = std::fs::remove_file(&download);
-        let binary = find_binary(&self.layout.install_dir)
-            .ok_or_else(|| format!("cua-driver binary missing after extracting {}", asset.name))?;
-        let target = self.layout.binary();
-        if binary != target {
-            std::fs::copy(&binary, &target).map_err(|error| {
-                format!("copy {} to {}: {error}", binary.display(), target.display())
-            })?;
-        }
-        #[cfg(unix)]
+    async fn api_reference_for(&self, allow_system_input: bool) -> Result<String, String> {
+        let block = !allow_system_input;
+        if let Some(text) = self
+            .api_reference_cache
+            .lock()
+            .await
+            .get(&block)
+            .cloned()
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+            return Ok(text);
         }
-        self.disable_telemetry_once(&target);
-        std::fs::write(self.layout.marker(), CUA_DRIVER_VERSION)
-            .map_err(|error| format!("write cua marker: {error}"))?;
-        Ok(())
+        let (tools, reference) = self.probe_runtime(block).await?;
+        *self.validated_tools.write().expect("cua tools lock") = Some(tools);
+        self.api_reference_cache
+            .lock()
+            .await
+            .insert(block, reference.clone());
+        Ok(reference)
     }
 
-    /// Cua Driver sends content-free product telemetry by default. Turn it off
-    /// for a desktop-control tool we ship; the upstream command is idempotent.
-    fn disable_telemetry_once(&self, binary: &Path) {
-        use std::sync::atomic::Ordering;
-        if self.telemetry_off.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut command = Command::new(binary);
-        command
-            .args(["telemetry", "disable"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        hide_windows_console(&mut command);
-        let _ = command.status();
-    }
-
-    /// The process-wide manager. `text_only` is fixed for the process lifetime
-    /// of this manager; switching model families restarts it.
-    pub async fn manager(&self, text_only: bool) -> Result<Arc<McpManager>, String> {
-        let mut manager = self.manager.lock().await;
-        if let Some((current_text_only, existing)) = manager.as_ref() {
-            if *current_text_only == text_only {
-                return Ok(existing.clone());
-            }
-            // The manager is process-wide and may already serve a live task.
-            // Keep it rather than tearing a call out from under that task.
-            warn!(
-                "cua-driver already runs with text_only={current_text_only}; reusing it for text_only={text_only}"
-            );
-            return Ok(existing.clone());
-        }
-        let binary = self
-            .installed_binary()
-            .ok_or_else(|| "cua-driver is not installed".to_string())?;
-        #[cfg(windows)]
-        self.ensure_sidecar_integrity();
-        self.disable_telemetry_once(&binary);
-        let args = vec!["mcp".to_string(), "--direct".to_string()];
-        // Do not pass `--text-only`: images that the driver returns are kept
-        // long enough for `McpCallTool` to save them under `tasks/{id}/cua/`
-        // and replace them with a text note for text-only models.
-        if text_only {
-            tracing::debug!("cua-driver text-only model: images are degraded in xgrass");
-        }
-        let mut env = std::collections::BTreeMap::new();
-        // `standard` + our own consent gate: the upstream bounded manifest is
-        // not required because every action is gated here.
-        env.insert("CUA_DRIVER_PERMISSION_MODE".into(), "standard".into());
-        let config = McpServerConfig {
-            name: crate::capability::CUA_SERVER.into(),
-            transport: McpTransport::Stdio {
-                command: binary.to_string_lossy().into_owned(),
-                args,
-                env,
-                remove_env: BTreeSet::new(),
-                cwd: None,
-            },
-        };
-        let sink: McpEventSink = Arc::new(|_| {});
-        let created =
-            Arc::new(McpManager::new(vec![config], sink).with_timeout(Duration::from_secs(60)));
-        *manager = Some((text_only, created.clone()));
-        *self.cached.write().expect("cua cached lock") = Some((text_only, created.clone()));
-        allow_driver_foreground();
-        Ok(created)
-    }
-
-    /// Preload the driver's tools for a task. Failure is reported to the task,
-    /// not fatal.
-    pub async fn preload(&self, text_only: bool) -> Result<Vec<String>, String> {
+    /// Validate the runtime and bind a desktop task without taking the desktop
+    /// lease. This performs only `tools/list` + `cua_get_api_reference` on an
+    /// isolated probe process; the task's stateful connection starts on the
+    /// first `cua_run_code`.
+    pub async fn prepare_task(
+        self: &Arc<Self>,
+        task_id: i64,
+        task_name: &str,
+        supports_images: bool,
+        allow_system_input: bool,
+    ) -> Result<Vec<String>, String> {
+        let _ = supports_images;
         if let Some(mobile) = &self.mobile {
             let projection = mobile.projection();
             if let Some(code) = projection.unavailable_code() {
@@ -1271,13 +1518,397 @@ impl CuaRuntime {
                 .map(|name| (*name).to_string())
                 .collect());
         }
-        let manager = self.manager(text_only).await?;
-        tokio::time::timeout(
-            PRELOAD_TIMEOUT,
-            manager.load_tools(crate::capability::CUA_SERVER),
+        if !self.status().ready() {
+            return Err(self
+                .status()
+                .reason
+                .unwrap_or_else(|| "desktop control is unavailable".into()));
+        }
+        self.api_reference_for(allow_system_input).await?;
+        self.task_meta.lock().expect("cua task meta lock").insert(
+            task_id,
+            CuaTaskMeta {
+                task_name: task_name.to_string(),
+                allow_system_input,
+            },
+        );
+        Ok(CUA_TOOL_NAMES.iter().map(|name| (*name).to_string()).collect())
+    }
+
+    async fn ensure_slot(self: &Arc<Self>, task_id: i64) -> Result<Arc<CuaTaskSlot>, String> {
+        if let Some(slot) = self.sessions.lock().await.get(&task_id).cloned() {
+            return Ok(slot);
+        }
+        let meta = self
+            .task_meta
+            .lock()
+            .expect("cua task meta lock")
+            .get(&task_id)
+            .cloned()
+            .ok_or_else(|| "NOT_PREPARED: desktop control was not prepared for this task".to_string())?;
+        let base = self
+            .data_dir
+            .join("cua-sessions")
+            .join(format!("{task_id}-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&home)
+            .and_then(|_| std::fs::create_dir_all(&workspace))
+            .map_err(|error| format!("create task CUA workspace: {error}"))?;
+        let slot = Arc::new(CuaTaskSlot {
+            task_id,
+            task_name: meta.task_name,
+            allow_system_input: meta.allow_system_input,
+            home,
+            workspace,
+            client: tokio::sync::Mutex::new(None),
+            preview_cancel: tokio_util::sync::CancellationToken::new(),
+            turn_epoch: AtomicU64::new(0),
+        });
+        let mut sessions = self.sessions.lock().await;
+        if let Some(existing) = sessions.get(&task_id).cloned() {
+            let _ = std::fs::remove_dir_all(&base);
+            return Ok(existing);
+        }
+        sessions.insert(task_id, slot.clone());
+        Ok(slot)
+    }
+
+    async fn connect_slot(
+        self: &Arc<Self>,
+        slot: &Arc<CuaTaskSlot>,
+    ) -> Result<Arc<CuaClient>, String> {
+        let mut guard = slot.client.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let runtime_dir = resolve_cua_runtime(&self.data_dir)
+            .ok_or_else(|| "desktop CUA runtime is missing".to_string())?;
+        let node = resolve_node_binary(&self.data_dir)
+            .ok_or_else(|| "Node.js is unavailable for the desktop CUA runtime".to_string())?;
+        let consent = self.consent_handler(
+            slot.task_id,
+            slot.task_name.clone(),
+            slot.allow_system_input,
+        );
+        let prefs_file = slot.home.join("xgrass-cua-prefs.json");
+        self.shared.register_prefs_file(prefs_file, slot.task_id);
+        Self::spawn_preview_watch(slot, self.shared.clone());
+        let client = CuaClient::connect(
+            &node.to_string_lossy(),
+            &runtime_dir.join("launch.mjs"),
+            &slot.home,
+            &slot.workspace,
+            !slot.allow_system_input,
+            self.shared.show_animations(),
+            &self.shared.locale(),
+            consent,
+        )
+        .await?;
+        let tools = client.list_tools().await?;
+        let tools = xgrass_harness::cua_mcp::validate_cua_tools(&tools)?;
+        *self.validated_tools.write().expect("cua tools lock") = Some(tools);
+        let client = Arc::new(client);
+        *guard = Some(client.clone());
+        Ok(client)
+    }
+
+    fn spawn_preview_watch(slot: &Arc<CuaTaskSlot>, shared: Arc<CuaShared>) {
+        let slot = slot.clone();
+        tokio::spawn(async move {
+            let file = slot.home.join("xgrass-cua-preview.jsonl");
+            let mut offset: u64 = 0;
+            let mut partial = String::new();
+            let mut last_key = String::new();
+            loop {
+                tokio::select! {
+                    _ = slot.preview_cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                }
+                let metadata = match tokio::fs::metadata(&file).await {
+                    Ok(metadata) => metadata,
+                    Err(_) => continue,
+                };
+                if metadata.len() < offset {
+                    offset = 0;
+                    partial.clear();
+                    last_key.clear();
+                }
+                if metadata.len() == offset {
+                    continue;
+                }
+                let mut input = tokio::fs::File::open(&file).await.ok();
+                let mut chunk = String::new();
+                if let Some(file) = input.as_mut() {
+                    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                    if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    if file.read_to_end(&mut bytes).await.is_err() {
+                        continue;
+                    }
+                    offset = metadata.len();
+                    chunk = String::from_utf8_lossy(&bytes).to_string();
+                }
+                partial.push_str(&chunk);
+                while let Some(position) = partial.find('\n') {
+                    let line = partial[..position].trim().to_string();
+                    partial.drain(..=position);
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if !shared.show_preview() {
+                        last_key.clear();
+                        continue;
+                    }
+                    match crate::cua_preview_bridge::parse_preview_jsonl(&value) {
+                        Some(crate::cua_preview_bridge::PreviewJsonl::Target {
+                            window_id,
+                            app_name,
+                        }) => {
+                            let key = format!("{window_id}\u{0}{app_name}");
+                            if key != last_key {
+                                last_key = key;
+                                crate::cua_preview_bridge::send_preview_event(
+                                    crate::cua_preview_bridge::preview_target_event(
+                                        slot.task_id,
+                                        &slot.task_name,
+                                        &window_id,
+                                        &app_name,
+                                    ),
+                                );
+                            }
+                        }
+                        Some(crate::cua_preview_bridge::PreviewJsonl::Pointer {
+                            window_id,
+                            cursor,
+                            rect,
+                        }) => {
+                            crate::cua_preview_bridge::send_preview_event(
+                                crate::cua_preview_bridge::preview_pointer_event(
+                                    slot.task_id,
+                                    &window_id,
+                                    &cursor,
+                                    &rect,
+                                ),
+                            );
+                        }
+                        None => {}
+                    }
+                }
+            }
+        });
+    }
+
+    fn schedule_turn_end_preview_close(slot: Arc<CuaTaskSlot>, turn: u64) {
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = slot.preview_cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                    if slot.turn_epoch.load(Ordering::SeqCst) == turn {
+                        crate::cua_preview_bridge::send_preview_event(
+                            crate::cua_preview_bridge::preview_clear_event(
+                                Some(slot.task_id),
+                                "turn_ended",
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    async fn cleanup_slot(shared: &CuaShared, slot: Arc<CuaTaskSlot>) {
+        slot.preview_cancel.cancel();
+        crate::cua_preview_bridge::send_preview_event(
+            crate::cua_preview_bridge::preview_clear_event(Some(slot.task_id), "task_ended"),
+        );
+        let client = slot.client.lock().await.take();
+        if let Some(client) = client {
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.reset()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.shutdown(Duration::from_secs(3))).await;
+        }
+        shared.unregister_prefs_file(&slot.home.join("xgrass-cua-prefs.json"));
+        let base = slot.workspace.parent().map(Path::to_path_buf);
+        if let Some(base) = base {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        shared.release_lease(slot.task_id);
+    }
+
+    async fn reset_task(&self, task_id: i64) -> Result<String, String> {
+        let slot = self.sessions.lock().await.get(&task_id).cloned();
+        let Some(slot) = slot else {
+            return Ok("No desktop program environment is active for this task.".into());
+        };
+        let Some(client) = slot.client().await else {
+            return Ok("No desktop program environment is active for this task.".into());
+        };
+        tokio::time::timeout(Duration::from_secs(15), client.reset())
+            .await
+            .map_err(|_| "cua_reset timed out".to_string())??;
+        Ok(
+            "Program environment cleared: variables, imports, and application and window objects from earlier calls are gone. Application access granted earlier still applies; select applications again with cua.getApp."
+                .into(),
+        )
+    }
+
+    async fn run_code(
+        self: &Arc<Self>,
+        task_id: i64,
+        ctx: &ToolContext,
+        arguments: Value,
+    ) -> ToolOutcome {
+        let tool = CUA_TOOL_RUN_CODE;
+        let Some(object) = arguments.as_object() else {
+            return ToolOutcome::failure(tool, codes::INVALID_TOOL_ARGUMENTS, "cua_run_code arguments must be a JSON object");
+        };
+        for forbidden in ["sandbox_permissions", "justification"] {
+            if object.contains_key(forbidden) {
+                return ToolOutcome::failure(
+                    tool,
+                    codes::INVALID_TOOL_ARGUMENTS,
+                    format!("Sandbox escalation is not available for cua_run_code: remove {forbidden}. Desktop programs always run sandboxed."),
+                );
+            }
+        }
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let code = object
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty());
+        let (Some(description), Some(code)) = (description, code) else {
+            return ToolOutcome::failure(
+                tool,
+                codes::INVALID_TOOL_ARGUMENTS,
+                "cua_run_code requires non-empty string arguments `description` and `code`",
+            );
+        };
+        let requested_timeout = match object.get("timeoutMs") {
+            None | Some(Value::Null) => 120_000u64,
+            Some(value) => match value.as_u64() {
+                Some(ms) if ms >= 1 => ms.min(600_000),
+                _ => {
+                    return ToolOutcome::failure(
+                        tool,
+                        codes::INVALID_TOOL_ARGUMENTS,
+                        "timeoutMs must be a positive integer number of milliseconds (max 600000)",
+                    )
+                }
+            },
+        };
+        let meta = self
+            .task_meta
+            .lock()
+            .expect("cua task meta lock")
+            .get(&task_id)
+            .cloned();
+        let Some(meta) = meta else {
+            return ToolOutcome::failure(
+                tool,
+                "NOT_PREPARED",
+                "Desktop control was not prepared for this task.",
+            );
+        };
+        if let Err(error) = self.shared.acquire_lease(task_id, &meta.task_name).await {
+            let (code, message) = error
+                .split_once(':')
+                .map(|(code, rest)| (code.trim(), rest.trim()))
+                .unwrap_or(("DESKTOP_UNAVAILABLE", error.as_str()));
+            let code = if code == "DESKTOP_BUSY" || code == "CONTROL_BUSY" {
+                "CONTROL_BUSY"
+            } else {
+                code
+            };
+            return ToolOutcome::failure(tool, code, message);
+        }
+        let slot = match self.ensure_slot(task_id).await {
+            Ok(slot) => slot,
+            Err(error) => return ToolOutcome::failure(tool, "DESKTOP_UNAVAILABLE", error),
+        };
+        let turn = slot.turn_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let _turn_end_close = TurnEndPreviewClose {
+            slot: slot.clone(),
+            turn,
+        };
+        let client = match tokio::time::timeout(
+            Duration::from_secs(60),
+            self.connect_slot(&slot),
         )
         .await
-        .map_err(|_| "cua-driver did not answer within 60s".to_string())?
+        {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => {
+                self.shared.release_lease(task_id);
+                return ToolOutcome::failure(tool, "DESKTOP_UNAVAILABLE", error);
+            }
+            Err(_) => {
+                self.shared.release_lease(task_id);
+                return ToolOutcome::failure(
+                    tool,
+                    "DESKTOP_UNAVAILABLE",
+                    "CUA runtime did not start within 60s",
+                );
+            }
+        };
+        let mut forwarded = serde_json::Map::new();
+        forwarded.insert("description".into(), Value::String(description.to_string()));
+        forwarded.insert("code".into(), Value::String(code.to_string()));
+        forwarded.insert("timeoutMs".into(), json!(requested_timeout));
+        let call = client.call_tool(tool, Value::Object(forwarded));
+        let deadline = Duration::from_millis(requested_timeout.min(600_000));
+        let cancelled = async {
+            match &ctx.cancel {
+                Some(token) => {
+                    token.cancelled().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancelled => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), client.reset()).await;
+                return ToolOutcome::failure(tool, "CANCELLED", "The task was cancelled while the desktop program was running.");
+            }
+            outcome = tokio::time::timeout(deadline, call) => outcome,
+        };
+        let blocks = match result {
+            Ok(Ok(blocks)) => blocks,
+            Ok(Err(message)) => {
+                return ToolOutcome::failure(tool, "CUA_PROGRAM_FAILED", message);
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_secs(5), client.reset()).await;
+                return ToolOutcome::failure(
+                    tool,
+                    "PROGRAM_TIMEOUT",
+                    format!("The cua_run_code program exceeded its {} ms limit and was cancelled.", deadline.as_millis()),
+                );
+            }
+        };
+        ToolOutcome::blocks(blocks)
+    }
+
+    pub async fn preload(&self, text_only: bool) -> Result<Vec<String>, String> {
+        let _ = text_only;
+        if let Some(mobile) = &self.mobile {
+            let projection = mobile.projection();
+            if let Some(code) = projection.unavailable_code() {
+                return Err(format!("{code}: {}", projection.unavailable_message()));
+            }
+            return Ok(crate::mobile_cua::MOBILE_TOOL_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect());
+        }
+        self.api_reference_for(false).await?;
+        Ok(CUA_TOOL_NAMES.iter().map(|name| (*name).to_string()).collect())
     }
 
     pub async fn shutdown(&self) {
@@ -1285,11 +1916,12 @@ impl CuaRuntime {
             mobile.shutdown();
             return;
         }
-        let manager = self.manager.lock().await.take();
-        *self.cached.write().expect("cua cached lock") = None;
-        if let Some((_, manager)) = manager {
-            let _ = tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await;
+        let slots: Vec<Arc<CuaTaskSlot>> = self.sessions.lock().await.drain().map(|(_, slot)| slot).collect();
+        for slot in slots {
+            Self::cleanup_slot(&self.shared, slot).await;
         }
+        *self.validated_tools.write().expect("cua tools lock") = None;
+        self.api_reference_cache.lock().await.clear();
     }
 
     pub fn attach_settings(&self, settings: Arc<RwLock<Settings>>, db: Db) {
@@ -1304,18 +1936,39 @@ impl CuaRuntime {
         self.shared.allowed_identities()
     }
 
-    pub fn revoke_all(&self) {
+    pub fn revoke_all(self: &Arc<Self>) {
         self.shared.revoke_all();
         if let Some(mobile) = &self.mobile {
             mobile.revoke();
+            return;
         }
+        self.shared.fail_all_pending();
+        self.cancel_sessions();
+    }
+
+    /// Cancel every live desktop session and pending consent wait without
+    /// clearing remembered application grants. Used when settings disable
+    /// desktop control or change real system-input permission mid-task.
+    pub fn cancel_sessions(self: &Arc<Self>) {
+        if self.mobile.is_some() {
+            return;
+        }
+        self.shared.fail_all_pending();
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let slots: Vec<Arc<CuaTaskSlot>> =
+                runtime.sessions.lock().await.drain().map(|(_, slot)| slot).collect();
+            for slot in slots {
+                CuaRuntime::cleanup_slot(&runtime.shared, slot).await;
+            }
+        });
     }
 
     pub fn revoke_persistent(&self) {
         self.shared.revoke_persistent();
     }
 
-    /// Release any keys/buttons the driver still holds and run its lifecycle
+    /// Release any keys/buttons the program still holds and run its lifecycle
     /// cleanup. Best-effort: the task is already settled.
     pub async fn end_task_session(&self) {
         self.end_task_session_for(None).await;
@@ -1331,28 +1984,30 @@ impl CuaRuntime {
             }
             return;
         }
-        let manager = self
-            .cached
-            .read()
-            .expect("cua cached lock")
-            .clone()
-            .map(|(_, manager)| manager);
-        if let Some(manager) = manager {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                manager.call_tool(crate::capability::CUA_SERVER, "end_session", json!({})),
-            )
-            .await;
+        let slots: Vec<Arc<CuaTaskSlot>> = {
+            let mut sessions = self.sessions.lock().await;
+            match task_id {
+                Some(task_id) => sessions.remove(&task_id).into_iter().collect(),
+                None => sessions.drain().map(|(_, slot)| slot).collect(),
+            }
+        };
+        for slot in slots {
+            Self::cleanup_slot(&self.shared, slot).await;
+        }
+        if let Some(task_id) = task_id {
+            self.task_meta.lock().expect("cua task meta lock").remove(&task_id);
+        } else {
+            self.task_meta.lock().expect("cua task meta lock").clear();
         }
     }
 
-    /// Worker-facing provider. It returns nothing until the task preloaded the
-    /// manager, so a failed preload leaves the model with no desktop tools.
+    /// Worker-facing provider. Desktop workers receive the three pinned CUA
+    /// tools only after `prepare_task` validated the runtime.
     pub fn dynamic_provider(
         self: &Arc<Self>,
         supports_images: bool,
         task_id: i64,
-    ) -> Arc<dyn xgrass_harness::tool::DynamicTools> {
+    ) -> Arc<dyn DynamicTools> {
         if self.mobile.is_some() {
             return Arc::new(crate::mobile_cua::MobileCuaDynamic {
                 runtime: self.clone(),
@@ -1363,6 +2018,7 @@ impl CuaRuntime {
         Arc::new(CuaDynamic {
             runtime: self.clone(),
             supports_images,
+            task_id,
         })
     }
 }
@@ -1370,78 +2026,171 @@ impl CuaRuntime {
 struct CuaDynamic {
     runtime: Arc<CuaRuntime>,
     supports_images: bool,
+    task_id: i64,
 }
 
-impl xgrass_harness::tool::DynamicTools for CuaDynamic {
-    fn tools(&self) -> Vec<Arc<dyn xgrass_harness::tool::Tool>> {
-        let cached = self.runtime.cached.read().expect("cua cached lock").clone();
-        let Some((_, manager)) = cached else {
+impl DynamicTools for CuaDynamic {
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let schemas = self
+            .runtime
+            .validated_tools
+            .read()
+            .expect("cua tools lock")
+            .clone();
+        let Some(schemas) = schemas else {
             return Vec::new();
         };
-        manager
-            .dynamic_provider_with_options(
-                Some(vec![crate::capability::CUA_SERVER.to_string()]),
-                McpDynamicOptions {
+        if !self
+            .runtime
+            .task_meta
+            .lock()
+            .expect("cua task meta lock")
+            .contains_key(&self.task_id)
+        {
+            return Vec::new();
+        }
+        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+        for schema in schemas {
+            let tool: Arc<dyn Tool> = match schema.name.as_str() {
+                CUA_TOOL_REFERENCE => Arc::new(CuaApiReferenceTool {
+                    runtime: self.runtime.clone(),
+                    task_id: self.task_id,
+                    schema,
+                }),
+                CUA_TOOL_RUN_CODE => Arc::new(CuaRunCodeTool {
+                    runtime: self.runtime.clone(),
+                    task_id: self.task_id,
+                    schema,
                     supports_images: self.supports_images,
-                    filter: cua_tool_filter(),
-                },
-            )
-            .tools()
+                }),
+                CUA_TOOL_RESET => Arc::new(CuaResetTool {
+                    runtime: self.runtime.clone(),
+                    task_id: self.task_id,
+                    schema,
+                }),
+                _ => continue,
+            };
+            tools.push(tool);
+        }
+        tools
     }
 }
 
-fn cua_tool_filter() -> McpToolFilter {
-    let deny = [
-        "doctor",
-        "status",
-        "describe",
-        "permissions",
-        "update",
-        "install",
-        "uninstall",
-        "install_extension",
-        "install_ffmpeg",
-        "history_status",
-        "history_query",
-        "history_delete",
-        "start_recording",
-        "stop_recording",
-        "end_session",
-        "get_guide",
-        "run_script",
-        "get_config",
-        "set_config",
-        "set_agent_cursor_badge",
-        "set_agent_cursor_enabled",
-        "set_agent_cursor_motion",
-        "set_agent_cursor_theme",
-        "get_agent_cursor_state",
-        "check_for_update",
-        "health_report",
-        "debug_window_info",
-        "list_sessions",
-        "get_session",
-        "start_session",
-        "kill_app",
-        "replay_trajectory",
-        "get_accessibility_tree",
-        "page",
-        "get_browser_state",
-        "browser_prepare",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    McpToolFilter {
-        allow: None,
-        deny,
-        deny_prefixes: vec!["browser_".into(), "history_".into()],
+struct CuaApiReferenceTool {
+    runtime: Arc<CuaRuntime>,
+    task_id: i64,
+    schema: ToolSchema,
+}
+
+#[async_trait]
+impl Tool for CuaApiReferenceTool {
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, _args: Value) -> ToolOutcome {
+        let allow_system_input = self
+            .runtime
+            .task_meta
+            .lock()
+            .expect("cua task meta lock")
+            .get(&self.task_id)
+            .map(|meta| meta.allow_system_input)
+            .unwrap_or(false);
+        match self.runtime.api_reference_for(allow_system_input).await {
+            Ok(text) => ToolOutcome::success(text),
+            Err(error) => ToolOutcome::failure(
+                &self.schema.name,
+                "DESKTOP_UNAVAILABLE",
+                error,
+            ),
+        }
     }
 }
 
-/// Let cua-driver call `SetForegroundWindow` while Xgrass holds the desktop.
-/// Integrity matching is still required: UIPI blocks a Medium driver even
-/// with this grant. No-op off Windows.
+struct CuaResetTool {
+    runtime: Arc<CuaRuntime>,
+    task_id: i64,
+    schema: ToolSchema,
+}
+
+#[async_trait]
+impl Tool for CuaResetTool {
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, _ctx: &ToolContext, args: Value) -> ToolOutcome {
+        if !args.is_object() && !args.is_null() {
+            return ToolOutcome::failure(
+                &self.schema.name,
+                codes::INVALID_TOOL_ARGUMENTS,
+                "cua_reset takes no arguments",
+            );
+        }
+        match self.runtime.reset_task(self.task_id).await {
+            Ok(text) => ToolOutcome::success(text),
+            Err(error) => ToolOutcome::failure(&self.schema.name, "CUA_RESET_FAILED", error),
+        }
+    }
+}
+
+struct CuaRunCodeTool {
+    runtime: Arc<CuaRuntime>,
+    task_id: i64,
+    schema: ToolSchema,
+    supports_images: bool,
+}
+
+#[async_trait]
+impl Tool for CuaRunCodeTool {
+    fn schema(&self) -> ToolSchema {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
+        let outcome = CuaRuntime::run_code(&self.runtime, self.task_id, ctx, args).await;
+        if self.supports_images {
+            return outcome;
+        }
+        let mut outcome = outcome;
+        let blocks = std::mem::take(&mut outcome.content);
+        let mut content = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let ContentBlock::Image { attachment, .. } = block else {
+                content.push(block);
+                continue;
+            };
+            let Some(data) = attachment.data.as_deref() else {
+                content.push(ContentBlock::text("[image omitted]"));
+                continue;
+            };
+            let decoded = base64::engine::general_purpose::STANDARD.decode(data);
+            let note = match decoded {
+                Ok(bytes) => {
+                    let path = format!("cua/screenshot-{}.png", uuid::Uuid::new_v4());
+                    match ctx.host.write_file(&path, &bytes).await {
+                        Ok(()) => format!(
+                            "[screenshot omitted: this model cannot view images; saved to {path}]"
+                        ),
+                        Err(error) => format!(
+                            "[screenshot omitted: this model cannot view images; saving it failed: {error}]"
+                        ),
+                    }
+                }
+                Err(error) => format!(
+                    "[screenshot omitted: this model cannot view images; decoding it failed: {error}]"
+                ),
+            };
+            content.push(ContentBlock::text(note));
+        }
+        outcome.content = content;
+        outcome
+    }
+}
+
+/// Let the CUA helper call `SetForegroundWindow` while Xgrass holds the desktop.
+/// No-op off Windows.
 fn allow_driver_foreground() {
     #[cfg(windows)]
     {
@@ -1479,7 +2228,7 @@ fn platform_preconditions() -> (&'static str, Option<String>, Vec<String>) {
             "ready",
             None,
             vec![
-                "Grant Accessibility and Screen Recording to Xgrass Chat in System Settings > Privacy & Security. The first action may also show the driver's own prompt.".into(),
+                "Grant Accessibility and Screen Recording to Xgrass Chat in System Settings > Privacy & Security; missing permissions are reported separately.".into(),
             ],
         );
     }
@@ -1490,67 +2239,19 @@ fn platform_preconditions() -> (&'static str, Option<String>, Vec<String>) {
         let host_high = host_rid.is_some_and(|rid| rid >= HIGH_INTEGRITY_RID);
         let mut notes = Vec::new();
         if host_high {
-            if CUA_INTEGRITY_STAMP_FAILED.load(Ordering::SeqCst) {
-                notes.push(
-                    "Xgrass Chat is running elevated (High integrity) but cua-driver could not be stamped to High, so it runs at Medium; Windows UIPI blocks real input and foreground activation against elevated apps. Do not retry Alt+Tab, bring_to_front, or restore from minimize; report the blocked step instead.".into(),
-                );
-            } else {
-                notes.push(
-                    "Xgrass Chat is running elevated (High integrity); desktop control runs at High with the host.".into(),
-                );
-            }
+            notes.push("Xgrass Chat is running elevated (High integrity); desktop control helpers run with the host.".into());
         } else {
-            notes.push(
-                "Elevated (administrator) apps cannot be controlled by a non-elevated app; run both at the same privilege level.".into(),
-            );
+            notes.push("Elevated (administrator) apps cannot be controlled by a non-elevated app; run both at the same privilege level.".into());
         }
-        notes.push("UWP keyboard input and WPF/WinUI background mouse input are not supported by the driver.".into());
         notes.push("If the desktop is locked, actions will fail until it is unlocked.".into());
         return ("ready", None, notes);
     }
     #[cfg(target_os = "linux")]
     {
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
-        let at_spi = std::env::var("AT_SPI_BUS_ADDRESS").is_ok()
-            || std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok();
-        if display.trim().is_empty() && wayland.trim().is_empty() {
-            return (
-                "unavailable",
-                Some(
-                    "No DISPLAY or WAYLAND_DISPLAY: there is no desktop session to control".into(),
-                ),
-                Vec::new(),
-            );
-        }
-        if !at_spi {
-            return (
-                "unavailable",
-                Some(
-                    "AT-SPI is not reachable. Install at-spi2-core and enable accessibility for the target app."
-                        .into(),
-                ),
-                Vec::new(),
-            );
-        }
-        if !wayland.trim().is_empty() && display.trim().is_empty() {
-            return (
-                "limited",
-                Some(
-                    "Native Wayland: the accessibility tree usually works, but screenshots or input injection may be refused by the compositor."
-                        .into(),
-                ),
-                vec![
-                    "For full control use X11 or XWayland. Set CUA_DRIVER_RS_ENABLE_WAYLAND=1 only if your compositor supports it.".into(),
-                ],
-            );
-        }
         return (
-            "ready",
-            None,
-            vec![
-                "Linux needs at-spi2-core and XTEST; XWayland sessions are fully supported.".into(),
-            ],
+            "unavailable",
+            Some("Desktop control is unavailable on Linux in this build; connect to a remote node that supports CUA instead.".into()),
+            Vec::new(),
         );
     }
     #[allow(unreachable_code)]
@@ -1559,94 +2260,6 @@ fn platform_preconditions() -> (&'static str, Option<String>, Vec<String>) {
         Some("unsupported platform".into()),
         Vec::new(),
     )
-}
-
-fn download_file(url: &str, destination: &Path) -> Result<(), String> {
-    info!(%url, path = %destination.display(), "cua: downloading");
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("xgrass-chat-cua")
-        .timeout(Duration::from_secs(900))
-        .build()
-        .map_err(|error| format!("build HTTP client: {error}"))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| format!("download {url}: {error}"))?;
-    let mut file = std::fs::File::create(destination)
-        .map_err(|error| format!("create {}: {error}", destination.display()))?;
-    std::io::copy(&mut response, &mut file)
-        .map_err(|error| format!("write {}: {error}", destination.display()))?;
-    file.flush()
-        .map_err(|error| format!("flush {}: {error}", destination.display()))?;
-    Ok(())
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn extract_archive(archive: &Path, destination: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(destination)
-        .map_err(|error| format!("create {}: {error}", destination.display()))?;
-    let mut command = Command::new("tar");
-    if archive.extension().and_then(|value| value.to_str()) == Some("zip") {
-        command.arg("-xf");
-    } else {
-        command.arg("-xzf");
-    }
-    hide_windows_console(&mut command);
-    let output = command
-        .arg(archive)
-        .arg("-C")
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("run tar: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            return Err(format!("tar failed for {}", archive.display()));
-        }
-        return Err(format!("tar failed for {}: {detail}", archive.display()));
-    }
-    Ok(())
-}
-
-/// Keep console-subsystem helpers (`tar.exe`, `cua-driver.exe`, ...) from
-/// opening a visible Windows Terminal window when launched from the GUI app.
-#[cfg(windows)]
-fn hide_windows_console(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-}
-
-#[cfg(not(windows))]
-fn hide_windows_console(_command: &mut Command) {}
-
-fn find_binary(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_binary(&path) {
-                return Some(found);
-            }
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == binary_name())
-        {
-            return Some(path);
-        }
-    }
-    None
 }
 
 /// Probe used by Settings. Runs a tiny environment check; it never prompts and
@@ -1678,10 +2291,6 @@ pub fn platform_note() -> String {
     )
 }
 
-/// Parse the raw tool name from a public MCP name.
-pub fn raw_tool_name(name: &str) -> Option<&str> {
-    name.strip_prefix("mcp__cua-driver__")
-}
 
 #[cfg(test)]
 mod tests {
@@ -1690,49 +2299,6 @@ mod tests {
     #[test]
     fn allowing_driver_foreground_does_not_panic() {
         allow_driver_foreground();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_platform_notes_depend_on_host_integrity_and_stamp() {
-        let rid = xgrass_sandbox::process_integrity_rid().unwrap();
-        CUA_INTEGRITY_STAMP_FAILED.store(true, Ordering::SeqCst);
-        let notes = platform_preconditions().2;
-        if rid >= 0x3000 {
-            assert!(
-                notes.iter().any(|note| note.contains("UIPI")),
-                "High host with a failed stamp must warn about UIPI: {notes:?}"
-            );
-        } else {
-            assert!(
-                notes
-                    .iter()
-                    .any(|note| note.contains("same privilege level")),
-                "non-High host keeps the generic elevation note: {notes:?}"
-            );
-        }
-        CUA_INTEGRITY_STAMP_FAILED.store(false, Ordering::SeqCst);
-        let notes = platform_preconditions().2;
-        if rid >= 0x3000 {
-            assert!(
-                notes.iter().any(|note| note.contains("runs at High")),
-                "High host after a successful stamp: {notes:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn tool_filter_hides_management_and_history() {
-        let filter = cua_tool_filter();
-        assert!(filter.permits("get_window_state"));
-        assert!(filter.permits("click"));
-        assert!(filter.permits("run_steps"));
-        assert!(!filter.permits("run_script"));
-        assert!(!filter.permits("history_query"));
-        assert!(!filter.permits("browser_click"));
-        assert!(!filter.permits("permissions"));
-        assert!(!filter.permits("kill_app"));
-        assert!(!filter.permits("set_config"));
     }
 
     #[test]
@@ -1793,15 +2359,6 @@ mod tests {
         shared
             .learn_apps(r#"{"windows":[{"pid":7,"app_name":"Calculator","title":"Calculator"}]}"#);
         assert_eq!(shared.identity(&json!({ "pid": 7 })), "Calculator (pid 7)");
-    }
-
-    #[test]
-    fn release_asset_covers_this_platform() {
-        assert!(cua_asset().is_some());
-        assert_eq!(
-            cua_tool_filter().deny_prefixes,
-            vec!["browser_".to_string(), "history_".to_string()]
-        );
     }
 
     fn test_shared() -> Arc<CuaShared> {
@@ -1961,7 +2518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_status_reports_not_installed() {
+    async fn fresh_status_reports_prepared_runtime_or_missing_without_installing() {
         let dir = std::env::temp_dir().join(format!("xgrass-cua-{}", uuid::Uuid::new_v4()));
         let status = CuaRuntime::new(
             &dir,
@@ -1969,8 +2526,14 @@ mod tests {
             crate::events::ChatEventBus::channel(1).0,
         )
         .status();
-        assert_eq!(status.state, "not-installed");
-        assert!(!status.ready());
+        assert!(matches!(
+            status.state,
+            "not-installed" | "ready" | "limited" | "unavailable"
+        ));
+        if status.state == "not-installed" {
+            assert!(!status.ready());
+            assert!(status.reason.is_some());
+        }
     }
 
     #[tokio::test]
@@ -2026,6 +2589,80 @@ mod tests {
             "bundle_id:com.apple.Safari"
         );
         assert_eq!(stable_identity("pid:42"), "pid:42");
+    }
+
+    #[test]
+    fn animation_and_locale_settings_update_shared_preferences() {
+        let shared = test_shared();
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-prefs-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("xgrass-cua-prefs.json");
+        shared.register_prefs_file(file.clone(), 42);
+        shared.apply_settings(&Settings {
+            cua_enabled: Some(true),
+            locale: Some("en".into()),
+            ..Settings::default()
+        });
+        assert!(shared.show_animations());
+        assert_eq!(shared.locale(), "en");
+        let first: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(first["reducedMotion"], false);
+        assert_eq!(first["locale"], "en");
+        assert_eq!(first["paused"], false);
+        shared.apply_settings(&Settings {
+            cua_enabled: Some(true),
+            cua_show_animations: Some(false),
+            locale: Some("zh-CN".into()),
+            ..Settings::default()
+        });
+        assert!(!shared.show_animations());
+        assert_eq!(shared.locale(), "zh-CN");
+        let second: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(second["reducedMotion"], true);
+        assert_eq!(second["locale"], "zh-CN");
+        shared.apply_settings(&Settings {
+            cua_enabled: Some(false),
+            ..Settings::default()
+        });
+        assert!(!shared.show_animations());
+        assert_eq!(shared.locale(), "zh");
+        shared.unregister_prefs_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn consent_wait_marks_animation_preferences_paused_and_resumes() {
+        let shared = test_shared();
+        shared.apply_settings(&Settings {
+            cua_enabled: Some(true),
+            ..Settings::default()
+        });
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-paused-{}", uuid::Uuid::new_v4()));
+        let file = dir.join("xgrass-cua-prefs.json");
+        shared.register_prefs_file(file.clone(), 42);
+        let waiter = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                shared
+                    .ask_user_custom(42, "task", "app:notes", false, true)
+                    .await
+            })
+        };
+        let mut paused = false;
+        for _ in 0..100 {
+            let prefs: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            if prefs["paused"] == true {
+                paused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(paused, "pending consent must set paused in the task prefs file");
+        shared.fail_pending_for(42);
+        assert_eq!(waiter.await.unwrap(), ApprovalDecision::Deny);
+        let resumed: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(resumed["paused"], false);
+        shared.unregister_prefs_file(&file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2198,14 +2835,18 @@ mod tests {
             let shared = shared.clone();
             tokio::spawn(async move { shared.ask_user(42, "task", "app:calc", false).await })
         };
-        let ChatEvent::ApprovalAsk { request_id, .. } =
-            tokio::time::timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .unwrap()
-                .unwrap()
+        let ChatEvent::ApprovalAsk {
+            request_id,
+            task_id,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
         else {
             panic!("expected approval ask");
         };
+        assert_eq!(task_id, Some(42));
         // A sandbox-shaped approval in the same registry must stay untouched.
         let (sandbox_tx, mut sandbox_rx) = oneshot::channel();
         approvals
@@ -2275,6 +2916,9 @@ mod tests {
                     accessibility_bound: state == "Active",
                     remaining_ms: Some(600_000),
                     reason: None,
+                    route: "main".into(),
+                    surface_epoch: 0,
+                    allow_local_ocr: false,
                 }),
                 calls: Mutex::new(Vec::new()),
                 response: Mutex::new(Ok(MobileActionResponse {
@@ -2507,5 +3151,172 @@ mod tests {
         let outcome = click.execute(&ctx, json!({"element_token": "s1:1"})).await;
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(outcome.error.unwrap().code, "CANCELLED");
+    }
+
+    fn find_tool(
+        provider: &Arc<dyn DynamicTools>,
+        name: &str,
+    ) -> Option<Arc<dyn Tool>> {
+        provider
+            .tools()
+            .into_iter()
+            .find(|tool| tool.schema().name == name)
+    }
+
+    #[tokio::test]
+    async fn desktop_task_exposes_three_tools_and_isolates_program_state() {
+        let dir = std::env::temp_dir().join(format!("xgrass-cua-desktop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = Arc::new(CuaRuntime::new(
+            &dir,
+            Arc::new(Mutex::new(HashMap::new())),
+            crate::events::ChatEventBus::channel(4).0,
+        ));
+        if !runtime.status().ready() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let names = runtime
+            .prepare_task(1, "first task", true, false)
+            .await
+            .expect("prepare desktop task");
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "cua_get_api_reference".to_string(),
+                "cua_reset".to_string(),
+                "cua_run_code".to_string()
+            ]
+        );
+        let provider = runtime.dynamic_provider(true, 1);
+        let tools = provider.tools();
+        let mut tool_names: Vec<String> = tools
+            .iter()
+            .map(|tool| tool.schema().name.clone())
+            .collect();
+        tool_names.sort();
+        assert_eq!(tool_names, sorted);
+        let run_code = find_tool(&provider, "cua_run_code").unwrap();
+        let reset = find_tool(&provider, "cua_reset").unwrap();
+        let ctx = test_ctx();
+        let set = run_code
+            .execute(
+                &ctx,
+                json!({
+                    "description": "store a value without touching the desktop",
+                    "code": "globalThis.__x = 41; inspect('set')"
+                }),
+            )
+            .await;
+        assert!(!set.is_error, "{:?}", set.error);
+        let read = run_code
+            .execute(
+                &ctx,
+                json!({
+                    "description": "read the value",
+                    "code": "inspect(globalThis.__x + 1)"
+                }),
+            )
+            .await;
+        assert!(!read.is_error, "{:?}", read.error);
+        let read_text: String = read
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(read_text.contains("42"), "{read_text}");
+
+        let reset_outcome = reset.execute(&ctx, json!({})).await;
+        assert!(!reset_outcome.is_error, "{:?}", reset_outcome.error);
+        let after = run_code
+            .execute(
+                &ctx,
+                json!({
+                    "description": "verify reset discarded state",
+                    "code": "inspect(typeof globalThis.__x)"
+                }),
+            )
+            .await;
+        assert!(!after.is_error, "{:?}", after.error);
+        let after_text: String = after
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(after_text.contains("undefined"), "{after_text}");
+
+        // A second task cannot borrow the active lease.
+        runtime
+            .prepare_task(2, "second task", true, false)
+            .await
+            .expect("prepare second desktop task");
+        let provider2 = runtime.dynamic_provider(true, 2);
+        let run_second = find_tool(&provider2, "cua_run_code").unwrap();
+        let busy = run_second
+            .execute(
+                &ctx,
+                json!({ "description": "busy check", "code": "inspect('nope')" }),
+            )
+            .await;
+        assert!(busy.is_error);
+        let busy_error = busy.error.unwrap();
+        assert_eq!(busy_error.code, "CONTROL_BUSY");
+
+        // After the first task ends, the second starts with a fresh program.
+        runtime.end_task_session_for(Some(1)).await;
+        assert!(runtime.shared.lease_holder().is_none());
+        let isolated = run_second
+            .execute(
+                &ctx,
+                json!({
+                    "description": "fresh task environment",
+                    "code": "inspect(typeof globalThis.__x)"
+                }),
+            )
+            .await;
+        assert!(!isolated.is_error, "{:?}", isolated.error);
+        let isolated_text: String = isolated
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(isolated_text.contains("undefined"), "{isolated_text}");
+
+        // Validation and escalation refusals happen before any program runs.
+        let missing = run_second
+            .execute(&ctx, json!({ "description": "missing code" }))
+            .await;
+        assert!(missing.is_error);
+        assert_eq!(missing.error.unwrap().code, codes::INVALID_TOOL_ARGUMENTS);
+        let escalated = run_second
+            .execute(
+                &ctx,
+                json!({
+                    "description": "escalation",
+                    "code": "inspect(1)",
+                    "sandbox_permissions": "danger-full-access"
+                }),
+            )
+            .await;
+        assert!(escalated.is_error);
+        assert_eq!(escalated.error.unwrap().code, codes::INVALID_TOOL_ARGUMENTS);
+
+        runtime.end_task_session_for(Some(2)).await;
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

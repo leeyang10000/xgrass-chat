@@ -53,7 +53,9 @@ test("only unchanged Windows debug sidecars skip copying", async (t) => {
 
 test("packaging config and build scripts contain no FRP download/distribution chain", () => {
   const tauri = JSON.parse(read("src-tauri/tauri.conf.json"));
-  assert.deepEqual(tauri.bundle.externalBin, ["binaries/cua-driver", "binaries/xgrass-harness"]);
+  assert.deepEqual(tauri.bundle.externalBin, ["binaries/xgrass-harness"]);
+  assert.equal(existsSync(join(root, "scripts/fetch-cua-driver.mjs")), false);
+  assert.ok(!/cua-driver-rs|cua-driver mcp/i.test(read("THIRD_PARTY_NOTICES.md")));
   const prepare = read("scripts/prepare-sidecar.mjs");
   assert.ok(!/frpc|frps|fetch-frp/i.test(prepare), "prepare-sidecar must not fetch/package legacy FRP");
   const dockerfile = read("deploy/docker/Dockerfile.harness");

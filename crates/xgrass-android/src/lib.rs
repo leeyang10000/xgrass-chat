@@ -284,6 +284,9 @@ mod tests {
                     accessibility_bound: true,
                     remaining_ms: Some(600_000),
                     reason: None,
+                    route: "main".into(),
+                    surface_epoch: 0,
+                    allow_local_ocr: false,
                 }),
                 calls: AtomicU64::new(0),
             }

@@ -454,12 +454,13 @@ test("tauri wrapper gives cargo a space-free runner path when workspace has spac
   }
 });
 
-test("package script keeps pretauri and delegates through the wrapper", () => {
+test("package script delegates through the wrapper and prepares the new CUA runtime", () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-  assert.equal(pkg.scripts.pretauri, "node scripts/fetch-cua-driver.mjs");
+  assert.equal(pkg.scripts.pretauri, undefined);
   assert.equal(pkg.scripts.tauri, "node scripts/tauri.mjs");
   const tauriConf = JSON.parse(readFileSync(join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
-  assert.match(tauriConf.build.beforeDevCommand, /fetch-cua-driver\.mjs/);
+  assert.match(tauriConf.build.beforeDevCommand, /prepare-cua\.mjs/);
+  assert.doesNotMatch(tauriConf.build.beforeDevCommand, /fetch-cua-driver/);
   assert.match(tauriConf.build.beforeDevCommand, /tauri-dev-frontend\.mjs/);
   const frontend = readFileSync(join(ROOT, "scripts", "tauri-dev-frontend.mjs"), "utf8");
   assert.match(frontend, /prepare-sidecar\.mjs/);

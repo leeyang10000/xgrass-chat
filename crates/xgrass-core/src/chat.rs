@@ -1110,6 +1110,8 @@ impl ChatService {
             "cuaAllowSystemInput": stored.cua_allow_system_input(),
             "cuaAutoApprove": stored.cua_auto_approve_name(),
             "cuaAlwaysAllowApps": stored.cua_always_allow_apps,
+            "cuaShowPreview": stored.cua_show_preview(),
+            "cuaShowAnimations": stored.cua_show_animations(),
             "cuaStatus": self.inner.cua.status().view(),
             "cuaAllowedApps": self.inner.cua.allowed_apps(),
             "httpProxy": stored.http_proxy,
@@ -1123,9 +1125,21 @@ impl ChatService {
     }
 
     /// Forget every desktop grant: session scopes and the persisted allow list.
+    /// If the policy was "always", also restore "ask" so the next request is
+    /// never silently auto-approved.
     pub fn revoke_cua(&self) -> Value {
         self.inner.cua.revoke_all();
         self.inner.cua.revoke_persistent();
+        let mut settings = self.inner.settings.read().expect("settings lock").clone();
+        if settings.cua_auto_approve_name() == "always" {
+            settings.cua_auto_approve = Some("ask".into());
+            if let Err(error) = Settings::save(&self.inner.db, &settings) {
+                tracing::warn!("revoke cua: save reset policy failed: {error}");
+            }
+            *self.inner.settings.write().expect("settings lock") = settings.clone();
+            self.inner.cua.apply_settings(&settings);
+            self.publish_host_settings();
+        }
         self.inner.cua.status().view()
     }
 
@@ -1203,6 +1217,8 @@ impl ChatService {
         }
         let previous_browser_enabled = settings.browser_enabled();
         let previous_persist_login = settings.browser_persist_login();
+        let previous_cua_enabled = settings.cua_enabled();
+        let previous_cua_system_input = settings.cua_allow_system_input();
         let previous_chat_k = settings.context_size_k();
         settings.merge(patch);
         if self.inner.environment.is_mobile() {
@@ -1239,6 +1255,17 @@ impl ChatService {
         }
         if settings.cua_enabled() && !self.inner.environment.is_mobile() {
             self.inner.cua.spawn_install(self.inner.events.clone());
+        }
+        if !self.inner.environment.is_mobile() {
+            if previous_cua_enabled && !settings.cua_enabled() {
+                // Turning the main switch off immediately terminates live
+                // desktop control without deleting remembered app records.
+                self.inner.cua.revoke_all();
+            } else if settings.cua_enabled()
+                && previous_cua_system_input != settings.cua_allow_system_input()
+            {
+                self.inner.cua.cancel_sessions();
+            }
         }
         // The context slider is deliberately a hot patch: rebuilding the
         // runtime would cancel the current turn on every drag. A worker-only
@@ -5015,16 +5042,18 @@ pub(crate) fn assemble_worker_pipeline(
     };
     if wants_cua {
         pipeline.add_dynamic(env.cua.dynamic_provider(env.supports_images, task_id));
-        allowed_mcp.push(crate::capability::CUA_SERVER.to_string());
-        pipeline.add_gate(Arc::new(
-            crate::cua::CuaConsentGate::new(
-                env.cua.shared.clone(),
-                task_id,
-                task_name.to_string(),
-                allow_system_input,
-            )
-            .with_mobile(env.cua.mobile_backend()),
-        ));
+        if mobile {
+            allowed_mcp.push(crate::capability::CUA_SERVER.to_string());
+            pipeline.add_gate(Arc::new(
+                crate::cua::CuaConsentGate::new(
+                    env.cua.shared.clone(),
+                    task_id,
+                    task_name.to_string(),
+                    allow_system_input,
+                )
+                .with_mobile(env.cua.mobile_backend()),
+            ));
+        }
     }
     // Running apps visible to this task: add their stdio MCP providers and
     // allowed server names. Starting/stopping an app never mutates this
@@ -5649,6 +5678,11 @@ async fn build_runtime(
         .is_some();
     if mobile {
         // Embedded phone nodes do not execute desktop Apps runtimes.
+    } else if cfg!(test) {
+        // Unit tests construct many ChatServices. Autostarting five built-in
+        // Node apps per service leaks children that inherit the test stdout
+        // handle, so a piped `cargo test` never sees EOF. Tests that need
+        // running builtins call `apps.autostart` and `shutdown_capabilities`.
     } else {
         apps.autostart(config.browser_enabled && browser_engine_ready)
             .await;
@@ -6020,6 +6054,7 @@ impl SandboxApproval for UiSandboxApproval {
             justification: request.justification,
             command: None,
             rememberable: false,
+            task_id: None,
         });
         matches!(
             rx.await.unwrap_or(ApprovalDecision::Deny),
@@ -9560,7 +9595,7 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_terminal_autostarts_and_is_visible_read_only_in_meta() {
-        let (service, root) = test_service("builtin-terminal-meta").await;
+        let (service, root) = test_service_with_builtins("builtin-terminal-meta").await;
         let apps = service.apps_list();
         let terminal = apps
             .apps
@@ -10453,6 +10488,12 @@ mod tests {
         config.data_dir = data;
         config.apps_root = Some(root.join("apps"));
         let service = ChatService::new(config).await.unwrap();
+        (service, root)
+    }
+
+    async fn test_service_with_builtins(prefix: &str) -> (ChatService, PathBuf) {
+        let (service, root) = test_service(prefix).await;
+        service.inner.apps.autostart(false).await;
         (service, root)
     }
 
@@ -11835,6 +11876,10 @@ mod tests {
         assert_eq!(view["browserAlwaysAllowOrigins"], json!([]));
         assert_eq!(view["cuaAutoApprove"], "ask");
         assert_eq!(view["cuaAlwaysAllowApps"], json!([]));
+        // Missing old fields default on only when CUA is enabled; status view
+        // exposes the effective booleans for the UI.
+        assert_eq!(view["cuaShowPreview"], false);
+        assert_eq!(view["cuaShowAnimations"], false);
         assert_eq!(view["browserProfileBusy"], false);
         assert_eq!(view["browserRestartRequired"], false);
         let cleared = service.clear_browser_profile().await.unwrap();
@@ -11869,11 +11914,23 @@ mod tests {
         );
         assert_eq!(view["cuaAllowedApps"], json!(["C:\\Windows\\notepad.exe"]));
 
-        // Revoke clears session grants and the persisted allow list.
+        // Revoke clears session grants, the persisted allow list, and turns an
+        // "always" policy back to "ask" so the next request cannot auto-approve.
         service.revoke_cua();
         let view = settings_view_or_timeout(&service).await;
         assert_eq!(view["cuaAlwaysAllowApps"], json!([]));
         assert_eq!(view["cuaAllowedApps"], json!([]));
+        assert_eq!(view["cuaAutoApprove"], "ask");
+        assert_eq!(
+            service
+                .inner
+                .db
+                .load_settings()
+                .unwrap()
+                .cua_auto_approve
+                .as_deref(),
+            Some("ask")
+        );
         assert!(service
             .inner
             .db
@@ -15492,7 +15549,7 @@ mod tests {
 
     #[tokio::test]
     async fn running_app_injection_reaches_next_worker_pipeline_and_stops_next_snapshot() {
-        let (service, root) = test_service("app-injection").await;
+        let (service, root) = test_service_with_builtins("app-injection").await;
         let manager = service.inner.apps.manager.clone();
         let source = root.join("src-inject");
         write_test_app_source(
@@ -15857,7 +15914,7 @@ mod tests {
         use xgrass_harness::llm::ContentBlock;
         use xgrass_harness::tool::ToolContext;
 
-        let (service, root) = test_service("app-activity").await;
+        let (service, root) = test_service_with_builtins("app-activity").await;
         service.start();
         let injection = service.inner.apps.worker_injection(77, &[]);
         let provider = injection

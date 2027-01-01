@@ -43,7 +43,7 @@ subtle = "2"
 rustls = "0.23"
 tokio-rustls = "0.26"
 yaml_serde = "=0.10.2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "process", "sync", "io-util", "net"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 async-trait = "0.1"

@@ -238,6 +238,8 @@ test("new interface keys reach both dictionaries", () => {
   assert.equal(translate("zh", "todolist.empty"), "暂无待办");
   assert.equal(translate("en", "todolist.count", { count: 3 }), "3 to-dos");
   assert.equal(translate("zh", "todolist.status.inProgress"), "进行中");
+  assert.equal(translate("zh", "approval.openTask"), "打开任务");
+  assert.equal(translate("en", "approval.backToChat"), "Back to chat");
 });
 
 test("unknown locales fall back to Chinese", () => {

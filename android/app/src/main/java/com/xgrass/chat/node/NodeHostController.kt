@@ -42,6 +42,7 @@ data class NodeHostState(
 
 interface NodeControlHandler {
     fun onControlRequest(hostEpoch: String, requestId: String, requestJson: String)
+    fun onControlCancel(hostEpoch: String, requestId: String)
     fun onControlRevoked(hostEpoch: String)
     fun onReleaseTask(hostEpoch: String, grantEpoch: Long, taskId: Long)
 }
@@ -84,6 +85,11 @@ class NodeHostController(
         override fun onControlRequest(hostEpoch: String, requestId: String, requestJson: String) {
             if (ready?.hostEpoch != hostEpoch) return
             controlHandler?.onControlRequest(hostEpoch, requestId, requestJson)
+        }
+
+        override fun onControlCancel(hostEpoch: String, requestId: String) {
+            if (ready?.hostEpoch != hostEpoch) return
+            controlHandler?.onControlCancel(hostEpoch, requestId)
         }
 
         override fun onControlRevoked(hostEpoch: String) {
@@ -229,6 +235,12 @@ class NodeHostController(
         val current = ready ?: return
         if (current.hostEpoch != hostEpoch) return
         NativeHostBridge.pushControlState(hostEpoch, projectionJson)
+    }
+
+    fun cancelControlRequest(hostEpoch: String, requestId: String) {
+        val current = ready ?: return
+        if (current.hostEpoch != hostEpoch) return
+        NativeHostBridge.cancelControlRequest(hostEpoch, requestId)
     }
 
     // -------------------------------------------------------------- management

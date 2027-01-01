@@ -3,14 +3,19 @@ package com.xgrass.chat.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +62,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
@@ -67,9 +73,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.gson.JsonObject
 import com.xgrass.chat.AppContainer
 import com.xgrass.chat.cua.AppEntry
+import com.xgrass.chat.cua.BackgroundScreenState
+import com.xgrass.chat.cua.ChannelResult
 import com.xgrass.chat.cua.ControlPolicy
 import com.xgrass.chat.cua.ControlProjection
 import com.xgrass.chat.cua.GrantResult
+import com.xgrass.chat.cua.OccupyResult
 import com.xgrass.chat.cua.XgrassAccessibilityService
 import com.xgrass.chat.data.CreatedNodeKey
 import com.xgrass.chat.data.NodeKeyMeta
@@ -599,17 +608,30 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val nodeState by container.nodeHost.state.collectAsStateWithLifecycle()
     val projection by container.controlSession.state.collectAsStateWithLifecycle()
+    val taskProgress by container.controlSession.taskProgress.collectAsStateWithLifecycle()
+    val preview by container.controlPreview.state.collectAsStateWithLifecycle()
+    val background by container.backgroundScreen.state.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+    var previewExpanded by rememberSaveable { mutableStateOf(true) }
+    var controlRoute by rememberSaveable { mutableStateOf(ControlProjection.ROUTE_MAIN) }
+    var adbPairPort by rememberSaveable { mutableStateOf("") }
+    var adbPairCode by remember { mutableStateOf("") }
+    var adbConnectPort by rememberSaveable { mutableStateOf("") }
+    var adbBusy by remember { mutableStateOf(false) }
+    var overlayPermitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var accessibilityBound by remember { mutableStateOf(XgrassAccessibilityService.isConnected()) }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var durationMinutes by rememberSaveable { mutableStateOf(10) }
     var allowScreenshot by rememberSaveable { mutableStateOf(false) }
+    var allowLocalOcr by rememberSaveable { mutableStateOf(false) }
     var apps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
     var showPicker by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var notificationsOk by remember { mutableStateOf(checkNotifications(context, container)) }
     val screenshotSupported = Build.VERSION.SDK_INT >= 34
+    val selectionLocked = projection.state == ControlProjection.STATE_ACTIVE ||
+        projection.state == ControlProjection.STATE_PAUSED
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         notificationsOk = granted && checkNotifications(context, container)
@@ -619,23 +641,38 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
     fun refreshAccessibility() {
         accessibilityBound = XgrassAccessibilityService.isConnected() &&
             XgrassAccessibilityService.instance.get()?.accessibilityBound() == true
+        overlayPermitted = Settings.canDrawOverlays(context)
         container.refreshAccessibilityState()
+        container.backgroundScreen.refresh()
     }
 
     LaunchedEffect(Unit) {
         refreshAccessibility()
         notificationsOk = checkNotifications(context, container)
         apps = withContext(Dispatchers.IO) { queryLaunchableApps(context) }
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            container.controlPreview.setInAppVisible(true)
+        }
     }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                refreshAccessibility()
-                notificationsOk = checkNotifications(context, container)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    refreshAccessibility()
+                    notificationsOk = checkNotifications(context, container)
+                    container.controlPreview.setInAppVisible(true)
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    container.controlPreview.setInAppVisible(false)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            container.controlPreview.setInAppVisible(false)
+        }
     }
     LaunchedEffect(projection.state) {
         while (projection.state == ControlProjection.STATE_ACTIVE) {
@@ -668,6 +705,203 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                     }, primary = false)
                     XButton("重新检查", onClick = { refreshAccessibility(); notificationsOk = checkNotifications(context, container) }, primary = false)
                 }
+                NodeInfoLine("常驻通知", if (notificationsOk) "已允许" else "不可用")
+                NodeInfoLine("操作浮层", if (overlayPermitted) "已允许" else "未允许（使用通知和应用内卡片）")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    XButton("检查浮层权限", onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }, primary = false)
+                    XButton("本机读屏测试", onClick = {
+                        error = null
+                        if (!accessibilityBound) {
+                            error = "本机读屏自检失败：无障碍服务未连接。"
+                        } else {
+                            val redacted = com.xgrass.chat.cua.WindowOcr.redact("验证码 123456")
+                            if (redacted == "验证码 ******") {
+                                notice = "本机读屏自检通过：脱敏规则正常；仅测试本地演示文本，未读取窗口、未上传、未产生控制授权。"
+                            } else {
+                                error = "本机读屏自检失败：脱敏规则未通过。"
+                            }
+                        }
+                    }, primary = false)
+                }
+            }
+        }
+
+        XGroupCard {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("目标屏幕", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
+                Text(
+                    "主屏使用当前可见窗口。后台屏在独立虚拟屏上运行，需要 Android 14+ 以及 Shizuku 或本机无线调试；缺失通道时不会改用主屏。",
+                    color = c.muted, fontSize = 12.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    XButton(
+                        "主屏",
+                        onClick = { controlRoute = ControlProjection.ROUTE_MAIN },
+                        primary = controlRoute == ControlProjection.ROUTE_MAIN,
+                        enabled = !selectionLocked,
+                        modifier = Modifier.weight(1f),
+                    )
+                    XButton(
+                        "后台屏",
+                        onClick = { controlRoute = ControlProjection.ROUTE_BACKGROUND },
+                        primary = controlRoute == ControlProjection.ROUTE_BACKGROUND,
+                        enabled = !selectionLocked && screenshotSupported,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (!screenshotSupported) {
+                    Text("当前系统低于 Android 14，后台屏不可用。", color = c.amber, fontSize = 12.sp)
+                }
+                if (controlRoute == ControlProjection.ROUTE_BACKGROUND) {
+                    Text("通道", color = c.secondary, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        XButton(
+                            "Shizuku",
+                            onClick = {
+                                error = null
+                                when (val result = container.backgroundScreen.selectChannel(BackgroundScreenState.CHANNEL_SHIZUKU)) {
+                                    is ChannelResult.Failed -> error = result.message
+                                    else -> Unit
+                                }
+                            },
+                            primary = background.channel == BackgroundScreenState.CHANNEL_SHIZUKU,
+                            enabled = !selectionLocked,
+                            modifier = Modifier.weight(1f),
+                        )
+                        XButton(
+                            "本机无线调试",
+                            onClick = {
+                                error = null
+                                when (val result = container.backgroundScreen.selectChannel(BackgroundScreenState.CHANNEL_ADB)) {
+                                    is ChannelResult.Failed -> error = result.message
+                                    else -> Unit
+                                }
+                            },
+                            primary = background.channel == BackgroundScreenState.CHANNEL_ADB,
+                            enabled = !selectionLocked,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    val phaseText = when (background.phase) {
+                        BackgroundScreenState.PHASE_READY -> "已占用虚拟屏 ${background.displayId}"
+                        BackgroundScreenState.PHASE_CONNECTED -> "通道已连接，等待开始控制"
+                        BackgroundScreenState.PHASE_CONNECTING -> "正在连接…"
+                        BackgroundScreenState.PHASE_PAIRING -> "正在配对…"
+                        BackgroundScreenState.PHASE_OCCUPYING -> "正在占用后台屏…"
+                        BackgroundScreenState.PHASE_UNSUPPORTED -> "当前系统不支持后台屏"
+                        BackgroundScreenState.PHASE_FAILED -> "通道失败（${background.reason ?: "failed"}）"
+                        else -> "未连接"
+                    }
+                    NodeInfoLine("后台屏状态", phaseText)
+                    if (background.channel == BackgroundScreenState.CHANNEL_SHIZUKU) {
+                        Text(
+                            if (background.shizukuInstalled) {
+                                if (background.shizukuGranted) "Shizuku 已授权。" else "检测到 Shizuku，需要授权后才能占用后台屏。"
+                            } else {
+                                "未检测到 Shizuku。请先安装并启动 Shizuku。"
+                            },
+                            color = c.muted, fontSize = 12.sp,
+                        )
+                        XButton(
+                            "请求 Shizuku 授权",
+                            onClick = {
+                                error = null
+                                notice = null
+                                when (val result = container.backgroundScreen.connectShizuku()) {
+                                    is ChannelResult.Failed -> error = result.message
+                                    ChannelResult.Pending -> notice = "请在 Shizuku 弹窗中允许 Xgrass。"
+                                    ChannelResult.Ok -> notice = "Shizuku 通道已连接。"
+                                }
+                            },
+                            primary = false,
+                            enabled = !selectionLocked,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (background.channel == BackgroundScreenState.CHANNEL_ADB) {
+                        Text("在系统「开发者选项 → 无线调试」打开配对对话框，把配对端口和 6 位配对码填到下面。配对在本应用内完成；配对码只留在内存，不会写入日志或磁盘。配对成功后再填连接端口。", color = c.muted, fontSize = 12.sp)
+                        XTextField(
+                            value = adbPairPort,
+                            onValueChange = { adbPairPort = it.filter(Char::isDigit).take(5) },
+                            placeholder = "配对端口",
+                            keyboardType = KeyboardType.Number,
+                            enabled = !selectionLocked && !adbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        XTextField(
+                            value = adbPairCode,
+                            onValueChange = { adbPairCode = it.filter(Char::isDigit).take(6) },
+                            placeholder = "6 位配对码",
+                            password = true,
+                            keyboardType = KeyboardType.NumberPassword,
+                            enabled = !selectionLocked && !adbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        XButton(
+                            if (adbBusy && background.phase == BackgroundScreenState.PHASE_PAIRING) "正在配对…" else "配对",
+                            onClick = {
+                                error = null
+                                notice = null
+                                val port = adbPairPort.toIntOrNull() ?: 0
+                                val code = adbPairCode
+                                adbBusy = true
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        container.backgroundScreen.pairAdb(port, code)
+                                    }
+                                    adbBusy = false
+                                    when (result) {
+                                        is ChannelResult.Failed -> error = result.message
+                                        else -> {
+                                            notice = "配对完成，请输入连接端口。"
+                                            adbPairCode = ""
+                                        }
+                                    }
+                                }
+                            },
+                            primary = false,
+                            enabled = !selectionLocked && !adbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        XTextField(
+                            value = adbConnectPort,
+                            onValueChange = { adbConnectPort = it.filter(Char::isDigit).take(5) },
+                            placeholder = "连接端口",
+                            keyboardType = KeyboardType.Number,
+                            enabled = !selectionLocked && !adbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        XButton(
+                            if (adbBusy && background.phase == BackgroundScreenState.PHASE_CONNECTING) "正在连接…" else "连接无线调试",
+                            onClick = {
+                                error = null
+                                notice = null
+                                val port = adbConnectPort.toIntOrNull() ?: 0
+                                adbBusy = true
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        container.backgroundScreen.connectAdb(port)
+                                    }
+                                    adbBusy = false
+                                    when (result) {
+                                        is ChannelResult.Failed -> error = result.message
+                                        else -> notice = "本机无线调试通道已连接。"
+                                    }
+                                }
+                            },
+                            primary = false,
+                            enabled = !selectionLocked && !adbBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
             }
         }
 
@@ -679,7 +913,7 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                     "选择允许的应用（已选 ${selected.size}）",
                     onClick = { showPicker = true },
                     primary = false,
-                    enabled = projection.state != ControlProjection.STATE_ACTIVE,
+                    enabled = !selectionLocked,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (selected.isNotEmpty()) {
@@ -699,17 +933,24 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                             "$minutes 分钟",
                             onClick = { durationMinutes = minutes },
                             primary = durationMinutes == minutes,
-                            enabled = projection.state != ControlProjection.STATE_ACTIVE,
+                            enabled = !selectionLocked,
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
                 SectionSwitchRow(
+                    title = "端侧文字识别",
+                    hint = if (screenshotSupported) "默认关闭。控件树缺少文字时，在本机离线识别中英文并脱敏；识别文字不会变成可点击控件。"
+                    else "当前系统低于 Android 14，不支持本地窗口识别，仅提供控件树。",
+                    checked = allowLocalOcr && screenshotSupported,
+                    enabled = screenshotSupported && !selectionLocked,
+                ) { allowLocalOcr = it }
+                SectionSwitchRow(
                     title = "允许窗口截图",
-                    hint = if (screenshotSupported) "默认关闭。开启后，若模型支持图片且任务显式请求，才会截取当前获准窗口（不落盘、不写日志）。"
+                    hint = if (screenshotSupported) "默认关闭。开启后，若模型支持图片且任务显式请求，才会把当前获准窗口画面发给模型（不落盘、不写日志）。"
                     else "当前系统低于 Android 14，不支持窗口截图，仅提供控件信息。",
                     checked = allowScreenshot && screenshotSupported,
-                    enabled = screenshotSupported && projection.state != ControlProjection.STATE_ACTIVE,
+                    enabled = screenshotSupported && !selectionLocked,
                 ) { allowScreenshot = it }
                 XNoticeBanner(
                     "模型与远程客户端可能看到：所选应用的窗口文本、控件角色/可用动作/边界，以及你开启截图后的窗口图像。密码框文本与动作会被过滤；Xgrass 自身、系统授权/安装/锁屏/支付界面不会被操作，遇到时任务停止并请求人工接管。",
@@ -722,17 +963,44 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("当前状态", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
                 val active = projection.state == ControlProjection.STATE_ACTIVE
+                if (active || projection.state == ControlProjection.STATE_PAUSED) {
+                    Text(
+                        if (projection.route == ControlProjection.ROUTE_BACKGROUND) "目标：后台屏" else "目标：主屏",
+                        color = c.secondary, fontSize = 12.sp,
+                    )
+                }
                 Text(
                     when (projection.state) {
                         ControlProjection.STATE_ACTIVE -> "控制中 · 剩余 ${formatRemaining(projection.remainingMs)}"
                         ControlProjection.STATE_EXPIRED -> "已失效（${projection.reason ?: "expired"}），需要重新授权"
                         ControlProjection.STATE_NEEDS_ACCESSIBILITY -> "需要开启无障碍服务"
                         ControlProjection.STATE_READY_TO_GRANT -> "可授权"
-                        ControlProjection.STATE_PAUSED -> "已暂停"
+                        ControlProjection.STATE_PAUSED -> if (projection.reason == "sensitive_ui") {
+                            "已暂停 · 请你接管 · 剩余 ${formatRemaining(projection.remainingMs)}"
+                        } else {
+                            "已暂停 · 剩余 ${formatRemaining(projection.remainingMs)}"
+                        }
                         else -> "未开启"
                     },
                     color = if (active) c.green else c.secondary, fontSize = 14.sp, fontWeight = FontWeight.Medium,
                 )
+                if (taskProgress != null && (active || projection.state == ControlProjection.STATE_PAUSED)) {
+                    val task = taskProgress!!
+                    val appName = task.appLabel.ifBlank { task.packageName.ifBlank { "手机" } }
+                    val phaseText = when {
+                        projection.state == ControlProjection.STATE_PAUSED && projection.reason == "sensitive_ui" -> "等待你接管"
+                        projection.state == ControlProjection.STATE_PAUSED -> "已暂停"
+                        task.phase == com.xgrass.chat.cua.ControlTaskProgress.PHASE_ACTING -> "正在操作"
+                        else -> "正在查看"
+                    }
+                    Text(
+                        "当前任务：$appName · $phaseText${if (task.steps > 0) " · 已执行 ${task.steps} 步" else ""}",
+                        color = c.text, fontSize = 13.sp,
+                    )
+                }
+                if (projection.state == ControlProjection.STATE_PAUSED && projection.reason == "sensitive_ui") {
+                    Text("当前页面涉及验证码或支付，已停止读取和输入；计时继续。请本人处理后点「继续控制」重新观察，不会重放上一动作。", color = c.amber, fontSize = 12.sp)
+                }
                 Text("锁屏、手动停止、超时、无障碍解绑、节点停止、进程重建或远端撤销都会立即使授权失效；不会持久化，也不会自动恢复。", color = c.muted, fontSize = 12.sp)
                 if (!notificationsOk) {
                     XNoticeBanner("通知不可用：必须先允许通知并保持常驻通知可见，才能开始限时控制。", tone = NoticeTone.Warn)
@@ -752,9 +1020,29 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                 if (error != null) ErrorBanner(error!!)
                 if (notice != null) XNoticeBanner(notice!!, tone = NoticeTone.Info)
                 if (active) {
+                    XButton("暂停控制", onClick = {
+                        container.controlSession.pause("manual_pause")
+                        notice = "已暂停控制，倒计时继续；继续前需要重新观察窗口"
+                        error = null
+                    }, primary = false, modifier = Modifier.fillMaxWidth())
+                }
+                if (projection.state == ControlProjection.STATE_PAUSED) {
+                    XButton("继续控制", onClick = {
+                        error = null
+                        when (val result = container.controlSession.resume(container.controlSession.ownerTaskId())) {
+                            is GrantResult.Rejected -> error = result.message
+                            is GrantResult.Granted -> {
+                                notice = "已继续控制，请重新观察窗口"
+                                container.dispatchControlProjection()
+                            }
+                        }
+                    }, modifier = Modifier.fillMaxWidth())
+                }
+                if (active || projection.state == ControlProjection.STATE_PAUSED) {
                     XButton("停止控制", onClick = {
                         container.controlSession.revoke("manual_stop")
                         container.controlExecutor.invalidateForGrantChange()
+                        container.backgroundScreen.release("manual_stop")
                         container.dispatchControlProjection()
                         notice = "已停止控制，后续动作会被拒绝"
                         error = null
@@ -772,21 +1060,124 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                         } else if (!notificationsOk) {
                             error = "通知不可用，请在系统设置中允许通知后重试。"
                         } else {
+                            val route = controlRoute
+                            if (route == ControlProjection.ROUTE_BACKGROUND) {
+                                when (val occupied = container.backgroundScreen.occupy(selected)) {
+                                    is OccupyResult.Failed -> {
+                                        error = occupied.message
+                                        return@XButton
+                                    }
+                                    is OccupyResult.Occupied -> Unit
+                                }
+                            }
                             when (val result = container.controlSession.grant(
                                 packages = selected,
                                 durationMs = durationMinutes * 60_000L,
                                 allowScreenshot = allowScreenshot && screenshotSupported,
                                 accessibilityBound = accessibilityBound,
                                 notificationsAvailable = notificationsOk,
+                                route = route,
+                                allowLocalOcr = allowLocalOcr && screenshotSupported,
+                                backgroundReady = route != ControlProjection.ROUTE_BACKGROUND || container.backgroundScreen.isReady(),
+                                backgroundSupported = screenshotSupported,
                             )) {
-                                is GrantResult.Rejected -> error = result.message
+                                is GrantResult.Rejected -> {
+                                    if (route == ControlProjection.ROUTE_BACKGROUND) {
+                                        container.backgroundScreen.release("grant_rejected")
+                                    }
+                                    error = result.message
+                                }
                                 is GrantResult.Granted -> {
-                                    notice = "已开启 ${durationMinutes} 分钟限时控制"
+                                    notice = if (route == ControlProjection.ROUTE_BACKGROUND) {
+                                        "已开启 ${durationMinutes} 分钟后台屏控制"
+                                    } else {
+                                        "已开启 ${durationMinutes} 分钟限时控制"
+                                    }
                                     container.dispatchControlProjection()
                                 }
                             }
                         }
                     }, enabled = nodeState.phase == NodePhase.RUNNING, modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
+
+        XGroupCard {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本机预览 · 只读", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
+                SectionSwitchRow(
+                    title = "本机实时预览",
+                    hint = "仅在本机查看当前任务正在操作的已授权窗口；画面不落盘、不进入对话或模型，也不经过模型工具结果。关闭后只停预览，任务继续运行。",
+                    checked = preview.enabled,
+                    onCheckedChange = { container.controlPreview.setEnabled(it) },
+                )
+                if (preview.enabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        XButton(
+                            "标清 360×800",
+                            onClick = { container.controlPreview.setQuality(com.xgrass.chat.cua.PreviewQuality.SD) },
+                            primary = preview.quality == com.xgrass.chat.cua.PreviewQuality.SD,
+                            modifier = Modifier.weight(1f),
+                        )
+                        XButton(
+                            "高清 540×1200",
+                            onClick = { container.controlPreview.setQuality(com.xgrass.chat.cua.PreviewQuality.HD) },
+                            primary = preview.quality == com.xgrass.chat.cua.PreviewQuality.HD,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        XButton(
+                            if (previewExpanded) "收起预览" else "展开预览",
+                            onClick = { previewExpanded = !previewExpanded },
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                        XButton(
+                            "关预览",
+                            onClick = { container.controlPreview.setEnabled(false) },
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (previewExpanded) {
+                        val frame = preview.frame
+                        val bitmap = remember(frame?.bytes) {
+                            frame?.bytes?.let { bytes ->
+                                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()?.asImageBitmap()
+                            }
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(260.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(c.bgSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (bitmap != null) {
+                                Image(
+                                    bitmap = bitmap,
+                                    contentDescription = "手机当前任务只读预览画面",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                val reasonText = when (preview.reason) {
+                                    "sensitive_ui", "paused" -> "已暂停，画面已清除；继续控制后重新采集，不重放上一动作。"
+                                    "task_ended", "expired", "inactive" -> "仅在任务运行期间显示本机预览。"
+                                    "route_unavailable" -> "后台屏预览需先完成后台屏通道；不会回退到主屏。"
+                                    "api_unsupported" -> "当前系统不支持窗口只读预览。"
+                                    "black_frame", "frame_too_large", "capture_failed", "target_lost" ->
+                                        "预览不可用，任务仍在运行；正在重试预览。"
+                                    "disabled" -> "本机预览已关闭。"
+                                    else -> "等待任务开始或首帧…"
+                                }
+                                Text(reasonText, color = c.muted, fontSize = 12.sp, modifier = Modifier.padding(12.dp))
+                            }
+                        }
+                        Text("只读：拖动、缩放或点击预览画面不会向目标应用发送输入；关闭预览不影响显式截图权限。", color = c.muted, fontSize = 11.sp)
+                    }
                 }
             }
         }

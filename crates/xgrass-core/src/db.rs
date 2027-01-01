@@ -210,6 +210,8 @@ impl Db {
                     Ok(apps) => settings.cua_always_allow_apps = apps,
                     Err(error) => warn!("skip invalid cuaAlwaysAllowApps setting: {error}"),
                 },
+                "cuaShowPreview" => settings.cua_show_preview = Some(value != "0"),
+                "cuaShowAnimations" => settings.cua_show_animations = Some(value != "0"),
                 // An empty value is meaningful here: it records an explicit
                 // switch-off so the environment proxy does not come back.
                 "httpProxy" => settings.http_proxy = Some(value),
@@ -320,6 +322,12 @@ impl Db {
             let apps = serde_json::to_string(&settings.cua_always_allow_apps)
                 .map_err(|e| format!("serialize cua always-allow apps: {e}"))?;
             fields.push(("cuaAlwaysAllowApps", apps));
+        }
+        if let Some(value) = settings.cua_show_preview {
+            fields.push(("cuaShowPreview", bool_field(value)));
+        }
+        if let Some(value) = settings.cua_show_animations {
+            fields.push(("cuaShowAnimations", bool_field(value)));
         }
         // Keep an explicit blank so switching the proxy off stays off.
         if let Some(value) = settings.http_proxy.as_deref() {

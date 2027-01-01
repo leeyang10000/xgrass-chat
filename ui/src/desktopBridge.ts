@@ -30,6 +30,99 @@ export interface ScreenshotShortcutState {
   shortcut: string;
 }
 
+export interface CuaPreviewPointer {
+  sequence: number;
+  startedAt: number;
+  reducedMotion: boolean;
+  fromX: number;
+  fromY: number;
+  x: number;
+  y: number;
+  toX: number;
+  toY: number;
+  travelMs: number;
+  dragMs: number;
+  clicks: number;
+  holdMs: number;
+  sourceWidth: number;
+  sourceHeight: number;
+}
+
+export interface CuaPreviewView {
+  id: string;
+  taskId: number;
+  appName: string;
+  title: string;
+  width: number;
+  height: number;
+  state: "starting" | "live" | "error" | string;
+  reason?: string | null;
+  revision: number;
+  pointer?: CuaPreviewPointer | null;
+}
+
+/** Private native preview frame URL; only short-lived preview ids leave Tauri. */
+export function cuaPreviewFrameUrl(id: string, revision: number): string {
+  const base =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)
+      ? `http://cua-preview.localhost/${encodeURIComponent(id)}`
+      : `cua-preview://localhost/${encodeURIComponent(id)}`;
+  return `${base}?v=${revision}`;
+}
+
+export async function cuaPreviewList(): Promise<CuaPreviewView[]> {
+  if (!isTauri) return [];
+  try {
+    return await invoke<CuaPreviewView[]>("cua_preview_list");
+  } catch {
+    return [];
+  }
+}
+
+export async function cuaPreviewClose(id: string): Promise<boolean> {
+  if (!isTauri) return false;
+  try {
+    return await invoke<boolean>("cua_preview_close", { id });
+  } catch {
+    return false;
+  }
+}
+
+export async function cuaPreviewRetry(id: string): Promise<void> {
+  if (!isTauri) return;
+  await invoke("cua_preview_retry", { id });
+}
+
+export async function cuaPreviewSetVisible(
+  id: string,
+  visible: boolean,
+): Promise<void> {
+  if (!isTauri) return;
+  await invoke("cua_preview_set_visible", { id, visible });
+}
+
+export async function cuaPreviewSetSize(
+  id: string,
+  maxEdge: number,
+): Promise<void> {
+  if (!isTauri) return;
+  await invoke("cua_preview_set_size", { id, maxEdge });
+}
+
+export async function onCuaPreviews(
+  listener: (previews: CuaPreviewView[]) => void,
+): Promise<() => void> {
+  if (!isTauri) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<CuaPreviewView[]>("cua-preview-updated", (event) => {
+      if (Array.isArray(event.payload)) listener(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
 function requireTauri(): void {
   if (!isTauri) {
     throw new Error("此功能仅在桌面应用中可用");

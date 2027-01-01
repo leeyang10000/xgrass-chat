@@ -216,7 +216,7 @@ fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
 /// The Windows path cannot go through `tokio::process::Command` because it does
 /// not expose `STARTUPINFO.wShowWindow`; without `STARTF_USESHOWWINDOW` +
 /// `SW_HIDE`, Windows 11 may still surface the default Windows Terminal host.
-fn spawn_stdio(
+pub(crate) fn spawn_stdio(
     command: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
@@ -266,7 +266,7 @@ fn drain_stderr(stderr: tokio::process::ChildStderr) {
 
 /// Stdio transport that owns its child process tree. `RunningService::cancel`
 /// closes the transport, and dropping it also kills the whole tree on Windows.
-struct StdioChildProcess {
+pub(crate) struct StdioChildProcess {
     #[cfg(windows)]
     transport:
         AsyncRwTransport<RoleClient, tokio::process::ChildStdout, tokio::process::ChildStdin>,

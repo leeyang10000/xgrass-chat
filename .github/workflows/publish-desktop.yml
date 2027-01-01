@@ -99,7 +99,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
 
@@ -123,8 +123,8 @@ jobs:
       - name: Install UI dependencies
         run: pnpm --dir ui install --frozen-lockfile
 
-      - name: Fetch pinned Cua Driver sidecar
-        run: node scripts/fetch-cua-driver.mjs
+      - name: Prepare pinned DeepSeek CUA runtime
+        run: node scripts/prepare-cua.mjs --verify
 
       - name: Build and verify native harness sidecar before release
         run: node scripts/prepare-sidecar.mjs --release

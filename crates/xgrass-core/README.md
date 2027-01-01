@@ -56,4 +56,4 @@ Real browser tests: `cargo test -p xgrass-core --test real_browser -- --ignored`
 
 - Depends on `xgrass-app`, `xgrass-harness`, and `xgrass-sandbox`. Heaviest crate in the workspace.
 - No HTTP surface. Embed this crate in-process; expose HTTP with [`xgrass-host`](../xgrass-host/README.md).
-- CUA driver version must stay in sync with `scripts/fetch-cua-driver.mjs` and `src/cua.rs`.
+- Desktop CUA pins the DeepSeek Harness `cua-mcp` runtime in `vendor/deepseek-cua/`; rebuild it with `scripts/prepare-cua.mjs`.

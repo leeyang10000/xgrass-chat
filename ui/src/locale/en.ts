@@ -231,7 +231,13 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.cua.systemInput": "Allow real keyboard and mouse",
   "settings.capabilities.cua.systemInputHint":
     "Off by default. Turn on only when a task truly needs real input (scroll, drag, coordinate clicks); it affects your actual desktop.",
-  "settings.capabilities.cua.status": "Driver",
+  "settings.capabilities.cua.showPreview": "Show live preview",
+  "settings.capabilities.cua.showPreviewHint":
+    "On by default. Shows only the granted window the current session is operating; closing it stops that preview while the task keeps running.",
+  "settings.capabilities.cua.showAnimations": "Show operation animations",
+  "settings.capabilities.cua.showAnimationsHint":
+    "On by default. Turning animations off still marks the active window and pointer and follows the system reduced-motion setting.",
+  "settings.capabilities.cua.status": "Runtime",
   "settings.capabilities.cua.check": "Check",
   "settings.capabilities.cua.state.not-installed": "Not installed",
   "settings.capabilities.cua.state.installing": "Installing…",
@@ -241,8 +247,20 @@ export const en: Record<LocaleKey, string> = {
   "settings.capabilities.cua.state.unavailable": "Unavailable on this system",
   "settings.capabilities.cua.allowed": "Allowed applications",
   "settings.capabilities.cua.revoke": "Revoke all",
+  "settings.capabilities.cua.revokeAutoConfirm":
+    "Automatic approval is on. Revoking all also resets Desktop permission to “Ask on first access”. Continue?",
   "settings.capabilities.cua.platformHint":
     "Windows 10/11, macOS 14+, and Linux with X11/XWayland are supported. Native Wayland can usually read the accessibility tree but may refuse screenshots or input; the task will be told what is unavailable.",
+  "cuaPreview.window": "App window",
+  "cuaPreview.title": "{title} live preview",
+  "cuaPreview.loading": "Preparing preview…",
+  "cuaPreview.unavailableTaskRunning": "Preview unavailable, task is still running",
+  "cuaPreview.retry": "Retry preview",
+  "cuaPreview.close": "Close preview",
+  "cuaPreview.smaller": "Make preview smaller",
+  "cuaPreview.larger": "Make preview larger",
+  "cuaPreview.resize": "Resize preview",
+  "cuaPreview.imageAlt": "Read-only live preview of {title}",
   "settings.loading": "Loading settings…",
   "settings.error": "Unable to load settings.",
   "settings.retry": "Retry",
@@ -664,6 +682,17 @@ export const en: Record<LocaleKey, string> = {
   "approval.deny": "Deny",
   "approval.allowOnce": "Allow once",
   "approval.alwaysAllow": "Always allow",
+  "approval.rememberThisApp": "Also allow this application later",
+  "approval.alwaysAllowThisApp": "Always allow this application",
+  "approval.oneTimeOnly": "One-time approval; no remember option",
+  "approval.pendingTask": "{name} · waiting for your confirmation",
+  "approval.pendingTaskHint":
+    "Open the task to confirm. Switching views will not submit twice.",
+  "approval.openTask": "Open task",
+  "approval.pendingLead": "Chat is waiting for your confirmation",
+  "approval.pendingLeadHint":
+    "Return to chat to confirm. Switching views will not submit twice.",
+  "approval.backToChat": "Back to chat",
 
   "attachment.previewName": "Preview {name}",
   "attachment.removeName": "Remove {name}",

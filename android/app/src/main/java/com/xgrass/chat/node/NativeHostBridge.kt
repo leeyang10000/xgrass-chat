@@ -8,6 +8,7 @@ import org.json.JSONObject
 interface NativeCallbacks {
     /** Called from a native worker thread; must return quickly and schedule work off-main. */
     fun onControlRequest(hostEpoch: String, requestId: String, requestJson: String)
+    fun onControlCancel(hostEpoch: String, requestId: String)
     fun onControlRevoked(hostEpoch: String)
     fun onReleaseTask(hostEpoch: String, grantEpoch: Long, taskId: Long)
 }
@@ -40,6 +41,7 @@ object NativeHostBridge {
     @JvmStatic external fun nativeStart(configJson: String, callbacks: NativeCallbacks): String
     @JvmStatic external fun nativeStop(hostEpoch: String): Boolean
     @JvmStatic external fun nativeUpdateLan(hostEpoch: String, addressesCsv: String): String
+    @JvmStatic external fun nativeCancelControlRequest(hostEpoch: String, requestId: String)
     @JvmStatic external fun nativeOnControlState(hostEpoch: String, stateJson: String)
     @JvmStatic external fun nativeOnActionResult(
         hostEpoch: String,
@@ -72,6 +74,11 @@ object NativeHostBridge {
     fun pushControlState(hostEpoch: String, stateJson: String) {
         if (!libraryLoaded) return
         runCatching { nativeOnControlState(hostEpoch, stateJson) }
+    }
+
+    fun cancelControlRequest(hostEpoch: String, requestId: String) {
+        if (!libraryLoaded) return
+        runCatching { nativeCancelControlRequest(hostEpoch, requestId) }
     }
 
     fun onActionResult(hostEpoch: String, requestId: String, resultJson: String, image: ByteArray?) {

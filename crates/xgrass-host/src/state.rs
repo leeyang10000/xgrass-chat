@@ -280,7 +280,7 @@ pub fn node_capabilities(
         "apps_remote": desktop_only,
         "attachments": true,
         "browser": desktop_only,
-        "cua": true,
+        "cua": mobile || cfg!(any(target_os = "windows", target_os = "macos")),
         "events": true,
         "relay": relay_active,
         "xgrass_relay_v1": true,
@@ -293,4 +293,18 @@ pub fn node_capabilities(
         "skills": true,
         "workspace": true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_capabilities;
+
+    #[test]
+    fn cua_capability_follows_platform() {
+        let desktop = node_capabilities(false, false, false);
+        let expected_desktop = cfg!(any(target_os = "windows", target_os = "macos"));
+        assert_eq!(desktop["cua"], expected_desktop);
+        let mobile = node_capabilities(false, false, true);
+        assert_eq!(mobile["cua"], true);
+    }
 }

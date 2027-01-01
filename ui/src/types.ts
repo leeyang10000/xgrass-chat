@@ -298,6 +298,10 @@ export interface SettingsView {
   cuaAutoApprove?: "always" | "ask";
   /** Applications remembered by "Always allow". */
   cuaAlwaysAllowApps?: string[];
+  /** Show the live desktop preview (default true while CUA is enabled). */
+  cuaShowPreview?: boolean;
+  /** Show native operation animations; off keeps static window/pointer marks. */
+  cuaShowAnimations?: boolean;
   cuaStatus?: {
     state: string;
     ready: boolean;
@@ -331,6 +335,8 @@ export interface SettingsInput {
   cuaEnabled?: boolean;
   cuaAllowSystemInput?: boolean;
   cuaAutoApprove?: "always" | "ask";
+  cuaShowPreview?: boolean;
+  cuaShowAnimations?: boolean;
   /** Empty clears the saved proxy and reconnects directly. */
   httpProxy?: string;
   /** Chat-model context ceiling in K tokens (8–1024, step 1). */
@@ -728,6 +734,8 @@ export interface LiveApprovalAskSnapshot {
   justification: string;
   command?: string | null;
   rememberable?: boolean;
+  /** Worker task owning this approval; absent for the lead chat. */
+  taskId?: number | null;
 }
 
 /** One pending question overlay in the initial SSE `live-snapshot` frame. */
@@ -858,6 +866,8 @@ export type ChatEvent =
       justification: string;
       command?: string | null;
       rememberable?: boolean;
+      /** Worker task owning this approval; absent for the lead chat. */
+      taskId?: number;
     }
   | {
       type: "approval-dismiss";
@@ -1041,6 +1051,8 @@ export interface ApprovalAsk {
   command?: string;
   /** Desktop/browser approvals allow "Always allow"; sandbox does not. */
   rememberable?: boolean;
+  /** Worker task owning this approval; omitted for lead/sandbox prompts. */
+  taskId?: number;
 }
 
 export interface QuestionOption {

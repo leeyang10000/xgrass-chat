@@ -14,7 +14,9 @@ import androidx.core.app.NotificationCompat
 import com.xgrass.chat.MainActivity
 import com.xgrass.chat.R
 import com.xgrass.chat.XgrassApplication
+import com.xgrass.chat.cua.ControlOverlayController
 import com.xgrass.chat.cua.ControlProjection
+import com.xgrass.chat.cua.ControlTaskProgress
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,7 +33,11 @@ import kotlinx.coroutines.launch
 class NodeHostService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observeJob: Job? = null
+    private var controlObserverJob: Job? = null
     private var tickerJob: Job? = null
+    private var overlayJob: Job? = null
+    private var previewObserverJob: Job? = null
+    private lateinit var overlay: ControlOverlayController
 
     private val container get() = (application as XgrassApplication).container
 
@@ -40,17 +46,67 @@ class NodeHostService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        overlay = ControlOverlayController(
+            context = this,
+            session = container.controlSession,
+            appearance = container.appearance.state,
+            previewState = container.controlPreview.state,
+            onPreviewOutletChanged = { visible ->
+                container.controlPreview.setOverlayVisible(visible)
+            },
+            onOpenChat = {
+                runCatching {
+                    startActivity(
+                        Intent(this, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun notificationEpochMatches(intent: Intent?): Boolean {
+        val expected = intent?.getLongExtra(EXTRA_GRANT_EPOCH, -1L) ?: -1L
+        if (expected < 0L) return true
+        return container.controlSession.tick().grantEpoch == expected
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
         when (action) {
             ACTION_STOP_CONTROL -> {
-                // Revoke first; then make sure the foreground notification reflects it.
-                container.controlSession.revoke("notification_stop")
-                container.controlExecutor.invalidateForGrantChange()
+                // Old notifications from a previous grant generation must not
+                // revoke the phone holder's newer authorization.
+                if (notificationEpochMatches(intent)) {
+                    container.controlSession.revoke("notification_stop")
+                    container.controlExecutor.invalidateForGrantChange()
+                }
                 ensureForeground()
                 observe()
+                refreshOverlay()
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE_CONTROL -> {
+                if (notificationEpochMatches(intent) &&
+                    container.controlSession.state.value.state == ControlProjection.STATE_ACTIVE
+                ) {
+                    container.controlSession.pause("notification_pause")
+                }
+                ensureForeground()
+                observe()
+                refreshOverlay()
+                return START_NOT_STICKY
+            }
+            ACTION_RESUME_CONTROL -> {
+                if (notificationEpochMatches(intent) &&
+                    container.controlSession.state.value.state == ControlProjection.STATE_PAUSED
+                ) {
+                    container.controlSession.resume(container.controlSession.ownerTaskId())
+                }
+                ensureForeground()
+                observe()
+                refreshOverlay()
                 return START_NOT_STICKY
             }
             ACTION_STOP_NODE -> {
@@ -102,27 +158,64 @@ class NodeHostService : Service() {
                 updateNotification()
             }
         }
-        scope.launch {
-            container.controlSession.state.collectLatest {
-                updateNotification()
+        if (controlObserverJob?.isActive != true) {
+            controlObserverJob = scope.launch {
+                container.controlSession.state.collectLatest {
+                    updateNotification()
+                    refreshOverlay()
+                }
+            }
+        }
+        if (overlayJob?.isActive != true) {
+            overlayJob = scope.launch {
+                container.controlSession.taskProgress.collectLatest {
+                    updateNotification()
+                    refreshOverlay()
+                }
+            }
+        }
+        if (previewObserverJob?.isActive != true) {
+            previewObserverJob = scope.launch {
+                container.controlPreview.state.collectLatest {
+                    refreshOverlay()
+                }
             }
         }
         tickerJob = scope.launch {
             while (true) {
-                val active = container.controlSession.state.value.state == ControlProjection.STATE_ACTIVE
-                if (active) {
+                val granted = container.controlSession.state.value.state == ControlProjection.STATE_ACTIVE ||
+                    container.controlSession.state.value.state == ControlProjection.STATE_PAUSED
+                if (granted) {
                     container.controlSession.tick()
                     updateNotification()
+                    refreshOverlay()
                 }
-                kotlinx.coroutines.delay(if (active) 1_000L else 2_000L)
+                kotlinx.coroutines.delay(if (granted) 1_000L else 2_000L)
             }
         }
+    }
+
+    private fun refreshOverlay() {
+        overlay.render(
+            container.controlSession.state.value,
+            container.controlSession.taskProgress.value,
+        )
     }
 
     private fun updateNotification() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching { manager.notify(NOTIFICATION_ID, buildNotification(container.nodeHost.state.value)) }
     }
+
+    private fun pendingServiceAction(action: String, requestCode: Int, grantEpoch: Long?): PendingIntent =
+        PendingIntent.getService(
+            this,
+            requestCode,
+            Intent(this, NodeHostService::class.java).setAction(action).apply {
+                if (grantEpoch != null) putExtra(EXTRA_GRANT_EPOCH, grantEpoch)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
 
     private fun buildNotification(state: NodeHostState): Notification {
         val projection = container.controlSession.tick()
@@ -133,14 +226,31 @@ class NodeHostService : Service() {
             NodePhase.FAILED -> "启动失败：${state.error ?: "未知错误"}"
             NodePhase.STOPPED -> "本机节点已停止"
         }
-        val controlLine = if (projection.isActive) {
-            val seconds = ((projection.remainingMs ?: 0L) / 1000L).coerceAtLeast(0L)
-            val minutes = seconds / 60
-            val rem = seconds % 60
-            "手机控制：剩余 %d:%02d · %d 个应用".format(minutes, rem, projection.packages.size)
+        val paused = projection.state == ControlProjection.STATE_PAUSED
+        val grantActive = projection.isActive || paused
+        val task = container.controlSession.taskProgress.value
+        val seconds = ((projection.remainingMs ?: 0L) / 1000L).coerceAtLeast(0L)
+        val minutes = seconds / 60
+        val rem = seconds % 60
+        val taskLine = if (grantActive && task != null) {
+            val app = task.appLabel.ifBlank { task.packageName.ifBlank { "手机" } }
+            val phase = when {
+                paused && projection.reason == "sensitive_ui" -> "等待你接管"
+                paused -> "已暂停"
+                task.phase == ControlTaskProgress.PHASE_ACTING -> "正在操作"
+                else -> "正在查看"
+            }
+            val steps = if (task.steps > 0) " · 已执行 ${task.steps} 步" else ""
+            "$app · $phase$steps"
+        } else ""
+        val controlLine = if (grantActive) {
+            val stateLabel = if (paused) "已暂停" else "剩余 %d:%02d".format(minutes, rem)
+            if (!paused) "手机控制：$stateLabel · ${projection.packages.size} 个应用"
+            else "手机控制：已暂停 · 剩余 %d:%02d · ${projection.packages.size} 个应用".format(minutes, rem)
         } else {
             "手机控制：未开启"
         }
+        val fullText = if (taskLine.isNotBlank()) "$nodeLine\n$taskLine\n$controlLine" else "$nodeLine\n$controlLine"
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -153,27 +263,24 @@ class NodeHostService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_NODE)
             .setSmallIcon(R.drawable.ic_stat_brand)
             .setContentTitle("Xgrass 本机节点")
-            .setContentText(nodeLine)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$nodeLine\n$controlLine"))
+            .setContentText(if (taskLine.isNotBlank()) taskLine else nodeLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(fullText))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-        if (projection.isActive) {
-            val stopControl = PendingIntent.getService(
-                this,
-                2101,
-                Intent(this, NodeHostService::class.java).setAction(ACTION_STOP_CONTROL),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+        if (grantActive) {
+            if (paused) {
+                val resume = pendingServiceAction(ACTION_RESUME_CONTROL, 2103, projection.grantEpoch)
+                builder.addAction(R.drawable.ic_stat_brand, "继续控制", resume)
+            } else {
+                val pause = pendingServiceAction(ACTION_PAUSE_CONTROL, 2104, projection.grantEpoch)
+                builder.addAction(R.drawable.ic_stat_brand, "暂停控制", pause)
+            }
+            val stopControl = pendingServiceAction(ACTION_STOP_CONTROL, 2101, projection.grantEpoch)
             builder.addAction(R.drawable.ic_stat_brand, "停止控制", stopControl)
         }
-        val stopNode = PendingIntent.getService(
-            this,
-            2102,
-            Intent(this, NodeHostService::class.java).setAction(ACTION_STOP_NODE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val stopNode = pendingServiceAction(ACTION_STOP_NODE, 2102, projection.grantEpoch)
         builder.addAction(R.drawable.ic_stat_brand, "停止节点", stopNode)
         return builder.build()
     }
@@ -194,10 +301,15 @@ class NodeHostService : Service() {
 
     override fun onDestroy() {
         // Invalidate authorization before releasing native resources.
+        runCatching { overlay.hide() }
         runCatching { container.controlSession.invalidateForNodeStop() }
         runCatching { container.controlExecutor.invalidateForGrantChange() }
         runCatching { container.nodeHost.requestStopNow() }
+        runCatching { container.controlPreview.clearFrame() }
         observeJob?.cancel()
+        controlObserverJob?.cancel()
+        overlayJob?.cancel()
+        previewObserverJob?.cancel()
         tickerJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -206,9 +318,12 @@ class NodeHostService : Service() {
     companion object {
         const val NOTIFICATION_ID = 4200
         const val CHANNEL_NODE = "xgrass_node_host"
+        const val EXTRA_GRANT_EPOCH = "com.xgrass.chat.node.GRANT_EPOCH"
         const val ACTION_START = "com.xgrass.chat.node.START"
         const val ACTION_STOP_NODE = "com.xgrass.chat.node.STOP_NODE"
         const val ACTION_STOP_CONTROL = "com.xgrass.chat.node.STOP_CONTROL"
+        const val ACTION_PAUSE_CONTROL = "com.xgrass.chat.node.PAUSE_CONTROL"
+        const val ACTION_RESUME_CONTROL = "com.xgrass.chat.node.RESUME_CONTROL"
 
         fun start(context: Context) {
             runCatching {

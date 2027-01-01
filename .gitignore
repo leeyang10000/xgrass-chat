@@ -8,6 +8,8 @@
 /src-tauri/target
 /src-tauri/gen
 /src-tauri/binaries
+/cua-runtime
+/cua-runtime.staging-*
 /src-tauri/icons/android
 /src-tauri/icons/ios
 /.xgrass-chat

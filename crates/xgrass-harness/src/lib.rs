@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod compaction;
+pub mod cua_mcp;
 pub mod host;
 pub mod http;
 pub mod jobs;

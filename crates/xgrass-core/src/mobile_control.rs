@@ -37,11 +37,33 @@ pub struct MobileControlProjection {
     pub remaining_ms: Option<u64>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// `main` (default for old projections) or `background`.
+    #[serde(default)]
+    pub route: String,
+    /// Screen/surface instance epoch bound by the phone holder's grant.
+    #[serde(default)]
+    pub surface_epoch: u64,
+    /// Whether on-device OCR is separately allowed for this grant.
+    #[serde(default)]
+    pub allow_local_ocr: bool,
 }
 
 impl MobileControlProjection {
     pub fn active(&self) -> bool {
         self.state == "Active"
+    }
+
+    pub fn effective_route(&self) -> &str {
+        let route = self.route.trim();
+        if route.is_empty() {
+            "main"
+        } else {
+            route
+        }
+    }
+
+    pub fn expired_without_revoke(&self) -> bool {
+        self.state == "Paused" || self.state == "Expired"
     }
 
     /// Structured refusal code when control cannot be used right now.
@@ -51,8 +73,9 @@ impl MobileControlProjection {
         }
         Some(match self.state.as_str() {
             "Expired" => "CONTROL_EXPIRED",
+            "Paused" => "CONTROL_PAUSED",
             "NeedsAccessibility" => "ACCESSIBILITY_UNAVAILABLE",
-            "ReadyToGrant" | "Off" | "Paused" | "" => "CONTROL_NOT_GRANTED",
+            "ReadyToGrant" | "Off" | "" => "CONTROL_NOT_GRANTED",
             _ => "CONTROL_NOT_GRANTED",
         })
     }
@@ -89,6 +112,16 @@ pub struct MobileActionRequest {
     pub op: String,
     pub args: Value,
     pub timeout_ms: u64,
+    /// Trusted route and screen epoch carried outside model-controlled `args`.
+    /// Old bridge requests omit them and default to `main` / `0`.
+    #[serde(default = "default_mobile_route")]
+    pub route: String,
+    #[serde(default)]
+    pub surface_epoch: u64,
+}
+
+fn default_mobile_route() -> String {
+    "main".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -154,6 +187,11 @@ pub trait MobileControlBackend: Send + Sync {
     /// timed grant.
     fn release_task(&self, host_epoch: &str, grant_epoch: u64, task_id: i64);
 
+    /// Tell the phone to settle one pending request as cancelled even if the
+    /// Rust caller's future was dropped by a timeout. Default no-op for fake
+    /// backends.
+    fn cancel_request(&self, _host_epoch: &str, _request_id: &str) {}
+
     /// Explicit revocation ends the whole phone grant.
     fn revoke(&self);
 
@@ -189,6 +227,7 @@ pub fn outcome_for_code(tool_name: &str, code: &str, message: &str) -> ToolOutco
     match upper.as_str() {
         "CONTROL_NOT_GRANTED"
         | "CONTROL_EXPIRED"
+        | "CONTROL_PAUSED"
         | "ACCESSIBILITY_UNAVAILABLE"
         | "APP_NOT_ALLOWED"
         | "WINDOW_CHANGED"
@@ -197,7 +236,10 @@ pub fn outcome_for_code(tool_name: &str, code: &str, message: &str) -> ToolOutco
         | "USER_ACTION_REQUIRED"
         | "CONTROL_BUSY"
         | "ACTION_TIMEOUT"
-        | "CANCELLED" => ToolOutcome::failure(tool_name, upper, message),
+        | "CANCELLED"
+        | "ROUTE_MISMATCH"
+        | "SURFACE_CHANGED"
+        | "ROUTE_UNAVAILABLE" => ToolOutcome::failure(tool_name, upper, message),
         _ => ToolOutcome::failure(tool_name, "TOOL_ERROR", message),
     }
 }
@@ -217,7 +259,53 @@ mod tests {
         p.state = "Active".into();
         assert_eq!(p.unavailable_code(), None);
         p.state = "Paused".into();
-        assert_eq!(p.unavailable_code(), Some("CONTROL_NOT_GRANTED"));
+        assert_eq!(p.unavailable_code(), Some("CONTROL_PAUSED"));
+        assert!(p.expired_without_revoke());
+    }
+
+    #[test]
+    fn old_projection_and_requests_default_to_main_route() {
+        let projection: MobileControlProjection =
+            serde_json::from_str(r#"{"state":"Active","hostEpoch":"h","grantEpoch":1}"#).unwrap();
+        assert_eq!(projection.effective_route(), "main");
+        assert_eq!(projection.surface_epoch, 0);
+        assert!(!projection.allow_local_ocr);
+        let request: MobileActionRequest = serde_json::from_str(
+            r#"{"version":1,"hostEpoch":"h","grantEpoch":1,"taskId":1,"requestId":"r","op":"list_apps","args":{},"timeoutMs":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(request.route, "main");
+        assert_eq!(request.surface_epoch, 0);
+    }
+
+    #[test]
+    fn explicit_route_and_ocr_fields_round_trip() {
+        let projection = MobileControlProjection {
+            state: "Active".into(),
+            route: "background".into(),
+            surface_epoch: 3,
+            allow_local_ocr: true,
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&projection).unwrap();
+        assert_eq!(value["route"], "background");
+        assert_eq!(value["surfaceEpoch"], 3);
+        assert_eq!(value["allowLocalOcr"], true);
+        let request = MobileActionRequest {
+            version: 1,
+            host_epoch: "h".into(),
+            grant_epoch: 2,
+            task_id: 9,
+            request_id: "r".into(),
+            op: "get_window_state".into(),
+            args: serde_json::json!({}),
+            timeout_ms: 1000,
+            route: "background".into(),
+            surface_epoch: 3,
+        };
+        let raw = serde_json::to_string(&request).unwrap();
+        assert!(raw.contains("\"route\":\"background\""));
+        assert!(raw.contains("\"surfaceEpoch\":3"));
     }
 
     #[test]

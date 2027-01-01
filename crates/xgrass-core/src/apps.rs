@@ -1457,6 +1457,7 @@ impl CoreHostApi {
             justification,
             command: None,
             rememberable: false,
+            task_id: None,
         });
         let guard = ApprovalCleanupGuard {
             registry: approvals.clone(),

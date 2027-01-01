@@ -36,6 +36,7 @@ import { Attachments } from "./composer/Attachments";
 import { DropOverlay } from "./DropOverlay";
 import { MentionMenu } from "./composer/MentionMenu";
 import { QuotePreview } from "./QuotePreview";
+import { ApprovalCard, ApprovalPendingEntry, type ApprovalPending } from "./ApprovalCard";
 import { PlanReviewCard } from "./composer/PlanReviewCard";
 import { QuestionCard } from "./composer/QuestionCard";
 import { QueuePanel, type QueuedMessage } from "./QueuePanel";
@@ -184,6 +185,7 @@ export function Composer({
   onStop,
   focusSignal,
   approval,
+  pendingApproval = null,
   onAnswerApproval,
   planReview,
   onAnswerPlanReview,
@@ -223,6 +225,8 @@ export function Composer({
   onStop: () => void;
   focusSignal: number;
   approval?: ApprovalAsk | null;
+  /** Entry that opens the owning surface; never a second ApprovalCard. */
+  pendingApproval?: ApprovalPending | null;
   onAnswerApproval: (allowed: boolean, always?: boolean) => void;
   planReview?: PlanReviewAsk | null;
   onAnswerPlanReview: (approved: boolean, feedback?: string) => void;
@@ -247,7 +251,6 @@ export function Composer({
 }) {
   const { t } = useLocale();
   const textarea = useRef<HTMLTextAreaElement>(null);
-  const approvalCard = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const dictation = useRef<Dictation | null>(null);
@@ -296,10 +299,6 @@ export function Composer({
   useEffect(() => {
     if (focusSignal > 0) textarea.current?.focus({ preventScroll: true });
   }, [focusSignal]);
-
-  useEffect(() => {
-    if (approval) approvalCard.current?.focus({ preventScroll: true });
-  }, [approval?.requestId]);
 
   // Window listeners keep the browser from navigating on drop. Overlay
   // visibility follows the pointer's CSS position, not enter/leave depth:
@@ -898,69 +897,13 @@ export function Composer({
           />
         ) : null}
 
+        {pendingApproval && !approval ? (
+          <ApprovalPendingEntry pending={pendingApproval} />
+        ) : null}
+
         <div className="composer-row">
           {approval ? (
-            <div
-              ref={approvalCard}
-              className="approval-card"
-              role="alertdialog"
-              aria-modal="true"
-              aria-label={t("approval.waiting")}
-              tabIndex={0}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  if (event.target !== approvalCard.current) return;
-                  event.preventDefault();
-                  onAnswerApproval(true);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  onAnswerApproval(false);
-                }
-              }}
-            >
-              <div className="approval-head">
-                <span className="approval-badge">{t("approval.waiting")}</span>
-                <span className="approval-tool">{approval.toolName}</span>
-              </div>
-              <div className="approval-meta">
-                <span className="approval-permission">
-                  {t("approval.requestPermission", { permissions: approval.permissions })}
-                </span>
-                {approval.justification ? (
-                  <span className="approval-reason">{approval.justification}</span>
-                ) : null}
-              </div>
-              {approval.command ? (
-                <pre className="approval-command">{approval.command}</pre>
-              ) : null}
-              <div className="approval-actions">
-                {approval.rememberable ? (
-                  <button
-                    type="button"
-                    className="approval-always"
-                    onClick={() => onAnswerApproval(true, true)}
-                  >
-                    {t("approval.alwaysAllow")}
-                  </button>
-                ) : null}
-                <div className="approval-buttons">
-                  <button
-                    type="button"
-                    className="approval-deny"
-                    onClick={() => onAnswerApproval(false)}
-                  >
-                    {t("approval.deny")}
-                  </button>
-                  <button
-                    type="button"
-                    className="approval-allow"
-                    onClick={() => onAnswerApproval(true)}
-                  >
-                    {t("approval.allowOnce")}
-                  </button>
-                </div>
-              </div>
-            </div>
+            <ApprovalCard approval={approval} onAnswer={onAnswerApproval} />
           ) : planReview ? (
             <PlanReviewCard ask={planReview} onAnswer={onAnswerPlanReview} />
           ) : question ? (

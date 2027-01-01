@@ -89,6 +89,7 @@ import {
 } from "./lib/previewPane";
 import { AppsLaunchpad } from "./components/AppsLaunchpad";
 import { Composer } from "./components/Composer";
+import { CuaFloatLayer } from "./components/CuaFloatLayer";
 import { QuoteSelection } from "./components/QuoteSelection";
 import { persistHostAppearance } from "./lib/hostAppearance";
 import { detectChatFontSize } from "./lib/chatFont";
@@ -135,9 +136,17 @@ import { QueuePanel, type QueuedMessage } from "./components/QueuePanel";
 import { SettingsDialog, type SettingsSection } from "./components/SettingsDialog";
 import { DesktopSessionController } from "./desktopSession";
 import { TaskPreview } from "./components/TaskPreview";
+import type { ApprovalPending } from "./components/ApprovalCard";
 import { chatComposerDraftKey } from "./lib/composerDraft";
 import type { TaskPreviewHint } from "./lib/taskPreview";
 import { TaskViewProvider, type TaskViewOpen } from "./lib/taskView";
+import { taskRowTitle } from "./lib/taskTitle";
+import {
+  approvalCardFor,
+  approvalPendingCopy,
+  pendingOpenTaskId,
+  routeApproval,
+} from "./lib/approvalSurface";
 import { useComposerDraft } from "./lib/useComposerDraft";
 import { useFollowScroll } from "./lib/useFollowScroll";
 import { attachmentRefsFromFiles } from "./lib/localAttachment";
@@ -545,6 +554,23 @@ export default function App() {
   const question = questionQueue[0] ?? null;
   const [planReviewQueue, setPlanReviewQueue] = useState<PlanReviewAsk[]>([]);
   const planReview = planReviewQueue[0] ?? null;
+  const approvalRoute = routeApproval(approval, taskView?.taskId ?? null);
+  const surfaceApproval = approvalCardFor(approval, taskView?.taskId ?? null);
+  const approvalPending = useMemo<ApprovalPending | null>(() => {
+    if (!approvalRoute || approvalRoute.kind !== "pending") return null;
+    const copy = approvalPendingCopy(approvalRoute, t, (taskId) => {
+      const row = sidebarTasks.find((item) => item.taskId === taskId);
+      return row
+        ? taskRowTitle(row.taskId, row.task, row.title)
+        : `#${taskId}`;
+    });
+    if (!copy) return null;
+    const owner = pendingOpenTaskId(approvalRoute);
+    return {
+      ...copy,
+      onOpen: owner == null ? closeTask : () => openTask(owner),
+    };
+  }, [approvalRoute, closeTask, openTask, sidebarTasks, t]);
   const [mode, setMode] = useState<PlanModeState>({ active: false, pending: false });
   const modeRequestRef = useRef<Promise<void> | null>(null);
 
@@ -1583,6 +1609,7 @@ export default function App() {
               justification: item.justification,
               command: item.command ?? undefined,
               rememberable: Boolean(item.rememberable),
+              taskId: item.taskId ?? undefined,
             }));
             const questions: QuestionAsk[] = (event.questions ?? []).map((item) => ({
               requestId: item.request_id,
@@ -1785,6 +1812,7 @@ export default function App() {
               justification: event.justification,
               command: event.command ?? undefined,
               rememberable: Boolean(event.rememberable),
+              taskId: event.taskId ?? undefined,
             },
           ]);
           break;
@@ -3335,6 +3363,9 @@ export default function App() {
           taskId={taskView.taskId}
           hint={taskView.hint}
           layout="pane"
+          approval={surfaceApproval}
+          pendingApproval={approvalPending}
+          onAnswerApproval={answerApproval}
           onClose={closeTask}
           onOpenLibrary={(id) => {
             closeTask();
@@ -3365,7 +3396,8 @@ export default function App() {
         onSend={submit}
         onStop={stop}
         focusSignal={focusSignal}
-        approval={approval}
+        approval={surfaceApproval}
+        pendingApproval={approvalPending}
         onAnswerApproval={answerApproval}
         planReview={planReview}
         onAnswerPlanReview={answerPlanReview}
@@ -3420,6 +3452,8 @@ export default function App() {
           />
         ) : null}
       </div>
+
+      <CuaFloatLayer activeTaskIds={appTasks} />
 
       <QuoteSelection
         onQuote={(text) => setQuotes((current) => [...current, text])}

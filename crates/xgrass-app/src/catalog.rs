@@ -505,6 +505,16 @@ impl Drop for AppManager {
         if let Ok(config) = self.inner.config.read() {
             let _ = std::fs::remove_file(config.release_root.join(".gateway-port"));
         }
+        // KillOnDrop/Job Object is not reliable once the test tokio runtime is
+        // gone; drain running services here so unit tests cannot leak Node
+        // children that keep piped stdout open.
+        if let Ok(mut running) = self.inner.running.lock() {
+            for (_, mut app) in running.drain() {
+                for mut process in app.processes.drain(..) {
+                    let _ = process.child.start_kill();
+                }
+            }
+        }
     }
 }
 

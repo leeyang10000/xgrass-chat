@@ -5,17 +5,26 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.xgrass.chat.cua.AccessibilityDisplayPlatform
 import com.xgrass.chat.cua.AccessibilityPlatform
+import com.xgrass.chat.cua.AndroidAdbShell
+import com.xgrass.chat.cua.AndroidShizukuShell
+import com.xgrass.chat.cua.AndroidVirtualDisplayFactory
+import com.xgrass.chat.cua.BackgroundScreenSession
 import com.xgrass.chat.cua.ControlExecutor
-import com.xgrass.chat.cua.ControlPlatform
+import com.xgrass.chat.cua.ControlPreviewController
 import com.xgrass.chat.cua.ControlResponse
 import com.xgrass.chat.cua.ControlSession
+import com.xgrass.chat.cua.MlKitWindowTextRecognizer
 import com.xgrass.chat.cua.XgrassAccessibilityService
+import rikka.shizuku.Shizuku
 import com.xgrass.chat.data.AndroidSecureStore
 import com.xgrass.chat.data.AppearanceController
 import com.xgrass.chat.data.AppsController
@@ -41,8 +50,21 @@ import com.xgrass.chat.data.AppLogoLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+
+private data class ControlEnvelope(
+    val hostEpoch: String,
+    val requestId: String,
+    val requestJson: String,
+)
+
+private fun controlFailureJson(requestId: String, code: String, message: String): String =
+    """{"version":1,"requestId":"${'$'}{requestId.replace("\"", "")}","ok":false,"code":"${'$'}code","message":"${'$'}{message.replace("\"", "'")}","data":null}"""
+
+/** Kotlin-only local preview preference; never projected to Rust or synced. */
+const val PREF_CONTROL_PREVIEW_ENABLED = "control_preview_enabled"
 
 data class NotificationTarget(
     val harnessId: String,
@@ -69,51 +91,96 @@ class AppContainer(private val application: Application) {
     val appsController: AppsController
     val appLogoLoader: AppLogoLoader<ImageBitmap>
     val controlSession: ControlSession
+    val backgroundScreen: BackgroundScreenSession
     val controlExecutor: ControlExecutor
+    val controlPreview: ControlPreviewController
     val nodeHost: NodeHostController
 
     val pendingNotification = MutableStateFlow<NotificationTarget?>(null)
 
     init {
         controlSession = ControlSession(clock = { SystemClock.elapsedRealtime() })
+        backgroundScreen = BackgroundScreenSession(
+            apiLevel = { Build.VERSION.SDK_INT },
+            shizuku = AndroidShizukuShell(),
+            adb = AndroidAdbShell(application.filesDir),
+            displayFactory = AndroidVirtualDisplayFactory(application),
+            platformFactory = { displayId, frames -> AccessibilityDisplayPlatform(displayId, frames) },
+        )
+        runCatching {
+            Shizuku.addRequestPermissionResultListener { requestCode, grantResult ->
+                if (requestCode == AndroidShizukuShell.REQUEST_CODE) {
+                    backgroundScreen.onShizukuPermissionResult(
+                        grantResult == PackageManager.PERMISSION_GRANTED,
+                    )
+                }
+            }
+            Shizuku.addBinderReceivedListenerSticky {
+                backgroundScreen.refresh()
+            }
+            Shizuku.addBinderDeadListener {
+                if (backgroundScreen.state.value.channel == com.xgrass.chat.cua.BackgroundScreenState.CHANNEL_SHIZUKU) {
+                    backgroundScreen.release("shizuku_dead")
+                    if (controlSession.state.value.route == com.xgrass.chat.cua.ControlProjection.ROUTE_BACKGROUND) {
+                        controlSession.revoke("background_channel_lost")
+                    }
+                }
+            }
+        }
         controlExecutor = ControlExecutor(
             session = controlSession,
             platform = AccessibilityPlatform,
             hostEpochProvider = { nodeHost.currentHostEpoch() },
             clock = { SystemClock.elapsedRealtime() },
+            recognizer = MlKitWindowTextRecognizer,
+            backgroundPlatform = { backgroundScreen.controlPlatform() },
+        )
+        controlPreview = ControlPreviewController(
+            session = controlSession,
+            platform = AccessibilityPlatform,
+            scope = scope,
+            initialEnabled = store.getPref(PREF_CONTROL_PREVIEW_ENABLED, "1") != "0",
+            onPreferenceChange = { enabled ->
+                store.setPref(PREF_CONTROL_PREVIEW_ENABLED, if (enabled) "1" else "0")
+            },
+            backgroundPlatform = { backgroundScreen.controlPlatform() },
         )
         nodeHost = NodeHostController(
             application,
             beforeStop = {
                 controlSession.invalidateForNodeStop()
                 controlExecutor.invalidateForGrantChange()
+                backgroundScreen.release("node_stop")
             },
         )
-        controlSession.setInvalidationListener { _, _ ->
+        controlSession.setInvalidationListener { _, reason ->
             controlExecutor.invalidateForGrantChange()
+            if (reason != "replaced") backgroundScreen.release(reason)
             dispatchControlProjection()
         }
+        controlSession.setPauseListener { _, _ ->
+            controlExecutor.pauseForGrant()
+            dispatchControlProjection()
+        }
+        val controlQueue = Channel<ControlEnvelope>(capacity = 16)
         nodeHost.controlHandler = object : NodeControlHandler {
             override fun onControlRequest(hostEpoch: String, requestId: String, requestJson: String) {
-                scope.launch {
-                    val expected = nodeHost.currentHostEpoch()
-                    val response: ControlResponse = if (expected == null || expected != hostEpoch) {
-                        ControlResponse(
-                            requestId,
-                            """{"version":1,"requestId":"$requestId","ok":false,"code":"CONTROL_NOT_GRANTED","message":"node is not running","data":null}""",
-                        )
-                    } else {
-                        controlExecutor.handleRequest(expected, requestJson)
-                    }
+                val queued = controlQueue.trySend(ControlEnvelope(hostEpoch, requestId, requestJson))
+                if (queued.isFailure) {
                     if (nodeHost.currentHostEpoch() == hostEpoch) {
                         NativeHostBridge.onActionResult(
                             hostEpoch,
-                            response.requestId.ifBlank { requestId },
-                            response.resultJson,
-                            response.image,
+                            requestId,
+                            controlFailureJson(requestId, "CONTROL_BUSY", "phone control queue is full; observe again"),
+                            null,
                         )
                     }
                 }
+            }
+
+            override fun onControlCancel(hostEpoch: String, requestId: String) {
+                if (nodeHost.currentHostEpoch() != hostEpoch) return
+                controlExecutor.cancelRequest(requestId)
             }
 
             override fun onControlRevoked(hostEpoch: String) {
@@ -126,6 +193,28 @@ class AppContainer(private val application: Application) {
             override fun onReleaseTask(hostEpoch: String, grantEpoch: Long, taskId: Long) {
                 if (nodeHost.currentHostEpoch() != hostEpoch) return
                 controlExecutor.releaseTask(taskId, grantEpoch)
+            }
+        }
+        // Bounded serial execution queue; revocation/cancel never waits behind it.
+        scope.launch {
+            for (envelope in controlQueue) {
+                val expected = nodeHost.currentHostEpoch()
+                val response: ControlResponse = if (expected == null || expected != envelope.hostEpoch) {
+                    ControlResponse(
+                        envelope.requestId,
+                        controlFailureJson(envelope.requestId, "CONTROL_NOT_GRANTED", "node is not running"),
+                    )
+                } else {
+                    controlExecutor.handleRequest(expected, envelope.requestJson)
+                }
+                if (nodeHost.currentHostEpoch() == envelope.hostEpoch) {
+                    NativeHostBridge.onActionResult(
+                        envelope.hostEpoch,
+                        response.requestId.ifBlank { envelope.requestId },
+                        response.resultJson,
+                        response.image,
+                    )
+                }
             }
         }
 

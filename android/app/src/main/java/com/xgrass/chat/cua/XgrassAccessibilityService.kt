@@ -9,12 +9,15 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.xgrass.chat.XgrassApplication
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -26,6 +29,10 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     private val connected = AtomicBoolean(false)
+    /** Screenshot decode/scale/compress runs here, never on the main thread. */
+    private val captureExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "xgrass-window-capture").apply { isDaemon = true }
+    }
 
     private val container get() = (application as XgrassApplication).container
 
@@ -57,6 +64,7 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     override fun onDestroy() {
         teardown()
+        runCatching { captureExecutor.shutdownNow() }
         super.onDestroy()
     }
 
@@ -74,27 +82,89 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     override fun accessibilityBound(): Boolean = connected.get() && instance.get() === this
 
-    override fun foregroundIdentity(): WindowIdentity? {
+    override fun foregroundIdentity(): WindowIdentity? = foregroundIdentityOnDisplay(Display.DEFAULT_DISPLAY)
+
+    override fun readActiveWindow(): WindowInfo? = readActiveWindowOnDisplay(Display.DEFAULT_DISPLAY)
+
+    fun foregroundIdentityOnDisplay(displayId: Int): WindowIdentity? {
         if (!accessibilityBound()) return null
-        val active = runCatching { windows.firstOrNull { it.isActive } }.getOrNull()
-        val root = active?.root ?: runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val active = preferredWindow(displayId)
+        val root = active?.root ?: if (displayId == Display.DEFAULT_DISPLAY) {
+            runCatching { rootInActiveWindow }.getOrNull()
+        } else {
+            null
+        } ?: return null
+        if (!windowMatchesDisplay(active, root, displayId)) return null
         val pkg = root.packageName?.toString().orEmpty()
         val windowId = active?.id ?: root.windowId
         if (pkg.isBlank() || windowId == null) return null
         return WindowIdentity(pkg, windowId)
     }
 
-    override fun readActiveWindow(): WindowInfo? {
+    fun readActiveWindowOnDisplay(displayId: Int): WindowInfo? {
         if (!accessibilityBound()) return null
-        val active: AccessibilityWindowInfo? = runCatching { windows.firstOrNull { it.isActive } }.getOrNull()
-        val root = active?.root ?: runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val active = preferredWindow(displayId)
+        val root = active?.root ?: if (displayId == Display.DEFAULT_DISPLAY) {
+            runCatching { rootInActiveWindow }.getOrNull()
+        } else {
+            null
+        } ?: return null
+        if (!windowMatchesDisplay(active, root, displayId)) return null
         val pkg = root.packageName?.toString().orEmpty()
         val windowId = active?.id ?: root.windowId
         if (pkg.isBlank() || windowId == null) return null
         val counter = intArrayOf(0)
         var truncated = false
         val rootNode = convertNode(root, 0, counter) { truncated = true }
-        return WindowInfo(pkg, windowId, rootNode, truncated)
+        val bounds = Rect()
+        runCatching {
+            if (active != null) active.getBoundsInScreen(bounds) else root.getBoundsInScreen(bounds)
+        }
+        val screenBounds = if (bounds.width() > 0 && bounds.height() > 0) {
+            listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        } else emptyList()
+        return WindowInfo(pkg, windowId, rootNode, truncated, screenBounds)
+    }
+
+    fun scrollOnDisplay(node: WindowNode?, direction: String, displayId: Int): Boolean {
+        val grant = container.controlSession.activeGrant() ?: return false
+        val identity = foregroundIdentityOnDisplay(displayId) ?: return false
+        if (identity.packageName !in grant.second) return false
+        val handle = node?.handle as? AccessibilityNodeInfo ?: return false
+        if (!actionAllowedForNode(node)) return false
+        val action = when (direction) {
+            "down" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            "up" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> return false
+        }
+        return runCatching { handle.performAction(action) }.getOrDefault(false)
+    }
+
+    fun dismissOnDisplay(displayId: Int): Boolean {
+        val grant = container.controlSession.activeGrant() ?: return false
+        val identity = foregroundIdentityOnDisplay(displayId) ?: return false
+        if (identity.packageName !in grant.second) return false
+        val active = preferredWindow(displayId) ?: return false
+        val root = active.root ?: return false
+        return runCatching { root.performAction(AccessibilityNodeInfo.ACTION_DISMISS) }.getOrDefault(false)
+    }
+
+    private fun preferredWindow(displayId: Int): AccessibilityWindowInfo? {
+        val all = runCatching { windows }.getOrNull().orEmpty()
+        val filtered = all.filter { windowMatchesDisplay(it, it.root, displayId) }
+        return filtered.firstOrNull { it.isActive } ?: filtered.firstOrNull()
+    }
+
+    private fun windowMatchesDisplay(
+        window: AccessibilityWindowInfo?,
+        root: AccessibilityNodeInfo?,
+        displayId: Int,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return displayId == Display.DEFAULT_DISPLAY
+        val actual = runCatching { window?.displayId }.getOrNull()
+            ?: runCatching { root?.window?.displayId }.getOrNull()
+            ?: return displayId == Display.DEFAULT_DISPLAY
+        return actual == displayId
     }
 
     private fun convertNode(
@@ -136,11 +206,9 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     private fun actionAllowedForNode(node: WindowNode): Boolean {
         val grant = container.controlSession.activeGrant() ?: return false
-        val identity = foregroundIdentity() ?: return false
-        if (identity.packageName !in grant.second) return false
         val handle = node.handle as? AccessibilityNodeInfo ?: return false
         val pkg = handle.packageName?.toString() ?: return false
-        return pkg == identity.packageName && pkg in grant.second
+        return pkg in grant.second && ControlPolicy.isEligiblePackage(pkg)
     }
 
     override fun click(node: WindowNode): Boolean {
@@ -182,8 +250,9 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     override fun swipe(direction: String): Boolean {
         if (!accessibilityBound()) return false
+        if (container.controlSession.state.value.route == ControlProjection.ROUTE_BACKGROUND) return false
         val grant = container.controlSession.activeGrant() ?: return false
-        val active = runCatching { windows.firstOrNull { it.isActive } }.getOrNull() ?: return false
+        val active = preferredWindow(Display.DEFAULT_DISPLAY) ?: return false
         val root = active.root ?: return false
         val pkg = root.packageName?.toString().orEmpty()
         if (pkg !in grant.second || !ControlPolicy.isEligiblePackage(pkg)) return false
@@ -209,6 +278,7 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     }
 
     override fun back(): Boolean {
+        if (container.controlSession.state.value.route == ControlProjection.ROUTE_BACKGROUND) return false
         val grant = container.controlSession.activeGrant() ?: return false
         val identity = foregroundIdentity() ?: return false
         if (identity.packageName !in grant.second || !ControlPolicy.isEligiblePackage(identity.packageName)) {
@@ -252,17 +322,27 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     override fun apiLevel(): Int = Build.VERSION.SDK_INT
 
-    override fun takeWindowScreenshot(windowId: Int): ByteArray? {
+    private fun windowBounds(windowId: Int): List<Int> {
+        val rect = Rect()
+        val active = runCatching { windows.firstOrNull { it.id == windowId } }.getOrNull()
+        runCatching { active?.getBoundsInScreen(rect) }
+        return if (rect.width() > 0 && rect.height() > 0) {
+            listOf(rect.left, rect.top, rect.right, rect.bottom)
+        } else emptyList()
+    }
+
+    override fun takeWindowFrame(windowId: Int, isCancelled: () -> Boolean): WindowFrame? {
         if (Build.VERSION.SDK_INT < 34) return null
+        if (isCancelled()) return null
         val latch = CountDownLatch(1)
-        val bytesRef = AtomicReference<ByteArray?>(null)
+        val frameRef = AtomicReference<WindowFrame?>(null)
+        val bounds = windowBounds(windowId)
         val result = runCatching {
-            takeScreenshotOfWindow(windowId, mainExecutor, object : TakeScreenshotCallback {
+            takeScreenshotOfWindow(windowId, captureExecutor, object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     try {
                         val buffer = screenshot.hardwareBuffer
                         val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                        var resultBitmap: Bitmap? = null
                         try {
                             val source = wrapped ?: return
                             var scale = 1.0
@@ -272,7 +352,11 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
                             }
                             val sw = (source.width * scale).toInt().coerceAtLeast(1)
                             val sh = (source.height * scale).toInt().coerceAtLeast(1)
-                            val scaled = Bitmap.createScaledBitmap(source, sw, sh, true)
+                            val scaled = if (sw == source.width && sh == source.height) {
+                                source
+                            } else {
+                                Bitmap.createScaledBitmap(source, sw, sh, true)
+                            }
                             var qualityBitmap = scaled
                             var bytes: ByteArray
                             var attempts = 0
@@ -288,16 +372,26 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
                                 qualityBitmap = next
                                 attempts += 1
                             }
+                            val finalWidth = qualityBitmap.width
+                            val finalHeight = qualityBitmap.height
                             if (qualityBitmap !== scaled) qualityBitmap.recycle()
                             if (scaled !== source) scaled.recycle()
-                            resultBitmap = source
-                            if (bytes.size <= MAX_SCREENSHOT_BYTES) bytesRef.set(bytes)
+                            if (bytes.size <= MAX_SCREENSHOT_BYTES) {
+                                frameRef.set(
+                                    WindowFrame(
+                                        bytes = bytes,
+                                        width = finalWidth,
+                                        height = finalHeight,
+                                        windowBounds = bounds,
+                                    ),
+                                )
+                            }
                         } finally {
-                            resultBitmap?.recycle()
+                            if (wrapped != null) runCatching { wrapped.recycle() }
                             runCatching { buffer.close() }
                         }
                     } catch (_: Throwable) {
-                        // Return no image; caller reports capture_failed.
+                        // Return no frame; caller reports capture_failed.
                     } finally {
                         latch.countDown()
                     }
@@ -309,8 +403,18 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
             })
         }
         if (result.isFailure) return null
-        if (!latch.await(5, TimeUnit.SECONDS)) return null
-        return bytesRef.get()
+        // Wait in short slices so request cancellation/timeout does not pin
+        // the worker thread for the full capture timeout. A late callback still
+        // closes its hardware buffer and is discarded because frameRef is ignored.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (latch.await(50, TimeUnit.MILLISECONDS)) {
+                if (isCancelled()) return null
+                return frameRef.get()
+            }
+            if (isCancelled()) return null
+        }
+        return null
     }
 
     companion object {

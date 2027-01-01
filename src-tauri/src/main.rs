@@ -17,6 +17,7 @@ use tauri::{Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 mod app_proxy;
+mod cua_preview;
 mod desktop_prefs;
 mod diagnostics;
 mod lan;
@@ -1590,6 +1591,16 @@ fn main() {
             }
             screenshot::protocol_response(ctx.app_handle(), &request)
         })
+        .register_uri_scheme_protocol(cua_preview::PROTOCOL, |ctx, request| {
+            if ctx.webview_label() != "main" {
+                return tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::FORBIDDEN)
+                    .body(Vec::new())
+                    .unwrap();
+            }
+            let manager = ctx.app_handle().state::<cua_preview::CuaPreviewManager>();
+            cua_preview::protocol_response(&manager, &request)
+        })
         .setup(|app| {
             #[cfg(windows)]
             windows_dev_console::bind(app.handle());
@@ -1616,7 +1627,10 @@ fn main() {
                 .app_config_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("xgrass-chat"));
             let _ = std::fs::create_dir_all(&prefs_dir);
+            let preview = cua_preview::init(app.handle().clone());
+            app.manage(preview.manager.clone());
             let sidecar = Arc::new(SidecarManager::new(app.handle().clone()));
+            sidecar.set_preview_pipe(preview.pipe_path);
             let _ = tauri::async_runtime::block_on(sidecar.start_initial());
             app.manage(sidecar.clone());
             app.manage(app_proxy::AppProxyManager::default());
@@ -1715,7 +1729,12 @@ fn main() {
             screenshot::finish_screenshot,
             screenshot::take_screenshot_crop,
             screenshot::save_screenshot,
-            screenshot::cancel_screenshot
+            screenshot::cancel_screenshot,
+            cua_preview::cua_preview_list,
+            cua_preview::cua_preview_close,
+            cua_preview::cua_preview_retry,
+            cua_preview::cua_preview_set_visible,
+            cua_preview::cua_preview_set_size
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xgrass Chat")
@@ -1727,6 +1746,9 @@ fn main() {
             }
             tauri::RunEvent::Exit => {
                 app_proxy::clear_all_from_app(app);
+                if let Some(manager) = app.try_state::<cua_preview::CuaPreviewManager>() {
+                    tauri::async_runtime::block_on(manager.reset_session());
+                }
                 // Gracefully stop only the sidecar child this process started;
                 // never touch a manually started instance.
                 let sidecar = app.state::<AppState>().sidecar.clone();

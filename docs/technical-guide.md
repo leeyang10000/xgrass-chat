@@ -154,28 +154,24 @@ Windows 安装包按 per-machine 安装：需要管理员权限，默认装到 `
 
 图标由 `ui/scripts/gen-brand.py` 生成，Tauri 需要的 `icon.icns` 等整套尺寸用 `npx tauri icon src-tauri/icons/icon.png` 重新生成；`tray.ico` / `tray.png` 供托盘使用，不要删除。
 
-### 电脑操作（CUA）sidecar
+### 电脑操作（CUA）运行时
 
-“电脑操作”使用上游 [Cua Driver](https://github.com/trycua/cua)（MIT）的固定版本二进制，不把 `cua-perception`（含 AGPL 组件）打进安装包。`npm run tauri dev` / `tauri build` 会先拉取 sidecar；也可手动运行：
-
-```bash
-node scripts/fetch-cua-driver.mjs          # 下载固定版本并校验 SHA-256
-node scripts/fetch-cua-driver.mjs --force  # 强制重新下载
-```
-
-脚本把二进制放到 `src-tauri/binaries/cua-driver-<target-triple>[.exe]`（该目录 gitignore）。运行时优先查找安装目录旁的 `cua-driver`，其次 `binaries/`、`resources/`，也支持环境变量 `XGRASS_CUA_DRIVER` 指向自定义路径。升级版本时同时修改 `scripts/fetch-cua-driver.mjs` 和 `crates/xgrass-core/src/cua.rs` 中的版本与哈希。脚本会读取 `HTTPS_PROXY`；也可显式指定：
+“电脑操作”使用固定版本 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `cua-mcp`（MIT，提交 `361c7c02f1cd`）的离线运行包，不再下载或打包旧桌面驱动。构建时准备：
 
 ```bash
-# Node 24：让 fetch 走环境代理
-HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-driver.mjs
+node scripts/prepare-cua.mjs --verify   # 生成 cua-runtime/ 并验证三工具握手
+node scripts/prepare-cua.mjs --force    # 强制重新安装锁定依赖并应用同意元数据补丁
 ```
 
+脚本从 `vendor/deepseek-cua/package-lock.json` 安装锁定依赖，写入 `cua-runtime/manifest.json`（上游提交、入口、Node 要求、助手、许可证与 SHA-256），并应用 `adapter/patch-runtime.mjs` 的结构化同意元数据补丁。Tauri 将 `cua-runtime` 作为资源打包，通过 `XGRASS_CUA_RUNTIME` 传给 sidecar；开发态回退到工作区 `cua-runtime/`。Node 使用应用管理的运行时（`data_dir/runtime/node`）或 `XGRASS_CUA_NODE`。Linux 跳过运行包，不声明桌面 CUA 能力。
+
+桌面 worker 只看到 `cua_get_api_reference`、`cua_run_code`、`cua_reset` 三个工具：每个任务独享 MCP 连接、隔离的 `DSH_HOME`/工作目录与独占租约，首个 `cua_run_code` 才建立连接；`cua_reset` 清空程序变量并释放按键但保留任务授权；任务结束、取消、撤权或关闭开关会终止程序、释放输入并关闭连接。应用与真实键鼠审批来自 MCP 表单的结构化元数据（应用 id、请求类型、决策标签），不解析脚本文本或显示文案。
 
 三个平台的权限与限制：
 
-- Windows：提权应用无法被非提权进程操作；UWP 键盘、WPF/WinUI 后台鼠标输入不可用；锁屏时失败。
-- macOS：需要 macOS 14+，并在“系统设置 → 隐私与安全性”给 Xgrass Chat 辅助功能与录屏权限；`cua-driver mcp --direct` 让权限归属 Xgrass Chat。
-- Linux：需要 `at-spi2-core` 和 X11/XWayland；原生 Wayland 通常只能读无障碍树，截图/输入可能被拒绝，设置页会显示“受限”和原因。
+- Windows：提权应用无法被非提权进程操作；锁屏时失败。
+- macOS：需要 macOS 14+，并在“系统设置 → 隐私与安全性”给 Xgrass Chat 辅助功能与录屏权限（缺失项分别报告）。
+- Linux：当前桌面构建不提供 CUA 运行时，设置页显示不可用原因，可连接支持 CUA 的远程节点。
 
 浏览器组件不再下载或安装任何 Chromium/Playwright 包：内置 Browser 应用只使用本机已安装的 Microsoft Edge 或 Google Chrome（含 Beta/Dev 渠道），通过 loopback CDP 驱动。设置页只展示已探测的本机引擎、候选列表和实际路径，可手动覆盖或清空恢复自动探测；无效的显式路径报 `browser_not_installed` 且不会静默回退，路径/无头模式在标签打开时更改会提示重启应用或关闭 Browser，不会丢弃已打开标签。浏览器相关设置与验收：
 
@@ -191,7 +187,7 @@ HTTPS_PROXY=http://127.0.0.1:7890 NODE_USE_ENV_PROXY=1 node scripts/fetch-cua-dr
 2. 派一个计算器类任务：读无障碍树 → 点击/输入 → 读回结果；第一次操作应用时出现审批卡。
 3. 拒绝审批，确认模型不再重试并报告被阻止。
 4. 任务运行中任务卡显示“AI 正在控制你的电脑”，点“停止操作”能走中断流程。
-5. 中断后确认没有按住的键/鼠标；应用退出后 `cua-driver` 进程消失。
+5. 中断后确认没有按住的键/鼠标；应用退出后 CUA 运行时的 Node 进程消失。
 6. 平台专项：Windows 提权应用/锁屏；macOS 撤销权限后的恢复；Linux X11 与 Wayland 的降级文案。
 
 ## GitHub Actions 手动 CI 与发布

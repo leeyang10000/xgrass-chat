@@ -315,6 +315,7 @@ mod tests {
             justification: "needs network".into(),
             command: Some("curl example.com".into()),
             rememberable: true,
+            task_id: None,
         };
         let job = notify_job_for_event(&approval).unwrap();
         assert_eq!(job.kind, NotifyKind::ApprovalAsk);

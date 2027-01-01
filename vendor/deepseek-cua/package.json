@@ -1,0 +1,24 @@
+{
+  "name": "xgrass-cua-runtime",
+  "version": "0.4.1-alpha.2",
+  "private": true,
+  "description": "Pinned, offline runtime for DeepSeek Harness Computer Use MCP (cua-mcp profile).",
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "@deepseek-ai/dsh-app-boot": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-cmdline": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-cua-mcp": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-cua-animations": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-home-paths": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-http-proxy": "0.4.1-alpha.2",
+    "@deepseek-ai/dsh-launch-environment": "0.4.1-alpha.2",
+    "@deepseek-ai/cordis-plugin-group": "1.3.1-alpha.3",
+    "@deepseek-ai/cordis-plugin-include": "1.3.1-alpha.3",
+    "@deepseek-ai/cordis-plugin-loader": "1.3.1-alpha.3",
+    "@deepseek-ai/cordis-plugin-timer": "1.4.1-alpha.3"
+  },
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  }
+}

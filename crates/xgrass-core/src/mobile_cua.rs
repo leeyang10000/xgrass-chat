@@ -69,7 +69,7 @@ impl MobileCuaTool {
         match self.op.as_str() {
             "list_apps" => "List the apps the phone holder allowed for this timed control session.",
             "launch_app" => "Launch one allowed app by its Android package name using its standard launcher entry.",
-            "get_window_state" => "Read the current allowed phone window as a bounded accessibility tree. Observe again after window changes, scrolling, rotation or writes. Pass include_screenshot=true only when needed and if the model can view images.",
+            "get_window_state" => "Read the current allowed phone window as a bounded accessibility tree. If the phone holder separately allowed on-device OCR and the tree has no text, read-only redacted OCR text entries (source=ocr, no element_token) may supplement it. Observe again after window changes, scrolling, rotation or writes. Pass include_screenshot=true only when needed and if the model can view images.",
             "click" => "Click one element from the freshest window snapshot using its element_token. The token is bound to the active grant, task, window and snapshot.",
             "type_text" => "Replace the text of one editable, non-password element from the freshest snapshot using element_token. Clipboard is never read or written.",
             "scroll" => "Scroll the allowed phone window or an element in a direction (up/down/left/right). Then observe the window again.",
@@ -232,6 +232,8 @@ impl Tool for MobileCuaTool {
             op: self.op.clone(),
             args: Value::Object(object),
             timeout_ms,
+            route: projection.effective_route().to_string(),
+            surface_epoch: projection.surface_epoch,
         };
         match self
             .runtime

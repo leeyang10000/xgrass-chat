@@ -222,6 +222,16 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
+    // Bundled offline Chinese/Latin OCR model; only used after the holder
+    // separately enables on-device text recognition for a timed grant.
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    // Shizuku API is Apache-2.0; used only as an optional background-screen channel.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    // Local wireless debugging: TLS 1.3 pairing (SPAKE2) then TLS-wrapped ADB.
+    // Pairing codes stay in RAM and are never written to logs or disk.
+    implementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
+    implementation("io.github.dinbtechit:spake2-boringssl:0.1.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.webkit:webkit:1.12.1")
 

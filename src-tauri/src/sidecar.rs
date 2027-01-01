@@ -76,6 +76,7 @@ pub struct SidecarManager {
     attempts: AtomicU32,
     shutting_down: AtomicBool,
     change: Arc<Notify>,
+    preview_pipe: Mutex<Option<String>>,
 }
 
 impl SidecarManager {
@@ -89,6 +90,13 @@ impl SidecarManager {
             attempts: AtomicU32::new(0),
             shutting_down: AtomicBool::new(false),
             change: Arc::new(Notify::new()),
+            preview_pipe: Mutex::new(None),
+        }
+    }
+
+    pub fn set_preview_pipe(&self, path: String) {
+        if let Ok(mut slot) = self.preview_pipe.lock() {
+            *slot = Some(path);
         }
     }
 
@@ -182,6 +190,11 @@ impl SidecarManager {
             }
         }
         apply_resource_env(&self.app, &mut command);
+        if let Ok(slot) = self.preview_pipe.lock() {
+            if let Some(path) = slot.as_deref() {
+                command.env("XGRASS_CUA_PREVIEW_PIPE", path);
+            }
+        }
         #[cfg(windows)]
         {
             // CREATE_NO_WINDOW: never flash a console window for the sidecar.
@@ -613,6 +626,7 @@ fn apply_resource_env(app: &AppHandle, command: &mut Command) {
     for (env_name, dir_name) in [
         ("XGRASS_BUILTIN_APPS", "built-in-apps"),
         ("XGRASS_BUILTIN_SKILLS", "built-in-skills"),
+        ("XGRASS_CUA_RUNTIME", "cua-runtime"),
     ] {
         if std::env::var_os(env_name).is_some_and(|value| !value.is_empty()) {
             continue;
@@ -626,7 +640,7 @@ fn apply_resource_env(app: &AppHandle, command: &mut Command) {
 /// Dev builds read the live workspace trees so a bumped built-in app version
 /// seeds `$XGRASS_HOME` on the next sidecar start. Packaged builds use the
 /// bundled copy next to the binary.
-fn resolve_sidecar_resource_dir(app: &AppHandle, dir_name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_sidecar_resource_dir(app: &AppHandle, dir_name: &str) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
     {
         let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

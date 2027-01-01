@@ -280,6 +280,12 @@ pub struct Settings {
     /// Stable application identities the user chose "Always allow" for. JSON
     /// string array in SQLite; pid suffixes are stripped.
     pub cua_always_allow_apps: Vec<String>,
+    /// Show the live native preview of the window a task is operating.
+    /// Missing means true; only effective while CUA itself is enabled.
+    pub cua_show_preview: Option<bool>,
+    /// Show native operation animations (window border, pointer, hints).
+    /// Missing means true; only effective while CUA itself is enabled.
+    pub cua_show_animations: Option<bool>,
     /// Chat-model context ceiling in K tokens (8–1024, step 1).
     pub context_size_k: Option<u32>,
     /// Worker-model context ceiling in K tokens (8–1024, step 1). Absent
@@ -487,6 +493,12 @@ impl Settings {
         if !patch.cua_always_allow_apps.is_empty() {
             self.cua_always_allow_apps = normalize_string_list(patch.cua_always_allow_apps);
         }
+        if let Some(value) = patch.cua_show_preview {
+            self.cua_show_preview = Some(value);
+        }
+        if let Some(value) = patch.cua_show_animations {
+            self.cua_show_animations = Some(value);
+        }
         if let Some(value) = patch.context_size_k {
             self.context_size_k = Some(normalize_context_size_k(value));
         }
@@ -573,6 +585,17 @@ impl Settings {
     /// CUA itself is off.
     pub fn cua_allow_system_input(&self) -> bool {
         self.cua_enabled() && self.cua_allow_system_input.unwrap_or(false)
+    }
+
+    /// Live preview preference; missing means on, only effective with CUA.
+    pub fn cua_show_preview(&self) -> bool {
+        self.cua_enabled() && self.cua_show_preview.unwrap_or(true)
+    }
+
+    /// Native operation-animation preference; missing means on, only
+    /// effective with CUA. Turning it off keeps static window/pointer borders.
+    pub fn cua_show_animations(&self) -> bool {
+        self.cua_enabled() && self.cua_show_animations.unwrap_or(true)
     }
 
     /// Browser consent policy, defaulting to `always` (no prompt).
@@ -2408,10 +2431,19 @@ mod tests {
         let mut settings = Settings::default();
         assert_eq!(settings.browser_auto_approve_name(), "always");
         assert_eq!(settings.cua_auto_approve_name(), "ask");
+        // Preview/animation default on for old configs, but only effective when
+        // the desktop main switch is enabled.
+        assert!(!settings.cua_show_preview());
+        assert!(!settings.cua_show_animations());
+        settings.cua_enabled = Some(true);
+        assert!(settings.cua_show_preview());
+        assert!(settings.cua_show_animations());
 
         settings.merge(Settings {
             browser_auto_approve: Some("ask".into()),
             cua_auto_approve: Some("always".into()),
+            cua_show_preview: Some(false),
+            cua_show_animations: Some(false),
             browser_always_allow_origins: vec![
                 "https://example.com".into(),
                 " https://example.com ".into(),
@@ -2426,6 +2458,8 @@ mod tests {
         });
         assert_eq!(settings.browser_auto_approve_name(), "ask");
         assert_eq!(settings.cua_auto_approve_name(), "always");
+        assert!(!settings.cua_show_preview());
+        assert!(!settings.cua_show_animations());
         assert_eq!(
             settings.browser_always_allow_origins,
             vec![
@@ -2455,6 +2489,10 @@ mod tests {
         let loaded = Settings::load(&db).unwrap();
         assert_eq!(loaded.browser_auto_approve_name(), "ask");
         assert_eq!(loaded.cua_auto_approve_name(), "always");
+        assert_eq!(loaded.cua_show_preview, Some(false));
+        assert_eq!(loaded.cua_show_animations, Some(false));
+        assert!(!loaded.cua_show_preview());
+        assert!(!loaded.cua_show_animations());
         assert_eq!(loaded.browser_always_allow_origins.len(), 2);
         assert_eq!(
             loaded.cua_always_allow_apps,

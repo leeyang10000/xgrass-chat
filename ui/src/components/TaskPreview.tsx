@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { ArrowDown, PanelLeft, PanelLeftClose, X } from "lucide-react";
 import type {
+  ApprovalAsk,
   AssistantEntry,
   AttachmentRef,
   ChatEvent,
@@ -105,6 +106,7 @@ import {
   CitationSourcesProvider,
 } from "./CitationSources";
 import { Composer } from "./Composer";
+import type { ApprovalPending } from "./ApprovalCard";
 import type { QueuedMessage } from "./QueuePanel";
 import {
   detectTodoSidebarOpen,
@@ -251,12 +253,18 @@ export function TaskPreview({
   layout = "dialog",
   onClose,
   onOpenLibrary,
+  approval = null,
+  pendingApproval = null,
+  onAnswerApproval = () => {},
 }: {
   taskId: number;
   hint?: TaskPreviewHint;
   layout?: "dialog" | "pane";
   onClose: () => void;
   onOpenLibrary?: (taskId: number) => void;
+  approval?: ApprovalAsk | null;
+  pendingApproval?: ApprovalPending | null;
+  onAnswerApproval?: (allowed: boolean, always?: boolean) => void;
 }) {
   const { t } = useLocale();
   const tRef = useRef(t);
@@ -1701,8 +1709,9 @@ export function TaskPreview({
               onSend={submit}
               onStop={stop}
               focusSignal={focusSignal}
-              approval={null}
-              onAnswerApproval={() => {}}
+              approval={approval}
+              pendingApproval={pendingApproval}
+              onAnswerApproval={onAnswerApproval}
               planReview={planReview}
               onAnswerPlanReview={answerPlanReview}
               question={question}

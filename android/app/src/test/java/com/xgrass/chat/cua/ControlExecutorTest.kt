@@ -30,6 +30,12 @@ class ControlExecutorTest {
         var launchOutcome = LaunchOutcome.LAUNCHED
         var api = 34
         var screenshot: ByteArray? = byteArrayOf(1, 2, 3)
+        var frame: WindowFrame? = WindowFrame(
+            bytes = byteArrayOf(1, 2, 3),
+            width = 100,
+            height = 100,
+            windowBounds = listOf(0, 0, 100, 100),
+        )
         var reads = 0
         var clicks = 0
         var sets = 0
@@ -38,6 +44,8 @@ class ControlExecutorTest {
         var backs = 0
         var launches = 0
         var screenshots = 0
+        var swipeOk = true
+        var backOk = true
         var onRead: (() -> Unit)? = null
 
         override fun accessibilityBound(): Boolean = bound
@@ -50,19 +58,31 @@ class ControlExecutorTest {
         override fun click(node: WindowNode): Boolean { clicks++; return true }
         override fun setText(node: WindowNode, text: String): Boolean { sets++; return true }
         override fun scroll(node: WindowNode?, direction: String): Boolean { scrolls++; return true }
-        override fun swipe(direction: String): Boolean { swipes++; return true }
-        override fun back(): Boolean { backs++; return true }
+        override fun swipe(direction: String): Boolean { swipes++; return swipeOk }
+        override fun back(): Boolean { backs++; return backOk }
         override fun launchPackage(packageName: String): LaunchOutcome { launches++; return launchOutcome }
         override fun launchableApps(): List<AppEntry> = apps
         override fun apiLevel(): Int = api
-        override fun takeWindowScreenshot(windowId: Int): ByteArray? { screenshots++; return screenshot }
+        override fun takeWindowFrame(windowId: Int, isCancelled: () -> Boolean): WindowFrame? {
+            screenshots++
+            if (isCancelled()) return null
+            return frame ?: screenshot?.let { WindowFrame(it, 100, 100) }
+        }
     }
 
-    private class Harness(durationMs: Long = 600_000L) {
+    private class Harness(
+        durationMs: Long = 600_000L,
+        recognizer: WindowTextRecognizer = UnavailableWindowTextRecognizer,
+    ) {
         var now = 1_000L
         val session = ControlSession(clock = { now })
         val platform = FakePlatform()
-        val executor = ControlExecutor(session, platform, { "host-1" }, { now })
+        val background = FakePlatform()
+        var backgroundReady = false
+        val executor = ControlExecutor(
+            session, platform, { "host-1" }, { now }, recognizer,
+            backgroundPlatform = { if (backgroundReady) background else null },
+        )
 
         init {
             session.setHostEpoch("host-1")
@@ -77,6 +97,8 @@ class ControlExecutorTest {
             taskId: Long = 42,
             grantEpoch: Long = session.state.value.grantEpoch,
             requestId: String = "r-${op}",
+            route: String? = null,
+            surfaceEpoch: Long? = null,
         ): ControlResponse {
             val obj = JsonObject().apply {
                 addProperty("version", 1)
@@ -87,6 +109,8 @@ class ControlExecutorTest {
                 addProperty("op", op)
                 add("args", args)
                 addProperty("timeoutMs", 5000)
+                if (route != null) addProperty("route", route)
+                if (surfaceEpoch != null) addProperty("surfaceEpoch", surfaceEpoch)
             }
             return executor.handleRequest("host-1", obj.toString())
         }
@@ -326,6 +350,323 @@ class ControlExecutorTest {
         val res = result(h.request("launch_app", JsonObject().apply { addProperty("package", "com.example.a") }))
         assertFalse(res.get("ok").asBoolean)
         assertEquals("USER_ACTION_REQUIRED", res.get("code").asString)
+    }
+
+    @Test
+    fun legacyMainRequestsStayAcceptedWhileBackgroundGrantIsExplicitAndNeverFallsBack() {
+        val h = Harness()
+        // Legacy main request (no route/surface fields) is still accepted.
+        val main = result(h.request("get_window_state"))
+        assertTrue(main.get("ok").asBoolean)
+        assertEquals(1, h.platform.reads)
+
+        // Re-grant on the background route; it gets its own surface epoch.
+        val grant = h.session.grant(
+            listOf("com.example.a"), 600_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, allowLocalOcr = true,
+            backgroundReady = true,
+        )
+        assertTrue(grant is GrantResult.Granted)
+        val backgroundEpoch = h.session.state.value.surfaceEpoch
+        assertEquals(1L, backgroundEpoch)
+        val task = 55L
+        val readsBefore = h.platform.reads
+
+        // A legacy request without route must not be interpreted as main.
+        val legacy = result(h.request("get_window_state", taskId = task))
+        assertEquals("ROUTE_MISMATCH", legacy.get("code").asString)
+        // Explicit main cannot use a background grant.
+        val wrong = result(h.request("get_window_state", taskId = task, route = "main", surfaceEpoch = 0L))
+        assertEquals("ROUTE_MISMATCH", wrong.get("code").asString)
+        // Background route without the surface epoch is rejected too.
+        val missingSurface = result(h.request("get_window_state", taskId = task, route = "background"))
+        assertEquals("SURFACE_CHANGED", missingSurface.get("code").asString)
+        // Without a ready background platform: never execute against main.
+        val unavailable = result(
+            h.request("get_window_state", taskId = task, route = "background", surfaceEpoch = backgroundEpoch),
+        )
+        assertEquals("ROUTE_UNAVAILABLE", unavailable.get("code").asString)
+        assertEquals(readsBefore, h.platform.reads)
+
+        h.backgroundReady = true
+        val ready = result(
+            h.request("get_window_state", taskId = task, route = "background", surfaceEpoch = backgroundEpoch),
+        )
+        assertTrue(ready.get("ok").asBoolean)
+        assertEquals(readsBefore, h.platform.reads)
+        assertTrue(h.background.reads >= 1)
+    }
+
+    @Test
+    fun backgroundSwipeAndBackNeverFallBackToMain() {
+        val h = Harness()
+        h.backgroundReady = true
+        h.background.swipeOk = false
+        h.background.backOk = false
+        val grant = h.session.grant(
+            listOf("com.example.a"), 600_000, false, true, true,
+            route = ControlProjection.ROUTE_BACKGROUND, allowLocalOcr = false,
+            backgroundReady = true,
+        )
+        assertTrue(grant is GrantResult.Granted)
+        val epoch = h.session.state.value.surfaceEpoch
+        val observed = result(h.request("get_window_state", taskId = 77, route = "background", surfaceEpoch = epoch))
+        assertTrue(observed.get("ok").asBoolean)
+        assertEquals(0, h.platform.reads)
+        val swipe = result(
+            h.request(
+                "swipe",
+                JsonObject().apply { addProperty("direction", "down") },
+                taskId = 77,
+                route = "background",
+                surfaceEpoch = epoch,
+            ),
+        )
+        assertEquals("ROUTE_UNAVAILABLE", swipe.get("code").asString)
+        assertEquals(0, h.platform.swipes)
+        assertTrue(h.background.swipes >= 1)
+        val back = result(h.request("back", taskId = 77, route = "background", surfaceEpoch = epoch))
+        assertEquals("ROUTE_UNAVAILABLE", back.get("code").asString)
+        assertEquals(0, h.platform.backs)
+        assertTrue(h.background.backs >= 1)
+    }
+
+    @Test
+    fun pauseDropsSnapshotAndResumeRequiresFreshObservationForOriginalTask() {
+        val h = Harness()
+        val state = result(h.request("get_window_state", taskId = 42))
+        assertTrue(state.get("ok").asBoolean)
+        val oldToken = state.getAsJsonObject("data").getAsJsonArray("elements")[0].asJsonObject.get("elementToken").asString
+        assertEquals(42L, h.executor.ownerTaskId())
+
+        h.session.pause("sensitive")
+        h.executor.pauseForGrant()
+        val paused = result(h.request("click", JsonObject().apply { addProperty("element_token", oldToken) }))
+        assertEquals("CONTROL_PAUSED", paused.get("code").asString)
+        assertEquals(0, h.platform.clicks)
+
+        // Another task cannot resume; the original task resumes without a time extension.
+        assertEquals("CONTROL_NOT_GRANTED", (h.session.resume(43) as GrantResult.Rejected).code)
+        assertTrue(h.session.resume(42) is GrantResult.Granted)
+        val stale = result(h.request("click", JsonObject().apply { addProperty("element_token", oldToken) }))
+        assertEquals("STALE_ELEMENT", stale.get("code").asString)
+        assertEquals(0, h.platform.clicks)
+        val fresh = result(h.request("get_window_state"))
+        assertTrue(fresh.get("ok").asBoolean)
+        val freshToken = fresh.getAsJsonObject("data").getAsJsonArray("elements")[0].asJsonObject.get("elementToken").asString
+        assertTrue(result(h.request("click", JsonObject().apply { addProperty("element_token", freshToken) })).get("ok").asBoolean)
+        assertEquals(1, h.platform.clicks)
+    }
+
+    @Test
+    fun cancelRequestSettlesInFlightReadAsCancelledWithoutAction() {
+        val h = Harness()
+        h.platform.onRead = { h.executor.cancelRequest("r-get_window_state") }
+        val res = result(h.request("get_window_state", requestId = "r-get_window_state"))
+        assertFalse(res.get("ok").asBoolean)
+        assertEquals("CANCELLED", res.get("code").asString)
+        assertEquals(1, h.platform.reads)
+        assertEquals(0, h.platform.clicks + h.platform.sets + h.platform.scrolls + h.platform.swipes + h.platform.backs)
+    }
+
+    @Test
+    fun snapshotTokensAreBoundToHostEpoch() {
+        val h = Harness()
+        val state = result(h.request("get_window_state"))
+        val token = state.getAsJsonObject("data").getAsJsonArray("elements")[0].asJsonObject.get("elementToken").asString
+        h.session.setHostEpoch("host-2")
+        val stale = result(h.request("click", JsonObject().apply { addProperty("element_token", token) }))
+        assertEquals("STALE_ELEMENT", stale.get("code").asString)
+        assertEquals(0, h.platform.clicks)
+    }
+
+    @Test
+    fun ocrSupplementsMissingTextWithoutCreatingClickableTokens() {
+        val h = Harness(recognizer = WindowTextRecognizer { _, _, _ ->
+            WindowRecognition.Text(
+                listOf(
+                    OcrText("购物清单", listOf(10, 10, 60, 25), 0.9f),
+                    OcrText("购物清单", listOf(10, 10, 60, 25), 0.8f),
+                    OcrText("牛奶 13800138000", listOf(10, 30, 90, 45), 0.9f),
+                ),
+            )
+        })
+        h.platform.window = WindowInfo(
+            "com.example.a", 11,
+            WindowNode(role = "ImageView", clickable = true, bounds = listOf(0, 0, 100, 100)),
+            bounds = listOf(0, 0, 100, 100),
+        )
+        h.session.grant(listOf("com.example.a"), 600_000, false, true, true, allowLocalOcr = true)
+        val res = result(h.request("get_window_state", taskId = 43))
+        assertTrue(res.get("ok").asBoolean)
+        val data = res.getAsJsonObject("data")
+        assertTrue(data.getAsJsonObject("ocr").get("used").asBoolean)
+        assertEquals("on_device", data.getAsJsonObject("ocr").get("source").asString)
+        val elements = data.getAsJsonArray("elements")
+        val ocrElements = elements.map { it.asJsonObject }.filter { it.get("source")?.asString == "ocr" }
+        assertEquals(2, ocrElements.size)
+        for (el in ocrElements) {
+            assertFalse(el.has("elementToken"))
+            assertEquals(0, el.getAsJsonArray("actions").size())
+        }
+        assertTrue(ocrElements.any { it.get("text").asString == "牛奶 [已脱敏手机号]" })
+        // Capture happened locally once even though screenshot upload was not allowed.
+        assertEquals(1, h.platform.screenshots)
+        // OCR text cannot be used as a click token.
+        val click = result(h.request("click", JsonObject().apply {
+            addProperty("element_token", ocrElements[0].get("text").asString)
+        }, taskId = 43))
+        assertEquals("STALE_ELEMENT", click.get("code").asString)
+        assertEquals(0, h.platform.clicks)
+    }
+
+    @Test
+    fun ocrIsNotRunWithoutSeparateConsentOrWhenAccessibilityTextExists() {
+        var calls = 0
+        val h = Harness(recognizer = WindowTextRecognizer { _, _, _ ->
+            calls++
+            WindowRecognition.Text(listOf(OcrText("Hidden", listOf(0, 0, 50, 20))))
+        })
+        h.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        // Default grant has allowLocalOcr = false.
+        val denied = result(h.request("get_window_state"))
+        assertTrue(denied.get("ok").asBoolean)
+        assertEquals("not_allowed", denied.getAsJsonObject("data").getAsJsonObject("ocr").get("reason").asString)
+        assertEquals(0, calls)
+        assertEquals(0, h.platform.screenshots)
+
+        // With OCR allowed but accessible text present, the tree remains primary.
+        h.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "TextView", text = "Hello"))
+        h.session.grant(listOf("com.example.a"), 600_000, false, true, true, allowLocalOcr = true)
+        val tree = result(h.request("get_window_state", taskId = 43))
+        assertEquals("accessibility_text_present", tree.getAsJsonObject("data").getAsJsonObject("ocr").get("reason").asString)
+        assertEquals(0, calls)
+        assertEquals(0, h.platform.screenshots)
+    }
+
+    @Test
+    fun ocrAndExplicitScreenshotShareOneFrame() {
+        val h = Harness(recognizer = WindowTextRecognizer { _, _, _ ->
+            WindowRecognition.Text(listOf(OcrText("Label", listOf(10, 10, 50, 20))))
+        })
+        h.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        h.session.grant(listOf("com.example.a"), 600_000, true, true, true, allowLocalOcr = true)
+        val response = h.request(
+            "get_window_state",
+            JsonObject().apply { addProperty("include_screenshot", true) },
+            taskId = 43,
+        )
+        val res = result(response)
+        assertTrue(res.get("ok").asBoolean)
+        assertEquals(1, h.platform.screenshots)
+        assertNotNull(response.image)
+        assertTrue(res.getAsJsonObject("data").get("screenshot").asBoolean)
+        assertTrue(res.getAsJsonObject("data").getAsJsonObject("ocr").get("used").asBoolean)
+    }
+
+    @Test
+    fun ocrTimeoutDiscardsLateResultAndKeepsTreeUsable() {
+        var now = 1_000L
+        val session = ControlSession(clock = { now })
+        val platform = FakePlatform().apply {
+            window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        }
+        val executor = ControlExecutor(session, platform, { "host-1" }, { now }, WindowTextRecognizer { _, _, _ ->
+            now += ControlExecutor.OCR_TIMEOUT_MS + 1
+            WindowRecognition.Text(listOf(OcrText("Late", listOf(0, 0, 50, 20))))
+        })
+        session.setHostEpoch("host-1")
+        session.refreshAccessibility(true)
+        session.grant(listOf("com.example.a"), 600_000, false, true, true, allowLocalOcr = true)
+        val req = JsonObject().apply {
+            addProperty("version", 1)
+            addProperty("hostEpoch", "host-1")
+            addProperty("grantEpoch", session.state.value.grantEpoch)
+            addProperty("taskId", 42L)
+            addProperty("requestId", "r-ocr")
+            addProperty("op", "get_window_state")
+            add("args", JsonObject())
+        }
+        val res = result(executor.handleRequest("host-1", req.toString()))
+        assertTrue(res.get("ok").asBoolean)
+        val data = res.getAsJsonObject("data")
+        assertEquals("timeout", data.getAsJsonObject("ocr").get("reason").asString)
+        assertFalse(data.getAsJsonArray("elements").any { it.asJsonObject.get("source")?.asString == "ocr" })
+    }
+
+    @Test
+    fun ocrCancellationAndWindowChangeDiscardResults() {
+        lateinit var h: Harness
+        h = Harness(recognizer = WindowTextRecognizer { _, _, isCancelled ->
+            h.executor.cancelRequest("r-get_window_state")
+            if (isCancelled()) WindowRecognition.Unavailable("cancelled")
+            else WindowRecognition.Text(listOf(OcrText("Late", listOf(0, 0, 50, 20))))
+        })
+        h.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        h.session.grant(listOf("com.example.a"), 600_000, false, true, true, allowLocalOcr = true)
+        val cancelled = result(h.request("get_window_state", requestId = "r-get_window_state", taskId = 43))
+        assertEquals("CANCELLED", cancelled.get("code").asString)
+
+        lateinit var h2: Harness
+        h2 = Harness(recognizer = WindowTextRecognizer { _, _, _ ->
+            h2.platform.identity = WindowIdentity("com.example.a", 12)
+            WindowRecognition.Text(listOf(OcrText("Late", listOf(0, 0, 50, 20))))
+        })
+        h2.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        h2.session.grant(listOf("com.example.a"), 600_000, false, true, true, allowLocalOcr = true)
+        val changed = result(h2.request("get_window_state", taskId = 43))
+        assertEquals("WINDOW_CHANGED", changed.get("code").asString)
+    }
+
+    @Test
+    fun sensitivePagePausesAndDropsOcrResults() {
+        val h = Harness(recognizer = WindowTextRecognizer { _, _, _ ->
+            WindowRecognition.Text(listOf(OcrText("验证码 123456", listOf(0, 0, 80, 20))))
+        })
+        h.platform.window = WindowInfo("com.example.a", 11, WindowNode(role = "ImageView"))
+        h.session.grant(listOf("com.example.a"), 600_000, true, true, true, allowLocalOcr = true)
+        val res = result(h.request("get_window_state", JsonObject().apply { addProperty("include_screenshot", true) }))
+        assertEquals("SENSITIVE_UI", res.get("code").asString)
+        assertEquals(ControlProjection.STATE_PAUSED, h.session.state.value.state)
+        assertEquals(1, h.platform.screenshots) // one local frame was needed for OCR
+        // Accessible sensitive page is stopped before any capture.
+        val h2 = Harness()
+        h2.platform.window = WindowInfo(
+            "com.example.a", 11,
+            WindowNode(role = "TextView", text = "请输入短信验证码"),
+        )
+        h2.session.grant(listOf("com.example.a"), 600_000, true, true, true, allowLocalOcr = true)
+        val blocked = result(h2.request("get_window_state", JsonObject().apply { addProperty("include_screenshot", true) }))
+        assertEquals("SENSITIVE_UI", blocked.get("code").asString)
+        assertEquals(ControlProjection.STATE_PAUSED, h2.session.state.value.state)
+        assertEquals(0, h2.platform.screenshots)
+    }
+
+    @Test
+    fun executorReportsCoarseTaskProgressWithoutInputOrWindowContent() {
+        val h = Harness()
+        assertTrue(result(h.request("list_apps")).get("ok").asBoolean)
+        // Listing apps does not start the task overlay/progress.
+        assertEquals(null, h.session.taskProgress.value)
+        val state = result(h.request("get_window_state"))
+        assertTrue(state.get("ok").asBoolean)
+        val progress = h.session.taskProgress.value!!
+        assertEquals("com.example.a", progress.packageName)
+        assertEquals("App A", progress.appLabel)
+        assertEquals(ControlTaskProgress.PHASE_READING, progress.phase)
+        assertEquals(0, progress.steps)
+        val token = state.getAsJsonObject("data").getAsJsonArray("elements")[0].asJsonObject.get("elementToken").asString
+        assertTrue(result(h.request("click", JsonObject().apply { addProperty("element_token", token) })).get("ok").asBoolean)
+        assertEquals(1, h.session.taskProgress.value?.steps)
+        // Only package/label/phase/step/time are stored; no input/window content exists.
+        val fields = ControlTaskProgress::class.java.declaredFields
+            .filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+            .map { it.name }
+            .toSet()
+        assertEquals(setOf("packageName", "appLabel", "phase", "steps", "startedAtElapsed"), fields)
+        h.executor.releaseTask(42, h.session.state.value.grantEpoch)
+        assertEquals(null, h.session.taskProgress.value)
+        assertEquals(ControlProjection.STATE_ACTIVE, h.session.state.value.state)
     }
 
     @Test
