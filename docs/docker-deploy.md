@@ -69,7 +69,7 @@ PowerShell：`.\scripts\docker-build.ps1 server web admin`。可选 `XGRASS_WSL_
 - `publish-harness.yml`：`workflow_dispatch`；校验 tag 后推送 `xgrass-harness` 临时 tag 与 SHA7，并行构建 Windows/Linux/macOS 二进制并发布 GitHub Release `harness-<tag>`（compose/env 示例与二进制包），不 SSH、不部署、不改 Server。
 - `publish-desktop.yml`：手动选择平台构建桌面安装包并追加到 `desktop-v<version>` Release；不需要额外 secrets。
 
-发布前准备：先对目标 SHA 手动运行 CI 并等待通过；在仓库 Settings → Variables 填写 `ACR_REGISTRY`（镜像仓库主机）与 `ACR_IMAGE_PREFIX`（无尾斜杠前缀，如 `<registry>/xgrass`）；确认 ACR 仓库 `xgrass/xgrass-chat-server` 与 `xgrass/xgrass-harness` 归属与权限；确认 `${IMAGE_PREFIX}/mysql:8.4` 已存在于 ACR（渲染成功不代表已拉取）；工作流文件需在默认分支才能出现在 Actions 页面。若分支保护仍依赖旧自动检查，由管理员调整。
+发布前准备：先对目标 SHA 手动运行 CI 并等待通过；在仓库 Settings → Variables 填写 `ACR_REGISTRY`、`ACR_IMAGE_PREFIX`，以及生产域名 `XGRASS_SERVER_URL`、`XGRASS_RELAY_WEB_ORIGIN`、`XGRASS_NODE_DOMAIN_SUFFIX`、`XGRASS_ADMIN_HOST`（源码只保留 `*.example.com` 占位）；确认 ACR 仓库 `xgrass/xgrass-chat-server` 与 `xgrass/xgrass-harness` 归属与权限；确认 `${IMAGE_PREFIX}/mysql:8.4` 已存在于 ACR（渲染成功不代表已拉取）；工作流文件需在默认分支才能出现在 Actions 页面。若分支保护仍依赖旧自动检查，由管理员调整。
 
 ## 6. 首次部署/迁移
 

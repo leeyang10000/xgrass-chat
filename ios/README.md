@@ -39,7 +39,7 @@ Swift Package Manager 依赖锁定在 `XgrassChat.xcodeproj/project.xcworkspace/
 
 | 项目 | Debug | Release |
 |---|---|---|
-| 默认 Server | `http://127.0.0.1:3100`（可在登录页覆盖，仅 Debug） | `https://chat-server.example.com`（固定） |
+| 默认 Server | `http://127.0.0.1:3100`（可在登录页覆盖，仅 Debug） | 仓库变量 `XGRASS_SERVER_URL`（源码占位 `https://chat-server.example.com`） |
 | 明文 HTTP | 仅回环（`127.0.0.1` / `localhost` / `::1`），Info-Debug 的 `NSAllowsLocalNetworking` 仅用于本地开发 | 无 ATS 例外，`HarnessAPI`/`ServerAPI` 拒绝非 HTTPS |
 | 证书 | 探测叶子证书，主机名/有效期/系统信任校验失败时要求逐地址显式确认 PIN；证书变化不得复用旧 Key | 同左；中继地址必须系统信任，WebView 从不受应用内 PIN 放宽 |
 | Bundle ID | `com.xgrass.chat.ios` | 同左 |
@@ -47,7 +47,7 @@ Swift Package Manager 依赖锁定在 `XgrassChat.xcodeproj/project.xcworkspace/
 
 - 所有账号/节点 API 都拒绝重定向；写请求单次发送不自动重试；错误区分 HTTP 状态与 `200 + ok:false`。
 - 会话、账号 token、节点 Key、局域网绑定、手工节点、信任证书与本地偏好保存在 Keychain 单个条目（`AfterFirstUnlockThisDeviceOnly`），Log 不输出正文、令牌、票据或 Cookie。
-- 节点 API 只在同源 `/api/` 路径附 Bearer；中继票据只发往严格匹配的 `https://chat-nodes.example.com/n/<label>`，内存保存且单飞续期，不落盘；证书/身份/协议/鉴权失败不换路重试。
+- 节点 API 只在同源 `/api/` 路径附 Bearer；中继票据只发往严格匹配的 `https://<XGRASS_NODE_DOMAIN_SUFFIX>/n/<label>`，内存保存且单飞续期，不落盘；证书/身份/协议/鉴权失败不换路重试。
 - 每次切换/断开节点递增 `generation` 并清除旧 SSE、预览缓存、应用 WebView/Cookie 与草稿、队列、弹层，迟到结果被丢弃。
 - 聊天页顶部状态与左抽屉显示真实连接状态；向上阅读暂停跟随，距底约 140pt 出现回到底部按钮；审批/提问/计划审核替代输入区且不可重复提交。
 - 预览：ImageIO/PDFKit/AVPlayer 受控媒体流；Markdown/HTML/SVG 源码切换与无脚本 WebView（清理 script/iframe/form/on* / javascript: 并注入 CSP）；DOCX/XLSX/PPTX 限制解压总量、条目、嵌套与行列/页数；未知格式仅用户主动导出/分享。

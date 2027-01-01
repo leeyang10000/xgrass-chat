@@ -1392,7 +1392,7 @@ class ConnectionController(
             if (parsed.query != null || parsed.fragment != null) return null
             if (parsed.port != 443) return null
             val host = parsed.host.lowercase()
-            if (host != "chat-nodes.example.com") return null
+            if (host != BuildConfig.RELAY_NODE_HOST.lowercase()) return null
             var path = parsed.encodedPath
             if (path.endsWith("/")) path = path.trimEnd('/')
             if (!path.startsWith("/n/")) return null

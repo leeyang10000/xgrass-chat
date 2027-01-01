@@ -129,10 +129,21 @@ jobs:
       - name: Build and verify native harness sidecar before release
         run: node scripts/prepare-sidecar.mjs --release
 
+      - name: Require production domain variables
+        env:
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
+        run: |
+          set -euo pipefail
+          [ -n "${XGRASS_SERVER_URL:-}" ] || { echo "set repository variable XGRASS_SERVER_URL" >&2; exit 1; }
+          [ -n "${XGRASS_NODE_DOMAIN_SUFFIX:-}" ] || { echo "set repository variable XGRASS_NODE_DOMAIN_SUFFIX" >&2; exit 1; }
+
       - name: Build and release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          VITE_XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
         with:
           tagName: desktop-v__VERSION__
           releaseName: Xgrass Chat v__VERSION__

@@ -55,24 +55,30 @@ jobs:
           ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
           ASC_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
           FIREBASE_B64: ${{ secrets.IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
         run: |
           set -euo pipefail
           missing=0
           require() {
-            if [ -z "${!1:-}" ]; then echo "missing required release secret: $2" >&2; missing=1; fi
+            if [ -z "${!1:-}" ]; then echo "missing required release $3: $2" >&2; missing=1; fi
           }
-          require TEAM_ID APPLE_TEAM_ID
-          require CERT_B64 IOS_DISTRIBUTION_CERT_P12_BASE64
-          require CERT_PASSWORD IOS_DISTRIBUTION_CERT_PASSWORD
-          require PROFILE_B64 IOS_APP_STORE_PROVISIONING_PROFILE_BASE64
-          require ASC_KEY_ID APP_STORE_CONNECT_API_KEY_ID
-          require ASC_ISSUER APP_STORE_CONNECT_API_ISSUER_ID
-          require ASC_KEY APP_STORE_CONNECT_API_KEY_P8
-          require FIREBASE_B64 IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64
+          require TEAM_ID APPLE_TEAM_ID secret
+          require CERT_B64 IOS_DISTRIBUTION_CERT_P12_BASE64 secret
+          require CERT_PASSWORD IOS_DISTRIBUTION_CERT_PASSWORD secret
+          require PROFILE_B64 IOS_APP_STORE_PROVISIONING_PROFILE_BASE64 secret
+          require ASC_KEY_ID APP_STORE_CONNECT_API_KEY_ID secret
+          require ASC_ISSUER APP_STORE_CONNECT_API_ISSUER_ID secret
+          require ASC_KEY APP_STORE_CONNECT_API_KEY_P8 secret
+          require FIREBASE_B64 IOS_FIREBASE_GOOGLE_SERVICE_INFO_PLIST_BASE64 secret
+          require XGRASS_SERVER_URL XGRASS_SERVER_URL variable
+          require XGRASS_RELAY_WEB_ORIGIN XGRASS_RELAY_WEB_ORIGIN variable
+          require XGRASS_NODE_DOMAIN_SUFFIX XGRASS_NODE_DOMAIN_SUFFIX variable
           [ "$missing" -eq 0 ] || exit 1
           # This workflow must run from a protected environment; secrets are
           # only exposed to that environment in repository settings.
-          echo "required release secrets are present"
+          echo "required release secrets and domain variables are present"
 
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
@@ -104,7 +110,9 @@ jobs:
           if int(build_number) <= current_build:
               sys.exit(f'build_number {build_number} must be greater than project CURRENT_PROJECT_VERSION {current_build}')
           if 'XGRASS_SERVER_URL = "https://chat-server.example.com";' not in app_section:
-              sys.exit('Release server URL must be fixed to https://chat-server.example.com')
+              sys.exit('Release server URL placeholder in the project must stay https://chat-server.example.com')
+          if 'xgrass.top' in text.lower():
+              sys.exit('product domain xgrass.top must not be committed in the Xcode project')
           text = re.sub(r'CURRENT_PROJECT_VERSION = [0-9]+;', f'CURRENT_PROJECT_VERSION = {int(build_number)};', text)
           pbx_path.write_text(text)
           print(f'release {version} ({build_number}) validated; project bumped from {current_build}')
@@ -119,7 +127,9 @@ jobs:
           import pathlib, plistlib
           info = plistlib.loads(pathlib.Path('ios/Config/Info.plist').read_bytes())
           assert 'NSAppTransportSecurity' not in info, 'Release must not declare ATS exceptions'
-          assert info['XgrassServerURL'] == 'https://chat-server.example.com'
+          assert info['XgrassServerURL'] == '$(XGRASS_SERVER_URL)'
+          assert info['XgrassRelayWebOrigin'] == '$(XGRASS_RELAY_WEB_ORIGIN)'
+          assert info['XgrassNodeDomainSuffix'] == '$(XGRASS_NODE_DOMAIN_SUFFIX)'
           assert '_xgrass-harness._tcp' in info['NSBonjourServices']
           assert info['NSLocalNetworkUsageDescription'].strip()
           assert info['NSCameraUsageDescription'].strip()
@@ -201,6 +211,9 @@ jobs:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
         run: |
           set -euo pipefail
           rm -rf build/XgrassChat.xcarchive build/export
@@ -213,6 +226,9 @@ jobs:
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
+            XGRASS_SERVER_URL="$XGRASS_SERVER_URL" \
+            XGRASS_RELAY_WEB_ORIGIN="$XGRASS_RELAY_WEB_ORIGIN" \
+            XGRASS_NODE_DOMAIN_SUFFIX="$XGRASS_NODE_DOMAIN_SUFFIX" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
             PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
@@ -220,6 +236,10 @@ jobs:
             -quiet
 
       - name: Verify archive signature, entitlements, manifest and Firebase config
+        env:
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
         run: |
           set -euo pipefail
           APP="build/XgrassChat.xcarchive/Products/Applications/XgrassChat.app"
@@ -228,7 +248,9 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -qx "$IOS_BUNDLE_ID"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" | grep -qx "${{ inputs.version }}"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -qx "${{ inputs.build_number }}"
-          /usr/libexec/PlistBuddy -c 'Print :XgrassServerURL' "$APP/Info.plist" | grep -qx "https://chat-server.example.com"
+          /usr/libexec/PlistBuddy -c 'Print :XgrassServerURL' "$APP/Info.plist" | grep -qx "$XGRASS_SERVER_URL"
+          /usr/libexec/PlistBuddy -c 'Print :XgrassRelayWebOrigin' "$APP/Info.plist" | grep -qx "$XGRASS_RELAY_WEB_ORIGIN"
+          /usr/libexec/PlistBuddy -c 'Print :XgrassNodeDomainSuffix' "$APP/Info.plist" | grep -qx "$XGRASS_NODE_DOMAIN_SUFFIX"
           [ -f "$APP/PrivacyInfo.xcprivacy" ] || { echo "missing PrivacyInfo.xcprivacy in app bundle" >&2; exit 1; }
           [ -f "$APP/GoogleService-Info.plist" ] || { echo "missing Firebase GoogleService-Info.plist in app bundle" >&2; exit 1; }
           [ -f "$APP/embedded.mobileprovision" ] || { echo "missing embedded provisioning profile" >&2; exit 1; }

@@ -61,6 +61,8 @@
 	<key>XgrassServerURL</key>
 	<string>$(XGRASS_SERVER_URL)</string>
 	<key>XgrassRelayWebOrigin</key>
-	<string>https://chat.example.com</string>
+	<string>$(XGRASS_RELAY_WEB_ORIGIN)</string>
+	<key>XgrassNodeDomainSuffix</key>
+	<string>$(XGRASS_NODE_DOMAIN_SUFFIX)</string>
 </dict>
 </plist>

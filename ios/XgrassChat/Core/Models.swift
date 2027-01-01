@@ -766,10 +766,22 @@ enum AppConfig {
         #endif
     }
     static var serverURL: String {
-        (Bundle.main.object(forInfoDictionaryKey: "XgrassServerURL") as? String) ?? productionServerURL
+        resolvedInfoString("XgrassServerURL") ?? productionServerURL
     }
     static var relayWebOrigin: String {
-        (Bundle.main.object(forInfoDictionaryKey: "XgrassRelayWebOrigin") as? String) ?? "https://chat.example.com"
+        resolvedInfoString("XgrassRelayWebOrigin") ?? "https://chat.example.com"
+    }
+    static var nodeDomainSuffix: String {
+        resolvedInfoString("XgrassNodeDomainSuffix")?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+            ?? "chat-nodes.example.com"
+    }
+    private static func resolvedInfoString(_ key: String) -> String? {
+        guard let value = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty, !value.hasPrefix("$(") else { return nil }
+        return value
     }
     static var isDebug: Bool {
         #if DEBUG

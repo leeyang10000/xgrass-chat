@@ -691,7 +691,7 @@ final class ConnectionController: ObservableObject {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: trimmed),
               components.scheme?.lowercased() == "https",
-              components.host?.lowercased() == "chat-nodes.example.com",
+              components.host?.lowercased() == AppConfig.nodeDomainSuffix,
               components.port == nil || components.port == 443,
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil else { return nil }
@@ -699,7 +699,7 @@ final class ConnectionController: ObservableObject {
         guard path.hasPrefix("/n/") else { return nil }
         let label = String(path.dropFirst(3))
         guard !label.isEmpty, !label.contains("/"), label.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }) else { return nil }
-        return "https://chat-nodes.example.com/n/\(label)"
+        return "https://\(AppConfig.nodeDomainSuffix)/n/\(label)"
     }
 
     func connectClaimedNode(_ key: ClaimedKey, forceRelay: Bool = false, waitForLan: Bool = false) async {

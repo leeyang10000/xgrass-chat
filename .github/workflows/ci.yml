@@ -375,7 +375,9 @@ jobs:
           assert '_xgrass-harness._tcp' in info['NSBonjourServices']
           assert info['NSLocalNetworkUsageDescription'].strip()
           assert info['ITSAppUsesNonExemptEncryption'] is False
-          assert info['XgrassServerURL'] == 'https://chat-server.example.com'
+          assert info['XgrassServerURL'] == '$(XGRASS_SERVER_URL)'
+          assert info['XgrassRelayWebOrigin'] == '$(XGRASS_RELAY_WEB_ORIGIN)'
+          assert info['XgrassNodeDomainSuffix'] == '$(XGRASS_NODE_DOMAIN_SUFFIX)'
           ents = plistlib.loads(pathlib.Path('ios/Config/XgrassChat.entitlements').read_bytes())
           assert ents['aps-environment'] == 'production'
           privacy = plistlib.loads(pathlib.Path('ios/XgrassChat/Resources/PrivacyInfo.xcprivacy').read_bytes())
@@ -385,6 +387,7 @@ jobs:
           project = pathlib.Path('ios/XgrassChat.xcodeproj/project.pbxproj').read_text()
           assert 'PRODUCT_BUNDLE_IDENTIFIER = com.xgrass.chat.ios;' in project
           assert 'XGRASS_SERVER_URL = "https://chat-server.example.com";' in project
+          assert 'xgrass.top' not in project.lower()
           teams = re.findall(r'DEVELOPMENT_TEAM = ([^;]+);', project)
           assert teams and all(t.strip() == '""' for t in teams), teams
           assert 'GoogleService-Info.plist' not in ''.join(

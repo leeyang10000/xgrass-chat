@@ -337,6 +337,8 @@
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = 1;
+				XGRASS_NODE_DOMAIN_SUFFIX = "chat-nodes.example.com";
+				XGRASS_RELAY_WEB_ORIGIN = "https://chat.example.com";
 				XGRASS_SERVER_URL = "http://127.0.0.1:3100";
 			};
 			name = Debug;
@@ -364,6 +366,8 @@
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = 1;
+				XGRASS_NODE_DOMAIN_SUFFIX = "chat-nodes.example.com";
+				XGRASS_RELAY_WEB_ORIGIN = "https://chat.example.com";
 				XGRASS_SERVER_URL = "https://chat-server.example.com";
 			};
 			name = Release;

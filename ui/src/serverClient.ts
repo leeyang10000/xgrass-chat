@@ -14,8 +14,11 @@ import {
   type DiagReadResult,
 } from "./sessionDiagnostics.ts";
 
-/** Fixed Server origin for packaged desktop (Tauri release) builds. */
-export const RELEASE_SERVER_URL = "https://chat-server.example.com";
+/** Server origin for packaged desktop (Tauri release) builds. */
+export const RELEASE_SERVER_URL =
+  (
+    import.meta as unknown as { env?: { VITE_XGRASS_SERVER_URL?: string } }
+  ).env?.VITE_XGRASS_SERVER_URL?.trim() || "https://chat-server.example.com";
 /** Local debugging default for Tauri dev (matches xgrass-server's default port). */
 export const DEV_DEFAULT_SERVER_URL = "http://127.0.0.1:3100";
 

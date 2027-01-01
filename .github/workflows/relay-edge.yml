@@ -47,10 +47,47 @@ jobs:
 
       - name: Package edge fragments from this commit
         shell: bash
+        env:
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
+          XGRASS_ADMIN_HOST: ${{ vars.XGRASS_ADMIN_HOST }}
         run: |
           set -euo pipefail
           test -s deploy/docker/Caddyfile.site
           test -s deploy/docker/Caddyfile.nodes
+          python3 - <<'PY'
+          import os, pathlib
+          from urllib.parse import urlparse
+
+          def require(name):
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  raise SystemExit(f"set repository variable {name}")
+              return value
+
+          web_host = urlparse(require("XGRASS_RELAY_WEB_ORIGIN")).hostname
+          api_host = urlparse(require("XGRASS_SERVER_URL")).hostname
+          nodes_host = require("XGRASS_NODE_DOMAIN_SUFFIX").strip(".")
+          admin_host = require("XGRASS_ADMIN_HOST")
+          if not web_host or not api_host or not nodes_host or not admin_host:
+              raise SystemExit("domain variables must include valid hosts")
+          site = pathlib.Path("deploy/docker/Caddyfile.site")
+          nodes = pathlib.Path("deploy/docker/Caddyfile.nodes")
+          site.write_text(
+              site.read_text()
+              .replace("{$CHAT_WEB_SITE:chat.example.com}", f"{{$CHAT_WEB_SITE:{web_host}}}")
+              .replace("{$CHAT_ADMIN_SITE:chat-admin.example.com}", f"{{$CHAT_ADMIN_SITE:{admin_host}}}")
+              .replace("{$CHAT_API_SITE:chat-server.example.com}", f"{{$CHAT_API_SITE:{api_host}}}")
+          )
+          nodes.write_text(
+              nodes.read_text().replace(
+                  "{$CHAT_NODES_SITE:chat-nodes.example.com}",
+                  f"{{$CHAT_NODES_SITE:{nodes_host}}}",
+              )
+          )
+          print(f"edge hosts web={web_host} admin={admin_host} api={api_host} nodes={nodes_host}")
+          PY
           {
             echo "SITE_SHA256=$(sha256sum deploy/docker/Caddyfile.site | cut -d' ' -f1)"
             echo "NODES_SHA256=$(sha256sum deploy/docker/Caddyfile.nodes | cut -d' ' -f1)"

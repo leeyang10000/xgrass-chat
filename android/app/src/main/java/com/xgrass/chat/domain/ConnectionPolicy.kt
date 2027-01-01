@@ -1,5 +1,6 @@
 package com.xgrass.chat.domain
 
+import com.xgrass.chat.BuildConfig
 import com.xgrass.chat.data.ErrorSource
 import com.xgrass.chat.data.HarnessError
 import com.xgrass.chat.data.RequestPhase
@@ -12,7 +13,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 
-internal const val PRODUCTION_SERVER = "https://chat-server.example.com"
+internal val PRODUCTION_SERVER: String get() = BuildConfig.PRODUCTION_SERVER_URL
 
 internal fun defaultServerUrl(configured: String, debug: Boolean, emulator: Boolean): String =
     if (debug && !emulator && isLoopbackOrigin(configured)) PRODUCTION_SERVER else configured

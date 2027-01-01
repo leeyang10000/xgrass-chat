@@ -6,6 +6,17 @@ plugins {
 fun envOrNull(name: String): String? =
     System.getenv(name)?.trim()?.takeIf { it.isNotEmpty() }
 
+fun envOr(name: String, fallback: String): String = envOrNull(name) ?: fallback
+
+fun gradleString(value: String): String {
+    require(!value.contains('\\') && !value.contains('"')) { "invalid build config value: $value" }
+    return "\"$value\""
+}
+
+val productionServerUrl = envOr("XGRASS_SERVER_URL", "https://chat-server.example.com")
+val relayWebOrigin = envOr("XGRASS_RELAY_WEB_ORIGIN", "https://chat.example.com")
+val relayNodeHost = envOr("XGRASS_NODE_DOMAIN_SUFFIX", "chat-nodes.example.com")
+
 android {
     namespace = "com.xgrass.chat"
     compileSdk = 37
@@ -37,14 +48,18 @@ android {
         debug {
             isMinifyEnabled = false
             buildConfigField("String", "DEFAULT_SERVER_URL", "\"http://127.0.0.1:3100\"")
+            buildConfigField("String", "PRODUCTION_SERVER_URL", gradleString(productionServerUrl))
             buildConfigField("boolean", "SERVER_OVERRIDE_ALLOWED", "true")
-            buildConfigField("String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\"")
+            buildConfigField("String", "RELAY_WEB_ORIGIN", gradleString(relayWebOrigin))
+            buildConfigField("String", "RELAY_NODE_HOST", gradleString(relayNodeHost))
         }
         release {
             isMinifyEnabled = false
-            buildConfigField("String", "DEFAULT_SERVER_URL", "\"https://chat-server.example.com\"")
+            buildConfigField("String", "DEFAULT_SERVER_URL", gradleString(productionServerUrl))
+            buildConfigField("String", "PRODUCTION_SERVER_URL", gradleString(productionServerUrl))
             buildConfigField("boolean", "SERVER_OVERRIDE_ALLOWED", "false")
-            buildConfigField("String", "RELAY_WEB_ORIGIN", "\"https://chat.example.com\"")
+            buildConfigField("String", "RELAY_WEB_ORIGIN", gradleString(relayWebOrigin))
+            buildConfigField("String", "RELAY_NODE_HOST", gradleString(relayNodeHost))
             // Installable APK without extra CI secrets: debug keystore.
             // Production uploads set ANDROID_KEYSTORE_FILE (+ password/alias).
             signingConfig = if (envOrNull("ANDROID_KEYSTORE_FILE") != null) {

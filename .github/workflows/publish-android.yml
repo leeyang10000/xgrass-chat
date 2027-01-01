@@ -128,6 +128,17 @@ jobs:
             echo "file=$keystore"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Require production domain variables
+        env:
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
+        run: |
+          set -euo pipefail
+          [ -n "${XGRASS_SERVER_URL:-}" ] || { echo "set repository variable XGRASS_SERVER_URL" >&2; exit 1; }
+          [ -n "${XGRASS_RELAY_WEB_ORIGIN:-}" ] || { echo "set repository variable XGRASS_RELAY_WEB_ORIGIN" >&2; exit 1; }
+          [ -n "${XGRASS_NODE_DOMAIN_SUFFIX:-}" ] || { echo "set repository variable XGRASS_NODE_DOMAIN_SUFFIX" >&2; exit 1; }
+
       - name: Native Android tests, lint and release APK
         working-directory: android
         env:
@@ -135,6 +146,9 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
+          XGRASS_RELAY_WEB_ORIGIN: ${{ vars.XGRASS_RELAY_WEB_ORIGIN }}
+          XGRASS_NODE_DOMAIN_SUFFIX: ${{ vars.XGRASS_NODE_DOMAIN_SUFFIX }}
         shell: cmd
         run: gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --no-daemon --console=plain
 
@@ -169,6 +183,7 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           SHA256: ${{ steps.artifact.outputs.sha256 }}
           BYTES: ${{ steps.artifact.outputs.bytes }}
+          XGRASS_SERVER_URL: ${{ vars.XGRASS_SERVER_URL }}
         shell: bash
         run: |
           set -euo pipefail
@@ -184,7 +199,7 @@ jobs:
           - Source commit: \`${SOURCE_SHA}\`
           - Application id: \`com.xgrass.chat\` (Kotlin + Jetpack Compose native client)
           - minSdk 26 / targetSdk 35
-          - Server: \`https://chat-server.example.com\` (release build; no debug Server override)
+          - Server: \`${XGRASS_SERVER_URL}\` (release build; no debug Server override)
           - ${signing_line}
           - APK: \`${APK_NAME}\` (${BYTES} bytes)
           - SHA-256: \`${SHA256}\`
