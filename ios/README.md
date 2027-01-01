@@ -66,6 +66,8 @@ Swift Package Manager 依赖锁定在 `XgrassChat.xcodeproj/project.xcworkspace/
 
 工作流 `.github/workflows/publish-ios.yml` 仅 `workflow_dispatch`，绑定受保护 Environment `ios-release`（需在仓库 Settings → Environments 配置必需审批人），不使用无签名包替代。
 
+工程不提交 Apple Team ID；本机在 Xcode 里选团队即可，不要把 `DEVELOPMENT_TEAM` 写回 `project.pbxproj`。TestFlight 由工作流从 Secret 注入。
+
 受保护环境 Secrets：
 
 - `APPLE_TEAM_ID`

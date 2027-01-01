@@ -22,9 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REGISTRY: registry.example.com
-  NAMESPACE: xgrass
-  IMAGE_PREFIX: registry.example.com/xgrass
+  REGISTRY: ${{ vars.ACR_REGISTRY }}
+  IMAGE_PREFIX: ${{ vars.ACR_IMAGE_PREFIX }}
 
 jobs:
   publish:
@@ -61,6 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$*" >&2; exit 1; }
+          [ -n "${REGISTRY:-}" ] || fail "set repository variable ACR_REGISTRY"
+          [ -n "${IMAGE_PREFIX:-}" ] || fail "set repository variable ACR_IMAGE_PREFIX"
           tag="$INPUT_TAG"
           [ -n "$tag" ] || fail "tag must not be empty"
           case "$tag" in

@@ -385,6 +385,8 @@ jobs:
           project = pathlib.Path('ios/XgrassChat.xcodeproj/project.pbxproj').read_text()
           assert 'PRODUCT_BUNDLE_IDENTIFIER = com.xgrass.chat.ios;' in project
           assert 'XGRASS_SERVER_URL = "https://chat-server.example.com";' in project
+          teams = re.findall(r'DEVELOPMENT_TEAM = ([^;]+);', project)
+          assert teams and all(t.strip() == '""' for t in teams), teams
           assert 'GoogleService-Info.plist' not in ''.join(
               submodule for submodule in __import__('subprocess').check_output(['git', 'ls-files']).decode().splitlines()
               if submodule.startswith('ios/'))

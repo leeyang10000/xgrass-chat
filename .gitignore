@@ -18,6 +18,34 @@
 /deploy/docker/.env.release
 /deploy/docker/certs/
 /deploy/docker/data/
+
+# Local env files and accidental credential dumps
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!.env.*.example
+!**/*.example
+credentials.json
+secrets.json
+id_rsa
+id_ed25519
+id_ecdsa
+
+# Signing, certificates, and cloud config (keep bundled test TLS)
+*.p12
+*.pfx
+*.p8
+*.jks
+*.keystore
+*.mobileprovision
+*.pem
+*.key
+!android/app/src/test/resources/tls/*.pem
+google-services.json
+**/google-services.json
+AuthKey_*.p8
 /target-agent/
 ios/DerivedData
 ios/.build

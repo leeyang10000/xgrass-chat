@@ -10,11 +10,17 @@
 
 截图不收录邮箱、设备名、内网地址或密钥。出现账号的画面会涂掉后再入库。
 
+### 桌面、浏览器与 iPhone
+
+![三端同框](images/hero.png)
+
+同一节点：macOS 桌面应用、浏览器里的 `chat.example.com`、以及 iPhone 原生客户端。
+
 ### 浏览器中的同一对话
 
 ![Web 对话](images/web-chat.png)
 
-在 macOS 浏览器打开 `chat.example.com`，与 iPhone 上是同一条对话：音频、视频附件和节点回复。侧栏任务标题中的本机路径已涂掉。
+在 macOS 浏览器打开 `chat.example.com`，侧栏是同一节点上的任务，主栏是走势图交付（`btc_trend.svg`）。侧栏任务标题和回复正文里的本机路径已涂掉。
 
 ### macOS 对话与任务列表
 

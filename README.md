@@ -23,10 +23,10 @@
 <h3 align="center"><a href="#install"><ins>Install</ins></a> &nbsp;·&nbsp; <a href="docs/showcase.en.md"><ins>Showcase →</ins></a></h3>
 
 <p align="center">
-  <img src="docs/images/macos-chat.png" alt="Xgrass Chat on macOS: task list, lead chat, and delivered audio and video" width="960" />
+  <img src="docs/images/hero.png" alt="Xgrass Chat on macOS desktop, in the browser, and on iPhone" width="960" />
 </p>
 
-Screens on this page are from **macOS** and **iOS**. The web client is in the [showcase](docs/showcase.en.md). Android, Windows, and Linux are supported; those shots are not shown here. Scene scripts and pending recordings: [showcase](docs/showcase.en.md).
+The hero shows the **macOS** desktop app, the **web** client, and **iPhone**. Android, Windows, and Linux are supported; those shots are not shown here. Scene scripts and pending recordings: [showcase](docs/showcase.en.md).
 
 ## Features
 
@@ -79,7 +79,7 @@ Open `chat.example.com` on the same node. Tools still run on the machine.
 </tr>
 <tr>
 <td width="50%">
-  <img src="docs/images/web-chat.png" alt="Web client: the same chat and task list in a macOS browser" width="100%" />
+  <img src="docs/images/web-chat.png" alt="Web client: task list and a delivered SVG chart in a macOS browser" width="100%" />
 </td>
 <td width="50%">
   <img src="docs/images/ios-chat.png" alt="iPhone chat: audio and video attachments on the same node over LAN" width="100%" />

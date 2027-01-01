@@ -23,10 +23,10 @@
 <h3 align="center"><a href="#安装"><ins>安装</ins></a> &nbsp;·&nbsp; <a href="../showcase.md"><ins>功能演示 →</ins></a></h3>
 
 <p align="center">
-  <img src="../images/macos-chat.png" alt="macOS 上的 Xgrass Chat：任务列表、主智能体对话和已交付的音视频" width="960" />
+  <img src="../images/hero.png" alt="Xgrass Chat 的 macOS 桌面、浏览器与 iPhone" width="960" />
 </p>
 
-本页截图来自 **macOS** 与 **iOS**。Web 客户端见 [功能演示](../showcase.md)。Android、Windows、Linux 同样支持，此处不展示。场景脚本与待补录屏也在该页。
+主图是 **macOS** 桌面、**Web** 客户端和 **iPhone**。Android、Windows、Linux 同样支持，此处不展示。场景脚本与待补录屏见 [功能演示](../showcase.md)。
 
 ## 特性
 
@@ -79,7 +79,7 @@
 </tr>
 <tr>
 <td width="50%">
-  <img src="../images/web-chat.png" alt="Web 客户端：macOS 浏览器中的同一对话和任务列表" width="100%" />
+  <img src="../images/web-chat.png" alt="Web 客户端：macOS 浏览器中的任务列表和已交付的 SVG 走势图" width="100%" />
 </td>
 <td width="50%">
   <img src="../images/ios-chat.png" alt="iPhone 对话：局域网同一节点上的音频和视频附件" width="100%" />

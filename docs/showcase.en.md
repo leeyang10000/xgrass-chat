@@ -10,11 +10,17 @@ Accounts, emails, and keys are never committed; if a shot includes an account ch
 
 Emails, device names, LAN addresses, and keys are never committed. If a shot includes an account chip, it is painted out before check-in.
 
+### Desktop, browser, and iPhone
+
+![All three clients](images/hero.png)
+
+The same node: the macOS desktop app, `chat.example.com` in a browser, and the native iPhone client.
+
 ### Same thread in the browser
 
 ![Web chat](images/web-chat.png)
 
-`chat.example.com` in a macOS browser is the same thread as on iPhone: audio and video attachments, and the node’s replies. The local home path in a sidebar task title is redacted.
+`chat.example.com` in a macOS browser shows the same node’s task list, with a delivered BTC chart (`btc_trend.svg`). Local home paths in the sidebar title and the assistant reply are redacted.
 
 ### macOS chat and task list
 

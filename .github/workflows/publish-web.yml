@@ -27,9 +27,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REGISTRY: registry.example.com
-  NAMESPACE: xgrass
-  IMAGE_PREFIX: registry.example.com/xgrass
+  REGISTRY: ${{ vars.ACR_REGISTRY }}
+  IMAGE_PREFIX: ${{ vars.ACR_IMAGE_PREFIX }}
 
 jobs:
   publish:
@@ -56,6 +55,8 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          [ -n "${REGISTRY:-}" ] || { echo "set repository variable ACR_REGISTRY" >&2; exit 1; }
+          [ -n "${IMAGE_PREFIX:-}" ] || { echo "set repository variable ACR_IMAGE_PREFIX" >&2; exit 1; }
           tag="${INPUT_TAG:-latest}"
           [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid tag" >&2; exit 1; }
           sha7="${GITHUB_SHA:0:7}"
