@@ -17,7 +17,7 @@ class LocalNodeRowTest {
     }
 
     @Test
-    fun lanRowLooksLikeWebLocalDevice() {
+    fun peerGroupLooksLikeWebThisComputer() {
         val idle = localNodeRowStatus(NodePhase.STOPPED, connected = false, connecting = false)
         assertEquals("本机", idle.title)
         assertEquals("连接", idle.status)

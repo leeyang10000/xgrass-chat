@@ -928,6 +928,7 @@ private fun OtherConnectionsScreen(
     val manualNodes = remember(legacyNodes, bindings) { legacyNodes + bindings.flatMap { it.manualEntries() } }
     val lanReauth by container.connections.lanReauth.collectAsState()
 
+    var localInfo by remember { mutableStateOf(false) }
     var lanInfo by remember { mutableStateOf(false) }
     var manualInfo by remember { mutableStateOf(false) }
     var lanDialog by remember { mutableStateOf<LanDialogState?>(null) }
@@ -1298,6 +1299,58 @@ private fun OtherConnectionsScreen(
                 Text("其他连接方式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             }
 
+            // ---------------------------------------------------------- Local group (peer of LAN)
+            val localConnecting = connection.connectingKey?.startsWith("embedded:") == true
+            val localConnected = session?.source == "embedded" &&
+                session?.harnessId != null &&
+                session?.harnessId == nodeState.harnessId
+            SectionHeader(
+                title = "本机",
+                infoOpen = localInfo,
+                onInfo = { localInfo = !localInfo },
+                trailing = {},
+            )
+            if (localInfo) {
+                Text(
+                    "在手机上启动完整 Rust 节点并直连，不依赖登录或局域网发现。",
+                    color = c.muted, style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+            LocalLanDeviceRow(
+                phase = nodeState.phase,
+                error = nodeState.error,
+                origin = nodeState.origin,
+                connected = localConnected,
+                connecting = localConnecting,
+                onConnect = {
+                    if (localConnected) {
+                        onBack()
+                        return@LocalLanDeviceRow
+                    }
+                    if (localConnecting || nodeState.phase == NodePhase.STOPPING) return@LocalLanDeviceRow
+                    if (shouldStartLocalNode(nodeState.phase)) {
+                        container.nodeHost.retainForRetry()
+                        NodeHostService.start(context)
+                    }
+                    actionError = null
+                    scope.launch {
+                        when (val outcome = container.connections.waitAndConnectEmbedded()) {
+                            is ConnectOutcome.Success -> {
+                                actionNotice = outcome.notice
+                                actionError = null
+                            }
+                            is ConnectOutcome.Error -> actionError = outcome.message
+                            is ConnectOutcome.NeedKey -> actionError = outcome.message
+                            ConnectOutcome.Cancelled -> actionError = null
+                        }
+                    }
+                },
+                onManage = onManageLocal,
+                onStop = { NodeHostService.stopNode(context) },
+            )
+            Spacer(Modifier.height(12.dp))
+
             // ---------------------------------------------------------- LAN group
             SectionHeader(
                 title = "局域网",
@@ -1321,7 +1374,7 @@ private fun OtherConnectionsScreen(
             )
             if (lanInfo) {
                 Text(
-                    "点「本机」会启动并连接手机上的节点。其他节点需开启 LAN + TLS 才会出现在这里。自动发现只接收系统广播线索，不发送 API Key，也不会自动连接或切换节点。" +
+                    "节点需开启 LAN + TLS 才会出现在这里。自动发现只接收系统广播线索，不发送 API Key，也不会自动连接或切换节点。" +
                         if (discovery.emulatorNetwork) {
                             " 模拟器无法用 mDNS 发现电脑上的节点；Debug 会每 30 秒探测一次 http://127.0.0.1:3000（adb reverse）和 http://10.0.2.2:3000。"
                         } else {
@@ -1332,61 +1385,37 @@ private fun OtherConnectionsScreen(
                 )
             }
             DiscoveryNotice(lanNotice, onRefresh = { refreshLanScanOrRequestPermission() })
-            val localConnecting = connection.connectingKey?.startsWith("embedded:") == true
-            val localConnected = session?.source == "embedded" &&
-                session?.harnessId != null &&
-                session?.harnessId == nodeState.harnessId
-            Column(Modifier.fillMaxWidth()) {
-                LocalLanDeviceRow(
-                    phase = nodeState.phase,
-                    error = nodeState.error,
-                    origin = nodeState.origin,
-                    connected = localConnected,
-                    connecting = localConnecting,
-                    onConnect = {
-                        if (localConnected) {
-                            onBack()
-                            return@LocalLanDeviceRow
-                        }
-                        if (localConnecting || nodeState.phase == NodePhase.STOPPING) return@LocalLanDeviceRow
-                        if (shouldStartLocalNode(nodeState.phase)) {
-                            container.nodeHost.retainForRetry()
-                            NodeHostService.start(context)
-                        }
-                        actionError = null
-                        scope.launch {
-                            when (val outcome = container.connections.waitAndConnectEmbedded()) {
-                                is ConnectOutcome.Success -> {
-                                    actionNotice = outcome.notice
-                                    actionError = null
-                                }
-                                is ConnectOutcome.Error -> actionError = outcome.message
-                                is ConnectOutcome.NeedKey -> actionError = outcome.message
-                                ConnectOutcome.Cancelled -> actionError = null
-                            }
-                        }
-                    },
-                    onManage = onManageLocal,
-                    onStop = { NodeHostService.stopNode(context) },
-                )
-                for (row in rows) {
-                    if (!nodeState.harnessId.isNullOrBlank() && row.id == nodeState.harnessId) continue
-                    if (!nodeState.origin.isNullOrBlank() && lanOrigin(row.host, row.port, row.scheme) == nodeState.origin) continue
-                    LanDeviceRow(
-                        row = row,
-                        session = session,
-                        connectingLabel = if (connection.connectingKey == row.id) connection.connectingLabel else null,
-                        onClick = { connectRow(row) },
-                        onChangeKey = {
-                            val b = row.binding ?: return@LanDeviceRow
-                            lanDialog = LanDialogState(
-                                target = LanConnectTarget(row.id, b.name, row.host, row.port, isChange = true, scheme = row.scheme),
-                                remember = true,
-                                hint = "输入新的 API Key；验证成功前会保留原有有效记录。",
-                            )
-                        },
-                        onForget = { row.binding?.let { forgotTarget = it } },
+            val lanRows = rows.filter { row ->
+                (nodeState.harnessId.isNullOrBlank() || row.id != nodeState.harnessId) &&
+                    (nodeState.origin.isNullOrBlank() || lanOrigin(row.host, row.port, row.scheme) != nodeState.origin)
+            }
+            if (lanRows.isEmpty()) {
+                if (lanNotice == null) {
+                    Text(
+                        "暂无设备",
+                        color = c.muted, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
                     )
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    for (row in lanRows) {
+                        LanDeviceRow(
+                            row = row,
+                            session = session,
+                            connectingLabel = if (connection.connectingKey == row.id) connection.connectingLabel else null,
+                            onClick = { connectRow(row) },
+                            onChangeKey = {
+                                val b = row.binding ?: return@LanDeviceRow
+                                lanDialog = LanDialogState(
+                                    target = LanConnectTarget(row.id, b.name, row.host, row.port, isChange = true, scheme = row.scheme),
+                                    remember = true,
+                                    hint = "输入新的 API Key；验证成功前会保留原有有效记录。",
+                                )
+                            },
+                            onForget = { row.binding?.let { forgotTarget = it } },
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))

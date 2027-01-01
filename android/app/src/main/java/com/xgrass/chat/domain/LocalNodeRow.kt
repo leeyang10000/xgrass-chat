@@ -2,7 +2,7 @@ package com.xgrass.chat.domain
 
 import com.xgrass.chat.node.NodePhase
 
-/** Status copy for the LAN-list “本机” row. Connecting starts the phone node. */
+/** Status copy for the “本机” group, a peer of 局域网. Connecting starts the phone node. */
 data class LocalNodeRowStatus(
     val title: String,
     val status: String,
