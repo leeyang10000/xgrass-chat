@@ -1,12 +1,12 @@
 {
   "id": "local-models",
   "name": "Local Models",
-  "version": "0.1.27",
-  "description": "Manage local models on every desktop host: mili-tts and SenseVoice as catalog models, built-in host runtimes, official llama.cpp / audio.cpp / stable-diffusion.cpp packages, Hugging Face and ModelScope weights, and loopback inference services.",
+  "version": "0.1.29",
+  "description": "Manage local models on every desktop host: mili-tts, 芝麻 TTS, 绿豆 TTS and SenseVoice as catalog models, built-in host runtimes, official llama.cpp / audio.cpp / stable-diffusion.cpp packages, Hugging Face, ModelScope and GitHub weights, and loopback inference services.",
   "i18n": {
     "zh": {
       "name": "本地模型",
-      "description": "在全部桌面系统上管理本地模型：mili-tts 与 SenseVoice 作为目录模型下载启动，内置宿主运行时，llama.cpp / audio.cpp / stable-diffusion.cpp 官方运行时，Hugging Face 与 ModelScope 权重，以及本机推理服务。"
+      "description": "在全部桌面系统上管理本地模型：mili-tts、芝麻 TTS、绿豆 TTS 与 SenseVoice 作为目录模型下载启动，内置宿主运行时，llama.cpp / audio.cpp / stable-diffusion.cpp 官方运行时，Hugging Face、ModelScope 与 GitHub 权重，以及本机推理服务。"
     }
   },
   "channel": "release",
@@ -16,7 +16,7 @@
   "protocolVersion": 1,
   "autostart": false,
   "hardware": {
-    "description": "Opens on Windows, macOS and Linux. Built-in ONNX Runtime (SenseVoice ASR; CoreML Neural Engine on Apple, CPU elsewhere) and mili-tts run on every desktop host, including Apple Silicon. llama.cpp / audio.cpp / stable-diffusion.cpp official packages currently ship Windows x64 CUDA or Vulkan builds."
+    "description": "Opens on Windows, macOS and Linux. Built-in ONNX Runtime (SenseVoice ASR; CoreML Neural Engine on Apple, CPU elsewhere) and mili-tts / 芝麻 TTS / 绿豆 TTS run in the harness on every desktop host, including Apple Silicon. llama.cpp / audio.cpp / stable-diffusion.cpp official packages currently ship Windows x64 CUDA or Vulkan builds."
   },
   "ui": {
     "type": "static",

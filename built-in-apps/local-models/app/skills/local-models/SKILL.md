@@ -1,21 +1,23 @@
 ---
 name: local-models
-description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: mili-tts (Hugging Face kevinzhow/mili-tts, builtin runtime host-mili-tts), SenseVoice ASR (ModelScope iic/SenseVoiceSmall-onnx plus Silero VAD, host-onnxruntime), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline after mili-tts is started. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr/stream. Do not use for cloud model APIs or remote inference.
+description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on every desktop host: mili-tts (host-mili-tts), 芝麻 TTS (host-zhima-tts), 绿豆 TTS (host-lvdou-tts), SenseVoice ASR (host-onnxruntime plus Silero VAD), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope / GitHub weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline after a catalog TTS is started. Starting one TTS in Model Center starts only that engine; mili/zhima/lvdou can run together. Do not transcribe audio yourself; start SenseVoice then the chat mic uses host /api/asr/stream. Do not use for cloud model APIs or remote inference.
 ---
 
 # Local Models app (release:local-models)
 
 This skill drives the built-in **Local Models** app through its Host MCP servers.
-The app manages on-device mili-tts and SenseVoice as catalog models (host
-process, no ZIP), official Windows x64 llama.cpp / audio.cpp /
-stable-diffusion.cpp packages, model files and local engine processes under
-`$XGRASS_APP_DATA/models/<model-id>/` and `$XGRASS_APP_DATA/runtime/<runtime-id>/`.
-It never transcribes or runs llama/audio/sd inference for the user and never
-changes chat models. Host TTS tools appear only while Local Models is running;
-chat Speak uses `/api/tts` only after mili-tts is started with
-`host-mili-tts`. Chat microphone uses host `GET/POST /api/asr` (streaming
-via `/api/asr/stream` with bundled Silero VAD) when a SenseVoice session is
-loaded.
+The app manages on-device mili-tts, 芝麻 TTS, 绿豆 TTS and SenseVoice as
+catalog models (harness process, no ZIP), official Windows x64 llama.cpp /
+audio.cpp / stable-diffusion.cpp packages, model files and local engine
+processes under `$XGRASS_APP_DATA/models/<model-id>/` and
+`$XGRASS_APP_DATA/runtime/<runtime-id>/`. It never transcribes or runs
+llama/audio/sd inference for the user and never changes chat models. Host TTS
+tools appear only while Local Models is running; chat Speak uses `/api/tts`
+after any catalog TTS is started (`host-mili-tts`, `host-zhima-tts`,
+`host-lvdou-tts`). Starting a card starts only that engine; the three TTS
+runtimes can be ready at the same time. Chat microphone uses host
+`GET/POST /api/asr` (streaming via `/api/asr/stream` with bundled Silero VAD)
+when a SenseVoice session is loaded.
 
 ## 1. Before calling tools
 
@@ -47,11 +49,11 @@ Read-only tools are safe to call immediately:
 - `runtime_releases(engine, backend?, tag?)` — list official Windows x64
   packages, variants, dependencies, sizes and checksum availability. `latest`
   is resolved to an exact tag before any approval request. Does **not** apply
-  to `onnxruntime` (`host-onnxruntime`) or `mili-tts` (`host-mili-tts`); both
-  built-in host runtimes are always ready.
+  to `onnxruntime` (`host-onnxruntime`) or host TTS (`host-mili-tts`,
+  `host-zhima-tts`, `host-lvdou-tts`); those built-in runtimes are always ready.
 - `runtime_list(runtime_id?)` — installed runtimes, status and occupying
-  instances; works offline. Always includes `host-onnxruntime` and
-  `host-mili-tts`.
+  instances; works offline. Always includes `host-onnxruntime`,
+  `host-mili-tts`, `host-zhima-tts` and `host-lvdou-tts`.
 - `model_list(model_id?, engine?)` — locally managed models, components,
   modes, status and occupying instances.
 - `model_catalog(catalog_id?)` — bundled Model Center presets with download
@@ -62,8 +64,9 @@ Read-only tools are safe to call immediately:
   fetches files that are missing or the wrong size. Pick a ready runtime from
   that list when calling `engine_start`.
 - `model_files(source, repo, revision?, prefix?, cursor?, limit?)` — list files
-  in a public Hugging Face (`huggingface`) or ModelScope (`modelscope`)
-  repository. Default page size is 50, max 200; follow `next_cursor`.
+  in a public Hugging Face (`huggingface`), ModelScope (`modelscope`) or
+  GitHub (`github`) repository. Default page size is 50, max 200; follow
+  `next_cursor`.
 - `operation_status(operation_id)` — approval state and final
   `download_id` / `instance_id` for the current app generation.
 - `download_status(download_id?)` — progress, current file, total bytes,
@@ -266,14 +269,25 @@ arbitrary source.
   models/runtimes remain, interrupted downloads do not auto-resume, and old
   running instances never come back automatically.
 
-## 6. Host mili-tts (catalog model)
+## 6. Host TTS (catalog models)
 
-Synthesis runs in the host with [mili-tts](https://github.com/kevinzhow/mili-tts):
-bilingual (zh/en) GGUF trunk, `mili-yomi-zh`, and FiLM voice adapters. Audio is
-24 kHz WAV. Download and start it like SenseVoice: `model_download` into the
-app model directory, then `engine_start` with `runtime_id: "host-mili-tts"`.
-Do not download into `$XGRASS_HOME/tts/`. Chat Speak stays on `/api/tts` and is
-ready only after that catalog model is loaded.
+Synthesis runs in the harness sidecar. Download and start each engine like
+SenseVoice: `model_download` into the app model directory, then `engine_start`
+with that model's `start.runtime_id`. Starting one card starts only that
+engine. mili-tts, 芝麻 TTS and 绿豆 TTS can stay loaded together. Do not
+download into `$XGRASS_HOME/tts/`. Chat Speak stays on `/api/tts` and is ready
+after **any** of these catalog models is loaded.
+
+- [mili-tts](https://github.com/kevinzhow/mili-tts) — bilingual zh/en GGUF,
+  `host-mili-tts`, voices `suqing` / `linxi` / `luchuan`.
+- [芝麻 TTS](https://github.com/di404/zhima-tts) — tiny Chinese WASM,
+  `host-zhima-tts`, voice `zhima`. Weights from BZNSYP, non-commercial.
+- [绿豆 TTS](https://github.com/di404/lvdou-tts) — 89 KB Chinese WASM,
+  `host-lvdou-tts`, DSP voices `lvdou` / `robot` / `child` / `uncle` / `elf` /
+  `drama` / `cold` / `crowd`. Weights from BZNSYP, non-commercial.
+
+Manage on any catalog TTS also stores mix knobs (pitch/range/tract/speed/cord/air/shake/crowd)
+and place FX (`none` / `phone` / `cave` / `horn`). Chat Speak uses the last saved mix.
 
 The manifest also declares `mcp: [{ "name": "tts", "command": "host" }]`,
 exposed as `app-local-models-tts` while the app is running:
@@ -281,20 +295,23 @@ exposed as `app-local-models-tts` while the app is running:
 - `mcp__app-local-models-tts__voices` — list voices and whether the catalog
   model is loaded in the host.
 - `mcp__app-local-models-tts__ensure` — return status only. It does **not**
-  download weights. If `ready` is false, download `kevinzhow/mili-tts` in
-  Local Models and start it with `host-mili-tts`.
-- `mcp__app-local-models-tts__speak` `{ "text": string, "voice"?: "suqing"|"linxi"|"luchuan" }`
+  download weights. If `ready` is false, download a catalog TTS in Local
+  Models and start its built-in runtime.
+- `mcp__app-local-models-tts__speak` `{ "text": string, "voice"?: string }`
   — synthesize and play on the host. Keep `text` under 8000 characters.
   Returns `id`, `voice`, `durationMs`. It does not return WAV bytes.
-  Fails until mili-tts is started in Local Models.
+  Fails until a catalog TTS is started in Local Models. Routes to the engine
+  that owns the voice; if that engine is not loaded, uses another started TTS.
 - `mcp__app-local-models-tts__focus` — show Local Models so the user can
-  download and start mili-tts like other models. Display only.
+  download and start a TTS catalog model. Display only.
 
 Voices:
 
-- `suqing` (苏晴, default) — female
-- `linxi` (林溪) — female
-- `luchuan` (陆川) — male
+- mili-tts: `suqing` (苏晴, default) — female; `linxi` (林溪) — female;
+  `luchuan` (陆川) — male
+- 芝麻 TTS: `zhima`
+- 绿豆 TTS: `lvdou` (default), `robot`, `child`, `uncle`, `elf`, `drama`,
+  `cold`, `crowd`
 
 The selected voice is a host setting (`ttsVoice`) shared with the chat Speak
 button.
@@ -329,6 +346,8 @@ app inbox token. The Python `/v1` proxy stays on
   performance. Only report what the tools return: readiness, load mode,
   backend, loopback address and sanitized errors.
 - Never transcribe audio yourself, never call `/api/asr/transcribe`, and never
-  delete `host-onnxruntime` or `host-mili-tts`. Start SenseVoice and mili-tts
-  through `engine_start`; the chat microphone uses host ASR and chat Speak uses
-  host TTS while those sessions are loaded.
+  delete `host-onnxruntime`, `host-mili-tts`, `host-zhima-tts` or
+  `host-lvdou-tts`. Start SenseVoice and catalog TTS through `engine_start`;
+  the chat microphone uses host ASR and chat Speak uses host TTS while those
+  sessions are loaded. Do not start extra TTS engines when the user asked to
+  start only one.

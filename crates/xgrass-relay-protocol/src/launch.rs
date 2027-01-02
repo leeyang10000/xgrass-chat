@@ -65,14 +65,16 @@ macro_rules! launch_js_src {
     }
   }
   var prefix = appsPrefix(window.location.pathname);
-  var readyAttempts = 0;
+  var readyStarted = Date.now();
   var readyTimer = null;
   function announceReady() {
     if (launched) return;
-    readyAttempts += 1;
     try { window.parent.postMessage({ type: "xgrass.launch.ready" }, "*"); } catch (e) {}
-    if (readyAttempts < 6) {
-      readyTimer = window.setTimeout(announceReady, 250 * readyAttempts);
+    // Keep pinging until the parent posts a ticket or the native handshake
+    // timeout (~20s) elapses. A short retry budget used to go silent after
+    // ~4s if the first postMessage was dropped.
+    if (Date.now() - readyStarted < 20000) {
+      readyTimer = window.setTimeout(announceReady, 400);
     }
   }
   function fail(code, message) {
@@ -220,6 +222,7 @@ mod tests {
         assert!(LAUNCH_HTML.contains("location.search"));
         assert!(LAUNCH_HTML.contains("xgTheme"));
         assert!(LAUNCH_JS.contains("announceReady()"));
+        assert!(LAUNCH_JS.contains("Date.now() - readyStarted < 20000"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
         assert!(LAUNCH_HTML.contains(LAUNCH_JS));
         assert!(!LAUNCH_HTML.contains("src=\"__launch.js\""));

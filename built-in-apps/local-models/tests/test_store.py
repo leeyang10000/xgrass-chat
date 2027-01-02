@@ -136,6 +136,10 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(scanned["host-mili-tts"]["status"], "ready")
         self.assertEqual(scanned["host-mili-tts"]["manifest"]["engine"], "mili-tts")
         self.assertEqual(self.store.read_runtime_manifest("host-mili-tts")["backend"], "cpu")
+        self.assertEqual(scanned["host-zhima-tts"]["status"], "ready")
+        self.assertEqual(scanned["host-zhima-tts"]["manifest"]["engine"], "zhima-tts")
+        self.assertEqual(scanned["host-lvdou-tts"]["status"], "ready")
+        self.assertEqual(scanned["host-lvdou-tts"]["manifest"]["engine"], "lvdou-tts")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,19 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-from models import MODEL_MODES, MILI_TTS_ENGINE, MILI_TTS_FAMILY, MILI_TTS_VOICES, ONNX_ENGINE, SENSEVOICE_FAMILY
+from models import (
+    HOST_TTS_ENGINES,
+    LVDOU_TTS_ENGINE,
+    LVDOU_TTS_FAMILY,
+    MILI_TTS_ENGINE,
+    MILI_TTS_FAMILY,
+    MILI_TTS_VOICES,
+    MODEL_MODES,
+    ONNX_ENGINE,
+    SENSEVOICE_FAMILY,
+    ZHIMA_TTS_ENGINE,
+    ZHIMA_TTS_FAMILY,
+)
 from net import HostApiError
 from processes import ProcessTree, read_tail, sanitize_log
 from store import (
@@ -360,6 +372,29 @@ def mili_tts_host_files(store: AppStore, model_id: str, manifest: dict) -> dict:
     return payload
 
 
+def bean_tts_host_files(store: AppStore, model_id: str, manifest: dict) -> dict:
+    engine = manifest.get("engine")
+    family = manifest.get("family") or ""
+    if engine == ZHIMA_TTS_ENGINE and family != ZHIMA_TTS_FAMILY:
+        raise StoreError("MODEL_INCOMPATIBLE", "zhima-tts requires family zhima")
+    if engine == LVDOU_TTS_ENGINE and family != LVDOU_TTS_FAMILY:
+        raise StoreError("MODEL_INCOMPATIBLE", "lvdou-tts requires family lvdou")
+    files = manifest.get("files") if isinstance(manifest.get("files"), list) else []
+
+    def one(role: str) -> dict:
+        items = [item for item in files if item.get("role") == role]
+        if len(items) != 1:
+            raise StoreError("MODEL_INCOMPATIBLE", f"{engine} needs one {role} file")
+        return items[0]
+
+    return {
+        "ttsWasm": str(_model_path(store, model_id, one("wasm"))),
+        "g2pWasm": str(_model_path(store, model_id, one("g2p_wasm"))),
+        "g2p": str(_model_path(store, model_id, one("g2p"))),
+        "voice": str(_model_path(store, model_id, one("main"))),
+    }
+
+
 def _host_asr_url(host_api) -> str:
     if host_api is None:
         raise StoreError("SERVICE_FAILED", "host API is not configured")
@@ -593,7 +628,7 @@ class EngineSupervisor:
                 raise StoreError("MODEL_INCOMPATIBLE", "llama.cpp serves one model per instance")
             if engine == "stable-diffusion.cpp" and len(model_ids) != 1:
                 raise StoreError("MODEL_INCOMPATIBLE", "stable-diffusion.cpp serves one model per instance")
-            if engine in (ONNX_ENGINE, MILI_TTS_ENGINE) and len(model_ids) != 1:
+            if engine in (ONNX_ENGINE,) + HOST_TTS_ENGINES and len(model_ids) != 1:
                 raise StoreError("MODEL_INCOMPATIBLE", f"{engine} serves one model per instance")
             for _mid, manifest in model_manifests:
                 if manifest.get("mode") not in MODEL_MODES[engine]:
@@ -604,9 +639,9 @@ class EngineSupervisor:
                 asr_url = _host_asr_url(self.host_api)
                 parsed = urllib.parse.urlsplit(asr_url)
                 final_port = int(parsed.port or 0)
-            elif engine == MILI_TTS_ENGINE:
+            elif engine in HOST_TTS_ENGINES:
                 if has_explicit:
-                    raise StoreError("INVALID_ARGUMENTS", "mili-tts uses the host /api/tts endpoint and does not take a port")
+                    raise StoreError("INVALID_ARGUMENTS", f"{engine} uses the host /api/tts endpoint and does not take a port")
                 tts_url = _host_tts_url(self.host_api)
                 parsed = urllib.parse.urlsplit(tts_url)
                 final_port = int(parsed.port or 0)
@@ -631,7 +666,7 @@ class EngineSupervisor:
                 instance_dir=instance_dir,
                 log_path=log_path,
             )
-            if engine in (ONNX_ENGINE, MILI_TTS_ENGINE):
+            if engine in (ONNX_ENGINE,) + HOST_TTS_ENGINES:
                 if self.host_api is None:
                     raise StoreError("SERVICE_FAILED", "host API is not configured")
                 # Validate files before the instance is visible so a bad catalog
@@ -646,9 +681,13 @@ class EngineSupervisor:
                         "files": files,
                     }
                     addresses = {"asr": asr_url, "primary": asr_url}
-                else:
+                elif engine == MILI_TTS_ENGINE:
                     files = mili_tts_host_files(self.store, model_ids[0], model_manifests[0][1])
-                    load_body = {"modelId": model_ids[0], "files": files}
+                    load_body = {"modelId": model_ids[0], "engine": engine, "files": files}
+                    addresses = {"tts": tts_url, "primary": tts_url}
+                else:
+                    files = bean_tts_host_files(self.store, model_ids[0], model_manifests[0][1])
+                    load_body = {"modelId": model_ids[0], "engine": engine, "files": files}
                     addresses = {"tts": tts_url, "primary": tts_url}
                 instance.load_mode = "eager"
                 instance.loaded = False
@@ -892,7 +931,7 @@ class EngineSupervisor:
             try:
                 if instance.engine == ONNX_ENGINE:
                     self.host_api.onnx_unload({"modelId": model_id})
-                elif instance.engine == MILI_TTS_ENGINE:
+                elif instance.engine in HOST_TTS_ENGINES:
                     self.host_api.tts_unload({"modelId": model_id})
             except (HostApiError, AttributeError, TypeError):
                 pass

@@ -12,9 +12,10 @@ use zh_frontend::{MiliYomiZh, ZhFrontend};
 
 use crate::bilingual::read_sentences;
 use crate::catalog::{
-    hf_url, local_path, normalize_voice, required_files, voice_by_id, ModelFile, ModelKind, VOICES,
-    DEFAULT_VOICE,
+    hf_url, local_path, normalize_voice, required_files, voice_by_id, ModelFile, ModelKind,
+    DEFAULT_VOICE, VOICES,
 };
+use crate::mix::Mix;
 use crate::wav::encode_pcm16_wav;
 
 const MIN_FILE_BYTES: u64 = 1024;
@@ -141,7 +142,9 @@ impl Engine {
             .collect();
         let files_ready = trunk_ready
             && present.get("yomi") == Some(&true)
-            && VOICES.iter().all(|voice| present.get(voice.id) == Some(&true));
+            && VOICES
+                .iter()
+                .all(|voice| present.get(voice.id) == Some(&true));
         let loaded = self.loaded.is_some();
         Status {
             ready: loaded,
@@ -300,10 +303,20 @@ impl Engine {
             voice,
             sample_rate: loaded.sample_rate,
             sentences: prepared,
+            mix: Mix::plain(),
         })
     }
 
     pub fn synthesize_prepared(
+        &self,
+        utterance: &PreparedUtterance,
+        index: usize,
+    ) -> Result<Vec<f32>, String> {
+        let pcm = self.synthesize_sentence(utterance, index)?;
+        Ok(utterance.finish(pcm))
+    }
+
+    fn synthesize_sentence(
         &self,
         utterance: &PreparedUtterance,
         index: usize,
@@ -322,13 +335,7 @@ impl Engine {
                 utterance.sentences.len()
             )
         })?;
-        let options = Options {
-            voice: 0,
-            speed: sentence.speed,
-            pitch_shift: 0.0,
-            pitch_range: 1.0,
-            seed: 0,
-        };
+        let options = utterance.options(sentence.speed);
         let started = Instant::now();
         let mut out = loaded.trunk.synthesize_with_film::<String>(
             &sentence.ids,
@@ -356,11 +363,23 @@ impl Engine {
     }
 
     pub fn speak(&self, text: &str, voice: Option<&str>) -> Result<Speech, String> {
-        let utterance = self.prepare(text, voice)?;
+        self.speak_with(text, voice, None)
+    }
+
+    pub fn speak_with(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        mix: Option<&Mix>,
+    ) -> Result<Speech, String> {
+        let utterance = self
+            .prepare(text, voice)?
+            .with_mix(mix.cloned().unwrap_or_default());
         let mut audio = Vec::new();
         for index in 0..utterance.sentence_count() {
-            audio.extend(self.synthesize_prepared(&utterance, index)?);
+            audio.extend(self.synthesize_sentence(&utterance, index)?);
         }
+        let audio = utterance.finish(audio);
         Ok(speech_from_pcm(
             &audio,
             utterance.sample_rate,
@@ -382,9 +401,36 @@ pub struct PreparedUtterance {
     pub voice: String,
     pub sample_rate: u32,
     sentences: Vec<PreparedSentence>,
+    mix: Mix,
 }
 
 impl PreparedUtterance {
+    pub fn with_mix(mut self, mix: Mix) -> Self {
+        self.mix = mix;
+        self
+    }
+
+    fn options(&self, base_speed: f32) -> Options {
+        Options {
+            voice: 0,
+            speed: (base_speed * self.mix.speed).clamp(0.25, 4.0),
+            // The vocoder expects an offset in natural-log F0, not semitones.
+            pitch_shift: self.mix.pitch * (std::f32::consts::LN_2 / 12.0),
+            pitch_range: self.mix.range,
+            seed: 0,
+        }
+    }
+
+    fn finish(&self, pcm: Vec<f32>) -> Vec<f32> {
+        let post = Mix {
+            pitch: 0.0,
+            range: 1.0,
+            speed: 1.0,
+            ..self.mix.clone()
+        };
+        post.process(pcm, self.sample_rate, false)
+    }
+
     pub fn sentence_count(&self) -> usize {
         self.sentences.len()
     }
@@ -442,7 +488,28 @@ fn limit_peak(audio: &mut [f32]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Engine;
+    use super::{Engine, Mix, PreparedUtterance};
+
+    #[test]
+    fn mili_applies_prosody_only_in_the_vocoder() {
+        let utterance = PreparedUtterance {
+            voice: "suqing".into(),
+            sample_rate: 24_000,
+            sentences: vec![],
+            mix: Mix {
+                pitch: 12.0,
+                speed: 1.5,
+                range: 0.5,
+                ..Mix::plain()
+            },
+        };
+        let options = utterance.options(0.9);
+        assert!((options.pitch_shift.exp() - 2.0).abs() < 1e-6);
+        assert!((options.speed - 1.35).abs() < 1e-6);
+        assert_eq!(options.pitch_range, 0.5);
+        let pcm = vec![0.0, -0.1, 0.3, -0.002, 0.0];
+        assert_eq!(utterance.finish(pcm.clone()), pcm);
+    }
 
     #[test]
     fn prepare_without_load_asks_to_start_model() {
@@ -458,7 +525,10 @@ mod tests {
 fn leak_file(path: &Path) -> Result<&'static [u8], String> {
     let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     if (bytes.len() as u64) < MIN_FILE_BYTES {
-        return Err(format!("{} is too small to be a GGUF model", path.display()));
+        return Err(format!(
+            "{} is too small to be a GGUF model",
+            path.display()
+        ));
     }
     Ok(Box::leak(bytes.into_boxed_slice()))
 }
@@ -490,12 +560,15 @@ async fn download_file(
         .await
         .map_err(|error| format!("read {} body: {error}", file.id))?;
     if (bytes.len() as u64) < MIN_FILE_BYTES {
-        return Err(format!("{} download was too small ({} bytes)", file.id, bytes.len()));
+        return Err(format!(
+            "{} download was too small ({} bytes)",
+            file.id,
+            bytes.len()
+        ));
     }
     let tmp = dest.with_extension("gguf.part");
     std::fs::write(&tmp, &bytes).map_err(|error| format!("write {}: {error}", tmp.display()))?;
-    std::fs::rename(&tmp, dest)
-        .map_err(|error| format!("install {}: {error}", dest.display()))?;
+    std::fs::rename(&tmp, dest).map_err(|error| format!("install {}: {error}", dest.display()))?;
     tracing::info!(id = file.id, path = %dest.display(), bytes = bytes.len(), "downloaded tts model");
     Ok(())
 }

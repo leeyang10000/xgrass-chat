@@ -1474,8 +1474,9 @@ impl CoreHostApi {
                 AppError::new(xgrass_app::codes::INVALID_ARGUMENTS, "voice is required")
             })?;
         let host = self.require_local_models_tts(key)?;
-        let voice = host.set_voice(voice)?;
-        Ok(json!({ "voice": voice }))
+        let mix = body.get("mix");
+        let (voice, mix) = host.set_voice_config(voice, mix)?;
+        Ok(json!({ "voice": voice, "mix": mix.to_json() }))
     }
 
     async fn handle_approval_request(&self, key: &AppKey, body: &Value) -> Result<Value, AppError> {

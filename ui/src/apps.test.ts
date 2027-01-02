@@ -1033,10 +1033,13 @@ test("AppPane launch frame key and ticket delivery ignore replacement tickets", 
   const frameA = {};
   const frameB = {};
   // First successful ticket is delivered per frame; only a new frame element
-  // (refresh remount) may receive a ticket again.
+  // (refresh remount) may receive a ticket again. Ready pings may repeat the
+  // same frame while handshake is still pending.
   assert.equal(shouldDeliverLaunchTicket(undefined, frameA), true);
   assert.equal(shouldDeliverLaunchTicket(frameA, frameA), false);
+  assert.equal(shouldDeliverLaunchTicket(frameA, frameA, { repeat: true }), true);
   assert.equal(shouldDeliverLaunchTicket(frameA, frameB), true);
+  assert.equal(shouldDeliverLaunchTicket(undefined, undefined), false);
 });
 
 test("host activity cache merges concurrent calls by callId and ignores duplicates", () => {
@@ -1582,6 +1585,16 @@ test("launch pane only mounts /apps/__launch and never echoes raw URLs or creden
     freezeLaunchFrameSrc(raced, "tab:race", launchBase),
     launchBase,
     "a later native proxy URL must replace a node/SPA launch frame",
+  );
+  const rebound = new Map<string, string>();
+  assert.equal(
+    freezeLaunchFrameSrc(rebound, "tab:rebind", "http://127.0.0.1:1/n/a/apps/__launch"),
+    "http://127.0.0.1:1/n/a/apps/__launch",
+  );
+  assert.equal(
+    freezeLaunchFrameSrc(rebound, "tab:rebind", "http://127.0.0.1:2/n/b/apps/__launch"),
+    "http://127.0.0.1:2/n/b/apps/__launch",
+    "a rebound native proxy (new port/token) must replace the frozen dead URL",
   );
 
   const loading = resolveAppPaneLaunch(

@@ -122,7 +122,7 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(env.host.identity_calls, 1)
             self.assertEqual(state["generation"], 1)
             self.assertEqual(state["models"], [])
-            self.assertEqual([item["id"] for item in state["catalog"]], ["mili-tts", "sensevoice-small"])
+            self.assertEqual([item["id"] for item in state["catalog"]], ["lvdou-tts", "mili-tts", "sensevoice-small", "zhima-tts"])
             by_id = {item["id"]: item for item in state["catalog"]}
             self.assertEqual([item["id"] for item in by_id["sensevoice-small"]["runtimes"]], ["host-onnxruntime"])
             self.assertEqual(by_id["sensevoice-small"]["runtime"]["id"], "host-onnxruntime")
@@ -130,17 +130,25 @@ class ManagerTests(unittest.TestCase):
             self.assertTrue(by_id["sensevoice-small"]["files"][0]["url"].startswith("https://modelscope.cn/"))
             self.assertEqual([item["id"] for item in by_id["mili-tts"]["runtimes"]], ["host-mili-tts"])
             self.assertEqual(by_id["mili-tts"]["runtime"]["id"], "host-mili-tts")
-            self.assertEqual(len(state["runtimes"]), 2)
-            self.assertEqual([item["id"] for item in state["runtimes"]], ["host-mili-tts", "host-onnxruntime"])
-            self.assertEqual(state["runtimes"][0]["engine"], "mili-tts")
-            self.assertEqual(state["runtimes"][0]["status"], "ready")
-            self.assertEqual(state["runtimes"][1]["engine"], "onnxruntime")
-            self.assertEqual(state["runtimes"][1]["status"], "ready")
+            self.assertEqual(len(state["runtimes"]), 4)
+            self.assertEqual(
+                [item["id"] for item in state["runtimes"]],
+                ["host-lvdou-tts", "host-mili-tts", "host-onnxruntime", "host-zhima-tts"],
+            )
+            by_runtime = {item["id"]: item for item in state["runtimes"]}
+            self.assertEqual(by_runtime["host-mili-tts"]["engine"], "mili-tts")
+            self.assertEqual(by_runtime["host-zhima-tts"]["engine"], "zhima-tts")
+            self.assertEqual(by_runtime["host-lvdou-tts"]["engine"], "lvdou-tts")
+            self.assertEqual(by_runtime["host-onnxruntime"]["engine"], "onnxruntime")
+            self.assertTrue(all(item["status"] == "ready" for item in state["runtimes"]))
             self.assertEqual(state["downloads"], [])
             self.assertEqual(state["instances"], [])
             self.assertEqual(state["operations"], [])
             listed = env.manager.runtime_list({})["runtimes"]
-            self.assertEqual([item["id"] for item in listed], ["host-mili-tts", "host-onnxruntime"])
+            self.assertEqual(
+                [item["id"] for item in listed],
+                ["host-lvdou-tts", "host-mili-tts", "host-onnxruntime", "host-zhima-tts"],
+            )
             self.assertEqual(env.manager.model_list({})["models"], [])
             # No absolute paths in the snapshot.
             self.assertNotIn(str(self.root), json.dumps(state))
@@ -450,7 +458,10 @@ class ManagerTests(unittest.TestCase):
             done = self.wait_op(env.manager, op["operation_id"])
             self.assertEqual(done["status"], "completed", done)
             leftover = env.manager.runtime_list({})["runtimes"]
-            self.assertEqual([item["id"] for item in leftover], ["host-mili-tts", "host-onnxruntime"])
+            self.assertEqual(
+                [item["id"] for item in leftover],
+                ["host-lvdou-tts", "host-mili-tts", "host-onnxruntime", "host-zhima-tts"],
+            )
             self.assertFalse(env.store.runtime_dir_for(runtime_id).exists())
         finally:
             env.close()
@@ -693,8 +704,12 @@ class ManagerTests(unittest.TestCase):
             )
             self.assertFalse(payload["result"]["isError"])
             catalog = json.loads(payload["result"]["content"][0]["text"])
-            self.assertEqual([item["id"] for item in catalog["models"]], ["mili-tts", "sensevoice-small"])
-            self.assertEqual(catalog["models"][1]["start"]["endpoint"], "/api/asr")
+            self.assertEqual(
+                [item["id"] for item in catalog["models"]],
+                ["lvdou-tts", "mili-tts", "sensevoice-small", "zhima-tts"],
+            )
+            sensevoice = next(item for item in catalog["models"] if item["id"] == "sensevoice-small")
+            self.assertEqual(sensevoice["start"]["endpoint"], "/api/asr")
             status, payload = mcp.handle_message(
                 {
                     "jsonrpc": "2.0",
@@ -888,6 +903,13 @@ class ManagerTests(unittest.TestCase):
             snap = env.manager.state()
             self.assertEqual(snap["tts_voice"], "linxi")
             self.assertEqual(snap["tts_voices"]["mili-small"], "linxi")
+            result = env.manager.execute_action(
+                "tts_set_voice",
+                {"voice": "linxi", "model_id": "mili-small", "mix": {"pitch": 2, "place": "phone"}},
+            )
+            self.assertEqual(result["mix"]["place"], "phone")
+            self.assertEqual(env.manager.state()["tts_mix"]["place"], "phone")
+            self.assertEqual(env.manager.state()["tts_mixes"]["mili-small"]["pitch"], 2)
             self.assertEqual(len(env.host.approval_calls), 0)
             with self.assertRaises(ApiError) as missing:
                 env.manager.execute_action("tts_set_voice", {})

@@ -39,6 +39,8 @@ test("categories group actual modes and audio tasks", () => {
   assert.deepEqual(Lib.categoryOf({ engine: "stable-diffusion.cpp", mode: "image" }), { group: "image", sub: "image" });
   assert.deepEqual(Lib.categoryOf({ engine: "onnxruntime", mode: "asr", family: "sensevoice" }), { group: "audio", sub: "asr" });
   assert.deepEqual(Lib.categoryOf({ engine: "mili-tts", mode: "tts", family: "mili" }), { group: "audio", sub: "tts" });
+  assert.deepEqual(Lib.categoryOf({ engine: "zhima-tts", mode: "tts", family: "zhima" }), { group: "audio", sub: "tts" });
+  assert.deepEqual(Lib.categoryOf({ engine: "lvdou-tts", mode: "tts", family: "lvdou" }), { group: "audio", sub: "tts" });
   const models = [
     model({ id: "a", engine: "llama.cpp", mode: "chat" }),
     model({ id: "b", engine: "llama.cpp", mode: "embedding" }),

@@ -29,6 +29,7 @@ import {
   parseTasksPreviewMessage,
   freezeLaunchFrameSrc,
   APP_PANE_FRAME_SANDBOX,
+  APP_PROXY_STALL_MS,
   resolveAppPaneLaunch,
   visibleAppProxyPhase,
   withLaunchAppearance,
@@ -235,6 +236,9 @@ export function AppPane({
   // frames (refresh remount) get a fresh delivery chance; the same frame
   // never receives a second ticket.
   const sentTicketsRef = useRef<Map<string, HTMLIFrameElement>>(new Map());
+  const stallTimersRef = useRef<
+    Map<string, { key: string; timer: ReturnType<typeof setTimeout> }>
+  >(new Map());
   /** First themed launch URL per instance+nonce; later theme changes must not remount. */
   const frozenSrcRef = useRef<Map<string, string>>(new Map());
   const recordsRef = useRef(records);
@@ -275,7 +279,10 @@ export function AppPane({
     });
   }, [records]);
 
-  const sendLaunchTicket = (record: AppTabRecord) => {
+  const sendLaunchTicket = (
+    record: AppTabRecord,
+    options?: { repeat?: boolean },
+  ) => {
     const ticket = record.launch_ticket;
     const frame = frameRefs.current.get(record.instanceId);
     const targetOrigin = ticketTargetOrigin(frame, record);
@@ -284,6 +291,7 @@ export function AppPane({
       !shouldDeliverLaunchTicket(
         sentTicketsRef.current.get(record.instanceId),
         frame,
+        options,
       )
     ) {
       return;
@@ -427,13 +435,28 @@ export function AppPane({
       if (data && typeof data === "object" && "type" in data) {
         const kind = (data as { type?: unknown }).type;
         if (kind === "xgrass.launch.ready" || kind === "xgrass.launch.error") {
-          const record = recordsRef.current.find((candidate) => {
-            const frame = frameRefs.current.get(candidate.instanceId);
-            return (
-              frame?.contentWindow === event.source &&
-              ticketTargetOrigin(frame, candidate) === event.origin
+          const pending = () =>
+            recordsRef.current.filter(
+              (candidate) =>
+                Boolean(candidate.launch_ticket) &&
+                candidate.proxy?.phase !== "loaded" &&
+                candidate.proxy?.phase !== "failed",
             );
+          let record = recordsRef.current.find((candidate) => {
+            const frame = frameRefs.current.get(candidate.instanceId);
+            return frame?.contentWindow === event.source;
           });
+          if (!record) {
+            record = recordsRef.current.find((candidate) => {
+              const frame = frameRefs.current.get(candidate.instanceId);
+              const origin = ticketTargetOrigin(frame, candidate);
+              return origin !== null && origin === event.origin;
+            });
+          }
+          if (!record) {
+            const waiting = pending();
+            if (waiting.length === 1) record = waiting[0];
+          }
           if (!record) return;
           if (kind === "xgrass.launch.error") {
             const body = data as { code?: unknown };
@@ -445,7 +468,7 @@ export function AppPane({
             }));
             return;
           }
-          sendLaunchTicket(record);
+          sendLaunchTicket(record, { repeat: true });
           return;
         }
       }
@@ -492,6 +515,80 @@ export function AppPane({
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
   }, []);
+
+  useLayoutEffect(() => {
+    for (const record of records) {
+      if (!record.launch_ticket) continue;
+      if (
+        record.proxy &&
+        (record.proxy.phase === "loaded" || record.proxy.phase === "failed")
+      ) {
+        continue;
+      }
+      sendLaunchTicket(record, { repeat: true });
+    }
+  }, [records]);
+
+  useEffect(() => {
+    const ping = () => {
+      for (const record of recordsRef.current) {
+        if (!record.launch_ticket) continue;
+        const phase = record.proxy?.phase;
+        if (phase === "loaded" || phase === "failed") continue;
+        sendLaunchTicket(record, { repeat: true });
+      }
+    };
+    ping();
+    const timer = window.setInterval(ping, 400);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const record of records) {
+      seen.add(record.instanceId);
+      const phase = record.proxy?.phase;
+      if (phase !== "establishing" && phase !== "loading") {
+        const prev = stallTimersRef.current.get(record.instanceId);
+        if (prev) {
+          clearTimeout(prev.timer);
+          stallTimersRef.current.delete(record.instanceId);
+        }
+        continue;
+      }
+      const key = `${record.proxy?.handle}:${record.proxy?.launchSeq}:${phase}`;
+      const prev = stallTimersRef.current.get(record.instanceId);
+      if (prev?.key === key) continue;
+      if (prev) clearTimeout(prev.timer);
+      const instanceId = record.instanceId;
+      const handle = record.proxy?.handle;
+      const launchSeq = record.proxy?.launchSeq;
+      const timer = setTimeout(() => {
+        const current = recordsRef.current.find(
+          (item) => item.instanceId === instanceId,
+        );
+        if (
+          !current?.proxy ||
+          current.proxy.handle !== handle ||
+          current.proxy.launchSeq !== launchSeq ||
+          current.proxy.phase !== phase
+        ) {
+          return;
+        }
+        setErrors((value) => ({
+          ...value,
+          [instanceId]: t("apps.proxyError.timeout"),
+        }));
+      }, APP_PROXY_STALL_MS[phase]);
+      stallTimersRef.current.set(instanceId, { key, timer });
+    }
+    for (const instanceId of [...stallTimersRef.current.keys()]) {
+      if (seen.has(instanceId)) continue;
+      const prev = stallTimersRef.current.get(instanceId);
+      if (prev) clearTimeout(prev.timer);
+      stallTimersRef.current.delete(instanceId);
+    }
+  }, [records, t]);
 
   const refresh = async (instanceId: string) => {
     if (refreshingKey) return;
@@ -561,6 +658,18 @@ export function AppPane({
     autoRecoverAttemptedRef.current.add(selected.instanceId);
     void refresh(selected.instanceId);
   }, [records, selectedKey, visible, refreshingKey, onRefresh]);
+
+  useEffect(() => {
+    if (!visible || refreshingKey !== null || !onRefresh) return;
+    for (const record of records) {
+      if (!errors[record.instanceId]) continue;
+      const phase = record.proxy?.phase;
+      if (phase !== "establishing" && phase !== "loading") continue;
+      if (autoRecoverAttemptedRef.current.has(record.instanceId)) continue;
+      autoRecoverAttemptedRef.current.add(record.instanceId);
+      void refresh(record.instanceId);
+    }
+  }, [errors, records, visible, refreshingKey, onRefresh]);
 
   const previewSelected =
     selectedKey !== null && previewTabs.some((tab) => tab.id === selectedKey);
@@ -856,7 +965,15 @@ export function AppPane({
                   data-phase={proxyPhase}
                   role="status"
                 >
-                  {t(`apps.phase.${proxyPhase}`)}
+                  <span>{t(`apps.phase.${proxyPhase}`)}</span>
+                  <button
+                    type="button"
+                    className="app-pane-retry"
+                    onClick={() => void refresh(instanceId)}
+                    disabled={refreshingKey !== null}
+                  >
+                    {t("apps.retry")}
+                  </button>
                 </div>
               ) : null}
               {launch.loading && !frameSrc ? (
@@ -895,11 +1012,6 @@ export function AppPane({
                     else frameRefs.current.delete(instanceId);
                   }}
                   className="app-pane-frame"
-                  style={
-                    record.proxy && record.proxy.phase !== "loaded"
-                      ? { visibility: "hidden" }
-                      : undefined
-                  }
                   src={frameSrc}
                   title={t("apps.frameTitle", {
                     name: localizedAppText(record.app, locale).name,
@@ -939,6 +1051,7 @@ export function AppPane({
                         record.instanceId === selectedKeyRef.current,
                     );
                     sendPendingNavigation(record, true);
+                    sendLaunchTicket(record, { repeat: true });
                   }}
                 />
                 </div>

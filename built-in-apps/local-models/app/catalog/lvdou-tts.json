@@ -1,0 +1,26 @@
+{
+  "id": "lvdou-tts",
+  "name": "绿豆 TTS",
+  "name_zh": "绿豆 TTS",
+  "description": "89 KB on-device Chinese speech. Runs in the harness. Voices are DSP knobs on one model. Weights from BZNSYP, non-commercial.",
+  "description_zh": "89 KB 端侧中文朗读，在 harness 中运行。音色为同一模型上的效果旋钮。权重基于标贝 BZNSYP，暂限非商业用途。",
+  "engine": "lvdou-tts",
+  "mode": "tts",
+  "family": "lvdou",
+  "source": "github",
+  "repo": "di404/lvdou-tts",
+  "revision": "main",
+  "runtimes": [
+    { "id": "host-lvdou-tts", "kind": "builtin", "engine": "lvdou-tts" }
+  ],
+  "start": {
+    "runtime_id": "host-lvdou-tts",
+    "endpoint": "/api/tts"
+  },
+  "files": [
+    { "path": "web/lvdou.wasm", "role": "wasm" },
+    { "path": "web/g2p.wasm", "role": "g2p_wasm" },
+    { "path": "models/lvdou-89kb.lvd", "role": "main" },
+    { "path": "models/zhima-g2p-10kb.zg2u", "role": "g2p", "source": "github", "repo": "di404/zhima-tts", "revision": "main" }
+  ]
+}

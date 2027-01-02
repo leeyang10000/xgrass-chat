@@ -1323,14 +1323,18 @@ export const transport = {
     return requestJson("/api/tts");
   },
 
-  async ttsEnsure(): Promise<{
+  async ttsEnsure(input: { catalogId?: string } = {}): Promise<{
     engine?: string;
+    voice?: string;
     ready?: boolean;
     loaded?: boolean;
     prepared?: boolean;
     error?: string;
   }> {
-    return requestJson("/api/tts/ensure", { method: "POST", body: {} });
+    return requestJson("/api/tts/ensure", {
+      method: "POST",
+      body: input.catalogId ? { catalogId: input.catalogId } : {},
+    });
   },
 
   async ttsSpeak(input: {
@@ -1387,13 +1391,16 @@ export const transport = {
     return requestJson("/api/asr");
   },
 
-  async asrEnsure(): Promise<{
+  async asrEnsure(input: { catalogId?: string } = {}): Promise<{
     ready?: boolean;
     loaded?: boolean;
     prepared?: boolean;
     error?: string;
   }> {
-    return requestJson("/api/asr/ensure", { method: "POST", body: {} });
+    return requestJson("/api/asr/ensure", {
+      method: "POST",
+      body: input.catalogId ? { catalogId: input.catalogId } : {},
+    });
   },
 
   async asrTranscribe(input: {

@@ -193,7 +193,10 @@ impl Db {
                 "previewMode" => settings.preview_mode = Some(value),
                 "linkOpen" => settings.link_open = Some(value),
                 "ttsVoice" => settings.tts_voice = Some(value),
+                "ttsMix" => settings.tts_mix = Some(value),
                 "autoTts" => settings.auto_tts = Some(value != "0"),
+                "autoTtsModel" => settings.auto_tts_model = Some(value),
+                "autoAsrModel" => settings.auto_asr_model = Some(value),
                 "autoAsrSend" => settings.auto_asr_send = Some(value != "0"),
                 "webSearchProvider" => settings.web_search_provider = Some(value),
                 "webSearchMode" => settings.web_search_mode = Some(value),
@@ -286,9 +289,12 @@ impl Db {
         push_field(&mut fields, "previewMode", &settings.preview_mode);
         push_field(&mut fields, "linkOpen", &settings.link_open);
         push_field(&mut fields, "ttsVoice", &settings.tts_voice);
+        push_field(&mut fields, "ttsMix", &settings.tts_mix);
         if let Some(value) = settings.auto_tts {
             fields.push(("autoTts", bool_field(value)));
         }
+        push_field(&mut fields, "autoTtsModel", &settings.auto_tts_model);
+        push_field(&mut fields, "autoAsrModel", &settings.auto_asr_model);
         if let Some(value) = settings.auto_asr_send {
             fields.push(("autoAsrSend", bool_field(value)));
         }

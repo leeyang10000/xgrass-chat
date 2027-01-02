@@ -201,6 +201,10 @@ function admittedSource(node: Node): HTMLElement | null {
   return source;
 }
 
+function nodeInSource(source: HTMLElement, node: Node): boolean {
+  return node === source || source.contains(node);
+}
+
 /** Double/triple-click often lands the caret in chrome (quote mark, next fold). */
 function sourceForRange(range: Range): HTMLElement | null {
   const startSource = admittedSource(range.startContainer);
@@ -223,24 +227,57 @@ function sourceForRange(range: Range): HTMLElement | null {
     "[data-text-interaction-source]",
   )) {
     if (source.closest(EXCLUDED_ANCESTOR_SELECTOR) !== null) continue;
-    if (range.intersectsNode(source)) return source;
+    try {
+      if (range.intersectsNode(source)) return source;
+    } catch {
+      continue;
+    }
   }
   return null;
 }
 
 function clampRangeToSource(range: Range, source: HTMLElement): Range | null {
+  if (nodeInSource(source, range.startContainer) && nodeInSource(source, range.endContainer)) {
+    return range.collapsed ? null : range.cloneRange();
+  }
+  try {
+    if (!range.intersectsNode(source)) return null;
+  } catch {
+    return null;
+  }
   const next = range.cloneRange();
   const bounds = source.ownerDocument.createRange();
   bounds.selectNodeContents(source);
-  if (next.compareBoundaryPoints(Range.END_TO_START, bounds) <= 0) return null;
-  if (next.compareBoundaryPoints(Range.START_TO_END, bounds) >= 0) return null;
-  if (next.compareBoundaryPoints(Range.START_TO_START, bounds) < 0) {
+  try {
+    if (
+      !nodeInSource(source, next.startContainer) ||
+      next.compareBoundaryPoints(Range.START_TO_START, bounds) < 0
+    ) {
+      next.setStart(bounds.startContainer, bounds.startOffset);
+    }
+    if (
+      !nodeInSource(source, next.endContainer) ||
+      next.compareBoundaryPoints(Range.END_TO_END, bounds) > 0
+    ) {
+      next.setEnd(bounds.endContainer, bounds.endOffset);
+    }
+  } catch {
     next.setStart(bounds.startContainer, bounds.startOffset);
-  }
-  if (next.compareBoundaryPoints(Range.END_TO_END, bounds) > 0) {
     next.setEnd(bounds.endContainer, bounds.endOffset);
   }
   return next.collapsed ? null : next;
+}
+
+function selectionCoversSource(source: HTMLElement): boolean {
+  const selection = source.ownerDocument.getSelection();
+  if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed) {
+    return false;
+  }
+  try {
+    return selection.getRangeAt(0).intersectsNode(source);
+  } catch {
+    return selection.toString().trim() !== "";
+  }
 }
 
 interface ActiveSelection {
@@ -256,22 +293,29 @@ function readTextSelection(
   if (selection === null || selection.rangeCount !== 1 || selection.isCollapsed) {
     return null;
   }
-  const selected = selection.getRangeAt(0);
-  const source = sourceForRange(selected);
-  if (source === null || !root.contains(source)) return null;
-  // Double-click / CJK select-all often overshoots into the next fold bar.
-  // Keep the overlapping quoteable text instead of dropping the whole range.
-  const range = clampRangeToSource(selected, source);
-  if (range === null) return null;
-  const projection = projectedFragment(source);
-  const start = projectedOffset(projection, range.startContainer, range.startOffset);
-  const end = projectedOffset(projection, range.endContainer, range.endOffset);
-  if (start === null || end === null) return null;
-  const from = Math.min(start, end);
-  const to = Math.max(start, end);
-  const text = projection.text.slice(from, to).trim();
-  if (text === "") return null;
-  return { source, range, text };
+  try {
+    const selected = selection.getRangeAt(0);
+    const source = sourceForRange(selected);
+    if (source === null || !root.contains(source)) return null;
+    // Double-click / CJK select-all often overshoots into the next fold bar.
+    // Keep the overlapping quoteable text instead of dropping the whole range.
+    const range = clampRangeToSource(selected, source);
+    if (range === null) return null;
+    const projection = projectedFragment(source);
+    const start = projectedOffset(projection, range.startContainer, range.startOffset);
+    const end = projectedOffset(projection, range.endContainer, range.endOffset);
+    if (start === null || end === null) {
+      const text = projection.text.trim();
+      return text === "" ? null : { source, range, text };
+    }
+    const from = Math.min(start, end);
+    const to = Math.max(start, end);
+    const text = projection.text.slice(from, to).trim();
+    if (text === "") return null;
+    return { source, range, text };
+  } catch {
+    return null;
+  }
 }
 
 interface Bounds {
@@ -281,15 +325,21 @@ interface Bounds {
   bottom: number;
 }
 
-function firstLineBounds(range: Range): Bounds | undefined {
+function clientBounds(rect: DOMRect): Bounds | undefined {
+  return rect.width > 0 && rect.height > 0
+    ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
+    : undefined;
+}
+
+function firstLineBounds(range: Range, fallback?: HTMLElement): Bounds | undefined {
   const rects = [...range.getClientRects()].filter(
     (rect) => rect.width > 0 && rect.height > 0,
   );
   if (rects.length === 0) {
-    const rect = range.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0
-      ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }
-      : undefined;
+    return (
+      clientBounds(range.getBoundingClientRect()) ??
+      (fallback ? clientBounds(fallback.getBoundingClientRect()) : undefined)
+    );
   }
   const first = rects[0];
   const line: Bounds = {
@@ -318,10 +368,12 @@ export function QuoteSelection({
   const { t } = useLocale();
   const [active, setActive] = useState<ActiveSelection | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [armed, setArmed] = useState(false);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const activeRef = useRef<ActiveSelection | null>(null);
   const posRef = useRef<{ left: number; top: number } | null>(null);
   const onQuoteRef = useRef(onQuote);
+  const dismissTimerRef = useRef<number | undefined>(undefined);
   onQuoteRef.current = onQuote;
 
   const updatePos = useCallback((next: { left: number; top: number } | null) => {
@@ -341,9 +393,14 @@ export function QuoteSelection({
   }, []);
 
   const dismiss = useCallback(() => {
+    if (dismissTimerRef.current !== undefined) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = undefined;
+    }
     activeRef.current = null;
     updatePos(null);
     setActive(null);
+    setArmed(false);
   }, [updatePos]);
 
   const updateSelection = useCallback(() => {
@@ -351,12 +408,38 @@ export function QuoteSelection({
       document.documentElement,
       document.getSelection(),
     );
-    if (selection === null) {
+    if (selection !== null) {
+      if (dismissTimerRef.current !== undefined) {
+        window.clearTimeout(dismissTimerRef.current);
+        dismissTimerRef.current = undefined;
+      }
+      activeRef.current = selection;
+      setActive(selection);
+      return;
+    }
+    const current = activeRef.current;
+    if (current !== null && selectionCoversSource(current.source)) return;
+    if (current === null) {
       dismiss();
       return;
     }
-    activeRef.current = selection;
-    setActive(selection);
+    // Double-click select-all briefly collapses or overshoots before settling.
+    if (dismissTimerRef.current !== undefined) return;
+    dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = undefined;
+      const again = readTextSelection(
+        document.documentElement,
+        document.getSelection(),
+      );
+      if (again !== null) {
+        activeRef.current = again;
+        setActive(again);
+        return;
+      }
+      const held = activeRef.current;
+      if (held !== null && selectionCoversSource(held.source)) return;
+      dismiss();
+    }, 280);
   }, [dismiss]);
 
   // Track selection gestures but only surface the pill once the gesture ends.
@@ -368,27 +451,47 @@ export function QuoteSelection({
     const insideSurface = (event: Event) =>
       surfaceRef.current !== null && event.composedPath().includes(surfaceRef.current);
 
+    let settleTimer: number | undefined;
+    const settleSelection = () => {
+      window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = undefined;
+        updateSelection();
+      }, 32);
+    };
     const pointerDown = (event: PointerEvent) => {
       if (insideSurface(event)) return;
       // Click 2/3 of a double/triple-click creates the range; don't clear it.
-      if (event.detail < 2) dismiss();
+      if (event.detail < 2) {
+        window.clearTimeout(settleTimer);
+        settleTimer = undefined;
+        dismiss();
+      }
       selectionChangedDuringGesture = false;
       pointerSelecting =
         event.button === 0 && root.contains(event.target as Node);
     };
-    const pointerUp = () => {
+    const endPointerGesture = (event: Event) => {
       if (!pointerSelecting) return;
       pointerSelecting = false;
+      const detail = "detail" in event ? Number((event as PointerEvent).detail) : 1;
+      // Wait for dblclick to expand CJK/block ranges before reading.
+      if (detail >= 2) {
+        settleSelection();
+        return;
+      }
       updateSelection();
     };
     const doubleClick = () => {
       pointerSelecting = false;
-      updateSelection();
+      settleSelection();
     };
-    const cancel = () => {
+    // IME and macOS chrome can blur/cancel the pointer without dropping the
+    // range. Re-read the selection instead of hiding a still-valid quote.
+    const releaseGesture = () => {
       pointerSelecting = false;
       keyboardSelecting = false;
-      dismiss();
+      settleSelection();
     };
     const selectionChange = () => {
       if (pointerSelecting || keyboardSelecting) {
@@ -398,11 +501,15 @@ export function QuoteSelection({
       if (selectionChangedDuringGesture) {
         selectionChangedDuringGesture = false;
       }
-      updateSelection();
+      settleSelection();
     };
     const keyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        cancel();
+        pointerSelecting = false;
+        keyboardSelecting = false;
+        window.clearTimeout(settleTimer);
+        settleTimer = undefined;
+        dismiss();
         return;
       }
       if (insideSurface(event) || !root.contains(event.target as Node)) return;
@@ -416,27 +523,43 @@ export function QuoteSelection({
       keyboardSelecting = false;
       updateSelection();
     };
-    const blur = () => cancel();
 
     document.addEventListener("selectionchange", selectionChange);
     document.addEventListener("pointerdown", pointerDown, true);
-    document.addEventListener("pointerup", pointerUp);
+    document.addEventListener("pointerup", endPointerGesture, true);
+    window.addEventListener("pointerup", endPointerGesture, true);
+    window.addEventListener("mouseup", endPointerGesture, true);
     document.addEventListener("dblclick", doubleClick);
-    document.addEventListener("pointercancel", cancel);
+    document.addEventListener("pointercancel", releaseGesture, true);
+    window.addEventListener("lostpointercapture", releaseGesture, true);
     document.addEventListener("keydown", keyDown);
     document.addEventListener("keyup", keyUp);
-    window.addEventListener("blur", blur);
+    window.addEventListener("blur", releaseGesture);
     return () => {
+      window.clearTimeout(settleTimer);
       document.removeEventListener("selectionchange", selectionChange);
       document.removeEventListener("pointerdown", pointerDown, true);
-      document.removeEventListener("pointerup", pointerUp);
+      document.removeEventListener("pointerup", endPointerGesture, true);
+      window.removeEventListener("pointerup", endPointerGesture, true);
+      window.removeEventListener("mouseup", endPointerGesture, true);
       document.removeEventListener("dblclick", doubleClick);
-      document.removeEventListener("pointercancel", cancel);
+      document.removeEventListener("pointercancel", releaseGesture, true);
+      window.removeEventListener("lostpointercapture", releaseGesture, true);
       document.removeEventListener("keydown", keyDown);
       document.removeEventListener("keyup", keyUp);
-      window.removeEventListener("blur", blur);
+      window.removeEventListener("blur", releaseGesture);
     };
   }, [dismiss, updateSelection]);
+
+  useEffect(() => {
+    if (active === null) setArmed(false);
+  }, [active === null]);
+
+  useEffect(() => {
+    if (active === null || armed) return;
+    const timer = window.setTimeout(() => setArmed(true), 400);
+    return () => window.clearTimeout(timer);
+  }, [active !== null, armed]);
 
   // Place the floating capsule above the first selected line and track scroll.
   useLayoutEffect(() => {
@@ -456,7 +579,7 @@ export function QuoteSelection({
         dismiss();
         return;
       }
-      const anchor = firstLineBounds(current.range);
+      const anchor = firstLineBounds(current.range, current.source);
       if (!anchor) {
         updatePos(null);
         return;
@@ -499,10 +622,10 @@ export function QuoteSelection({
   }, [active, dismiss, updatePos]);
 
   const applyQuote = () => {
-    const current = readTextSelection(
-      document.documentElement,
-      document.getSelection(),
-    );
+    if (!armed) return;
+    const current =
+      readTextSelection(document.documentElement, document.getSelection()) ??
+      activeRef.current;
     if (current === null) {
       dismiss();
       return;
@@ -526,6 +649,7 @@ export function QuoteSelection({
         left: pos?.left ?? 0,
         top: pos?.top ?? 0,
         visibility: pos ? "visible" : "hidden",
+        pointerEvents: armed ? "auto" : "none",
       }}
     >
       <button

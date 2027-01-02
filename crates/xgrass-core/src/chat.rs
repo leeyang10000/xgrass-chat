@@ -1100,6 +1100,8 @@ impl ChatService {
             "linkOpen": stored.link_open_name(),
             "ttsVoice": stored.tts_voice_name(),
             "autoTts": stored.auto_tts(),
+            "autoTtsModel": stored.auto_tts_model_name(),
+            "autoAsrModel": stored.auto_asr_model_name(),
             "autoAsrSend": stored.auto_asr_send(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
@@ -1154,11 +1156,21 @@ impl ChatService {
         }
     }
 
-    pub async fn tts_ensure(&self) -> Result<Value, String> {
+    pub async fn tts_ensure(&self, catalog_id: Option<String>) -> Result<Value, String> {
         if self.inner.apps.tts_host().is_none() {
             return Err("tts host is not attached".into());
         }
-        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Tts).await
+        let catalog = catalog_id
+            .filter(|value| !value.trim().is_empty() && value.trim() != "off")
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .read()
+                    .ok()
+                    .and_then(|settings| settings.auto_tts_model().map(str::to_string))
+            })
+            .unwrap_or_else(|| "mili-tts".to_string());
+        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Tts, &catalog).await
     }
 
     pub async fn tts_speak(
@@ -1231,11 +1243,21 @@ impl ChatService {
         }
     }
 
-    pub async fn asr_ensure(&self) -> Result<Value, String> {
+    pub async fn asr_ensure(&self, catalog_id: Option<String>) -> Result<Value, String> {
         if self.inner.apps.onnx_host().is_none() {
             return Err("onnx host is not attached".into());
         }
-        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Asr).await
+        let catalog = catalog_id
+            .filter(|value| !value.trim().is_empty() && value.trim() != "off")
+            .or_else(|| {
+                self.inner
+                    .settings
+                    .read()
+                    .ok()
+                    .and_then(|settings| settings.auto_asr_model().map(str::to_string))
+            })
+            .unwrap_or_else(|| "sensevoice-small".to_string());
+        crate::voice_ensure::ensure(self, crate::voice_ensure::VoiceKind::Asr, &catalog).await
     }
 
     pub async fn asr_transcribe(&self, body: Value) -> Result<Value, String> {
@@ -1379,10 +1401,21 @@ impl ChatService {
         &self,
         auto_tts: Option<bool>,
         auto_asr_send: Option<bool>,
+        auto_tts_model: Option<String>,
+        auto_asr_model: Option<String>,
     ) -> Result<Value, String> {
         let mut settings = self.inner.settings.read().expect("settings lock").clone();
-        if let Some(value) = auto_tts {
+        if let Some(value) = auto_tts_model {
+            settings.auto_tts_model =
+                crate::settings::persist_voice_catalog(&value, crate::settings::AUTO_TTS_MODELS);
+            settings.auto_tts = Some(settings.auto_tts_model().is_some());
+        } else if let Some(value) = auto_tts {
             settings.auto_tts = Some(value);
+            settings.auto_tts_model = Some(if value { "mili-tts" } else { "off" }.into());
+        }
+        if let Some(value) = auto_asr_model {
+            settings.auto_asr_model =
+                crate::settings::persist_voice_catalog(&value, crate::settings::AUTO_ASR_MODELS);
         }
         if let Some(value) = auto_asr_send {
             settings.auto_asr_send = Some(value);
@@ -13073,24 +13106,40 @@ mod tests {
         let (service, root) = test_service("auto-tts").await;
         assert_eq!(service.settings()["autoTts"], false);
 
-        let saved = service.save_voice(Some(true), None).unwrap();
+        let saved = service.save_voice(Some(true), None, None, None).unwrap();
         assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoTtsModel"], "mili-tts");
+        assert_eq!(saved["autoAsrModel"], "off");
         assert_eq!(saved["autoAsrSend"], false);
 
-        let saved = service.save_voice(None, None).unwrap();
+        let saved = service.save_voice(None, None, None, None).unwrap();
         assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoTtsModel"], "mili-tts");
         assert_eq!(saved["autoAsrSend"], false);
 
-        let saved = service.save_voice(None, Some(true)).unwrap();
+        let saved = service.save_voice(None, Some(true), None, None).unwrap();
         assert_eq!(saved["autoTts"], true);
         assert_eq!(saved["autoAsrSend"], true);
 
-        let saved = service.save_voice(Some(false), None).unwrap();
+        let saved = service
+            .save_voice(None, None, Some("zhima-tts".into()), Some("sensevoice-small".into()))
+            .unwrap();
+        assert_eq!(saved["autoTts"], true);
+        assert_eq!(saved["autoTtsModel"], "zhima-tts");
+        assert_eq!(saved["autoAsrModel"], "sensevoice-small");
+
+        let saved = service.save_voice(Some(false), None, None, None).unwrap();
         assert_eq!(saved["autoTts"], false);
+        assert_eq!(saved["autoTtsModel"], "off");
+        assert_eq!(saved["autoAsrModel"], "sensevoice-small");
         assert_eq!(saved["autoAsrSend"], true);
 
-        let saved = service.save_voice(Some(false), Some(false)).unwrap();
+        let saved = service
+            .save_voice(None, Some(false), Some("off".into()), Some("off".into()))
+            .unwrap();
         assert_eq!(saved["autoTts"], false);
+        assert_eq!(saved["autoTtsModel"], "off");
+        assert_eq!(saved["autoAsrModel"], "off");
         assert_eq!(saved["autoAsrSend"], false);
         let _ = std::fs::remove_dir_all(root);
     }

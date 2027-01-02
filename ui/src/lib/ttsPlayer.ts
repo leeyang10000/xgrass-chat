@@ -10,6 +10,11 @@ import { detectLocale, translate } from "../locale/translate";
 import { transport } from "../transport";
 import { toast } from "./toastStore";
 import { withVoiceEnsure } from "./voiceEnsure";
+import {
+  VOICE_OFF,
+  preferredTtsCatalogId,
+  speakVoiceForCatalog,
+} from "./voiceCatalog";
 
 type Listener = () => void;
 
@@ -136,8 +141,12 @@ export async function speakText(text: string, key: string) {
   }
   const token = ++generation;
   try {
+    const catalogId = preferredTtsCatalogId();
     const ensured = await withVoiceEnsure(
-      () => transport.ttsEnsure(),
+      () =>
+        transport.ttsEnsure(
+          catalogId !== VOICE_OFF ? { catalogId } : {},
+        ),
       {
         preparing: translate(detectLocale(), "tts.preparing"),
         ready: translate(detectLocale(), "tts.ready"),
@@ -151,8 +160,10 @@ export async function speakText(text: string, key: string) {
     activeKey = key;
     clearEndTimer();
     emit();
+    const status = await transport.ttsStatus();
     const spoken = await transport.ttsSpeak({
       text: trimmed,
+      voice: speakVoiceForCatalog(catalogId, status.voice ?? ensured.voice),
       play: false,
       stream: true,
     });
@@ -187,7 +198,7 @@ export async function speakText(text: string, key: string) {
 }
 
 export function isTtsNeedModel(reason: string): boolean {
-  return /start mili-tts in local models first/i.test(reason);
+  return /start (?:mili-tts|zhima-tts|lvdou-tts|a tts model) in local models first/i.test(reason);
 }
 
 function ttsErrorCopy() {

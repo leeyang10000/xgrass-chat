@@ -1429,8 +1429,8 @@ button:disabled,
 }
 
 .lm-voice-list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 6px;
   min-height: 0;
   overflow: auto;
@@ -1454,6 +1454,60 @@ html.dark .lm-choice.is-selected {
   margin-left: auto;
   color: var(--caption);
   font-size: var(--fs-sm);
+}
+
+.lm-knob-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+}
+
+.lm-knob {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  align-items: baseline;
+  min-width: 0;
+}
+
+.lm-knob-name {
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.lm-knob output {
+  font-size: var(--fs-sm);
+  color: var(--caption);
+  white-space: nowrap;
+}
+
+.lm-knob input[type="range"] {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.lm-place {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lm-place .lm-choice {
+  width: 100%;
+  justify-content: center;
+  min-height: 32px;
+  text-align: center;
+}
+
+@media (max-width: 560px) {
+  .lm-knob-grid,
+  .lm-place {
+    grid-template-columns: 1fr 1fr;
+  }
 }
 
 /* Toast and status ---------------------------------------------------------- */

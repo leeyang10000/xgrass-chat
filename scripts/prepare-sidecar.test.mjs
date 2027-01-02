@@ -58,6 +58,7 @@ test("packaging config and build scripts contain no FRP download/distribution ch
   assert.ok(!/cua-driver-rs|cua-driver mcp/i.test(read("THIRD_PARTY_NOTICES.md")));
   const prepare = read("scripts/prepare-sidecar.mjs");
   assert.ok(prepare.includes("xgrass-onnx"), "sidecar rebuilds when the ONNX crate changes");
+  assert.ok(prepare.includes("xgrass-tts"), "sidecar rebuilds when the TTS crate changes");
   assert.ok(prepare.includes("stageOnnxRuntimeLibs"), "sidecar stages ONNX Runtime dylibs");
   assert.ok(!/frpc|frps|fetch-frp/i.test(prepare), "prepare-sidecar must not fetch/package legacy FRP");
   const dockerfile = read("deploy/docker/Dockerfile.harness");

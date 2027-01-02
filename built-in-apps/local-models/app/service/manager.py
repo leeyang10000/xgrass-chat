@@ -17,8 +17,13 @@ from downloads import DownloadManager, classify_plan_files
 from engines import EngineSupervisor, check_port_available, validate_port
 from catalog import catalog_download_spec, load_catalog
 from models import (
+    HOST_TTS_ENGINES,
+    LVDOU_TTS_ENGINE,
+    LVDOU_TTS_FAMILY,
     MODEL_MODES,
     SourceHttp,
+    ZHIMA_TTS_ENGINE,
+    ZHIMA_TTS_FAMILY,
     list_model_files,
     plan_model_download,
     validate_model_spec,
@@ -460,6 +465,8 @@ class Manager:
         prefs = self.store.read_prefs()
         remembered = prefs.get("tts_voices") if isinstance(prefs.get("tts_voices"), dict) else {}
         tts_voice = prefs.get("tts_voice") if isinstance(prefs.get("tts_voice"), str) else None
+        tts_mix = prefs.get("tts_mix") if isinstance(prefs.get("tts_mix"), dict) else None
+        mixes = prefs.get("tts_mixes") if isinstance(prefs.get("tts_mixes"), dict) else {}
         return {
             "generation": generation,
             "revision": revision,
@@ -475,6 +482,12 @@ class Manager:
                 key: value.strip()
                 for key, value in remembered.items()
                 if isinstance(key, str) and isinstance(value, str) and value.strip()
+            },
+            "tts_mix": tts_mix,
+            "tts_mixes": {
+                key: value
+                for key, value in mixes.items()
+                if isinstance(key, str) and isinstance(value, dict)
             },
         }
 
@@ -1197,15 +1210,38 @@ class Manager:
             prefs["tts_voices"] = voices
         self.store.write_prefs(prefs)
 
+    def _remembered_tts_mix(self, model_id: str | None = None) -> dict | None:
+        prefs = self.store.read_prefs()
+        mixes = prefs.get("tts_mixes") if isinstance(prefs.get("tts_mixes"), dict) else {}
+        if model_id:
+            saved = mixes.get(model_id)
+            if isinstance(saved, dict):
+                return saved
+        mix = prefs.get("tts_mix")
+        return mix if isinstance(mix, dict) else None
+
+    def _remember_tts_mix(self, mix: dict, model_id: str | None = None) -> None:
+        prefs = self.store.read_prefs()
+        prefs["tts_mix"] = mix
+        if model_id:
+            mixes = prefs.get("tts_mixes") if isinstance(prefs.get("tts_mixes"), dict) else {}
+            mixes[model_id] = mix
+            prefs["tts_mixes"] = mixes
+        self.store.write_prefs(prefs)
+
     def _apply_tts_voice_for_start(self, runtime_manifest: dict, model_ids: list, voice: str | None) -> None:
-        if runtime_manifest.get("engine") != "mili-tts":
+        if runtime_manifest.get("engine") not in HOST_TTS_ENGINES:
             return
         model_id = model_ids[0] if model_ids else None
         chosen = voice or self._remembered_tts_voice(model_id)
         if not chosen:
             return
         self._remember_tts_voice(chosen, model_id)
-        self.host_api.tts_set_voice({"voice": chosen})
+        payload = {"voice": chosen}
+        mix = self._remembered_tts_mix(model_id)
+        if mix:
+            payload["mix"] = mix
+        self.host_api.tts_set_voice(payload)
 
     def tts_status(self, args: dict) -> dict:
         _check_fields(args, set(), set(), "tts_status")
@@ -1215,10 +1251,13 @@ class Manager:
         remembered = self._remembered_tts_voice()
         if remembered and not result.get("voice"):
             result["voice"] = remembered
+        mix = self._remembered_tts_mix()
+        if mix:
+            result["mix"] = mix
         return result
 
     def tts_set_voice(self, args: dict) -> dict:
-        _check_fields(args, {"voice"}, {"model_id"}, "tts_set_voice")
+        _check_fields(args, {"voice"}, {"model_id", "mix"}, "tts_set_voice")
         voice = args.get("voice")
         if not isinstance(voice, str):
             raise StoreError("INVALID_ARGUMENTS", "voice must be a string")
@@ -1228,11 +1267,21 @@ class Manager:
         model_id = args.get("model_id")
         if model_id is not None:
             model_id = validate_id(model_id, "model_id")
-        result = self.host_api.tts_set_voice({"voice": voice})
+        mix = args.get("mix")
+        if mix is not None and not isinstance(mix, dict):
+            raise StoreError("INVALID_ARGUMENTS", "mix must be an object")
+        payload = {"voice": voice}
+        if mix is not None:
+            payload["mix"] = mix
+        result = self.host_api.tts_set_voice(payload)
         if not isinstance(result, dict):
             raise StoreError("SERVICE_FAILED", "tts voice response is invalid")
         saved = result.get("voice") if isinstance(result.get("voice"), str) else voice
         self._remember_tts_voice(saved, model_id)
+        saved_mix = result.get("mix") if isinstance(result.get("mix"), dict) else mix
+        if isinstance(saved_mix, dict):
+            self._remember_tts_mix(saved_mix, model_id)
+            result["mix"] = saved_mix
         return result
 
     def model_delete(self, args: dict, *, skip_approval: bool = False) -> dict:
@@ -1343,7 +1392,7 @@ class Manager:
         engine = runtime_manifest.get("engine")
         if engine not in MODEL_MODES:
             raise StoreError("MODEL_INCOMPATIBLE", "runtime engine is not supported")
-        if engine in ("llama.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts") and len(model_ids) != 1:
+        if engine in ("llama.cpp", "stable-diffusion.cpp", "onnxruntime") + HOST_TTS_ENGINES and len(model_ids) != 1:
             raise StoreError("MODEL_INCOMPATIBLE", f"{engine} serves exactly one model per instance")
         model_scans = {item["dir"]: item for item in self.store.scan_models()}
         names = []
@@ -1388,6 +1437,14 @@ class Manager:
                 found = {voice for voice in ("suqing", "linxi", "luchuan") if any(voice in path for path in paths)}
                 if found != {"suqing", "linxi", "luchuan"}:
                     raise StoreError("MODEL_INCOMPATIBLE", "mili-tts needs suqing, linxi, and luchuan voice adapters")
+            if engine in (ZHIMA_TTS_ENGINE, LVDOU_TTS_ENGINE):
+                expected = ZHIMA_TTS_FAMILY if engine == ZHIMA_TTS_ENGINE else LVDOU_TTS_FAMILY
+                if (manifest.get("family") or "") != expected:
+                    raise StoreError("MODEL_INCOMPATIBLE", f"{engine} requires family {expected}")
+                roles = [f.get("role") for f in manifest.get("files") or []]
+                for role in ("main", "g2p", "wasm", "g2p_wasm"):
+                    if roles.count(role) != 1:
+                        raise StoreError("MODEL_INCOMPATIBLE", f"{engine} needs one {role} file")
             if engine == "stable-diffusion.cpp":
                 roles = {f.get("role") for f in manifest.get("files") or []}
                 if "checkpoint" not in roles and "diffusion_model" not in roles:

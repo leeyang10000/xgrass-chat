@@ -240,10 +240,14 @@ export interface SettingsView {
   previewMode?: string | null;
   /** Where http(s) links open: `app` (Browser tab, default) or `external` (system browser). */
   linkOpen?: string | null;
-  /** On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`. */
+  /** On-device TTS voice: mili-tts (`suqing`/`linxi`/`luchuan`), `zhima`, or 绿豆 knobs. */
   ttsVoice?: string | null;
   /** Speak assistant replies with on-device TTS when a turn finishes. */
   autoTts?: boolean;
+  /** Local Models TTS catalog id, or `off`. */
+  autoTtsModel?: string | null;
+  /** Local Models ASR catalog id, or `off`. */
+  autoAsrModel?: string | null;
   /** Send the composer draft when voice input stops. */
   autoAsrSend?: boolean;
   /** Lift local thinking length/time caps; absent means true. Repetition still stops. */
@@ -456,6 +460,8 @@ export interface AppearanceInput {
   linkOpen?: string;
   appSplitRatio?: number;
   autoTts?: boolean;
+  autoTtsModel?: string;
+  autoAsrModel?: string;
   autoAsrSend?: boolean;
 }
 

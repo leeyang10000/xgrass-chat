@@ -23,6 +23,7 @@ export const HARNESS_SOURCE_ROOTS = [
   join(ROOT, "crates", "xgrass-harness"),
   join(ROOT, "crates", "xgrass-app"),
   join(ROOT, "crates", "xgrass-onnx"),
+  join(ROOT, "crates", "xgrass-tts"),
   join(ROOT, "crates", "xgrass-sandbox"),
   join(ROOT, "crates", "xgrass-relay-protocol"),
 ];

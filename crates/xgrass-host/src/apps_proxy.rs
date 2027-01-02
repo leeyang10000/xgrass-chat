@@ -1586,6 +1586,7 @@ mod tests {
         assert!(!LAUNCH_JS.contains("form.method"));
         assert!(LAUNCH_JS.contains("window.location.replace(entry.href)"));
         assert!(LAUNCH_JS.contains("announceReady()"));
+        assert!(LAUNCH_JS.contains("Date.now() - readyStarted < 20000"));
         assert!(LAUNCH_JS.contains("window.clearTimeout(readyTimer)"));
         assert!(LAUNCH_HTML.contains(LAUNCH_JS));
         assert!(!LAUNCH_HTML.contains("src=\"__launch.js\""));

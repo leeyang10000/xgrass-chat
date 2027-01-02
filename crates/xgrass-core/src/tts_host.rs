@@ -1,5 +1,5 @@
-//! Host mili-tts engine: load Local Models GGUF voices, synthesize WAV, and
-//! expose HTTP + host MCP for the built-in TTS app.
+//! Host TTS engines: mili-tts GGUF plus 芝麻 / 绿豆 WASM, all running in the
+//! harness sidecar. Expose HTTP + host MCP for the Local Models app.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 use xgrass_app::{codes, AppError, AppKey, AppTtsHost, LibraryHostRequest};
 use xgrass_harness::llm::ToolSchema;
 use xgrass_harness::tool::{DynamicTools, Tool, ToolContext, ToolOutcome};
+use xgrass_tts::bean::{self, Kind as BeanKind};
 use xgrass_tts::{
-    normalize_voice, speech_from_pcm, Engine as TtsEngine, LoadPaths, PreparedUtterance, Speech,
-    VOICES,
+    normalize_voice, speech_from_pcm, voice_by_id, Engine as TtsEngine, LoadPaths,
+    Mix, PreparedUtterance, Speech, DEFAULT_VOICE, HF_REPO, VOICES,
 };
 
 use crate::db::Db;
@@ -39,9 +40,230 @@ struct StreamJob {
     created: Instant,
 }
 
+struct TtsSlot {
+    cache: PathBuf,
+    mili: TtsEngine,
+    zhima: Option<bean::Engine>,
+    lvdou: Option<bean::Engine>,
+    last_active: &'static str,
+}
+
+impl TtsSlot {
+    fn new(cache: PathBuf) -> Self {
+        Self {
+            mili: TtsEngine::new(cache.clone()),
+            cache,
+            zhima: None,
+            lvdou: None,
+            last_active: "mili-tts",
+        }
+    }
+
+    fn engine_id(&self) -> &'static str {
+        if self.engine_loaded(self.last_active) {
+            return self.last_active;
+        }
+        self.first_loaded().unwrap_or("mili-tts")
+    }
+
+    fn first_loaded(&self) -> Option<&'static str> {
+        ["mili-tts", "zhima-tts", "lvdou-tts"]
+            .into_iter()
+            .find(|id| self.engine_loaded(id))
+    }
+
+    fn engine_loaded(&self, id: &str) -> bool {
+        match id {
+            "mili-tts" => self.mili.status().loaded,
+            "zhima-tts" => self.zhima.as_ref().is_some_and(|engine| engine.status().loaded),
+            "lvdou-tts" => self.lvdou.as_ref().is_some_and(|engine| engine.status().loaded),
+            _ => false,
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.first_loaded().is_some()
+    }
+
+    fn model_id_for(&self, engine: &str) -> Option<String> {
+        match engine {
+            "mili-tts" => self.mili.status().model_id,
+            "zhima-tts" => self.zhima.as_ref().and_then(|item| item.status().model_id),
+            "lvdou-tts" => self.lvdou.as_ref().and_then(|item| item.status().model_id),
+            _ => None,
+        }
+    }
+
+    fn voices(&self) -> Vec<xgrass_tts::VoiceStatus> {
+        let mut out = Vec::new();
+        if self.engine_loaded("mili-tts") {
+            out.extend(self.mili.status().voices);
+        }
+        if let Some(engine) = &self.zhima {
+            if engine.status().loaded {
+                out.extend(engine.status().voices);
+            }
+        }
+        if let Some(engine) = &self.lvdou {
+            if engine.status().loaded {
+                out.extend(engine.status().voices);
+            }
+        }
+        if out.is_empty() {
+            out = self.mili.status().voices;
+        }
+        out
+    }
+
+    fn engine_entries(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for id in ["mili-tts", "zhima-tts", "lvdou-tts"] {
+            if !self.engine_loaded(id) {
+                continue;
+            }
+            let (voices, files) = match id {
+                "mili-tts" => {
+                    let status = self.mili.status();
+                    (json!(status.voices), json!(status.files))
+                }
+                "zhima-tts" => {
+                    let status = self.zhima.as_ref().unwrap().status();
+                    (json!(status.voices), json!(status.files))
+                }
+                _ => {
+                    let status = self.lvdou.as_ref().unwrap().status();
+                    (json!(status.voices), json!(status.files))
+                }
+            };
+            out.push(json!({
+                "engine": id,
+                "repo": repo_for(id),
+                "loaded": true,
+                "ready": true,
+                "modelId": self.model_id_for(id),
+                "voices": voices,
+                "files": files,
+            }));
+        }
+        out
+    }
+
+    fn load_mili(&mut self, paths: LoadPaths) -> Result<(), String> {
+        self.mili.load_from(paths)?;
+        self.last_active = "mili-tts";
+        Ok(())
+    }
+
+    fn load_bean(&mut self, paths: bean::LoadPaths) -> Result<(), String> {
+        let kind = paths.kind;
+        let mut engine = bean::Engine::new(kind);
+        engine.load_from(paths)?;
+        match kind {
+            BeanKind::Zhima => {
+                self.zhima = Some(engine);
+                self.last_active = "zhima-tts";
+            }
+            BeanKind::Lvdou => {
+                self.lvdou = Some(engine);
+                self.last_active = "lvdou-tts";
+            }
+        }
+        Ok(())
+    }
+
+    fn unload(&mut self, model_id: Option<&str>) -> bool {
+        match model_id {
+            None => {
+                let any = self.loaded();
+                self.mili.unload();
+                self.zhima = None;
+                self.lvdou = None;
+                self.last_active = "mili-tts";
+                any
+            }
+            Some(wanted) => {
+                let mut matched = false;
+                if self.mili.status().model_id.as_deref() == Some(wanted) {
+                    self.mili.unload();
+                    matched = true;
+                }
+                if self.zhima.as_ref().and_then(|item| item.status().model_id).as_deref() == Some(wanted)
+                {
+                    self.zhima = None;
+                    matched = true;
+                }
+                if self.lvdou.as_ref().and_then(|item| item.status().model_id).as_deref() == Some(wanted)
+                {
+                    self.lvdou = None;
+                    matched = true;
+                }
+                if !self.engine_loaded(self.last_active) {
+                    self.last_active = self.first_loaded().unwrap_or("mili-tts");
+                }
+                matched
+            }
+        }
+    }
+
+    fn resolve_target(&self, voice: Option<&str>, stored: Option<&str>) -> Result<(&'static str, String), String> {
+        let requested = persist_voice(voice.or(stored).unwrap_or(""));
+        let preferred = engine_for_voice(requested);
+        if self.engine_loaded(preferred) {
+            return Ok((preferred, normalize_for(preferred, Some(requested)).to_string()));
+        }
+        let fallback = self
+            .first_loaded()
+            .ok_or_else(|| "Start a TTS model in Local Models first".to_string())?;
+        Ok((fallback, normalize_for(fallback, Some(requested)).to_string()))
+    }
+
+    fn speak(
+        &mut self,
+        text: &str,
+        engine: &str,
+        voice: &str,
+        mix: Option<&Mix>,
+    ) -> Result<Speech, String> {
+        self.last_active = match engine {
+            "zhima-tts" => "zhima-tts",
+            "lvdou-tts" => "lvdou-tts",
+            _ => "mili-tts",
+        };
+        match engine {
+            "zhima-tts" => self
+                .zhima
+                .as_mut()
+                .ok_or_else(|| "Start zhima-tts in Local Models first".to_string())?
+                .speak_with(text, Some(voice), mix),
+            "lvdou-tts" => self
+                .lvdou
+                .as_mut()
+                .ok_or_else(|| "Start lvdou-tts in Local Models first".to_string())?
+                .speak_with(text, Some(voice), mix),
+            _ => self.mili.speak_with(text, Some(voice), mix),
+        }
+    }
+
+    fn prepare(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+    ) -> Result<PreparedUtterance, String> {
+        self.mili.prepare(text, voice)
+    }
+
+    fn synthesize_prepared(
+        &self,
+        utterance: &PreparedUtterance,
+        index: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.mili.synthesize_prepared(utterance, index)
+    }
+}
+
 /// Shared host TTS engine used by `/api/tts`, Local Models catalog start, and MCP.
 pub struct TtsHost {
-    engine: tokio::sync::Mutex<TtsEngine>,
+    engine: tokio::sync::Mutex<TtsSlot>,
     clips: Mutex<HashMap<String, Clip>>,
     streams: Mutex<HashMap<String, StreamJob>>,
     last_status: Mutex<Value>,
@@ -65,7 +287,7 @@ impl TtsHost {
         events: impl Into<crate::events::ChatEventBus>,
     ) -> Self {
         Self {
-            engine: tokio::sync::Mutex::new(TtsEngine::new(cache_dir)),
+            engine: tokio::sync::Mutex::new(TtsSlot::new(cache_dir)),
             clips: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             last_status: Mutex::new(json!({
@@ -83,21 +305,12 @@ impl TtsHost {
     }
 
     pub async fn status_value(&self) -> Value {
-        let voice = self.current_voice();
+        let mix = self.current_mix();
         match self.engine.try_lock() {
             Ok(engine) => {
-                let status = engine.status();
-                let value = json!({
-                    "engine": "mili-tts",
-                    "repo": xgrass_tts::HF_REPO,
-                    "voice": voice,
-                    "ready": status.ready,
-                    "loaded": status.loaded,
-                    "busy": false,
-                    "modelId": status.model_id,
-                    "voices": status.voices,
-                    "files": status.files,
-                });
+                let voice = self.current_voice();
+                let mut value = status_json(&engine, &voice, false);
+                attach_mix(&mut value, &mix);
                 if let Ok(mut last) = self.last_status.lock() {
                     *last = value.clone();
                 }
@@ -111,41 +324,66 @@ impl TtsHost {
                     .unwrap_or_else(|_| {
                         json!({
                             "engine": "mili-tts",
-                            "repo": xgrass_tts::HF_REPO,
+                            "repo": HF_REPO,
                             "ready": false,
                             "loaded": false,
                         })
                     });
+                let voice = self.current_voice();
                 if let Some(object) = value.as_object_mut() {
                     object.insert("voice".into(), json!(voice));
                     object.insert("busy".into(), json!(true));
                 }
+                attach_mix(&mut value, &mix);
                 value
             }
         }
     }
 
     pub fn current_voice(&self) -> String {
-        normalize_voice(
+        persist_voice(
             self.settings
                 .read()
                 .expect("settings lock")
                 .tts_voice
-                .as_deref(),
+                .as_deref()
+                .unwrap_or(""),
         )
         .to_string()
     }
 
+    pub fn current_mix(&self) -> Mix {
+        let settings = self.settings.read().expect("settings lock");
+        Mix::parse(settings.tts_mix.as_deref())
+            .unwrap_or_else(|| bean::mix_for_voice(&self.current_voice_locked(&settings)))
+    }
+
+    fn current_voice_locked(&self, settings: &Settings) -> String {
+        persist_voice(settings.tts_voice.as_deref().unwrap_or("")).to_string()
+    }
+
     pub fn set_voice(&self, voice: &str) -> Result<String, AppError> {
-        let voice = normalize_voice(Some(voice)).to_string();
+        self.set_voice_config(voice, None).map(|value| value.0)
+    }
+
+    pub fn set_voice_config(
+        &self,
+        voice: &str,
+        mix: Option<&Value>,
+    ) -> Result<(String, Mix), AppError> {
+        let voice = persist_voice(voice).to_string();
+        let mix = mix
+            .map(Mix::from_json)
+            .unwrap_or_else(|| self.current_mix());
         {
             let mut settings = self.settings.write().expect("settings lock");
             settings.tts_voice = Some(voice.clone());
+            settings.tts_mix = Some(mix.to_json().to_string());
             Settings::save(&self.db, &settings).map_err(|error| {
                 AppError::new(codes::SERVICE_FAILED, format!("save tts voice: {error}"))
             })?;
         }
-        Ok(voice)
+        Ok((voice, mix))
     }
 
     pub async fn ensure(&self) -> Result<Value, AppError> {
@@ -155,29 +393,23 @@ impl TtsHost {
         }
         Err(AppError::new(
             codes::SERVICE_FAILED,
-            "Start mili-tts in Local Models first",
+            "Start a TTS model in Local Models first",
         ))
     }
 
     pub async fn load(&self, data_dir: &Path, body: &Value) -> Result<Value, AppError> {
-        let paths = parse_load_paths(data_dir, body)?;
-        let model_id = paths.model_id.clone();
+        let request = parse_load_request(data_dir, body)?;
+        let model_id = request.model_id().to_string();
         {
             let mut engine = self.engine.lock().await;
-            tokio::task::block_in_place(|| engine.load_from(paths))
-                .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+            tokio::task::block_in_place(|| match request {
+                LoadRequest::Mili(paths) => engine.load_mili(paths),
+                LoadRequest::Bean(paths) => engine.load_bean(paths),
+            })
+            .map_err(|error| AppError::new(codes::SERVICE_FAILED, error))?;
+            let voice = self.current_voice();
             if let Ok(mut last) = self.last_status.lock() {
-                let status = engine.status();
-                *last = json!({
-                    "engine": "mili-tts",
-                    "repo": xgrass_tts::HF_REPO,
-                    "ready": status.ready,
-                    "loaded": status.loaded,
-                    "busy": false,
-                    "modelId": status.model_id,
-                    "voices": status.voices,
-                    "files": status.files,
-                });
+                *last = status_json(&engine, &voice, false);
             }
         }
         Ok(json!({
@@ -194,27 +426,10 @@ impl TtsHost {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let mut engine = self.engine.lock().await;
-        let current = engine.status().model_id;
-        let matches = match (model_id, current.as_deref()) {
-            (None, _) => true,
-            (Some(wanted), Some(loaded)) => wanted == loaded,
-            (Some(_), None) => false,
-        };
-        if matches {
-            engine.unload();
-        }
+        let matches = engine.unload(model_id);
+        let voice = self.current_voice();
         if let Ok(mut last) = self.last_status.lock() {
-            let status = engine.status();
-            *last = json!({
-                "engine": "mili-tts",
-                "repo": xgrass_tts::HF_REPO,
-                "ready": status.ready,
-                "loaded": status.loaded,
-                "busy": false,
-                "modelId": status.model_id,
-                "voices": status.voices,
-                "files": status.files,
-            });
+            *last = status_json(&engine, &voice, false);
         }
         Ok(json!({
             "modelId": model_id,
@@ -223,13 +438,16 @@ impl TtsHost {
     }
 
     pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<Speech, String> {
-        let fallback = self.current_voice();
-        let chosen = normalize_voice(voice.or(Some(fallback.as_str()))).to_string();
-        let engine = self.engine.lock().await;
-        if !engine.status().loaded {
-            return Err("Start mili-tts in Local Models first".into());
-        }
-        tokio::task::block_in_place(|| engine.speak(text, Some(&chosen)))
+        let mut engine = self.engine.lock().await;
+        let stored = self
+            .settings
+            .read()
+            .expect("settings lock")
+            .tts_voice
+            .clone();
+        let (engine_id, chosen) = engine.resolve_target(voice, stored.as_deref())?;
+        let mix = self.current_mix();
+        tokio::task::block_in_place(|| engine.speak(text, engine_id, &chosen, Some(&mix)))
     }
 
     pub fn store_clip(&self, speech: &Speech) -> String {
@@ -299,8 +517,9 @@ impl TtsHost {
                     .get("voice")
                     .and_then(Value::as_str)
                     .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "voice is required"))?;
-                let voice = self.set_voice(voice)?;
-                Ok(json!({ "voice": voice }))
+                let mix = request.body.get("mix");
+                let (voice, mix) = self.set_voice_config(voice, mix)?;
+                Ok(json!({ "voice": voice, "mix": mix.to_json() }))
             }
             ("POST", ["speak"]) => self.speak_json(request.body).await,
             ("POST", ["speak", "next"]) => self.speak_next_json(request.body).await,
@@ -340,14 +559,26 @@ impl TtsHost {
             .map(str::to_string);
         let play = body.get("play").and_then(Value::as_bool).unwrap_or(true);
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        if !self.engine.lock().await.status().loaded {
+        if !self.engine.lock().await.loaded() {
             return Err(AppError::new(
                 codes::SERVICE_FAILED,
-                "Start mili-tts in Local Models first",
+                "Start a TTS model in Local Models first",
             ));
         }
         if stream && !play {
-            return self.speak_stream(text, voice.as_deref()).await;
+            let stored = self
+                .settings
+                .read()
+                .expect("settings lock")
+                .tts_voice
+                .clone();
+            let engine = self.engine.lock().await;
+            if let Ok((engine_id, chosen)) = engine.resolve_target(voice.as_deref(), stored.as_deref()) {
+                if engine_id == "mili-tts" {
+                    drop(engine);
+                    return self.speak_stream(text, Some(&chosen)).await;
+                }
+            }
         }
         let speech = self
             .speak(text, voice.as_deref())
@@ -364,11 +595,11 @@ impl TtsHost {
     }
 
     async fn speak_stream(&self, text: &str, voice: Option<&str>) -> Result<Value, AppError> {
-        let fallback = self.current_voice();
-        let chosen = normalize_voice(voice.or(Some(fallback.as_str()))).to_string();
         let engine = self.engine.lock().await;
+        let chosen = persist_voice(voice.unwrap_or("")).to_string();
+        let mix = self.current_mix();
         let (utterance, first) = tokio::task::block_in_place(|| -> Result<_, String> {
-            let utterance = engine.prepare(text, Some(&chosen))?;
+            let utterance = engine.prepare(text, Some(&chosen))?.with_mix(mix);
             let pcm = engine.synthesize_prepared(&utterance, 0)?;
             let speech = speech_from_pcm(&pcm, utterance.sample_rate, utterance.voice.clone());
             Ok((utterance, speech))
@@ -486,39 +717,166 @@ impl StreamAge for StreamJob {
     }
 }
 
-fn parse_load_paths(data_dir: &Path, body: &Value) -> Result<LoadPaths, AppError> {
-    let model_id = body
-        .get("modelId")
-        .or_else(|| body.get("model_id"))
+enum LoadRequest {
+    Mili(LoadPaths),
+    Bean(bean::LoadPaths),
+}
+
+impl LoadRequest {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Mili(paths) => &paths.model_id,
+            Self::Bean(paths) => &paths.model_id,
+        }
+    }
+}
+
+fn parse_load_request(data_dir: &Path, body: &Value) -> Result<LoadRequest, AppError> {
+    let engine = body
+        .get("engine")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))?;
-    let files = body
-        .get("files")
-        .and_then(Value::as_object)
-        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "files is required"))?;
-    let required = |key: &str| -> Result<PathBuf, AppError> {
-        let raw = files
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                AppError::new(codes::INVALID_ARGUMENTS, format!("files.{key} is required"))
-            })?;
-        resolve_under(data_dir, raw)
-    };
+        .unwrap_or("mili-tts");
+    match engine {
+        "mili-tts" => parse_mili_paths(data_dir, body).map(LoadRequest::Mili),
+        "zhima-tts" | "lvdou-tts" => parse_bean_paths(data_dir, body, engine).map(LoadRequest::Bean),
+        other => Err(AppError::new(
+            codes::INVALID_ARGUMENTS,
+            format!("unsupported TTS engine {other}"),
+        )),
+    }
+}
+
+fn parse_mili_paths(data_dir: &Path, body: &Value) -> Result<LoadPaths, AppError> {
+    let model_id = required_model_id(body)?;
+    let files = required_files(body)?;
+    let required = |key: &str| required_file(data_dir, files, key);
     let mut voices = HashMap::new();
     for voice in VOICES {
         voices.insert(voice.id.to_string(), required(voice.id)?);
     }
     Ok(LoadPaths {
-        model_id: model_id.to_string(),
+        model_id,
         trunk: required("trunk")?,
         yomi: required("yomi")?,
         voices,
     })
+}
+
+fn parse_bean_paths(
+    data_dir: &Path,
+    body: &Value,
+    engine: &str,
+) -> Result<bean::LoadPaths, AppError> {
+    let kind = BeanKind::parse(engine).ok_or_else(|| {
+        AppError::new(
+            codes::INVALID_ARGUMENTS,
+            format!("unsupported TTS engine {engine}"),
+        )
+    })?;
+    let model_id = required_model_id(body)?;
+    let files = required_files(body)?;
+    Ok(bean::LoadPaths {
+        model_id,
+        kind,
+        tts_wasm: required_file(data_dir, files, "ttsWasm")?,
+        g2p_wasm: required_file(data_dir, files, "g2pWasm")?,
+        g2p: required_file(data_dir, files, "g2p")?,
+        voice: required_file(data_dir, files, "voice")?,
+    })
+}
+
+fn required_model_id(body: &Value) -> Result<String, AppError> {
+    body.get("modelId")
+        .or_else(|| body.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "modelId is required"))
+}
+
+fn required_files(body: &Value) -> Result<&serde_json::Map<String, Value>, AppError> {
+    body.get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| AppError::new(codes::INVALID_ARGUMENTS, "files is required"))
+}
+
+fn required_file(
+    data_dir: &Path,
+    files: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<PathBuf, AppError> {
+    let raw = files
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            AppError::new(codes::INVALID_ARGUMENTS, format!("files.{key} is required"))
+        })?;
+    resolve_under(data_dir, raw)
+}
+
+fn attach_mix(value: &mut Value, mix: &Mix) {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("mix".into(), mix.to_json());
+    }
+}
+
+fn status_json(engine: &TtsSlot, voice: &str, busy: bool) -> Value {
+    let engine_id = engine.engine_id();
+    let loaded = engine.loaded();
+    json!({
+        "engine": engine_id,
+        "repo": repo_for(engine_id),
+        "voice": voice,
+        "ready": loaded,
+        "loaded": loaded,
+        "busy": busy,
+        "modelId": engine.model_id_for(engine_id),
+        "voices": engine.voices(),
+        "engines": engine.engine_entries(),
+        "files": Value::Null,
+    })
+}
+
+fn repo_for(engine: &str) -> &'static str {
+    match engine {
+        "zhima-tts" => "di404/zhima-tts",
+        "lvdou-tts" => "di404/lvdou-tts",
+        _ => HF_REPO,
+    }
+}
+
+fn engine_for_voice(id: &str) -> &'static str {
+    if bean::ZHIMA_VOICES.iter().any(|voice| voice.id == id) {
+        "zhima-tts"
+    } else if bean::LVDOU_VOICES.iter().any(|voice| voice.id == id) {
+        "lvdou-tts"
+    } else {
+        "mili-tts"
+    }
+}
+
+fn normalize_for(engine: &str, voice: Option<&str>) -> &'static str {
+    match engine {
+        "zhima-tts" => bean::normalize_voice(BeanKind::Zhima, voice),
+        "lvdou-tts" => bean::normalize_voice(BeanKind::Lvdou, voice),
+        _ => normalize_voice(voice),
+    }
+}
+
+fn persist_voice(voice: &str) -> &'static str {
+    let id = voice.trim();
+    if voice_by_id(id).is_some() {
+        return voice_by_id(id).unwrap().id;
+    }
+    if let Some(found) = bean::find_voice(id) {
+        return found.id;
+    }
+    DEFAULT_VOICE
 }
 
 fn resolve_under(root: &Path, raw: &str) -> Result<PathBuf, AppError> {
@@ -616,7 +974,7 @@ impl Tool for TtsVoicesTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__voices", self.server),
-            "List on-device mili-tts voices and whether the catalog model is loaded in the host.",
+            "List on-device TTS voices (mili-tts, zhima-tts, lvdou-tts) and which catalog models are loaded in the harness.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -638,7 +996,7 @@ impl Tool for TtsEnsureTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__ensure", self.server),
-            "Return host mili-tts status. Does not download weights. Download kevinzhow/mili-tts in Local Models and start it with the built-in runtime first.",
+            "Return host TTS status. Does not download weights. Download a catalog TTS in Local Models and start the matching built-in runtime first. Multiple TTS engines can run at once.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -664,12 +1022,12 @@ impl Tool for TtsSpeakTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__speak", self.server),
-            "Speak text with the on-device mili-tts engine. Plays on the host and returns duration. Voices: suqing, linxi, luchuan.",
+            "Speak text with an on-device TTS engine running in the harness. Plays on the host and returns duration. Voices follow the started engine: mili-tts (suqing/linxi/luchuan), zhima, or lvdou knobs.",
             json!({
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Text to speak (Chinese and/or English)." },
-                    "voice": { "type": "string", "description": "suqing (default), linxi, or luchuan." }
+                    "voice": { "type": "string", "description": "Voice id from a started engine, e.g. suqing, zhima, lvdou." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -704,7 +1062,7 @@ impl Tool for TtsFocusTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema::new(
             format!("mcp__{}__focus", self.server),
-            "Show Local Models so the user can download and start mili-tts like other models. Display only.",
+            "Show Local Models so the user can download and start a TTS catalog model. Display only.",
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
@@ -787,8 +1145,18 @@ mod tests {
         let host = TtsHost::new(dir.path().join("tts"), settings, db, events);
         assert_eq!(host.set_voice("linxi").unwrap(), "linxi");
         assert_eq!(host.current_voice(), "linxi");
+        assert_eq!(host.set_voice("zhima").unwrap(), "zhima");
+        assert_eq!(host.set_voice("lvdou").unwrap(), "lvdou");
+        assert_eq!(host.set_voice("robot").unwrap(), "robot");
         assert_eq!(host.set_voice("nope").unwrap(), xgrass_tts::DEFAULT_VOICE);
         assert_eq!(host.current_voice(), xgrass_tts::DEFAULT_VOICE);
+        let mix = json!({ "pitch": 6.5, "place": "phone", "crowd": 3 });
+        let (voice, saved) = host.set_voice_config("child", Some(&mix)).unwrap();
+        assert_eq!(voice, "child");
+        assert!((saved.pitch - 6.5).abs() < f32::EPSILON);
+        assert_eq!(saved.place.as_str(), "phone");
+        assert_eq!(saved.crowd, 3);
+        assert_eq!(host.current_mix().place.as_str(), "phone");
     }
 
     #[tokio::test]

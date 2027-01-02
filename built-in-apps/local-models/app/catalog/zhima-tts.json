@@ -1,0 +1,26 @@
+{
+  "id": "zhima-tts",
+  "name": "芝麻 TTS",
+  "name_zh": "芝麻 TTS",
+  "description": "Tiny on-device Chinese speech (2 KB voice). Runs in the harness. Weights from BZNSYP, non-commercial.",
+  "description_zh": "端侧极小中文朗读（2 KB 语音模型），在 harness 中运行。权重基于标贝 BZNSYP，暂限非商业用途。",
+  "engine": "zhima-tts",
+  "mode": "tts",
+  "family": "zhima",
+  "source": "github",
+  "repo": "di404/zhima-tts",
+  "revision": "main",
+  "runtimes": [
+    { "id": "host-zhima-tts", "kind": "builtin", "engine": "zhima-tts" }
+  ],
+  "start": {
+    "runtime_id": "host-zhima-tts",
+    "endpoint": "/api/tts"
+  },
+  "files": [
+    { "path": "web/zhima_tts.wasm", "role": "wasm" },
+    { "path": "web/zhima_g2p.wasm", "role": "g2p_wasm" },
+    { "path": "models/zhima-g2p-10kb.zg2u", "role": "g2p" },
+    { "path": "models/zhima-voice-2kb.k2fn", "role": "main" }
+  ]
+}

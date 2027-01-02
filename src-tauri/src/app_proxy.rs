@@ -149,21 +149,21 @@ impl ProxyInstance {
             .lock()
             .ok()
             .and_then(|state| state.session_id.clone());
-        let _ = app.emit_to(
-            "main",
-            PROXY_STATUS_EVENT,
-            AppProxyStatusEvent {
-                handle: self.handle.clone(),
-                node_id: self.node_id.clone(),
-                generation: self.generation,
-                instance_id: self.instance_id.clone(),
-                launch_seq: self.launch_seq,
-                phase: phase.to_string(),
-                session_id,
-                error_code: error_code.map(str::to_string),
-                http_status,
-            },
-        );
+        let payload = AppProxyStatusEvent {
+            handle: self.handle.clone(),
+            node_id: self.node_id.clone(),
+            generation: self.generation,
+            instance_id: self.instance_id.clone(),
+            launch_seq: self.launch_seq,
+            phase: phase.to_string(),
+            session_id,
+            error_code: error_code.map(str::to_string),
+            http_status,
+        };
+        // Broadcast as well as targeting the main webview: `emit_to("main")`
+        // can drop the handshake timeout if the label is briefly unmatched.
+        let _ = app.emit_to("main", PROXY_STATUS_EVENT, payload.clone());
+        let _ = app.emit(PROXY_STATUS_EVENT, payload);
     }
 
     fn fail(&self, app: &AppHandle, code: &str, http_status: Option<u16>) {

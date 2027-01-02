@@ -35,6 +35,17 @@ class FakeHostApi:
         self.loaded_onnx = {}
         self.loaded_tts = {}
         self.tts_voice = "suqing"
+        self.tts_mix = {
+            "pitch": 0,
+            "range": 1,
+            "tract": 1,
+            "speed": 1,
+            "cord": 1,
+            "air": 1,
+            "shake": 0,
+            "crowd": 1,
+            "place": "none",
+        }
         self.onnx_error = None
         self.onnx_load_hold = False
         self.onnx_load_entered = threading.Event()
@@ -74,6 +85,7 @@ class FakeHostApi:
                     return {
                         "engine": "mili-tts",
                         "voice": self.tts_voice,
+                        "mix": dict(self.tts_mix),
                         "ready": bool(self.loaded_tts),
                         "loaded": bool(self.loaded_tts),
                         "voices": [
@@ -84,7 +96,10 @@ class FakeHostApi:
                     }
                 voice = ((body or {}).get("voice") or "suqing").strip()
                 self.tts_voice = voice or "suqing"
-                return {"voice": self.tts_voice}
+                mix = (body or {}).get("mix")
+                if isinstance(mix, dict):
+                    self.tts_mix.update(mix)
+                return {"voice": self.tts_voice, "mix": dict(self.tts_mix)}
             raise HostApiError("UNSUPPORTED", f"unknown capability {capability}")
 
     def onnx_load(self, payload):

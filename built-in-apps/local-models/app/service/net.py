@@ -283,9 +283,11 @@ def github_allowed_hosts():
     return (
         "github.com",
         "api.github.com",
+        "raw.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com",
+        lambda host: host.endswith("githubusercontent.com"),
     )
 
 

@@ -20,6 +20,11 @@ pub const BUILTIN_PROVIDER_ID: &str = "deepseek";
 /// The desktop screenshot hotkey used when none has been recorded yet.
 pub const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Control+Alt+Shift+A";
 
+/// Local Models catalog ids offered for auto-speak.
+pub const AUTO_TTS_MODELS: &[&str] = &["mili-tts", "zhima-tts", "lvdou-tts"];
+/// Local Models catalog ids offered for voice input.
+pub const AUTO_ASR_MODELS: &[&str] = &["sensevoice-small"];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProviderModel {
@@ -315,11 +320,19 @@ pub struct Settings {
     pub link_open: Option<String>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
-    /// On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`.
+    /// On-device TTS voice (mili-tts, zhima-tts, or lvdou-tts).
     pub tts_voice: Option<String>,
+    /// JSON knobs + place FX applied after any catalog TTS synthesizes.
+    pub tts_mix: Option<String>,
     /// Speak assistant replies with on-device TTS when a turn finishes.
-    /// Absent means false.
+    /// Absent means false. Derived from `auto_tts_model` when that is set.
     pub auto_tts: Option<bool>,
+    /// Local Models catalog id used for auto-speak (`mili-tts`, `zhima-tts`,
+    /// `lvdou-tts`). `off` (or absent with `auto_tts` false) disables it.
+    pub auto_tts_model: Option<String>,
+    /// Local Models catalog id used when starting voice input
+    /// (`sensevoice-small`). `off` or absent means do not auto-start ASR.
+    pub auto_asr_model: Option<String>,
     /// Send the composer draft when voice input stops. Absent means false.
     pub auto_asr_send: Option<bool>,
 }
@@ -438,12 +451,36 @@ impl Settings {
             }
         }
         if let Some(value) = nonempty(&patch.tts_voice) {
-            if matches!(value.as_str(), "suqing" | "linxi" | "luchuan") {
+            if matches!(
+                value.as_str(),
+                "suqing"
+                    | "linxi"
+                    | "luchuan"
+                    | "zhima"
+                    | "lvdou"
+                    | "robot"
+                    | "child"
+                    | "uncle"
+                    | "elf"
+                    | "drama"
+                    | "cold"
+                    | "crowd"
+            ) {
                 self.tts_voice = Some(value);
             }
         }
-        if let Some(value) = patch.auto_tts {
+        if let Some(value) = nonempty(&patch.tts_mix) {
+            self.tts_mix = Some(value);
+        }
+        if let Some(value) = nonempty(&patch.auto_tts_model) {
+            self.auto_tts_model = persist_voice_catalog(&value, AUTO_TTS_MODELS);
+            self.auto_tts = Some(self.auto_tts_model().is_some());
+        } else if let Some(value) = patch.auto_tts {
             self.auto_tts = Some(value);
+            self.auto_tts_model = Some(if value { "mili-tts" } else { "off" }.into());
+        }
+        if let Some(value) = nonempty(&patch.auto_asr_model) {
+            self.auto_asr_model = persist_voice_catalog(&value, AUTO_ASR_MODELS);
         }
         if let Some(value) = patch.auto_asr_send {
             self.auto_asr_send = Some(value);
@@ -754,18 +791,50 @@ impl Settings {
         }
     }
 
-    /// On-device mili-tts voice, defaulting to suqing.
+    /// On-device TTS voice, defaulting to suqing.
     pub fn tts_voice_name(&self) -> &'static str {
         match self.tts_voice.as_deref() {
             Some("linxi") => "linxi",
             Some("luchuan") => "luchuan",
+            Some("zhima") => "zhima",
+            Some("lvdou") => "lvdou",
+            Some("robot") => "robot",
+            Some("child") => "child",
+            Some("uncle") => "uncle",
+            Some("elf") => "elf",
+            Some("drama") => "drama",
+            Some("cold") => "cold",
+            Some("crowd") => "crowd",
             _ => "suqing",
         }
     }
 
     /// Speak assistant replies automatically; absent means off.
     pub fn auto_tts(&self) -> bool {
-        self.auto_tts.unwrap_or(false)
+        self.auto_tts_model().is_some()
+    }
+
+    /// Catalog model used for auto-speak, or `None` when that is off.
+    pub fn auto_tts_model(&self) -> Option<&'static str> {
+        resolve_voice_catalog(
+            self.auto_tts_model.as_deref(),
+            AUTO_TTS_MODELS,
+            self.auto_tts == Some(true),
+            "mili-tts",
+        )
+    }
+
+    pub fn auto_tts_model_name(&self) -> &'static str {
+        self.auto_tts_model().unwrap_or("off")
+    }
+
+    /// Catalog model auto-started for the microphone, or `None` when off.
+    pub fn auto_asr_model(&self) -> Option<&'static str> {
+        resolve_voice_catalog(self.auto_asr_model.as_deref(), AUTO_ASR_MODELS, false, "")
+    }
+
+    pub fn auto_asr_model_name(&self) -> &'static str {
+        self.auto_asr_model().unwrap_or("off")
     }
 
     /// Send the transcript when voice input stops; absent means off.
@@ -1257,6 +1326,32 @@ fn nonempty(value: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn persist_voice_catalog(value: &str, allowed: &'static [&'static str]) -> Option<String> {
+    let id = value.trim();
+    if id.is_empty() || matches!(id, "off" | "none" | "false") {
+        return Some("off".into());
+    }
+    if allowed.contains(&id) {
+        Some(id.to_string())
+    } else {
+        Some("off".into())
+    }
+}
+
+fn resolve_voice_catalog(
+    stored: Option<&str>,
+    allowed: &'static [&'static str],
+    legacy_on: bool,
+    legacy_id: &'static str,
+) -> Option<&'static str> {
+    match stored.map(str::trim).filter(|value| !value.is_empty()) {
+        Some("off" | "none" | "false") => None,
+        Some(id) => allowed.iter().copied().find(|item| *item == id),
+        None if legacy_on => allowed.iter().copied().find(|item| *item == legacy_id),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1276,6 +1371,25 @@ mod tests {
         assert_eq!(effective_theme(Some("system")), "system");
         assert_eq!(effective_theme(Some("light")), "light");
         assert_eq!(effective_theme(Some("dark")), "dark");
+    }
+
+    #[test]
+    fn auto_tts_model_migrates_legacy_bool_and_accepts_catalog_ids() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.auto_tts_model(), None);
+        assert!(!settings.auto_tts());
+        settings.auto_tts = Some(true);
+        assert_eq!(settings.auto_tts_model(), Some("mili-tts"));
+        assert!(settings.auto_tts());
+        settings.auto_tts_model = Some("zhima-tts".into());
+        assert_eq!(settings.auto_tts_model(), Some("zhima-tts"));
+        settings.auto_tts_model = Some("off".into());
+        assert_eq!(settings.auto_tts_model(), None);
+        assert!(!settings.auto_tts());
+        settings.auto_asr_model = Some("sensevoice-small".into());
+        assert_eq!(settings.auto_asr_model(), Some("sensevoice-small"));
+        settings.auto_asr_model = Some("off".into());
+        assert_eq!(settings.auto_asr_model(), None);
     }
 
     fn base_config(dir: &Path) -> Config {

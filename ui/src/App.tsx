@@ -94,6 +94,7 @@ import { Composer } from "./components/Composer";
 import { CuaFloatLayer } from "./components/CuaFloatLayer";
 import { QuoteSelection } from "./components/QuoteSelection";
 import { persistHostAppearance } from "./lib/hostAppearance";
+import { setVoiceCatalogPrefs } from "./lib/voiceCatalog";
 import { detectChatFontSize } from "./lib/chatFont";
 import { detectPalette } from "./lib/palettes";
 import { detectTheme } from "./lib/theme";
@@ -668,6 +669,10 @@ export default function App() {
     setPreviewMode(normalizePreviewMode(settings.previewMode));
     setAutoTts(settings.autoTts === true);
     setAutoAsrSend(settings.autoAsrSend === true);
+    setVoiceCatalogPrefs({
+      tts: settings.autoTtsModel ?? (settings.autoTts ? "mili-tts" : "off"),
+      asr: settings.autoAsrModel,
+    });
   }, []);
 
   // A 401 on a remembered LAN node behaves like a wrong Wi-Fi password:

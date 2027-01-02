@@ -27,7 +27,14 @@ from pathlib import Path
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 BUILTIN_ONNX_RUNTIME_ID = "host-onnxruntime"
 BUILTIN_MILI_TTS_RUNTIME_ID = "host-mili-tts"
-BUILTIN_RUNTIME_IDS = (BUILTIN_ONNX_RUNTIME_ID, BUILTIN_MILI_TTS_RUNTIME_ID)
+BUILTIN_ZHIMA_TTS_RUNTIME_ID = "host-zhima-tts"
+BUILTIN_LVDOU_TTS_RUNTIME_ID = "host-lvdou-tts"
+BUILTIN_RUNTIME_IDS = (
+    BUILTIN_ONNX_RUNTIME_ID,
+    BUILTIN_MILI_TTS_RUNTIME_ID,
+    BUILTIN_ZHIMA_TTS_RUNTIME_ID,
+    BUILTIN_LVDOU_TTS_RUNTIME_ID,
+)
 
 
 def host_onnx_backend() -> str:
@@ -65,11 +72,23 @@ def builtin_mili_tts_runtime_manifest() -> dict:
     return _builtin_runtime_manifest(BUILTIN_MILI_TTS_RUNTIME_ID, "mili-tts", "builtin-mili-tts")
 
 
+def builtin_zhima_tts_runtime_manifest() -> dict:
+    return _builtin_runtime_manifest(BUILTIN_ZHIMA_TTS_RUNTIME_ID, "zhima-tts", "builtin-zhima-tts")
+
+
+def builtin_lvdou_tts_runtime_manifest() -> dict:
+    return _builtin_runtime_manifest(BUILTIN_LVDOU_TTS_RUNTIME_ID, "lvdou-tts", "builtin-lvdou-tts")
+
+
 def builtin_runtime_manifest(runtime_id: str) -> dict | None:
     if runtime_id == BUILTIN_ONNX_RUNTIME_ID:
         return builtin_onnx_runtime_manifest()
     if runtime_id == BUILTIN_MILI_TTS_RUNTIME_ID:
         return builtin_mili_tts_runtime_manifest()
+    if runtime_id == BUILTIN_ZHIMA_TTS_RUNTIME_ID:
+        return builtin_zhima_tts_runtime_manifest()
+    if runtime_id == BUILTIN_LVDOU_TTS_RUNTIME_ID:
+        return builtin_lvdou_tts_runtime_manifest()
     return None
 SAFE_SEGMENT_RE = re.compile(r"^[^<>:\"/\\|?*\x00-\x1f]+$")
 RESERVED_NAMES = {
@@ -498,17 +517,12 @@ class AppStore:
     def scan_runtimes(self) -> list[dict]:
         results = [
             {
-                "dir": BUILTIN_ONNX_RUNTIME_ID,
+                "dir": runtime_id,
                 "status": "ready",
                 "problem": "",
-                "manifest": builtin_onnx_runtime_manifest(),
-            },
-            {
-                "dir": BUILTIN_MILI_TTS_RUNTIME_ID,
-                "status": "ready",
-                "problem": "",
-                "manifest": builtin_mili_tts_runtime_manifest(),
-            },
+                "manifest": builtin_runtime_manifest(runtime_id),
+            }
+            for runtime_id in BUILTIN_RUNTIME_IDS
         ]
         if not self.runtime_dir.is_dir():
             return results

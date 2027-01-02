@@ -7,10 +7,10 @@ import json
 from manager import ApiError
 from store import StoreError
 
-ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts"]
+ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts", "zhima-tts", "lvdou-tts"]
 INSTALLABLE_ENGINE_ENUM = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp"]
 MODEL_MODE_ENUM = ["chat", "vision", "embedding", "rerank", "tts", "asr", "image"]
-SOURCE_ENUM = ["huggingface", "modelscope"]
+SOURCE_ENUM = ["huggingface", "modelscope", "github"]
 BACKEND_ENUM = ["cuda", "vulkan"]
 
 REQUEST_ID_SCHEMA = {
@@ -29,7 +29,7 @@ FILE_ITEM_SCHEMA = {
         "path": {"type": "string", "description": "Repository-relative file path"},
         "role": {
             "type": "string",
-            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other/vad (onnxruntime SenseVoice + Silero VAD), main/yomi/voice (mili-tts)",
+            "description": "main/mmproj/tokenizer/config/other (llama.cpp), main/vocoder/... (audio.cpp), checkpoint/diffusion_model/vae/llm/clip/text_encoder/other (stable-diffusion.cpp), main/tokenizer/config/other/vad (onnxruntime SenseVoice + Silero VAD), main/yomi/voice (mili-tts), main/g2p/wasm/g2p_wasm (zhima-tts, lvdou-tts)",
         },
         "size": {"type": "integer", "minimum": 0},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
@@ -76,7 +76,7 @@ TOOLS = [
     ),
     _tool(
         "model_files",
-        "List public files in a Hugging Face or ModelScope repository with size, SHA-256 / local_only verification and pagination cursor.",
+        "List public files in a Hugging Face, ModelScope, or GitHub repository with size, SHA-256 / local_only verification and pagination cursor.",
         {
             "source": {"type": "string", "enum": SOURCE_ENUM},
             "repo": {"type": "string"},
@@ -133,9 +133,9 @@ TOOLS = [
     ),
     _tool(
         "model_download",
-        "Request approval to download and verify a model from Hugging Face or ModelScope. Pass catalog_id from model_catalog for a preset, or name/engine/mode/files for a custom model. Returns operation_id and pending_approval; poll operation_status for download_id, then download_status.",
+        "Request approval to download and verify a model from Hugging Face, ModelScope, or GitHub. Pass catalog_id from model_catalog for a preset, or name/engine/mode/files for a custom model. Returns operation_id and pending_approval; poll operation_status for download_id, then download_status.",
         {
-            "catalog_id": {"type": "string", "description": "Bundled preset id from model_catalog (sensevoice-small, mili-tts). When set, name/engine/mode/files are not required."},
+            "catalog_id": {"type": "string", "description": "Bundled preset id from model_catalog (sensevoice-small, mili-tts, zhima-tts, lvdou-tts). When set, name/engine/mode/files are not required."},
             "name": {"type": "string", "minLength": 1, "maxLength": 80},
             "engine": {"type": "string", "enum": ENGINE_ENUM},
             "mode": {"type": "string", "enum": MODEL_MODE_ENUM},

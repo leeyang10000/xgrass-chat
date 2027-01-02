@@ -323,6 +323,12 @@ export type AppProxyPhase =
   | "loaded"
   | "failed";
 
+/** UI fallback if native handshake/entry timeout events are dropped. */
+export const APP_PROXY_STALL_MS = {
+  establishing: 8_000,
+  loading: 12_000,
+} as const;
+
 /** Per-instance native loopback proxy binding for remote desktop connections. */
 export interface AppProxyBinding {
   handle: string;
@@ -920,15 +926,27 @@ export function launchIframeKey(
 }
 
 /**
- * Per-instance delivery gate: a frame element receives at most the first
- * successfully posted ticket. A newly mounted iframe (for example after
- * refresh) is a different element and may receive the current ticket.
+ * Per-instance delivery gate. A newly mounted iframe may always receive a
+ * ticket. The same frame may be retried (`repeat`) while handshake is still
+ * pending, because postMessage can be dropped before the launch page listens.
  */
 export function shouldDeliverLaunchTicket(
   sentFrame: unknown,
   frame: unknown,
+  options?: { repeat?: boolean },
 ): boolean {
+  if (!frame) return false;
+  if (options?.repeat) return true;
   return sentFrame !== frame;
+}
+
+function launchFrameIdentity(src: string): string | null {
+  try {
+    const parsed = new URL(src);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return null;
+  }
 }
 
 /** Pick the nearest surviving tab (by instanceId) after the selected one disappears. */
@@ -1552,16 +1570,16 @@ export function freezeLaunchFrameSrc(
     return null;
   }
   const existing = frozen.get(slot);
-  if (
-    existing &&
-    existing !== src &&
-    isNativeProxyLaunchSrc(src) &&
-    !isNativeProxyLaunchSrc(existing)
-  ) {
-    frozen.set(slot, src);
-    return src;
+  if (existing) {
+    const existingId = launchFrameIdentity(existing);
+    const nextId = launchFrameIdentity(src);
+    if (existingId && existingId === nextId) return existing;
+    if (isNativeProxyLaunchSrc(src)) {
+      frozen.set(slot, src);
+      return src;
+    }
+    return existing;
   }
-  if (existing) return existing;
   frozen.set(slot, src);
   return src;
 }

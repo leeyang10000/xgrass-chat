@@ -74,6 +74,7 @@ import {
 } from "../lib/asr";
 import { transport } from "../transport";
 import { stopTts } from "../lib/ttsPlayer";
+import { VOICE_OFF, preferredAsrCatalogId } from "../lib/voiceCatalog";
 import { withVoiceEnsure } from "../lib/voiceEnsure";
 import type { Translator } from "../locale/translate";
 
@@ -695,19 +696,32 @@ export function Composer({
     dictationTail.current = "";
     armedAt.current = Date.now();
     try {
-      const ensured = await withVoiceEnsure(
-        () => transport.asrEnsure(),
-        {
-          preparing: t("composer.dictationPreparing"),
-          ready: t("composer.dictationReady"),
-        },
-        () => transport.asrStatus(),
-      );
-      if (gen !== captureGen.current) {
-        void transport.dictationCancel();
-        return;
+      const catalogId = preferredAsrCatalogId();
+      if (catalogId === VOICE_OFF) {
+        const status = await transport.asrStatus();
+        if (gen !== captureGen.current) {
+          void transport.dictationCancel();
+          return;
+        }
+        if (status.loaded !== true && status.ready !== true) {
+          toast.error(t("composer.dictationNeedModel"));
+          return;
+        }
+      } else {
+        const ensured = await withVoiceEnsure(
+          () => transport.asrEnsure({ catalogId }),
+          {
+            preparing: t("composer.dictationPreparing"),
+            ready: t("composer.dictationReady"),
+          },
+          () => transport.asrStatus(),
+        );
+        if (gen !== captureGen.current) {
+          void transport.dictationCancel();
+          return;
+        }
+        if (ensured.prepared) return;
       }
-      if (ensured.prepared) return;
       ensuring.current = false;
       capturing.current = true;
       setListening(true);

@@ -13,9 +13,9 @@ from store import StoreError
 class CatalogTests(unittest.TestCase):
     def test_bundled_catalog_lists_presets_with_files_runtime_and_start(self):
         files = sorted(path.stem for path in CATALOG_DIR.glob("*.json"))
-        self.assertEqual(files, ["mili-tts", "sensevoice-small"])
+        self.assertEqual(files, ["lvdou-tts", "mili-tts", "sensevoice-small", "zhima-tts"])
         models = load_catalog()
-        self.assertEqual([item["id"] for item in models], ["mili-tts", "sensevoice-small"])
+        self.assertEqual([item["id"] for item in models], ["lvdou-tts", "mili-tts", "sensevoice-small", "zhima-tts"])
         for entry in models:
             self.assertEqual((CATALOG_DIR / f"{entry['id']}.json").is_file(), True)
 
@@ -53,6 +53,23 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(
             mili["files"][0]["url"],
             download_url("huggingface", "kevinzhow/mili-tts", "main", mili["files"][0]["path"]),
+        )
+
+        zhima = get_catalog_entry("zhima-tts")
+        self.assertEqual(zhima["engine"], "zhima-tts")
+        self.assertEqual(zhima["source"], "github")
+        self.assertEqual([item["id"] for item in zhima["runtimes"]], ["host-zhima-tts"])
+        self.assertEqual(zhima["start"]["runtime_id"], "host-zhima-tts")
+        self.assertTrue(zhima["files"][0]["url"].startswith("https://raw.githubusercontent.com/di404/zhima-tts/"))
+
+        lvdou = get_catalog_entry("lvdou-tts")
+        self.assertEqual(lvdou["engine"], "lvdou-tts")
+        self.assertEqual([item["id"] for item in lvdou["runtimes"]], ["host-lvdou-tts"])
+        g2p = next(item for item in lvdou["files"] if item["role"] == "g2p")
+        self.assertEqual(g2p["repo"], "di404/zhima-tts")
+        self.assertEqual(
+            g2p["url"],
+            download_url("github", "di404/zhima-tts", "main", "models/zhima-g2p-10kb.zg2u"),
         )
 
         spec = catalog_download_spec("sensevoice-small")

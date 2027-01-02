@@ -588,6 +588,68 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(stopped["status"], "stopped")
         self.assertNotIn("mili-small", host.loaded_tts)
 
+    def test_host_tts_engines_can_run_together(self):
+        host = helpers.FakeHostApi()
+        make_model(
+            self.store,
+            "mili-small",
+            engine="mili-tts",
+            mode="tts",
+            family="mili",
+            files=[
+                {"role": "main", "path": "mili-tts-zh-en-v0.3.0-trunk-pn1p0-q8_0.gguf"},
+                {"role": "yomi", "path": "mili-yomi-zh-q8_0.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-suqing-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-linxi-pn1p0-q8_0.film.gguf"},
+                {"role": "voice", "path": "mili-tts-zh-en-v0.3.0-luchuan-pn1p0-q8_0.film.gguf"},
+            ],
+        )
+        make_model(
+            self.store,
+            "zhima-small",
+            engine="zhima-tts",
+            mode="tts",
+            family="zhima",
+            files=[
+                {"role": "wasm", "path": "zhima_tts.wasm"},
+                {"role": "g2p_wasm", "path": "zhima_g2p.wasm"},
+                {"role": "g2p", "path": "zhima-g2p-10kb.zg2u"},
+                {"role": "main", "path": "zhima-voice-2kb.k2fn"},
+            ],
+        )
+        make_model(
+            self.store,
+            "lvdou-small",
+            engine="lvdou-tts",
+            mode="tts",
+            family="lvdou",
+            files=[
+                {"role": "wasm", "path": "lvdou.wasm"},
+                {"role": "g2p_wasm", "path": "g2p.wasm"},
+                {"role": "g2p", "path": "zhima-g2p-10kb.zg2u"},
+                {"role": "main", "path": "lvdou-89kb.lvd"},
+            ],
+        )
+        helpers.FakeProcess.instances = []
+        sup = EngineSupervisor(self.store, helpers.FakeProcess, host_api=host, start_timeout=2.0)
+        mili = sup.start_instance("host-mili-tts", ["mili-small"])
+        zhima = sup.start_instance("host-zhima-tts", ["zhima-small"])
+        lvdou = sup.start_instance("host-lvdou-tts", ["lvdou-small"])
+        self.assertEqual(mili["status"], "ready")
+        self.assertEqual(zhima["status"], "ready")
+        self.assertEqual(lvdou["status"], "ready")
+        self.assertEqual(host.loaded_tts["mili-small"]["engine"], "mili-tts")
+        self.assertEqual(host.loaded_tts["zhima-small"]["engine"], "zhima-tts")
+        self.assertEqual(host.loaded_tts["lvdou-small"]["engine"], "lvdou-tts")
+        self.assertTrue(host.loaded_tts["zhima-small"]["files"]["ttsWasm"].endswith("zhima_tts.wasm"))
+        self.assertTrue(host.loaded_tts["lvdou-small"]["files"]["voice"].endswith("lvdou-89kb.lvd"))
+        self.assertEqual(helpers.FakeProcess.instances, [])
+        stopped = sup.stop_instance(zhima["id"])
+        self.assertEqual(stopped["status"], "stopped")
+        self.assertNotIn("zhima-small", host.loaded_tts)
+        self.assertIn("mili-small", host.loaded_tts)
+        self.assertIn("lvdou-small", host.loaded_tts)
+
 
 if __name__ == "__main__":
     unittest.main()

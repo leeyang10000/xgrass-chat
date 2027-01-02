@@ -11,7 +11,7 @@
   var ACTIVE = { starting: true, ready: true, stopping: true };
   var ACTIVE_DOWNLOAD = { queued: true, downloading: true, verifying: true, installing: true };
 
-  var DOWNLOAD_ENGINES = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts"];
+  var DOWNLOAD_ENGINES = ["llama.cpp", "audio.cpp", "stable-diffusion.cpp", "onnxruntime", "mili-tts", "zhima-tts", "lvdou-tts"];
   var SENSEVOICE_RECIPE = {
     source: "modelscope",
     repo: "iic/SenseVoiceSmall-onnx",
@@ -49,7 +49,7 @@
   function categoryOf(model) {
     var engine = model && model.engine;
     var mode = model && (model.task || model.mode);
-    if (engine === "mili-tts") {
+    if (engine === "mili-tts" || engine === "zhima-tts" || engine === "lvdou-tts") {
       return { group: "audio", sub: "tts" };
     }
     if (engine === "onnxruntime") {

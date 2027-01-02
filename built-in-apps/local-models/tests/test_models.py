@@ -551,6 +551,54 @@ class ModelPlanTests(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.code, "INVALID_ARGUMENTS")
 
+    def test_github_listing_and_zhima_spec(self):
+        self.assertEqual(
+            download_url("github", "di404/zhima-tts", "main", "models/zhima-voice-2kb.k2fn"),
+            "https://raw.githubusercontent.com/di404/zhima-tts/main/models/zhima-voice-2kb.k2fn",
+        )
+
+        def handler(url):
+            if "/commits/main" in url:
+                return 200, {"content-type": "application/json"}, json.dumps({"sha": "a" * 40}).encode()
+            if "/git/trees/" in url:
+                return (
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "sha": "a" * 40,
+                            "tree": [
+                                {"path": "models/zhima-voice-2kb.k2fn", "type": "blob", "size": 2044},
+                                {"path": "web/zhima_tts.wasm", "type": "blob", "size": 80},
+                                {"path": "README.md", "type": "blob", "size": 10},
+                                {"path": "src", "type": "tree"},
+                            ],
+                        }
+                    ).encode(),
+                )
+            raise AssertionError(url)
+
+        http, _api = make_source_http(handler)
+        page = list_model_files(http, "github", "di404/zhima-tts", "main", "models", None, 50)
+        self.assertEqual([item["path"] for item in page["files"]], ["models/zhima-voice-2kb.k2fn"])
+        self.assertEqual(page["files"][0]["verification"], "local_only")
+        spec = validate_model_spec(
+            {
+                "name": "芝麻 TTS",
+                "engine": "zhima-tts",
+                "mode": "tts",
+                "family": "zhima",
+                "files": [
+                    {"source": "github", "repo": "di404/zhima-tts", "path": "web/zhima_tts.wasm", "role": "wasm"},
+                    {"source": "github", "repo": "di404/zhima-tts", "path": "web/zhima_g2p.wasm", "role": "g2p_wasm"},
+                    {"source": "github", "repo": "di404/zhima-tts", "path": "models/zhima-g2p-10kb.zg2u", "role": "g2p"},
+                    {"source": "github", "repo": "di404/zhima-tts", "path": "models/zhima-voice-2kb.k2fn", "role": "main"},
+                ],
+            }
+        )
+        self.assertEqual(spec["family"], "zhima")
+        self.assertEqual([item["role"] for item in spec["files"]], ["wasm", "g2p_wasm", "g2p", "main"])
+
 
 if __name__ == "__main__":
     unittest.main()

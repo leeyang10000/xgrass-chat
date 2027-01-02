@@ -225,13 +225,46 @@
       "manage.voiceSaved": "Voice set to {voice}.",
       "manage.noVoiceAsr": "This is a speech-recognition model. It has no speaking voice to switch.",
       "manage.noVoiceFixed": "This model has no switchable voice. Voice, if any, is fixed when the model starts.",
-      "manage.loaded": "mili-tts is running. Changing the voice applies to the next Speak.",
-      "manage.notLoaded": "Start uses the voice selected here. Later card Start uses the same voice.",
+      "manage.loaded": "This TTS engine is running. Changing the voice or knobs applies to the next Speak.",
+      "manage.notLoaded": "Start uses the voice and knobs selected here. Later card Start uses the same settings.",
       "manage.gender.female": "Female",
       "manage.gender.male": "Male",
+      "manage.gender.neutral": "Neutral",
+      "manage.gender.child": "Child",
+      "manage.knobs": "Voice knobs",
+      "manage.place": "Where it speaks",
+      "manage.knob.pitch": "Pitch",
+      "manage.knob.range": "Intonation",
+      "manage.knob.tract": "Throat",
+      "manage.knob.speed": "Speed",
+      "manage.knob.cord": "Vocal cords",
+      "manage.knob.air": "Breath",
+      "manage.knob.shake": "Shake",
+      "manage.knob.crowd": "Together",
+      "manage.knob.original": "Original",
+      "manage.knob.flat": "Flat line",
+      "manage.knob.off": "Off",
+      "manage.knob.none": "None",
+      "manage.knob.thin": "Thin {value}",
+      "manage.knob.thick": "Thick {value}",
+      "manage.knob.semitone": "{value} st",
+      "manage.knob.speakers": "{n} speakers",
+      "manage.place.none": "Nearby",
+      "manage.place.phone": "On the phone",
+      "manage.place.cave": "In a cave",
+      "manage.place.horn": "Loudspeaker",
       "voice.suqing": "Suqing",
       "voice.linxi": "Linxi",
       "voice.luchuan": "Luchuan",
+      "voice.zhima": "Zhima",
+      "voice.lvdou": "Lvdou",
+      "voice.robot": "Robot",
+      "voice.child": "Child",
+      "voice.uncle": "Uncle",
+      "voice.elf": "Elf",
+      "voice.drama": "Drama",
+      "voice.cold": "Cold",
+      "voice.crowd": "Crowd",
       "detail.occupied": "In use by {ids}. Stop those services before deleting.",
       "detail.pending": "Waiting for approval in chat.",
       "detail.copy": "Copy name",
@@ -260,13 +293,15 @@
       "download.needFamily": "Audio models require a family.",
       "download.sensevoice": "Prefill SenseVoice Small (ModelScope)",
       "download.militts": "Prefill mili-tts (Hugging Face)",
-      "download.hostRecipesHint": "Host engines need no ZIP. Prefill SenseVoice or mili-tts, then start with the matching built-in runtime.",
+      "download.hostRecipesHint": "Host engines need no ZIP. Prefill SenseVoice or a catalog TTS, then start with the matching built-in runtime.",
       "download.catalogs": "Supported presets",
       "download.catalogsHint": "Files, runtime and start command are defined in the model catalog. Approval happens in the chat card.",
       "download.catalogAction": "Download {name}",
-      "runtimes.builtin": "Built-in host runtimes: ONNX Runtime for SenseVoice ASR (CoreML on Apple) and mili-tts for speech. No ZIP install.",
+      "runtimes.builtin": "Built-in host runtimes: ONNX Runtime for SenseVoice ASR (CoreML on Apple) and mili-tts / 芝麻 TTS / 绿豆 TTS for speech. Start each catalog model separately; they can run together. No ZIP install.",
       "runtimes.builtinNameOnnx": "Built-in ONNX Runtime",
       "runtimes.builtinNameMili": "Built-in mili-tts",
+      "runtimes.builtinNameZhima": "Built-in 芝麻 TTS",
+      "runtimes.builtinNameLvdou": "Built-in 绿豆 TTS",
       "start.hostAsr": "This engine loads into the host, including Silero VAD. Chat microphone streams GET/POST /api/asr on this harness (no child port).",
       "start.hostTts": "This engine loads into the host. Chat Speak uses GET/POST /api/tts on this harness (no child port).",
       "download.role": "Role",
@@ -534,13 +569,46 @@
       "manage.voiceSaved": "已将音色设为{voice}。",
       "manage.noVoiceAsr": "这是语音识别模型，没有可切换的朗读音色。",
       "manage.noVoiceFixed": "这个模型没有可切换的音色。如有声音，在启动时即由权重决定。",
-      "manage.loaded": "mili-tts 正在运行。更换音色会用于下一次朗读。",
-      "manage.notLoaded": "启动使用这里选择的音色。之后在卡片上启动也会用同一音色。",
+      "manage.loaded": "该朗读引擎正在运行。更换音色或旋钮会用于下一次朗读。",
+      "manage.notLoaded": "启动使用这里选择的音色和旋钮。之后在卡片上启动也会用同一套设置。",
       "manage.gender.female": "女声",
       "manage.gender.male": "男声",
+      "manage.gender.neutral": "中性",
+      "manage.gender.child": "童声",
+      "manage.knobs": "声音旋钮",
+      "manage.place": "在哪儿说",
+      "manage.knob.pitch": "音高",
+      "manage.knob.range": "语调起伏",
+      "manage.knob.tract": "嗓门粗细",
+      "manage.knob.speed": "语速",
+      "manage.knob.cord": "声带",
+      "manage.knob.air": "气流",
+      "manage.knob.shake": "发抖",
+      "manage.knob.crowd": "一起说",
+      "manage.knob.original": "原样",
+      "manage.knob.flat": "一条直线",
+      "manage.knob.off": "关掉",
+      "manage.knob.none": "不抖",
+      "manage.knob.thin": "细 {value}",
+      "manage.knob.thick": "粗 {value}",
+      "manage.knob.semitone": "{value} 个半音",
+      "manage.knob.speakers": "{n} 颗绿豆",
+      "manage.place.none": "身边",
+      "manage.place.phone": "电话里",
+      "manage.place.cave": "山洞里",
+      "manage.place.horn": "大喇叭",
       "voice.suqing": "苏晴",
       "voice.linxi": "林溪",
       "voice.luchuan": "陆川",
+      "voice.zhima": "芝麻",
+      "voice.lvdou": "绿豆",
+      "voice.robot": "机器人",
+      "voice.child": "小朋友",
+      "voice.uncle": "大叔",
+      "voice.elf": "小精灵",
+      "voice.drama": "戏精",
+      "voice.cold": "冻僵了",
+      "voice.crowd": "一群绿豆",
       "detail.occupied": "正在被 {ids} 占用，请先停止对应服务再删除。",
       "detail.pending": "等待聊天确认。",
       "download.title": "下载模型",
@@ -568,13 +636,15 @@
       "download.needFamily": "音频模型必须填写家族。",
       "download.sensevoice": "预填 SenseVoice Small（ModelScope）",
       "download.militts": "预填 mili-tts（Hugging Face）",
-      "download.hostRecipesHint": "宿主引擎无需安装 ZIP。预填 SenseVoice 或 mili-tts 后，用对应内置运行时启动即可。",
+      "download.hostRecipesHint": "宿主引擎无需安装 ZIP。预填 SenseVoice 或目录里的朗读模型后，用对应内置运行时启动即可。",
       "download.catalogs": "支持的预设",
       "download.catalogsHint": "文件链接、运行时和启动命令已写在模型目录中。提交后请在聊天审批卡片中确认。",
       "download.catalogAction": "下载 {name}",
-      "runtimes.builtin": "内置宿主运行时：ONNX Runtime 用于 SenseVoice 语音识别（Apple 上走 CoreML），mili-tts 用于朗读。无需安装 ZIP。",
+      "runtimes.builtin": "内置宿主运行时：ONNX Runtime 用于 SenseVoice 语音识别（Apple 上走 CoreML），mili-tts / 芝麻 TTS / 绿豆 TTS 用于朗读。模型中心分别启动，可以同时运行。无需安装 ZIP。",
       "runtimes.builtinNameOnnx": "内置 ONNX Runtime",
       "runtimes.builtinNameMili": "内置 mili-tts",
+      "runtimes.builtinNameZhima": "内置芝麻 TTS",
+      "runtimes.builtinNameLvdou": "内置绿豆 TTS",
       "start.hostAsr": "该引擎连同 Silero VAD 一起加载到宿主。聊天麦克风使用本机 GET/POST /api/asr 流式识别（无子进程端口）。",
       "start.hostTts": "该引擎加载到宿主。聊天朗读使用本机 GET/POST /api/tts（无子进程端口）。",
       "download.role": "角色",
@@ -1339,7 +1409,7 @@
     } else if (model.engine) meta.push(model.engine);
     var quant = Lib.inferQuantization(model.files || []);
     if (quant) meta.push(tr("card.meta.quant") + " " + quant);
-    if (model.source) meta.push(model.source === "huggingface" ? "Hugging Face" : model.source === "modelscope" ? "ModelScope" : model.source);
+    if (model.source) meta.push(model.source === "huggingface" ? "Hugging Face" : model.source === "modelscope" ? "ModelScope" : model.source === "github" ? "GitHub" : model.source);
     var size = Number(model.size_bytes) || Number(model.total_bytes) || 0;
     if (size > 0) meta.push(Lib.formatBytes(size));
 
@@ -2625,20 +2695,61 @@
     openDialogNode(content, opener);
   }
 
-  function isMiliTtsModel(model) {
-    return Boolean(model && model.engine === "mili-tts");
+  function isHostTtsModel(model) {
+    var engine = model && model.engine;
+    return engine === "mili-tts" || engine === "zhima-tts" || engine === "lvdou-tts";
   }
 
   function isAsrModel(model) {
     return Boolean(model && (model.task || model.mode) === "asr");
   }
 
-  function fallbackTtsVoices() {
+  function defaultVoiceFor(engine) {
+    if (engine === "zhima-tts") return "zhima";
+    if (engine === "lvdou-tts") return "lvdou";
+    return "suqing";
+  }
+
+  function fallbackTtsVoices(engine) {
+    if (engine === "zhima-tts") {
+      return [{ id: "zhima", nameZh: "芝麻", nameEn: "Zhima", gender: "female" }];
+    }
+    if (engine === "lvdou-tts") {
+      return [
+        { id: "lvdou", nameZh: "绿豆", nameEn: "Lvdou", gender: "female" },
+        { id: "robot", nameZh: "机器人", nameEn: "Robot", gender: "neutral" },
+        { id: "child", nameZh: "小朋友", nameEn: "Child", gender: "child" },
+        { id: "uncle", nameZh: "大叔", nameEn: "Uncle", gender: "male" },
+        { id: "elf", nameZh: "小精灵", nameEn: "Elf", gender: "female" },
+        { id: "drama", nameZh: "戏精", nameEn: "Drama", gender: "female" },
+        { id: "cold", nameZh: "冻僵了", nameEn: "Cold", gender: "neutral" },
+        { id: "crowd", nameZh: "一群绿豆", nameEn: "Crowd", gender: "neutral" },
+      ];
+    }
     return [
       { id: "suqing", nameZh: "苏晴", nameEn: "Suqing", gender: "female" },
       { id: "linxi", nameZh: "林溪", nameEn: "Linxi", gender: "female" },
       { id: "luchuan", nameZh: "陆川", nameEn: "Luchuan", gender: "male" },
     ];
+  }
+
+  function voicesForModel(model, ttsStatus) {
+    var engine = model && model.engine;
+    var fallback = fallbackTtsVoices(engine);
+    var engines = ttsStatus && Array.isArray(ttsStatus.engines) ? ttsStatus.engines : [];
+    var match = engines.filter(function (item) {
+      return item && item.engine === engine;
+    })[0];
+    if (match && Array.isArray(match.voices) && match.voices.length) return match.voices;
+    var allowed = {};
+    fallback.forEach(function (voice) {
+      allowed[voice.id] = true;
+    });
+    var all = ttsStatus && Array.isArray(ttsStatus.voices) ? ttsStatus.voices : [];
+    var filtered = all.filter(function (voice) {
+      return allowed[voice.id || voice];
+    });
+    return filtered.length ? filtered : fallback;
   }
 
   function rememberedTtsVoice(modelId) {
@@ -2649,6 +2760,47 @@
     return "";
   }
 
+  var MIX_PLAIN = { pitch: 0, range: 1, tract: 1, speed: 1, cord: 1, air: 1, shake: 0, crowd: 1, place: "none" };
+  var MIX_PRESETS = {
+    robot: { range: 0 },
+    child: { pitch: 6.5, tract: 1.2 },
+    uncle: { pitch: -10, tract: 0.84 },
+    elf: { pitch: 12, tract: 1.38, speed: 1.2 },
+    drama: { pitch: 1, range: 2, speed: 0.95 },
+    cold: { pitch: 2, shake: 1.6, air: 1.6, speed: 0.9 },
+    crowd: { crowd: 12 },
+  };
+  var MIX_KNOBS = [
+    { id: "pitch", min: -18, max: 18, step: 0.5 },
+    { id: "range", min: 0, max: 2.5, step: 0.05 },
+    { id: "tract", min: 0.65, max: 1.5, step: 0.01 },
+    { id: "speed", min: 0.5, max: 2, step: 0.05 },
+    { id: "cord", min: 0, max: 1.5, step: 0.05 },
+    { id: "air", min: 0, max: 4, step: 0.1 },
+    { id: "shake", min: 0, max: 4, step: 0.1 },
+    { id: "crowd", min: 1, max: 30, step: 1 },
+  ];
+  var MIX_PLACES = ["none", "phone", "cave", "horn"];
+
+  function cloneMix(mix) {
+    return Object.assign({}, MIX_PLAIN, mix || {});
+  }
+
+  function mixForVoice(engine, voiceId, previous) {
+    var mix = cloneMix(engine === "lvdou-tts" ? MIX_PRESETS[voiceId] : previous);
+    if (previous && previous.place) mix.place = previous.place;
+    if (mix.crowd) mix.crowd = Math.round(Number(mix.crowd) || 1);
+    return mix;
+  }
+
+  function rememberedTtsMix(modelId) {
+    var data = state.data || {};
+    var byModel = data.tts_mixes || {};
+    if (modelId && byModel[modelId] && typeof byModel[modelId] === "object") return cloneMix(byModel[modelId]);
+    if (data.tts_mix && typeof data.tts_mix === "object") return cloneMix(data.tts_mix);
+    return null;
+  }
+
   function cacheTtsVoice(voice, modelId) {
     if (!voice) return;
     state.data = state.data || {};
@@ -2657,13 +2809,54 @@
     if (modelId) state.data.tts_voices[modelId] = voice;
   }
 
-  function persistTtsVoice(voice, modelId) {
+  function cacheTtsMix(mix, modelId) {
+    if (!mix) return;
+    state.data = state.data || {};
+    state.data.tts_mix = cloneMix(mix);
+    state.data.tts_mixes = state.data.tts_mixes || {};
+    if (modelId) state.data.tts_mixes[modelId] = cloneMix(mix);
+  }
+
+  function persistTtsVoice(voice, modelId, mix) {
     if (!voice) return Promise.resolve(voice);
-    return callAction("tts_set_voice", modelId ? { voice: voice, model_id: modelId } : { voice: voice }).then(function (result) {
+    var payload = modelId ? { voice: voice, model_id: modelId } : { voice: voice };
+    if (mix) payload.mix = cloneMix(mix);
+    return callAction("tts_set_voice", payload).then(function (result) {
       var saved = (result && result.voice) || voice;
       cacheTtsVoice(saved, modelId);
+      if (result && result.mix) cacheTtsMix(result.mix, modelId);
+      else if (mix) cacheTtsMix(mix, modelId);
       return saved;
     });
+  }
+
+  function formatKnobValue(id, value) {
+    var n = Number(value);
+    if (id === "pitch") {
+      if (Math.abs(n) < 0.05) return tr("manage.knob.original");
+      var sign = n > 0 ? "+" : "−";
+      return tr("manage.knob.semitone", { value: sign + Math.abs(n).toFixed(n % 1 ? 1 : 0) });
+    }
+    if (id === "range") {
+      if (Math.abs(n) < 0.02) return tr("manage.knob.flat");
+      return "×" + n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    }
+    if (id === "tract") {
+      if (Math.abs(n - 1) < 0.005) return tr("manage.knob.original");
+      if (n > 1) return tr("manage.knob.thin", { value: "×" + n.toFixed(2) });
+      return tr("manage.knob.thick", { value: "×" + (1 / n).toFixed(2) });
+    }
+    if (id === "speed") return "×" + n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    if (id === "cord" || id === "air") {
+      if (Math.abs(n) < 0.02) return tr("manage.knob.off");
+      return "×" + n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+    }
+    if (id === "shake") {
+      if (n < 0.05) return tr("manage.knob.none");
+      return tr("manage.knob.semitone", { value: n.toFixed(1) });
+    }
+    if (id === "crowd") return tr("manage.knob.speakers", { n: String(Math.round(n)) });
+    return String(value);
   }
 
   function ttsVoiceName(voice) {
@@ -2693,8 +2886,8 @@
   function openManageDialog(modelId, opener) {
     var model = findModel(modelId);
     if (!model) return;
-    if (isMiliTtsModel(model)) {
-      var remembered = rememberedTtsVoice(model.id) || "suqing";
+    if (isHostTtsModel(model)) {
+      var remembered = rememberedTtsVoice(model.id) || defaultVoiceFor(model.engine);
       callAction("tts_status", {})
         .then(function (status) {
           status = status || {};
@@ -2702,7 +2895,7 @@
           showManageDialog(model, opener, status);
         })
         .catch(function () {
-          showManageDialog(model, opener, { voice: remembered, voices: fallbackTtsVoices(), loaded: false });
+          showManageDialog(model, opener, { voice: remembered, voices: fallbackTtsVoices(model.engine), loaded: false });
         });
       return;
     }
@@ -2744,8 +2937,32 @@
     var footer = manageActionFooter(model, ctx);
     var current = "";
     if (ttsStatus) {
-      var voices = Array.isArray(ttsStatus.voices) && ttsStatus.voices.length ? ttsStatus.voices : fallbackTtsVoices();
-      current = String(ttsStatus.voice || rememberedTtsVoice(model.id) || "suqing");
+      var voices = voicesForModel(model, ttsStatus);
+      current = String(ttsStatus.voice || rememberedTtsVoice(model.id) || defaultVoiceFor(model.engine));
+      if (!voices.some(function (voice) { return (voice.id || voice) === current; })) {
+        current = (voices[0] && (voices[0].id || voices[0])) || defaultVoiceFor(model.engine);
+      }
+      var mix = cloneMix(
+        rememberedTtsMix(model.id) || mixForVoice(model.engine, current, ttsStatus.mix)
+      );
+      var persistTimer = 0;
+      function persistNow(announceVoice) {
+        persistTtsVoice(current, model.id, mix)
+          .then(function (saved) {
+            current = saved || current;
+            if (announceVoice) toast(tr("manage.voiceSaved", { voice: ttsVoiceName(current) }), false);
+          })
+          .catch(function (error) {
+            toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
+          });
+      }
+      function persistSoon() {
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = setTimeout(function () {
+          persistTimer = 0;
+          persistNow(false);
+        }, 160);
+      }
       var list = el(
         "div",
         { class: "lm-voice-list", role: "radiogroup", "aria-labelledby": "lm-voice-label" },
@@ -2767,11 +2984,72 @@
           ]);
         })
       );
+      var knobs = el(
+        "div",
+        { class: "lm-knob-grid" },
+        MIX_KNOBS.map(function (spec) {
+          var input = el("input", {
+            type: "range",
+            min: String(spec.min),
+            max: String(spec.max),
+            step: String(spec.step),
+            value: String(mix[spec.id]),
+            "aria-label": tr("manage.knob." + spec.id),
+            "data-knob": spec.id,
+          });
+          var output = el("output", { text: formatKnobValue(spec.id, mix[spec.id]) });
+          input.addEventListener("input", function () {
+            var value = spec.id === "crowd" ? Math.round(Number(input.value)) : Number(input.value);
+            mix[spec.id] = value;
+            output.textContent = formatKnobValue(spec.id, value);
+            persistSoon();
+          });
+          return el("label", { class: "lm-knob" }, [
+            el("span", { class: "lm-knob-name", text: tr("manage.knob." + spec.id) }),
+            output,
+            input,
+          ]);
+        })
+      );
+      var place = el(
+        "div",
+        { class: "lm-place", role: "radiogroup", "aria-labelledby": "lm-place-label" },
+        MIX_PLACES.map(function (id) {
+          return el("label", { class: "lm-choice" + (mix.place === id ? " is-selected" : "") }, [
+            el("input", { type: "radio", name: "lm-tts-place", value: id, checked: mix.place === id }),
+            el("span", { text: tr("manage.place." + id) }),
+          ]);
+        })
+      );
+      function paintKnobs() {
+        knobs.querySelectorAll("[data-knob]").forEach(function (input) {
+          var id = input.getAttribute("data-knob");
+          input.value = String(mix[id]);
+          var output = input.parentElement && input.parentElement.querySelector("output");
+          if (output) output.textContent = formatKnobValue(id, mix[id]);
+        });
+        place.querySelectorAll('input[name="lm-tts-place"]').forEach(function (radio) {
+          radio.checked = radio.value === mix.place;
+          if (radio.parentElement) radio.parentElement.classList.toggle("is-selected", radio.checked);
+        });
+      }
       body.push(
         el("div", { class: "lm-detail-group" }, [
           el("h3", { id: "lm-voice-label", text: tr("manage.voice") }),
           el("p", { class: "lm-hint", text: tr("manage.voiceHint") }),
           list,
+        ])
+      );
+      body.push(
+        el("div", { class: "lm-detail-group" }, [
+          el("h3", { text: tr("manage.knobs") }),
+          knobs,
+        ])
+      );
+      body.push(
+        el("div", { class: "lm-detail-group" }, [
+          el("h3", { id: "lm-place-label", text: tr("manage.place") }),
+          place,
           el("p", { class: "lm-hint", text: ttsStatus.loaded ? tr("manage.loaded") : tr("manage.notLoaded") }),
         ])
       );
@@ -2784,18 +3062,23 @@
         var next = input.value;
         if (next === current) return;
         var previous = current;
+        var previousMix = cloneMix(mix);
         current = next;
+        mix = mixForVoice(model.engine, next, mix);
+        paintKnobs();
         list.querySelectorAll(".lm-choice").forEach(function (label) {
           var radio = label.querySelector("input");
           label.classList.toggle("is-selected", Boolean(radio && radio.checked));
         });
-        persistTtsVoice(next, model.id)
+        persistTtsVoice(next, model.id, mix)
           .then(function (saved) {
             current = saved || next;
             toast(tr("manage.voiceSaved", { voice: ttsVoiceName(current) }), false);
           })
           .catch(function (error) {
             current = previous;
+            mix = previousMix;
+            paintKnobs();
             list.querySelectorAll('input[name="lm-tts-voice"]').forEach(function (radio) {
               radio.checked = radio.value === previous;
               if (radio.parentElement) radio.parentElement.classList.toggle("is-selected", radio.checked);
@@ -2803,10 +3086,33 @@
             toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
           });
       });
+      place.addEventListener("change", function (event) {
+        var input = event.target;
+        if (!input || input.name !== "lm-tts-place") return;
+        mix.place = input.value;
+        place.querySelectorAll(".lm-choice").forEach(function (label) {
+          var radio = label.querySelector("input");
+          label.classList.toggle("is-selected", Boolean(radio && radio.checked));
+        });
+        persistNow(false);
+      });
       bindManageActions(content, model, function () {
         return current;
+      }, function () {
+        return mix;
       });
       openDialogNode(content, opener);
+      dialogEl.addEventListener(
+        "close",
+        function onClose() {
+          dialogEl.removeEventListener("close", onClose);
+          if (!persistTimer) return;
+          clearTimeout(persistTimer);
+          persistTimer = 0;
+          persistNow(false);
+        },
+        { once: true }
+      );
       return;
     }
     body.push(el("p", { class: "lm-detail-intro", text: isAsrModel(model) ? tr("manage.noVoiceAsr") : tr("manage.noVoiceFixed") }));
@@ -2817,18 +3123,19 @@
     openDialogNode(info, opener);
   }
 
-  function bindManageActions(root, model, currentVoice) {
+  function bindManageActions(root, model, currentVoice, currentMix) {
     var startBtn = root.querySelector('[data-act="manage-start"]');
     if (startBtn) {
       startBtn.addEventListener("click", function () {
         if (startBtn.disabled) return;
         var voice = currentVoice ? currentVoice() : "";
+        var mix = currentMix ? currentMix() : null;
         function go() {
           closeDialog();
           startModelsNow([model.id]);
         }
-        if (isMiliTtsModel(model) && voice) {
-          persistTtsVoice(voice, model.id)
+        if (isHostTtsModel(model) && voice) {
+          persistTtsVoice(voice, model.id, mix)
             .then(go)
             .catch(function (error) {
               toast(tr("toast.failed", { code: error.code || "SERVICE_FAILED", message: error.message || "" }), true);
@@ -2850,11 +3157,13 @@
 
   // --- Download model dialog --------------------------------------------------
   function isHostEngine(engine) {
-    return engine === "onnxruntime" || engine === "mili-tts";
+    return engine === "onnxruntime" || engine === "mili-tts" || engine === "zhima-tts" || engine === "lvdou-tts";
   }
 
   function builtinRuntimeLabel(runtime) {
     if (runtime && runtime.engine === "mili-tts") return tr("runtimes.builtinNameMili");
+    if (runtime && runtime.engine === "zhima-tts") return tr("runtimes.builtinNameZhima");
+    if (runtime && runtime.engine === "lvdou-tts") return tr("runtimes.builtinNameLvdou");
     return tr("runtimes.builtinNameOnnx");
   }
 
@@ -2863,6 +3172,7 @@
     if (engine === "audio.cpp") return ["main", "tokenizer", "vocoder", "encoder", "decoder", "config", "other"];
     if (engine === "onnxruntime") return ["main", "tokenizer", "config", "other", "vad"];
     if (engine === "mili-tts") return ["main", "yomi", "voice"];
+    if (engine === "zhima-tts" || engine === "lvdou-tts") return ["main", "g2p", "wasm", "g2p_wasm"];
     return ["checkpoint", "diffusion_model", "vae", "llm", "clip", "text_encoder", "other"];
   }
 
@@ -2870,7 +3180,7 @@
     if (engine === "llama.cpp") return ["chat", "vision", "embedding", "rerank"];
     if (engine === "audio.cpp") return ["tts", "asr"];
     if (engine === "onnxruntime") return ["asr"];
-    if (engine === "mili-tts") return ["tts"];
+    if (engine === "mili-tts" || engine === "zhima-tts" || engine === "lvdou-tts") return ["tts"];
     return ["image"];
   }
 
@@ -2892,6 +3202,12 @@
     }
     if (engine === "mili-tts") {
       return Lib.miliTtsRoleForPath(path);
+    }
+    if (engine === "zhima-tts" || engine === "lvdou-tts") {
+      if (lower.endsWith(".wasm") && lower.indexOf("g2p") !== -1) return "g2p_wasm";
+      if (lower.endsWith(".wasm")) return "wasm";
+      if (lower.endsWith(".zg2u") || lower.indexOf("g2p") !== -1) return "g2p";
+      return "main";
     }
     if (lower.indexOf("vae") !== -1) return "vae";
     if (lower.indexOf("clip") !== -1 || lower.indexOf("text_encoder") !== -1) return "clip";
@@ -2931,8 +3247,12 @@
     var sourceSelect = el(
       "select",
       { class: "lm-select", id: "dlg-source" },
-      ["huggingface", "modelscope"].map(function (source) {
-        return el("option", { value: source, text: source === "huggingface" ? "Hugging Face" : "ModelScope", selected: dl.source === source });
+      ["huggingface", "modelscope", "github"].map(function (source) {
+        return el("option", {
+          value: source,
+          text: source === "huggingface" ? "Hugging Face" : source === "modelscope" ? "ModelScope" : "GitHub",
+          selected: dl.source === source,
+        });
       })
     );
     var repoInput = el("input", {
@@ -3037,8 +3357,8 @@
       }
       var isAudio = dl.engine === "audio.cpp";
       var isOnnx = dl.engine === "onnxruntime";
-      var isMili = dl.engine === "mili-tts";
-      familyField.hidden = !(isAudio || isOnnx || isMili);
+      var isHostTts = dl.engine === "mili-tts" || dl.engine === "zhima-tts" || dl.engine === "lvdou-tts";
+      familyField.hidden = !(isAudio || isOnnx || isHostTts);
       taskField.hidden = !isAudio;
       if (isAudio) taskSelect.value = dl.mode;
       var familyInput = familyField.querySelector("input");
@@ -3046,9 +3366,17 @@
         dl.family = "sensevoice";
         if (familyInput) familyInput.value = "sensevoice";
       }
-      if (isMili && !dl.family) {
+      if (dl.engine === "mili-tts" && !dl.family) {
         dl.family = "mili";
         if (familyInput) familyInput.value = "mili";
+      }
+      if (dl.engine === "zhima-tts" && !dl.family) {
+        dl.family = "zhima";
+        if (familyInput) familyInput.value = "zhima";
+      }
+      if (dl.engine === "lvdou-tts" && !dl.family) {
+        dl.family = "lvdou";
+        if (familyInput) familyInput.value = "lvdou";
       }
       refreshFiles();
     }
@@ -3475,7 +3803,7 @@
       return;
     }
     var payload = { runtime_id: runtime, model_ids: ids };
-    if (isMiliTtsModel(first)) {
+    if (isHostTtsModel(first)) {
       var voice = rememberedTtsVoice(first.id);
       if (voice) payload.voice = voice;
     }

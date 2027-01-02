@@ -8,6 +8,7 @@ export type VoiceEnsureStatus = {
   loaded?: boolean;
   ready?: boolean;
   busy?: boolean;
+  voice?: string;
 };
 
 function isUsable(status: VoiceEnsureStatus | null | undefined): boolean {

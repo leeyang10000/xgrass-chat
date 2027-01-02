@@ -8,6 +8,7 @@ from typing import Callable
 
 from net import (
     NetError,
+    github_allowed_hosts,
     huggingface_allowed_hosts,
     modelscope_allowed_hosts,
     open_https,
@@ -23,8 +24,8 @@ from store import (
     validate_relative,
 )
 
-SOURCES = ("huggingface", "modelscope")
-DEFAULT_REVISIONS = {"huggingface": "main", "modelscope": "master"}
+SOURCES = ("huggingface", "modelscope", "github")
+DEFAULT_REVISIONS = {"huggingface": "main", "modelscope": "master", "github": "main"}
 REPO_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -32,8 +33,14 @@ REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 ONNX_ENGINE = "onnxruntime"
 MILI_TTS_ENGINE = "mili-tts"
+ZHIMA_TTS_ENGINE = "zhima-tts"
+LVDOU_TTS_ENGINE = "lvdou-tts"
+HOST_TTS_ENGINES = (MILI_TTS_ENGINE, ZHIMA_TTS_ENGINE, LVDOU_TTS_ENGINE)
 SENSEVOICE_FAMILY = "sensevoice"
 MILI_TTS_FAMILY = "mili"
+ZHIMA_TTS_FAMILY = "zhima"
+LVDOU_TTS_FAMILY = "lvdou"
+BEAN_TTS_ROLES = ("main", "g2p", "wasm", "g2p_wasm")
 MILI_TTS_VOICES = ("suqing", "linxi", "luchuan")
 MODEL_MODES = {
     "llama.cpp": ("chat", "vision", "embedding", "rerank"),
@@ -41,6 +48,8 @@ MODEL_MODES = {
     "stable-diffusion.cpp": ("image",),
     ONNX_ENGINE: ("asr",),
     MILI_TTS_ENGINE: ("tts",),
+    ZHIMA_TTS_ENGINE: ("tts",),
+    LVDOU_TTS_ENGINE: ("tts",),
 }
 MODEL_ROLES = {
     "llama.cpp": ("main", "mmproj", "tokenizer", "config", "other"),
@@ -56,6 +65,8 @@ MODEL_ROLES = {
     ),
     ONNX_ENGINE: ("main", "tokenizer", "config", "other", "vad"),
     MILI_TTS_ENGINE: ("main", "yomi", "voice"),
+    ZHIMA_TTS_ENGINE: BEAN_TTS_ROLES,
+    LVDOU_TTS_ENGINE: BEAN_TTS_ROLES,
 }
 
 
@@ -74,6 +85,12 @@ class SourceHttp:
             allowed = huggingface_allowed_hosts()
         elif host == "modelscope.cn" or host.endswith(".modelscope.cn"):
             allowed = modelscope_allowed_hosts()
+        elif (
+            host in ("github.com", "api.github.com")
+            or host.endswith(".github.com")
+            or host.endswith("githubusercontent.com")
+        ):
+            allowed = github_allowed_hosts()
         else:
             raise NetError("DOWNLOAD_FAILED", "source host is not allowed")
         try:
@@ -154,6 +171,8 @@ def download_url(source: str, repo: str, revision: str, path: str) -> str:
     quoted_repo = "/".join(quote_one(part) for part in repo.split("/"))
     if source == "huggingface":
         return f"https://huggingface.co/{quoted_repo}/resolve/{quote_one(revision)}/{encoded_path}"
+    if source == "github":
+        return f"https://raw.githubusercontent.com/{quoted_repo}/{quote_one(revision)}/{encoded_path}"
     return f"https://modelscope.cn/models/{quoted_repo}/resolve/{quote_one(revision)}/{encoded_path}"
 
 
@@ -295,6 +314,60 @@ def list_model_files(
             "next_cursor": next_cursor,
         }
 
+    if source == "github":
+        url = (
+            f"https://api.github.com/repos/{quote_one(repo.split('/')[0])}/{quote_one(repo.split('/')[1])}"
+            f"/git/trees/{quote_one(revision)}?recursive=1"
+        )
+        payload = http.json(url)
+        if not isinstance(payload, dict):
+            raise StoreError("DOWNLOAD_FAILED", "GitHub returned an unexpected file listing")
+        raw_tree = payload.get("tree")
+        if not isinstance(raw_tree, list):
+            raise StoreError("DOWNLOAD_FAILED", "GitHub returned an unexpected file listing")
+        resolved = payload.get("sha") if isinstance(payload.get("sha"), str) else revision
+        entries = []
+        for item in raw_tree:
+            if not isinstance(item, dict) or item.get("type") != "blob":
+                continue
+            path = item.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            size = item.get("size")
+            if not isinstance(size, int) or size < 0:
+                size = 0
+            entries.append(
+                {
+                    "path": _normalize_remote_path(path),
+                    "size": size,
+                    "sha256": None,
+                    "verification": "local_only",
+                }
+            )
+        entries.sort(key=lambda item: item["path"])
+        if normalized_prefix:
+            entries = [e for e in entries if e["path"].startswith(normalized_prefix)]
+        offset = 0
+        if cursor:
+            if not cursor.startswith("o:"):
+                raise StoreError("INVALID_ARGUMENTS", "invalid pagination cursor")
+            try:
+                offset = int(cursor[2:])
+            except ValueError:
+                raise StoreError("INVALID_ARGUMENTS", "invalid pagination cursor") from None
+            if offset < 0:
+                raise StoreError("INVALID_ARGUMENTS", "invalid pagination cursor")
+        page = entries[offset : offset + limit]
+        next_offset = offset + limit
+        next_cursor = f"o:{next_offset}" if next_offset < len(entries) else None
+        return {
+            "source": source,
+            "repo": repo,
+            "revision": resolved,
+            "files": page,
+            "next_cursor": next_cursor,
+        }
+
     # ModelScope
     url = (
         f"https://modelscope.cn/api/v1/models/{repo}/repo/files?"
@@ -373,6 +446,15 @@ def resolve_commit(http: SourceHttp, source: str, repo: str, revision: str | Non
         # Fall back to the requested revision when the repository endpoint does
         # not expose a commit (still pinned to the exact tag/branch string).
         return revision
+    if source == "github":
+        if HEX40_RE.match(revision):
+            return revision
+        url = f"https://api.github.com/repos/{quote_one(repo.split('/')[0])}/{quote_one(repo.split('/')[1])}/commits/{quote_one(revision)}"
+        payload = http.json(url)
+        sha = payload.get("sha") if isinstance(payload, dict) else None
+        if isinstance(sha, str) and HEX40_RE.match(sha.lower()):
+            return sha.lower()
+        return revision
     return revision
 
 
@@ -431,6 +513,12 @@ def validate_model_spec(spec: dict) -> dict:
     if engine == MILI_TTS_ENGINE:
         if family != MILI_TTS_FAMILY:
             raise StoreError("INVALID_ARGUMENTS", "mili-tts requires family mili")
+    if engine == ZHIMA_TTS_ENGINE:
+        if family != ZHIMA_TTS_FAMILY:
+            raise StoreError("INVALID_ARGUMENTS", "zhima-tts requires family zhima")
+    if engine == LVDOU_TTS_ENGINE:
+        if family != LVDOU_TTS_FAMILY:
+            raise StoreError("INVALID_ARGUMENTS", "lvdou-tts requires family lvdou")
     task = spec.get("task")
     if task is not None:
         if not isinstance(task, str) or task != mode:
@@ -537,6 +625,13 @@ def validate_model_spec(spec: dict) -> dict:
                 "INVALID_ARGUMENTS",
                 "mili-tts needs suqing, linxi, and luchuan voice adapters",
             )
+    elif engine in (ZHIMA_TTS_ENGINE, LVDOU_TTS_ENGINE):
+        for role, suffix in (("main", None), ("g2p", ".zg2u"), ("wasm", ".wasm"), ("g2p_wasm", ".wasm")):
+            items = [f for f in normalized_files if f["role"] == role]
+            if len(items) != 1:
+                raise StoreError("INVALID_ARGUMENTS", f"{engine} needs exactly one {role} file")
+            if suffix and not items[0]["path"].lower().endswith(suffix):
+                raise StoreError("INVALID_ARGUMENTS", f"{engine} {role} file must end with {suffix}")
     else:
         checkpoints = [f for f in normalized_files if f["role"] == "checkpoint"]
         diffusion = [f for f in normalized_files if f["role"] == "diffusion_model"]

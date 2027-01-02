@@ -1068,6 +1068,8 @@ struct AppearanceRequest {
     preview_mode: Option<String>,
     link_open: Option<String>,
     auto_tts: Option<bool>,
+    auto_tts_model: Option<String>,
+    auto_asr_model: Option<String>,
     auto_asr_send: Option<bool>,
 }
 
@@ -1097,10 +1099,19 @@ async fn apply_appearance(
         request.link_open,
     ) {
         Ok(value) => {
-            if request.auto_tts.is_none() && request.auto_asr_send.is_none() {
+            if request.auto_tts.is_none()
+                && request.auto_asr_send.is_none()
+                && request.auto_tts_model.is_none()
+                && request.auto_asr_model.is_none()
+            {
                 (StatusCode::OK, Json(value))
             } else {
-                match state.service.save_voice(request.auto_tts, request.auto_asr_send) {
+                match state.service.save_voice(
+                    request.auto_tts,
+                    request.auto_asr_send,
+                    request.auto_tts_model,
+                    request.auto_asr_model,
+                ) {
                     Ok(value) => (StatusCode::OK, Json(value)),
                     Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
                 }
@@ -2403,8 +2414,17 @@ async fn tts_status(State(state): State<HostState>) -> Json<Value> {
     Json(state.service.tts_status().await)
 }
 
-async fn tts_ensure(State(state): State<HostState>) -> impl IntoResponse {
-    match state.service.tts_ensure().await {
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct VoiceEnsureRequest {
+    catalog_id: Option<String>,
+}
+
+async fn tts_ensure(
+    State(state): State<HostState>,
+    Json(request): Json<VoiceEnsureRequest>,
+) -> impl IntoResponse {
+    match state.service.tts_ensure(request.catalog_id).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
@@ -2474,8 +2494,11 @@ async fn asr_status(State(state): State<HostState>) -> Json<Value> {
     Json(state.service.asr_status().await)
 }
 
-async fn asr_ensure(State(state): State<HostState>) -> impl IntoResponse {
-    match state.service.asr_ensure().await {
+async fn asr_ensure(
+    State(state): State<HostState>,
+    Json(request): Json<VoiceEnsureRequest>,
+) -> impl IntoResponse {
+    match state.service.asr_ensure(request.catalog_id).await {
         Ok(value) => (StatusCode::OK, Json(value)).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
