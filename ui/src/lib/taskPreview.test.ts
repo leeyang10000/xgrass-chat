@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   applyPreviewResponse,
   createPreviewLoader,
   hintToPayload,
+  shouldDropWorkerLiveEvent,
 } from "./taskPreview.ts";
 import type { TaskPreviewPayload as Payload } from "../types";
 
@@ -110,4 +112,22 @@ test("createPreviewLoader shares one in-flight request per task and view", async
   assert.equal(metaSecond.task.task, "meta");
   await load(5, "full");
   assert.equal(fullCalls, 2);
+});
+
+test("a user stop drops leftover live overlay events but keeps settle events", () => {
+  assert.equal(shouldDropWorkerLiveEvent(false, "text-delta"), false);
+  assert.equal(shouldDropWorkerLiveEvent(true, "text-delta"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "reasoning-delta"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "tool-start"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "tool-end"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "turn-start"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "message"), true);
+  assert.equal(shouldDropWorkerLiveEvent(true, "interrupted"), false);
+  assert.equal(shouldDropWorkerLiveEvent(true, "context"), false);
+  const previewSrc = readFileSync(
+    new URL("../components/TaskPreview.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(previewSrc, /interruptSubagent\([^,]+,\s*\{\s*mode:\s*"stop"/);
+  assert.match(previewSrc, /shouldDropWorkerLiveEvent/);
 });

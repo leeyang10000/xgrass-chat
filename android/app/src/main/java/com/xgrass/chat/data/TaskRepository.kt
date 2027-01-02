@@ -85,7 +85,10 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
 
     suspend fun interruptSubAgent(subAgentId: Int) {
         if (subAgentId <= 0) return
-        postRaw("/api/sub-agents/$subAgentId/interrupt", JsonObject())
+        postRaw(
+            "/api/sub-agents/$subAgentId/interrupt",
+            JsonObject().apply { addProperty("mode", "stop") },
+        )
     }
 
     private suspend fun postRaw(path: String, body: JsonObject): JsonObject? {

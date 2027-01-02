@@ -1587,24 +1587,7 @@ impl SubagentBackend for SubAgentRuntime {
     }
 
     async fn interrupt(&self, sub_agent_id: i64) -> Result<Value, String> {
-        let handle = self
-            .live
-            .lock()
-            .expect("live agents lock")
-            .get(&sub_agent_id)
-            .cloned();
-        if let Some(handle) = handle {
-            self.interrupt_handle(handle);
-            return Ok(json!({ "live": true }));
-        }
-        // No live loop to cancel. With `stop` the task row must still settle;
-        // otherwise the UI keeps showing a running task and the lead believes
-        // the interrupt worked. `message` mode has no one to nudge, so it only
-        // reports that no live loop was found.
-        if self.interrupt_stop.load(Ordering::SeqCst) {
-            self.settle_tasks_for(sub_agent_id)?;
-        }
-        Ok(json!({ "live": false }))
+        self.interrupt_with(sub_agent_id, false).await
     }
 
     async fn list_live(&self) -> Vec<LiveAgentInfo> {
@@ -2349,10 +2332,39 @@ impl SubAgentRuntime {
         ))
     }
 
+    /// Cancel a live worker now, ignoring the General wrap-up setting. The
+    /// worker composer stop button uses this; lead `send_subagent` interrupt
+    /// still follows `onInterrupt`.
+    pub(crate) async fn interrupt_with(
+        &self,
+        sub_agent_id: i64,
+        force_stop: bool,
+    ) -> Result<Value, String> {
+        let handle = self
+            .live
+            .lock()
+            .expect("live agents lock")
+            .get(&sub_agent_id)
+            .cloned();
+        if let Some(handle) = handle {
+            self.interrupt_handle(handle, force_stop);
+            return Ok(json!({ "live": true }));
+        }
+        // No live loop to cancel. With `stop` the task row must still settle;
+        // otherwise the UI keeps showing a running task and the lead believes
+        // the interrupt worked. `message` mode has no one to nudge, so it only
+        // reports that no live loop was found.
+        if force_stop || self.interrupt_stop.load(Ordering::SeqCst) {
+            self.settle_tasks_for(sub_agent_id)?;
+        }
+        Ok(json!({ "live": false }))
+    }
+
     /// One interrupt path: `stop` cancels the loop and settles the task as
     /// interrupted; `message` asks the worker to wrap up on its own and leaves
-    /// the task running until it reports.
-    fn interrupt_handle(&self, handle: LiveHandle) {
+    /// the task running until it reports. `force_stop` is the user's stop
+    /// button: always cancel, even when General is "tell it to wrap up".
+    fn interrupt_handle(&self, handle: LiveHandle, force_stop: bool) {
         // Any pending desktop/browser consent belongs to this task and must
         // fail now, otherwise the wait ignores the interrupt and parks the
         // worker for up to two minutes. Sandbox approvals are not tracked here.
@@ -2364,7 +2376,7 @@ impl SubAgentRuntime {
         // A follow-up send may have a steering cancel in flight. An explicit
         // interrupt must win, otherwise the worker would be revived.
         handle.steering.store(false, Ordering::SeqCst);
-        if self.interrupt_stop.load(Ordering::SeqCst) {
+        if force_stop || self.interrupt_stop.load(Ordering::SeqCst) {
             self.stop_handle(handle);
             return;
         }

@@ -75,6 +75,35 @@ export function applyPreviewResponse(
   };
 }
 
+/**
+ * Overlay events that would keep or reopen a live worker turn. After the user
+ * hits stop, leftover SSE from the dropped run must not restore「正在思考」.
+ */
+const WORKER_LIVE_EVENT_KINDS = new Set([
+  "message",
+  "turn-start",
+  "step-start",
+  "text-delta",
+  "reasoning-delta",
+  "tool-start",
+  "tool-end",
+  "retry",
+  "waiting-user",
+  "question-answered",
+  "question-unanswered",
+  "mode",
+  "error",
+  "turn-end",
+]);
+
+/** True when a user stop should ignore this worker overlay event. */
+export function shouldDropWorkerLiveEvent(
+  stopRequested: boolean,
+  kind: string,
+): boolean {
+  return stopRequested && WORKER_LIVE_EVENT_KINDS.has(kind);
+}
+
 /** Deduplicate in-flight preview GETs (React StrictMode remounts, rapid reopen). */
 export function createPreviewLoader(
   request: (taskId: number, view: TaskPreviewView) => Promise<TaskPreviewPayload>,

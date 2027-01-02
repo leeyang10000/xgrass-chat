@@ -2444,11 +2444,20 @@ async fn set_worker_models(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InterruptSubagentRequest {
+    /// `"stop"` cancels immediately (worker composer). Absent follows General.
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 async fn interrupt_subagent(
     State(state): State<HostState>,
     Path(id): Path<i64>,
+    Json(request): Json<InterruptSubagentRequest>,
 ) -> impl IntoResponse {
-    match state.service.interrupt_subagent(id).await {
+    let force_stop = request.mode.as_deref() == Some("stop");
+    match state.service.interrupt_subagent(id, force_stop).await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
     }

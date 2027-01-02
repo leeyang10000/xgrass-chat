@@ -40,7 +40,6 @@ use xgrass_harness::session::{
     SurfaceOp,
 };
 use xgrass_harness::skills::{SkillCatalog, SkillTool};
-use xgrass_harness::subagent::SubagentBackend as _;
 use xgrass_harness::tool::ToolPipeline;
 use xgrass_harness::tools::fs::{sniff_image, ReadImageTool, ReadTool};
 use xgrass_harness::tools::memory::MemoryTool;
@@ -1909,8 +1908,13 @@ impl ChatService {
         Ok(self.providers())
     }
 
-    /// Interrupt one live task the way the General `onInterrupt` setting says.
-    pub async fn interrupt_subagent(&self, sub_agent_id: i64) -> Result<Value, String> {
+    /// Interrupt one live task. `force_stop` is the worker composer stop
+    /// button: always cancel. Otherwise follow General `onInterrupt`.
+    pub async fn interrupt_subagent(
+        &self,
+        sub_agent_id: i64,
+        force_stop: bool,
+    ) -> Result<Value, String> {
         let subagents = self
             .inner
             .runtime
@@ -1918,11 +1922,15 @@ impl ChatService {
             .expect("runtime lock")
             .subagents
             .clone();
-        let result = subagents.interrupt(sub_agent_id).await?;
+        let result = subagents.interrupt_with(sub_agent_id, force_stop).await?;
         Ok(json!({
             "subAgentId": sub_agent_id,
             "interrupted": true,
-            "mode": subagents.interrupt_mode(),
+            "mode": if force_stop {
+                "stop"
+            } else {
+                subagents.interrupt_mode()
+            },
             "live": result.get("live").cloned().unwrap_or(json!(false)),
         }))
     }
@@ -13063,7 +13071,7 @@ mod tests {
         // an explicit interrupt must clear that and still stop the task.
         steering.store(true, Ordering::SeqCst);
 
-        let result = service.interrupt_subagent(sub.id).await.unwrap();
+        let result = service.interrupt_subagent(sub.id, false).await.unwrap();
 
         assert_eq!(result["interrupted"], true);
         assert_eq!(result["live"], true);
@@ -13232,6 +13240,80 @@ mod tests {
             "running"
         );
         assert_eq!(runtime.interrupt_mode(), "message");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn user_stop_cancels_even_when_interrupt_mode_is_message() {
+        let (service, root) = test_service("interrupt-user-stop").await;
+        let class = service
+            .inner
+            .classes
+            .create_class("worker", "", "prompt", Vec::new(), Vec::new(), Vec::new())
+            .unwrap();
+        let sub = service
+            .inner
+            .classes
+            .create_sub_agent(class.id, "agent-1")
+            .unwrap();
+        let task = service
+            .inner
+            .classes
+            .create_task(class.id, sub.id, "write the report", None)
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_task_status(task.id, "running")
+            .unwrap();
+        service
+            .inner
+            .classes
+            .set_sub_agent_status(sub.id, "working")
+            .unwrap();
+        service
+            .save_appearance(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("message".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let runtime = service.inner.runtime.read().unwrap().subagents.clone();
+        let (external, cancel, steering) = runtime.install_test_live(sub.id, "agent-1", task.id);
+        steering.store(true, Ordering::SeqCst);
+
+        let result = service.interrupt_subagent(sub.id, true).await.unwrap();
+
+        assert_eq!(result["interrupted"], true);
+        assert_eq!(result["live"], true);
+        assert_eq!(result["mode"], "stop");
+        assert!(cancel.lock().unwrap().is_cancelled());
+        assert!(!steering.load(Ordering::SeqCst));
+        assert!(external.lock().unwrap().is_empty());
+        assert_eq!(
+            service.inner.classes.get_task(task.id).unwrap().status,
+            "interrupted"
+        );
+        assert_eq!(
+            service.inner.classes.get_sub_agent(sub.id).unwrap().status,
+            "sleeping"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

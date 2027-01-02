@@ -43,7 +43,7 @@ import {
   useCodeBlockCollapsedDefault,
   usePresentationPolicy,
 } from "../lib/presentation-context";
-import { taskStatusKey } from "../lib/taskStatus";
+import { isTerminalTaskStatus, taskStatusKey } from "../lib/taskStatus";
 import {
   applyCompactJob,
   compactCommandError,
@@ -53,6 +53,7 @@ import {
 import {
   createPreviewLoader,
   hintToPayload,
+  shouldDropWorkerLiveEvent,
   type TaskPreviewHint,
 } from "../lib/taskPreview";
 import { taskComposerDraftKey } from "../lib/composerDraft";
@@ -595,6 +596,7 @@ export function TaskPreview({
       const agent = event.agent;
       const kind = typeof agent.event === "string" ? agent.event : "";
       if (!kind) return;
+      if (shouldDropWorkerLiveEvent(stopRequestedRef.current, kind)) return;
       const turn = typeof agent.turn === "number" ? agent.turn : 0;
       if (kind === "retry") {
         setRetry({
@@ -710,10 +712,8 @@ export function TaskPreview({
       if (kind === "message") {
         setPayload((current) =>
           current &&
-          (current.task.status === "completed" ||
-            current.task.status === "interrupted" ||
-            current.task.status === "failed" ||
-            current.task.status === "pending")
+          !isTerminalTaskStatus(current.task.status) &&
+          (current.task.status === "pending" || current.task.status === "sleeping")
             ? { ...current, task: { ...current.task, status: "running" } }
             : current,
         );
@@ -857,7 +857,10 @@ export function TaskPreview({
         fullRef.current = true;
         setFull(true);
       }
-      setPayload(data);
+      const incoming = stopRequestedRef.current
+        ? { ...data, task: { ...data.task, status: "interrupted" } }
+        : data;
+      setPayload(incoming);
       setSkills(skillsFromPayload(data));
       if (data.mode) setPlanMode(data.mode);
       sessionIdRef.current = data.task.sessionId ?? null;
@@ -888,7 +891,7 @@ export function TaskPreview({
         const entries = [
           ...resumeIfRunning(
             historyToEntries({ messages: data.messages, schedules: [] }).entries,
-            data.task.status,
+            stopRequestedRef.current ? "interrupted" : data.task.status,
           ),
         ];
         if (data.pendingQuestion) {
@@ -1105,6 +1108,7 @@ export function TaskPreview({
       previousStatus?: string;
     } = {},
   ) => {
+    stopRequestedRef.current = false;
     const entry = options.entry ?? userEntry(text, picked, { plan });
     const previousStatus = options.previousStatus ?? statusRef.current;
     if (!options.keepDraft) {
@@ -1263,7 +1267,6 @@ export function TaskPreview({
     ) {
       flushQueuedRef.current();
     }
-    if (!running) stopRequestedRef.current = false;
     wasRunningRef.current = running;
   }, [running]);
 
@@ -1399,8 +1402,18 @@ export function TaskPreview({
     stopRequestedRef.current = true;
     setQuestion(null);
     setPlanReview(null);
+    commitLiveStream(settleLiveMeter(liveStreamRef.current));
+    setPayload((current) =>
+      current
+        ? {
+            ...current,
+            task: { ...current.task, status: "interrupted" },
+            pendingQuestion: undefined,
+          }
+        : current,
+    );
     setEntries((previous) => settleLiveAssistants(previous, "aborted"));
-    void transport.interruptSubagent(subAgentId).catch(() => {
+    void transport.interruptSubagent(subAgentId, { mode: "stop" }).catch(() => {
       // The task may already have settled.
     });
   };

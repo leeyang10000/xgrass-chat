@@ -1391,11 +1391,17 @@ export const transport = {
     });
   },
 
-  /** Stop a live task according to the General interrupt setting. */
-  async interruptSubagent(subAgentId: number): Promise<void> {
+  /**
+   * Stop a live task. `mode: "stop"` cancels immediately (worker composer).
+   * Omit `mode` to follow the General interrupt setting (lead task card).
+   */
+  async interruptSubagent(
+    subAgentId: number,
+    options?: { mode?: "stop" },
+  ): Promise<void> {
     await requestJson(`/api/sub-agents/${subAgentId}/interrupt`, {
       method: "POST",
-      body: {},
+      body: options?.mode ? { mode: options.mode } : {},
     });
   },
 

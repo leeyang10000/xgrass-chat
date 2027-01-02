@@ -67,7 +67,10 @@ final class TaskRepository: ObservableObject {
 
     func interruptSubAgent(_ subAgentId: Int) async throws {
         guard subAgentId > 0 else { return }
-        _ = try await postJSON("/api/sub-agents/\(subAgentId)/interrupt", body: .object([:]))
+        _ = try await postJSON(
+            "/api/sub-agents/\(subAgentId)/interrupt",
+            body: .object(["mode": .string("stop")])
+        )
     }
 
     private func getJSON(_ path: String) async throws -> JSONValue {
