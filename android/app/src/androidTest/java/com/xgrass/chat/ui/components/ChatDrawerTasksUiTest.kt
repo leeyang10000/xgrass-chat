@@ -40,12 +40,12 @@ class ChatDrawerTasksUiTest {
             }
         }
         compose.onNodeWithContentDescription("Loading more tasks").assertIsDisplayed()
-        compose.onNodeWithText("Fix lint").assertDoesNotExist()
+        compose.onNodeWithText("#42 Fix lint").assertDoesNotExist()
         compose.runOnIdle {
             tasks.value = listOf(TaskCard(taskId = 42, title = "Fix lint", task = "Fix lint", status = "running"))
             loading.value = false
         }
-        compose.onNodeWithText("Fix lint").assertIsDisplayed().performClick()
+        compose.onNodeWithText("#42 Fix lint").assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(42, opened) }
     }
 
@@ -97,7 +97,7 @@ class ChatDrawerTasksUiTest {
                 )
             }
         }
-        compose.onNodeWithText("New task").assertIsDisplayed()
-        compose.onNodeWithText("Not started  #17").assertIsDisplayed()
+        compose.onNodeWithText("#17 New task").assertIsDisplayed()
+        compose.onNodeWithText("Not started").assertIsDisplayed()
     }
 }

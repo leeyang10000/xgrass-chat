@@ -269,6 +269,8 @@ data class TaskCard(
     val status: String = "pending",
     val capability: String? = null,
     val capabilityApp: String? = null,
+    /** RFC 3339 or epoch millis, as sent by the node. */
+    val createdAt: String? = null,
 ) {
     companion object {
         fun fromJson(o: JsonObject) = TaskCard(
@@ -283,6 +285,7 @@ data class TaskCard(
             status = o.str("status", "pending"),
             capability = o.strOrNull("capability"),
             capabilityApp = o.strOrNull("capabilityApp"),
+            createdAt = o.strOrNull("createdAt"),
         )
     }
 }

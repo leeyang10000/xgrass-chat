@@ -292,6 +292,8 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
     var status: String = "pending"
     var capability: String? = nil
     var capabilityApp: String? = nil
+    /// RFC 3339 or epoch millis, as sent by the node.
+    var createdAt: String? = nil
 
     static func from(_ o: JSONValue) -> TaskCard {
         TaskCard(taskId: o.int("taskId", o.int("task_id")),
@@ -301,7 +303,8 @@ struct TaskCard: Codable, Equatable, Sendable, Identifiable {
                  classId: o.int("classId", o.int("class_id")),
                  className: o.str("className", o.str("class_name")),
                  task: o.str("task"), title: o.str("title"), status: o.str("status", "pending"),
-                 capability: o.strOrNull("capability"), capabilityApp: o.strOrNull("capabilityApp"))
+                 capability: o.strOrNull("capability"), capabilityApp: o.strOrNull("capabilityApp"),
+                 createdAt: o.strOrNull("createdAt") ?? o.longOrNull("createdAt").map { String($0) })
     }
 }
 

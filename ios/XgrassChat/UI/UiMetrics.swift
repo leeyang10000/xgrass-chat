@@ -393,10 +393,7 @@ struct DrawerTaskDerivation: Equatable {
                        query: String, locale: String) -> DrawerTaskDerivation {
         let base = pageTasks.isEmpty ? recentTasks : pageTasks
         let running = base.reduce(0) { count, task in
-            switch task.status {
-            case "pending", "running", "waiting_user", "sleeping": return count + 1
-            default: return count
-            }
+            DrawerTaskRow.isRunning(task.status) ? count + 1 : count
         }
         let total = max(pageTotal, base.count)
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -406,12 +403,93 @@ struct DrawerTaskDerivation: Equatable {
         } else {
             visible = base.filter { task in
                 [task.title, task.task, task.subAgentName, task.className, "#\(task.taskId)", task.status,
-                 statusLabel(task.status, locale: locale)]
+                 statusLabel(task.status, locale: locale),
+                 DrawerTaskRow.statusLabel(task.status, locale: locale)]
                     .joined(separator: "\n").lowercased().contains(needle)
             }
         }
         return DrawerTaskDerivation(baseTasks: base, visibleTasks: visible,
                                     runningCount: running, totalCount: total)
+    }
+}
+
+/// Drawer task copy and glyphs, matching the desktop task sidebar.
+enum DrawerTaskRow {
+    enum Mark: Equatable { case idle, running, done, cancelled }
+
+    static func isRunning(_ status: String) -> Bool {
+        switch status {
+        case "running", "working", "retrying", "waiting_user": return true
+        default: return false
+        }
+    }
+
+    static func mark(_ status: String) -> Mark {
+        switch status {
+        case "completed": return .done
+        case "failed", "interrupted", "aborted": return .cancelled
+        default: return isRunning(status) ? .running : .idle
+        }
+    }
+
+    static func statusLabel(_ status: String, locale: String) -> String {
+        let en = locale == "en"
+        switch status {
+        case "draft": return en ? "Not started" : "未开始"
+        case "pending": return en ? "Queued" : "排队中"
+        case "running", "working": return en ? "Working" : "运行中"
+        case "retrying": return en ? "Retrying…" : "正在重试…"
+        case "waiting_user": return en ? "Waiting for you" : "等待用户"
+        case "interrupted", "aborted": return en ? "Interrupted" : "已中断"
+        case "sleeping": return en ? "Sleeping" : "空闲"
+        case "completed": return en ? "Completed" : "已完成"
+        case "failed": return en ? "Failed" : "失败"
+        default: return status
+        }
+    }
+
+    /// `#id` plus the short title, else the first line of the instruction.
+    static func title(_ task: TaskCard) -> String {
+        var label = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if label.isEmpty {
+            label = task.task.split(whereSeparator: \.isNewline)
+                .lazy.map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty } ?? ""
+        }
+        return label.isEmpty ? "#\(task.taskId)" : "#\(task.taskId) \(label)"
+    }
+
+    static func meta(_ task: TaskCard, locale: String, timeZone: TimeZone = .current) -> String {
+        [task.subAgentName, statusLabel(task.status, locale: locale),
+         timestamp(task.createdAt, timeZone: timeZone) ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// `M/d HH:mm`, the desktop sidebar's stamp.
+    static func timestamp(_ raw: String?, timeZone: TimeZone = .current) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        let date: Date
+        if let millis = Double(raw) {
+            guard millis > 0 else { return nil }
+            date = Date(timeIntervalSince1970: millis / 1000)
+        } else {
+            // Minute precision is enough; drop fractional seconds of any length.
+            let whole = raw.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+            guard let parsed = isoFormatter.date(from: whole) else { return nil }
+            date = parsed
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        return String(format: "%d/%d %02d:%02d", parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    static func summary(running: Int, total: Int, locale: String) -> String {
+        let en = locale == "en"
+        if running > 0 { return en ? "\(running) in progress" : "\(running) 进行中" }
+        return en ? "\(total) tasks" : "\(total) 项"
     }
 }
 

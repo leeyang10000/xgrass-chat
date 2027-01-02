@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -31,6 +32,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -40,7 +44,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.Close
@@ -71,7 +77,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -97,10 +102,12 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.xgrass.chat.AppContainer
@@ -601,8 +608,6 @@ fun ChatDrawer(
                     .focusRequester(focus).focusable().semantics { paneTitle = if (en) "Navigation drawer" else "导航抽屉" },
             ) {
                 val scale = LocalXFontScale.current
-                Text("Xgrass", color = c.text, style = XType.base(26 * scale, 1.25f, FontWeight.SemiBold),
-                    modifier = Modifier.padding(start = 20.dp, top = 6.dp, bottom = 18.dp))
                 val recentFallback = rememberFallbackTasks(
                     chat = chat,
                     enabled = taskItems.isEmpty(),
@@ -613,27 +618,17 @@ fun ChatDrawer(
                     deriveDrawerTaskSummary(baseTasks, taskQuery, en, taskTotal)
                 }
                 val tasks = summary.tasks
-                val countLabel = if (en) "${summary.running} running · ${summary.total} total"
-                else "运行中 ${summary.running} · 共 ${summary.total}"
-                Column(Modifier.padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    DrawerEntry(null, if (en) "Chat" else "当前对话", onDismiss)
-                    DrawerEntry(Icons.Outlined.Apps, if (en) "Apps" else "应用中心", onOpenApps)
+                Box(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp)) {
+                    DrawerMainAgentCard(summary.running, summary.total, en, onDismiss)
                 }
-                Row(
-                    Modifier.padding(start = 22.dp, end = 22.dp, top = 20.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(if (en) "Tasks" else "任务", color = c.secondary,
-                        style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
-                        modifier = Modifier.semantics { heading() })
-                    Spacer(Modifier.weight(1f))
-                    Text(countLabel, color = c.tertiary, style = XType.caption(scale))
-                }
-                Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                Column(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp)) {
+                    DrawerEntry(Icons.Outlined.GridView, if (en) "Apps" else "应用中心", onClick = onOpenApps)
                     DrawerNewTaskButton(en = en, creating = creatingTask, onClick = { createTask() })
                 }
-                Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
-                    DrawerTaskSearch(taskQuery, en) { taskQuery = it }
+                if (summary.total > 0 || taskQuery.isNotBlank()) {
+                    Box(Modifier.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp)) {
+                        DrawerTaskSearch(taskQuery, en) { taskQuery = it }
+                    }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     LaunchedEffect(open, taskListState, taskHasMore, taskBeforeId, taskItems.size) {
@@ -651,34 +646,46 @@ fun ChatDrawer(
                         tasks = tasks,
                         loading = taskLoading,
                         query = taskQuery,
+                        hasMore = taskHasMore && taskBeforeId != null,
                         en = en,
                         listState = taskListState,
                         onOpenTask = onOpenTask,
                     )
-                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(32.dp)
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, c.bg))))
                 }
                 val account by container.connections.account.collectAsState()
                 val email = account.user?.email?.takeIf { it.isNotBlank() }
-                Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 8.dp),
+                val identity = connectionChromeIdentity(email, session?.label, connectionRouteLabel(session?.source, en), session != null)
+                val chip = connectionChipColors(chat.streamStatus, c)
+                Box(Modifier.fillMaxWidth().height(UiRadius.hairline).background(c.border))
+                Row(Modifier.fillMaxWidth().background(c.bgSoft.copy(alpha = c.bgSoft.alpha * 0.45f))
+                    .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onOpenConnection)
-                        .padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(32.dp).background(c.blueSoft, CircleShape), contentAlignment = Alignment.Center) {
-                            if (email == null) BrandMark(22.dp)
-                            else Text(email.take(1).uppercase(), color = c.blue, style = XType.base(13f, 1.3f, FontWeight.SemiBold))
+                    Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(UiRadius.md))
+                        .clickable(role = Role.Button, onClickLabel = if (en) "Account and device" else "账号与设备", onClick = onOpenConnection)
+                        .padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (identity.secondary.isNotEmpty()) {
+                            Text(
+                                identity.secondary,
+                                color = chip.content,
+                                style = XType.base(minOf(11 * scale, 16f), 1.2f, FontWeight.Medium),
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .background(chip.background, RoundedCornerShape(UiRadius.pill))
+                                    .border(UiRadius.hairline, chip.border, RoundedCornerShape(UiRadius.pill))
+                                    .padding(horizontal = 9.dp, vertical = 2.dp),
+                            )
                         }
-                        Spacer(Modifier.width(8.dp))
                         Text(
-                            email ?: if (en) "Sign in" else "登录账号",
+                            identity.primary,
                             color = c.text,
-                            style = XType.base(13 * scale, 1.3f, FontWeight.Medium),
+                            style = XType.base(13 * scale, 1.3f),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            overflow = TextOverflow.MiddleEllipsis,
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.text, iconSize = 20.dp)
+                    XInlineIconButton(Icons.Outlined.Settings, if (en) "Settings" else "设置", onOpenSettings, tint = c.secondary, iconSize = 20.dp)
                 }
             }
         // Transform the existing layer only: changing its constraints would reflow the transcript.
@@ -792,36 +799,65 @@ internal fun DrawerTaskListBody(
     en: Boolean,
     listState: LazyListState,
     modifier: Modifier = Modifier,
+    hasMore: Boolean = false,
     onOpenTask: (Int) -> Unit,
 ) {
     val c = LocalXColors.current
     val scale = LocalXFontScale.current
+    if (!loading && tasks.isEmpty() && !hasMore) {
+        val searching = query.isNotBlank()
+        Column(
+            modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(if (searching) Icons.Outlined.Search else Icons.Outlined.Checklist, null,
+                tint = c.tertiary, modifier = Modifier.size(24.dp))
+            Text(
+                if (searching) (if (en) "No matching tasks" else "没有匹配的任务")
+                else (if (en) "No tasks yet" else "暂无任务"),
+                color = c.secondary, style = XType.base(14 * scale, 1.4f, FontWeight.SemiBold),
+                textAlign = TextAlign.Center,
+            )
+            if (!searching) {
+                Text(
+                    if (en) "Tasks you create or the main agent dispatches appear here."
+                    else "你新建的任务和主智能体派发的子任务会显示在这里。",
+                    color = c.secondary, style = XType.base(13 * scale, 1.45f),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.widthIn(max = (220 * scale).dp),
+                )
+            }
+        }
+        return
+    }
     LazyColumn(
         state = listState,
-        modifier = modifier.fillMaxSize().padding(horizontal = 10.dp),
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(6.dp),
     ) {
         items(tasks, key = { it.taskId }) { task -> DrawerTask(task) { onOpenTask(task.taskId) } }
-        item {
-            Box(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
-                contentAlignment = if (loading || tasks.isEmpty()) Alignment.Center else Alignment.CenterStart,
-            ) {
-                when {
-                    loading -> CircularProgressIndicator(
-                        Modifier.size(20.dp).semantics {
-                            contentDescription = if (en) "Loading more tasks" else "正在加载任务"
-                        },
-                        color = c.secondary,
-                        strokeWidth = 2.dp,
-                    )
-                    tasks.isEmpty() -> Text(
-                        if (query.trim().isNotEmpty()) (if (en) "No matching tasks" else "没有匹配的任务")
-                        else (if (en) "No tasks yet" else "暂无任务"),
-                        color = c.secondary, style = XType.body(scale),
-                    )
+        if (loading || tasks.isEmpty()) {
+            // The idle row keeps the list measurable so older pages still load.
+            item {
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                    if (loading) {
+                        CircularProgressIndicator(
+                            Modifier.size(20.dp).semantics {
+                                contentDescription = if (en) "Loading more tasks" else "正在加载任务"
+                            },
+                            color = c.secondary,
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Text(
+                            if (query.isNotBlank()) (if (en) "No matching tasks" else "没有匹配的任务")
+                            else (if (en) "No tasks yet" else "暂无任务"),
+                            color = c.secondary, style = XType.base(14 * scale, 1.4f, FontWeight.SemiBold),
+                        )
+                    }
                 }
             }
-            Spacer(Modifier.height(32.dp))
         }
     }
 }
@@ -841,33 +877,12 @@ private class DrawerDraftSync(var initialLoading: Boolean) {
 
 @Composable
 internal fun DrawerNewTaskButton(en: Boolean, creating: Boolean, onClick: () -> Unit) {
-    val c = LocalXColors.current
-    val scale = LocalXFontScale.current
-    val shape = RoundedCornerShape(UiRadius.md)
-    val content = if (creating) c.secondary else c.text
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .clip(shape)
-            .background(c.surfaceStrong, shape)
-            .border(1.dp, c.borderStrong, shape)
-            .clickable(enabled = !creating, role = Role.Button, onClick = onClick)
-            .semantics {
-                if (creating) stateDescription = if (en) "Creating task" else "正在新建任务"
-            }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-    ) {
-        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-            if (creating) {
-                CircularProgressIndicator(Modifier.size(16.dp), color = c.secondary, strokeWidth = 2.dp)
-            } else {
-                Icon(Icons.Outlined.Add, contentDescription = null, tint = content, modifier = Modifier.size(20.dp))
-            }
-        }
-        Text(newTaskLabel(en), color = content, style = XType.base(15 * scale, 1.3f, FontWeight.Medium),
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
+    DrawerEntry(
+        Icons.Outlined.Add, newTaskLabel(en),
+        busy = creating,
+        busyLabel = if (en) "Creating task" else "正在新建任务",
+        onClick = onClick,
+    )
 }
 
 @Composable
@@ -875,19 +890,19 @@ private fun DrawerTaskSearch(query: String, en: Boolean, onChange: (String) -> U
     val c = LocalXColors.current
     val scale = LocalXFontScale.current
     val shape = RoundedCornerShape(UiRadius.md)
-    val fieldStyle = XType.caption(scale)
+    val fieldStyle = XType.base(14 * scale, 1.3f)
     Row(
-        Modifier.fillMaxWidth().height(44.dp)
+        Modifier.fillMaxWidth().height(48.dp)
             .border(1.dp, c.borderStrong, shape)
             .background(c.surface, shape)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(Icons.Outlined.Search, contentDescription = null, tint = c.tertiary, modifier = Modifier.size(16.dp))
         Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
             if (query.isEmpty()) {
-                Text(if (en) "Search tasks" else "搜索任务", color = c.tertiary, style = fieldStyle)
+                Text(if (en) "Search tasks…" else "搜索任务…", color = c.tertiary, style = fieldStyle)
             }
             BasicTextField(
                 value = query,
@@ -912,18 +927,83 @@ private fun DrawerTaskSearch(query: String, en: Boolean, onChange: (String) -> U
     }
 }
 
+/** Brand card for the main-agent conversation, with the task count pill. */
 @Composable
-private fun DrawerEntry(icon: ImageVector?, title: String, onClick: () -> Unit) {
+private fun DrawerMainAgentCard(running: Int, total: Int, en: Boolean, onClick: () -> Unit) {
     val c = LocalXColors.current
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
-        .background(if (icon == null) c.bgSoft else Color.Transparent).clickable(role = Role.Button, onClick = onClick)
-        .semantics { selected = icon == null }.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
-            if (icon == null) BrandMark(26.dp) else Icon(icon, null, tint = c.text, modifier = Modifier.size(20.dp))
+    val scale = LocalXFontScale.current
+    val shape = RoundedCornerShape(UiRadius.lg)
+    val summary = drawerSummaryLabel(running, total, en)
+    // The drawer only opens over the main conversation, so this card is always current.
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clip(shape)
+            .background(c.blueSoft, shape)
+            .border(1.dp, c.blueBorder, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .clearAndSetSemantics {
+                role = Role.Button
+                selected = true
+                contentDescription = if (en) "Xgrass · Show main-agent conversation" else "Xgrass · 显示主智能体对话"
+                if (total > 0) stateDescription = summary
+            }
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        BrandMark(36.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Xgrass", color = c.text, style = XType.base(16 * scale, 1.3f, FontWeight.SemiBold),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (en) "Main agent" else "主智能体", color = c.secondary, style = XType.base(13 * scale, 1.3f),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Spacer(Modifier.width(12.dp))
-        Text(title, color = c.text, style = XType.base(16 * LocalXFontScale.current, 1.3f,
-            if (icon == null) FontWeight.Medium else FontWeight.Normal), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (total > 0) {
+            val tint = if (running > 0) c.primaryForeground else c.blueStrong
+            Row(
+                Modifier.background(if (running > 0) c.blueStrong else c.surface, RoundedCornerShape(UiRadius.pill))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(if (running > 0) Icons.Outlined.MonitorHeart else Icons.Outlined.Checklist, null,
+                    tint = tint, modifier = Modifier.size(14.dp))
+                Text(if (scale > 1.3f) "${if (running > 0) running else total}" else summary,
+                    color = tint, style = XType.base(12 * scale, 1.35f), maxLines = 1)
+            }
+        }
+    }
+}
+
+/** Peer drawer entries (app center, new task) share this row. */
+@Composable
+private fun DrawerEntry(
+    icon: ImageVector,
+    title: String,
+    busy: Boolean = false,
+    busyLabel: String = "",
+    onClick: () -> Unit,
+) {
+    val c = LocalXColors.current
+    val scale = LocalXFontScale.current
+    val content = if (busy) c.secondary else c.text
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(UiRadius.md))
+            .clickable(enabled = !busy, role = Role.Button, onClick = onClick)
+            .semantics { if (busy) stateDescription = busyLabel }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (busy) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = c.secondary, strokeWidth = 2.dp)
+            } else {
+                Icon(icon, contentDescription = null, tint = content, modifier = Modifier.size(20.dp))
+            }
+        }
+        Text(title, color = content, style = XType.base(15 * scale, 1.3f, FontWeight.Medium),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -932,16 +1012,25 @@ private fun DrawerTask(task: TaskCard, onClick: () -> Unit) {
     val c = LocalXColors.current
     val en = LocalAppLocale.current == "en"
     val scale = LocalXFontScale.current
-    val tone = drawerTaskTone(task.status)
-    val status = drawerTaskStatus(task.status, en)
-    Column(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button, onClick = onClick)
-        .padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(drawerTaskTitle(task, en),
-            color = c.text, style = XType.base(15 * scale, 1.3f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(tone)
-            val agent = task.subAgentName.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-            Text("$status  #${task.taskId}$agent", color = c.secondary, style = XType.caption(scale),
+    val meta = remember(task.subAgentName, task.status, task.createdAt, en) { drawerTaskMeta(task, en) }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(UiRadius.md))
+        .clickable(role = Role.Button, onClick = onClick)
+        .padding(horizontal = 14.dp, vertical = 9.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(width = 20.dp, height = (20 * scale).dp), contentAlignment = Alignment.Center) {
+            when (drawerTaskMark(task.status)) {
+                DrawerTaskMark.Done -> Box(Modifier.size(7.dp).background(c.green, CircleShape))
+                DrawerTaskMark.Idle -> Box(Modifier.size(7.dp).background(c.tertiary, CircleShape))
+                DrawerTaskMark.Cancelled -> Icon(Icons.Outlined.Close, null, tint = c.tertiary, modifier = Modifier.size(16.dp))
+                DrawerTaskMark.Running -> CircularProgressIndicator(
+                    Modifier.size(13.dp), color = c.tertiary, strokeWidth = 1.5.dp,
+                    trackColor = c.tertiary.copy(alpha = 0.25f),
+                )
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(drawerTaskTitle(task),
+                color = c.text, style = XType.base(15 * scale, 1.3f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(meta, color = c.secondary, style = XType.base(12 * scale, 1.35f),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

@@ -137,7 +137,7 @@ final class DrawerInteractionPolicyTests: XCTestCase {
     func testDrawerTaskDerivationSharesCountsAndFiltering() {
         let running = TaskCard(taskId: 3, subAgentName: "dev", task: "Build", status: "running")
         let done = TaskCard(taskId: 2, task: "Ship", status: "completed")
-        let cached = TaskCard(taskId: 1, task: "Old", status: "pending")
+        let cached = TaskCard(taskId: 1, task: "Old", status: "working")
         let derivation = DrawerTaskDerivation.derive(
             pageTasks: [], recentTasks: [running, done], pageTotal: 5, query: "", locale: "zh"
         )

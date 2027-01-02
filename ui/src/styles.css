@@ -12323,7 +12323,8 @@ html.tauri .attachment-preview-card[data-kind="video"] {
   color: var(--tertiary);
 }
 
-.task-sidebar-search:focus-within {
+/* The task rail's search box stays unchanged on focus. */
+.task-sidebar:not(#task-sidebar) .task-sidebar-search:focus-within {
   border-color: var(--ring);
   box-shadow: var(--focus-ring);
 }

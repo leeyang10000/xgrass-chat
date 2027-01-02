@@ -13,7 +13,7 @@ final class NewTaskParsingTests: XCTestCase {
         XCTAssertFalse(created.reused)
         XCTAssertEqual(created.task, TaskCard(taskId: 17, sessionId: nil, subAgentId: 4, subAgentName: "task",
                                               classId: 2, className: "general", task: "", title: "新任务",
-                                              status: "draft"))
+                                              status: "draft", createdAt: "2027-01-03T00:00:00Z"))
     }
 
     func testNullFieldsAndMissingItemStillParse() throws {
@@ -60,6 +60,25 @@ final class NewTaskParsingTests: XCTestCase {
         XCTAssertEqual(TaskDraft.emptyHint(locale: "en"), "Send a message to start this task")
         XCTAssertEqual(TaskDraft.provisionalTitle("\n  整理  周报 \n第二行"), "整理 周报")
         XCTAssertEqual(TaskDraft.provisionalTitle(String(repeating: "a", count: 50)), String(repeating: "a", count: 40) + "…")
+    }
+
+    func testDrawerRowMatchesDesktopSidebar() {
+        let card = TaskCard.from(["taskId": 17, "subAgentName": "task", "title": "你好", "status": "completed",
+                                  "createdAt": "2027-01-02T16:44:54.441817+00:00"])
+        let zone = TimeZone(secondsFromGMT: 8 * 3600)!
+        XCTAssertEqual(DrawerTaskRow.title(card), "#17 你好")
+        XCTAssertEqual(DrawerTaskRow.title(TaskCard(taskId: 3, task: "\n one \ntwo")), "#3 one")
+        XCTAssertEqual(DrawerTaskRow.title(TaskCard(taskId: 3)), "#3")
+        XCTAssertEqual(DrawerTaskRow.meta(card, locale: "zh", timeZone: zone), "task · 已完成 · 1/3 00:44")
+        XCTAssertEqual(DrawerTaskRow.meta(TaskCard(taskId: 3, status: "draft"), locale: "en"), "Not started")
+        XCTAssertEqual(DrawerTaskRow.timestamp("1796229894000", timeZone: zone),
+                       DrawerTaskRow.timestamp("2026-12-02T16:44:54Z", timeZone: zone))
+        XCTAssertNil(DrawerTaskRow.timestamp("soon"))
+        XCTAssertEqual(DrawerTaskRow.mark("interrupted"), .cancelled)
+        XCTAssertEqual(DrawerTaskRow.mark("waiting_user"), .running)
+        XCTAssertEqual(DrawerTaskRow.mark("draft"), .idle)
+        XCTAssertEqual(DrawerTaskRow.summary(running: 0, total: 17, locale: "zh"), "17 项")
+        XCTAssertEqual(DrawerTaskRow.summary(running: 2, total: 17, locale: "en"), "2 in progress")
     }
 
     func testDraftIsIdleEverywhere() {

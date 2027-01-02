@@ -28,11 +28,12 @@ class DrawerNewTaskTest {
 
     @Test
     fun draftIsIdleAndNotCountedAsRunning() {
-        assertEquals(StatusTone.Idle, drawerTaskTone("draft"))
-        assertEquals(StatusTone.Progress, drawerTaskTone("running"))
+        assertEquals(DrawerTaskMark.Idle, drawerTaskMark("draft"))
+        assertEquals(DrawerTaskMark.Running, drawerTaskMark("running"))
+        assertEquals(DrawerTaskMark.Cancelled, drawerTaskMark("interrupted"))
         assertEquals("未开始", drawerTaskStatus("draft", en = false))
         assertEquals("Not started", drawerTaskStatus("draft", en = true))
-        assertEquals("Waiting", drawerTaskStatus("waiting_user", en = true))
+        assertEquals("Waiting for you", drawerTaskStatus("waiting_user", en = true))
         assertEquals("Completed", drawerTaskStatus("completed", en = true))
 
         val tasks = listOf(draft, done)
@@ -45,11 +46,24 @@ class DrawerNewTaskTest {
 
     @Test
     fun rowTitlePrefersShortTitleThenFirstLine() {
-        assertEquals("新任务", drawerTaskTitle(draft, en = false))
-        assertEquals("Short", drawerTaskTitle(done.copy(title = "Short"), en = true))
-        assertEquals("one", drawerTaskTitle(done.copy(task = "\n one \ntwo"), en = true))
-        assertEquals("Task #12", drawerTaskTitle(done.copy(task = ""), en = true))
-        assertEquals("任务 #12", drawerTaskTitle(done.copy(task = ""), en = false))
+        assertEquals("#17 新任务", drawerTaskTitle(draft))
+        assertEquals("#12 Short", drawerTaskTitle(done.copy(title = "Short")))
+        assertEquals("#12 one", drawerTaskTitle(done.copy(task = "\n one \ntwo")))
+        assertEquals("#12", drawerTaskTitle(done.copy(task = "")))
+    }
+
+    @Test
+    fun rowMetaAndSummaryMatchDesktopSidebar() {
+        val zone = java.time.ZoneOffset.ofHours(8)
+        val card = TaskCard.fromJson(JsonParser.parseString(
+            """{"taskId":17,"subAgentName":"task","status":"completed","createdAt":"2027-01-02T16:44:54.441817+00:00"}""",
+        ).asJsonObject)
+        assertEquals("task · 已完成 · 1/3 00:44", drawerTaskMeta(card, en = false, zone = zone))
+        assertEquals("Not started", drawerTaskMeta(draft, en = true, zone = zone))
+        assertEquals("12/3 00:44", drawerTaskTime("1796229894000", zone))
+        assertNull(drawerTaskTime("soon", zone))
+        assertEquals("17 项", drawerSummaryLabel(0, 17, en = false))
+        assertEquals("2 in progress", drawerSummaryLabel(2, 17, en = true))
     }
 
     @Test

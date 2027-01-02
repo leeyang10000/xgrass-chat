@@ -49,6 +49,7 @@ struct ChatScreen: View {
                         label: session.label,
                         insets: insets,
                         isPresented: drawerOpen,
+                        streamStatus: chat.state.streamStatus,
                         appearance: appearance.state,
                         dark: c.dark
                     ),
@@ -59,6 +60,7 @@ struct ChatScreen: View {
                         repository: taskRepository,
                         safeInsets: insets,
                         isPresented: drawerOpen,
+                        streamStatus: chat.state.streamStatus,
                         onClose: { closeDrawer() },
                         onOpenConnection: { closeDrawer(); onOpenConnection() },
                         onOpenSettings: { closeDrawer(); onOpenSettings() },
@@ -194,6 +196,7 @@ private struct DrawerPanelKey: Equatable {
     let label: String
     let insets: EdgeInsets
     let isPresented: Bool
+    let streamStatus: String
     let appearance: AppearanceState
     let dark: Bool
 }
@@ -742,6 +745,7 @@ struct DrawerView: View {
     @ObservedObject var repository: TaskRepository
     var safeInsets: EdgeInsets = EdgeInsets()
     let isPresented: Bool
+    var streamStatus: String = "open"
     var onClose: () -> Void
     var onOpenConnection: () -> Void
     var onOpenSettings: () -> Void
@@ -783,68 +787,43 @@ struct DrawerView: View {
 
     var body: some View {
         let derived = derivedTasks
+        let searching = !taskQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 0) {
-            HStack(alignment: .center) {
-                Text("Xgrass")
-                    .font(.system(size: 26 * scale, weight: .semibold))
-                    .foregroundStyle(c.text)
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, safeInsets.top + 6)
-            .padding(.bottom, 18)
-
-            VStack(alignment: .leading, spacing: 2) {
-                DrawerNavRow(brand: true, title: en ? "Chat" : "当前对话", selected: true, action: onClose)
-                DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
-            }
-            .padding(.horizontal, 10)
-
-            taskListChrome(derived)
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    taskRows(derived)
-                }
+            DrawerMainAgentCard(running: derived.runningCount, total: derived.totalCount, action: onClose)
                 .padding(.horizontal, 10)
-                .padding(.bottom, UiSpace.huge)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollDismissesKeyboard(.interactively)
-            .overlay(alignment: .bottom) {
-                LinearGradient(colors: [c.bg.opacity(0), c.bg], startPoint: .top, endPoint: .bottom)
-                    .overlay(alignment: .bottom) {
-                        LinearGradient(colors: [c.overlay.opacity(0), c.overlay.opacity(c.dark ? 0.2 : 0.09)],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: UiSpace.lg)
-                    }
-                    .frame(height: UiSpace.huge)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+                .padding(.top, safeInsets.top + UiSpace.md)
 
-            HStack(spacing: 2) {
-                Button(action: onOpenConnection) {
-                    HStack(spacing: 8) {
-                        drawerAvatar
-                        Text(connections.account?.user.email ?? (en ? "Sign in" : "登录账号"))
-                            .font(.system(size: 13 * scale, weight: .medium))
-                            .foregroundStyle(c.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 4)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(en ? "Account and device" : "账号与设备")
-
-                drawerIconButton("gearshape", en ? "Settings" : "设置", onOpenSettings)
+            VStack(spacing: UiSpace.xxs) {
+                DrawerNavRow(systemName: "square.grid.2x2", title: en ? "Apps" : "应用中心", action: onOpenApps)
+                DrawerNavRow(systemName: "plus", title: TaskDraft.buttonLabel(locale: locale),
+                             busy: taskList.creating,
+                             busyLabel: en ? "Creating task" : "正在新建任务",
+                             action: createTask)
+                    .accessibilityIdentifier("drawer-new-task")
             }
             .padding(.horizontal, 10)
-            .padding(.top, 6)
-            .padding(.bottom, safeInsets.bottom + 8)
+            .padding(.top, UiSpace.md)
+
+            if derived.totalCount > 0 || searching {
+                searchField
+                    .padding(.horizontal, 10)
+                    .padding(.top, UiSpace.md)
+                    .padding(.bottom, UiSpace.xs)
+            }
+
+            GeometryReader { geo in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        taskRows(derived, searching: searching, minEmptyHeight: max(0, geo.size.height - 12))
+                    }
+                    .padding(UiSpace.sm)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .accessibilityLabel(en ? "Tasks" : "任务")
+
+            footer
         }
         .padding(.leading, safeInsets.leading)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -858,35 +837,14 @@ struct DrawerView: View {
         }
     }
 
-    @ViewBuilder
-    private func taskListChrome(_ derived: DrawerTaskDerivation) -> some View {
-        let running = derived.runningCount
-        let total = derived.totalCount
-        HStack {
-            Text(en ? "Tasks" : "任务")
-                .font(.system(size: 13 * scale, weight: .medium))
-                .foregroundStyle(c.secondary)
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Text(en ? "\(running) running · \(total) total" : "运行中 \(running) · 共 \(total)")
-                .font(.system(size: 11 * scale))
-                .foregroundStyle(c.tertiary)
-        }
-        .padding(.horizontal, 22)
-        .padding(.top, UiSpace.xxl)
-        .padding(.bottom, UiSpace.sm)
-
-        DrawerNewTaskButton(title: TaskDraft.buttonLabel(locale: locale),
-                            busyLabel: en ? "Creating task" : "正在新建任务",
-                            busy: taskList.creating,
-                            action: createTask)
-            .padding(.horizontal, 10)
-            .padding(.bottom, UiSpace.md)
-
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(c.tertiary)
-            TextField(en ? "Search tasks" : "搜索任务", text: $taskQuery)
-                .font(.system(size: 12 * scale)).foregroundStyle(c.text)
+    private var searchField: some View {
+        HStack(spacing: UiSpace.sm) {
+            Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(c.tertiary)
+                .accessibilityHidden(true)
+            TextField(en ? "Search tasks…" : "搜索任务…", text: $taskQuery)
+                .font(.system(size: 14 * scale)).foregroundStyle(c.text)
+                .autocorrectionDisabled()
+                .accessibilityLabel(en ? "Search tasks" : "搜索任务")
             if !taskQuery.isEmpty {
                 Button { taskQuery = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(c.tertiary)
@@ -894,57 +852,45 @@ struct DrawerView: View {
                 }.buttonStyle(.plain).accessibilityLabel(en ? "Clear search" : "清空搜索")
             }
         }
-        .padding(.horizontal, 9)
-        .frame(height: 44)
+        .padding(.horizontal, 10)
+        .frame(minHeight: UiMetrics.touchTarget)
         .background(c.surface)
         .clipShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
-                .stroke(c.borderStrong, lineWidth: 1)
+                .strokeBorder(c.borderStrong, lineWidth: 1)
         )
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
     }
 
     @ViewBuilder
-    private func taskRows(_ derived: DrawerTaskDerivation) -> some View {
+    private func taskRows(_ derived: DrawerTaskDerivation, searching: Bool, minEmptyHeight: CGFloat) -> some View {
         let tasks = derived.visibleTasks
-        let needle = taskQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         ForEach(tasks) { task in
             Button { onOpenTask(task.taskId) } label: {
-                VStack(alignment: .leading, spacing: UiSpace.xs) {
-                    Text((task.title.isEmpty ? task.task : task.title).isEmpty
-                         ? (en ? "Task #\(task.taskId)" : "任务 #\(task.taskId)")
-                         : (task.title.isEmpty ? task.task : task.title))
-                        .font(.system(size: 15 * scale))
-                        .foregroundStyle(c.text)
-                        .lineLimit(1)
-                    HStack(spacing: UiSpace.sm) {
-                        if TaskDraft.isDraft(task.status) {
-                            Circle().strokeBorder(statusColor(task.status, c), lineWidth: 1.2)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-                        } else {
-                            Circle().fill(statusColor(task.status, c)).frame(width: 6, height: 6)
-                        }
-                        Text(statusLabel(task.status, locale: locale)).fixedSize()
-                        Text("#\(task.taskId)").monospacedDigit()
-                        if !task.subAgentName.isEmpty { Text("· \(task.subAgentName)") }
+                HStack(alignment: .top, spacing: 10) {
+                    DrawerTaskMark(mark: DrawerTaskRow.mark(task.status), animated: isPresented)
+                        .frame(width: 20, height: 20 * scale)
+                    VStack(alignment: .leading, spacing: UiSpace.xxs) {
+                        Text(DrawerTaskRow.title(task))
+                            .font(.system(size: 15 * scale))
+                            .foregroundStyle(c.text)
+                        Text(DrawerTaskRow.meta(task, locale: locale))
+                            .font(.system(size: 12 * scale))
+                            .foregroundStyle(c.secondary)
                     }
-                    .font(.system(size: 12 * scale))
-                    .foregroundStyle(c.secondary)
                     .lineLimit(1)
                 }
-                .padding(.horizontal, UiSpace.lg)
-                .padding(.vertical, UiSpace.md)
+                .padding(.horizontal, UiSpace.lg + 2)
+                .padding(.vertical, 9)
                 .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DrawerPressStyle())
         }
 
         let list = taskList
-        if isPresented && list.hasMore && list.beforeId != nil {
+        let paging = list.hasMore && list.beforeId != nil
+        if isPresented && paging {
             Color.clear
                 .frame(height: 1)
                 .accessibilityHidden(true)
@@ -960,60 +906,172 @@ struct DrawerView: View {
                 .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget)
                 .accessibilityLabel(en ? "Loading more tasks" : "正在加载任务")
         } else if tasks.isEmpty {
-            Text(needle.isEmpty
-                 ? (en ? "No tasks yet" : "暂无任务")
-                 : (en ? "No matching tasks" : "没有匹配的任务"))
-                .font(.system(size: 14 * scale))
-                .foregroundStyle(c.secondary)
-                .padding(.horizontal, UiSpace.lg)
-                .padding(.vertical, UiSpace.md)
+            VStack(spacing: UiSpace.md) {
+                Image(systemName: searching ? "magnifyingglass" : "checklist")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(c.tertiary)
+                    .accessibilityHidden(true)
+                Text(searching
+                     ? (en ? "No matching tasks" : "没有匹配的任务")
+                     : (en ? "No tasks yet" : "暂无任务"))
+                    .font(.system(size: 14 * scale, weight: .semibold))
+                    .foregroundStyle(c.secondary)
+                if !searching {
+                    Text(en ? "Tasks you create or the main agent dispatches appear here."
+                            : "你新建的任务和主智能体派发的子任务会显示在这里。")
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 220 * scale)
+                }
+            }
+            .padding(.horizontal, UiSpace.xl)
+            .padding(.vertical, UiSpace.xxxl)
+            .frame(maxWidth: .infinity, minHeight: minEmptyHeight)
+            .accessibilityElement(children: .combine)
         }
     }
 
-    private var drawerAvatar: some View {
-        ZStack {
-            Circle().fill(c.blueSoft)
-            if connections.account != nil {
-                Text(String((connections.account?.user.email ?? "U").prefix(1)).uppercased())
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(c.blue)
-            } else {
-                BrandMark(size: 22)
+    private var footer: some View {
+        let identity = connectionChromeIdentity(
+            email: connections.account?.user.email,
+            deviceLabel: session.label,
+            route: connectionRouteLabel(source: session.source, locale: locale),
+            connected: true
+        )
+        let chip = connectionChipColors(streamStatus: streamStatus, c: c)
+        return HStack(spacing: UiSpace.xxs) {
+            Button(action: onOpenConnection) {
+                HStack(spacing: UiSpace.sm) {
+                    if !identity.secondary.isEmpty {
+                        Text(identity.secondary)
+                            .font(.system(size: min(11 * scale, 16), weight: .medium))
+                            .foregroundStyle(chip.content)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(chip.background))
+                            .overlay(Capsule().strokeBorder(chip.border, lineWidth: 0.5))
+                            .fixedSize()
+                    }
+                    Text(identity.primary)
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, UiSpace.md)
+                .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(DrawerPressStyle())
+            .accessibilityLabel(en ? "Account and device" : "账号与设备")
+            .accessibilityValue([identity.primary, identity.secondary,
+                                 connectionStreamCopy(streamStatus: streamStatus, locale: locale)]
+                .filter { !$0.isEmpty }.joined(separator: ", "))
+
+            drawerIconButton("gearshape", en ? "Settings" : "设置", onOpenSettings)
         }
-        .frame(width: 32, height: 32)
+        .padding(.horizontal, UiSpace.sm)
+        .padding(.top, UiSpace.sm)
+        .padding(.bottom, safeInsets.bottom + UiSpace.md)
+        .background(c.bgSoft.opacity(0.45))
+        .overlay(alignment: .top) { Rectangle().fill(c.border).frame(height: 0.5) }
     }
 
     private func drawerIconButton(_ systemName: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(c.text)
+                .font(.system(size: 17))
+                .foregroundStyle(c.secondary)
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DrawerPressStyle())
         .accessibilityLabel(label)
     }
 }
 
-private struct DrawerNewTaskButton: View {
+/// Brand card for the main-agent conversation, with the task count pill.
+private struct DrawerMainAgentCard: View {
+    let running: Int
+    let total: Int
+    let action: () -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xFontScale) private var scale
+    @Environment(\.xLocale) private var locale
+
+    var body: some View {
+        let en = locale == "en"
+        let summary = DrawerTaskRow.summary(running: running, total: total, locale: locale)
+        Button(action: action) {
+            HStack(spacing: 10) {
+                BrandMark(size: 36).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: UiSpace.xxs) {
+                    Text("Xgrass")
+                        .font(.system(size: 16 * scale, weight: .semibold))
+                        .foregroundStyle(c.text)
+                    Text(en ? "Main agent" : "主智能体")
+                        .font(.system(size: 13 * scale))
+                        .foregroundStyle(c.secondary)
+                }
+                .lineLimit(1)
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                if total > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        pill(summary)
+                        pill("\(running > 0 ? running : total)")
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        // The drawer only opens over the main conversation, so this card is always current.
+        .buttonStyle(DrawerPressStyle(fill: c.blueSoft, border: c.blueBorder, radius: UiRadius.lg))
+        .accessibilityLabel(en ? "Xgrass · Show main-agent conversation" : "Xgrass · 显示主智能体对话")
+        .accessibilityValue(total > 0 ? summary : "")
+        .accessibilityAddTraits(.isSelected)
+    }
+
+    private func pill(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: running > 0 ? "waveform.path.ecg" : "checklist")
+                .font(.system(size: 12))
+            Text(text)
+                .font(.system(size: 12 * scale))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .foregroundStyle(running > 0 ? c.primaryForeground : c.blueStrong)
+        .padding(.horizontal, UiSpace.md)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(running > 0 ? c.blueStrong : c.surface))
+        .fixedSize()
+    }
+}
+
+/// Peer drawer entries (app center, new task) share this row.
+private struct DrawerNavRow: View {
+    let systemName: String
     let title: String
-    let busyLabel: String
-    let busy: Bool
+    var busy = false
+    var busyLabel = ""
     let action: () -> Void
     @Environment(\.xColors) private var c
     @Environment(\.xFontScale) private var scale
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: UiSpace.md) {
+            HStack(spacing: 10) {
                 ZStack {
                     if busy {
                         ProgressView().controlSize(.small).tint(c.secondary)
                     } else {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .medium))
+                        Image(systemName: systemName)
+                            .font(.system(size: 16, weight: .medium))
                     }
                 }
                 .frame(width: 20, height: 20)
@@ -1021,71 +1079,67 @@ private struct DrawerNewTaskButton: View {
                 Text(title)
                     .font(.system(size: 15 * scale, weight: .medium))
                     .lineLimit(1)
-                Spacer(minLength: 0)
             }
             .foregroundStyle(busy ? c.secondary : c.text)
-            .padding(.horizontal, UiSpace.lg)
+            .padding(.horizontal, 10)
             .padding(.vertical, UiSpace.sm)
             .frame(maxWidth: .infinity, minHeight: UiMetrics.touchTarget, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(DrawerNewTaskButtonStyle())
+        .buttonStyle(DrawerPressStyle())
         .disabled(busy)
         .accessibilityLabel(title)
         .accessibilityValue(busy ? busyLabel : "")
-        .accessibilityIdentifier("drawer-new-task")
     }
 }
 
-private struct DrawerNewTaskButtonStyle: ButtonStyle {
+private struct DrawerPressStyle: ButtonStyle {
+    var fill: Color = .clear
+    var border: Color? = nil
+    var radius: CGFloat = UiRadius.md
     @Environment(\.xColors) private var c
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: UiRadius.md, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return configuration.label
             .background {
-                shape.fill(c.surfaceStrong)
-                    .overlay(shape.fill(c.text.opacity(configuration.isPressed ? 0.08 : 0)))
+                shape.fill(fill)
+                    .overlay(shape.fill(c.text.opacity(configuration.isPressed ? 0.1 : 0)))
             }
-            .overlay(shape.stroke(c.border, lineWidth: 1))
+            .overlay {
+                if let border { shape.strokeBorder(border, lineWidth: 1) }
+            }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 
-private struct DrawerNavRow: View {
-    var systemName: String? = nil
-    var brand: Bool = false
-    let title: String
-    var selected: Bool = false
-    let action: () -> Void
+private struct DrawerTaskMark: View {
+    let mark: DrawerTaskRow.Mark
+    let animated: Bool
     @Environment(\.xColors) private var c
-    @Environment(\.xFontScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                if brand {
-                    BrandMark(size: 26)
-                        .frame(width: 28, height: 28)
-                } else if let systemName {
-                    Image(systemName: systemName)
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(c.text)
-                        .frame(width: 28, height: 28)
+        Group {
+            switch mark {
+            case .done: Circle().fill(c.green).frame(width: 7, height: 7)
+            case .idle: Circle().fill(c.tertiary).frame(width: 7, height: 7)
+            case .cancelled:
+                Image(systemName: "xmark").font(.system(size: 11, weight: .medium)).foregroundStyle(c.tertiary)
+            case .running:
+                TimelineView(.animation(paused: !animated || reduceMotion)) { context in
+                    let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.5) / 1.5
+                    ZStack {
+                        Circle().stroke(c.tertiary.opacity(0.25), lineWidth: 1.4)
+                        Circle().trim(from: 0, to: 0.35)
+                            .stroke(c.tertiary, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                            .rotationEffect(.degrees(reduceMotion ? -90 : turn * 360))
+                    }
+                    .frame(width: 12, height: 12)
                 }
-                Text(title)
-                    .font(.system(size: 16 * scale, weight: selected ? .medium : .regular))
-                    .foregroundStyle(c.text)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 48)
-            .background(selected ? c.bgSoft : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .accessibilityHidden(true)
     }
 }

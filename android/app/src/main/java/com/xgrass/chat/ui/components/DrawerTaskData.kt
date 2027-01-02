@@ -14,6 +14,11 @@ import com.xgrass.chat.domain.startsDraftTask
 import com.xgrass.chat.domain.taskDisplayTitle
 import com.xgrass.chat.domain.taskEventId
 import com.xgrass.chat.domain.taskFirstLine
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -24,13 +29,8 @@ data class DrawerTaskSummary(
     val total: Int,
 )
 
-private val runningTaskStatuses = setOf("pending", "running", "waiting_user", "sleeping")
-
-private fun drawerStatusSearchText(status: String, en: Boolean): String = when {
-    !en -> taskStatusLabel(status)
-    isDraftTaskStatus(status) -> drawerTaskStatus(status, en = true)
-    else -> status.replace('_', ' ')
-}
+// Matches the desktop sidebar's `isRunningTaskStatus`.
+private val runningTaskStatuses = setOf("running", "working", "retrying", "waiting_user")
 
 fun deriveDrawerTaskSummary(
     baseTasks: List<TaskCard>,
@@ -42,31 +42,66 @@ fun deriveDrawerTaskSummary(
     val tasks = if (needle.isEmpty()) baseTasks else baseTasks.filter { task ->
         listOf(
             task.title, task.task, task.subAgentName, task.className,
-            "#${task.taskId}", task.status, taskStatusLabel(task.status),
-            drawerStatusSearchText(task.status, en),
+            "#${task.taskId}", task.status, task.status.replace('_', ' '), taskStatusLabel(task.status),
+            drawerTaskStatus(task.status, en),
         ).joinToString("\n").lowercase().contains(needle)
     }
     val running = baseTasks.count { it.status in runningTaskStatuses }
     return DrawerTaskSummary(tasks = tasks, running = running, total = maxOf(remoteTotal, baseTasks.size))
 }
 
-internal fun drawerTaskTone(status: String): StatusTone = when (status) {
-    "completed" -> StatusTone.Ok
-    "failed" -> StatusTone.Danger
-    "pending", "running" -> StatusTone.Progress
-    "waiting_user" -> StatusTone.Warn
-    "draft" -> StatusTone.Idle
-    else -> StatusTone.Idle
+internal fun drawerSummaryLabel(running: Int, total: Int, en: Boolean): String = when {
+    running > 0 -> if (en) "$running in progress" else "$running 进行中"
+    else -> if (en) "$total tasks" else "$total 项"
 }
 
-internal fun drawerTaskStatus(status: String, en: Boolean): String = if (!en) taskStatusLabel(status) else when (status) {
-    "draft" -> "Not started"
-    "waiting_user" -> "Waiting"
-    else -> status.replaceFirstChar { it.uppercase() }
+internal enum class DrawerTaskMark { Idle, Running, Done, Cancelled }
+
+internal fun drawerTaskMark(status: String): DrawerTaskMark = when (status) {
+    "completed" -> DrawerTaskMark.Done
+    "failed", "interrupted", "aborted" -> DrawerTaskMark.Cancelled
+    in runningTaskStatuses -> DrawerTaskMark.Running
+    else -> DrawerTaskMark.Idle
 }
 
-internal fun drawerTaskTitle(task: TaskCard, en: Boolean): String =
-    taskDisplayTitle(task.title, task.task).ifEmpty { if (en) "Task #${task.taskId}" else "任务 #${task.taskId}" }
+internal fun drawerTaskStatus(status: String, en: Boolean): String = when (status) {
+    "draft" -> if (en) "Not started" else "未开始"
+    "pending" -> if (en) "Queued" else "排队中"
+    "running", "working" -> if (en) "Working" else "运行中"
+    "retrying" -> if (en) "Retrying…" else "正在重试…"
+    "waiting_user" -> if (en) "Waiting for you" else "等待用户"
+    "interrupted", "aborted" -> if (en) "Interrupted" else "已中断"
+    "sleeping" -> if (en) "Sleeping" else "空闲"
+    "completed" -> if (en) "Completed" else "已完成"
+    "failed" -> if (en) "Failed" else "失败"
+    else -> if (en) status.replaceFirstChar { it.uppercase() } else taskStatusLabel(status)
+}
+
+/** `#id` plus the short title, else the first line of the instruction. */
+internal fun drawerTaskTitle(task: TaskCard): String {
+    val label = taskDisplayTitle(task.title, task.task)
+    return if (label.isEmpty()) "#${task.taskId}" else "#${task.taskId} $label"
+}
+
+internal fun drawerTaskMeta(task: TaskCard, en: Boolean, zone: ZoneId = ZoneId.systemDefault()): String =
+    listOfNotNull(task.subAgentName, drawerTaskStatus(task.status, en), drawerTaskTime(task.createdAt, zone))
+        .filter { it.isNotBlank() }.joinToString(" · ")
+
+private val drawerTimeFormat = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.ROOT)
+
+/** `M/d HH:mm`, the desktop sidebar's stamp. */
+internal fun drawerTaskTime(raw: String?, zone: ZoneId = ZoneId.systemDefault()): String? {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    val millis = text.toLongOrNull()
+    val instant = if (millis != null) {
+        if (millis <= 0) return null
+        Instant.ofEpochMilli(millis)
+    } else {
+        runCatching { OffsetDateTime.parse(text).toInstant() }.getOrNull() ?: return null
+    }
+    return drawerTimeFormat.format(instant.atZone(zone))
+}
 
 internal fun newTaskLabel(en: Boolean): String = if (en) "New task" else "新建任务"
 
