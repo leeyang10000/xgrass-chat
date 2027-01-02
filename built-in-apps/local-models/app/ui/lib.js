@@ -372,6 +372,56 @@
     return request;
   }
 
+  function parseAccessHash(hash, key) {
+    var raw = String(hash || "").replace(/^#/, "");
+    if (!raw) return "";
+    var parts = raw.split("&");
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i];
+      var eq = part.indexOf("=");
+      var name = eq === -1 ? part : part.slice(0, eq);
+      var value = eq === -1 ? "" : part.slice(eq + 1);
+      try {
+        name = decodeURIComponent(name);
+        value = decodeURIComponent(value);
+      } catch (error) {
+        /* keep raw */
+      }
+      if (name === key) return value;
+    }
+    return "";
+  }
+
+  function errorMessage(error) {
+    if (!error) return "Unknown error";
+    if (typeof error === "string") return error;
+    if (error.code && error.message) return error.code + ": " + error.message;
+    return error.message || String(error);
+  }
+
+  function appRootFromPath(pathname) {
+    var path = String(pathname || "");
+    var marker = path.indexOf("/ui/");
+    if (marker !== -1) return path.slice(0, marker);
+    var slash = path.lastIndexOf("/");
+    return slash <= 0 ? "" : path.slice(0, slash);
+  }
+
+  function hostCapabilityBase(pathname, capability) {
+    var root = appRootFromPath(pathname);
+    var cap = String(capability || "").replace(/^\/+|\/+$/g, "");
+    if (!cap) return root;
+    return root + "/" + cap;
+  }
+
+  function wavFromBase64(raw) {
+    var text = String(raw || "");
+    var binary = typeof atob === "function" ? atob(text) : Buffer.from(text, "base64").toString("binary");
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return typeof Blob === "function" ? new Blob([bytes], { type: "audio/wav" }) : bytes;
+  }
+
   return {
     categoryOf: categoryOf,
     matchesCategory: matchesCategory,
@@ -396,6 +446,11 @@
     readyInstances: readyInstances,
     reconcileState: reconcileState,
     manifestRequestFromModel: manifestRequestFromModel,
+    parseAccessHash: parseAccessHash,
+    errorMessage: errorMessage,
+    appRootFromPath: appRootFromPath,
+    hostCapabilityBase: hostCapabilityBase,
+    wavFromBase64: wavFromBase64,
     ACTIVE: ACTIVE,
     ACTIVE_DOWNLOAD: ACTIVE_DOWNLOAD,
   };

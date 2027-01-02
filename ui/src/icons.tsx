@@ -12,8 +12,10 @@ import {
   List,
   Pencil,
   Settings,
+  Square,
   Terminal,
   TriangleAlert,
+  Volume2,
   Wrench,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -30,6 +32,8 @@ export type IconName =
   | "check"
   | "wrench"
   | "copy"
+  | "speak"
+  | "stopSpeak"
   | "alert"
   | "settings"
   | "help"
@@ -48,6 +52,8 @@ const ICONS: Record<IconName, LucideIcon> = {
   check: Check,
   wrench: Wrench,
   copy: Copy,
+  speak: Volume2,
+  stopSpeak: Square,
   alert: TriangleAlert,
   settings: Settings,
   help: CircleHelp,

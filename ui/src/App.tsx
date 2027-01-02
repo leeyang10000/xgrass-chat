@@ -20,6 +20,7 @@ import {
   PanelRightClose,
   Settings,
 } from "lucide-react";
+import { playTtsClip } from "./lib/ttsPlayer";
 import { setOpenAppHandler, transport } from "./transport";
 import * as desktop from "./desktopBridge";
 import { connectionsOpenAfterReadyChange } from "./connectionLayer";
@@ -1569,6 +1570,10 @@ export default function App() {
 
   const handleEvent = useCallback(
     (event: ChatEvent) => {
+      if (event.type === "tts-play") {
+        void playTtsClip(event.id);
+        return;
+      }
       if (event.type === "composer-draft") {
         const text = event.text.trim();
         if (text) {

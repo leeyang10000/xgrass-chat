@@ -420,6 +420,36 @@ class HarnessApi(
         }
     }
 
+    suspend fun fetchBytes(path: String, accept: String = "*/*", maxBytes: Long = 8L * 1024 * 1024): ByteArray =
+        withContext(Dispatchers.IO) {
+            val ticket = relayTicketFor(path, null)
+            val response = try {
+                val builder = Request.Builder()
+                    .url(urlFor(path))
+                    .header("Accept", accept)
+                if (ticket != null) builder.header("X-Xgrass-Relay-Access", ticket)
+                okHttpClient.newCall(builder.build()).execute()
+            } catch (e: IOException) {
+                throw networkError(e, RequestPhase.ATTACHMENT)
+            }
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                    throw errorFromResponse(resp.code, resp.message.orEmpty(), text, RequestPhase.ATTACHMENT)
+                }
+                val body = resp.body ?: throw HarnessError("响应没有内容", code = "empty_body")
+                val declared = body.contentLength()
+                if (declared > maxBytes) {
+                    throw HarnessError("文件过大", code = "too_large")
+                }
+                val bytes = body.bytes()
+                if (bytes.size > maxBytes) {
+                    throw HarnessError("文件过大", code = "too_large")
+                }
+                bytes
+            }
+        }
+
     suspend fun fetchAttachment(path: String): AttachmentResult = withContext(Dispatchers.IO) {
         val ticket = relayTicketFor("/api/attachment", null)
         val response = try {

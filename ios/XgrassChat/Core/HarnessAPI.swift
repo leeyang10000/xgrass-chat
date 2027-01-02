@@ -231,6 +231,33 @@ final class HarnessAPI: @unchecked Sendable {
         return try await exchangeHttp.send(request)
     }
 
+    func fetchBytes(_ path: String, accept: String = "*/*", maxBytes: Int = 8 * 1024 * 1024) async throws -> Data {
+        let url = try urlFor(path)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let ticket = try await relayTicket(for: path, tokenOverride: nil) {
+            request.setValue(ticket, forHTTPHeaderField: "X-Xgrass-Relay-Access")
+        }
+        let response: HTTPResponseData
+        do {
+            response = try await http.send(request)
+        } catch let error as XgrassError {
+            var mapped = error
+            if mapped.network || mapped.certificate { mapped.phase = .attachment }
+            throw mapped
+        }
+        let text = String(data: response.body, encoding: .utf8) ?? ""
+        guard (200..<300).contains(response.status) else {
+            throw Self.errorFromResponse(response.status, text: text, phase: .attachment)
+        }
+        if response.body.count > maxBytes {
+            throw XgrassError.node("文件过大", code: "too_large", phase: .attachment)
+        }
+        return response.body
+    }
+
     func fetchAttachment(path: String, maxBytes: Int = AppConfig.maxDocumentBytes, range: String? = nil) async throws -> AttachmentResult {
         var components = URLComponents(url: try urlFor("/api/attachment"), resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "path", value: path)]

@@ -176,6 +176,11 @@ fn relay_api_routes() -> Router<HostState> {
         .route("/api/schedules", get(schedules))
         // Remote settings: Web/Android/iOS switch models through this tunnel.
         .route("/api/settings", get(get_settings).post(apply_settings))
+        .route("/api/tts", get(tts_status))
+        .route("/api/tts/ensure", post(tts_ensure))
+        .route("/api/tts/speak", post(tts_speak))
+        .route("/api/tts/voice", post(tts_voice))
+        .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/providers", get(list_providers).post(save_provider))
         .route("/api/providers/select", post(select_model))
         .route("/api/providers/worker-models", post(set_worker_models))
@@ -510,6 +515,11 @@ fn api_routes() -> Router<HostState> {
         .route("/api/meta", get(meta))
         .route("/api/schedules", get(schedules))
         .route("/api/settings", get(get_settings).post(apply_settings))
+        .route("/api/tts", get(tts_status))
+        .route("/api/tts/ensure", post(tts_ensure))
+        .route("/api/tts/speak", post(tts_speak))
+        .route("/api/tts/voice", post(tts_voice))
+        .route("/api/tts/clips/{id}", get(tts_clip))
         .route("/api/browser-profile/clear", post(clear_browser_profile))
         .route("/api/cua/check", post(check_cua))
         .route("/api/cua/revoke", post(revoke_cua))
@@ -2363,6 +2373,89 @@ async fn clear_browser_profile(State(state): State<HostState>) -> impl IntoRespo
     match state.service.clear_browser_profile().await {
         Ok(value) => (StatusCode::OK, Json(value)),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))),
+    }
+}
+
+async fn tts_status(State(state): State<HostState>) -> Json<Value> {
+    Json(state.service.tts_status().await)
+}
+
+async fn tts_ensure(State(state): State<HostState>) -> impl IntoResponse {
+    match state.service.tts_ensure().await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TtsSpeakRequest {
+    text: String,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    play: Option<bool>,
+}
+
+async fn tts_speak(
+    State(state): State<HostState>,
+    Json(request): Json<TtsSpeakRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .tts_speak(request.text, request.voice, request.play.unwrap_or(true))
+        .await
+    {
+        Ok(value) => {
+            let mut slim = value;
+            if let Some(object) = slim.as_object_mut() {
+                object.remove("wavBase64");
+            }
+            (StatusCode::OK, Json(slim)).into_response()
+        }
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TtsVoiceRequest {
+    voice: String,
+}
+
+async fn tts_voice(
+    State(state): State<HostState>,
+    Json(request): Json<TtsVoiceRequest>,
+) -> impl IntoResponse {
+    match state.service.tts_set_voice(&request.voice) {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn tts_clip(State(state): State<HostState>, Path(id): Path<String>) -> impl IntoResponse {
+    match state.service.tts_clip(&id) {
+        Some(wav) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            (StatusCode::OK, headers, wav).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "tts clip not found" })),
+        )
+            .into_response(),
     }
 }
 

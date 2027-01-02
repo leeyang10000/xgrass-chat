@@ -289,6 +289,8 @@ pub(crate) struct ManagerInner {
     pub tasks_host: RwLock<Option<Arc<dyn crate::host::AppTasksHost>>>,
     /// Narrow Schedule bridge attached by core.
     pub schedule_host: RwLock<Option<Arc<dyn crate::host::AppScheduleHost>>>,
+    /// Narrow TTS bridge attached by core.
+    pub tts_host: RwLock<Option<Arc<dyn crate::host::AppTtsHost>>>,
     /// Generic versioned Host API dispatcher attached by core.
     pub host_api: RwLock<Option<Arc<dyn crate::host::AppHostApi>>>,
     /// Latest host UI focus intent per running app run generation.
@@ -591,6 +593,7 @@ impl AppManager {
             knowledge_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
             schedule_host: RwLock::new(None),
+            tts_host: RwLock::new(None),
             host_api: RwLock::new(None),
             focus: Mutex::new(HashMap::new()),
             focus_tx,
@@ -669,6 +672,11 @@ impl AppManager {
             .expect("schedule host lock") = Some(host);
     }
 
+    /// Attach the TTS bridge (on-device mili-tts synthesis).
+    pub fn attach_tts(&self, host: Arc<dyn crate::host::AppTtsHost>) {
+        *self.inner.tts_host.write().expect("tts host lock") = Some(host);
+    }
+
     /// Whether a Library host bridge is attached. Worker injection skips the
     /// host MCP when this is false instead of falling back to PTY.
     pub fn has_library_host(&self) -> bool {
@@ -704,6 +712,15 @@ impl AppManager {
             .schedule_host
             .read()
             .expect("schedule host lock")
+            .is_some()
+    }
+
+    /// Whether a TTS host bridge is attached.
+    pub fn has_tts_host(&self) -> bool {
+        self.inner
+            .tts_host
+            .read()
+            .expect("tts host lock")
             .is_some()
     }
 
@@ -1052,7 +1069,13 @@ impl AppManager {
             if app.channel != AppChannel::Release {
                 continue;
             }
-            if !app.manifest.autostart && !app.manifest.host.any() {
+            // Lightweight host bridges (Tasks, Schedule, …) still start from
+            // `host.any()` even when the fixture omits `autostart`. Apps that
+            // also declare a service process (Local Models + host.tts) must
+            // set `autostart: true` or stay stopped.
+            if !app.manifest.autostart
+                && (!app.manifest.host.any() || !app.manifest.services.is_empty())
+            {
                 continue;
             }
             let wants_browser = app.manifest.host.browser
@@ -1137,6 +1160,7 @@ impl AppManager {
                 crate::host::AccessKind::Tasks,
                 crate::host::AccessKind::Knowledge,
                 crate::host::AccessKind::Schedule,
+                crate::host::AccessKind::Tts,
             ] {
                 if let Some(entry) = access.get(&(key.clone(), kind)) {
                     if !fragment.is_empty() {
@@ -1648,6 +1672,9 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
     if app.manifest.host.schedule {
         kinds.push(crate::host::AccessKind::Schedule);
     }
+    if app.manifest.host.tts {
+        kinds.push(crate::host::AccessKind::Tts);
+    }
     if let Some(kind) = crate::host::AccessKind::from_app_id(&app.manifest.id) {
         if !kinds.contains(&kind) {
             kinds.push(kind);
@@ -1659,6 +1686,7 @@ pub(crate) fn issue_host_access(inner: &Arc<ManagerInner>, key: &AppKey) {
         crate::host::AccessKind::Tasks,
         crate::host::AccessKind::Knowledge,
         crate::host::AccessKind::Schedule,
+        crate::host::AccessKind::Tts,
     ] {
         access.remove(&(key.clone(), kind));
     }
@@ -2154,7 +2182,40 @@ fn sync_builtin_apps(builtin_dir: &Path, release_root: &Path) -> Vec<AppDiagnost
             });
         }
     }
+    retire_removed_builtins(builtin_dir, release_root);
     diagnostics
+}
+
+/// Drop previously seeded `.builtin` apps that are no longer in the bundled
+/// tree (for example the retired Speech `tts` app). Runs before apps start.
+/// Skips when the bundle list is empty so a missing resources dir cannot wipe
+/// every installed built-in.
+fn retire_removed_builtins(builtin_dir: &Path, release_root: &Path) {
+    let trusted = discover_trusted_builtin_ids(builtin_dir);
+    if trusted.is_empty() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(release_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if trusted.contains(&id) {
+            continue;
+        }
+        if !builtin_marker_valid(&entry.path(), &id) {
+            continue;
+        }
+        tracing::info!(app = %id, "retiring built-in app no longer in the bundle");
+        if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(app = %id, "failed to retire built-in app: {error}");
+        }
+    }
 }
 
 /// Compare dotted numeric versions (`0.2.0` > `0.1.9`). Non-numeric suffixes

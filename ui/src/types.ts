@@ -240,6 +240,8 @@ export interface SettingsView {
   previewMode?: string | null;
   /** Where http(s) links open: `app` (Browser tab, default) or `external` (system browser). */
   linkOpen?: string | null;
+  /** On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`. */
+  ttsVoice?: string | null;
   /** Lift local thinking length/time caps; absent means true. Repetition still stops. */
   allowUnlimitedThinking?: boolean;
   /** Chat-model context ceiling in K tokens; the effective window is the smaller of this and the model's. */
@@ -949,6 +951,7 @@ export type ChatEvent =
   | { type: "schedule-created"; schedule: ScheduleRecord }
   | { type: "schedule-changed"; schedule: unknown }
   | { type: "schedule-trigger"; schedule: ScheduleRecord; occurrence_at: number }
+  | { type: "tts-play"; id: string; voice: string; duration_ms: number }
   | { type: "composer-draft"; text: string }
   | {
       type: "done";

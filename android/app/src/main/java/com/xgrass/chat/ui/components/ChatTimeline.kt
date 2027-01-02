@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -140,6 +141,7 @@ fun ChatTimeline(
     onOpenPreview: (PreviewRequest) -> Unit,
     onOpenApp: (String) -> Unit = {},
     onQuote: (String) -> Unit = {},
+    onSpeak: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
     onSelectingChange: (Boolean) -> Unit = {},
@@ -223,6 +225,7 @@ fun ChatTimeline(
                                     onOpenPreview = onOpenPreview,
                                     onOpenApp = onOpenApp,
                                     onQuote = onQuote,
+                                    onSpeak = onSpeak,
                                     onRevealProcess = onRevealProcess,
                                     onOpenCitation = onOpenCitation,
                                 )
@@ -326,6 +329,7 @@ private fun MessageActionMenu(
     copyText: String,
     quoteText: String,
     onQuote: (String) -> Unit,
+    onSpeak: ((String) -> Unit)? = null,
     onSelect: () -> Unit,
 ) {
     val en = LocalAppLocale.current == "en"
@@ -347,6 +351,16 @@ private fun MessageActionMenu(
                 clipboard.setText(AnnotatedString(copyText))
             },
         )
+        if (onSpeak != null && copyText.isNotBlank()) {
+            DropdownMenuItem(
+                text = { Text(if (en) "Speak" else "朗读") },
+                leadingIcon = { Icon(Icons.Outlined.VolumeUp, contentDescription = null) },
+                onClick = {
+                    onDismiss()
+                    onSpeak(copyText)
+                },
+            )
+        }
         DropdownMenuItem(
             text = { Text(if (en) "Quote" else "引用") },
             leadingIcon = { Icon(Icons.Outlined.FormatQuote, contentDescription = null) },
@@ -550,6 +564,7 @@ private fun AssistantMessage(
     onOpenPreview: (PreviewRequest) -> Unit,
     @Suppress("UNUSED_PARAMETER") onOpenApp: (String) -> Unit,
     onQuote: (String) -> Unit = {},
+    onSpeak: (String) -> Unit = {},
     onRevealProcess: (AssistantEntry) -> Unit = {},
     onOpenCitation: (CitationSheetRequest) -> Unit = {},
 ) {
@@ -635,6 +650,7 @@ private fun AssistantMessage(
                     copyText = copyPayload,
                     quoteText = entry.text,
                     onQuote = onQuote,
+                    onSpeak = onSpeak,
                     onSelect = onSelect,
                 )
             }
@@ -683,7 +699,7 @@ private fun AssistantMessage(
                 onOpen = onOpenCitation,
             )
         }
-        if (footer != null) ReplyActionRow(target = footer)
+        if (footer != null) ReplyActionRow(target = footer, onSpeak = onSpeak)
     }
 }
 

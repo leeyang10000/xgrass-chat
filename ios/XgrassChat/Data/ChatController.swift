@@ -259,6 +259,9 @@ final class ChatController: ObservableObject {
         }
         applyEventLocked(session, event)
         switch event.type {
+        case "tts-play":
+            let id = event.id.isEmpty ? event.raw.str("id") : event.id
+            if !id.isEmpty { TtsPlayer.shared.playClip(id: id, api: session.api) }
         case "done":
             let key = event.raw.strOrNull("event_id") ?? "done:\(event.turn.map(String.init) ?? ""):\(event.raw.str("duration_ms"))"
             notify = ("chat_done", session.harnessId, key)
@@ -535,6 +538,12 @@ final class ChatController: ObservableObject {
             return .assistant(assistant)
         }
         publish(next)
+    }
+
+    func speakReply(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let api = nodeManager.current?.api else { return }
+        TtsPlayer.shared.speak(text: trimmed, api: api)
     }
 
     func fetchAttachmentBytes(path: String) async -> Data? {

@@ -81,6 +81,7 @@ struct ChatScreen: View {
                          onOpenPreview: onOpenNodePreview,
                          onPreviewFence: { name, code in onPreviewInline(name, code) },
                          onQuote: { chat.addQuote($0) },
+                         onSpeak: { chat.speakReply($0) },
                          onRetryHistory: { chat.retryHistory() },
                          onLoadOlder: { retry in chat.loadOlder(retryAfterFailure: retry) },
                          loadImage: { path in await chat.fetchAttachmentBytes(path: path) },

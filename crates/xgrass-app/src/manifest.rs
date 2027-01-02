@@ -207,12 +207,20 @@ pub struct HostSpec {
     pub knowledge: bool,
     #[serde(default)]
     pub schedule: bool,
+    #[serde(default)]
+    pub tts: bool,
 }
 
 impl HostSpec {
     /// Whether any host capability is declared.
     pub fn any(&self) -> bool {
-        self.pty || self.browser || self.library || self.tasks || self.knowledge || self.schedule
+        self.pty
+            || self.browser
+            || self.library
+            || self.tasks
+            || self.knowledge
+            || self.schedule
+            || self.tts
     }
 
     /// Whether the named capability kind is declared.
@@ -224,6 +232,7 @@ impl HostSpec {
             crate::host::HostKind::Tasks => self.tasks,
             crate::host::HostKind::Knowledge => self.knowledge,
             crate::host::HostKind::Schedule => self.schedule,
+            crate::host::HostKind::Tts => self.tts,
         }
     }
 }
@@ -601,7 +610,7 @@ pub fn validate_manifest(manifest: &AppManifest, channel: AppChannel) -> Result<
         if server.command.trim() == "host" {
             let Some(kind) = crate::host::HostKind::from_mcp_name(&server.name) else {
                 return Err(AppError::invalid_manifest(format!(
-                    "mcp server {:?} uses command \"host\" but host capabilities are only pty, browser, library, tasks, knowledge and schedule",
+                    "mcp server {:?} uses command \"host\" but host capabilities are only pty, browser, library, tasks, knowledge, schedule and tts",
                     server.name
                 )));
             };
@@ -1369,6 +1378,20 @@ mod tests {
             .join("app.json");
         let terminal = read_manifest_file(&terminal, Some(AppChannel::Release)).unwrap();
         assert!(!terminal.manifest.multi_instance);
+
+        let local_models = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("built-in-apps")
+            .join("local-models")
+            .join("app")
+            .join("app.json");
+        let local_models = read_manifest_file(&local_models, Some(AppChannel::Release)).unwrap();
+        assert!(
+            local_models.manifest.platforms.is_empty(),
+            "local-models must not restrict platforms; empty means every desktop host"
+        );
+        validate_host_compatibility(&local_models.manifest).unwrap();
     }
 
     #[test]
@@ -1504,6 +1527,15 @@ mod tests {
         assert!(parsed.manifest.host.allows(crate::host::HostKind::Schedule));
         assert!(!parsed.manifest.host.allows(crate::host::HostKind::Tasks));
 
+        let mut tts = base();
+        tts["mcp"] = json!([{ "name": "tts", "command": "host", "args": [] }]);
+        let error = parse_manifest_str(&tts.to_string(), None).unwrap_err();
+        assert!(error.message.contains("host.tts"), "{}", error.message);
+        tts["host"] = json!({ "tts": true });
+        let parsed = parse_manifest_str(&tts.to_string(), None).unwrap();
+        assert!(parsed.manifest.host.tts);
+        assert!(parsed.manifest.host.allows(crate::host::HostKind::Tts));
+
         // The host MCP server name must equal the capability kind.
         for bad_name in ["svg", "host", "browser2", "pty"] {
             let mut value = base();
@@ -1514,7 +1546,7 @@ mod tests {
                 error.message.contains("host")
                     || error
                         .message
-                        .contains("only pty, browser, library, tasks, knowledge and schedule"),
+                        .contains("only pty, browser, library, tasks, knowledge, schedule and tts"),
                 "{bad_name}: {}",
                 error.message
             );

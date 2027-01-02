@@ -10,6 +10,7 @@ members = [
     "crates/xgrass-server",
     "crates/xgrass-web",
     "crates/xgrass-live-gateway",
+    "crates/xgrass-tts",
     "src-tauri",
 ]
 resolver = "2"
@@ -29,6 +30,7 @@ xgrass-host = { path = "crates/xgrass-host" }
 xgrass-relay-protocol = { path = "crates/xgrass-relay-protocol" }
 xgrass-sandbox = { path = "crates/xgrass-sandbox" }
 xgrass-server = { path = "crates/xgrass-server" }
+xgrass-tts = { path = "crates/xgrass-tts" }
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.9"

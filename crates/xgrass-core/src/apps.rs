@@ -91,6 +91,8 @@ pub(crate) struct AppRuntime {
     tasks_host: RwLock<Option<Arc<crate::tasks_host::TasksHost>>>,
     /// Host Schedule bridge (shared schedule store + focus MCP).
     schedule_host: RwLock<Option<Arc<crate::schedule_host::ScheduleHost>>>,
+    /// Host TTS bridge (on-device mili-tts).
+    tts_host: RwLock<Option<Arc<crate::tts_host::TtsHost>>>,
     /// True after the user (or a tool) manually stops the Browser app while
     /// automation is enabled; autostart must not silently restart it.
     browser_autostart_suppressed: std::sync::atomic::AtomicBool,
@@ -185,6 +187,7 @@ impl AppRuntime {
             browser_host: RwLock::new(None),
             tasks_host: RwLock::new(None),
             schedule_host: RwLock::new(None),
+            tts_host: RwLock::new(None),
             browser_autostart_suppressed: std::sync::atomic::AtomicBool::new(false),
             host_api,
         }))
@@ -328,6 +331,29 @@ impl AppRuntime {
         if let Some(host) = self.schedule_host() {
             host.set_runtime(runtime);
         }
+    }
+
+    pub(crate) fn mount_tts_host(
+        &self,
+        cache_dir: PathBuf,
+        settings: Arc<std::sync::RwLock<crate::settings::Settings>>,
+        db: crate::db::Db,
+    ) {
+        if self.tts_host.read().expect("tts host lock").is_some() {
+            return;
+        }
+        let host = Arc::new(crate::tts_host::TtsHost::new(
+            cache_dir,
+            settings,
+            db,
+            self.events.clone(),
+        ));
+        self.manager.attach_tts(host.clone());
+        *self.tts_host.write().expect("tts host lock") = Some(host);
+    }
+
+    pub(crate) fn tts_host(&self) -> Option<Arc<crate::tts_host::TtsHost>> {
+        self.tts_host.read().expect("tts host lock").clone()
     }
 
     pub(crate) fn set_conversation_api(&self, api: Arc<dyn ConversationApi>) {
@@ -565,6 +591,40 @@ impl AppRuntime {
                                         server: name.clone(),
                                         knowledge: self.knowledge.clone(),
                                     });
+                                let tools = provider.tool_names();
+                                self.register_host_provider(
+                                    &mut injection,
+                                    capability,
+                                    name,
+                                    tools,
+                                    false,
+                                    provider,
+                                );
+                            }
+                            Some(HostKind::Tts) => {
+                                let Some(tts_host) = self.tts_host() else {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host TTS bridge is not attached; skipping host MCP server"
+                                    );
+                                    continue;
+                                };
+                                if !self.manager.has_tts_host() {
+                                    tracing::warn!(
+                                        app = %capability.key,
+                                        mcp = %name,
+                                        "host TTS bridge is not attached to the manager; skipping host MCP server"
+                                    );
+                                    continue;
+                                }
+                                let provider = Arc::new(crate::tts_host::TtsMcpProvider {
+                                    manager: self.manager.clone(),
+                                    app_key: capability.key.clone(),
+                                    server: name.clone(),
+                                    tts_host,
+                                    events: self.events.clone(),
+                                });
                                 let tools = provider.tool_names();
                                 self.register_host_provider(
                                     &mut injection,
@@ -944,6 +1004,12 @@ impl AppRuntime {
                         | Some(HostKind::Schedule) => {
                             vec![format!("mcp__{name}__focus")]
                         }
+                        Some(HostKind::Tts) => vec![
+                            format!("mcp__{name}__voices"),
+                            format!("mcp__{name}__ensure"),
+                            format!("mcp__{name}__speak"),
+                            format!("mcp__{name}__focus"),
+                        ],
                         Some(HostKind::Browser) => {
                             crate::browser_host::browser_mcp_tool_names(&name)
                         }

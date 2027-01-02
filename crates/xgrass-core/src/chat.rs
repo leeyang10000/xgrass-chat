@@ -1092,6 +1092,7 @@ impl ChatService {
             "allowUnlimitedThinking": stored.allow_unlimited_thinking(),
             "previewMode": stored.preview_mode_name(),
             "linkOpen": stored.link_open_name(),
+            "ttsVoice": stored.tts_voice_name(),
             "contextSizeK": stored.context_size_k(),
             "workerContextSizeK": stored.worker_context_size_k(),
             "appSplitRatio": stored.app_split_ratio_value(),
@@ -1124,6 +1125,56 @@ impl ChatService {
     /// Re-run the desktop capability probe for the Settings pane.
     pub fn check_cua(&self) -> Value {
         self.inner.cua.status().view()
+    }
+
+    pub async fn tts_status(&self) -> Value {
+        match self.inner.apps.tts_host() {
+            Some(host) => host.status_value().await,
+            None => json!({ "engine": "mili-tts", "ready": false, "error": "tts host is not attached" }),
+        }
+    }
+
+    pub async fn tts_ensure(&self) -> Result<Value, String> {
+        let host = self
+            .inner
+            .apps
+            .tts_host()
+            .ok_or_else(|| "tts host is not attached".to_string())?;
+        host.ensure().await.map_err(|error| error.message)
+    }
+
+    pub async fn tts_speak(
+        &self,
+        text: String,
+        voice: Option<String>,
+        play: bool,
+    ) -> Result<Value, String> {
+        let host = self
+            .inner
+            .apps
+            .tts_host()
+            .ok_or_else(|| "tts host is not attached".to_string())?;
+        host.speak_json(json!({
+            "text": text,
+            "voice": voice,
+            "play": play,
+        }))
+        .await
+        .map_err(|error| error.message)
+    }
+
+    pub fn tts_clip(&self, id: &str) -> Option<Vec<u8>> {
+        self.inner.apps.tts_host()?.clip_wav(id)
+    }
+
+    pub fn tts_set_voice(&self, voice: &str) -> Result<Value, String> {
+        let host = self
+            .inner
+            .apps
+            .tts_host()
+            .ok_or_else(|| "tts host is not attached".to_string())?;
+        let voice = host.set_voice(voice).map_err(|error| error.message)?;
+        Ok(json!({ "voice": voice }))
     }
 
     /// Forget every desktop grant: session scopes and the persisted allow list.
@@ -5818,6 +5869,7 @@ async fn build_runtime(
     // same subscriptions.
     apps.mount_tasks_host(&config.data_dir, &config.workdir, classes.clone());
     apps.mount_schedule_host(schedules.clone());
+    apps.mount_tts_host(config.data_dir.join("tts"), settings.clone(), db.clone());
     // Start installed built-ins in dependency order with isolated failures.
     // Browser autostarts only when worker automation is enabled and a valid
     // local engine exists; a manually stopped Browser is not restarted by tools.

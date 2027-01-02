@@ -4,6 +4,10 @@ import type { LocaleKey } from "./zh.ts";
 export const en: Record<LocaleKey, string> = {
   "common.copy": "Copy",
   "common.copied": "Copied",
+  "common.speak": "Speak",
+  "common.speaking": "Speaking",
+  "common.stopSpeak": "Stop speaking",
+  "tts.error": "Could not speak this reply",
   "connection.keychainReadFailed":
     "Could not read sign-in information from the keychain. Retry reading, or sign in again.",
   "connection.keychainCancelled":

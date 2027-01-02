@@ -45,6 +45,7 @@ pub mod skills;
 pub mod subagent_backend;
 pub mod task_preview;
 pub mod tasks_host;
+pub mod tts_host;
 pub mod web;
 pub mod web_backend;
 mod worker_prompt;

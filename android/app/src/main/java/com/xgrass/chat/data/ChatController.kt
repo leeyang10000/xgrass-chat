@@ -243,6 +243,10 @@ class ChatController(
             }
             applyEventLocked(event)
             when (event.type) {
+                "tts-play" -> {
+                    val id = event.id.ifEmpty { event.raw.str("id") }
+                    if (id.isNotEmpty()) TtsPlayer.playClip(session.api, id, session.scope)
+                }
                 "done" -> {
                     val key = event.raw.strOrNull("event_id") ?: "done:${event.turn}:${event.raw.str("duration_ms")}"
                     notify = Triple("chat_done", session.harnessId, key)
@@ -548,6 +552,13 @@ class ChatController(
         launchSession { session ->
             session.api.postJson("/api/abort", JsonObject())
         }
+    }
+
+    fun speakReply(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val session = nodeManager.current() ?: return
+        TtsPlayer.speak(session.api, trimmed, session.scope)
     }
 
     fun compact() = launchSession { session ->

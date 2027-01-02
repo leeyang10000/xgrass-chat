@@ -48,6 +48,7 @@ import {
   clearRelayAccess,
   encodeAttachmentQuery,
   ensureRelayAccess,
+  nodeFetch,
   requestJson,
   subscribeHarnessEvents,
   validateAppListPayload,
@@ -1310,6 +1311,37 @@ export const transport = {
 
   async schedules(): Promise<{ schedules: ScheduleRecord[] }> {
     return requestJson<{ schedules: ScheduleRecord[] }>("/api/schedules");
+  },
+
+  async ttsStatus(): Promise<{
+    engine: string;
+    voice?: string;
+    ready?: boolean;
+    error?: string;
+  }> {
+    return requestJson("/api/tts");
+  },
+
+  async ttsSpeak(input: {
+    text: string;
+    voice?: string;
+    play?: boolean;
+  }): Promise<{ id: string; voice: string; durationMs: number }> {
+    return requestJson("/api/tts/speak", {
+      method: "POST",
+      body: {
+        text: input.text,
+        voice: input.voice,
+        play: input.play ?? false,
+      },
+    });
+  },
+
+  async ttsClip(id: string): Promise<Blob> {
+    const response = await nodeFetch(`/api/tts/clips/${encodeURIComponent(id)}`, {
+      accept: "audio/wav",
+    });
+    return response.blob();
   },
 
   async getSettings(options: TransportRequestOptions = {}): Promise<SettingsView> {

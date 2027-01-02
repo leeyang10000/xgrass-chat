@@ -330,6 +330,12 @@ pub enum ChatEvent {
         schedule: Value,
         occurrence_at: i64,
     },
+    /// Play a synthesized TTS clip. Clients GET `/api/tts/clips/{id}`.
+    TtsPlay {
+        id: String,
+        voice: String,
+        duration_ms: u64,
+    },
     /// Prefill the lead composer without sending a turn. Used by the
     /// Schedules app “create in a session” / recommendation actions.
     ComposerDraft {

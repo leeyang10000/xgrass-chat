@@ -586,6 +586,7 @@ export const AssistantView = memo(function AssistantView({
 
       {!live ? (
         <MessageActions
+          entryId={entry.id}
           text={stripCitationLinks(copyText)}
           timestamp={entry.startedAt}
           metrics={entry.metrics}

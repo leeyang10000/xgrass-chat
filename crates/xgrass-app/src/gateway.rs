@@ -1540,6 +1540,7 @@ fn host_route_app(
         crate::host::AccessKind::Tasks => app.manifest.host.tasks,
         crate::host::AccessKind::Knowledge => app.manifest.host.knowledge,
         crate::host::AccessKind::Schedule => app.manifest.host.schedule,
+        crate::host::AccessKind::Tts => app.manifest.host.tts,
     };
     if !declared {
         return Err(AppError::new(
@@ -1668,6 +1669,8 @@ async fn focus_release(
         crate::host::AccessKind::Knowledge
     } else if app.manifest.host.schedule {
         crate::host::AccessKind::Schedule
+    } else if app.manifest.host.tts {
+        crate::host::AccessKind::Tts
     } else {
         return host_error_response(AppError::new(
             codes::NOT_FOUND,
@@ -2674,6 +2677,81 @@ async fn schedule_host_dispatch(
     }
 }
 
+async fn tts_host_dispatch(
+    state: GatewayState,
+    id: String,
+    path: String,
+    method: Method,
+    query: std::collections::HashMap<String, String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let app = match host_route_app(
+        &state.inner,
+        key_for("release", None, &id),
+        crate::host::AccessKind::Tts,
+    ) {
+        Ok(app) => app,
+        Err(error) => return host_error_response(error),
+    };
+    if let Err(error) = require_host_access(
+        &state.inner,
+        &app.key,
+        crate::host::AccessKind::Tts,
+        &headers,
+    ) {
+        return host_error_response(error);
+    }
+    let Some(host) = state
+        .inner
+        .tts_host
+        .read()
+        .expect("tts host lock")
+        .clone()
+    else {
+        return host_error_response(AppError::new(
+            codes::SERVICE_FAILED,
+            "host TTS bridge is not available",
+        ));
+    };
+    let body_value = if method == Method::GET || method == Method::HEAD {
+        Value::Null
+    } else {
+        let bytes = match axum::body::to_bytes(body, MAX_HOST_BODY).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return host_error_response(AppError::new(
+                    codes::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds {MAX_HOST_BODY} bytes"),
+                ))
+            }
+        };
+        if bytes.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => value,
+                Err(error) => {
+                    return host_error_response(AppError::new(
+                        codes::INVALID_ARGUMENTS,
+                        format!("invalid JSON body: {error}"),
+                    ))
+                }
+            }
+        }
+    };
+    let normalized = path.trim_start_matches('/').to_string();
+    let request = crate::host::LibraryHostRequest {
+        path: format!("{} {}", method.as_str(), normalized),
+        query: query.into_iter().collect(),
+        body: body_value,
+    };
+    match host.handle(&app.key.as_string(), request).await {
+        Ok(value) => host_json_response(value),
+        Err(error) => host_error_response(error),
+    }
+}
+
 struct ScheduleEventState {
     inner: Arc<ManagerInner>,
     key: AppKey,
@@ -3485,6 +3563,18 @@ async fn cap_proxy_release_path(
     cap_proxy_release(state, id, cap, path, headers, request).await
 }
 
+fn request_query(request: &Request) -> std::collections::HashMap<String, String> {
+    request
+        .uri()
+        .query()
+        .map(|raw| {
+            url::form_urlencoded::parse(raw.as_bytes())
+                .into_owned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn cap_proxy_release(
     state: GatewayState,
     id: String,
@@ -3499,12 +3589,6 @@ async fn cap_proxy_release(
             format!("no app route for {cap}"),
         ));
     }
-    if cap != id {
-        return host_error_response(AppError::new(
-            codes::NOT_FOUND,
-            format!("app {id} does not expose capability {cap}"),
-        ));
-    }
     let key = match key_for("release", None, &id) {
         Ok(key) => key,
         Err(error) => return host_error_response(error),
@@ -3513,21 +3597,28 @@ async fn cap_proxy_release(
         Ok(app) => app,
         Err(error) => return host_error_response(error),
     };
-    let kind = crate::host::AccessKind::from_app_id(&id).or_else(|| {
-        if app.manifest.host.tasks {
-            Some(crate::host::AccessKind::Tasks)
-        } else if app.manifest.host.library {
-            Some(crate::host::AccessKind::Library)
-        } else if app.manifest.host.knowledge {
-            Some(crate::host::AccessKind::Knowledge)
-        } else if app.manifest.host.schedule {
-            Some(crate::host::AccessKind::Schedule)
-        } else if app.manifest.host.browser {
-            Some(crate::host::AccessKind::Browser)
-        } else {
-            None
+    // Host TTS is `/apps/release/{id}/tts` even when the app id is not
+    // `tts` (Local Models owns the management UI and its default `{id}/{id}`
+    // route is the Python service).
+    if cap == "tts" {
+        if !app.manifest.host.tts {
+            return host_error_response(AppError::new(
+                codes::NOT_FOUND,
+                format!("app {id} does not expose capability tts"),
+            ));
         }
-    });
+        let method = request.method().clone();
+        let query = request_query(&request);
+        let body = request.into_body();
+        return tts_host_dispatch(state, id, path, method, query, headers, body).await;
+    }
+    if cap != id {
+        return host_error_response(AppError::new(
+            codes::NOT_FOUND,
+            format!("app {id} does not expose capability {cap}"),
+        ));
+    }
+    let kind = crate::host::AccessKind::from_app_id(&id);
     if let Some(kind) = kind {
         if let Err(error) = require_host_access(&state.inner, &app.key, kind, &headers) {
             return host_error_response(error);
@@ -3600,6 +3691,9 @@ async fn fallback_legacy_host_cap(
         } else {
             schedule_host_dispatch(state, id, path, method, query, headers, body).await
         };
+    }
+    if app.manifest.host.tts {
+        return tts_host_dispatch(state, id, path, method, query, headers, body).await;
     }
     host_error_response(AppError::new(
         codes::NOT_FOUND,
@@ -7966,5 +8060,180 @@ mod tests {
         );
         assert!(forged.open_record(&key).is_err());
         let _ = std::fs::remove_dir_all(forged_root);
+    }
+
+    struct MockTtsHost;
+
+    impl crate::host::AppTtsHost for MockTtsHost {
+        fn handle<'a>(
+            &'a self,
+            _app_key: &'a str,
+            request: crate::host::LibraryHostRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, AppError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                Ok(json!({
+                    "ok": true,
+                    "engine": "mili-tts",
+                    "path": request.path,
+                    "body": request.body,
+                }))
+            })
+        }
+    }
+
+    fn write_builtin_tts_app(builtin: &std::path::Path) {
+        let app = builtin.join("tts").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "tts",
+                "name": "Speech",
+                "version": "0.1.0",
+                "channel": "release",
+                "category": "system",
+                "multiInstance": false,
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "tts": true },
+                "mcp": [{ "name": "tts", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>tts ui</h1>").unwrap();
+    }
+
+    async fn setup_builtin_tts() -> (Arc<AppManager>, PathBuf, String) {
+        let root = temp_root("host-tts");
+        let builtin = root.join("builtin");
+        write_builtin_tts_app(&builtin);
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        manager.attach_tts(Arc::new(MockTtsHost));
+        let key = AppKey::release("tts");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        assert!(
+            url.contains("#ttsAccess="),
+            "missing tts access fragment: {url}"
+        );
+        let token = url
+            .split("#ttsAccess=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        (manager, root, token)
+    }
+
+    #[tokio::test]
+    async fn host_tts_routes_require_tokens() {
+        let (manager, root, token) = setup_builtin_tts().await;
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let base = format!("http://127.0.0.1:{port}/apps/release/tts/tts");
+        let response = http.get(&base).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&base)
+            .header("x-tts-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["engine"], "mili-tts");
+        assert_eq!(body["path"], "GET ");
+        let response = http
+            .post(format!("{base}/speak"))
+            .header("x-tts-access", &token)
+            .header("content-type", "application/json")
+            .body(r#"{"text":"hello"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["path"], "POST speak");
+        assert_eq!(body["body"]["text"], "hello");
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn write_builtin_local_models_tts_app(builtin: &std::path::Path) {
+        let app = builtin.join("local-models").join("app");
+        std::fs::create_dir_all(app.join("ui")).unwrap();
+        std::fs::write(
+            app.join("app.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "local-models",
+                "name": "Local Models",
+                "version": "0.1.3",
+                "channel": "release",
+                "category": "system",
+                "multiInstance": false,
+                "autostart": false,
+                "ui": { "type": "static", "entry": "ui/index.html" },
+                "host": { "tts": true },
+                "mcp": [{ "name": "tts", "command": "host", "args": [] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(app.join("ui/index.html"), "<h1>local-models ui</h1>").unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_tts_routes_on_local_models_without_stealing_default_cap() {
+        let root = temp_root("host-tts-local-models");
+        let builtin = root.join("builtin");
+        write_builtin_local_models_tts_app(&builtin);
+        let manager = AppManager::start_with_gateway(
+            AppConfig::new(root.join("home/apps"), root.join("work")).with_builtin_apps(&builtin),
+        )
+        .await
+        .unwrap();
+        manager.attach_tts(Arc::new(MockTtsHost));
+        let key = AppKey::release("local-models");
+        manager.start(&key).await.unwrap();
+        let url = manager.open_record(&key).unwrap().url;
+        assert!(
+            url.contains("#ttsAccess="),
+            "missing tts access fragment: {url}"
+        );
+        let token = url
+            .split("#ttsAccess=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let port = manager.gateway_port().unwrap();
+        let http = client();
+        let tts = format!("http://127.0.0.1:{port}/apps/release/local-models/tts");
+        let response = http.get(&tts).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let response = http
+            .get(&tts)
+            .header("x-tts-access", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["engine"], "mili-tts");
+        assert_eq!(body["path"], "GET ");
+        let unknown = format!("http://127.0.0.1:{port}/apps/release/local-models/not-a-cap");
+        let response = http.get(&unknown).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
     }
 }

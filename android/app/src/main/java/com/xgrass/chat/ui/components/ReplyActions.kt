@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,7 +64,11 @@ import com.xgrass.chat.ui.XType
 import kotlinx.coroutines.delay
 
 @Composable
-fun ReplyActionRow(target: TurnFooterTarget, modifier: Modifier = Modifier) {
+fun ReplyActionRow(
+    target: TurnFooterTarget,
+    modifier: Modifier = Modifier,
+    onSpeak: (String) -> Unit = {},
+) {
     val c = LocalXColors.current
     val locale = LocalAppLocale.current
     val en = locale == "en"
@@ -86,6 +91,14 @@ fun ReplyActionRow(target: TurnFooterTarget, modifier: Modifier = Modifier) {
                     clipboard.setText(AnnotatedString(target.text))
                     copied = true
                 },
+                visualSize = 28.dp,
+                iconSize = 16.dp,
+                tint = c.tertiary,
+            )
+            XInlineIconButton(
+                icon = Icons.Outlined.VolumeUp,
+                contentDescription = if (en) "Speak" else "朗读",
+                onClick = { onSpeak(target.text) },
                 visualSize = 28.dp,
                 iconSize = 16.dp,
                 tint = c.tertiary,

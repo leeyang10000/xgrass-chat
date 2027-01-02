@@ -1,0 +1,21 @@
+[package]
+name = "xgrass-tts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "On-device mili-tts engine: zh/en frontends, FiLM voices, and WAV encoding"
+
+[dependencies]
+chibi-core = { path = "../../vendor/chibi-tts/crates/core" }
+chibi-tts = { path = "../../vendor/chibi-tts/crates/tts" }
+en_frontend = { path = "../../vendor/mili-tts/en_frontend" }
+zh_frontend = { path = "../../vendor/mili-tts/zh_frontend", features = ["neural-yomi"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -723,6 +723,7 @@ struct ChatTimelineView: View {
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
+    var onSpeak: (String) -> Void = { _ in }
     var onRetryHistory: () -> Void
     var onLoadOlder: (Bool) -> Bool
     var loadImage: ((String) async -> Data?)? = nil
@@ -1064,6 +1065,7 @@ struct ChatTimelineView: View {
                              onOpenPreview: onOpenPreview,
                              onPreviewFence: onPreviewFence,
                              onQuote: onQuote,
+                             onSpeak: onSpeak,
                              onUsage: { usageMetrics = UsageBox(metrics: $0, durationMs: $1) },
                              loadingProcess: loadingProcess,
                              processErrors: processErrors,
@@ -1204,6 +1206,7 @@ private struct ReplyCopyButton: View {
 @ViewBuilder
 private func messageTextActions(copyText: String, quoteText: String, locale: String,
                                 onQuote: @escaping (String) -> Void,
+                                onSpeak: ((String) -> Void)? = nil,
                                 onSelect: @escaping () -> Void) -> some View {
     let en = locale == "en"
     Button(action: onSelect) {
@@ -1214,8 +1217,37 @@ private func messageTextActions(copyText: String, quoteText: String, locale: Str
     } label: {
         Label(en ? "Copy" : "复制", systemImage: "doc.on.doc")
     }
+    if let onSpeak, !copyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        Button { onSpeak(copyText) } label: {
+            Label(en ? "Speak" : "朗读", systemImage: "speaker.wave.2")
+        }
+    }
     Button { onQuote(quoteText) } label: {
         Label(en ? "Quote" : "引用", systemImage: "quote.opening")
+    }
+}
+
+private struct ReplySpeakButton: View {
+    let text: String
+    var locale: String = "zh"
+    var onSpeak: (String) -> Void
+    @Environment(\.xColors) private var c
+    @Environment(\.xChatFontScale) private var scale
+
+    var body: some View {
+        let en = locale == "en"
+        let label = en ? "Speak" : "朗读"
+        Button {
+            onSpeak(text)
+        } label: {
+            Image(systemName: "speaker.wave.2")
+                .font(.system(size: 13 * scale, weight: .medium))
+                .foregroundStyle(c.tertiary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
@@ -1263,6 +1295,7 @@ struct AssistantRow: View {
     var onOpenPreview: (String, String, String) -> Void
     var onPreviewFence: (String, String) -> Void
     var onQuote: (String) -> Void = { _ in }
+    var onSpeak: (String) -> Void = { _ in }
     var onUsage: (AssistantMetrics, Int64) -> Void
     var showWorkerSummary: Bool = true
     var loadingProcess: Set<Int> = []
@@ -1346,6 +1379,7 @@ struct AssistantRow: View {
                     .contextMenu {
                         messageTextActions(copyText: payload.isEmpty ? assistant.text : payload,
                                            quoteText: assistant.text, locale: locale, onQuote: onQuote,
+                                           onSpeak: onSpeak,
                                            onSelect: onSelectText)
                     }
             } else if !leftoverMentions.isEmpty {
@@ -1450,6 +1484,7 @@ struct AssistantRow: View {
                 HStack(spacing: 4) {
                     if !footer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ReplyCopyButton(text: footer.text, locale: locale)
+                        ReplySpeakButton(text: footer.text, locale: locale, onSpeak: onSpeak)
                     }
                     if footer.timestamp > 0 {
                         TimestampToggle(milliseconds: footer.timestamp, locale: locale)

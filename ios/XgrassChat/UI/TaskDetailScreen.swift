@@ -96,6 +96,7 @@ struct TaskDetailScreen: View {
                     onOpenPreview: onOpenPreview,
                     onPreviewFence: onPreviewFence,
                     onQuote: { _ in },
+                    onSpeak: { chat.speakReply($0) },
                     onRetryHistory: { controller.retry() },
                     onLoadOlder: { _ in false },
                     loadImage: { path in await chat.fetchAttachmentBytes(path: path) },

@@ -25,7 +25,7 @@ pub use catalog::{AppConfig, AppManager};
 pub use error::{codes, AppError};
 pub use host::{
     match_access_token, AccessKind, AppBrowserHost, AppHostApi, AppKnowledgeHost, AppLibraryHost,
-    AppScheduleHost, AppTasksHost, BrowserStreamMessage, BrowserStreamOptions,
+    AppScheduleHost, AppTasksHost, AppTtsHost, BrowserStreamMessage, BrowserStreamOptions,
     BrowserStreamOutbound, HostApiRequest, HostFuture, HostKind, LibraryHostRequest,
 };
 pub use inbox::AppInbox;

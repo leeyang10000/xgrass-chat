@@ -5,6 +5,7 @@ import {
   useContext,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import clsx from "clsx";
@@ -35,6 +36,7 @@ import { Chevron, Icon, type IconName } from "../icons";
 import { useLocale } from "../lib/locale";
 import { usePresentationPolicy } from "../lib/presentation-context";
 import { useClipboardCopy } from "../lib/useClipboardCopy";
+import { speakText, stopTts, subscribeTts, ttsActiveKey, ttsBusy } from "../lib/ttsPlayer";
 import type { Translator } from "../locale/translate";
 import { EMPTY_METRICS } from "../metrics";
 import { useDrainedText, useTailFollow } from "../stream-drain";
@@ -776,6 +778,7 @@ export function RunningStatus({
 }
 
 export function MessageActions({
+  entryId,
   text,
   timestamp,
   metrics,
@@ -783,6 +786,7 @@ export function MessageActions({
   latest,
   now,
 }: {
+  entryId?: string;
   text: string;
   timestamp?: number;
   metrics?: AssistantMetrics;
@@ -792,18 +796,42 @@ export function MessageActions({
 }) {
   const { t } = useLocale();
   const { copied, onCopy } = useClipboardCopy(text);
+  const speakKey = entryId || text;
+  const activeKey = useSyncExternalStore(subscribeTts, ttsActiveKey, ttsActiveKey);
+  const speakingBusy = useSyncExternalStore(subscribeTts, ttsBusy, ttsBusy);
+  const speaking = activeKey === speakKey;
+  const speakLabel = speaking
+    ? speakingBusy
+      ? t("common.speaking")
+      : t("common.stopSpeak")
+    : t("common.speak");
   return (
     <div className={`message-actions ${latest ? "is-latest" : ""}`}>
       {text.trim() ? (
-        <button
-          type="button"
-          className="action-button action-icon"
-          aria-label={copied ? t("common.copied") : t("common.copy")}
-          title={copied ? t("common.copied") : t("common.copy")}
-          onClick={onCopy}
-        >
-          <Icon name={copied ? "check" : "copy"} size={16} />
-        </button>
+        <>
+          <button
+            type="button"
+            className="action-button action-icon"
+            aria-label={copied ? t("common.copied") : t("common.copy")}
+            title={copied ? t("common.copied") : t("common.copy")}
+            onClick={onCopy}
+          >
+            <Icon name={copied ? "check" : "copy"} size={16} />
+          </button>
+          <button
+            type="button"
+            className="action-button action-icon"
+            aria-label={speakLabel}
+            title={speakLabel}
+            aria-pressed={speaking}
+            onClick={() => {
+              if (speaking && !speakingBusy) stopTts();
+              else void speakText(text, speakKey);
+            }}
+          >
+            <Icon name={speaking && !speakingBusy ? "stopSpeak" : "speak"} size={16} />
+          </button>
+        </>
       ) : null}
       <TimestampToggle value={timestamp} now={now} />
       <TurnUsagePanel metrics={metrics ?? EMPTY_METRICS} durationMs={durationMs} />

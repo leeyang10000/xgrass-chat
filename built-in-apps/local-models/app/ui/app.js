@@ -5,6 +5,8 @@
   var Theme = window.XgrassTheme || null;
   var base = window.location.pathname.split("/ui/")[0];
   var API = base + "/local-models/v1";
+  var ttsAccess = Lib.parseAccessHash(window.location.hash, "ttsAccess");
+  var ttsApi = Lib.hostCapabilityBase(window.location.pathname, "tts");
 
   // ---------------------------------------------------------------------------
   // Icons (inline SVG, currentColor)
@@ -32,6 +34,7 @@
     arrowUp: '<path d="M12 19V5M6.5 10.5 12 5l5.5 5.5"/>',
     arrowDown: '<path d="M12 5v14M6.5 13.5 12 19l5.5-5.5"/>',
     folder: '<path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/>',
+    speaker: '<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
   };
 
   function iconSvg(name, size) {
@@ -63,6 +66,7 @@
     en: {
       "brand": "Local Models",
       "nav.models": "Models",
+      "nav.speech": "Speech",
       "nav.runtimes": "Runtimes",
       "nav.instances": "Services",
       "nav.downloads": "Downloads",
@@ -318,10 +322,35 @@
       "reason.downloading": "download in progress",
       "action.retryDownload": "Retry download",
       "action.copyAddressShort": "Copy address",
+      "speech.voiceTitle": "Voice",
+      "speech.hint": "On-device mili-tts. Chinese and English share the same three voices.",
+      "speech.suqing": "Suqing",
+      "speech.linxi": "Linxi",
+      "speech.luchuan": "Luchuan",
+      "speech.female": "Female",
+      "speech.male": "Male",
+      "speech.modelsTitle": "Voice models",
+      "speech.ready": "Voices are downloaded and ready.",
+      "speech.missing": "Download the GGUF trunk, yomi model, and voice adapters to speak on this device.",
+      "speech.downloading": "Downloading models…",
+      "speech.download": "Download models",
+      "speech.tryTitle": "Try it",
+      "speech.tryLabel": "Text to speak",
+      "speech.placeholder": "Hello. 你好，这是端侧语音。",
+      "speech.speak": "Speak",
+      "speech.speaking": "Speaking…",
+      "speech.stop": "Stop",
+      "speech.needModels": "Download the models first.",
+      "speech.authMissing": "This page needs a host access token. Open Local Models from the apps list.",
+      "speech.authInvalid": "Host access expired. Close Local Models and open it again.",
+      "speech.fileTrunk": "Trunk",
+      "speech.fileYomi": "Yomi",
+      "speech.fileVoice": "Voice",
     },
     zh: {
       "brand": "本地模型",
       "nav.models": "模型中心",
+      "nav.speech": "语音",
       "nav.runtimes": "运行时",
       "nav.instances": "服务",
       "nav.downloads": "下载",
@@ -576,6 +605,30 @@
       "reason.downloading": "正在下载",
       "action.retryDownload": "重试下载",
       "action.copyAddressShort": "复制地址",
+      "speech.voiceTitle": "音色",
+      "speech.hint": "端侧 mili-tts。中英共用苏晴、林溪、陆川三个音色。",
+      "speech.suqing": "苏晴",
+      "speech.linxi": "林溪",
+      "speech.luchuan": "陆川",
+      "speech.female": "女声",
+      "speech.male": "男声",
+      "speech.modelsTitle": "语音模型",
+      "speech.ready": "音色已下载，可以朗读。",
+      "speech.missing": "请先下载 GGUF 主干、读音模型和音色适配器。",
+      "speech.downloading": "正在下载模型…",
+      "speech.download": "下载模型",
+      "speech.tryTitle": "试听",
+      "speech.tryLabel": "朗读文本",
+      "speech.placeholder": "你好，这是端侧语音。Hello.",
+      "speech.speak": "朗读",
+      "speech.speaking": "正在朗读…",
+      "speech.stop": "停止",
+      "speech.needModels": "请先下载模型。",
+      "speech.authMissing": "当前页面缺少宿主访问令牌。请从应用列表重新打开本地模型。",
+      "speech.authInvalid": "宿主访问已过期。请关闭本地模型后重新打开。",
+      "speech.fileTrunk": "主干",
+      "speech.fileYomi": "读音",
+      "speech.fileVoice": "音色",
     },
   };
 
@@ -694,7 +747,19 @@
     highlightInstance: null,
     gridSignature: "",
     focusInstance: null,
+    speech: {
+      status: null,
+      loading: true,
+      downloading: false,
+      speaking: false,
+      error: "",
+      authInvalid: !ttsAccess,
+      audio: null,
+    },
   };
+  if (Lib.parseAccessHash(window.location.hash, "view") === "speech") {
+    state.view = "speech";
+  }
   var dialogEl = byId("dialog");
   var dialogKeyHandler = null;
 
@@ -951,6 +1016,11 @@
     search.setAttribute("aria-label", tr("search.placeholder"));
     byId("search-clear").setAttribute("aria-label", tr("search.clear"));
     byId("filter-close").setAttribute("aria-label", tr("action.close"));
+    var speechText = byId("speech-text");
+    if (speechText) {
+      speechText.setAttribute("placeholder", tr("speech.placeholder"));
+      if (!speechText.value) speechText.value = tr("speech.placeholder");
+    }
   }
 
   function renderNav() {
@@ -2115,10 +2185,287 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Speech (host mili-tts)
+  // ---------------------------------------------------------------------------
+  function speechApi(path, method, body) {
+    var url = ttsApi + (path ? "/" + path : "");
+    var headers = {
+      "x-tts-access": ttsAccess,
+      "Cache-Control": "no-store",
+    };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    return fetch(url, {
+      method: method || "GET",
+      headers: headers,
+      cache: "no-store",
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        var authError = new Error("auth");
+        authError.authInvalid = true;
+        throw authError;
+      }
+      if (!resp.ok) {
+        return resp.text().then(function (text) {
+          var data = null;
+          try {
+            data = text ? JSON.parse(text) : null;
+          } catch (error) {
+            data = null;
+          }
+          var err = (data && data.error) || data || {};
+          throw {
+            status: resp.status,
+            code: err.code || "HTTP_" + resp.status,
+            message: err.message || resp.statusText || "Request failed",
+          };
+        });
+      }
+      if (resp.status === 204) return null;
+      return resp.json();
+    });
+  }
+
+  function stopSpeechAudio() {
+    if (state.speech.audio) {
+      state.speech.audio.pause();
+      state.speech.audio.src = "";
+      state.speech.audio = null;
+    }
+    state.speech.speaking = false;
+  }
+
+  function playSpeechWav(raw) {
+    stopSpeechAudio();
+    var blob = Lib.wavFromBase64(raw);
+    var url = URL.createObjectURL(blob);
+    var audio = new Audio(url);
+    state.speech.audio = audio;
+    state.speech.speaking = true;
+    audio.onended = function () {
+      URL.revokeObjectURL(url);
+      if (state.speech.audio === audio) {
+        state.speech.audio = null;
+        state.speech.speaking = false;
+        renderSpeechActions();
+      }
+    };
+    audio.onerror = function () {
+      URL.revokeObjectURL(url);
+      if (state.speech.audio === audio) {
+        state.speech.audio = null;
+        state.speech.speaking = false;
+        renderSpeechActions();
+      }
+    };
+    return audio.play();
+  }
+
+  function speechVoiceLabel(voice) {
+    var id = voice && voice.id;
+    if (id === "linxi") return tr("speech.linxi");
+    if (id === "luchuan") return tr("speech.luchuan");
+    return tr("speech.suqing");
+  }
+
+  function speechGenderLabel(voice) {
+    return voice && voice.gender === "male" ? tr("speech.male") : tr("speech.female");
+  }
+
+  function speechFileKindLabel(kind) {
+    if (kind === "yomi") return tr("speech.fileYomi");
+    if (kind === "voice") return tr("speech.fileVoice");
+    return tr("speech.fileTrunk");
+  }
+
+  function renderSpeechVoices() {
+    var group = byId("speech-voices");
+    if (!group) return;
+    group.setAttribute("aria-label", tr("speech.voiceTitle"));
+    group.replaceChildren();
+    var voices = (state.speech.status && state.speech.status.voices) || [
+      { id: "suqing", gender: "female" },
+      { id: "linxi", gender: "female" },
+      { id: "luchuan", gender: "male" },
+    ];
+    var selected = (state.speech.status && state.speech.status.voice) || "suqing";
+    voices.forEach(function (voice) {
+      group.appendChild(
+        el("button", {
+          type: "button",
+          class: "lm-voice",
+          role: "radio",
+          "aria-checked": voice.id === selected ? "true" : "false",
+          dataset: { act: "speech-voice", voice: voice.id },
+        }, [
+          el("span", { class: "lm-voice-name", text: speechVoiceLabel(voice) }),
+          el("span", { class: "lm-voice-meta", text: speechGenderLabel(voice) }),
+        ])
+      );
+    });
+  }
+
+  function renderSpeechFiles() {
+    var list = byId("speech-files");
+    if (!list) return;
+    list.replaceChildren();
+    var files = (state.speech.status && state.speech.status.files) || [];
+    files.forEach(function (file) {
+      var ready = Boolean(file.present);
+      list.appendChild(
+        el("li", {
+          class: "lm-speech-file",
+          dataset: { ready: ready ? "true" : "false" },
+        }, [
+          el("span", { text: speechFileKindLabel(file.kind) + " · " + file.id }),
+          el("span", {
+            class: "lm-speech-file-state",
+            text: ready ? Lib.formatBytes(file.bytes) : "—",
+          }),
+        ])
+      );
+    });
+    var ready = Boolean(state.speech.status && state.speech.status.ready);
+    byId("speech-models-status").textContent = state.speech.downloading
+      ? tr("speech.downloading")
+      : ready
+        ? tr("speech.ready")
+        : tr("speech.missing");
+    var download = byId("speech-download");
+    download.hidden = ready || state.speech.authInvalid;
+    download.disabled = state.speech.downloading;
+    download.replaceChildren(iconSpan("download"), document.createTextNode(tr("speech.download")));
+  }
+
+  function renderSpeechBanner() {
+    var banner = byId("speech-banner");
+    if (!banner) return;
+    if (state.speech.authInvalid) {
+      banner.hidden = false;
+      banner.className = "lm-banner is-error";
+      banner.textContent = ttsAccess ? tr("speech.authInvalid") : tr("speech.authMissing");
+      return;
+    }
+    if (state.speech.error) {
+      banner.hidden = false;
+      banner.className = "lm-banner is-error";
+      banner.textContent = state.speech.error;
+      return;
+    }
+    banner.hidden = true;
+    banner.className = "lm-banner";
+    banner.textContent = "";
+  }
+
+  function renderSpeechActions() {
+    var speak = byId("speech-speak");
+    var stop = byId("speech-stop");
+    if (!speak || !stop) return;
+    var ready = Boolean(state.speech.status && state.speech.status.ready);
+    speak.disabled = state.speech.speaking || state.speech.downloading || state.speech.authInvalid || !ready;
+    speak.replaceChildren(
+      iconSpan(state.speech.speaking ? "speaker" : "play"),
+      document.createTextNode(state.speech.speaking ? tr("speech.speaking") : tr("speech.speak"))
+    );
+    stop.hidden = !state.speech.speaking;
+    stop.textContent = tr("speech.stop");
+  }
+
+  function renderSpeechView() {
+    renderSpeechVoices();
+    renderSpeechFiles();
+    renderSpeechBanner();
+    renderSpeechActions();
+  }
+
+  function loadSpeechStatus() {
+    if (state.speech.authInvalid) {
+      renderSpeechView();
+      return Promise.resolve();
+    }
+    return speechApi("", "GET").then(function (data) {
+      state.speech.status = data;
+      state.speech.loading = false;
+      state.speech.error = "";
+      renderSpeechView();
+    }).catch(function (error) {
+      if (error && error.authInvalid) {
+        state.speech.authInvalid = true;
+        renderSpeechView();
+        return;
+      }
+      state.speech.loading = false;
+      state.speech.error = Lib.errorMessage(error);
+      renderSpeechView();
+    });
+  }
+
+  function setSpeechVoice(id) {
+    if (!id || state.speech.authInvalid) return;
+    speechApi("voice", "POST", { voice: id }).then(function (data) {
+      if (!state.speech.status) state.speech.status = {};
+      state.speech.status.voice = data.voice || id;
+      state.speech.error = "";
+      renderSpeechVoices();
+      renderSpeechBanner();
+    }).catch(function (error) {
+      if (error && error.authInvalid) state.speech.authInvalid = true;
+      state.speech.error = Lib.errorMessage(error);
+      renderSpeechBanner();
+    });
+  }
+
+  function downloadSpeechModels() {
+    if (state.speech.downloading || state.speech.authInvalid) return;
+    state.speech.downloading = true;
+    state.speech.error = "";
+    renderSpeechView();
+    speechApi("ensure", "POST", {}).then(function (data) {
+      state.speech.status = data;
+      state.speech.downloading = false;
+      renderSpeechView();
+    }).catch(function (error) {
+      state.speech.downloading = false;
+      if (error && error.authInvalid) state.speech.authInvalid = true;
+      state.speech.error = Lib.errorMessage(error);
+      renderSpeechView();
+    });
+  }
+
+  function speakSpeech() {
+    if (state.speech.speaking || state.speech.authInvalid) return;
+    if (!state.speech.status || !state.speech.status.ready) {
+      state.speech.error = tr("speech.needModels");
+      renderSpeechBanner();
+      return;
+    }
+    var text = (byId("speech-text").value || "").trim();
+    if (!text) return;
+    state.speech.speaking = true;
+    state.speech.error = "";
+    renderSpeechActions();
+    renderSpeechBanner();
+    speechApi("speak", "POST", { text: text, play: false }).then(function (data) {
+      if (!data || !data.wavBase64) {
+        state.speech.speaking = false;
+        renderSpeechActions();
+        return;
+      }
+      return playSpeechWav(data.wavBase64).then(renderSpeechActions);
+    }).catch(function (error) {
+      stopSpeechAudio();
+      if (error && error.authInvalid) state.speech.authInvalid = true;
+      state.speech.error = Lib.errorMessage(error);
+      renderSpeechView();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Global render
   // ---------------------------------------------------------------------------
   function renderCurrentViewOnly() {
     if (state.view === "models") renderModelsView();
+    else if (state.view === "speech") renderSpeechView();
     else if (state.view === "runtimes") renderRuntimesView();
     else if (state.view === "instances") renderInstancesView();
     else if (state.view === "downloads") renderDownloadsView();
@@ -2141,6 +2488,7 @@
     state.activeViewRendered = state.view;
     try {
       if (state.view === "models") renderModelsView();
+      else if (state.view === "speech") renderSpeechView();
       else if (state.view === "runtimes") renderRuntimesView();
       else if (state.view === "instances") renderInstancesView();
       else if (state.view === "downloads") renderDownloadsView();
@@ -3158,6 +3506,7 @@
     state.filterOpen = false;
     renderAll();
     byId("content").scrollTop = 0;
+    if (view === "speech") loadSpeechStatus();
   }
 
   function handlePrimary(modelId) {
@@ -3210,6 +3559,20 @@
       return;
     }
     var act = target.dataset.act;
+    if (act === "speech-voice") {
+      setSpeechVoice(target.dataset.voice);
+      return;
+    } else if (act === "speech-download") {
+      downloadSpeechModels();
+      return;
+    } else if (act === "speech-speak") {
+      speakSpeech();
+      return;
+    } else if (act === "speech-stop") {
+      stopSpeechAudio();
+      renderSpeechActions();
+      return;
+    }
     if (act === "category") {
       state.category = target.dataset.category || "all";
       state.subcategory = "all";
@@ -3545,6 +3908,7 @@
     connectHostActivity();
     loadState();
     startPolling();
+    if (state.view === "speech") loadSpeechStatus();
   }
 
   init();

@@ -688,6 +688,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "bytecount"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
+
+[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -885,6 +891,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "chibi-core"
+version = "0.1.0"
+
+[[package]]
+name = "chibi-tts"
+version = "0.1.0"
+dependencies = [
+ "chibi-core",
 ]
 
 [[package]]
@@ -1605,6 +1622,16 @@ name = "embed_plist"
 version = "1.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
+
+[[package]]
+name = "en_frontend"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "encoding_rs"
@@ -3121,6 +3148,25 @@ dependencies = [
  "gobject-sys 0.22.9",
  "libc",
  "system-deps 9.0.1",
+]
+
+[[package]]
+name = "jieba-macros"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bddd3557ecce91058ebbdd3d2716afe2da4cc80f33d75a79feff3457d249136"
+
+[[package]]
+name = "jieba-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "394a3e4929d9c07990905ade58faab01b3cb33b0bbbdf0f809aca8a8d81ee22b"
+dependencies = [
+ "bytecount",
+ "jieba-macros",
+ "rustc-hash",
+ "serde",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -8310,6 +8356,7 @@ dependencies = [
  "xgrass-app",
  "xgrass-harness",
  "xgrass-sandbox",
+ "xgrass-tts",
  "yaml_serde",
  "zip 9.10.0",
  "zstd",
@@ -8469,6 +8516,22 @@ dependencies = [
  "url",
  "uuid",
  "xgrass-relay-protocol",
+]
+
+[[package]]
+name = "xgrass-tts"
+version = "0.1.0"
+dependencies = [
+ "chibi-core",
+ "chibi-tts",
+ "en_frontend",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "zh_frontend",
 ]
 
 [[package]]
@@ -8749,6 +8812,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zh_frontend"
+version = "0.1.0"
+dependencies = [
+ "chibi-core",
+ "jieba-rs",
+ "miniz_oxide 0.9.1",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

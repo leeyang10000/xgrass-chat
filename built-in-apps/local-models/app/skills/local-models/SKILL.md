@@ -1,14 +1,16 @@
 ---
 name: local-models
-description: Use when the user asks about local inference engines or models managed by the built-in Local Models app (release:local-models): checking installed llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, downloading or verifying Hugging Face / ModelScope models, starting or stopping local inference services on Windows x64 CUDA/Vulkan, or obtaining the loopback API address of a ready local service. Also use when a model download, runtime install, engine start/stop, or resource cleanup needs chat approval. Do not use for cloud model APIs, remote inference, or hosts other than Windows x64.
+description: Use when the user asks about local models managed by the built-in Local Models app (release:local-models) on any desktop host: on-device mili-tts voices (download, pick Suqing/Linxi/Luchuan, speak Chinese or English), llama.cpp / audio.cpp / stable-diffusion.cpp runtimes, Hugging Face / ModelScope weights, or starting loopback inference. Prefer mcp__app-local-models-tts__speak over inventing a TTS pipeline. Do not use for cloud model APIs or remote inference.
 ---
 
 # Local Models app (release:local-models)
 
-This skill drives the built-in **Local Models** app through its Host MCP server.
-The app manages official runtimes, model files and local engine processes under
-`$XGRASS_APP_DATA/models/<model-id>/` and `$XGRASS_APP_DATA/runtime/<runtime-id>/`.
-It never runs inference for the user and never changes chat models.
+This skill drives the built-in **Local Models** app through its Host MCP servers.
+The app manages on-device mili-tts voices (host process), official runtimes,
+model files and local engine processes under `$XGRASS_APP_DATA/models/<model-id>/`
+and `$XGRASS_APP_DATA/runtime/<runtime-id>/`. It never runs llama/audio/sd
+inference for the user and never changes chat models. Host TTS tools appear
+only while Local Models is running; chat Speak uses `/api/tts` without this app.
 
 ## 1. Before calling tools
 
@@ -26,9 +28,9 @@ It never runs inference for the user and never changes chat models.
    remaining step explicitly; do not bypass it with shell or direct HTTP.
 5. Always discover the actual injected tool names in this turn. They normally
    look like `mcp__app-local-models-models__model_list`,
-   `mcp__app-local-models-models__runtime_install`, etc. Use the prefix actually
-   injected by the harness; never assume a different server or call HTTP
-   directly.
+   `mcp__app-local-models-models__runtime_install`, or
+   `mcp__app-local-models-tts__speak`. Use the prefix actually injected by the
+   harness; never assume a different server or call HTTP directly.
 6. Do not use shell, PowerShell, Python, curl, or host filesystem commands to
    replace these tools. Do not read or print host tokens, MCP credentials,
    service ports, `XGRASS_*` environment variables or absolute data paths.
@@ -209,7 +211,47 @@ arbitrary source.
   models/runtimes remain, interrupted downloads do not auto-resume, and old
   running instances never come back automatically.
 
-## 6. Boundaries and prohibitions
+## 6. Host mili-tts (Speech page)
+
+The Speech page lives inside Local Models. Synthesis runs in the host with
+[mili-tts](https://github.com/kevinzhow/mili-tts): bilingual (zh/en) GGUF trunk,
+`mili-yomi-zh`, and FiLM voice adapters. Audio is 24 kHz WAV. Weights cache
+under `$XGRASS_HOME` `tts/`, not the app's model directory.
+
+The manifest also declares `mcp: [{ "name": "tts", "command": "host" }]`,
+exposed as `app-local-models-tts` while the app is running:
+
+- `mcp__app-local-models-tts__voices` — list voices and whether models are on disk.
+- `mcp__app-local-models-tts__ensure` — download missing GGUF files into the host
+  TTS cache. Do this once before the first speak if `ready` is false.
+- `mcp__app-local-models-tts__speak` `{ "text": string, "voice"?: "suqing"|"linxi"|"luchuan" }`
+  — synthesize and play on the host. Keep `text` under 8000 characters.
+  Returns `id`, `voice`, `durationMs`. It does not return WAV bytes.
+- `mcp__app-local-models-tts__focus` — show Local Models on the Speech page
+  (voices, download, test). Display only.
+
+Voices:
+
+- `suqing` (苏晴, default) — female
+- `linxi` (林溪) — female
+- `luchuan` (陆川) — male
+
+The selected voice is a host setting shared with the chat Speak button.
+
+Use `speak` when the user asks to hear a reply, read a paragraph aloud, or
+preview a voice. Do not speak every assistant turn. Do not claim the models
+are ready until `voices` or `ensure` says `ready: true`. There is no cloud TTS
+and no extra API key. Weights come from Hugging Face `kevinzhow/mili-tts`
+(override the hub with `HF_ENDPOINT` if needed). Chat Speak uses `/api/tts` on
+the host and does not need this MCP.
+
+`app open` only displays the UI. Host TTS tools are available on the **next**
+worker turn after Local Models is running. The iframe uses `#ttsAccess` /
+`x-tts-access` for `/apps/release/local-models/tts/...`. It never posts to the
+app inbox token. The Python `/v1` proxy stays on
+`/apps/release/local-models/local-models/v1` and does not require the TTS token.
+
+## 7. Boundaries and prohibitions
 
 - Never call shell commands, write files under `$XGRASS_HOME/apps`,
   `$XGRASS_HOME/apps/local-models/data` or runtime directories, or invoke

@@ -220,6 +220,7 @@ private fun TaskChatPane(
                         onOpenPreview = onOpenPreview,
                         onOpenApp = { key -> container.appsController.openApp(key) },
                         onQuote = { },
+                        onSpeak = { container.chatController.speakReply(it) },
                         onRevealProcess = { controller.revealProcess(it) },
                         onOpenCitation = onOpenCitation,
                         topReserve = headerOverlayDp,

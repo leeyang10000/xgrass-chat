@@ -20,6 +20,7 @@ pub enum HostKind {
     Tasks,
     Knowledge,
     Schedule,
+    Tts,
 }
 
 impl HostKind {
@@ -31,6 +32,7 @@ impl HostKind {
             Self::Tasks => "tasks",
             Self::Knowledge => "knowledge",
             Self::Schedule => "schedule",
+            Self::Tts => "tts",
         }
     }
 
@@ -44,6 +46,7 @@ impl HostKind {
             "tasks" => Some(Self::Tasks),
             "knowledge" => Some(Self::Knowledge),
             "schedule" => Some(Self::Schedule),
+            "tts" => Some(Self::Tts),
             _ => None,
         }
     }
@@ -57,15 +60,17 @@ impl HostKind {
             Self::Tasks => Some(AccessKind::Tasks),
             Self::Knowledge => Some(AccessKind::Knowledge),
             Self::Schedule => Some(AccessKind::Schedule),
+            Self::Tts => Some(AccessKind::Tts),
         }
     }
 }
 
 /// Kinds of per-run host access capability. PTY keeps its existing
 /// `ptyAccess` query parameter. Fragment/header capabilities use the
-/// capability id as the builtin app id:
-/// `# {id}Access` and `x-{id}-access` on `/apps/release/{id}/{id}/…`
-/// plus `GET /apps/release/{id}/focus`.
+/// capability id:
+/// `# {cap}Access` and `x-{cap}-access` on `/apps/release/{id}/{cap}/…`
+/// (TTS is `/tts` even when the app id is `local-models`) plus
+/// `GET /apps/release/{id}/focus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AccessKind {
     Browser,
@@ -73,6 +78,7 @@ pub enum AccessKind {
     Tasks,
     Knowledge,
     Schedule,
+    Tts,
 }
 
 impl AccessKind {
@@ -83,6 +89,7 @@ impl AccessKind {
             Self::Tasks => "tasks",
             Self::Knowledge => "knowledge",
             Self::Schedule => "schedule",
+            Self::Tts => "tts",
         }
     }
 
@@ -93,6 +100,7 @@ impl AccessKind {
             Self::Tasks => "tasksAccess",
             Self::Knowledge => "knowledgeAccess",
             Self::Schedule => "scheduleAccess",
+            Self::Tts => "ttsAccess",
         }
     }
 
@@ -103,6 +111,7 @@ impl AccessKind {
             Self::Tasks => "x-tasks-access",
             Self::Knowledge => "x-knowledge-access",
             Self::Schedule => "x-schedule-access",
+            Self::Tts => "x-tts-access",
         }
     }
 
@@ -115,6 +124,7 @@ impl AccessKind {
             "tasks" => Some(Self::Tasks),
             "knowledge" => Some(Self::Knowledge),
             "schedule" => Some(Self::Schedule),
+            "tts" => Some(Self::Tts),
             _ => None,
         }
     }
@@ -132,6 +142,7 @@ mod access_kind_tests {
             AccessKind::Tasks,
             AccessKind::Knowledge,
             AccessKind::Schedule,
+            AccessKind::Tts,
         ] {
             assert_eq!(kind.header_name(), format!("x-{}-access", kind.as_str()));
             assert_eq!(kind.fragment_key(), format!("{}Access", kind.as_str()));
@@ -184,6 +195,16 @@ pub trait AppScheduleHost: Send + Sync {
         request: LibraryHostRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
     fn subscribe_changes(&self, app_key: &str) -> Result<broadcast::Receiver<()>, AppError>;
+}
+
+/// TTS host requests: status, model download, speak, and voice selection.
+/// Mounted at `/apps/release/{id}/tts/{*path}`.
+pub trait AppTtsHost: Send + Sync {
+    fn handle<'a>(
+        &'a self,
+        app_key: &'a str,
+        request: LibraryHostRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, AppError>> + Send + 'a>>;
 }
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

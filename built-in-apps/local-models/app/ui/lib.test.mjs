@@ -219,6 +219,20 @@ test("operation and download request helpers and state stale guard", () => {
   assert.equal(Lib.reconcileState(null, { revision: 1 }), false);
 });
 
+test("host TTS paths resolve beside /ui/", () => {
+  assert.equal(
+    Lib.hostCapabilityBase("/apps/release/local-models/ui/index.html", "tts"),
+    "/apps/release/local-models/tts",
+  );
+  assert.equal(
+    Lib.hostCapabilityBase("/apps/dev/7/local-models/ui/index.html", "tts"),
+    "/apps/dev/7/local-models/tts",
+  );
+  assert.equal(Lib.parseAccessHash("#ttsAccess=abc&view=speech", "ttsAccess"), "abc");
+  assert.equal(Lib.parseAccessHash("#ttsAccess=abc&view=speech", "view"), "speech");
+  assert.equal(Lib.errorMessage({ code: "NOT_FOUND", message: "missing" }), "NOT_FOUND: missing");
+});
+
 test("index.html data-i18n keys exist in both locales", () => {
   const html = readFileSync(join(here, "index.html"), "utf8");
   const app = readFileSync(join(here, "app.js"), "utf8");

@@ -22,6 +22,9 @@
             <button type="button" class="lm-nav-btn" data-nav="models" aria-current="page">
               <span data-icon="grid" aria-hidden="true"></span><span data-i18n="nav.models"></span>
             </button>
+            <button type="button" class="lm-nav-btn" data-nav="speech">
+              <span data-icon="speaker" aria-hidden="true"></span><span data-i18n="nav.speech"></span>
+            </button>
             <button type="button" class="lm-nav-btn" data-nav="runtimes">
               <span data-icon="cpu" aria-hidden="true"></span><span data-i18n="nav.runtimes"></span>
             </button>
@@ -97,6 +100,9 @@
                 <span data-icon="plus" aria-hidden="true"></span><span data-i18n="action.downloadModel"></span>
               </button>
             </section>
+            <section class="lm-toolbar-group" data-toolbar="speech" hidden>
+              <h1 class="lm-title" data-i18n="nav.speech"></h1>
+            </section>
             <section class="lm-toolbar-group" data-toolbar="runtimes" hidden>
               <h1 class="lm-title" data-i18n="nav.runtimes"></h1>
               <button type="button" class="lm-btn lm-btn-primary lm-top-primary" id="runtime-install-open">
@@ -117,6 +123,31 @@
               <div id="banner" class="lm-banner" role="status" hidden></div>
               <div id="models-grid" class="lm-grid" role="list"></div>
               <div id="models-empty" class="lm-empty" hidden></div>
+            </section>
+            <section id="speech-view" class="lm-view" aria-labelledby="speech-title" hidden>
+              <div class="lm-speech">
+                <div id="speech-banner" class="lm-banner" role="status" hidden></div>
+                <section class="lm-speech-card">
+                  <h2 id="speech-title" class="lm-speech-h" data-i18n="speech.voiceTitle"></h2>
+                  <p class="lm-speech-hint" data-i18n="speech.hint"></p>
+                  <div id="speech-voices" class="lm-voices" role="radiogroup"></div>
+                </section>
+                <section class="lm-speech-card">
+                  <h2 class="lm-speech-h" data-i18n="speech.modelsTitle"></h2>
+                  <p id="speech-models-status" class="lm-speech-hint"></p>
+                  <ul id="speech-files" class="lm-speech-files"></ul>
+                  <button type="button" id="speech-download" class="lm-btn lm-btn-primary" data-act="speech-download" hidden></button>
+                </section>
+                <section class="lm-speech-card">
+                  <h2 class="lm-speech-h" data-i18n="speech.tryTitle"></h2>
+                  <label class="lm-speech-label" for="speech-text" data-i18n="speech.tryLabel"></label>
+                  <textarea id="speech-text" class="lm-textarea lm-speech-text" rows="4"></textarea>
+                  <div class="lm-speech-row">
+                    <button type="button" id="speech-speak" class="lm-btn lm-btn-primary" data-act="speech-speak"></button>
+                    <button type="button" id="speech-stop" class="lm-btn" data-act="speech-stop" hidden></button>
+                  </div>
+                </section>
+              </div>
             </section>
             <section id="runtimes-view" class="lm-view" aria-label="Runtimes" hidden></section>
             <section id="instances-view" class="lm-view" aria-label="Services" hidden></section>

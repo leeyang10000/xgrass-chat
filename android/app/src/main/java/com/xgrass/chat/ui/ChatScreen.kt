@@ -326,6 +326,7 @@ fun ChatScreen(
                             onOpenPreview = onOpenPreview,
                             onOpenApp = { key -> container.appsController.openApp(key) },
                             onQuote = { container.chatController.addQuote(it) },
+                            onSpeak = { container.chatController.speakReply(it) },
                             onOpenCitation = { citationSheet = it },
                             onSelectingChange = { selectingMessage = it },
                             topReserve = headerOverlayDp,

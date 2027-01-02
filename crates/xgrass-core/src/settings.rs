@@ -315,6 +315,8 @@ pub struct Settings {
     pub link_open: Option<String>,
     /// AppPane width split ratio (0.25–0.75); absent means 0.5.
     pub app_split_ratio: Option<f64>,
+    /// On-device mili-tts voice: `suqing`, `linxi`, or `luchuan`.
+    pub tts_voice: Option<String>,
 }
 
 impl Settings {
@@ -428,6 +430,11 @@ impl Settings {
         if let Some(ratio) = patch.app_split_ratio {
             if ratio.is_finite() {
                 self.app_split_ratio = Some(ratio.clamp(0.25, 0.75));
+            }
+        }
+        if let Some(value) = nonempty(&patch.tts_voice) {
+            if matches!(value.as_str(), "suqing" | "linxi" | "luchuan") {
+                self.tts_voice = Some(value);
             }
         }
 
@@ -733,6 +740,15 @@ impl Settings {
         match self.link_open.as_deref() {
             Some("external") => "external",
             _ => "app",
+        }
+    }
+
+    /// On-device mili-tts voice, defaulting to suqing.
+    pub fn tts_voice_name(&self) -> &'static str {
+        match self.tts_voice.as_deref() {
+            Some("linxi") => "linxi",
+            Some("luchuan") => "luchuan",
+            _ => "suqing",
         }
     }
 
