@@ -15,6 +15,7 @@ import com.xgrass.chat.MainActivity
 import com.xgrass.chat.R
 import com.xgrass.chat.XgrassApplication
 import com.xgrass.chat.cua.ControlOverlayController
+import com.xgrass.chat.cua.ControlPolicy
 import com.xgrass.chat.cua.ControlProjection
 import com.xgrass.chat.cua.ControlTaskProgress
 import kotlinx.coroutines.CoroutineScope
@@ -22,13 +23,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service for the user-started embedded phone node. It is never
- * exported, never auto-started, and its notification exposes immutable explicit
- * actions to stop control (immediately revoking the grant) and stop the node.
+ * Foreground service for the embedded phone node. It is never exported. The
+ * holder starts it from the node page, and startup restore starts it again
+ * when the last connection was this phone. Its notification exposes immutable
+ * explicit actions to stop control (immediately revoking the grant) and stop
+ * the node.
  */
 class NodeHostService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -37,6 +41,7 @@ class NodeHostService : Service() {
     private var tickerJob: Job? = null
     private var overlayJob: Job? = null
     private var previewObserverJob: Job? = null
+    private var lastNotificationFingerprint: String? = null
     private lateinit var overlay: ControlOverlayController
 
     private val container get() = (application as XgrassApplication).container
@@ -69,7 +74,7 @@ class NodeHostService : Service() {
     private fun notificationEpochMatches(intent: Intent?): Boolean {
         val expected = intent?.getLongExtra(EXTRA_GRANT_EPOCH, -1L) ?: -1L
         if (expected < 0L) return true
-        return container.controlSession.tick().grantEpoch == expected
+        return container.controlSession.state.value.grantEpoch == expected
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -147,17 +152,18 @@ class NodeHostService : Service() {
     }
 
     private fun observe() {
-        if (observeJob?.isActive == true) return
-        observeJob = scope.launch {
-            var seenLive = isLiveNodeHostPhase(container.nodeHost.state.value.phase)
-            container.nodeHost.state.collectLatest { state ->
-                if (isLiveNodeHostPhase(state.phase)) seenLive = true
-                if (shouldStopNodeHostService(state.phase, seenLive)) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return@collectLatest
+        if (observeJob?.isActive != true) {
+            observeJob = scope.launch {
+                var seenLive = isLiveNodeHostPhase(container.nodeHost.state.value.phase)
+                container.nodeHost.state.collectLatest { state ->
+                    if (isLiveNodeHostPhase(state.phase)) seenLive = true
+                    if (shouldStopNodeHostService(state.phase, seenLive)) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                        return@collectLatest
+                    }
+                    updateNotification()
                 }
-                updateNotification()
             }
         }
         if (controlObserverJob?.isActive != true) {
@@ -183,16 +189,17 @@ class NodeHostService : Service() {
                 }
             }
         }
-        tickerJob = scope.launch {
-            while (true) {
-                val granted = container.controlSession.state.value.state == ControlProjection.STATE_ACTIVE ||
-                    container.controlSession.state.value.state == ControlProjection.STATE_PAUSED
-                if (granted) {
-                    container.controlSession.tick()
-                    updateNotification()
-                    refreshOverlay()
+        if (tickerJob?.isActive != true) {
+            tickerJob = scope.launch {
+                while (true) {
+                    val granted = container.controlSession.state.value.state == ControlProjection.STATE_ACTIVE ||
+                        container.controlSession.state.value.state == ControlProjection.STATE_PAUSED
+                    if (granted) {
+                        // Remaining-ms publish drives collectLatest; do not notify here.
+                        container.controlSession.tick()
+                    }
+                    delay(if (granted) 1_000L else 2_000L)
                 }
-                kotlinx.coroutines.delay(if (granted) 1_000L else 2_000L)
             }
         }
     }
@@ -204,9 +211,34 @@ class NodeHostService : Service() {
         )
     }
 
+    private fun notificationFingerprint(
+        state: NodeHostState,
+        projection: ControlProjection,
+        task: ControlTaskProgress?,
+    ): String {
+        val remainingKey = if (projection.unlimited) "unlimited" else ((projection.remainingMs ?: 0L) / 1000L).coerceAtLeast(0L).toString()
+        return listOf(
+            state.phase.name,
+            state.harnessId.orEmpty(),
+            state.error.orEmpty(),
+            projection.state,
+            projection.grantEpoch.toString(),
+            remainingKey,
+            task?.phase.orEmpty(),
+            (task?.steps ?: 0).toString(),
+            task?.packageName.orEmpty(),
+        ).joinToString("|")
+    }
+
     private fun updateNotification() {
+        val state = container.nodeHost.state.value
+        val projection = container.controlSession.state.value
+        val task = container.controlSession.taskProgress.value
+        val fingerprint = notificationFingerprint(state, projection, task)
+        if (fingerprint == lastNotificationFingerprint) return
+        lastNotificationFingerprint = fingerprint
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { manager.notify(NOTIFICATION_ID, buildNotification(container.nodeHost.state.value)) }
+        runCatching { manager.notify(NOTIFICATION_ID, buildNotification(state)) }
     }
 
     private fun pendingServiceAction(action: String, requestCode: Int, grantEpoch: Long?): PendingIntent =
@@ -220,7 +252,7 @@ class NodeHostService : Service() {
         )
 
     private fun buildNotification(state: NodeHostState): Notification {
-        val projection = container.controlSession.tick()
+        val projection = container.controlSession.state.value
         val nodeLine = when (state.phase) {
             NodePhase.STARTING -> "正在启动本机节点…"
             NodePhase.RUNNING -> "本机节点运行中${state.harnessId?.let { " · $it" }.orEmpty()}"
@@ -231,9 +263,7 @@ class NodeHostService : Service() {
         val paused = projection.state == ControlProjection.STATE_PAUSED
         val grantActive = projection.isActive || paused
         val task = container.controlSession.taskProgress.value
-        val seconds = ((projection.remainingMs ?: 0L) / 1000L).coerceAtLeast(0L)
-        val minutes = seconds / 60
-        val rem = seconds % 60
+        val remaining = projection.remainingPhrase()
         val taskLine = if (grantActive && task != null) {
             val app = task.appLabel.ifBlank { task.packageName.ifBlank { "手机" } }
             val phase = when {
@@ -246,9 +276,10 @@ class NodeHostService : Service() {
             "$app · $phase$steps"
         } else ""
         val controlLine = if (grantActive) {
-            val stateLabel = if (paused) "已暂停" else "剩余 %d:%02d".format(minutes, rem)
-            if (!paused) "手机控制：$stateLabel · ${projection.packages.size} 个应用"
-            else "手机控制：已暂停 · 剩余 %d:%02d · ${projection.packages.size} 个应用".format(minutes, rem)
+            val stateLabel = if (paused) "已暂停" else remaining
+            val appsLabel = if (ControlPolicy.allowsAllEligible(projection)) "全部应用" else "${projection.packages.size} 个应用"
+            if (!paused) "手机控制：$stateLabel · $appsLabel"
+            else "手机控制：已暂停 · $remaining · $appsLabel"
         } else {
             "手机控制：未开启"
         }
@@ -330,8 +361,10 @@ class NodeHostService : Service() {
         fun start(context: Context) {
             val app = context.applicationContext
             if (app is XgrassApplication) {
-                app.container.nodeHost.retainForRetry()
-                app.container.nodeHost.start()
+                app.containerOrNull()?.let { graph ->
+                    graph.nodeHost.retainForRetry()
+                    graph.nodeHost.start()
+                }
             }
             runCatching {
                 val intent = Intent(context, NodeHostService::class.java).setAction(ACTION_START)

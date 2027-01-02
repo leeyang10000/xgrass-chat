@@ -615,6 +615,58 @@ pub extern "system" fn Java_com_xgrass_chat_node_NativeHostBridge_nativeOnAction
     backend.complete(&request_id, Ok(MobileActionResponse { result, image }));
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_xgrass_chat_node_NativeHostBridge_nativeLiveCommand(
+    mut env: JNIEnv,
+    _class: JClass,
+    host_epoch: JString,
+    command_json: JString,
+) -> jstring {
+    let epoch: String = match env.get_string(&host_epoch) {
+        Ok(value) => value.into(),
+        Err(error) => {
+            return return_json(
+                &mut env,
+                json!({ "ok": false, "code": "TOOL_ERROR", "message": format!("read epoch: {error}") }),
+            )
+        }
+    };
+    let command: String = match env.get_string(&command_json) {
+        Ok(value) => value.into(),
+        Err(error) => {
+            return return_json(
+                &mut env,
+                json!({ "ok": false, "code": "TOOL_ERROR", "message": format!("read command: {error}") }),
+            )
+        }
+    };
+    let manager = match manager() {
+        Ok(manager) => manager,
+        Err(error) => {
+            return return_json(
+                &mut env,
+                json!({ "ok": false, "code": "CONTROL_NOT_GRANTED", "message": error }),
+            )
+        }
+    };
+    match manager.live_command(&epoch, &command) {
+        Ok(raw) => env
+            .new_string(raw)
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(error) => {
+            let (code, message) = error
+                .split_once(':')
+                .map(|(code, rest)| (code.trim(), rest.trim()))
+                .unwrap_or(("TOOL_ERROR", error.as_str()));
+            return_json(
+                &mut env,
+                json!({ "ok": false, "code": code, "message": message }),
+            )
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn unused(_env: &JNIEnv, _csv: &str) {
     let _ = parse_address_csv(_csv);

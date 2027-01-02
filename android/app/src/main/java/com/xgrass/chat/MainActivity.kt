@@ -33,6 +33,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.xgrass.chat.data.AppViewerState
 import com.xgrass.chat.ui.ChatScreen
+import com.xgrass.chat.ui.LiveAssistScreen
+import com.xgrass.chat.ui.VoiceCallScreen
 import com.xgrass.chat.ui.ConnectionScreen
 import com.xgrass.chat.ui.LocalOpenPreview
 import com.xgrass.chat.ui.LocalPresentationPolicy
@@ -49,11 +51,13 @@ import com.xgrass.chat.ui.apps.LocalAppLogoLoader
 import com.xgrass.chat.ui.apps.LocalAppLogoRevs
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import com.xgrass.chat.node.NodeHostService
 import com.xgrass.chat.ui.tasks.TaskDetailScreen
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = this
         enableEdgeToEdge()
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val container = (application as XgrassApplication).container
@@ -72,10 +76,16 @@ class MainActivity : ComponentActivity() {
         val container = (application as XgrassApplication).container
         container.notifications.setAppFocused(true)
         container.refreshAccessibilityState()
+        if (container.store.lastConnection()?.source == "embedded" &&
+            container.nodeManager.current() == null
+        ) {
+            NodeHostService.start(this)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        instance = this
         (application as XgrassApplication).container.refreshAccessibilityState()
     }
 
@@ -83,12 +93,25 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         (application as XgrassApplication).container.notifications.setAppFocused(false)
     }
+
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    companion object {
+        @Volatile
+        private var instance: MainActivity? = null
+
+        fun current(): MainActivity? = instance
+    }
 }
 
 @Composable
 private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     val appearance by container.appearance.state.collectAsState()
     val session by container.nodeManager.info.collectAsState()
+    val voiceCall by container.voiceCall.state.collectAsState()
     val pendingNotification by container.pendingNotification.collectAsState()
     val appsViewer by container.appsController.viewerState.collectAsState()
     // key -> logo rev from the loaded app list; distinct so list busy/refresh churn does not recompose the root.
@@ -101,6 +124,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
 
     var connectPanelOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var liveAssistOpen by rememberSaveable { mutableStateOf(false) }
     var drawerOpen by remember { mutableStateOf(false) }
     var taskId by remember { mutableStateOf<Int?>(null) }
     val previewStack = remember { mutableStateOf<List<PreviewRequest>>(emptyList()) }
@@ -165,6 +189,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
         if (session == null) {
             connectPanelOpen = false
             settingsOpen = false
+            liveAssistOpen = false
             drawerOpen = false
             taskId = null
             previewStack.value = emptyList()
@@ -194,7 +219,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
     }
 
     val appsUiVisible = lifecycleResumed && session != null &&
-        !connectPanelOpen && !settingsOpen && taskId == null && previewStack.value.isEmpty() &&
+        !connectPanelOpen && !settingsOpen && !liveAssistOpen && !voiceCall.uiOpen && taskId == null && previewStack.value.isEmpty() &&
         !appsLaunchpadOpen && !drawerOpen
     LaunchedEffect(appsUiVisible) {
         container.appsController.setUiVisible(appsUiVisible)
@@ -216,7 +241,7 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
             if (session == null) {
                 ConnectionScreen(container, onClose = null)
             } else {
-                val covered = connectPanelOpen || settingsOpen || taskId != null ||
+                val covered = connectPanelOpen || settingsOpen || liveAssistOpen || voiceCall.uiOpen || taskId != null ||
                     previewStack.value.isNotEmpty() || appsLaunchpadOpen || appViewerOpen
                 LaunchedEffect(covered) {
                     if (covered) drawerOpen = false
@@ -248,6 +273,14 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                         taskId = id
                     },
                     onOpenPreview = openPreview,
+                    onOpenLiveAssist = {
+                        drawerOpen = false
+                        liveAssistOpen = true
+                    },
+                    onOpenVoiceCall = {
+                        drawerOpen = false
+                        container.voiceCall.showUi()
+                    },
                 )
                 if (appsLaunchpadOpen) {
                     FullScreenOverlay {
@@ -293,6 +326,19 @@ private fun XgrassRoot(container: AppContainer, recreated: Boolean) {
                 if (settingsOpen) {
                     FullScreenOverlay {
                         SettingsScreen(container, onClose = { settingsOpen = false })
+                    }
+                }
+                if (liveAssistOpen) {
+                    FullScreenOverlay {
+                        LiveAssistScreen(container, onBack = { liveAssistOpen = false })
+                    }
+                }
+                if (voiceCall.uiOpen) {
+                    FullScreenOverlay {
+                        VoiceCallScreen(
+                            container = container,
+                            onBack = { container.voiceCall.hideUi() },
+                        )
                     }
                 }
                 taskId?.let { id ->

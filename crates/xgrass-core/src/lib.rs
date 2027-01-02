@@ -26,6 +26,7 @@ pub mod history;
 pub mod kb;
 pub mod knowledge_host;
 pub mod library_host;
+pub mod live_cua;
 pub mod mcp;
 pub mod memory;
 pub mod mobile_control;

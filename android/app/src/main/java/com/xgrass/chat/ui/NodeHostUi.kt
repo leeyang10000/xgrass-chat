@@ -100,7 +100,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-private fun NodeScreenScaffold(
+internal fun NodeScreenScaffold(
     title: String,
     onBack: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
@@ -246,6 +246,7 @@ fun NodeHostManagementScreen(container: AppContainer, onBack: () -> Unit) {
     val account by container.connections.account.collectAsStateWithLifecycle()
     val session by container.nodeManager.info.collectAsStateWithLifecycle()
     var showControl by rememberSaveable { mutableStateOf(false) }
+    var showLiveAssist by rememberSaveable { mutableStateOf(false) }
     var keys by remember { mutableStateOf<List<NodeKeyMeta>>(emptyList()) }
     var keysError by remember { mutableStateOf<String?>(null) }
     var actionMessage by remember { mutableStateOf<String?>(null) }
@@ -259,6 +260,10 @@ fun NodeHostManagementScreen(container: AppContainer, onBack: () -> Unit) {
 
     if (showControl) {
         PhoneControlScreen(container, onBack = { showControl = false })
+        return
+    }
+    if (showLiveAssist) {
+        LiveAssistScreen(container, onBack = { showLiveAssist = false })
         return
     }
 
@@ -355,7 +360,7 @@ fun NodeHostManagementScreen(container: AppContainer, onBack: () -> Unit) {
                 Text("手机控制", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
                 Text(
                     when (control.state) {
-                        ControlProjection.STATE_ACTIVE -> "控制中 · 剩余 ${formatRemaining(control.remainingMs)} · ${control.packages.size} 个应用"
+                        ControlProjection.STATE_ACTIVE -> "控制中 · ${control.remainingPhrase()} · ${if (ControlPolicy.allowsAllEligible(control)) "全部应用" else "${control.packages.size} 个应用"}"
                         ControlProjection.STATE_EXPIRED -> "已失效（${control.reason ?: "expired"}）"
                         ControlProjection.STATE_NEEDS_ACCESSIBILITY -> "需要开启无障碍服务"
                         ControlProjection.STATE_PAUSED -> "已暂停"
@@ -368,6 +373,7 @@ fun NodeHostManagementScreen(container: AppContainer, onBack: () -> Unit) {
                     color = c.muted, fontSize = 12.sp,
                 )
                 XButton("进入手机控制", onClick = { showControl = true }, modifier = Modifier.fillMaxWidth(), enabled = nodeState.phase == NodePhase.RUNNING)
+                XButton("开始实时协助", onClick = { showLiveAssist = true }, modifier = Modifier.fillMaxWidth(), enabled = nodeState.phase == NodePhase.RUNNING, primary = false)
                 if (nodeState.phase != NodePhase.RUNNING) {
                     Text("请先启动本机节点。", color = c.muted, fontSize = 12.sp)
                 }
@@ -621,6 +627,7 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
     var overlayPermitted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var accessibilityBound by remember { mutableStateOf(XgrassAccessibilityService.isConnected()) }
     var selected by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var controlScope by rememberSaveable { mutableStateOf(ControlProjection.SCOPE_SYSTEM) }
     var durationMinutes by rememberSaveable { mutableStateOf(10) }
     var allowScreenshot by rememberSaveable { mutableStateOf(false) }
     var allowLocalOcr by rememberSaveable { mutableStateOf(false) }
@@ -630,6 +637,7 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
     var notice by remember { mutableStateOf<String?>(null) }
     var notificationsOk by remember { mutableStateOf(checkNotifications(context, container)) }
     val screenshotSupported = Build.VERSION.SDK_INT >= 34
+    val serviceBound = accessibilityBound || projection.accessibilityBound
     val selectionLocked = projection.state == ControlProjection.STATE_ACTIVE ||
         projection.state == ControlProjection.STATE_PAUSED
 
@@ -674,10 +682,16 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
             container.controlPreview.setInAppVisible(false)
         }
     }
+    LaunchedEffect(projection.accessibilityBound) {
+        if (projection.accessibilityBound) {
+            accessibilityBound = true
+            if (error == ACCESSIBILITY_REQUIRED) error = null
+        }
+    }
     LaunchedEffect(projection.state) {
         while (projection.state == ControlProjection.STATE_ACTIVE) {
             container.controlSession.tick()
-            delay(500)
+            delay(1_000)
         }
     }
 
@@ -694,9 +708,9 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("无障碍服务", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
                 Text(
-                    if (accessibilityBound) "已启用（仅在你开启限时控制后读取获准应用的窗口）"
+                    if (serviceBound) "已启用（仅在你开启限时控制后读取获准应用的窗口）"
                     else "未启用。需要手动前往系统设置开启 Xgrass 无障碍服务；已绑定服务不等于已授权。",
-                    color = if (accessibilityBound) c.green else c.amber, fontSize = 13.sp,
+                    color = if (serviceBound) c.green else c.amber, fontSize = 13.sp,
                 )
                 Text("用途：读取获准应用的窗口控件信息，执行点击、替换文本、滚动、返回等操作；可选窗口截图（Android 14+）。未授权时不读取任何窗口，不缓存内容，不访问剪贴板。", color = c.muted, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -718,7 +732,7 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                     }, primary = false)
                     XButton("本机读屏测试", onClick = {
                         error = null
-                        if (!accessibilityBound) {
+                        if (!serviceBound) {
                             error = "本机读屏自检失败：无障碍服务未连接。"
                         } else {
                             val redacted = com.xgrass.chat.cua.WindowOcr.redact("验证码 123456")
@@ -908,22 +922,42 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
         XGroupCard {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("授权范围", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = c.text)
-                Text("可控制动作：查看窗口控件树、点击元素、替换文本（仅非密码输入框）、滚动/滑动、返回、按包名启动获准应用。不提供任意脚本、全屏坐标、剪贴板、系统授权或密码输入。", color = c.muted, fontSize = 12.sp)
-                XButton(
-                    "选择允许的应用（已选 ${selected.size}）",
-                    onClick = { showPicker = true },
-                    primary = false,
-                    enabled = !selectionLocked,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                if (selected.isNotEmpty()) {
-                    val labels = apps.associate { it.packageName to it.label }
-                    Text(
-                        selected.joinToString("、") { labels[it] ?: it },
-                        color = c.text, fontSize = 13.sp,
+                Text("可控制动作：查看窗口控件树、点击元素、替换文本（仅非密码输入框）、滚动/滑动、返回、按包名启动获准应用。不提供任意脚本、全屏坐标、剪贴板或密码输入。", color = c.muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    XButton(
+                        "系统控制",
+                        onClick = { controlScope = ControlProjection.SCOPE_SYSTEM },
+                        primary = controlScope == ControlProjection.SCOPE_SYSTEM,
+                        enabled = !selectionLocked,
+                        modifier = Modifier.weight(1f),
                     )
+                    XButton(
+                        "指定应用",
+                        onClick = { controlScope = ControlProjection.SCOPE_SELECTED },
+                        primary = controlScope == ControlProjection.SCOPE_SELECTED,
+                        enabled = !selectionLocked,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (controlScope == ControlProjection.SCOPE_SYSTEM) {
+                    Text("默认覆盖全部可操作应用，包括系统设置、系统界面、权限和安装页。Xgrass 自身、密码框、验证码和支付页仍不会自动操作。", color = c.muted, fontSize = 12.sp)
                 } else {
-                    Text("首次允许列表为空，必须至少选择 1 个应用。", color = c.muted, fontSize = 12.sp)
+                    XButton(
+                        "选择允许的应用（已选 ${selected.size}）",
+                        onClick = { showPicker = true },
+                        primary = false,
+                        enabled = !selectionLocked,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (selected.isNotEmpty()) {
+                        val labels = apps.associate { it.packageName to it.label }
+                        Text(
+                            selected.joinToString("、") { labels[it] ?: it },
+                            color = c.text, fontSize = 13.sp,
+                        )
+                    } else {
+                        Text("指定应用时必须至少选择 1 个。", color = c.muted, fontSize = 12.sp)
+                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 Text("控制时长", color = c.secondary, fontSize = 13.sp)
@@ -953,7 +987,7 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                     enabled = screenshotSupported && !selectionLocked,
                 ) { allowScreenshot = it }
                 XNoticeBanner(
-                    "模型与远程客户端可能看到：所选应用的窗口文本、控件角色/可用动作/边界，以及你开启截图后的窗口图像。密码框文本与动作会被过滤；Xgrass 自身、系统授权/安装/锁屏/支付界面不会被操作，遇到时任务停止并请求人工接管。",
+                    "模型与远程客户端可能看到：获准应用的窗口文本、控件角色/可用动作/边界，以及你开启截图后的窗口图像。密码框文本与动作会被过滤；Xgrass 自身、锁屏、验证码和支付页不会被自动操作，遇到时任务停止并请求人工接管。系统控制会包含设置和权限界面。",
                     tone = NoticeTone.Info,
                 )
             }
@@ -971,14 +1005,14 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                 }
                 Text(
                     when (projection.state) {
-                        ControlProjection.STATE_ACTIVE -> "控制中 · 剩余 ${formatRemaining(projection.remainingMs)}"
+                        ControlProjection.STATE_ACTIVE -> "控制中 · ${projection.remainingPhrase()}"
                         ControlProjection.STATE_EXPIRED -> "已失效（${projection.reason ?: "expired"}），需要重新授权"
                         ControlProjection.STATE_NEEDS_ACCESSIBILITY -> "需要开启无障碍服务"
                         ControlProjection.STATE_READY_TO_GRANT -> "可授权"
                         ControlProjection.STATE_PAUSED -> if (projection.reason == "sensitive_ui") {
-                            "已暂停 · 请你接管 · 剩余 ${formatRemaining(projection.remainingMs)}"
+                            "已暂停 · 请你接管 · ${projection.remainingPhrase()}"
                         } else {
-                            "已暂停 · 剩余 ${formatRemaining(projection.remainingMs)}"
+                            "已暂停 · ${projection.remainingPhrase()}"
                         }
                         else -> "未开启"
                     },
@@ -1051,18 +1085,26 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                     XButton("开始限时控制", onClick = {
                         error = null
                         notice = null
+                        val boundNow = XgrassAccessibilityService.isConnected() &&
+                            XgrassAccessibilityService.instance.get()?.accessibilityBound() == true
+                        if (boundNow) accessibilityBound = true
                         if (nodeState.phase != NodePhase.RUNNING) {
                             error = "请先启动本机节点。"
-                        } else if (!accessibilityBound) {
-                            error = "请先开启 Xgrass 无障碍服务。"
-                        } else if (selected.isEmpty()) {
+                        } else if (!boundNow && !projection.accessibilityBound) {
+                            error = ACCESSIBILITY_REQUIRED
+                        } else if (controlScope != ControlProjection.SCOPE_SYSTEM && selected.isEmpty()) {
                             error = "请至少选择一个允许控制的应用。"
                         } else if (!notificationsOk) {
                             error = "通知不可用，请在系统设置中允许通知后重试。"
                         } else {
                             val route = controlRoute
                             if (route == ControlProjection.ROUTE_BACKGROUND) {
-                                when (val occupied = container.backgroundScreen.occupy(selected)) {
+                                val occupyPackages = if (controlScope == ControlProjection.SCOPE_SYSTEM) {
+                                    listOf(ControlPolicy.ALL_PACKAGES_TOKEN)
+                                } else {
+                                    selected
+                                }
+                                when (val occupied = container.backgroundScreen.occupy(occupyPackages)) {
                                     is OccupyResult.Failed -> {
                                         error = occupied.message
                                         return@XButton
@@ -1071,15 +1113,20 @@ fun PhoneControlScreen(container: AppContainer, onBack: () -> Unit) {
                                 }
                             }
                             when (val result = container.controlSession.grant(
-                                packages = selected,
+                                packages = if (controlScope == ControlProjection.SCOPE_SYSTEM) {
+                                    listOf(ControlPolicy.ALL_PACKAGES_TOKEN)
+                                } else {
+                                    selected
+                                },
                                 durationMs = durationMinutes * 60_000L,
                                 allowScreenshot = allowScreenshot && screenshotSupported,
-                                accessibilityBound = accessibilityBound,
+                                accessibilityBound = boundNow || projection.accessibilityBound,
                                 notificationsAvailable = notificationsOk,
                                 route = route,
                                 allowLocalOcr = allowLocalOcr && screenshotSupported,
                                 backgroundReady = route != ControlProjection.ROUTE_BACKGROUND || container.backgroundScreen.isReady(),
                                 backgroundSupported = screenshotSupported,
+                                scope = controlScope,
                             )) {
                                 is GrantResult.Rejected -> {
                                     if (route == ControlProjection.ROUTE_BACKGROUND) {
@@ -1249,6 +1296,8 @@ private fun AppPickerDialog(
     }
 }
 
+private const val ACCESSIBILITY_REQUIRED = "请先开启 Xgrass 无障碍服务。"
+
 private fun checkNotifications(context: android.content.Context, container: AppContainer): Boolean {
     if (Build.VERSION.SDK_INT >= 33 &&
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -1275,7 +1324,3 @@ private fun queryLaunchableApps(context: android.content.Context): List<AppEntry
     }.distinctBy { it.packageName }.sortedBy { it.label.lowercase() }
 }
 
-private fun formatRemaining(ms: Long?): String {
-    val total = ((ms ?: 0L) / 1000L).coerceAtLeast(0L)
-    return "%d:%02d".format(total / 60, total % 60)
-}

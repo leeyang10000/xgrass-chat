@@ -284,7 +284,12 @@ class BackgroundScreenSession(
             ) {
                 return OccupyResult.Failed("ROUTE_UNAVAILABLE", "后台屏通道未连接，不会改用主屏。")
             }
-            val allowed = packages.map { it.trim() }.filter { ControlPolicy.isEligiblePackage(it) }
+            val systemWide = packages.any { it.trim() == ControlPolicy.ALL_PACKAGES_TOKEN }
+            val allowed = if (systemWide) {
+                listOf(ControlPolicy.ALL_PACKAGES_TOKEN)
+            } else {
+                packages.map { it.trim() }.filter { ControlPolicy.isEligiblePackage(it) }
+            }
             if (allowed.isEmpty()) {
                 return OccupyResult.Failed("NO_APPS_SELECTED", "请至少选择一个允许控制的应用。")
             }
@@ -299,26 +304,28 @@ class BackgroundScreenSession(
                 )
                 return OccupyResult.Failed("ROUTE_UNAVAILABLE", "无法创建后台虚拟屏，不会改用主屏。")
             }
-            val shell = activeShellLocked()
-            val launch = shell.exec(
-                listOf(
-                    "am", "start", "--display", created.displayId.toString(),
-                    "-a", "android.intent.action.MAIN",
-                    "-c", "android.intent.category.LAUNCHER",
-                    allowed.first(),
-                ),
-            )
-            if (launch.exitCode != 0) {
-                created.release()
-                _state.value = current.copy(
-                    phase = BackgroundScreenState.PHASE_FAILED,
-                    displayId = null,
-                    reason = "launch_failed",
+            if (!systemWide) {
+                val shell = activeShellLocked()
+                val launch = shell.exec(
+                    listOf(
+                        "am", "start", "--display", created.displayId.toString(),
+                        "-a", "android.intent.action.MAIN",
+                        "-c", "android.intent.category.LAUNCHER",
+                        allowed.first(),
+                    ),
                 )
-                return OccupyResult.Failed(
-                    "ROUTE_UNAVAILABLE",
-                    "无法在后台屏启动应用，不会改用主屏。",
-                )
+                if (launch.exitCode != 0) {
+                    created.release()
+                    _state.value = current.copy(
+                        phase = BackgroundScreenState.PHASE_FAILED,
+                        displayId = null,
+                        reason = "launch_failed",
+                    )
+                    return OccupyResult.Failed(
+                        "ROUTE_UNAVAILABLE",
+                        "无法在后台屏启动应用，不会改用主屏。",
+                    )
+                }
             }
             display = created
             val epoch = current.surfaceEpoch + 1L

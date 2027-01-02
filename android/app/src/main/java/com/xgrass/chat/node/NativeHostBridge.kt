@@ -49,6 +49,7 @@ object NativeHostBridge {
         resultJson: String,
         image: ByteArray?,
     )
+    @JvmStatic external fun nativeLiveCommand(hostEpoch: String, commandJson: String): String
 
     fun abiVersion(): Int = if (!libraryLoaded) 0 else runCatching { nativeVersion() }.getOrDefault(0)
 
@@ -84,6 +85,12 @@ object NativeHostBridge {
     fun onActionResult(hostEpoch: String, requestId: String, resultJson: String, image: ByteArray?) {
         if (!libraryLoaded) return
         runCatching { nativeOnActionResult(hostEpoch, requestId, resultJson, image) }
+    }
+
+    fun liveCommand(hostEpoch: String, commandJson: String): String {
+        if (!libraryLoaded) return """{"ok":false,"code":"native_library_unavailable","message":"native library unavailable"}"""
+        return runCatching { nativeLiveCommand(hostEpoch, commandJson) }
+            .getOrElse { """{"ok":false,"code":"TOOL_ERROR","message":"native_live_failed"}""" }
     }
 
     internal fun parseStartResponse(raw: String): StartNativeResult {

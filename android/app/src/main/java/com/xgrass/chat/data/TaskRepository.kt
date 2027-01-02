@@ -57,6 +57,17 @@ class TaskRepository(private val nodeManager: NodeSessionManager) {
 
     suspend fun load(taskId: Int): TaskPreviewPayload = loadView(taskId, "full")
 
+    suspend fun startWorkerTask(text: String, title: String): Int {
+        val raw = postRaw("/api/tasks/start", Json.obj("text" to text, "title" to title))
+            ?: throw HarnessError("创建任务失败", code = "task_create_failed")
+        if (raw.has("ok") && !raw.bool("ok", true)) {
+            throw HarnessError(raw.str("error", "创建任务失败"), code = "task_create_failed")
+        }
+        val taskId = raw.int("taskId")
+        if (taskId <= 0) throw HarnessError("创建任务失败", code = "task_create_failed")
+        return taskId
+    }
+
     suspend fun sendTaskMessage(
         taskId: Int,
         text: String,

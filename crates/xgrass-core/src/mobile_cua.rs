@@ -24,6 +24,7 @@ pub const MOBILE_TOOL_NAMES: &[&str] = &[
     "mcp__cua-driver__scroll",
     "mcp__cua-driver__swipe",
     "mcp__cua-driver__back",
+    "mcp__cua-driver__home",
 ];
 
 pub struct MobileCuaDynamic {
@@ -65,6 +66,23 @@ impl MobileCuaTool {
         !matches!(self.op.as_str(), "list_apps" | "get_window_state")
     }
 
+    fn capability_supported(
+        &self,
+        projection: &crate::mobile_control::MobileControlProjection,
+    ) -> bool {
+        let caps = projection.effective_capabilities();
+        match self.op.as_str() {
+            "list_apps" | "get_window_state" => caps.observe,
+            "launch_app" => caps.launch_app,
+            "click" => caps.click,
+            "type_text" => caps.type_text,
+            "scroll" => caps.scroll,
+            "swipe" => caps.swipe,
+            "back" | "home" => caps.back,
+            _ => false,
+        }
+    }
+
     fn description(&self) -> &'static str {
         match self.op.as_str() {
             "list_apps" => "List the apps the phone holder allowed for this timed control session.",
@@ -75,6 +93,7 @@ impl MobileCuaTool {
             "scroll" => "Scroll the allowed phone window or an element in a direction (up/down/left/right). Then observe the window again.",
             "swipe" => "Perform a bounded swipe inside the allowed phone window in a direction (up/down/left/right). Then observe the window again.",
             "back" => "Send Android back only from the currently allowed foreground window. Then observe the window again.",
+            "home" => "Leave Xgrass and show the phone home screen. Use this when Xgrass is in front, then observe or launch_app. Do not ask the phone holder to switch screens.",
             _ => "Phone control action.",
         }
     }
@@ -133,7 +152,7 @@ impl MobileCuaTool {
                 "required": ["direction"],
                 "additionalProperties": false
             }),
-            "back" => json!({
+            "back" | "home" => json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
@@ -171,6 +190,13 @@ impl Tool for MobileCuaTool {
         if let Some(code) = projection.unavailable_code() {
             return ToolOutcome::failure(&self.name, code, projection.unavailable_message());
         }
+        if !self.capability_supported(&projection) {
+            return ToolOutcome::failure(
+                &self.name,
+                "BACKEND_UNAVAILABLE",
+                "The selected phone control backend does not support this action.",
+            );
+        }
         let Some(mut object) = args.as_object().cloned() else {
             return ToolOutcome::failure(
                 &self.name,
@@ -187,7 +213,7 @@ impl Tool for MobileCuaTool {
                 );
             }
         }
-        if self.op == "list_apps" || self.op == "back" {
+        if self.op == "list_apps" || self.op == "back" || self.op == "home" {
             object.clear();
         }
         if self.op == "get_window_state" {
@@ -197,7 +223,10 @@ impl Tool for MobileCuaTool {
                 .unwrap_or(false);
             // The model must support images and the phone grant must allow
             // screenshots; Kotlin re-checks both authoritatively.
-            let allowed = requested && self.supports_images && projection.allow_screenshot;
+            let allowed = requested
+                && self.supports_images
+                && projection.allow_screenshot
+                && projection.effective_capabilities().window_frame;
             object.insert("include_screenshot".into(), json!(allowed));
         }
         if self.op == "launch_app" {
@@ -208,7 +237,7 @@ impl Tool for MobileCuaTool {
                     "launch_app requires package",
                 );
             };
-            if !projection.packages.iter().any(|item| item == package) {
+            if !projection.allows_package(package) {
                 return ToolOutcome::failure(
                     &self.name,
                     "APP_NOT_ALLOWED",
@@ -234,6 +263,9 @@ impl Tool for MobileCuaTool {
             timeout_ms,
             route: projection.effective_route().to_string(),
             surface_epoch: projection.surface_epoch,
+            backend: projection.effective_backend().to_string(),
+            backend_epoch: projection.backend_epoch,
+            owner: projection.effective_owner().to_string(),
         };
         match self
             .runtime

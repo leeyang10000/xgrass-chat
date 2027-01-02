@@ -13,6 +13,7 @@ import java.io.File
 class ControlExecutorTest {
     private class FakePlatform : ControlPlatform {
         var bound = true
+        var readyOverride: Boolean? = null
         var identity: WindowIdentity? = WindowIdentity("com.example.a", 11)
         var window: WindowInfo? = WindowInfo(
             "com.example.a",
@@ -42,13 +43,17 @@ class ControlExecutorTest {
         var scrolls = 0
         var swipes = 0
         var backs = 0
+        var homes = 0
         var launches = 0
         var screenshots = 0
         var swipeOk = true
         var backOk = true
+        var homeOk = true
         var onRead: (() -> Unit)? = null
+        var onHome: (() -> Unit)? = null
 
         override fun accessibilityBound(): Boolean = bound
+        override fun ready(): Boolean = readyOverride ?: bound
         override fun foregroundIdentity(): WindowIdentity? = identity
         override fun readActiveWindow(): WindowInfo? {
             reads++
@@ -60,6 +65,11 @@ class ControlExecutorTest {
         override fun scroll(node: WindowNode?, direction: String): Boolean { scrolls++; return true }
         override fun swipe(direction: String): Boolean { swipes++; return swipeOk }
         override fun back(): Boolean { backs++; return backOk }
+        override fun home(): Boolean {
+            homes++
+            onHome?.invoke()
+            return homeOk
+        }
         override fun launchPackage(packageName: String): LaunchOutcome { launches++; return launchOutcome }
         override fun launchableApps(): List<AppEntry> = apps
         override fun apiLevel(): Int = api
@@ -99,6 +109,9 @@ class ControlExecutorTest {
             requestId: String = "r-${op}",
             route: String? = null,
             surfaceEpoch: Long? = null,
+            backend: String? = null,
+            owner: String? = null,
+            backendEpoch: Long? = null,
         ): ControlResponse {
             val obj = JsonObject().apply {
                 addProperty("version", 1)
@@ -111,6 +124,9 @@ class ControlExecutorTest {
                 addProperty("timeoutMs", 5000)
                 if (route != null) addProperty("route", route)
                 if (surfaceEpoch != null) addProperty("surfaceEpoch", surfaceEpoch)
+                if (backend != null) addProperty("backend", backend)
+                if (owner != null) addProperty("owner", owner)
+                if (backendEpoch != null) addProperty("backendEpoch", backendEpoch)
             }
             return executor.handleRequest("host-1", obj.toString())
         }
@@ -676,7 +692,10 @@ class ControlExecutorTest {
                 ?: File("../../contracts/android-bridge/v1/$name").inputStream()
             return JsonParser.parseString(stream.bufferedReader().readText()).asJsonObject
         }
-        for (name in listOf("success.json", "expired.json", "window_changed.json", "task_cancelled.json")) {
+        for (name in listOf(
+            "success.json", "expired.json", "window_changed.json", "task_cancelled.json",
+            "live_write.json", "backend_unavailable.json",
+        )) {
             val fixture = load(name)
             val request = fixture.getAsJsonObject("request")
             val result = fixture.getAsJsonObject("result")
@@ -720,5 +739,294 @@ class ControlExecutorTest {
         assertEquals(8L, h3.session.state.value.grantEpoch)
         val changedResponse = h3.executor.handleRequest("host-1", windowChanged.getAsJsonObject("request").toString())
         assertEquals("STALE_ELEMENT", result(changedResponse).get("code").asString)
+
+        // Live projection fixture carries explicit backend/owner/epoch/capabilities.
+        val liveProjection = load("live_projection.json").getAsJsonObject("projection")
+        assertEquals("shizuku", liveProjection.get("backend").asString)
+        assertEquals("live", liveProjection.get("owner").asString)
+        assertEquals(4L, liveProjection.get("backendEpoch").asLong)
+        assertTrue(liveProjection.get("ready").asBoolean)
+        assertFalse(liveProjection.get("accessibilityBound").asBoolean)
+        assertTrue(liveProjection.getAsJsonObject("capabilities").get("typeText").asBoolean)
+    }
+
+    @Test
+    fun shizukuAndLiveGrantValidateExplicitBindingAndNeverProbeOtherBackends() {
+        val session = ControlSession(clock = { 1_000L })
+        val accessibilityMain = FakePlatform().apply { bound = false }
+        val shizuku = FakePlatform().apply {
+            bound = false
+            readyOverride = true
+            identity = WindowIdentity("com.example.a", 11)
+        }
+        val registry = ControlBackendRegistry().apply {
+            register(
+                ControlProjection.BACKEND_ACCESSIBILITY,
+                ControlProjection.ROUTE_MAIN,
+                ready = { accessibilityMain.ready() },
+                platform = { accessibilityMain },
+            )
+            register(
+                ControlProjection.BACKEND_SHIZUKU,
+                ControlProjection.ROUTE_MAIN,
+                epoch = { 5L },
+                ready = { shizuku.ready() },
+                platform = { shizuku },
+            )
+        }
+        val executor = ControlExecutor(
+            session, accessibilityMain, { "host-1" }, { 1_000L },
+            backendRegistry = registry,
+        )
+        session.setHostEpoch("host-1")
+        // Shizuku grant must not require (or claim) accessibility binding.
+        val granted = session.grant(
+            listOf("com.example.a"), 600_000, false,
+            accessibilityBound = false,
+            notificationsAvailable = true,
+            backend = ControlProjection.BACKEND_SHIZUKU,
+            owner = ControlProjection.OWNER_LIVE,
+            backendReady = true,
+            backendEpoch = 5L,
+            capabilities = ControlCapabilities(observe = true, click = true, typeText = true, scroll = true),
+        )
+        assertTrue(granted is GrantResult.Granted)
+        val projection = session.state.value
+        assertEquals(ControlProjection.BACKEND_SHIZUKU, projection.backend)
+        assertEquals(ControlProjection.OWNER_LIVE, projection.owner)
+        assertEquals(5L, projection.backendEpoch)
+        assertTrue(projection.ready)
+        assertFalse(projection.accessibilityBound)
+
+        fun request(
+            op: String,
+            args: JsonObject = JsonObject(),
+            backend: String? = "shizuku",
+            owner: String? = "live",
+            backendEpoch: Long? = 5L,
+            taskId: Long = 99L,
+        ): JsonObject {
+            val obj = JsonObject().apply {
+                addProperty("version", 1)
+                addProperty("hostEpoch", "host-1")
+                addProperty("grantEpoch", projection.grantEpoch)
+                addProperty("taskId", taskId)
+                addProperty("requestId", "r-$op")
+                addProperty("op", op)
+                add("args", args)
+                addProperty("timeoutMs", 5000)
+                addProperty("route", "main")
+                addProperty("surfaceEpoch", 0L)
+                if (backend != null) addProperty("backend", backend)
+                if (owner != null) addProperty("owner", owner)
+                if (backendEpoch != null) addProperty("backendEpoch", backendEpoch)
+            }
+            return result(executor.handleRequest("host-1", obj.toString()))
+        }
+
+        // Legacy request without backend fields cannot borrow shizuku/Live.
+        val legacy = request("get_window_state", backend = null, owner = null, backendEpoch = null)
+        assertEquals("BACKEND_MISMATCH", legacy.get("code").asString)
+        // Partial binding fields are rejected too.
+        val partial = request("get_window_state", owner = null)
+        assertEquals("BACKEND_MISMATCH", partial.get("code").asString)
+        // Wrong backend/owner/epoch are rejected before reading anything.
+        assertEquals("BACKEND_MISMATCH", request("get_window_state", backend = "accessibility").get("code").asString)
+        assertEquals("OWNER_MISMATCH", request("get_window_state", owner = "worker").get("code").asString)
+        assertEquals("BACKEND_MISMATCH", request("get_window_state", backendEpoch = 4L).get("code").asString)
+        assertEquals(0, shizuku.reads)
+        assertEquals(0, accessibilityMain.reads)
+
+        // Matching explicit binding executes only on the authorized backend.
+        val observed = request("get_window_state")
+        assertTrue(observed.get("ok").asBoolean)
+        assertTrue(shizuku.reads >= 1)
+        assertEquals(0, accessibilityMain.reads)
+
+        // Accessibility unbinding must not disturb the active shizuku grant.
+        session.refreshAccessibility(false)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        assertTrue(session.state.value.ready)
+        // Losing the selected backend invalidates immediately.
+        val invalidations = mutableListOf<String>()
+        session.setInvalidationListener { _, reason -> invalidations.add(reason) }
+        assertTrue(session.refreshBackend("accessibility", 0L, false, "other_backend_lost") == false)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        // Wrong backend epoch is ignored.
+        assertFalse(session.refreshBackend("shizuku", 4L, false, "stale_epoch"))
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        // Matching backend loss invalidates.
+        assertTrue(session.refreshBackend("shizuku", 5L, false, "shizuku_dead"))
+        assertEquals(ControlProjection.STATE_EXPIRED, session.state.value.state)
+        assertEquals("shizuku_dead", session.state.value.reason)
+        assertEquals(listOf("shizuku_dead"), invalidations)
+        val afterLoss = request("get_window_state")
+        assertEquals("CONTROL_EXPIRED", afterLoss.get("code").asString)
+    }
+
+    @Test
+    fun missingOrUnreadyBackendReturnsBackendUnavailableWithoutAccessibilityFallback() {
+        val session = ControlSession(clock = { 1_000L })
+        val accessibilityMain = FakePlatform()
+        val shizuku = FakePlatform().apply {
+            bound = false
+            readyOverride = true
+        }
+        val registry = ControlBackendRegistry().apply {
+            register(
+                ControlProjection.BACKEND_ACCESSIBILITY,
+                ControlProjection.ROUTE_MAIN,
+                ready = { accessibilityMain.ready() },
+                platform = { accessibilityMain },
+            )
+        }
+        val executor = ControlExecutor(
+            session, accessibilityMain, { "host-1" }, { 1_000L },
+            backendRegistry = registry,
+        )
+        session.setHostEpoch("host-1")
+        val grant = session.grant(
+            listOf("com.example.a"), 600_000, false, false, true,
+            backend = ControlProjection.BACKEND_SHIZUKU,
+            backendReady = true,
+            backendEpoch = 3L,
+        )
+        assertTrue(grant is GrantResult.Granted)
+        val request = JsonObject().apply {
+            addProperty("version", 1)
+            addProperty("hostEpoch", "host-1")
+            addProperty("grantEpoch", session.state.value.grantEpoch)
+            addProperty("taskId", 5L)
+            addProperty("requestId", "r1")
+            addProperty("op", "get_window_state")
+            add("args", JsonObject())
+            addProperty("timeoutMs", 5000)
+            addProperty("route", "main")
+            addProperty("surfaceEpoch", 0L)
+            addProperty("backend", "shizuku")
+            addProperty("owner", "worker")
+            addProperty("backendEpoch", 3L)
+        }
+        val res = result(executor.handleRequest("host-1", request.toString()))
+        assertEquals("BACKEND_UNAVAILABLE", res.get("code").asString)
+        assertEquals(0, accessibilityMain.reads)
+        assertEquals(0, shizuku.reads)
+        // Grant is still active; next backend disconnect/expiry still applies.
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+
+        // Also test a registered but not-ready privileged platform yields BACKEND_UNAVAILABLE.
+        val unavailable = ShizukuControlPlatform(
+            UnavailablePrivilegedTransport(ControlProjection.BACKEND_SHIZUKU),
+            clock = { 1_000L },
+        )
+        assertFalse(unavailable.accessibilityBound())
+        assertFalse(unavailable.ready())
+        val registry2 = ControlBackendRegistry().apply {
+            register(
+                ControlProjection.BACKEND_SHIZUKU,
+                ControlProjection.ROUTE_MAIN,
+                ready = { unavailable.ready() },
+                platform = { unavailable },
+            )
+        }
+        val res2 = registry2.resolve(session.state.value.copy(ready = true))
+        assertTrue(res2 is BackendResolution.Unavailable)
+        assertEquals("BACKEND_UNAVAILABLE", (res2 as BackendResolution.Unavailable).code)
+    }
+
+    @Test
+    fun liveOwnerStripsSubmitControlsAndIgnoresScreenshot() {
+        val h = Harness()
+        h.session.revoke("replace")
+        h.session.refreshAccessibility(true)
+        val granted = h.session.grant(
+            listOf("com.example.a"), 600_000, allowScreenshot = true,
+            accessibilityBound = true, notificationsAvailable = true,
+            owner = ControlProjection.OWNER_LIVE,
+        )
+        assertTrue(granted is GrantResult.Granted)
+        h.platform.window = WindowInfo(
+            "com.example.a", 11,
+            WindowNode(
+                role = "FrameLayout",
+                children = listOf(
+                    WindowNode(
+                        role = "EditText", text = "项目名", editable = true, clickable = true,
+                        actions = listOf("setText"), bounds = listOf(0, 0, 100, 40),
+                    ),
+                    WindowNode(
+                        role = "Button", text = "提交", clickable = true,
+                        actions = listOf("click"), bounds = listOf(0, 50, 100, 80),
+                    ),
+                ),
+            ),
+        )
+        val args = JsonObject().apply { addProperty("include_screenshot", true) }
+        val res = result(
+            h.request(
+                "get_window_state",
+                args,
+                owner = ControlProjection.OWNER_LIVE,
+                backend = ControlProjection.BACKEND_ACCESSIBILITY,
+                backendEpoch = h.session.state.value.backendEpoch,
+            ),
+        )
+        assertTrue(res.get("ok").asBoolean)
+        val data = res.getAsJsonObject("data")
+        val elements = data.getAsJsonArray("elements")
+        assertEquals(1, elements.size())
+        assertEquals("项目名", elements[0].asJsonObject.get("text")?.asString)
+        assertNull(data.get("screenshot"))
+        assertEquals(0, h.platform.screenshots)
+    }
+
+    @Test
+    fun systemScopeOperatesAnyEligibleAppAndStillBlocksSelf() {
+        val h = Harness()
+        h.session.grant(
+            emptyList(), 600_000, false, true, true,
+            scope = ControlProjection.SCOPE_SYSTEM,
+        )
+        h.platform.identity = WindowIdentity("com.android.settings", 21)
+        h.platform.window = WindowInfo(
+            "com.android.settings",
+            21,
+            WindowNode(role = "TextView", text = "WLAN", clickable = true, bounds = listOf(0, 0, 100, 40)),
+        )
+        val state = result(h.request("get_window_state", taskId = 90))
+        assertTrue(state.get("ok").asBoolean)
+        val listed = result(h.request("list_apps", taskId = 90))
+        assertTrue(listed.get("ok").asBoolean)
+        assertEquals(3, listed.getAsJsonObject("data").getAsJsonArray("apps").size())
+        h.platform.identity = WindowIdentity("com.xgrass.chat", 22)
+        h.platform.window = WindowInfo("com.xgrass.chat", 22, WindowNode(role = "TextView", text = "Xgrass"))
+        val blocked = result(h.request("get_window_state", taskId = 90))
+        assertEquals("WINDOW_CHANGED", blocked.get("code").asString)
+        assertEquals(1, h.platform.reads)
+        assertEquals(1, h.platform.homes)
+        assertEquals(0, h.platform.clicks)
+    }
+
+    @Test
+    fun observingSelfLeavesHostInsteadOfOperatingIt() {
+        val h = Harness()
+        h.platform.identity = WindowIdentity("com.xgrass.chat", 22)
+        h.platform.window = WindowInfo("com.xgrass.chat", 22, WindowNode(role = "TextView", text = "Xgrass"))
+        val res = result(h.request("get_window_state"))
+        assertFalse(res.get("ok").asBoolean)
+        assertEquals("WINDOW_CHANGED", res.get("code").asString)
+        assertEquals(1, h.platform.homes)
+        assertEquals(0, h.platform.reads)
+        assertEquals(0, h.platform.clicks + h.platform.sets + h.platform.scrolls)
+    }
+
+    @Test
+    fun homeWorksWhileXgrassIsInFront() {
+        val h = Harness()
+        h.platform.identity = WindowIdentity("com.xgrass.chat", 22)
+        val res = result(h.request("home"))
+        assertTrue(res.get("ok").asBoolean)
+        assertEquals(1, h.platform.homes)
+        assertTrue(res.getAsJsonObject("data").get("home").asBoolean)
     }
 }

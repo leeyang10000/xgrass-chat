@@ -1,0 +1,25 @@
+{
+  "request": {
+    "version": 1,
+    "hostEpoch": "host-1",
+    "grantEpoch": 9,
+    "taskId": 77,
+    "requestId": "req-live-1",
+    "op": "type_text",
+    "args": { "element_token": "s4:2", "text": "Xgrass Chat" },
+    "timeoutMs": 5000,
+    "route": "main",
+    "surfaceEpoch": 2,
+    "backend": "shizuku",
+    "backendEpoch": 4,
+    "owner": "live"
+  },
+  "result": {
+    "version": 1,
+    "requestId": "req-live-1",
+    "ok": true,
+    "code": null,
+    "message": null,
+    "data": { "replaced": true, "length": 11 }
+  }
+}

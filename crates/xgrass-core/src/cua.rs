@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -161,17 +161,22 @@ pub struct CuaRuntime {
     /// Per-task stateful `cua-mcp` connections. Each task owns one connection
     /// and one isolated workspace; reset and cleanup never queue behind programs.
     sessions: tokio::sync::Mutex<HashMap<i64, Arc<CuaTaskSlot>>>,
-    task_meta: Mutex<HashMap<i64, CuaTaskMeta>>,
+    pub(crate) task_meta: Mutex<HashMap<i64, CuaTaskMeta>>,
     validated_tools: std::sync::RwLock<Option<Vec<ToolSchema>>>,
     api_reference_cache: tokio::sync::Mutex<HashMap<bool, String>>,
     pub(crate) shared: Arc<CuaShared>,
     /// Android accessibility backend injected by `xgrass-android`; when set
     /// no desktop driver is installed or launched.
     pub(crate) mobile: Option<Arc<dyn MobileControlBackend>>,
+    /// Live assist exclusive session state (phone-owned grant, restricted
+    /// tool subset, dedupe and turn epoch). Never persisted.
+    pub(crate) live_session: Mutex<Option<crate::live_cua::LiveSession>>,
+    /// Positive task ids allocated for Live sessions, kept away from worker ids.
+    pub(crate) next_live_task_id: AtomicI64,
 }
 
 #[derive(Clone)]
-struct CuaTaskMeta {
+pub(crate) struct CuaTaskMeta {
     task_name: String,
     allow_system_input: bool,
 }
@@ -270,7 +275,7 @@ impl CuaShared {
         }
     }
 
-    fn bind_mobile_grant(&self, task_id: i64, grant_epoch: u64) -> bool {
+    pub(crate) fn bind_mobile_grant(&self, task_id: i64, grant_epoch: u64) -> bool {
         let mut epochs = self
             .mobile_task_epochs
             .lock()
@@ -480,6 +485,30 @@ impl CuaShared {
             }
             let notified = self.lease_notify.notified();
             let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+
+    /// Take the exclusive CUA lease without waiting or preempting. Used by the
+    /// Live session; normal workers keep their waiting `acquire_lease`.
+    pub(crate) fn try_acquire_live_lease(
+        &self,
+        task_id: i64,
+        task_name: &str,
+    ) -> Result<(), String> {
+        let mut lease = self.lease.lock().expect("cua lease lock");
+        match lease.as_ref() {
+            Some(current) if current.task_id != task_id => Err(format!(
+                "CONTROL_BUSY: the desktop is controlled by {:?}; wait for that task to finish",
+                current.task_name
+            )),
+            Some(_) => Ok(()),
+            None => {
+                *lease = Some(Lease {
+                    task_id,
+                    task_name: task_name.to_string(),
+                });
+                Ok(())
+            }
         }
     }
 
@@ -1042,7 +1071,7 @@ impl ToolGate for CuaConsentGate {
                     .get("package")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if !projection.packages.iter().any(|item| item == package) {
+                if !projection.allows_package(package) {
                     return Err(ToolOutcome::failure(
                         &call.name,
                         "APP_NOT_ALLOWED",
@@ -1189,6 +1218,8 @@ impl CuaRuntime {
             api_reference_cache: tokio::sync::Mutex::new(HashMap::new()),
             shared: Arc::new(CuaShared::new(approvals, events)),
             mobile,
+            live_session: Mutex::new(None),
+            next_live_task_id: AtomicI64::new(900_000_000),
         }
     }
 
@@ -1246,9 +1277,11 @@ impl CuaRuntime {
                     version: Some("android-accessibility".into()),
                     platform: "android".into(),
                     reason: None,
-                    notes: vec![
-                        "Phone control is active for the apps allowed by the phone holder; the grant expires automatically.".into(),
-                    ],
+                    notes: vec![if projection.unlimited {
+                        "Phone control is active for the apps allowed by the phone holder; the grant does not expire until revoked.".into()
+                    } else {
+                        "Phone control is active for the apps allowed by the phone holder; the grant expires automatically.".into()
+                    }],
                 };
             }
             return CuaStatus {
@@ -1257,7 +1290,7 @@ impl CuaRuntime {
                 platform: "android".into(),
                 reason: Some(projection.unavailable_message()),
                 notes: vec![
-                    "Open the phone's 本机节点 → 手机控制 to enable accessibility and grant a timed control session.".into(),
+                    "If a voice call is open, enable accessibility and notifications on the call screen; control starts automatically. Otherwise open 本机节点 → 手机控制 to grant a timed session.".into(),
                 ],
             };
         }
@@ -1518,11 +1551,7 @@ impl CuaRuntime {
         allow_system_input: bool,
     ) -> Result<Vec<String>, String> {
         let _ = supports_images;
-        if let Some(mobile) = &self.mobile {
-            let projection = mobile.projection();
-            if let Some(code) = projection.unavailable_code() {
-                return Err(format!("{code}: {}", projection.unavailable_message()));
-            }
+        if self.mobile.is_some() {
             return Ok(crate::mobile_cua::MOBILE_TOOL_NAMES
                 .iter()
                 .map(|name| (*name).to_string())
@@ -1911,11 +1940,7 @@ impl CuaRuntime {
 
     pub async fn preload(&self, text_only: bool) -> Result<Vec<String>, String> {
         let _ = text_only;
-        if let Some(mobile) = &self.mobile {
-            let projection = mobile.projection();
-            if let Some(code) = projection.unavailable_code() {
-                return Err(format!("{code}: {}", projection.unavailable_message()));
-            }
+        if self.mobile.is_some() {
             return Ok(crate::mobile_cua::MOBILE_TOOL_NAMES
                 .iter()
                 .map(|name| (*name).to_string())
@@ -1926,6 +1951,7 @@ impl CuaRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.clear_live_session();
         if let Some(mobile) = &self.mobile {
             mobile.shutdown();
             return;
@@ -1952,6 +1978,7 @@ impl CuaRuntime {
 
     pub fn revoke_all(self: &Arc<Self>) {
         self.shared.revoke_all();
+        self.clear_live_session();
         if let Some(mobile) = &self.mobile {
             mobile.revoke();
             return;
@@ -2935,6 +2962,7 @@ mod tests {
                     route: "main".into(),
                     surface_epoch: 0,
                     allow_local_ocr: false,
+                    ..Default::default()
                 }),
                 calls: Mutex::new(Vec::new()),
                 response: Mutex::new(Ok(MobileActionResponse {
@@ -2972,6 +3000,44 @@ mod tests {
 
         fn set_error(&self, code: &str, message: &str) {
             *self.response.lock().unwrap() = Err(MobileControlError::new(code, message));
+        }
+
+        fn set_delay(&self, delay_ms: u64) {
+            *self.delay_ms.lock().unwrap() = delay_ms;
+        }
+
+        fn set_live(&self, state: &str, grant_epoch: u64) {
+            let mut p = self.projection.lock().unwrap();
+            p.state = state.into();
+            p.grant_epoch = grant_epoch;
+            p.host_epoch = "host-1".into();
+            p.packages = vec!["com.example.notes".into()];
+            p.allow_screenshot = true;
+            p.accessibility_bound = state == "Active";
+            p.remaining_ms = Some(600_000);
+            p.reason = None;
+            p.route = "main".into();
+            p.surface_epoch = 0;
+            p.allow_local_ocr = false;
+            p.backend = crate::mobile_control::BACKEND_ACCESSIBILITY.into();
+            p.backend_epoch = 1;
+            p.ready = state == "Active";
+            p.owner = crate::mobile_control::OWNER_LIVE.into();
+            p.capabilities = Some(crate::mobile_control::MobileControlCapabilities {
+                observe: true,
+                launch_app: true,
+                click: true,
+                type_text: true,
+                scroll: true,
+                swipe: true,
+                back: true,
+                window_frame: true,
+                local_ocr: false,
+            });
+        }
+
+        fn calls(&self) -> Vec<MobileActionRequest> {
+            self.calls.lock().unwrap().clone()
         }
     }
 
@@ -3334,5 +3400,360 @@ mod tests {
         runtime.end_task_session_for(Some(2)).await;
         runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_begin_shares_exclusive_lease_and_does_not_preempt_worker() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        backend.set_live("Active", 7);
+
+        // A running worker owns the lease: Live begin must not preempt it.
+        runtime
+            .shared
+            .acquire_lease(55, "worker", false)
+            .await
+            .unwrap();
+        let busy = runtime
+            .begin_live(11, "com.example.notes")
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code, "CONTROL_BUSY");
+        assert_eq!(runtime.shared.lease_holder().unwrap().0, 55);
+        assert!(runtime.live_session_info().is_none());
+        runtime.shared.release_lease(55);
+
+        // Live takes the same lease and allocates a positive task id.
+        let info = runtime.begin_live(11, "com.example.notes").await.unwrap();
+        let task_id = info["taskId"].as_i64().unwrap();
+        assert!(task_id > 0);
+        assert_eq!(info["owner"], "live");
+        assert_eq!(info["liveEpoch"], 11);
+        assert_eq!(info["grantEpoch"], 7);
+        let tools: Vec<&str> = info["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            tools,
+            vec!["observe", "click", "type_text", "scroll", "ask_user", "finish_review"]
+        );
+        assert!(!tools.contains(&"get_window_state"));
+        assert_eq!(runtime.shared.lease_holder().unwrap().0, task_id);
+
+        // Duplicate begin for the same epoch is idempotent; another epoch is busy.
+        let again = runtime.begin_live(11, "com.example.notes").await.unwrap();
+        assert_eq!(again["taskId"], task_id);
+        let other = runtime.begin_live(12, "com.example.notes").await.unwrap_err();
+        assert_eq!(other.code, "CONTROL_BUSY");
+
+        // Normal worker gate sees the Live lease and returns CONTROL_BUSY.
+        let gate = CuaConsentGate::new(runtime.shared.clone(), 77, "worker".into(), false)
+            .with_mobile(runtime.mobile_backend());
+        let call = ToolCallRequest {
+            id: "c1".into(),
+            name: "mcp__cua-driver__click".into(),
+            arguments: "{}".into(),
+        };
+        let mut args = json!({"element_token": "s1:1"});
+        let contended = gate
+            .before(&test_ctx(), &call, &mut args)
+            .await
+            .unwrap_err();
+        assert_eq!(contended.error.unwrap().code, "CONTROL_BUSY");
+
+        // Ending releases only the Live lease.
+        let ended = runtime.end_live(11).unwrap();
+        assert_eq!(ended["ended"], true);
+        assert!(runtime.shared.lease_holder().is_none());
+        assert_eq!(runtime.end_live(11).unwrap()["ended"], false);
+        // A worker can now take the lease normally.
+        runtime
+            .shared
+            .acquire_lease(77, "worker", false)
+            .await
+            .unwrap();
+        runtime.shared.release_lease(77);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_tool_subset_rejects_smuggling_and_pins_owner_and_grant() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        backend.set_live("Active", 7);
+        let info = runtime.begin_live(21, "com.example.notes").await.unwrap();
+        let task_id = info["taskId"].as_i64().unwrap();
+        let mut turn = 0u64;
+
+        // observe maps to the existing get_window_state tool without screenshots.
+        let observed = runtime
+            .invoke_live(21, turn, "call-observe-1", "observe", json!({}))
+            .await
+            .unwrap();
+        assert!(observed["package"] == "com.example.notes");
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].op, "get_window_state");
+        assert_eq!(calls[0].owner, "live");
+        assert_eq!(calls[0].backend, "accessibility");
+        assert_eq!(calls[0].grant_epoch, 7);
+        assert_eq!(calls[0].task_id, task_id);
+        assert!(calls[0].args.get("include_screenshot").is_none());
+
+        // Model cannot smuggle package/coords/route/grant/screenshot/owner.
+        for key in [
+            "package",
+            "x",
+            "route",
+            "grantId",
+            "include_screenshot",
+            "owner",
+            "backend",
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert("element_token".into(), json!("s1:1"));
+            args.insert(key.into(), json!("x"));
+            let error = runtime
+                .invoke_live(21, turn, "call-bad-arg", "click", Value::Object(args))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "INVALID_TOOL_ARGUMENTS", "{key}");
+        }
+        assert_eq!(backend.calls().len(), 1);
+
+        // Raw existing tool names / launch_app are not in the Live subset.
+        for tool in ["get_window_state", "launch_app", "list_apps", "swipe", "back"] {
+            let error = runtime
+                .invoke_live(21, turn, "call-not-allowed", tool, json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "TOOL_NOT_ALLOWED", "{tool}");
+        }
+
+        // Short-lived element tokens are shape-checked before dispatch.
+        let bad_token = runtime
+            .invoke_live(21, turn, "call-bad-token", "click", json!({"element_token": "a b"}))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_token.code, "INVALID_TOOL_ARGUMENTS");
+
+        // Duplicate call id replays the first result without dispatching again.
+        let clicked = runtime
+            .invoke_live(
+                21,
+                turn,
+                "call-click-1",
+                "click",
+                json!({"element_token": "s4:2"}),
+            )
+            .await
+            .unwrap();
+        assert!(clicked.is_object());
+        let calls_after_first = backend.calls().len();
+        let duplicate = runtime
+            .invoke_live(
+                21,
+                turn,
+                "call-click-1",
+                "click",
+                json!({"element_token": "s4:2"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate, clicked);
+        assert_eq!(backend.calls().len(), calls_after_first);
+
+        // ask_user / finish_review never dispatch system actions.
+        let calls_before_ask = backend.calls().len();
+        let ask = runtime
+            .invoke_live(21, turn, "call-ask-1", "ask_user", json!({"question": "仓库地址?"}))
+            .await
+            .unwrap();
+        assert_eq!(ask["status"], "waiting_for_user");
+        let finished = runtime
+            .invoke_live(
+                21,
+                turn,
+                "call-finish-1",
+                "finish_review",
+                json!({"summary": "2 fields missing"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished["status"], "review_finished");
+        assert_eq!(finished["writesLocked"], true);
+        assert_eq!(backend.calls().len(), calls_before_ask);
+        let locked = runtime
+            .invoke_live(
+                21,
+                turn,
+                "call-click-locked",
+                "type_text",
+                json!({"element_token": "s4:2", "text": "late"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(locked.code, "REVIEW_FINISHED");
+
+        // Old turn epochs are rejected without dispatch.
+        let stale = runtime
+            .invoke_live(21, 99, "call-old-turn", "observe", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "STALE_TURN");
+
+        // A grant epoch change invalidates the pinned Live grant.
+        backend.set_live("Active", 8);
+        let rebound = runtime
+            .invoke_live(21, turn, "call-after-rebind", "observe", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(rebound.code, "CONTROL_EXPIRED");
+
+        let _ = turn;
+        turn = runtime.cancel_live_turn(21, "test").unwrap()["turnEpoch"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(turn, 1);
+        runtime.end_live(21).unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_single_write_in_flight_and_cancel_discards_late_results() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        backend.set_live("Active", 3);
+        runtime.begin_live(31, "com.example.notes").await.unwrap();
+        backend.set_delay(80);
+
+        let runtime_a = runtime.clone();
+        let first = tokio::spawn(async move {
+            runtime_a
+                .invoke_live(
+                    31,
+                    0,
+                    "call-write-1",
+                    "click",
+                    json!({"element_token": "s1:1"}),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Second write while the first is in flight is rejected.
+        let busy = runtime
+            .invoke_live(
+                31,
+                0,
+                "call-write-2",
+                "type_text",
+                json!({"element_token": "s1:2", "text": "x"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code, "CONTROL_BUSY");
+        assert_eq!(backend.calls().len(), 0);
+
+        // Cancel advances the turn without waiting for the network; old result is discarded.
+        let cancelled = runtime.cancel_live_turn(31, "user_barge_in").unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(cancelled["turnEpoch"], 1);
+        let first_result = first.await.unwrap().unwrap_err();
+        assert_eq!(first_result.code, "STALE_TURN");
+        // The cancelled in-flight call was settled locally; whether it reached
+        // the system is unknown and is never replayed.
+        let calls_after_cancel = backend.calls().len();
+        assert!(calls_after_cancel <= 1);
+        // Duplicate old call id after cancel replays its cancelled outcome, does not write again.
+        let replay = runtime
+            .invoke_live(
+                31,
+                1,
+                "call-write-1",
+                "click",
+                json!({"element_token": "s1:1"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(replay.code, "STALE_TURN");
+        assert_eq!(backend.calls().len(), calls_after_cancel);
+
+        // The new turn can write and sees the successful response even if backend ignores cancel token.
+        backend.set_delay(0);
+        let fresh = runtime
+            .invoke_live(
+                31,
+                1,
+                "call-write-3",
+                "click",
+                json!({"element_token": "s1:3"}),
+            )
+            .await
+            .unwrap();
+        assert!(fresh.is_object());
+        assert_eq!(backend.calls().len(), calls_after_cancel + 1);
+        assert_eq!(
+            backend.calls().last().unwrap().args["element_token"],
+            "s1:3"
+        );
+        runtime.end_live(31).unwrap();
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_pause_and_revoke_discard_late_write_results() {
+        let backend = FakeMobileBackend::new("Off", 0);
+        let runtime = mobile_runtime(backend.clone());
+        backend.set_live("Active", 4);
+        runtime.begin_live(41, "com.example.notes").await.unwrap();
+        backend.set_delay(60);
+
+        let runtime_a = runtime.clone();
+        let backend_a = backend.clone();
+        let paused_write = tokio::spawn(async move {
+            let result = runtime_a
+                .invoke_live(
+                    41,
+                    0,
+                    "call-paused-write",
+                    "type_text",
+                    json!({"element_token": "s2:1", "text": "草稿"}),
+                )
+                .await;
+            (result, backend_a)
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        backend.set_live("Paused", 4);
+        let (result, backend) = paused_write.await.unwrap();
+        assert_eq!(result.unwrap_err().code, "CONTROL_PAUSED");
+        // The system may have accepted the write once; it is never replayed.
+        assert_eq!(backend.calls().len(), 1);
+
+        // Resume the same grant, then revoke while a write is in flight.
+        backend.set_live("Active", 4);
+        let runtime_b = runtime.clone();
+        let revoked_write = tokio::spawn(async move {
+            let result = runtime_b
+                .invoke_live(
+                    41,
+                    0,
+                    "call-revoked-write",
+                    "click",
+                    json!({"element_token": "s2:2"}),
+                )
+                .await;
+            (result, runtime_b)
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        backend.set_live("Expired", 4);
+        let (result, runtime) = revoked_write.await.unwrap();
+        assert_eq!(result.unwrap_err().code, "CONTROL_EXPIRED");
+        // Cancelling after revoke still ends cleanly; lease is released by end_live.
+        runtime.end_live(41).unwrap();
+        assert!(runtime.shared.lease_holder().is_none());
+        runtime.shutdown().await;
     }
 }

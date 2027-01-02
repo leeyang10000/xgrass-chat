@@ -1,0 +1,17 @@
+services:
+  xgrass-live-gateway:
+    image: xgrass-live-gateway:local
+    build:
+      context: ../../..
+      dockerfile: crates/xgrass-live-gateway/deploy/Dockerfile
+    environment:
+      XGRASS_LIVE_GATEWAY_TOKEN: ${XGRASS_LIVE_GATEWAY_TOKEN}
+      XGRASS_LIVE_GATEWAY_BIND: 0.0.0.0:8787
+    ports:
+      - "8787:8787"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8787/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3

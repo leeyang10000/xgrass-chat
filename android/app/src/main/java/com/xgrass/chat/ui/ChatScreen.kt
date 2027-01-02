@@ -112,6 +112,8 @@ fun ChatScreen(
     onOpenApps: () -> Unit,
     onOpenTask: (Int) -> Unit,
     onOpenPreview: (PreviewRequest) -> Unit,
+    onOpenLiveAssist: () -> Unit = {},
+    onOpenVoiceCall: () -> Unit = {},
 ) {
     val c = LocalXColors.current
     val locale = LocalAppLocale.current
@@ -123,6 +125,7 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val session by container.nodeManager.info.collectAsState()
     val chat by container.chatController.stateFlow.collectAsState()
+    val voiceCall by container.voiceCall.state.collectAsState()
     val account by container.connections.account.collectAsState()
     // Render cache covers the previous, current and next message viewport (three screens).
     val listState = androidx.compose.runtime.key(chat.streamGeneration) {
@@ -276,7 +279,7 @@ fun ChatScreen(
     }
     val (recording, toggleVoice) = rememberVoiceInput(
         generation = chat.streamGeneration,
-        enabled = focused && chat.approvals.isEmpty() && chat.questions.isEmpty() && chat.planReviews.isEmpty(),
+        enabled = focused && !voiceCall.active && chat.approvals.isEmpty() && chat.questions.isEmpty() && chat.planReviews.isEmpty(),
         onText = { container.chatController.updateDraft(it, chat.streamGeneration) },
         onError = { attachError = it },
     )
@@ -363,6 +366,22 @@ fun ChatScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.height(UiMetrics.headerVeilPad.dp))
+                    if (voiceCall.active) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                                .background(c.blueSoft, RoundedCornerShape(UiRadius.sm))
+                                .clickable { onOpenVoiceCall() }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                L("语音通话进行中 · 点按返回", "Voice call in progress · tap to return"),
+                                modifier = Modifier.weight(1f),
+                                color = c.blue,
+                                style = XType.caption(LocalXFontScale.current),
+                            )
+                        }
+                    }
                     chat.notice?.let { message ->
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
@@ -432,6 +451,8 @@ fun ChatScreen(
                                     },
                                     onPickCamera = { launchCamera() },
                                     onSpeech = { attachError = null; toggleVoice() },
+                                    onOpenLiveAssist = onOpenLiveAssist,
+                                    onOpenVoiceCall = onOpenVoiceCall,
                                     onOpenPreview = onOpenPreview,
                                     onSend = {
                                         val sent = container.chatController.sendCurrentDraft()

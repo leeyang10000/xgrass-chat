@@ -23,12 +23,39 @@ data class ControlTaskProgress(
     }
 }
 
+/** Bounded capabilities reported by the selected backend. */
+data class ControlCapabilities(
+    val observe: Boolean = true,
+    val launchApp: Boolean = false,
+    val click: Boolean = true,
+    val typeText: Boolean = true,
+    val scroll: Boolean = true,
+    val swipe: Boolean = false,
+    val back: Boolean = true,
+    val windowFrame: Boolean = false,
+    val localOcr: Boolean = false,
+) {
+    fun toJson(): JsonObject = JsonObject().apply {
+        addProperty("observe", observe)
+        addProperty("launchApp", launchApp)
+        addProperty("click", click)
+        addProperty("typeText", typeText)
+        addProperty("scroll", scroll)
+        addProperty("swipe", swipe)
+        addProperty("back", back)
+        addProperty("windowFrame", windowFrame)
+        addProperty("localOcr", localOcr)
+    }
+}
+
 /** Authoritative control state projected to Rust. Never persisted. */
 data class ControlProjection(
     val state: String = STATE_OFF,
     val grantEpoch: Long = 0L,
     val hostEpoch: String = "",
     val packages: List<String> = emptyList(),
+    /** `selected` allowlist, or `system` for every eligible package including system UI. */
+    val scope: String = SCOPE_SELECTED,
     val allowScreenshot: Boolean = false,
     val accessibilityBound: Boolean = false,
     val remainingMs: Long? = null,
@@ -39,14 +66,39 @@ data class ControlProjection(
     val surfaceEpoch: Long = 0L,
     /** On-device OCR permission; snapshot upload permission stays allowScreenshot. */
     val allowLocalOcr: Boolean = false,
+    /** Executing backend: accessibility | shizuku | wireless_adb. */
+    val backend: String = BACKEND_ACCESSIBILITY,
+    /** Execution channel instance epoch, bumped on new channel/authorization. */
+    val backendEpoch: Long = 0L,
+    /** Whether the selected backend is currently ready to observe/act. */
+    val ready: Boolean = false,
+    /** Task lease owner: worker | live. */
+    val owner: String = OWNER_WORKER,
+    val capabilities: ControlCapabilities = ControlCapabilities(),
+    /** Voice-call default: no monotonic deadline while the grant stays Active/Paused. */
+    val unlimited: Boolean = false,
 ) {
     val isActive: Boolean get() = state == STATE_ACTIVE
+    val isUnlimitedGrant: Boolean
+        get() = unlimited && (isActive || state == STATE_PAUSED)
+
+    fun remainingLabel(en: Boolean = false): String {
+        if (isUnlimitedGrant) return if (en) "no time limit" else "不限时"
+        val total = ((remainingMs ?: 0L) / 1000L).coerceAtLeast(0L)
+        return "%d:%02d".format(total / 60, total % 60)
+    }
+
+    fun remainingPhrase(en: Boolean = false): String {
+        if (isUnlimitedGrant) return remainingLabel(en)
+        return if (en) "${remainingLabel()} left" else "剩余 ${remainingLabel()}"
+    }
 
     fun toJson(): JsonObject = JsonObject().apply {
         addProperty("state", state)
         addProperty("grantEpoch", grantEpoch)
         addProperty("hostEpoch", hostEpoch)
         add("packages", JsonArray().apply { packages.forEach { add(it) } })
+        addProperty("scope", scope)
         addProperty("allowScreenshot", allowScreenshot)
         addProperty("accessibilityBound", accessibilityBound)
         if (remainingMs != null) addProperty("remainingMs", remainingMs) else add("remainingMs", com.google.gson.JsonNull.INSTANCE)
@@ -54,17 +106,35 @@ data class ControlProjection(
         addProperty("route", route)
         addProperty("surfaceEpoch", surfaceEpoch)
         addProperty("allowLocalOcr", allowLocalOcr)
+        addProperty("backend", backend)
+        addProperty("backendEpoch", backendEpoch)
+        addProperty("ready", ready)
+        addProperty("owner", owner)
+        add("capabilities", capabilities.toJson())
+        addProperty("unlimited", unlimited)
     }
 
     companion object {
         const val STATE_OFF = "Off"
         const val STATE_NEEDS_ACCESSIBILITY = "NeedsAccessibility"
+        const val STATE_NEEDS_BACKEND = "NeedsBackend"
         const val STATE_READY_TO_GRANT = "ReadyToGrant"
         const val STATE_ACTIVE = "Active"
         const val STATE_PAUSED = "Paused"
         const val STATE_EXPIRED = "Expired"
         const val ROUTE_MAIN = "main"
         const val ROUTE_BACKGROUND = "background"
+        const val BACKEND_ACCESSIBILITY = "accessibility"
+        const val BACKEND_SHIZUKU = "shizuku"
+        const val BACKEND_WIRELESS_ADB = "wireless_adb"
+        const val OWNER_WORKER = "worker"
+        const val OWNER_LIVE = "live"
+        const val SCOPE_SELECTED = "selected"
+        const val SCOPE_SYSTEM = "system"
+
+        val BACKENDS = setOf(BACKEND_ACCESSIBILITY, BACKEND_SHIZUKU, BACKEND_WIRELESS_ADB)
+        val OWNERS = setOf(OWNER_WORKER, OWNER_LIVE)
+        val SCOPES = setOf(SCOPE_SELECTED, SCOPE_SYSTEM)
     }
 }
 
@@ -133,38 +203,117 @@ class ControlSession(
         var invalidated = false
         val next = synchronized(lock) {
             val current = _state.value
+            val active = current.state == ControlProjection.STATE_ACTIVE ||
+                current.state == ControlProjection.STATE_PAUSED
+            // A non-accessibility grant must not be disturbed when the
+            // accessibility service binds or unbinds.
+            if (active && current.backend != ControlProjection.BACKEND_ACCESSIBILITY) {
+                val next = current.copy(accessibilityBound = bound)
+                if (next != current) _state.value = next
+                return@synchronized if (next != current) next else current
+            }
             if (!bound) {
-                val wasGranted = current.state == ControlProjection.STATE_ACTIVE ||
-                    current.state == ControlProjection.STATE_PAUSED
+                val wasGranted = active
                 deadlineElapsed = 0L
                 _task.value = null
                 val next = current.copy(
                     state = ControlProjection.STATE_NEEDS_ACCESSIBILITY,
                     accessibilityBound = false,
+                    ready = false,
                     packages = emptyList(),
                     allowScreenshot = false,
                     remainingMs = null,
                     reason = if (wasGranted) "accessibility_unbound" else null,
+                    unlimited = false,
                 )
                 invalidated = wasGranted
-                _state.value = next
-                next
+                if (next != current) _state.value = next
+                if (next != current) next else current
             } else {
                 val next = when (current.state) {
                     ControlProjection.STATE_OFF,
                     ControlProjection.STATE_NEEDS_ACCESSIBILITY -> current.copy(
                         state = ControlProjection.STATE_READY_TO_GRANT,
                         accessibilityBound = true,
+                        ready = true,
                         reason = null,
                     )
-                    else -> current.copy(accessibilityBound = true)
+                    ControlProjection.STATE_NEEDS_BACKEND -> current.copy(
+                        accessibilityBound = true,
+                        ready = current.backend == ControlProjection.BACKEND_ACCESSIBILITY,
+                    )
+                    else -> current.copy(
+                        accessibilityBound = true,
+                        ready = if (current.backend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                            true
+                        } else {
+                            current.ready
+                        },
+                    )
                 }
-                _state.value = next
-                next
+                if (next != current) _state.value = next
+                if (next != current) next else current
             }
         }
         if (invalidated) notifyInvalidated(next.grantEpoch, next.reason ?: "accessibility_unbound")
         audit("accessibility_${if (bound) "bound" else "unbound"}")
+    }
+
+    /**
+     * Update readiness for the selected backend channel instance. Events for
+     * another backend or an old backend epoch are ignored. Losing the selected
+     * backend invalidates the active grant immediately.
+     */
+    fun refreshBackend(
+        backend: String,
+        backendEpoch: Long,
+        ready: Boolean,
+        reason: String = "backend_lost",
+    ): Boolean {
+        val normalized = backend.trim().lowercase()
+        var invalidated: ControlProjection? = null
+        val matched = synchronized(lock) {
+            val current = _state.value
+            if (current.backend != normalized || current.backendEpoch != backendEpoch) {
+                return@synchronized false
+            }
+            val active = current.state == ControlProjection.STATE_ACTIVE ||
+                current.state == ControlProjection.STATE_PAUSED
+            if (!ready) {
+                if (active) {
+                    deadlineElapsed = 0L
+                    ownerTaskId = null
+                    actionEpoch += 1L
+                    _task.value = null
+                    val next = current.copy(
+                        state = ControlProjection.STATE_EXPIRED,
+                        ready = false,
+                        packages = emptyList(),
+                        allowScreenshot = false,
+                        allowLocalOcr = false,
+                        remainingMs = 0L,
+                        reason = reason,
+                        unlimited = false,
+                    )
+                    _state.value = next
+                    invalidated = next
+                } else if (current.state == ControlProjection.STATE_READY_TO_GRANT ||
+                    current.state == ControlProjection.STATE_NEEDS_BACKEND
+                ) {
+                    _state.value = current.copy(
+                        state = ControlProjection.STATE_NEEDS_BACKEND,
+                        ready = false,
+                        reason = reason,
+                    )
+                }
+            } else {
+                _state.value = current.copy(ready = true, reason = if (current.isActive) null else current.reason)
+            }
+            true
+        }
+        invalidated?.let { notifyInvalidated(it.grantEpoch, reason) }
+        if (matched) audit("backend_${normalized}_${if (ready) "ready" else "lost"}")
+        return matched
     }
 
     fun grant(
@@ -177,17 +326,39 @@ class ControlSession(
         allowLocalOcr: Boolean = false,
         backgroundReady: Boolean = false,
         backgroundSupported: Boolean = true,
+        backend: String = ControlProjection.BACKEND_ACCESSIBILITY,
+        owner: String = ControlProjection.OWNER_WORKER,
+        backendReady: Boolean? = null,
+        backendEpoch: Long? = null,
+        surfaceEpoch: Long? = null,
+        capabilities: ControlCapabilities? = null,
+        scope: String = ControlProjection.SCOPE_SELECTED,
+        unlimited: Boolean = false,
     ): GrantResult {
         val now = clock()
         var invalidatedEpoch: Long? = null
         val result = synchronized(lock) {
             val current = _state.value
             val normalizedRoute = route.trim().lowercase()
+            val normalizedBackend = backend.trim().lowercase()
+            val normalizedOwner = owner.trim().lowercase()
             if (normalizedRoute != ControlProjection.ROUTE_MAIN &&
                 normalizedRoute != ControlProjection.ROUTE_BACKGROUND
             ) {
                 return@synchronized GrantResult.Rejected("INVALID_ROUTE", "invalid target screen route")
             }
+            if (normalizedBackend !in ControlProjection.BACKENDS) {
+                return@synchronized GrantResult.Rejected("INVALID_BACKEND", "invalid control backend")
+            }
+            if (normalizedOwner !in ControlProjection.OWNERS) {
+                return@synchronized GrantResult.Rejected("INVALID_OWNER", "invalid task owner")
+            }
+            val normalizedScope = scope.trim().lowercase().ifEmpty { ControlProjection.SCOPE_SELECTED }
+            if (normalizedScope !in ControlProjection.SCOPES) {
+                return@synchronized GrantResult.Rejected("INVALID_SCOPE", "invalid control scope")
+            }
+            val backendIsAccessibility = normalizedBackend == ControlProjection.BACKEND_ACCESSIBILITY
+            val explicitBackendReady = backendReady
             if (normalizedRoute == ControlProjection.ROUTE_BACKGROUND) {
                 if (!backgroundSupported) {
                     return@synchronized GrantResult.Rejected(
@@ -202,31 +373,59 @@ class ControlSession(
                     )
                 }
             }
-            if (!accessibilityBound && normalizedRoute == ControlProjection.ROUTE_MAIN) {
-                val next = current.copy(
-                    state = ControlProjection.STATE_NEEDS_ACCESSIBILITY,
-                    accessibilityBound = false,
-                    packages = emptyList(),
-                    allowScreenshot = false,
-                    remainingMs = null,
-                    reason = "accessibility_unavailable",
-                    route = normalizedRoute,
-                    allowLocalOcr = false,
-                )
-                _state.value = next
-                return@synchronized GrantResult.Rejected(
-                    "ACCESSIBILITY_UNAVAILABLE",
-                    "请先在系统设置中启用 Xgrass 无障碍服务。",
-                )
+            if (normalizedRoute == ControlProjection.ROUTE_MAIN) {
+                if (backendIsAccessibility && !accessibilityBound) {
+                    val next = current.copy(
+                        state = ControlProjection.STATE_NEEDS_ACCESSIBILITY,
+                        accessibilityBound = false,
+                        ready = false,
+                        packages = emptyList(),
+                        allowScreenshot = false,
+                        remainingMs = null,
+                        reason = "accessibility_unavailable",
+                        route = normalizedRoute,
+                        backend = normalizedBackend,
+                        allowLocalOcr = false,
+                    )
+                    _state.value = next
+                    return@synchronized GrantResult.Rejected(
+                        "ACCESSIBILITY_UNAVAILABLE",
+                        "请先在系统设置中启用 Xgrass 无障碍服务。",
+                    )
+                }
+                if (!backendIsAccessibility && explicitBackendReady != true) {
+                    val next = current.copy(
+                        state = ControlProjection.STATE_NEEDS_BACKEND,
+                        ready = false,
+                        packages = emptyList(),
+                        allowScreenshot = false,
+                        remainingMs = null,
+                        reason = "backend_unavailable",
+                        route = normalizedRoute,
+                        backend = normalizedBackend,
+                        allowLocalOcr = false,
+                    )
+                    _state.value = next
+                    return@synchronized GrantResult.Rejected(
+                        "BACKEND_UNAVAILABLE",
+                        "所选控制后端未就绪，不会改用其他后端或主屏。",
+                    )
+                }
             }
             if (!notificationsAvailable) {
                 val next = current.copy(
-                    state = ControlProjection.STATE_READY_TO_GRANT,
-                    accessibilityBound = true,
+                    state = if (normalizedBackend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                        ControlProjection.STATE_READY_TO_GRANT
+                    } else {
+                        ControlProjection.STATE_NEEDS_BACKEND
+                    },
+                    accessibilityBound = accessibilityBound,
+                    ready = false,
                     packages = emptyList(),
                     allowScreenshot = false,
                     remainingMs = null,
                     reason = "notifications_unavailable",
+                    backend = normalizedBackend,
                 )
                 _state.value = next
                 return@synchronized GrantResult.Rejected(
@@ -234,19 +433,33 @@ class ControlSession(
                     "需要开启通知权限并显示常驻通知后才能开始限时控制。",
                 )
             }
-            val allowed = packages.asSequence()
-                .map { it.trim() }
-                .filter { ControlPolicy.isEligiblePackage(it) }
-                .distinct()
-                .toList()
+            val allowed = if (normalizedScope == ControlProjection.SCOPE_SYSTEM) {
+                listOf(ControlPolicy.ALL_PACKAGES_TOKEN)
+            } else {
+                packages.asSequence()
+                    .map { it.trim() }
+                    .filter { ControlPolicy.isEligiblePackage(it) }
+                    .distinct()
+                    .toList()
+            }
             if (allowed.isEmpty()) {
                 val next = current.copy(
-                    state = ControlProjection.STATE_READY_TO_GRANT,
-                    accessibilityBound = true,
+                    state = if (normalizedBackend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                        ControlProjection.STATE_READY_TO_GRANT
+                    } else {
+                        ControlProjection.STATE_NEEDS_BACKEND
+                    },
+                    accessibilityBound = accessibilityBound,
+                    ready = if (normalizedBackend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                        accessibilityBound
+                    } else {
+                        explicitBackendReady == true
+                    },
                     packages = emptyList(),
                     allowScreenshot = false,
                     remainingMs = null,
                     reason = "no_apps_selected",
+                    backend = normalizedBackend,
                 )
                 _state.value = next
                 return@synchronized GrantResult.Rejected(
@@ -254,19 +467,38 @@ class ControlSession(
                     "请至少选择一个允许控制的应用。",
                 )
             }
-            if (durationMs <= 0L) {
+            if (!unlimited && durationMs <= 0L) {
                 return@synchronized GrantResult.Rejected("INVALID_DURATION", "控制时长无效。")
             }
             if (current.state == ControlProjection.STATE_ACTIVE || current.state == ControlProjection.STATE_PAUSED) {
                 invalidatedEpoch = current.grantEpoch
             }
             val epoch = current.grantEpoch + 1L
-            val surfaceEpoch = if (normalizedRoute == ControlProjection.ROUTE_BACKGROUND) {
+            val resolvedSurfaceEpoch = surfaceEpoch ?: if (normalizedRoute == ControlProjection.ROUTE_BACKGROUND) {
                 current.surfaceEpoch + 1L
             } else {
                 0L
             }
-            deadlineElapsed = now + durationMs
+            val resolvedBackendEpoch = backendEpoch ?: (current.backendEpoch + 1L)
+            val resolvedReady = if (normalizedRoute == ControlProjection.ROUTE_BACKGROUND) {
+                if (backendIsAccessibility) accessibilityBound && backgroundReady else backgroundReady
+            } else if (backendIsAccessibility) {
+                accessibilityBound
+            } else {
+                explicitBackendReady == true
+            }
+            val resolvedCapabilities = capabilities ?: ControlCapabilities(
+                observe = true,
+                launchApp = normalizedRoute == ControlProjection.ROUTE_MAIN,
+                click = true,
+                typeText = true,
+                scroll = true,
+                swipe = normalizedRoute == ControlProjection.ROUTE_MAIN,
+                back = normalizedRoute == ControlProjection.ROUTE_MAIN,
+                windowFrame = allowScreenshot && accessibilityBound,
+                localOcr = allowLocalOcr && backendIsAccessibility,
+            )
+            deadlineElapsed = if (unlimited) Long.MAX_VALUE else now + durationMs
             ownerTaskId = null
             actionEpoch += 1L
             _task.value = null
@@ -275,13 +507,20 @@ class ControlSession(
                 grantEpoch = epoch,
                 hostEpoch = current.hostEpoch,
                 packages = allowed,
+                scope = normalizedScope,
                 allowScreenshot = allowScreenshot,
                 accessibilityBound = accessibilityBound,
-                remainingMs = durationMs,
+                remainingMs = if (unlimited) null else durationMs,
                 reason = null,
                 route = normalizedRoute,
-                surfaceEpoch = surfaceEpoch,
+                surfaceEpoch = resolvedSurfaceEpoch,
                 allowLocalOcr = allowLocalOcr,
+                backend = normalizedBackend,
+                backendEpoch = resolvedBackendEpoch,
+                ready = resolvedReady,
+                owner = normalizedOwner,
+                capabilities = resolvedCapabilities,
+                unlimited = unlimited,
             )
             _state.value = next
             GrantResult.Granted
@@ -299,18 +538,22 @@ class ControlSession(
             val current = _state.value
             val granted = current.state == ControlProjection.STATE_ACTIVE ||
                 current.state == ControlProjection.STATE_PAUSED
-            if (granted && now >= deadlineElapsed) {
+            if (granted && current.unlimited) {
+                current
+            } else if (granted && now >= deadlineElapsed) {
                 deadlineElapsed = 0L
                 ownerTaskId = null
                 actionEpoch += 1L
                 _task.value = null
                 val next = current.copy(
                     state = ControlProjection.STATE_EXPIRED,
+                    ready = false,
                     packages = emptyList(),
                     allowScreenshot = false,
                     allowLocalOcr = false,
                     remainingMs = 0L,
                     reason = "expired",
+                    unlimited = false,
                 )
                 _state.value = next
                 expired = next
@@ -318,7 +561,12 @@ class ControlSession(
             } else {
                 if (granted) {
                     val remaining = (deadlineElapsed - now).coerceAtLeast(0L)
-                    if (current.remainingMs != remaining) {
+                    // Publish at whole-second granularity so notifications, JNI
+                    // and Compose do not fire on every millisecond of countdown.
+                    val published = current.remainingMs
+                    val secondChanged = published == null ||
+                        published / 1_000L != remaining / 1_000L
+                    if (secondChanged) {
                         val next = current.copy(remainingMs = remaining)
                         _state.value = next
                         next
@@ -350,11 +598,13 @@ class ControlSession(
                 deadlineElapsed = 0L
                 val next = current.copy(
                     state = ControlProjection.STATE_EXPIRED,
+                    ready = false,
                     packages = emptyList(),
                     allowScreenshot = false,
                     allowLocalOcr = false,
                     remainingMs = 0L,
                     reason = reason,
+                    unlimited = false,
                 )
                 _state.value = next
                 next
@@ -383,7 +633,7 @@ class ControlSession(
             val next = current.copy(
                 state = ControlProjection.STATE_PAUSED,
                 reason = reason,
-                remainingMs = (deadlineElapsed - clock()).coerceAtLeast(0L),
+                remainingMs = if (current.unlimited) null else (deadlineElapsed - clock()).coerceAtLeast(0L),
             )
             _state.value = next
             _task.value = _task.value?.copy(phase = ControlTaskProgress.PHASE_PAUSED)
@@ -411,10 +661,15 @@ class ControlSession(
             if (ownerTaskId != null && taskId != ownerTaskId) {
                 return@synchronized GrantResult.Rejected("CONTROL_NOT_GRANTED", "Only the original task may resume this paused grant")
             }
-            if (current.route == ControlProjection.ROUTE_MAIN && !current.accessibilityBound) {
-                return@synchronized GrantResult.Rejected("ACCESSIBILITY_UNAVAILABLE", "Accessibility service is unavailable")
+            if (!current.ready) {
+                val code = if (current.backend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                    "ACCESSIBILITY_UNAVAILABLE"
+                } else {
+                    "BACKEND_UNAVAILABLE"
+                }
+                return@synchronized GrantResult.Rejected(code, "The selected control backend is unavailable")
             }
-            if (now >= deadlineElapsed) {
+            if (!current.unlimited && now >= deadlineElapsed) {
                 deadlineElapsed = 0L
                 ownerTaskId = null
                 actionEpoch += 1L
@@ -426,6 +681,7 @@ class ControlSession(
                     allowLocalOcr = false,
                     remainingMs = 0L,
                     reason = "expired",
+                    unlimited = false,
                 )
                 _state.value = next
                 invalidatedEpoch = next.grantEpoch
@@ -434,7 +690,7 @@ class ControlSession(
                 actionEpoch += 1L
                 val next = current.copy(
                     state = ControlProjection.STATE_ACTIVE,
-                    remainingMs = (deadlineElapsed - now).coerceAtLeast(0L),
+                    remainingMs = if (current.unlimited) null else (deadlineElapsed - now).coerceAtLeast(0L),
                     reason = null,
                 )
                 _state.value = next
@@ -458,11 +714,13 @@ class ControlSession(
                 deadlineElapsed = 0L
                 val next = cur.copy(
                     state = ControlProjection.STATE_EXPIRED,
+                    ready = false,
                     packages = emptyList(),
                     allowScreenshot = false,
                     allowLocalOcr = false,
                     remainingMs = 0L,
                     reason = "node_stopped",
+                    unlimited = false,
                 )
                 _state.value = next
                 next
@@ -482,6 +740,17 @@ class ControlSession(
         val p = tick()
         if (!p.isActive) return null
         return p.grantEpoch to p.packages.toSet()
+    }
+
+    fun packageGranted(packageName: String): Boolean {
+        val p = tick()
+        return p.isActive && ControlPolicy.allows(p, packageName)
+    }
+
+    /** Full binding needed by backends before dispatching any action. */
+    fun activeGrantBinding(): ControlProjection? {
+        val p = tick()
+        return if (p.isActive && p.ready) p else null
     }
 
     /**
@@ -550,24 +819,44 @@ class ControlSession(
     }
 }
 
-/** Shared package policy: Xgrass and system authorization screens are never controllable. */
+/**
+ * Package policy for phone control.
+ *
+ * Xgrass itself is never controllable. System UI/settings/installers are
+ * eligible when the holder picks them, or when the grant scope is `system`
+ * (all eligible packages). Password, captcha and payment pages stay blocked
+ * by the executor, not by package identity.
+ */
 object ControlPolicy {
-    val SYSTEM_BLOCKED_PACKAGES = setOf(
-        "android",
-        "com.android.systemui",
-        "com.android.settings",
-        "com.android.permissioncontroller",
-        "com.google.android.permissioncontroller",
-        "com.android.packageinstaller",
-        "com.google.android.packageinstaller",
-        "com.xgrass.chat",
-    )
+    const val SELF_PACKAGE = "com.xgrass.chat"
+    const val ALL_PACKAGES_TOKEN = "*"
+
+    val SELF_BLOCKED_PACKAGES = setOf(SELF_PACKAGE)
+
+    /** Only the host app; system UI is grantable. */
+    val SYSTEM_BLOCKED_PACKAGES = SELF_BLOCKED_PACKAGES
+
+    fun isSelfBlocked(packageName: String): Boolean {
+        val pkg = packageName.trim()
+        return pkg == SELF_PACKAGE || pkg.startsWith("com.android.internal")
+    }
 
     fun isEligiblePackage(packageName: String): Boolean {
         val pkg = packageName.trim()
-        if (pkg.isEmpty()) return false
-        if (pkg in SYSTEM_BLOCKED_PACKAGES) return false
-        if (pkg.startsWith("com.android.internal")) return false
+        if (pkg.isEmpty() || pkg == ALL_PACKAGES_TOKEN) return false
+        if (isSelfBlocked(pkg)) return false
         return true
+    }
+
+    fun allowsAllEligible(projection: ControlProjection): Boolean {
+        val scope = projection.scope.trim().lowercase()
+        return scope == ControlProjection.SCOPE_SYSTEM ||
+            projection.packages.any { it.trim() == ALL_PACKAGES_TOKEN }
+    }
+
+    fun allows(projection: ControlProjection, packageName: String): Boolean {
+        if (!isEligiblePackage(packageName)) return false
+        if (allowsAllEligible(projection)) return true
+        return packageName.trim() in projection.packages
     }
 }

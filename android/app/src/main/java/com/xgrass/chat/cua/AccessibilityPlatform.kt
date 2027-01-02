@@ -12,6 +12,7 @@ object AccessibilityPlatform : ControlPlatform {
     override fun scroll(node: WindowNode?, direction: String): Boolean = service()?.scroll(node, direction) == true
     override fun swipe(direction: String): Boolean = service()?.swipe(direction) == true
     override fun back(): Boolean = service()?.back() == true
+    override fun home(): Boolean = service()?.home() == true
     override fun launchPackage(packageName: String): LaunchOutcome =
         service()?.launchPackage(packageName) ?: LaunchOutcome.FAILED
     override fun launchableApps(): List<AppEntry> = service()?.launchableApps().orEmpty()

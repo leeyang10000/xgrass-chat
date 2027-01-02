@@ -78,7 +78,7 @@ class ControlOverlayController(
         val activeGrant = projection.state == ControlProjection.STATE_ACTIVE ||
             projection.state == ControlProjection.STATE_PAUSED
         if (progress == null || !activeGrant || !isOverlayPermitted()) {
-            hide()
+            if (attached || cardView != null || edgeView != null) hide()
             return
         }
         lastProjection = projection
@@ -397,10 +397,7 @@ class ControlOverlayController(
 
     private fun updateCardTexts(projection: ControlProjection, progress: ControlTaskProgress) {
         val paused = projection.state == ControlProjection.STATE_PAUSED
-        val remaining = projection.remainingMs ?: 0L
-        val minutes = (remaining / 60_000L).coerceAtLeast(0L)
-        val seconds = ((remaining % 60_000L) / 1000L).coerceAtLeast(0L)
-        val clock = "%d:%02d".format(minutes, seconds)
+        val clock = projection.remainingPhrase()
         val app = progress.appLabel.ifBlank { progress.packageName.ifBlank { "手机" } }
         val phaseLabel = when {
             paused -> if (progress.phase == ControlTaskProgress.PHASE_PAUSED && projection.reason == "sensitive_ui") "等待接管" else "已暂停"
@@ -414,7 +411,7 @@ class ControlOverlayController(
                 pauseButton?.contentDescription = if (paused) "继续控制，长按一秒停止" else "暂停控制，长按一秒停止"
             }
             Mode.DETAILS -> {
-                titleView?.text = if (paused) "已暂停 · 请你接管 · 剩余 $clock" else "$app · 剩余 $clock"
+                titleView?.text = if (paused) "已暂停 · 请你接管 · $clock" else "$app · $clock"
                 detailView?.text = if (paused) {
                     "当前页面需要你在手机上处理。已停止读取和输入，计时继续。"
                 } else {

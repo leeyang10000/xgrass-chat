@@ -255,6 +255,79 @@ impl EmbeddedHostManager {
             .ok()
             .and_then(|guard| guard.as_ref().map(|entry| entry.host_epoch.clone()))
     }
+
+    /// Internal Live CUA commands. Media never crosses this boundary.
+    pub fn live_command(&self, host_epoch: &str, command_json: &str) -> Result<String, String> {
+        let value: serde_json::Value = serde_json::from_str(command_json)
+            .map_err(|error| format!("invalid live command: {error}"))?;
+        let op = value
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let live_epoch = value
+            .get("liveEpoch")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "embedded host lock poisoned".to_string())?;
+        let Some(entry) = guard.as_ref() else {
+            return Err("not_running: node is not running".into());
+        };
+        if entry.host_epoch != host_epoch {
+            return Err("stale_host_epoch: node instance does not match".into());
+        }
+        let service = entry.host.state.service.clone();
+        drop(guard);
+        let result = match op {
+            "begin" => {
+                let package = value
+                    .get("targetPackage")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                self.runtime
+                    .block_on(service.begin_live(live_epoch, &package))
+                    .map_err(|error| format!("{}:{}", error.code, error.message))
+            }
+            "invoke" => {
+                let turn_epoch = value
+                    .get("turnEpoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let call_id = value
+                    .get("callId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let tool = value
+                    .get("tool")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let args = value.get("args").cloned().unwrap_or(serde_json::json!({}));
+                self.runtime
+                    .block_on(service.invoke_live(live_epoch, turn_epoch, &call_id, &tool, args))
+                    .map_err(|error| format!("{}:{}", error.code, error.message))
+            }
+            "cancel" => {
+                let reason = value
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("cancel")
+                    .to_string();
+                service
+                    .cancel_live_turn(live_epoch, &reason)
+                    .map_err(|error| format!("{}:{}", error.code, error.message))
+            }
+            "end" => service
+                .end_live(live_epoch)
+                .map_err(|error| format!("{}:{}", error.code, error.message)),
+            _ => Err("unknown_live_op".into()),
+        }?;
+        Ok(serde_json::json!({ "ok": true, "data": result }).to_string())
+    }
 }
 
 #[cfg(test)]
@@ -287,6 +360,7 @@ mod tests {
                     route: "main".into(),
                     surface_epoch: 0,
                     allow_local_ocr: false,
+                    ..Default::default()
                 }),
                 calls: AtomicU64::new(0),
             }

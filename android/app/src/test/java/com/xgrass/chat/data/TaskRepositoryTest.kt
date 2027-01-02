@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -76,5 +77,17 @@ class TaskRepositoryTest {
         server.enqueue(json(previewJson()))
         repo.loadOutline(42)
         assertEquals("/api/tasks/42/preview?view=outline", server.takeRequest().path)
+    }
+
+    @Test
+    fun startWorkerTaskPostsDirectStartAndReadsTaskId() = runBlocking {
+        val repo = TaskRepository(manager())
+        server.enqueue(json("""{"ok":true,"taskId":17,"status":"pending"}"""))
+        val id = repo.startWorkerTask("wait", "语音通话")
+        assertEquals(17, id)
+        val request = server.takeRequest()
+        assertEquals("/api/tasks/start", request.path)
+        assertEquals("POST", request.method)
+        assertTrue(request.body.readUtf8().contains("\"title\":\"语音通话\""))
     }
 }

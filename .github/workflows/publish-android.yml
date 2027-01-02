@@ -6,6 +6,8 @@ name: Publish Android APK
 # android-v<versionName> with xgrass-chat-android-<versionName>.apk and its
 # .sha256 checksum. The tag guard refuses to overwrite an existing release.
 # Never SSH, never deploys, never pushes to ACR/Play.
+# Live gateway (crates/xgrass-live-gateway) is a separate Linux deployable and
+# is not bundled into this APK. Dual ABI / 16 KB native node checks remain.
 on:
   workflow_dispatch:
     inputs:

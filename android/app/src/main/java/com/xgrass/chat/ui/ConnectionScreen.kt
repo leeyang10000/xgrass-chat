@@ -796,11 +796,11 @@ private fun AccountDevicesView(
             }
             Spacer(Modifier.height(2.dp))
             when {
-                keys.isEmpty() && (account.keysLoading || checking) -> {
+                keys.isEmpty() && (account.keysLoading || (checking && account.keysError == null && connection.error == null)) -> {
                     Text("正在加载账号设备…", color = c.muted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(vertical = 8.dp))
                 }
                 keys.isEmpty() -> {
-                    if (problem != null) {
+                    if (account.keysError != null) {
                         Text(
                             "账号设备加载失败。",
                             color = c.muted, style = MaterialTheme.typography.bodySmall,

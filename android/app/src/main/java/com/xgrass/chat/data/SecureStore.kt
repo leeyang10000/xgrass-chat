@@ -295,7 +295,7 @@ interface SecureStore {
         val obj = Json.parseObject(getPref(KEY_LAST_CONNECTION)) ?: return null
         val source = obj.str("source")
         val id = obj.str("harnessId").trim()
-        if (id.isEmpty() || source !in setOf("lan", "manual", "claimed")) return null
+        if (id.isEmpty() || source !in setOf("lan", "manual", "claimed", "embedded")) return null
         return LastConnection(source, id, obj.strOrNull("manualId"))
     }
 

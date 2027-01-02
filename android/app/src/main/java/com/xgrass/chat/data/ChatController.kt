@@ -450,6 +450,29 @@ class ChatController(
         return true
     }
 
+    /** Voice-call utterance: send independently of the composer draft. Busy turns are steered. */
+    fun sendUtterance(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val session = nodeManager.current() ?: return false
+        var afterLock: (() -> Unit)? = null
+        val handled = synchronized(lock) {
+            if (session.generation != activeGeneration || state.submitting) return false
+            val plan = state.planModeActive
+            val steer = state.busy
+            publish(state.copy(submitting = true, submitError = null))
+            afterLock = {
+                session.scope.launch {
+                    sendInternal(session, trimmed, emptyList(), emptyList(), false, plan, steer)
+                }
+            }
+            true
+        }
+        if (!handled) return false
+        afterLock?.invoke()
+        return true
+    }
+
     private data class SendPrepared(
         val text: String,
         val files: List<PendingAttachment>,

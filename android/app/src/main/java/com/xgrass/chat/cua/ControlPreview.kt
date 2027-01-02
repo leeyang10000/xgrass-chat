@@ -159,10 +159,20 @@ class ControlPreviewController(
     private val onPreferenceChange: (Boolean) -> Unit = {},
     private val captureDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val backgroundPlatform: () -> ControlPlatform? = { null },
+    private val backendRegistry: ControlBackendRegistry? = null,
 ) {
     private fun platformFor(route: String): ControlPlatform? {
         val normalized = route.ifBlank { ControlProjection.ROUTE_MAIN }
         return if (normalized == ControlProjection.ROUTE_BACKGROUND) backgroundPlatform() else platform
+    }
+
+    private fun resolvePlatform(projection: ControlProjection): ControlPlatform? {
+        val registry = backendRegistry ?: return platformFor(projection.route)
+        return registry.platformFor(projection)
+    }
+
+    private fun platformReady(projection: ControlProjection): Boolean {
+        return resolvePlatform(projection)?.ready() == true
     }
     private val _state = MutableStateFlow(
         ControlPreviewState(enabled = initialEnabled, quality = PreviewQuality.SD),
@@ -226,9 +236,14 @@ class ControlPreviewController(
             projection.state == ControlProjection.STATE_EXPIRED -> "expired"
             !projection.isActive -> "inactive"
             task == null || owner == null -> "task_ended"
-            projection.route == ControlProjection.ROUTE_BACKGROUND && platformFor(projection.route) == null ->
+            projection.route == ControlProjection.ROUTE_BACKGROUND && resolvePlatform(projection) == null ->
                 "route_unavailable"
-            platformFor(projection.route)?.accessibilityBound() != true -> "accessibility_unavailable"
+            !projection.ready || !platformReady(projection) ->
+                if (projection.backend == ControlProjection.BACKEND_ACCESSIBILITY) {
+                    "accessibility_unavailable"
+                } else {
+                    "backend_unavailable"
+                }
             !previewAvailable() -> "api_unsupported"
             else -> null
         }
@@ -276,16 +291,16 @@ class ControlPreviewController(
             val owner = session.ownerTaskId()
             val current = _state.value
             val visible = current.enabled && (current.inAppVisible || current.overlayVisible)
-            val capturePlatform = platformFor(projection.route)
+            val capturePlatform = resolvePlatform(projection)
             if (!visible || !projection.isActive || task == null || owner == null ||
-                capturePlatform == null || !capturePlatform.accessibilityBound() || !previewAvailable()
+                capturePlatform == null || !projection.ready || !capturePlatform.ready() || !previewAvailable()
             ) {
                 reconcile()
                 return
             }
             val identity = capturePlatform.foregroundIdentity()
             if (identity == null || identity.packageName != task.packageName ||
-                identity.packageName !in projection.packages
+                !ControlPolicy.allows(projection, identity.packageName)
             ) {
                 clearFrame("target_lost")
                 delay(PreviewSizing.FRAME_INTERVAL_MS)

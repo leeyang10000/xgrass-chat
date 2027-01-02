@@ -880,6 +880,8 @@ impl SubAgentRuntime {
             let requested = class_allows && (mobile_node || settings.cua_enabled());
             if !requested {
                 (false, None, allow_system_input)
+            } else if mobile_node {
+                (true, None, allow_system_input)
             } else {
                 let status = self.env.cua.status();
                 if status.ready() {
@@ -888,11 +890,7 @@ impl SubAgentRuntime {
                     (
                         false,
                         Some(status.reason.unwrap_or_else(|| {
-                            if mobile_node {
-                                "phone control is not granted".into()
-                            } else {
-                                format!("desktop control is {}", status.state)
-                            }
+                            format!("desktop control is {}", status.state)
                         })),
                         allow_system_input,
                     )
@@ -1060,17 +1058,23 @@ impl SubAgentRuntime {
             system_prompt,
             sink,
         );
-        agent.set_reasoning_effort(self.task_effort(&task));
-        agent.set_reasoning_policy(self.task_reasoning_policy(&task));
+        if is_voice_worker_name(&sub.name) {
+            agent.set_reasoning_effort(None);
+            agent.set_reasoning_policy(voice_reasoning_policy(&route, &profile.id));
+            agent.set_allow_unlimited_thinking(false);
+        } else {
+            agent.set_reasoning_effort(self.task_effort(&task));
+            agent.set_reasoning_policy(self.task_reasoning_policy(&task));
+            agent.set_allow_unlimited_thinking(
+                self.settings
+                    .read()
+                    .expect("settings lock")
+                    .allow_unlimited_thinking(),
+            );
+        }
         agent.set_reasoning_calibrator(crate::reasoning_calibration::sqlite_calibrator(
             self.env.db.clone(),
         ));
-        agent.set_allow_unlimited_thinking(
-            self.settings
-                .read()
-                .expect("settings lock")
-                .allow_unlimited_thinking(),
-        );
         agent.set_agent_role("worker");
         agent.set_cancel_token(cancel.lock().expect("child cancel lock").clone());
         agent.set_plan_mode(handle.plan.clone());
@@ -1095,15 +1099,9 @@ impl SubAgentRuntime {
         agent.set_compaction_archiver(Arc::new(KbCompactionArchiver::new(archiver_kb)));
         agent.set_external_inbox(external.clone());
         if let Some(reason) = cua_note {
-            let text = if mobile_node {
-                format!(
-                    "Phone control unavailable for this task: {reason}. Ask the phone holder to enable accessibility and start a timed control session in 手机控制, or report the blocked step. Do not pretend to click or type in another app."
-                )
-            } else {
-                format!(
-                    "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
-                )
-            };
+            let text = format!(
+                "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
+            );
             external.lock().expect("child external lock").push((
                 Message::developer(vec![ContentBlock::text(text)], "cua-capability"),
                 SendMode::NextTurn,
@@ -1161,30 +1159,22 @@ impl SubAgentRuntime {
                     )
                     .await
             };
-            match prepared {
-                Err(reason) => {
-                    warn!(
-                        "worker task {} cua preload: {reason}",
-                        handle.task_id.load(Ordering::SeqCst)
+            if let Some(parts) = handle.prompt_rebuild.as_ref() {
+                apply_computer_use_disclosure(&mut agent, parts);
+            }
+            if let Err(reason) = prepared {
+                warn!(
+                    "worker task {} cua preload: {reason}",
+                    handle.task_id.load(Ordering::SeqCst)
+                );
+                if !self.env.config.is_mobile() {
+                    let text = format!(
+                        "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
                     );
-                    let text = if self.env.config.is_mobile() {
-                        format!(
-                            "Phone control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step and tell the user how to enable it in 手机控制."
-                        )
-                    } else {
-                        format!(
-                            "Desktop control unavailable for this task: {reason}. Do not pretend to click or type in another app; report the blocked step instead."
-                        )
-                    };
                     agent.enqueue(
                         Message::developer(vec![ContentBlock::text(text)], "cua-capability"),
                         SendMode::NextTurn,
                     );
-                }
-                Ok(_) => {
-                    if let Some(parts) = handle.prompt_rebuild.as_ref() {
-                        apply_computer_use_disclosure(&mut agent, parts);
-                    }
                 }
             }
         }
@@ -2990,6 +2980,30 @@ fn worker_sink(
     })
 }
 
+fn is_voice_worker_name(name: &str) -> bool {
+    let name = name.trim();
+    name == "voice" || name.starts_with("voice-")
+}
+
+/// Voice calls need a spoken reply, not a thinking trace. Catalog models such
+/// as opencode-go DeepSeek Flash omit `off`; we still send an explicit disable.
+fn voice_reasoning_policy(
+    route: &xgrass_harness::llm::ProviderRoute,
+    model: &str,
+) -> xgrass_harness::llm::ReasoningRequestPolicy {
+    let model = model.to_ascii_lowercase();
+    let toggle = crate::reasoning::is_official_deepseek_completions(route)
+        || (route.api == "openai-completions" && model.contains("deepseek"));
+    xgrass_harness::llm::ReasoningRequestPolicy {
+        explicit: true,
+        selected_id: Some("off".into()),
+        wire: None,
+        lower_id: None,
+        lower_wire: None,
+        supports_explicit_toggle: toggle,
+    }
+}
+
 /// The effort a task pinned to `provider`/`model` sends.
 ///
 /// An enabled worker row's own `thinking` wins, including when that row is
@@ -4061,6 +4075,29 @@ mod tests {
             effort_for_route(&config, Some(&settings), Some("p"), Some("fast")),
             Some("low".into())
         );
+    }
+
+    #[test]
+    fn voice_worker_names_match_direct_voice_instances() {
+        assert!(is_voice_worker_name("voice"));
+        assert!(is_voice_worker_name("voice-2"));
+        assert!(!is_voice_worker_name("worker"));
+        assert!(!is_voice_worker_name("voicebox"));
+    }
+
+    #[test]
+    fn voice_reasoning_policy_disables_opencode_go_deepseek() {
+        let route = xgrass_harness::llm::ProviderRoute {
+            id: "opencode-go".into(),
+            api: "openai-completions".into(),
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            ..Default::default()
+        };
+        let policy = voice_reasoning_policy(&route, "deepseek-v4.1-flash");
+        assert!(policy.explicit);
+        assert_eq!(policy.selected_id.as_deref(), Some("off"));
+        assert!(policy.wire.is_none());
+        assert!(policy.supports_explicit_toggle);
     }
 
     #[test]

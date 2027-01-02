@@ -38,7 +38,9 @@ import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.PhoneInTalk
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.ScreenShare
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.DropdownMenu
@@ -104,6 +106,8 @@ fun ChatComposer(
     onOpenPreview: (PreviewRequest) -> Unit,
     onPickMedia: () -> Unit,
     onPickCamera: () -> Unit = {},
+    onOpenLiveAssist: (() -> Unit)? = null,
+    onOpenVoiceCall: (() -> Unit)? = null,
     enableSkills: Boolean = false,
     skills: List<ComposerSkill> = emptyList(),
     onChooseSkill: (ComposerSkill) -> Unit = {},
@@ -386,6 +390,8 @@ fun ChatComposer(
                         onPickFiles = onPickFiles,
                         onPickMedia = onPickMedia,
                         onPickCamera = onPickCamera,
+                        onOpenLiveAssist = onOpenLiveAssist,
+                        onOpenVoiceCall = onOpenVoiceCall,
                         canPick = chat.draftAttachments.size < 8,
                         onPlan = { onSetMode(true) },
                         en = en,
@@ -627,6 +633,8 @@ private fun ComposerAddMenu(
     onPickFiles: () -> Unit,
     onPickMedia: () -> Unit,
     onPickCamera: () -> Unit,
+    onOpenLiveAssist: (() -> Unit)?,
+    onOpenVoiceCall: (() -> Unit)?,
     canPick: Boolean,
     onPlan: () -> Unit,
     en: Boolean,
@@ -667,6 +675,20 @@ private fun ComposerAddMenu(
                 leadingIcon = { Icon(Icons.Outlined.Assignment, null) },
                 onClick = { open = false; onPlan() },
             )
+            if (onOpenVoiceCall != null) {
+                DropdownMenuItem(
+                    text = { Text(if (en) "Voice call" else "语音通话") },
+                    leadingIcon = { Icon(Icons.Outlined.PhoneInTalk, null) },
+                    onClick = { open = false; onOpenVoiceCall() },
+                )
+            }
+            if (onOpenLiveAssist != null) {
+                DropdownMenuItem(
+                    text = { Text(if (en) "Live assist" else "实时协助") },
+                    leadingIcon = { Icon(Icons.Outlined.ScreenShare, null) },
+                    onClick = { open = false; onOpenLiveAssist() },
+                )
+            }
         }
     }
 }

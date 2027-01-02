@@ -48,7 +48,8 @@ jobs:
           cargo test -p xgrass-relay-protocol
           cargo test --locked -p xgrass-host
           cargo test --locked -p xgrass-server
-          cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server --all-targets
+          cargo test --locked -p xgrass-live-gateway
+          cargo check --locked -p xgrass-web -p xgrass-host -p xgrass-server -p xgrass-live-gateway --all-targets
 
       - name: Offline harness embedded dictionary self-check
         shell: bash

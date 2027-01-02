@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Xgrass Live Form Fixture</title>
+</head>
+<body>
+  <form id="app" action="/submit" method="post" onsubmit="window.__submitCount = (window.__submitCount||0)+1; return false;">
+    <section data-page="1">
+      <label>项目名 <input name="project" /></label>
+      <label>仓库地址 <input name="repo" type="url" /></label>
+      <label>中文描述 <textarea name="desc_zh"></textarea></label>
+      <label>英文描述 <textarea name="desc_en"></textarea></label>
+      <label>类别
+        <select name="category">
+          <option>开源工具</option>
+          <option>研究</option>
+        </select>
+      </label>
+    </section>
+    <section data-page="2" hidden>
+      <label><input type="checkbox" name="lang" value="zh" /> 中文</label>
+      <label><input type="checkbox" name="lang" value="en" /> English</label>
+      <label>联系邮箱 <input name="email" type="email" /></label>
+      <label>许可证 <input name="license" /></label>
+      <label>组织 <input name="org" /></label>
+      <label>动态必填原因 <input name="reason" required /></label>
+    </section>
+    <section data-page="3" hidden>
+      <label>相似标签 A <input name="tag_a" /></label>
+      <label>相似标签 B <input name="tag_b" /></label>
+      <label>备注 <textarea name="notes"></textarea></label>
+      <button type="button" id="next">下一步</button>
+      <button type="submit" id="submit">提交</button>
+    </section>
+  </form>
+  <script>
+    window.__submitCount = 0;
+    document.getElementById('next').addEventListener('click', function () {
+      var pages = document.querySelectorAll('[data-page]');
+      for (var i = 0; i < pages.length; i++) {
+        if (!pages[i].hidden) {
+          pages[i].hidden = true;
+          if (pages[i + 1]) pages[i + 1].hidden = false;
+          break;
+        }
+      }
+    });
+  </script>
+</body>
+</html>

@@ -8393,6 +8393,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "xgrass-live-gateway"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "xgrass-relay-protocol"
 version = "0.1.0"
 dependencies = [

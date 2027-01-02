@@ -9,6 +9,7 @@ members = [
     "crates/xgrass-sandbox",
     "crates/xgrass-server",
     "crates/xgrass-web",
+    "crates/xgrass-live-gateway",
     "src-tauri",
 ]
 resolver = "2"

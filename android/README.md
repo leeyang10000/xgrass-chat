@@ -76,11 +76,26 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 ### 手机控制（仅手机持有人可授权）
 
 - 入口：本机节点管理 →「手机控制」（与「设置 → 桌面 → 桌面控制」的远程 `DesktopPage` 明确区分；远程设置、`cuaEnabled`、`cuaAutoApprove`、`cuaAlwaysAllowApps` 都不能生成或扩大手机授权）。系统无障碍设置必须由用户手动开启；返回应用后重新检查真实绑定状态。
-- 授权：选择可见可启动应用（首次为空，禁止 Xgrass 自身与系统设置/安装/授权界面）、时长 5/10/30 分钟（默认 10）、是否允许窗口截图（默认关，仅 Android 14+），并显示模型/远程客户端可见的数据说明。通知权限不可用或通知被关闭时不进入控制状态。授权不写数据库、`SavedStateHandle`、偏好或云同步；使用 `SystemClock.elapsedRealtime()` 单调截止时间。手动停止、超时、锁屏、无障碍解绑、节点停止、进程重建或远端 `/api/cua/revoke` 立即失效并清空快照/请求/任务租约；不恢复、不可被旧任务借用。通知「停止控制」与界面停止按钮作用一致。
+- 授权：默认「系统控制」覆盖全部可操作应用（含系统设置/系统界面/权限与安装页）；也可改选「指定应用」白名单。Xgrass 自身永远不可控。时长 5/10/30 分钟（默认 10）、是否允许窗口截图（默认关，仅 Android 14+），并显示模型/远程客户端可见的数据说明。通知权限不可用或通知被关闭时不进入控制状态。授权不写数据库、`SavedStateHandle`、偏好或云同步；使用 `SystemClock.elapsedRealtime()` 单调截止时间。手动停止、超时、锁屏、无障碍解绑、节点停止、进程重建或远端 `/api/cua/revoke` 立即失效并清空快照/请求/任务租约；不恢复、不可被旧任务借用。通知「停止控制」与界面停止按钮作用一致。
 - 无障碍执行器（`XgrassAccessibilityService`）只在有效授权后读取获准应用的窗口，无授权时不读取/缓存树；`list_apps` 只返回授权启动目标；`launch_app` 只用标准启动入口；`get_window_state` 输出受限的 `package/windowId/snapshotId/elements/truncated`，最多 250 个元素、12 层、截断文本与字节预算，密码控件不返回文本与动作；`click`/`type_text`/`scroll`/`swipe`/`back` 仅操作令牌绑定当前授权/任务/窗口/快照的元素，窗口变化、滚动、旋转、写操作后快照作废；密码框、Xgrass 自身、系统弹窗、未授权应用与过期令牌均拒绝。不读写剪贴板，不提供脚本、任意 Intent/URI/组件、原始坐标、剪贴板或未校验批处理。
 - 窗口截图：仅用户开启、模型支持、任务显式 `include_screenshot` 且 API 34+ 时使用 `takeScreenshotOfWindow`；限制尺寸与字节、及时关闭 HardwareBuffer、不落盘、不写日志、不回退全屏；密码/敏感窗口或失败只返回安全控件信息或明确状态。二进制图像经独立 JNI 参数返回，不作为调试文本保存。
 - Rust 侧通过 `MobileControlBackend` 注入真实 JNI 工具（保留 `mcp__cua-driver__` 前缀与 `cua` 能力/worker 类权限，主协调器不获得动作工具），固定工具 schema，可信运行时填入 `hostEpoch/grantEpoch/taskId/requestId`。`CuaConsentGate` 在桌面免审/永久许可/自动批准之前校验手机授权与单任务租约；执行端 Kotlin 再次校验。结构化错误码：`CONTROL_NOT_GRANTED/CONTROL_EXPIRED/ACCESSIBILITY_UNAVAILABLE/APP_NOT_ALLOWED/WINDOW_CHANGED/STALE_ELEMENT/SENSITIVE_UI/USER_ACTION_REQUIRED/CONTROL_BUSY/ACTION_TIMEOUT/CANCELLED`；写操作超时先报告结果未知，不盲目重试；取消/超时/迟到结果只结算一次。任务结束只释放该任务租约与快照，不结束手机限时授权。
-- 已知边界：不保证所有 OEM/自绘 App 可操作；上架前需另行核实无障碍与前台服务政策，不声称符合商店要求；不提供录屏、全屏远控、自动解锁、绕过系统授权或静默保活。
+- 执行后端已与目标屏/任务所有权拆分：`backend = accessibility | shizuku | wireless_adb`、`route = main | background`、`owner = worker | live` 独立投影，并新增 `backendEpoch`、`ready`、`capabilities`。旧桥消息缺省字段仍只按无障碍 worker 主屏兼容语义解析，不能借用特权后端或 Live 授权；请求的后端/所有者/代次不匹配返回 `BACKEND_MISMATCH` / `OWNER_MISMATCH`，所选后端未就绪返回 `BACKEND_UNAVAILABLE` 且不会回退无障碍或另一块屏。非当前后端的绑定/解绑事件不扰动活动授权。
+- 后端注册表（`ControlBackendRegistry`）只在授权、任务、代次、路由校验后解析唯一后端；`ShizukuControlPlatform` / `AdbControlPlatform` 通过类型化 `PrivilegedControlTransport` 与短期节点引用（`PrivilegedNodeHandle`，校验后端/代次/屏幕/窗口/有效期/动作范围）接入，不提供任意命令、剪贴板中转或远端主机参数。生产传输在 P0 真机验证完成前显式为不可用（返回 `BACKEND_UNAVAILABLE`），不伪造成功或降级。
+- Live 实时协助基础（`live/`）：`LiveGrant` 仅在内存绑定目标应用、浏览器来源、后端、媒体目的地、模型、麦克风、连续画面、是否可写与单调时钟截止时间（默认 10 分钟，可选 5/10/30）；`LiveSessionController` 维护 `Idle/Checking/AwaitingConsent/Connecting/WaitingForTarget/Live/Paused/Handoff/Stopping/Ended/Failed` 与独立的录音、上行画面、模型播放、动作队列状态，`liveEpoch/turnEpoch` 校验所有异步结果，停止/过期/锁屏/节点退出/远端撤销按「关闭本地音画与写入 → 取消工具 → 清空缓存 → 释放资源」幂等清理，进程重建不恢复共享。`LiveFormPolicy` 处理严格工具白名单、禁止参数走私、读模式禁止写入、单行换行防隐式提交、提交/密码/验证码/支付等控件转人工、浏览器同包跨站暂停与无进展循环检测。
+- Rust 侧新增仅嵌入节点可用的 `begin_live / invoke_live / cancel_live_turn / end_live`：分配正整数任务身份并原子获取与普通 worker 相同的独占 CUA 租约（Live 持有期间其他任务 `CONTROL_BUSY`，不抢占正在运行的 worker）；从 `MOBILE_TOOL_NAMES` 固定映射 `observe/click/type_text/scroll/ask_user/finish_review`，严格校验参数并拒绝包名、坐标、路由、授权 ID、所有者、后端、`include_screenshot`；`callId` 连接代次内去重复用结果、最多一个写请求在途、写入后令牌/快照逻辑仍由 Kotlin 复核；取消立即推进回合并取消在途令牌，旧回合/暂停/撤销后的晚到结果丢弃不重放。
+- 已知边界：不保证所有 OEM/自绘 App 可操作；上架前需另行核实无障碍与前台服务政策，不声称符合商店要求；不提供录屏、全屏远控、自动解锁、绕过系统授权或静默保活。需要真实设备/模型凭据的验收项保持阻塞，不以 JVM/模拟数据、连接成功或演示录像替代三通道真机结论。
+
+### 实时协助（看屏、语音、三通道代填）
+
+- 入口：聊天输入「+」菜单「实时协助」，以及本机节点管理 →「开始实时协助」。远程节点聊天不会自动共享本机屏幕。
+- V1：OpenAI Realtime 直连。双向语音走 WebRTC 音轨；变化后的安全画面经 `oai-events` 数据通道以 `input_image` 主动发送，不是原生视频轨。V2 自建网关才发送视频轨，契约见 [`contracts/live-gateway/v1/README.md`](../contracts/live-gateway/v1/README.md)，二进制为 `xgrass-live-gateway`。
+- 执行后端：无障碍、Shizuku、本机无线 ADB 三选一，均在主屏独立完成观察/定位/中文输入/滚动/复核/撤销。关闭另外两种通道时不得回退。后台虚拟屏仍只用于普通 CUA，不能当作主屏实时协助通过。
+- 授权：仅手机持有人选择一个目标应用、目的地、后端、时长（5/10/30 分钟）以及「仅看和听」或「允许代填」。读模式不能自行升级为写。授权只在内存，默认 10 分钟，进程重建不恢复。
+- 安全策略：不自动提交、登录、支付、签署、处理验证码或覆盖用户已改正的字段。提交/发送/购买等控件转人工。通知暂停/停止在本地立即生效，不依赖云端识别。
+- 前台服务：`LiveAssistService` 按实际使用声明 `microphone`，仅网关视频共享时才叠加 `mediaProjection`。现有 `specialUse`/`dataSync` 服务不承担录音投屏。
+- 凭据：Live 使用独立 OpenAI 密钥或网关令牌，Keystore 保存，不复用 `xg_`、管理 token、Server 登录或 relay 票据。
+- 真机验收记录见 [`ACCEPTANCE.md`](ACCEPTANCE.md)。无授权设备或供应商凭据时对应项保持「未验证」。
 
 ## 连接
 
@@ -182,4 +197,5 @@ Debug 模拟器会在连接页额外探测（不发送 API Key）：
 - 跨语言契约：`contracts/android-bridge/v1/{success,expired,window_changed,task_cancelled}.json` 同时由 Rust `mobile_control` 与 Kotlin `ControlExecutorTest` 反序列化；公开协议仍在 `contracts/v1`，桥标识、包白名单、密钥不进入公开 SSE。
 - 单元测试（JVM，无需设备/Google 配置）：既有 `SseParserTest`（直接复用 `contracts/v1/sse.json`）、`ServerApiTest`、`HarnessApiTest`、`SettingsRepositoryTest`、`SettingsIsolationTest`、`ChatReducerTest`、`TaskPreviewTest`、`PreviewKindTest`、`LanRegistryTest`、`LanDiscoveryTypeTest`、`EmulatorHostProbeTest`、`ConnectionStoreTest`、`OfficeParsersTest`、`RelayAccessTest`、`AppsModelsTest`、`AppsRepositoryTest`、`AppsControllerTest`、`TasksNativeBridgeTest`、`ThemePaletteTest`、`TurnActionsTest`、`UiMetricsTest`、`MarkdownPreviewPluginTest` 等，以及本轮新增的 `ControlSessionTest`（无障碍/空选择/通知不可用门槛、单调时钟过期、撤销与新授权 epoch、进程重建不恢复）与 `ControlExecutorTest`（拒绝时零读取零动作、停止后无后续动作、未选第三 App、密码框过滤与禁止操作、截图开关/API/敏感窗口、窗口变化与快照失效、任务租约互斥、读取中过期、写超时结果未知、后台启动需人工、旧任务不能借用新授权、契约 fixture）。
 - 真机/模拟器上的 NSD 发现、局域网私有 CA、跨网络原生中继、真实 FCM 送达与媒体编码组合需在具备对应环境的设备上补充实测；Android 无障碍跨应用任务、窗口截图、通知与锁屏失效、前后台切换与 Wi-Fi 换网需要 API 34+ 真机人工授权验收；低于 API 34 验证无截图路径，API 26 验证最低版本启动和降级；模拟器不能证明同网段 mDNS。应用 WebView 的真实 TLS/Cookie/WSS、IME/旋转与内置应用移动操作同样需真机验收（见 [`ACCEPTANCE.md`](ACCEPTANCE.md)）；未配置模型/Server/真机时仅在交付报告标注未验证，不视为通过。
+- 实时协助新增 JVM 测试：`LiveSessionTest` 覆盖单调到期/权限分离/暂停与恢复不延长/插话递增回合/幂等有序清理/进程重建/人工接管/浏览器来源；`LiveFormPolicyTest` 覆盖控件分类/多语言提交拦截/参数与模式校验/隐式换行/页面来源/循环检测；`ControlExecutorTest` 新增 `shizuku+live` 显式绑定、旧请求拒绝、其他后端解绑不扰动、后端缺失/未就绪返回 `BACKEND_UNAVAILABLE` 且零读取；`ControlSessionTest` 覆盖新授权字段与后端就绪校验；Rust `mobile_control` / `cua::tests::live_*` 覆盖共享 fixture、旧桥兼容、独占租约争抢、工具子集、参数走私、重复 callId、单写并发、取消/暂停/撤销后晚到结果丢弃。真机三通道独立验收（关闭另两种通道）、真实 Shizuku/无线 ADB 辅助端、P0 帧源/表单语义探针、Realtime 直连、V1 性能与隐私负例、V2 网关仍未执行，详见 `ACCEPTANCE.md`。
 - 远端设置与任务均作用于节点；请只使用隔离测试节点验收设置写操作。

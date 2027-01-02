@@ -574,4 +574,66 @@ class ConnectionControllerTest {
             controller.shutdownForTest()
         }
     }
+
+    @Test
+    fun startupRestoresEmbeddedNodeWhenThatWasTheLastConnection() {
+        val store = MemorySecureStore()
+        store.setLastConnection(LastConnection("embedded", "phone-h"))
+        val started = java.util.concurrent.atomic.AtomicInteger(0)
+        val manager = NodeSessionManager()
+        val preview = PreviewRepository(File(tempDir, "preview"), store, manager)
+        val controller = ConnectionController(
+            store, manager, preview,
+            startEmbeddedNode = { started.incrementAndGet() },
+        )
+        try {
+            waitUntil(2_000, "expected restore to start the local node") { started.get() >= 1 }
+            assertEquals(1, started.get())
+            assertNull(manager.current())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun failedEmbeddedRestoreReturnsToDevicePickerWithoutAccountError() {
+        val store = MemorySecureStore()
+        store.setLastConnection(LastConnection("embedded", "phone-h"))
+        val manager = NodeSessionManager()
+        val preview = PreviewRepository(File(tempDir, "preview"), store, manager)
+        val controller = ConnectionController(
+            store, manager, preview,
+            startEmbeddedNode = { error("boom") },
+        )
+        try {
+            waitUntil(2_000, "expected restore failure to surface") {
+                controller.connection.value.error != null && !controller.account.value.restoring
+            }
+            assertNull(controller.account.value.error)
+            assertNull(controller.connection.value.connectingKey)
+            assertEquals("无法连接上次的节点，请选择设备", controller.connection.value.error)
+            assertNull(manager.current())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
+
+    @Test
+    fun startupDoesNotStartEmbeddedNodeForALanLastConnection() {
+        val store = MemorySecureStore()
+        store.setLastConnection(LastConnection("lan", "home"))
+        val started = java.util.concurrent.atomic.AtomicInteger(0)
+        val manager = NodeSessionManager()
+        val preview = PreviewRepository(File(tempDir, "preview"), store, manager)
+        val controller = ConnectionController(
+            store, manager, preview,
+            startEmbeddedNode = { started.incrementAndGet() },
+        )
+        try {
+            Thread.sleep(200)
+            assertEquals(0, started.get())
+        } finally {
+            controller.shutdownForTest()
+        }
+    }
 }

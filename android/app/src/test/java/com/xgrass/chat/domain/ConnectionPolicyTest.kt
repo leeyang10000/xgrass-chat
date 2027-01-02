@@ -32,6 +32,7 @@ class ConnectionPolicyTest {
         assertNull(selectLocalRestore(null, listOf(home), true, null))
         assertEquals(work, selectLocalRestore(null, both, true, "work")?.binding)
         assertNull(selectLocalRestore(LastConnection("claimed", "home"), both, true, "home"))
+        assertNull(selectLocalRestore(LastConnection("embedded", "phone"), both, false, null))
         assertNull(selectLocalRestore(LastConnection("lan", "gone"), listOf(work), false, null))
         assertEquals(home, selectLocalRestore(LastConnection("lan", "home"), both, true, "work")?.binding)
     }
@@ -77,6 +78,8 @@ class ConnectionPolicyTest {
         store.setLastConnection(null)
         assertNull(store.lastConnection())
         assertEquals("work", store.lastDevice("https://a.example", "alice"))
+        store.setLastConnection(LastConnection("embedded", "phone-h"))
+        assertEquals(LastConnection("embedded", "phone-h"), store.lastConnection())
     }
 
     @Test fun relayFallbackRequiresTypedNetworkFailure() {

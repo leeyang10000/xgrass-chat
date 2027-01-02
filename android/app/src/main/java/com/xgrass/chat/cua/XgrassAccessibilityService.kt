@@ -13,6 +13,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.xgrass.chat.MainActivity
 import com.xgrass.chat.XgrassApplication
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
@@ -44,15 +45,21 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
             container.controlExecutor.invalidateForGrantChange()
             container.controlSession.refreshAccessibility(true)
             container.dispatchControlProjection()
+            if (container.voiceCallIsActive()) container.ensureVoicePhoneControl()
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Never read event text or window content here. Just invalidate the
         // snapshot cache when the window identity or content may have changed.
-        if (connected.get()) {
-            container.controlExecutor.invalidateWindow()
+        if (!connected.get()) return
+        val grant = container.controlSession.state.value
+        if (grant.state != ControlProjection.STATE_ACTIVE &&
+            grant.state != ControlProjection.STATE_PAUSED
+        ) {
+            return
         }
+        container.controlExecutor.invalidateWindow()
     }
 
     override fun onInterrupt() = Unit
@@ -127,9 +134,8 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     }
 
     fun scrollOnDisplay(node: WindowNode?, direction: String, displayId: Int): Boolean {
-        val grant = container.controlSession.activeGrant() ?: return false
         val identity = foregroundIdentityOnDisplay(displayId) ?: return false
-        if (identity.packageName !in grant.second) return false
+        if (!container.controlSession.packageGranted(identity.packageName)) return false
         val handle = node?.handle as? AccessibilityNodeInfo ?: return false
         if (!actionAllowedForNode(node)) return false
         val action = when (direction) {
@@ -141,9 +147,8 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     }
 
     fun dismissOnDisplay(displayId: Int): Boolean {
-        val grant = container.controlSession.activeGrant() ?: return false
         val identity = foregroundIdentityOnDisplay(displayId) ?: return false
-        if (identity.packageName !in grant.second) return false
+        if (!container.controlSession.packageGranted(identity.packageName)) return false
         val active = preferredWindow(displayId) ?: return false
         val root = active.root ?: return false
         return runCatching { root.performAction(AccessibilityNodeInfo.ACTION_DISMISS) }.getOrDefault(false)
@@ -205,10 +210,9 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     }
 
     private fun actionAllowedForNode(node: WindowNode): Boolean {
-        val grant = container.controlSession.activeGrant() ?: return false
         val handle = node.handle as? AccessibilityNodeInfo ?: return false
         val pkg = handle.packageName?.toString() ?: return false
-        return pkg in grant.second && ControlPolicy.isEligiblePackage(pkg)
+        return container.controlSession.packageGranted(pkg)
     }
 
     override fun click(node: WindowNode): Boolean {
@@ -231,9 +235,8 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     }
 
     override fun scroll(node: WindowNode?, direction: String): Boolean {
-        val grant = container.controlSession.activeGrant() ?: return false
         val identity = foregroundIdentity() ?: return false
-        if (identity.packageName !in grant.second) return false
+        if (!container.controlSession.packageGranted(identity.packageName)) return false
         val handle = node?.handle as? AccessibilityNodeInfo
         if (handle != null && actionAllowedForNode(node)) {
             val action = when (direction) {
@@ -251,11 +254,10 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
     override fun swipe(direction: String): Boolean {
         if (!accessibilityBound()) return false
         if (container.controlSession.state.value.route == ControlProjection.ROUTE_BACKGROUND) return false
-        val grant = container.controlSession.activeGrant() ?: return false
         val active = preferredWindow(Display.DEFAULT_DISPLAY) ?: return false
         val root = active.root ?: return false
         val pkg = root.packageName?.toString().orEmpty()
-        if (pkg !in grant.second || !ControlPolicy.isEligiblePackage(pkg)) return false
+        if (!container.controlSession.packageGranted(pkg)) return false
         val rect = Rect()
         runCatching { root.getBoundsInScreen(rect) }
         if (rect.width() <= 0 || rect.height() <= 0) return false
@@ -279,21 +281,27 @@ class XgrassAccessibilityService : AccessibilityService(), ControlPlatform {
 
     override fun back(): Boolean {
         if (container.controlSession.state.value.route == ControlProjection.ROUTE_BACKGROUND) return false
-        val grant = container.controlSession.activeGrant() ?: return false
         val identity = foregroundIdentity() ?: return false
-        if (identity.packageName !in grant.second || !ControlPolicy.isEligiblePackage(identity.packageName)) {
+        if (!container.controlSession.packageGranted(identity.packageName)) {
             return false
         }
         return runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+    }
+
+    override fun home(): Boolean {
+        if (container.controlSession.state.value.route == ControlProjection.ROUTE_BACKGROUND) return false
+        if (!accessibilityBound()) return false
+        return runCatching { performGlobalAction(GLOBAL_ACTION_HOME) }.getOrDefault(false)
     }
 
     override fun launchPackage(packageName: String): LaunchOutcome {
         if (!ControlPolicy.isEligiblePackage(packageName)) return LaunchOutcome.FAILED
         val intent = runCatching { packageManager.getLaunchIntentForPackage(packageName) }.getOrNull()
             ?: return LaunchOutcome.FAILED
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
-            startActivity(intent)
+            val activity = MainActivity.current()?.takeIf { !it.isFinishing }
+            if (activity != null) activity.startActivity(intent) else startActivity(intent)
             LaunchOutcome.LAUNCHED
         } catch (_: SecurityException) {
             LaunchOutcome.BLOCKED_BACKGROUND

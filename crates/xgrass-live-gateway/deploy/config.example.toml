@@ -1,0 +1,24 @@
+# Copy to /etc/xgrass/live-gateway.toml or export the matching env vars.
+# Never commit real tokens.
+
+bind = "0.0.0.0:8787"
+# Long random admin token used by POST/DELETE /v1/live/sessions.
+admin_token = "replace-with-long-random-value"
+
+# TLS terminates in front of the process (Caddy/nginx). The binary itself
+# serves HTTP on loopback or a private interface.
+tls_mode = "external"
+
+# STUN/TURN are provisioned by the operator. The gateway does not accept
+# client-supplied proxy addresses.
+stun = "stun:stun.example.com:3478"
+turn = "turn:turn.example.com:3478"
+turn_secret = "replace-with-turn-rest-secret"
+udp_port_range = "50000-50100"
+
+# Administrator-provisioned upstreams. Phone clients pick an id, never a URL.
+[[models]]
+id = "vision-default"
+asr = "openai-realtime-transcription"
+vision = "openai-compatible-chat-completions"
+tts = "openai-speech"

@@ -23,9 +23,23 @@ class ControlSessionTest {
         val emptySelection = session.grant(emptyList(), 60_000, false, true, true)
         assertEquals("NO_APPS_SELECTED", (emptySelection as GrantResult.Rejected).code)
         assertFalse(session.state.value.isActive)
-        // System and Xgrass packages are never allowed.
-        val blocked = session.grant(listOf("com.xgrass.chat", "com.android.systemui"), 60_000, false, true, true)
-        assertEquals("NO_APPS_SELECTED", (blocked as GrantResult.Rejected).code)
+        val selfOnly = session.grant(listOf("com.xgrass.chat"), 60_000, false, true, true)
+        assertEquals("NO_APPS_SELECTED", (selfOnly as GrantResult.Rejected).code)
+        val systemUi = session.grant(listOf("com.android.systemui"), 60_000, false, true, true)
+        assertTrue(systemUi is GrantResult.Granted)
+        assertEquals(listOf("com.android.systemui"), session.state.value.packages)
+        assertTrue(session.packageGranted("com.android.systemui"))
+        assertFalse(session.packageGranted("com.example.a"))
+        val systemWide = session.grant(
+            emptyList(), 60_000, false, true, true,
+            scope = ControlProjection.SCOPE_SYSTEM,
+        )
+        assertTrue(systemWide is GrantResult.Granted)
+        assertEquals(ControlProjection.SCOPE_SYSTEM, session.state.value.scope)
+        assertEquals(listOf(ControlPolicy.ALL_PACKAGES_TOKEN), session.state.value.packages)
+        assertTrue(session.packageGranted("com.android.settings"))
+        assertTrue(session.packageGranted("com.example.notes"))
+        assertFalse(session.packageGranted("com.xgrass.chat"))
     }
 
     @Test
@@ -105,6 +119,7 @@ class ControlSessionTest {
         assertEquals(1L, json.get("grantEpoch").asLong)
         assertEquals("h", json.get("hostEpoch").asString)
         assertEquals("com.example.a", json.getAsJsonArray("packages")[0].asString)
+        assertEquals(ControlProjection.SCOPE_SELECTED, json.get("scope").asString)
         assertTrue(json.get("allowScreenshot").asBoolean)
         assertTrue(json.get("accessibilityBound").asBoolean)
         assertEquals("main", json.get("route").asString)
@@ -235,5 +250,140 @@ class ControlSessionTest {
         // Reauthorization bumps epoch; old task owner is gone.
         assertTrue(session.grant(listOf("com.example.a"), 5_000, false, true, true) is GrantResult.Granted)
         assertEquals(null, session.ownerTaskId())
+    }
+
+    @Test
+    fun backendSelectionProjectsIndependentFieldsAndIgnoresOtherBackendEvents() {
+        var now = 1_000L
+        val session = ControlSession(clock = { now })
+        session.setHostEpoch("host-1")
+        session.refreshAccessibility(true)
+
+        val invalidBackend = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            backend = "magic",
+        )
+        assertEquals("INVALID_BACKEND", (invalidBackend as GrantResult.Rejected).code)
+        val unavailable = session.grant(
+            listOf("com.example.a"), 60_000, false, true, true,
+            backend = ControlProjection.BACKEND_SHIZUKU,
+            backendReady = false,
+        )
+        assertEquals("BACKEND_UNAVAILABLE", (unavailable as GrantResult.Rejected).code)
+        assertEquals(ControlProjection.STATE_NEEDS_BACKEND, session.state.value.state)
+
+        val granted = session.grant(
+            listOf("com.example.a"), 60_000, false,
+            accessibilityBound = false,
+            notificationsAvailable = true,
+            backend = ControlProjection.BACKEND_SHIZUKU,
+            owner = ControlProjection.OWNER_LIVE,
+            backendReady = true,
+            backendEpoch = 4L,
+            capabilities = ControlCapabilities(observe = true, click = true, typeText = true, scroll = true),
+        )
+        assertTrue(granted is GrantResult.Granted)
+        val projected = session.state.value
+        assertEquals(ControlProjection.BACKEND_SHIZUKU, projected.backend)
+        assertEquals(4L, projected.backendEpoch)
+        assertTrue(projected.ready)
+        assertEquals(ControlProjection.OWNER_LIVE, projected.owner)
+        assertTrue(projected.capabilities.typeText)
+        assertFalse(projected.capabilities.launchApp)
+        val json = projected.toJson()
+        assertEquals("shizuku", json.get("backend").asString)
+        assertEquals(4L, json.get("backendEpoch").asLong)
+        assertTrue(json.get("ready").asBoolean)
+        assertEquals("live", json.get("owner").asString)
+        assertTrue(json.getAsJsonObject("capabilities").get("observe").asBoolean)
+
+        // Accessibility binding changes must not disturb a shizuku grant.
+        session.refreshAccessibility(false)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        assertTrue(session.state.value.ready)
+        // Wrong backend/epoch readiness updates are ignored.
+        assertFalse(session.refreshBackend("accessibility", 0L, false, "other_lost"))
+        assertFalse(session.refreshBackend("shizuku", 3L, false, "stale_epoch"))
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        // Matching backend loss invalidates immediately.
+        val invalidations = mutableListOf<String>()
+        session.setInvalidationListener { _, reason -> invalidations.add(reason) }
+        assertTrue(session.refreshBackend("shizuku", 4L, false, "backend_lost"))
+        assertEquals(ControlProjection.STATE_EXPIRED, session.state.value.state)
+        assertFalse(session.state.value.ready)
+        assertEquals(listOf("backend_lost"), invalidations)
+
+        // New authorization has a new backend epoch by default.
+        session.refreshAccessibility(true)
+        assertTrue(
+            session.grant(
+                listOf("com.example.a"), 60_000, false, true, true,
+                backend = ControlProjection.BACKEND_SHIZUKU,
+                backendReady = true,
+                backendEpoch = 7L,
+            ) is GrantResult.Granted
+        )
+        assertEquals(7L, session.state.value.backendEpoch)
+        session.pause("manual")
+        assertTrue(session.resume() is GrantResult.Granted)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        now += 1_000L
+        session.tick()
+    }
+
+    @Test
+    fun tickPublishesRemainingMsAtSecondGranularity() {
+        var now = 5_000L
+        val session = ControlSession(clock = { now })
+        session.refreshAccessibility(true)
+        session.grant(listOf("com.example.a"), 10_000, false, true, true)
+        assertEquals(10_000L, session.state.value.remainingMs)
+
+        now = 5_400L
+        session.tick()
+        assertEquals(9_600L, session.state.value.remainingMs)
+
+        now = 5_800L
+        session.tick()
+        assertEquals(9_600L, session.state.value.remainingMs)
+
+        now = 6_001L
+        session.tick()
+        assertEquals(8_999L, session.state.value.remainingMs)
+
+        now = 14_999L
+        assertTrue(session.tick().isActive)
+        now = 15_000L
+        assertEquals(ControlProjection.STATE_EXPIRED, session.tick().state)
+    }
+
+    @Test
+    fun unlimitedGrantNeverExpiresAndShowsNoCountdown() {
+        var now = 5_000L
+        val session = ControlSession(clock = { now })
+        session.refreshAccessibility(true)
+        val rejected = session.grant(listOf("com.example.a"), 0L, false, true, true)
+        assertEquals("INVALID_DURATION", (rejected as GrantResult.Rejected).code)
+        val granted = session.grant(
+            emptyList(), 0L, false, true, true,
+            scope = ControlProjection.SCOPE_SYSTEM,
+            unlimited = true,
+        )
+        assertTrue(granted is GrantResult.Granted)
+        val active = session.state.value
+        assertTrue(active.unlimited)
+        assertEquals(null, active.remainingMs)
+        assertEquals("不限时", active.remainingLabel())
+        assertEquals("no time limit", active.remainingLabel(en = true))
+        now = 5_000L + 60L * 60_000L
+        assertTrue(session.tick().isActive)
+        assertTrue(session.state.value.unlimited)
+        assertEquals(null, session.state.value.remainingMs)
+        session.pause("manual")
+        assertEquals(ControlProjection.STATE_PAUSED, session.state.value.state)
+        now += 10_000L
+        assertTrue(session.resume() is GrantResult.Granted)
+        assertEquals(ControlProjection.STATE_ACTIVE, session.state.value.state)
+        assertTrue(session.state.value.unlimited)
     }
 }

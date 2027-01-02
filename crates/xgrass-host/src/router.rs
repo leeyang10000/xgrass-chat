@@ -487,6 +487,7 @@ fn api_routes() -> Router<HostState> {
         .route("/api/workspace-entries", get(workspace_entries))
         .route("/api/history", get(history))
         .route("/api/tasks", get(task_list))
+        .route("/api/tasks/start", post(start_task))
         .route("/api/tasks/{id}/preview", get(task_preview))
         .route("/api/tasks/{id}/message", post(task_message))
         .route("/api/tasks/{id}/mode", post(task_mode))
@@ -1503,6 +1504,31 @@ struct TaskMessageRequest {
     /// the single `/api/chat` payload shape.
     #[serde(default)]
     messages: Vec<ChatRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartTaskRequest {
+    text: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn start_task(
+    State(state): State<HostState>,
+    Json(request): Json<StartTaskRequest>,
+) -> impl IntoResponse {
+    match state
+        .service
+        .start_direct_worker_task(request.text, request.title)
+        .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        ),
+    }
 }
 
 async fn task_message(

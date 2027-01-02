@@ -107,6 +107,7 @@ class ConnectionController(
     private val lanDiscovery: LanDiscoveryManager? = null,
     private val notificationPermission: () -> Boolean = { false },
     private val nodeHost: NodeHostController? = null,
+    private val startEmbeddedNode: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deviceNotifications = DeviceNotifications(store)
@@ -376,24 +377,26 @@ class ConnectionController(
             if (it.str("id").isBlank() || it.str("email").isBlank()) null
             else ServerUser(it.str("id"), it.str("email"), it.str("created_at"), it.str("role", "user"))
         }
-        val local = localTarget(url, cached, token != null)
+        val preferEmbedded = store.lastConnection()?.source == "embedded" && nodeManager.current() == null
+        val local = if (preferEmbedded) null else localTarget(url, cached, token != null)
         val previous = _account.value
         val keepKeys = cached != null && cached.id == previous.user?.id
         _connection.update { it.copy(connectingKey = null, connectingLabel = null) }
         _account.value = previous.copy(
             serverUrl = url,
-            restoring = token != null || local != null,
+            restoring = token != null || local != null || preferEmbedded,
             hasSession = token != null,
             user = cached,
             keysLoading = token != null && (!keepKeys || previous.keys.isEmpty()),
             keys = if (keepKeys) previous.keys else emptyList(),
             busy = false,
         )
-        if (token == null && local == null) return
+        if (token == null && local == null && !preferEmbedded) return
         restoreJob = scope.launch {
             try {
                 if (token == null) {
-                    if (local != null) restoreLocal(local, epoch, selection)
+                    if (preferEmbedded) restoreEmbedded(epoch, selection)
+                    else if (local != null) restoreLocal(local, epoch, selection)
                     if (isEpoch(epoch)) _account.update { it.copy(restoring = false) }
                     return@launch
                 }
@@ -401,7 +404,8 @@ class ConnectionController(
                 coroutineScope {
                     val userJob = async { withTimeout(15_000) { api.me() } }
                     val keysJob = async { loadAccountKeys(epoch, api) }
-                    if (local != null) restoreLocal(local, epoch, selection)
+                    if (preferEmbedded) restoreEmbedded(epoch, selection)
+                    else if (local != null) restoreLocal(local, epoch, selection)
                     val user = userJob.await().user
                     if (!isEpoch(epoch)) return@coroutineScope
                     store.setAccount(token, url, toUserJson(user))
@@ -419,7 +423,7 @@ class ConnectionController(
                         notice = null,
                     )
                     fetchDevicesBestEffort(epoch, api)
-                    if (_account.value.keysError == null) {
+                    if (_account.value.keysError == null && store.lastConnection()?.source != "embedded") {
                         decideAndAutoConnect(epoch, selection, user, keys, url)
                     }
                 }
@@ -471,9 +475,38 @@ class ConnectionController(
         synchronized(nodeManager) {
             if (!isAttemptCurrent(attempt, epoch) || nodeManager.current()?.harnessId != last.harnessId) return
             store.setLastConnection(last)
+            if (last.source == "embedded") return
             val account = _account.value
             account.user?.let { store.setLastDevice(account.serverUrl, it.id, last.harnessId) }
         }
+    }
+
+    private suspend fun restoreEmbedded(epoch: Long, selection: Long) {
+        synchronized(nodeManager) {
+            if (!isEpoch(epoch) || nodeManager.current() != null) return
+            if (!selectionGeneration.compareAndSet(selection, selection + 1)) return
+        }
+        try {
+            startEmbeddedNode()
+            when (val outcome = waitAndConnectEmbedded()) {
+                is ConnectOutcome.Success, ConnectOutcome.Cancelled -> Unit
+                is ConnectOutcome.NeedKey, is ConnectOutcome.Error -> returnToDevicePicker(
+                    (outcome as? ConnectOutcome.Error)?.message ?: "无法连接上次的节点，请选择设备",
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            returnToDevicePicker("无法连接上次的节点，请选择设备")
+        }
+    }
+
+    /** Auto-restore failed: drop the in-flight connect and leave the holder on the device list. */
+    private fun returnToDevicePicker(message: String) {
+        if (nodeManager.current() != null) return
+        _connection.value = ConnectionUiState(
+            error = message.ifBlank { "无法连接上次的节点，请选择设备" },
+        )
     }
 
     private suspend fun restoreLocal(target: LocalRestoreTarget, epoch: Long, selection: Long) {
@@ -745,7 +778,8 @@ class ConnectionController(
             val api = ServerApi(url, token, allowHttp = serverAllowHttp(url))
             coroutineScope {
                 val keysJob = async { loadAccountKeys(epoch, api) }
-                localTarget(url, user, true)?.let { restoreLocal(it, epoch, selection) }
+                if (store.lastConnection()?.source == "embedded") restoreEmbedded(epoch, selection)
+                else localTarget(url, user, true)?.let { restoreLocal(it, epoch, selection) }
                 val keys = keysJob.await()
                 if (!isEpoch(epoch)) return@coroutineScope
                 _account.value = _account.value.copy(
@@ -755,7 +789,7 @@ class ConnectionController(
                     error = if (_account.value.keysError == null) null else _account.value.error,
                 )
                 fetchDevicesBestEffort(epoch, api)
-                if (_account.value.keysError == null) {
+                if (_account.value.keysError == null && store.lastConnection()?.source != "embedded") {
                     decideAndAutoConnect(epoch, selection, user, keys, url)
                 }
             }
@@ -1550,6 +1584,7 @@ class ConnectionController(
                 updateConnection { it.copy(connectingKey = null, connectingLabel = null) }
                 return@withContext ConnectOutcome.Cancelled
             }
+            rememberConnection(LastConnection("embedded", session.harnessId), attempt, epoch)
             updateConnection {
                 it.copy(connectingKey = null, connectingLabel = null, error = null, notice = "已连接本机节点")
             }

@@ -1,0 +1,25 @@
+{
+  "request": {
+    "version": 1,
+    "hostEpoch": "host-1",
+    "grantEpoch": 10,
+    "taskId": 78,
+    "requestId": "req-backend-1",
+    "op": "get_window_state",
+    "args": {},
+    "timeoutMs": 5000,
+    "route": "main",
+    "surfaceEpoch": 0,
+    "backend": "wireless_adb",
+    "backendEpoch": 2,
+    "owner": "worker"
+  },
+  "result": {
+    "version": 1,
+    "requestId": "req-backend-1",
+    "ok": false,
+    "code": "BACKEND_UNAVAILABLE",
+    "message": "the selected control backend is not ready",
+    "data": null
+  }
+}

@@ -43,7 +43,9 @@ use xgrass_harness::skills::{SkillCatalog, SkillTool};
 use xgrass_harness::tool::ToolPipeline;
 use xgrass_harness::tools::fs::{sniff_image, ReadImageTool, ReadTool};
 use xgrass_harness::tools::memory::MemoryTool;
-use xgrass_harness::tools::orchestrator::{register_orchestrator_tools, OrchestratorBackend};
+use xgrass_harness::tools::orchestrator::{
+    register_orchestrator_tools, DispatchTaskRequest, OrchestratorBackend,
+};
 use xgrass_harness::tools::product::{
     AskUserQuestionTool, QuestionAsker, ScheduleBackend, ScheduleCreateTool, ScheduleEditTool,
     ScheduleListTool, ScheduleViewTool, WebBackend, WebFetchTool, WebSearchTool,
@@ -1141,6 +1143,42 @@ impl ChatService {
             self.publish_host_settings();
         }
         self.inner.cua.status().view()
+    }
+
+    /// Internal-only Live assist entries for the embedded Android node. They
+    /// are never exposed through public HTTP routes and carry no media.
+    pub async fn begin_live(
+        &self,
+        live_epoch: u64,
+        target_package: &str,
+    ) -> Result<Value, crate::live_cua::LiveCuaError> {
+        self.inner.cua.begin_live(live_epoch, target_package).await
+    }
+
+    pub async fn invoke_live(
+        &self,
+        live_epoch: u64,
+        turn_epoch: u64,
+        call_id: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, crate::live_cua::LiveCuaError> {
+        self.inner
+            .cua
+            .invoke_live(live_epoch, turn_epoch, call_id, tool, args)
+            .await
+    }
+
+    pub fn cancel_live_turn(
+        &self,
+        live_epoch: u64,
+        reason: &str,
+    ) -> Result<Value, crate::live_cua::LiveCuaError> {
+        self.inner.cua.cancel_live_turn(live_epoch, reason)
+    }
+
+    pub fn end_live(&self, live_epoch: u64) -> Result<Value, crate::live_cua::LiveCuaError> {
+        self.inner.cua.end_live(live_epoch)
     }
 
     /// Clear the saved worker browser profile. Refused while a worker task is
@@ -2726,6 +2764,76 @@ impl ChatService {
                 task.status == "completed",
             )
             .await
+    }
+
+    /// Start a worker task without asking the lead. Voice call and other
+    /// phone-local shells talk to this child, not `/api/chat`.
+    pub async fn start_direct_worker_task(
+        &self,
+        task: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Result<Value, String> {
+        let task = task.into();
+        let title = title.into();
+        if task.trim().is_empty() {
+            return Err("task text must not be empty".into());
+        }
+        let class = self
+            .inner
+            .classes
+            .list_classes()?
+            .into_iter()
+            .find(|class| class.name == "worker")
+            .ok_or_else(|| "default worker class is missing".to_string())?;
+        let sub = self.ensure_direct_worker_instance(class.id)?;
+        let subagents = self
+            .inner
+            .runtime
+            .read()
+            .expect("runtime lock")
+            .subagents
+            .clone();
+        let mut value = subagents
+            .dispatch_batch(
+                vec![DispatchTaskRequest {
+                    sub_agent_id: sub.id,
+                    task,
+                    title,
+                    provider: None,
+                    model: None,
+                    related_task_ids: Vec::new(),
+                }],
+                false,
+            )
+            .await?;
+        value["ok"] = json!(true);
+        Ok(value)
+    }
+
+    fn ensure_direct_worker_instance(&self, class_id: i64) -> Result<SubAgentRecord, String> {
+        const BASE: &str = "voice";
+        let agents = self.inner.classes.list_sub_agents()?;
+        if let Some(existing) = agents.iter().find(|agent| {
+            agent.class_id == class_id && agent.name == BASE && agent.status != "working"
+        }) {
+            return Ok(existing.clone());
+        }
+        if self.inner.classes.get_sub_agent_by_name(BASE)?.is_none() {
+            return self.inner.classes.create_sub_agent(class_id, BASE);
+        }
+        let mut suffix = 2u64;
+        loop {
+            let candidate = format!("{BASE}-{suffix}");
+            if self
+                .inner
+                .classes
+                .get_sub_agent_by_name(&candidate)?
+                .is_none()
+            {
+                return self.inner.classes.create_sub_agent(class_id, &candidate);
+            }
+            suffix += 1;
+        }
     }
 
     /// Switch one task's worker between Agent and Plan mode.
@@ -5073,7 +5181,10 @@ pub(crate) fn assemble_worker_pipeline(
             .iter()
             .any(|tool| tool == crate::capability::CUA_TOOL);
         if mobile {
-            (class_allows && env.cua.status().ready(), false)
+            // Keep the tools on every worker turn. The grant is checked when
+            // a tool runs, so a voice call that grants after start still has
+            // `mcp__cua-driver__*` available.
+            (class_allows, false)
         } else {
             (
                 settings.cua_enabled() && class_allows && env.cua.status().ready(),
@@ -13920,6 +14031,24 @@ mod tests {
             model: None,
             related_task_ids: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn start_direct_worker_task_does_not_use_the_lead() {
+        let (service, _root) = test_service("direct-voice-task").await;
+        let value = service
+            .start_direct_worker_task("wait for spoken instructions", "语音通话")
+            .await
+            .expect("direct worker task");
+        let task_id = value["taskId"].as_i64().expect("taskId");
+        assert!(task_id > 0);
+        let task = service.inner.classes.get_task(task_id).unwrap();
+        assert_eq!(task.title, "语音通话");
+        assert_eq!(task.task, "wait for spoken instructions");
+        let sub = service.inner.classes.get_sub_agent(task.sub_agent_id).unwrap();
+        assert_eq!(sub.name, "voice");
+        let class = service.inner.classes.get_class(task.class_id).unwrap();
+        assert_eq!(class.name, "worker");
     }
 
     #[tokio::test]

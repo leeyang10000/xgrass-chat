@@ -143,6 +143,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     sourceSets {
@@ -234,6 +235,9 @@ dependencies {
     implementation("io.github.dinbtechit:spake2-boringssl:0.1.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("androidx.webkit:webkit:1.12.1")
+    // Maintained Android WebRTC distribution used by Live Realtime / gateway.
+    // Apache-2.0; ships arm64-v8a and x86_64 with 16 KB page ELF alignment.
+    implementation("io.github.webrtc-sdk:android:125.6422.06")
 
     implementation("io.noties.markwon:core:4.6.2")
     implementation("io.noties.markwon:image:4.6.2")

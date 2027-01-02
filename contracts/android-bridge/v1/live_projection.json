@@ -1,0 +1,30 @@
+{
+  "projection": {
+    "state": "Active",
+    "grantEpoch": 9,
+    "hostEpoch": "host-1",
+    "packages": ["com.example.browser"],
+    "allowScreenshot": true,
+    "accessibilityBound": false,
+    "remainingMs": 540000,
+    "reason": null,
+    "route": "main",
+    "surfaceEpoch": 2,
+    "allowLocalOcr": false,
+    "backend": "shizuku",
+    "backendEpoch": 4,
+    "ready": true,
+    "owner": "live",
+    "capabilities": {
+      "observe": true,
+      "launchApp": false,
+      "click": true,
+      "typeText": true,
+      "scroll": true,
+      "swipe": false,
+      "back": true,
+      "windowFrame": true,
+      "localOcr": false
+    }
+  }
+}

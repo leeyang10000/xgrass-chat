@@ -145,3 +145,49 @@ adb 可见：真机 `R87HPB6PEUHIMJDU`（Redmi 22041211AC，Android 14 / API 34�
 - **性能实测未执行**：未用 Perfetto/dumpsys gfxinfo 对 100 轮固定长对话测冷启动、快速往返、边生成边读历史、跨页回底帧耗时 P95/卡顿率/内存峰值；无三屏缓存命中与锚点漂移实测数据。
 - **界面像素级对照未完成**：未在设备上逐类对照 Tauri 卡片/代码块与 RN 输入面板截图；超长单条消息仍未拆成外层 Lazy 行，代码块工具条未实现滚动吸顶；审批/提问/计划审核卡片仅保留原语义并统一输入行为，未做完整桌面样式还原；系统键盘实际可见性、中文候选选词、实体 Enter、手势返回优先级不以模拟 IME 事件代替，需在设备上补测。
 - 未触发 GitHub Actions 手动 CI 或 Android 发布工作流；工作流 YAML 仅静态修改，未在 runner 验证。
+## 2027-01-02 Android 实时看屏与语音代填：P1 契约/后端拆分与 P2 Live 门禁基础
+
+范围：本轮实现计划 P1 的桥接契约、三后端拆分与 Live 授权/会话基础，以及 P2 的 Rust Live 工具门禁和 Kotlin 表单策略；未实现 P0 真机探针、Shizuku/无线 ADB 真机辅助端、P3 连续帧源/前台服务、P4 OpenAI Realtime 传输、P5 实时协助 UI、P6 真机验收与 P7 网关。
+
+改动路径：
+- 契约与文档：`contracts/android-bridge/v1/README.md`、新增 `live_projection.json`、`live_write.json`、`backend_unavailable.json`；`android/README.md`
+- Kotlin CUA：`cua/ControlSession.kt`（`backend/backendEpoch/ready/owner/capabilities`，按后端刷新就绪、非当前后端事件不扰动、`NeedsBackend`、`resume` 按就绪校验）、新增 `cua/ControlBackendRegistry.kt`、新增 `cua/PrivilegedControlPlatform.kt`（类型化 `PrivilegedControlTransport`、短期 `PrivilegedNodeHandle`、Shizuku/ADB 平台，生产传输显式不可用）、`cua/ControlExecutor.kt`（显式后端/所有者/代次校验与注册表解析，绝不跨后端回退）、`cua/ControlPreview.kt`、`AppContainer.kt`（注册表、平台绑定、统一失效/暂停/锁屏/节点停止/远端撤销/Binder 死亡联动 Live 停止）
+- Kotlin Live：新增 `live/LiveGrant.kt`、`live/LiveSessionController.kt`、`live/LiveFormPolicy.kt`
+- Rust：`crates/xgrass-core/src/mobile_control.rs`（新投影/请求字段、旧桥兼容、能力与错误码）、`mobile_cua.rs`（发送后端/所有者/代次、能力与 `ready` 校验）、新增 `live_cua.rs`（`begin_live/invoke_live/cancel_live_turn/end_live`、独占租约、正整数任务身份、工具子集、重复 `callId`、单写并发、回合取消与晚到结果丢弃）、`cua.rs`（租约/状态字段、全局撤销与关闭清理、`live_*` 测试）、`chat.rs`（内部 Live 入口，无公开 HTTP 路由）、`lib.rs`
+- 测试：`cua/ControlExecutorTest.kt`、`cua/ControlSessionTest.kt`（后端字段/就绪/非当前后端事件/恢复校验）、新增 `live/LiveSessionTest.kt`、`live/LiveFormPolicyTest.kt`
+
+契约变化（公开 `protocol_version=1` 不变）：
+- 内部 Android bridge 投影新增 `backend`（`accessibility|shizuku|wireless_adb`）、`backendEpoch`、`ready`、`owner`（`worker|live`）、`capabilities`；请求新增 `backend/backendEpoch/owner`。缺省三字段的旧消息只按旧无障碍 worker 主屏语义解析，不获得特权后端或 Live 权限；拒绝码新增 `BACKEND_UNAVAILABLE/BACKEND_MISMATCH/OWNER_MISMATCH`。
+- Rust 内部 Live 入口仅返回/接收 JSON 工具数据，不经过媒体、JNI 大对象、聊天附件、SSE 或 relay；JNI 适配与 Kotlin `NativeHostBridge` 异步桥接尚未接入。
+
+实际命令结果（Windows 11，JDK Android Studio JBR 25，Android SDK compileSdk 37 / minSdk 26，cargo 1.99.1）：
+- `cargo test --locked -p xgrass-core --lib mobile_control`：通过，7 passed / 0 failed。
+- `cargo test --locked -p xgrass-core --lib cua::tests`：通过，31 passed / 0 failed（含 4 个新增 `live_*` 测试）。
+- `cargo test --locked -p xgrass-android --lib`：通过，5 passed / 0 failed。
+- `cd android && ./gradlew.bat :app:testDebugUnitTest :app:lintDebug`：通过，JVM 单元测试 530 tests / 0 failures（73 suites），lint 0 errors；包含新增 `LiveSessionTest`、`LiveFormPolicyTest` 与扩展的 `ControlExecutorTest` 契约样本测试。
+- `cargo fmt --all -- --check`：仓库既有多个文件（`chat.rs`、`cua.rs` 非本轮段落、`cua_mcp.rs` 等）未格式化，基线失败；本轮新增/重写文件已用 rustfmt 格式化。
+- `cargo check --locked --workspace --all-targets`：失败于 `tauri-build` 访问/写入时 `PermissionDenied`（桌面开发进程占用/权限），未使用额外 target 目录；不视为本轮代码编译失败，xgrass-core/xgrass-android 已独立编译测试通过。
+
+未执行 / 未验证（明确阻塞）：
+- P0 四项真机探针（真实 Realtime 看图与工具调用、Shizuku/无线 ADB 独立中文输入与主屏观察、MediaProjection 单应用共享范围、浏览器表单语义）均未执行，缺少授权设备/供应商凭据；未据此冻结依赖版本。
+- Shizuku/无线 ADB 的生产辅助端（UserService/本机 ADB agent）尚未实现，`AppContainer` 注入的是 `UnavailablePrivilegedTransport`，因而相关后端按要求返回 `BACKEND_UNAVAILABLE`，没有伪造 `accessibilityBound=true` 或回退无障碍。
+- 三通道关闭另两种后端的真机验收、P3 前台服务/连续安全帧/背压/语音打断、P4 OpenAI Realtime 直连与表单代填、P5 实时协助界面入口/授权向导/通知/浮层、P6 三页 15 字段真机与隐私负例未执行。
+- P7 `xgrass-live-gateway`、WebRTC 视频轨、网关契约、CI/发布检查与实际部署验收未实现。
+
+## 2027-01-02 Android 实时看屏、语音指挥与三通道表单代填（P0–P7 代码落地）
+
+本轮把计划中的 P0 可证伪规则、P1 三后端主屏通道、P2 JNI Live 门禁、P3 安全帧/前台服务、P4 Realtime 直连、P5 手机入口、P6 验收夹具与 P7 独立网关写入仓库。未连接真机或 OpenAI，因此 **V1 三通道发布门槛仍阻塞**。
+
+改动路径：
+- Kotlin Live：`live/LiveOrchestrator.kt`、`OpenAiRealtimeTransport.kt`、`GatewayTransport.kt`、`SafeFrameSource.kt`、`FrameScheduler.kt`、`LiveAssistService.kt`、`LiveCredentials.kt`、`LiveCuaClient.kt`、`AndroidRealtimePeer.kt`、`ui/LiveAssistScreen.kt`；`AppContainer.kt` 注入真实 `ShizukuPrivilegedTransport` / `AdbPrivilegedTransport` 与 Live 协调器。
+- 控制后端：`cua/ShizukuPrivilegedTransport.kt`、`AdbPrivilegedTransport.kt`、`PrivilegedUiCore.kt`、`IPrivilegedControl.aidl`；`ControlExecutor.kt` 对 Live 所有者过滤提交类控件并忽略 `include_screenshot`。
+- 入口：聊天 Composer「实时协助」、本机节点管理页、通知暂停/停止；Manifest 增加 `microphone|mediaProjection` 前台服务。
+- Rust：嵌入节点 `live_command` JNI；新增 `crates/xgrass-live-gateway` 与 `contracts/live-gateway/v1/README.md`。
+- 测试夹具：`live/LiveProofTest.kt`、`LiveOrchestratorTest.kt`、`SafeFrameSourceTest.kt`、`OpenAiRealtimeTransportTest.kt`、`cua/PrivilegedControlPlatformTest.kt`、androidTest `live_form_fixture.html`。
+
+未执行 / 仍阻塞：
+- 真实 OpenAI Realtime SDP/ICE、两幅测试图辨认与无副作用工具回合。
+- 未 Root 真机上分别只开无障碍 / 只开 Shizuku / 只开本机无线 ADB 的中文输入与读回；后两项须记录 Xgrass 无障碍关闭。
+- MediaProjection 单应用共享、分屏、锁屏、安全窗口与浏览器 HTTPS 长表单；夹具页未在设备打开。
+- V1 性能 P50/P95、10/30 分钟耗电、六组（直连×3 + 网关×3）端到端、TURN/跨 NAT。
+- 未自动发布、推送或打标签。
